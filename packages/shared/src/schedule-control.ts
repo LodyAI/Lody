@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import {
+  ScheduleEditProposalPatchSchema,
   ScheduleProposalDestinationSchema,
   ScheduleProposalRuleSchema,
   ScheduleProposalTargetSchema,
 } from './message-schemas';
-import { ScheduleDefinitionSchema } from './schedule-types';
+import { ScheduleDefinitionSchema, ScheduledMessageSchema } from './schedule-types';
 
 const id = z
   .string()
@@ -19,10 +20,11 @@ export const ScheduleDraftSchema = ScheduleDefinitionSchema.pick({
   overlapPolicy: true,
   agent: true,
   project: true,
+  mcpServerIds: true,
   destination: true,
   retryPolicy: true,
 })
-  .extend({ prompt: z.string().min(1).max(32768) })
+  .extend({ prompt: z.string().max(32768), message: ScheduledMessageSchema.optional() })
   .strict();
 
 export const ScheduleCommandSchema = z.discriminatedUnion('action', [
@@ -65,6 +67,14 @@ export const ScheduleCommandSchema = z.discriminatedUnion('action', [
       rule: ScheduleProposalRuleSchema,
       destination: ScheduleProposalDestinationSchema.optional(),
       target: ScheduleProposalTargetSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('propose_edit'),
+      scheduleId: id,
+      requestId: id,
+      patch: ScheduleEditProposalPatchSchema,
     })
     .strict(),
 ]);

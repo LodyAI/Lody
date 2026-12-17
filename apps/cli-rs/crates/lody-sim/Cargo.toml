@@ -1,0 +1,37 @@
+[package]
+name = "lody-sim"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+lody-client = { workspace = true, features = ["sqlite-store"] }
+lody-core.workspace = true
+lody-ports.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[dev-dependencies]
+base64.workspace = true
+flock-rs.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+lody-agent.workspace = true
+lody-app.workspace = true
+lody-engine.workspace = true
+lody-runtime.workspace = true
+loro.workspace = true
+loro-e2ee = { workspace = true, features = ["sqlite", "test-utils"] }
+loro-e2ee-core.workspace = true
+loro-repo-client.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

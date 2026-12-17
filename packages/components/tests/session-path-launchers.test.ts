@@ -3,53 +3,14 @@ import { pathLauncherPreferenceSchema } from '../src/lib/local-storage-cache';
 import {
   buildPathLauncherLaunchInput,
   buildPathLauncherProbes,
-  buildVSCodePathLauncherFallbackUrl,
   getAvailablePathLauncherOptions,
   getCustomPathLauncherOptionId,
-  validateCustomPathLauncherCommandTemplate,
+  peekAvailablePathLaunchers,
+  probePathLaunchersCached,
   type CustomPathLauncher,
 } from '../src/lib/session-path-launchers';
 
-describe('path launcher preferences', () => {
-  it('parses a stored preference and defaults missing custom launchers', () => {
-    expect(pathLauncherPreferenceSchema.parse({ selectedLauncherId: 'cursor' })).toEqual({
-      selectedLauncherId: 'cursor',
-      customLaunchers: [],
-    });
-  });
-});
-
 describe('getAvailablePathLauncherOptions', () => {
-  it('shows Xcode only in Electron on macOS', () => {
-    expect(
-      getAvailablePathLauncherOptions({
-        customLaunchers: [],
-        isElectron: true,
-        platform: 'darwin',
-      }).some((launcher) => launcher.kind === 'builtin' && launcher.id === 'xcode')
-    ).toBe(true);
-
-    expect(
-      getAvailablePathLauncherOptions({
-        customLaunchers: [],
-        isElectron: true,
-        platform: 'linux',
-      }).some((launcher) => launcher.kind === 'builtin' && launcher.id === 'xcode')
-    ).toBe(false);
-  });
-
-  it('shows Sublime Text on every desktop OS but not on the web', () => {
-    const hasSublime = (platform: string, isElectron: boolean) =>
-      getAvailablePathLauncherOptions({ customLaunchers: [], isElectron, platform }).some(
-        (launcher) => launcher.kind === 'builtin' && launcher.id === 'sublime'
-      );
-
-    expect(hasSublime('darwin', true)).toBe(true);
-    expect(hasSublime('win32', true)).toBe(true);
-    expect(hasSublime('linux', true)).toBe(true);
-    expect(hasSublime('darwin', false)).toBe(false);
-  });
-
   it('shows custom command launchers only in Electron', () => {
     const customLaunchers: CustomPathLauncher[] = [
       { id: 'phpstorm', label: 'PhpStorm', commandTemplate: 'open -a "PhpStorm" {path}' },
@@ -74,20 +35,6 @@ describe('getAvailablePathLauncherOptions', () => {
 });
 
 describe('custom path launcher command templates', () => {
-  it('requires the path placeholder', () => {
-    expect(validateCustomPathLauncherCommandTemplate('code-insiders .')).toEqual({
-      ok: false,
-      reason: 'missing_path',
-    });
-  });
-
-  it('rejects invalid quoting', () => {
-    expect(validateCustomPathLauncherCommandTemplate('code "{path}')).toEqual({
-      ok: false,
-      reason: 'invalid_syntax',
-    });
-  });
-
   it('builds command launch inputs without shell splitting the path', () => {
     const launcher: CustomPathLauncher = {
       id: 'code-insiders',
@@ -114,23 +61,6 @@ describe('custom path launcher command templates', () => {
       label: 'Code Insiders',
     });
   });
-
-  it('skips invalid stored custom launchers during availability checks', () => {
-    expect(
-      buildPathLauncherProbes(
-        [
-          {
-            id: 'broken',
-            kind: 'custom',
-            launcherId: getCustomPathLauncherOptionId('broken'),
-            label: 'Broken',
-            commandTemplate: 'broken-without-a-path',
-          },
-        ],
-        '/Users/me/project'
-      )
-    ).toEqual([]);
-  });
 });
 
 describe('built-in path launchers', () => {
@@ -156,7 +86,7 @@ describe('built-in path launchers', () => {
         label: 'Delta',
       });
       expect(buildPathLauncherProbes([delta!], targetPath, platform)).toEqual([
-        { launcherId: 'delta', input },
+        { launcherId: 'delta', targetPath, targetKind: 'directory' },
       ]);
       expect(
         pathLauncherPreferenceSchema.parse({ selectedLauncherId: 'delta' }).selectedLauncherId
@@ -170,62 +100,6 @@ describe('built-in path launchers', () => {
       ).toBe(false);
     }
   );
-
-  it('builds an xed launch request for Xcode', () => {
-    const xcode = getAvailablePathLauncherOptions({
-      customLaunchers: [],
-      isElectron: true,
-      platform: 'darwin',
-    }).find((launcher) => launcher.kind === 'builtin' && launcher.id === 'xcode');
-
-    expect(xcode).toBeDefined();
-    expect(buildPathLauncherLaunchInput(xcode!, '/Users/me/project')).toEqual({
-      kind: 'command',
-      command: { command: '/usr/bin/xed', args: ['/Users/me/project'] },
-      fallbackCommands: [{ command: 'xed', args: ['/Users/me/project'] }],
-      targetPath: '/Users/me/project',
-      label: 'Xcode',
-    });
-  });
-
-  it('builds platform-specific Sublime Text launch requests', () => {
-    const getSublime = (platform: string) =>
-      getAvailablePathLauncherOptions({ customLaunchers: [], isElectron: true, platform }).find(
-        (launcher) => launcher.kind === 'builtin' && launcher.id === 'sublime'
-      );
-
-    const mac = getSublime('darwin');
-    expect(mac).toBeDefined();
-    expect(buildPathLauncherLaunchInput(mac!, '/Users/me/project', 'darwin')).toEqual({
-      kind: 'command',
-      command: { command: '/usr/bin/open', args: ['-a', 'Sublime Text', '/Users/me/project'] },
-      fallbackCommands: [
-        { command: 'subl', args: ['/Users/me/project'] },
-        { command: '/usr/local/bin/subl', args: ['/Users/me/project'] },
-      ],
-      targetPath: '/Users/me/project',
-      label: 'Sublime Text',
-    });
-
-    const windows = getSublime('win32');
-    expect(buildPathLauncherLaunchInput(windows!, 'C:\\code\\app', 'win32')).toEqual({
-      kind: 'command',
-      command: { command: 'subl', args: ['C:\\code\\app'] },
-      fallbackCommands: [
-        { command: 'C:\\Program Files\\Sublime Text\\subl.exe', args: ['C:\\code\\app'] },
-        { command: 'C:\\Program Files\\Sublime Text\\sublime_text.exe', args: ['C:\\code\\app'] },
-        { command: 'C:\\Program Files\\Sublime Text 3\\sublime_text.exe', args: ['C:\\code\\app'] },
-      ],
-      targetPath: 'C:\\code\\app',
-      label: 'Sublime Text',
-    });
-
-    const linux = getSublime('linux');
-    expect(buildPathLauncherLaunchInput(linux!, '/home/me/project', 'linux').command).toEqual({
-      command: 'subl',
-      args: ['/home/me/project'],
-    });
-  });
 
   const getEditor = (id: string, platform: string) =>
     getAvailablePathLauncherOptions({ customLaunchers: [], isElectron: true, platform }).find(
@@ -260,12 +134,6 @@ describe('built-in path launchers', () => {
     });
   });
 
-  it('encodes a Windows workspace path for the VS Code new-window deeplink', () => {
-    expect(buildVSCodePathLauncherFallbackUrl('C:\\Users\\me\\My #Project?')).toBe(
-      'vscode://file/C:/Users/me/My%20%23Project%3F/?windowId=_blank'
-    );
-  });
-
   it('opens Cursor in a new window via its CLI on Linux', () => {
     const cursor = getEditor('cursor', 'linux');
     expect(buildPathLauncherLaunchInput(cursor!, '/home/me/project', 'linux')).toEqual({
@@ -278,6 +146,36 @@ describe('built-in path launchers', () => {
       targetPath: '/home/me/project',
       label: 'Cursor',
     });
+  });
+
+  it('opens See through its shell command so an open folder comes forward', () => {
+    const see = getEditor('see', 'darwin');
+    expect(see).toBeDefined();
+    expect(buildPathLauncherLaunchInput(see!, '/Users/me/My Project', 'darwin', 'file')).toEqual({
+      kind: 'command',
+      command: { command: 'see', args: ['/Users/me/My Project'] },
+      fallbackCommands: [{ command: '/usr/bin/open', args: ['-a', 'See', '/Users/me/My Project'] }],
+      targetPath: '/Users/me/My Project',
+      label: 'See',
+    });
+  });
+
+  it.each(['linux', 'win32'])('keeps the See path in one argument on %s', (platform) => {
+    const see = getEditor('see', platform);
+    expect(see).toBeDefined();
+    const targetPath =
+      platform === 'win32' ? 'C:\\code\\My Project' : '/tmp/My Project; $(echo example)';
+    const input = buildPathLauncherLaunchInput(see!, targetPath, platform, 'file');
+    expect(input).toEqual({
+      kind: 'command',
+      command: { command: 'see', args: [targetPath] },
+      targetPath,
+      label: 'See',
+    });
+    // A stored selection survives the reload that first reads the launcher list.
+    expect(
+      pathLauncherPreferenceSchema.parse({ selectedLauncherId: 'see' }).selectedLauncherId
+    ).toBe('see');
   });
 
   it('opens Zed without a new-window flag so it focuses an already-open worktree', () => {
@@ -295,16 +193,6 @@ describe('built-in path launchers', () => {
     });
   });
 
-  it('keeps Warp on the url launch path opening a new tab', () => {
-    const warp = getEditor('warp', 'darwin');
-    expect(buildPathLauncherLaunchInput(warp!, '/Users/me/My Project', 'darwin')).toEqual({
-      kind: 'url',
-      url: 'warp://action/new_tab?path=%2FUsers%2Fme%2FMy%20Project',
-      targetPath: '/Users/me/My Project',
-      label: 'Warp',
-    });
-  });
-
   it('exposes no built-in launchers on the web (desktop bridge only)', () => {
     expect(
       getAvailablePathLauncherOptions({
@@ -313,5 +201,40 @@ describe('built-in path launchers', () => {
         platform: 'darwin',
       })
     ).toEqual([]);
+  });
+
+  it('isolates cross-OS and non-absolute paths from the local path-launcher probe cache', async () => {
+    let calls = 0;
+    const probe = async ({
+      launchers,
+    }: {
+      launchers: Array<{ launcherId: string; targetPath: string }>;
+    }) => {
+      calls += 1;
+      const targetPath = launchers[0]?.targetPath ?? '';
+      return { availableIds: targetPath.startsWith('/') ? ['vscode'] : [] };
+    };
+
+    const windowsProbe = [
+      {
+        launcherId: 'vscode',
+        targetPath: 'C:\\Users\\alice\\repo',
+        targetKind: 'directory' as const,
+      },
+    ];
+    const posixProbeA = [
+      { launcherId: 'vscode', targetPath: '/Users/alice/repo-a', targetKind: 'directory' as const },
+    ];
+    const posixProbeB = [
+      { launcherId: 'vscode', targetPath: '/Users/alice/repo-b', targetKind: 'directory' as const },
+    ];
+
+    expect([...(await probePathLaunchersCached(probe, windowsProbe))]).toEqual([]);
+    expect(peekAvailablePathLaunchers(posixProbeA)).toBeUndefined();
+    expect([...(await probePathLaunchersCached(probe, posixProbeA))]).toEqual(['vscode']);
+    // Sibling local POSIX sessions reuse the warm cache entry without re-probing.
+    expect([...(peekAvailablePathLaunchers(posixProbeB) ?? [])]).toEqual(['vscode']);
+    expect([...(await probePathLaunchersCached(probe, posixProbeB))]).toEqual(['vscode']);
+    expect(calls).toBe(2);
   });
 });

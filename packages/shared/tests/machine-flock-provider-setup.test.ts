@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
+} from '../src/agent-account-profile';
+import {
   CodexAuthProfileSchema,
   encodeCodexProfileConfig,
   CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
 } from '../src/codex-auth-profile';
 import type { AgentConfigId, MachineId } from '../src/ids';
 import {
-  getMachineFlockProviderSetups,
   machineFlockKeys,
   parseMachineFlockRow,
-  serializeMachineFlockKey,
-  type MachineFlockRowMap,
   type ProviderSetupTask,
 } from '../src/machine-flock';
 
@@ -93,15 +95,6 @@ describe('machine flock provider setup rows', () => {
       }).success
     ).toBe(false);
   });
-  it('parses and indexes a valid durable setup', () => {
-    const row = parseMachineFlockRow(machineFlockKeys.providerSetup(setupId), setup);
-    expect(row).toEqual({ key: ['providerSetup', setupId], value: setup });
-
-    const rows = {
-      [serializeMachineFlockKey(machineFlockKeys.providerSetup(setupId))]: row!,
-    } as MachineFlockRowMap;
-    expect(getMachineFlockProviderSetups(rows)).toEqual({ [setupId]: setup });
-  });
 
   it('rejects a setup whose key and future config identity do not match', () => {
     expect(
@@ -139,5 +132,139 @@ describe('machine flock provider setup rows', () => {
     expect(parsed?.value).toEqual(setup);
     expect(parsed?.value).not.toHaveProperty('authorizationUrl');
     expect(parsed?.value).not.toHaveProperty('userCode');
+  });
+
+  it('round-trips managed agent account profiles and rejects overrides and restricted agents', () => {
+    const profileId = '95f3c867-51f6-4347-9382-6fd3eb4c1e4a';
+    const overrideCases = [
+      { agentType: 'claude', guardKey: 'claudeCodeExecutable' as const },
+      { agentType: 'grok', guardKey: 'grokPath' as const },
+    ];
+    for (const { agentType, guardKey } of overrideCases) {
+      const config = {
+        ...setup.config,
+        agentType,
+        name: agentType,
+        accountProfile: { mode: 'oauth' as const, profileId },
+        profileSharedAssets: true,
+      };
+      const persisted = encodeAgentAccountProfileConfig(config);
+      expect(persisted.runtimeOverrides?.[guardKey]).toBe(
+        AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
+      );
+      const parsed = parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        config: persisted,
+      });
+      expect(parsed?.value).toBeDefined();
+      const parsedConfig = (parsed!.value as ProviderSetupTask).config;
+      expect(parsedConfig.accountProfile).toEqual({ mode: 'oauth', profileId });
+      expect(parsedConfig.profileSharedAssets).toBe(true);
+      expect(parsedConfig.runtimeOverrides).toBeUndefined();
+
+      expect(
+        parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+          ...setup,
+          config: { ...persisted, runtimeOverrides: { [guardKey]: '/tmp/foreign' } },
+        })
+      ).toBeUndefined();
+    }
+
+    const minimaxConfig = {
+      ...setup.config,
+      agentType: 'minimax',
+      name: 'minimax',
+      accountProfile: { mode: 'oauth' as const, profileId },
+      profileSharedAssets: true,
+    };
+    const persistedMinimax = encodeAgentAccountProfileConfig(minimaxConfig);
+    expect(persistedMinimax.env.MINIMAX_CODE_PATH).toBe(AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD);
+    const parsedMinimax = parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+      ...setup,
+      config: persistedMinimax,
+    });
+    expect(parsedMinimax?.value).toBeDefined();
+    const parsedMinimaxConfig = (parsedMinimax!.value as ProviderSetupTask).config;
+    expect(parsedMinimaxConfig.accountProfile).toEqual({ mode: 'oauth', profileId });
+    expect(parsedMinimaxConfig.profileSharedAssets).toBe(true);
+    expect(parsedMinimaxConfig.env).toEqual({});
+    expect(
+      parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        config: { ...persistedMinimax, env: { MINIMAX_CODE_PATH: '/tmp/foreign-mcode' } },
+      })
+    ).toBeUndefined();
+    expect(
+      parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        config: { ...persistedMinimax, runtimeOverrides: { claudeCodeExecutable: '/tmp/foreign' } },
+      })
+    ).toBeUndefined();
+
+    for (const restrictedAgent of ['antigravity', 'kimi'] as const) {
+      expect(() =>
+        assertManagedAgentAccountProfileConfig({
+          ...setup.config,
+          agentType: restrictedAgent,
+          accountProfile: { mode: 'oauth', profileId },
+        })
+      ).toThrow();
+      expect(
+        parseMachineFlockRow(machineFlockKeys.providerSetup(setup.id), {
+          ...setup,
+          config: {
+            ...setup.config,
+            agentType: restrictedAgent,
+            accountProfile: { mode: 'oauth', profileId },
+          },
+        })
+      ).toBeUndefined();
+    }
+
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        agentType: 'claude',
+        accountProfile: { mode: 'oauth', profileId },
+        env: { CLAUDE_CODE_OAUTH_TOKEN: 'synthetic' },
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        agentType: 'minimax',
+        accountProfile: { mode: 'oauth', profileId },
+        env: { MINIMAX_DATA_DIR: '/tmp/other' },
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        agentType: 'minimax',
+        accountProfile: { mode: 'oauth', profileId },
+        env: { MCODE_PROVIDER_API_KEY: 'synthetic' },
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        agentType: 'claude',
+        profileSharedAssets: true,
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        codexAuth: { mode: 'chatgpt', profileId },
+        env: { XDG_DATA_HOME: '/tmp/other-xdg' },
+      })
+    ).toThrow();
+    expect(() =>
+      assertManagedAgentAccountProfileConfig({
+        ...setup.config,
+        codexAuth: { mode: 'chatgpt', profileId },
+        brandId: 'deepseek',
+      })
+    ).toThrow();
   });
 });

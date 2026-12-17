@@ -134,16 +134,7 @@ export function validationCommandPlan(candidateId) {
   const focused = [1, 2, 3].map((round) => ({
     name: `focused-${round}`,
     command: 'pnpm',
-    args: [
-      '--filter',
-      '@lody/e2e',
-      'exec',
-      'cucumber-js',
-      '--config',
-      'cucumber.mjs',
-      '--tags',
-      `@${candidateId}`,
-    ],
+    args: ['--filter', '@lody/e2e', 'exec', 'playwright', 'test', '--grep', `@${candidateId}`],
     round,
   }));
   return [
@@ -154,7 +145,7 @@ export function validationCommandPlan(candidateId) {
     },
     { name: 'install', command: 'pnpm', args: ['install', '--frozen-lockfile'] },
     { name: 'contract', command: 'pnpm', args: ['--filter', '@lody/e2e', 'check'] },
-    { name: 'build', command: 'pnpm', args: ['--dir', 'apps/electron', 'build'] },
+    { name: 'build', command: 'pnpm', args: ['--dir', 'apps/electron', 'build:e2e'] },
     ...focused,
     { name: 'full', command: 'pnpm', args: ['--filter', '@lody/e2e', 'full'] },
     { name: 'diff-check', command: 'git', args: ['diff', '--check'] },
@@ -490,16 +481,7 @@ async function validateLocally({ root, task, candidate, artifactRoot, environmen
     try {
       counterfactual = await runLogged(
         'pnpm',
-        [
-          '--filter',
-          '@lody/e2e',
-          'exec',
-          'cucumber-js',
-          '--config',
-          'cucumber.mjs',
-          '--tags',
-          `@${task.candidate.id}`,
-        ],
+        ['--filter', '@lody/e2e', 'exec', 'playwright', 'test', '--grep', `@${task.candidate.id}`],
         {
           cwd: root,
           environment: {

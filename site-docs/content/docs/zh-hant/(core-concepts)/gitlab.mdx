@@ -1,0 +1,95 @@
+---
+title: GitLab 與自部署 Git 整合
+description: 依機器接入 gitlab.com 與自部署 GitLab 實例，支援自動偵測內網主機、Merge Request 與管線狀態追蹤，以及純本機憑證隔離。
+---
+
+# GitLab 與自部署 Git 整合
+
+Lody 為 **gitlab.com** 與 **自部署 GitLab** 提供一等公民等級的依機器整合支援，完整相容企業內網網域、自訂連接埠、相對子路徑（如 `/gitlab`）、多層巢狀子群組、SSH 主機別名與企業私有 CA 憑證。
+
+與依賴雲端託管的 [GitHub App 整合](/zh-hant/docs/github) 不同，GitLab 主機依機器設定，所有 API 請求均由該機器上的 Lody CLI daemon 直接發起。位於 VPN 或企業內網後的私有 GitLab 無需對外公開即可使用，同時完整支援純本機開源建置。
+
+<Callout type="info" title="憑證僅保留在本機">
+  Personal Access Token 僅儲存在對應機器的 `~/.lody/git-host-credentials.json`（權限 `0600`）。Token 不會寫入工作區 Loro 文件、不會同步至雲端，且禁止在檔案預覽中讀取。
+</Callout>
+
+## 在設定中配置
+
+<Steps>
+  <Step>
+    ### 開啟 Git 整合設定
+
+    開啟 **設定 → Git 整合**，切換到 **GitLab** 分頁。若工作區連接了多台機器，請在上方選擇目標機器。
+  </Step>
+  <Step>
+    ### 自動偵測自部署 GitLab 主機
+
+    Lody 會從四個本機來源自動掃描候選的 GitLab 主機：
+
+    - 已註冊[本機專案](/zh-hant/docs/local-project)的 Git remote
+    - 本機 `glab` CLI 設定（`glab-cli/config.yml`）
+    - `~/.ssh/config` 中的 `Host` / `HostName` 別名對映
+    - `GITLAB_HOST` 環境變數
+
+    偵測到的主機會顯示於 **在此機器上偵測到的 GitLab 主機** 列表，並附上即時連線探測狀態。點擊右側的 **新增** 即可一鍵加入。
+  </Step>
+  <Step>
+    ### 手動新增或調整設定
+
+    點擊 **新增主機**（或編輯既有項目）即可設定：
+
+    - **服務網址（Base URL）**：如 `https://gitlab.com`、`https://git.corp.internal:8443` 或 `https://corp.example.com/gitlab`
+    - **SSH 主機 / 別名**：對映至同一 GitLab 實例的額外 SSH 主機名或 `~/.ssh/config` 別名
+    - **認證方式**：`auto`（預設）、`pat`、`env` 或 `cli`
+    - **自訂環境變數名稱**：使用 `env` 或 `auto` 時優先讀取的變數
+    - **TLS 選項**：企業根憑證 / 中繼憑證 PEM 路徑，或僅針對該實例略過 TLS 驗證
+  </Step>
+</Steps>
+
+## 憑證解析順序
+
+認證方式設為預設 `auto` 時，依序解析：
+
+1. 儲存於 `~/.lody/git-host-credentials.json` 的 Personal Access Token
+2. 自訂環境變數，或標準 `GITLAB_TOKEN` / `GL_TOKEN`（當 `GITLAB_HOST` 相符時）
+3. `glab` CLI 中對應主機的既有憑證
+
+## 透過 CLI 配置
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+```
+
+完整參數請參閱 [CLI 命令](/zh-hant/docs/cli)。
+
+## 會話中的 Merge Request 追蹤
+
+設定完成後，Git remote 符合該主機的[本機專案](/zh-hant/docs/local-project)會自動啟用：
+
+- **MR 狀態徽章（`!iid`）**：側邊欄、會話頂部與專案列表顯示 GitLab 專屬 Open、Draft、Merged、Closed 圖示
+- **分支 MR 自動關聯**：推送分支並建立 MR 後自動關聯至會話
+- **管線 / CI 狀態同步**：即時顯示 GitLab Pipeline 的執行中、成功或失敗狀態
+- **快捷操作**：支援 **建立 MR** / **建立草稿 MR** 與一鍵開啟 GitLab MR 頁面
+- **舊版自部署相容**：預設使用 GraphQL，遇舊版或受限端點時自動回退至 REST API v4
+
+## 常見問題
+
+### Lody 雲端伺服器需要能夠連線到我的內網自部署 GitLab 嗎？
+
+不需要。所有 GitLab API 請求均由你本機的 Lody CLI daemon 直接發出，內網或 VPN 後方的私有 GitLab 可直接使用。
+
+### GitLab Token 儲存在哪裡？
+
+Token 僅儲存在設定該主機的本機 `~/.lody/git-host-credentials.json`（權限 `0600`），不會寫入 Loro 文件或同步至雲端。
+
+### 自部署 GitLab 使用企業私有 CA 憑證怎麼辦？
+
+在主機設定中指定 **CA 憑證檔案路徑**（或使用 `lody git-host add --ca-file`），僅針對該實例套用自訂 CA，無需全域停用 TLS 驗證。

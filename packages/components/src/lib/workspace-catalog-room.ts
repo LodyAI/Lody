@@ -2,21 +2,27 @@ import {
   applyWorkspaceFlockRowEvents,
   getProjectMcpDefaults,
   getWorkspaceFlockDocId,
+  getWorkspaceMemberGitIdentities,
   listWorkspaceAgentRoles,
   listWorkspaceMcpServers,
+  listWorkspacePinSections,
+  listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
+  type MemberGitIdentityPreference,
+  type PinSection,
   type ProjectMcpDefault,
   type WorkspaceFlockEvent,
   type WorkspaceFlockRowMap,
   type WorkspaceMcpServerMeta,
+  type WorkspaceProject,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 
 /**
  * The workspace document's catalogs, as one snapshot.
  *
- * MCP servers and Agent Roles are separate row families of the SAME Flock
+ * MCP servers, Agent Roles and Project groups are separate row families of the SAME Flock
  * document, so they are read through one room rather than one room each: a
  * second room would open the same document, join the same Loro room, and keep a
  * second copy of the same row map for a list of a few dozen entries.
@@ -24,8 +30,14 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
 export type WorkspaceCatalogSnapshot = {
   servers: WorkspaceMcpServerMeta[];
   roles: AgentRole[];
+  /** Multi-repository Project groups, sorted by name. */
+  projects: WorkspaceProject[];
+  /** User pin sections in display order. */
+  pinSections: PinSection[];
   /** Explicit per-project default MCP selections, keyed by `getProjectMcpKey`. */
   projectMcpDefaults: Readonly<Record<string, ProjectMcpDefault>>;
+  /** Per-member Git commit identity preferences, keyed by userId. */
+  memberGitIdentities: Readonly<Record<string, MemberGitIdentityPreference>>;
   /**
    * True once the local document has been read. Defaults derived before this
    * would be derived from nothing, so default-dependent sends wait for it.
@@ -44,7 +56,10 @@ const EMPTY_ROWS = Object.freeze({}) as WorkspaceFlockRowMap;
 export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],
   roles: Object.freeze([]) as unknown as AgentRole[],
+  projects: Object.freeze([]) as unknown as WorkspaceProject[],
+  pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
+  memberGitIdentities: Object.freeze({}),
   loaded: false,
   failed: false,
   synced: false,
@@ -52,6 +67,9 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
 
 type SharedCatalogRoom = {
   refCount: number;
+  inFlight: boolean;
+  retryDelay: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
   cancelled: boolean;
   rows: WorkspaceFlockRowMap;
   snapshot: WorkspaceCatalogSnapshot;
@@ -66,6 +84,18 @@ type SharedCatalogRoom = {
 // every consumer of a runtime shares one room here — the same reason
 // `use-machine-flock-rows.ts` ref-counts its rooms.
 const ROOMS = new WeakMap<WorkspaceRuntime, SharedCatalogRoom>();
+
+/**
+ * Synchronously peeks an already-opened workspace catalog snapshot so freshly
+ * mounted composers/landings do not wait an extra effect commit before submit
+ * controls become ready.
+ */
+export function peekWorkspaceCatalog(
+  runtime: WorkspaceRuntime | null | undefined
+): WorkspaceCatalogSnapshot | undefined {
+  if (!runtime) return undefined;
+  return ROOMS.get(runtime)?.snapshot;
+}
 
 /**
  * Keep the previous array when a family's contents did not move.
@@ -106,23 +136,45 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   room.rows = rows;
   const servers = reuseUnchanged(previous.servers, listWorkspaceMcpServers(rows));
   const roles = reuseUnchanged(previous.roles, listWorkspaceAgentRoles(rows));
+  const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
+  const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
     previous.projectMcpDefaults,
     getProjectMcpDefaults(rows)
   );
+  const memberGitIdentities = reuseUnchangedRecord(
+    previous.memberGitIdentities,
+    getWorkspaceMemberGitIdentities(rows)
+  );
   if (
     servers === previous.servers &&
     roles === previous.roles &&
+    projects === previous.projects &&
+    pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
+    memberGitIdentities === previous.memberGitIdentities &&
     previous.loaded &&
     previous.synced === synced
   ) {
     return;
   }
-  emit(room, { servers, roles, projectMcpDefaults, loaded: true, failed: false, synced });
+  emit(room, {
+    servers,
+    roles,
+    projects,
+    pinSections,
+    projectMcpDefaults,
+    memberGitIdentities,
+    loaded: true,
+    failed: false,
+    synced,
+  });
 }
 
 function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
+  if (room.cancelled || room.inFlight) return;
+  clearTimeout(room.retryTimer);
+  room.inFlight = true;
   void (async () => {
     try {
       const handle = await runtime.repo.openFlockDoc(getWorkspaceFlockDocId(runtime.workspaceId));
@@ -155,9 +207,21 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
       console.error('Failed to sync workspace catalog', error);
       // Only a document that was never read is a failure to resolve defaults: a
       // read snapshot stays usable while the remote room is unavailable.
-      if (!room.snapshot.loaded) emit(room, { ...room.snapshot, failed: true });
+      if (!room.snapshot.loaded) {
+        emit(room, { ...room.snapshot, failed: true });
+        room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
+        room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
+      }
+    } finally {
+      room.inFlight = false;
     }
   })();
+}
+
+/** Retry an unread catalog without opening a second room for its consumers. */
+export function retryWorkspaceCatalog(runtime: WorkspaceRuntime): void {
+  const room = ROOMS.get(runtime);
+  if (room?.snapshot.failed) startRoom(runtime, room);
 }
 
 /**
@@ -172,6 +236,8 @@ export function acquireWorkspaceCatalog(
   if (!room) {
     room = {
       refCount: 0,
+      inFlight: false,
+      retryDelay: 1_000,
       cancelled: false,
       rows: EMPTY_ROWS,
       snapshot: EMPTY_WORKSPACE_CATALOG,
@@ -196,6 +262,7 @@ export function acquireWorkspaceCatalog(
       joined.refCount -= 1;
       if (joined.refCount > 0) return;
       joined.cancelled = true;
+      clearTimeout(joined.retryTimer);
       if (ROOMS.get(runtime) === joined) {
         ROOMS.delete(runtime);
       }

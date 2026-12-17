@@ -1,3 +1,5 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
+import { navigateToResolvedPath } from '@/lib/deep-link-path';
 import { receiveMagpieImportAtom } from '@/atoms/magpie-import';
 import { isMagpieImportLink } from '@lody/shared';
 import {
@@ -7,7 +9,7 @@ import {
   useNavigate,
   useRouter,
 } from '@tanstack/react-router';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import AppInitializer from '@/components/AppInitializer';
 import { ThemeProvider } from '../theme-provider';
 import { LanguageProvider } from '../i18n';
@@ -19,10 +21,11 @@ import { RuntimeProvider } from '../providers/runtime-provider';
 import { markStartupNavigationForEagerSync } from '../providers/startup-network-idle';
 import { trackDeferredPostHogPageView } from '../lib/deferred-posthog';
 import { scheduleIdleTask } from '../lib/idle-task';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keepAppRootOffBodyTail } from '../lib/body-tail-sentinel';
 import { BootShellBoundary } from '@/components/boot-shell-boundary';
 import { ErrorBoundary } from '@/components/error-boundary';
+import { StorageFullGuard } from '@/components/storage-full-guard';
 import { isMissingEmail } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { ConvexProvider, useAuthClient } from '../providers/convex-provider';
@@ -31,7 +34,19 @@ import { persistAuthToken, signOutWithoutRedirect } from '../lib/auth';
 import { setLoginHintCookie } from '../lib/login-hint-cookie';
 import i18next from 'i18next';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
-import { buildSessionLink, parseSessionLink, type SessionLink } from '@lody/shared/session-link';
+import {
+  buildSessionLink,
+  isAppResourceLink,
+  parseAppActionLink,
+  parseSessionLink,
+  parseTodayLink,
+  type AppActionLink,
+  type SessionLink,
+  type TodayLink,
+} from '@lody/shared/session-link';
+import type { MachineId } from '@lody/shared';
+import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   SESSION_DEEP_LINK_EVENT,
   pendingSessionLinkAtom,
@@ -43,8 +58,9 @@ import { formatExplicitSessionTabSearch } from '@/lib/session-tab-url';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { onIpcEvent, getIpcServices } from '@/lib/electron-ipc-client';
+import { useLeaveReplacedLogin } from '@/hooks/use-leave-replaced-login';
 import { useStableSession } from '@/hooks/useStableSession';
-import { normalizeCurrentUserFromSessionUser } from '@/lib/current-user';
+import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { writeAuthBootstrapSnapshot } from '@/lib/auth-bootstrap';
 import { toast } from '@/lib/toast';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
@@ -52,7 +68,10 @@ import {
   authTokenAtom,
   electronDeepLinkSignInInProgressAtom,
   nativeSignInInProgressAtom,
+  nextSettingsActionIntent,
   setWorkspaceContextAtom,
+  settingsActionIntentAtom,
+  settingsDialogOpenAtom,
   userAtom,
 } from '@/atoms';
 import { StableSessionProvider } from '../providers/stable-session-provider';
@@ -61,6 +80,8 @@ import { resolveDesktopCheckoutReturnDeepLinkPath } from '@/lib/desktop-checkout
 import { resolveDesktopGitHubInstallDeepLinkPath } from '@/lib/desktop-github-install-deep-link';
 import { LodyPostHogProvider } from '../providers/posthog-provider';
 import { AppLaunchAnalyticsTracker } from '@/components/app-launch-analytics-tracker';
+import { WebCookieConsentBanner } from '@/components/web-cookie-consent-banner';
+import { ReferralLeadAttacher } from '@/components/referral-lead-attacher';
 import { ShortcutAnalyticsTracker } from '@/components/commands/shortcut-analytics-tracker';
 import { ERROR_BOUNDARY_PROBE_EVENT, consumeErrorBoundaryProbe } from '@/lib/error-boundary-probe';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
@@ -79,6 +100,11 @@ import { isLocalAppPlatform, useAppCapability } from '@/lib/app-platform';
 import { getLocalPlatformProvider } from '../providers/local-platform-provider';
 import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-provider';
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
+import { TodayCompanionHost } from '@/components/today/today-companion-host';
+import { useOpenToday } from '@/components/today/use-open-today';
+const LazyE2eBridgeMount = lazy(() =>
+  import('@/lib/e2e-bridge').then((module) => ({ default: module.E2eBridgeMount }))
+);
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -86,7 +112,6 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   component: RootComponent,
   notFoundComponent: NotFound,
   head: () => ({
-    // TODO: head meta
     meta: [
       {
         charSet: 'utf-8',
@@ -100,7 +125,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
 });
 
 function RootComponent() {
-  const { authClient } = useRouter().options.context;
+  const { authClient, createE2eeRuntime, prepareE2eeCreation } = useRouter().options.context;
   useLayoutEffect(() => keepAppRootOffBodyTail(), []);
 
   // Local (open-source) platform: same inner app shell, but the auth/Convex
@@ -121,7 +146,10 @@ function RootComponent() {
     <ConvexProvider authClient={authClient}>
       <StableSessionProvider>
         <AuthenticatedConvexProvider>
-          <CloudPlatformProvider>
+          <CloudPlatformProvider
+            createE2eeRuntime={createE2eeRuntime}
+            prepareE2eeCreation={prepareE2eeCreation}
+          >
             <RootApp />
           </CloudPlatformProvider>
         </AuthenticatedConvexProvider>
@@ -159,6 +187,7 @@ function RootApp() {
     isPending,
     isRetrying,
     error,
+    loginReplaced,
   } = useStableSession();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
@@ -169,7 +198,7 @@ function RootApp() {
     if (!session?.user) {
       return null;
     }
-    return normalizeCurrentUserFromSessionUser(session.user);
+    return safeNormalizeCurrentUserFromSessionUser(session.user);
   }, [session?.user]);
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
   useDesktopWorkspaceMembershipSync(multiWorkspaceAvailable ? (currentUser?.id ?? null) : null);
@@ -201,10 +230,10 @@ function RootApp() {
       writeAuthBootstrapSnapshot(currentUser);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, setUser]);
+  }, [currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
     const token = session?.session?.token ?? null;
@@ -213,16 +242,23 @@ function RootApp() {
       persistAuthToken(token);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, session?.session?.token, setAuthToken]);
+  }, [hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
-      {telemetryEnabled && <AppLaunchAnalyticsTracker isElectron={isElectron} />}
+      {telemetryEnabled && <AppLaunchAnalyticsTracker />}
       {telemetryEnabled && <ShortcutAnalyticsTracker />}
       <SessionDeepLinkRouter />
+      <ReferralLeadAttacher
+        userId={
+          hasRawUser && !isPending && !isRetrying && !error && !isOptimistic
+            ? (currentUser?.id ?? null)
+            : null
+        }
+      />
       {isElectron && <DesktopDeepLinkRouter />}
       <ThemeProvider>
         <InterfaceFontController enabled={isElectron} />
@@ -236,11 +272,20 @@ function RootApp() {
                 />
                 {/* Auth invalidation must remain mounted even if the runtime fails. */}
                 <RootLocationEffects />
+                {/* Outside the runtime boundary: a full disk can be what broke the runtime. */}
+                {isElectron && <StorageFullGuard />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
+                    {isElectron && window.__LODY_E2E__ === true && (
+                      <Suspense fallback={null}>
+                        <LazyE2eBridgeMount />
+                      </Suspense>
+                    )}
                     <RootOutletBoundary />
+                    {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
                   </RuntimeProvider>
                 </ErrorBoundary>
+                {telemetryEnabled && !isElectron && <WebCookieConsentBanner />}
                 {/* <TanStackRouterDevtools /> */}
               </>
             </LanguageProvider>
@@ -269,6 +314,7 @@ function RootLocationEffects() {
     isRetrying,
     error,
     confirmedUnauthenticated,
+    loginReplaced,
   } = useStableSession();
   const userEmail = session?.user?.email;
   const electronSignInInProgress = useAtomValue(electronDeepLinkSignInInProgressAtom);
@@ -326,6 +372,8 @@ function RootLocationEffects() {
       authInvalidationRef.current = false;
     }
   }, [confirmedUnauthenticated, hasRawUser]);
+
+  useLeaveReplacedLogin(Boolean(loginReplaced), electronSignInInProgress || nativeSignInInProgress);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {
@@ -401,24 +449,6 @@ function RootOutletBoundary() {
   );
 }
 
-/**
- * Navigate to a resolved path that may carry a query string (e.g.
- * `/acme/settings/billing?checkout=success`). TanStack Router's `to` does not
- * parse an embedded query, so the path must be split and the query passed as
- * `search` — otherwise the route fails to match and (for the settings deep
- * links) the wrong tab opens.
- */
-function navigateToResolvedPath(navigate: ReturnType<typeof useNavigate>, path: string): void {
-  const queryIndex = path.indexOf('?');
-  if (queryIndex === -1) {
-    void navigate({ to: path, replace: true });
-    return;
-  }
-  const to = path.slice(0, queryIndex);
-  const search = Object.fromEntries(new URLSearchParams(path.slice(queryIndex + 1)));
-  void navigate({ to, search, replace: true });
-}
-
 function SessionDeepLinkRouter() {
   const store = useStore();
   const navigationTarget = useAtomValue(pendingSessionLinkAtom);
@@ -460,6 +490,16 @@ function SessionDeepLinkRouter() {
   useEffect(() => {
     const receive = (raw: unknown) => {
       if (typeof raw !== 'string') return;
+      const today = parseTodayLink(raw);
+      if (today) {
+        setPendingToday(today);
+        return;
+      }
+      const action = parseAppActionLink(raw);
+      if (action) {
+        setPendingAction(action);
+        return;
+      }
       const link = parseSessionLink(raw);
       if (link) {
         setNavigationTarget(null);
@@ -472,6 +512,106 @@ function SessionDeepLinkRouter() {
       window.removeEventListener(SESSION_DEEP_LINK_EVENT, onOpen);
     };
   }, [setNavigationTarget]);
+  const [pendingToday, setPendingToday] = useState<TodayLink | null>(null);
+  const [pendingAction, setPendingAction] = useState<AppActionLink | null>(null);
+  const openToday = useOpenToday();
+  const { openSettings } = useOpenSettings();
+  useEffect(() => {
+    if (!pendingAction) return;
+    const resolution = resolveSessionLinkWorkspace(
+      { sessionId: '' as SessionLink['sessionId'], workspaceId: pendingAction.workspaceId },
+      workspaces,
+      currentWorkspaceId
+    );
+    if (resolution.kind === 'wait') return;
+    setPendingAction(null);
+    if (resolution.kind === 'unavailable') {
+      toast.error(
+        i18next.t(
+          'deepLink.workspaceUnavailable',
+          'This workspace is unavailable in this version of Lody. Open the link in the installation that owns it.'
+        )
+      );
+      return;
+    }
+    const sameWorkspace = resolution.workspaceId === currentWorkspaceId;
+    if (pendingAction.kind === 'schedules') {
+      store.set(settingsDialogOpenAtom, false);
+      if (pendingAction.create || pendingAction.scheduleId) {
+        void navigate({
+          to: '/$workspaceName/schedules/$scheduleId',
+          params: {
+            workspaceName: resolution.slug,
+            scheduleId: pendingAction.create ? 'new' : pendingAction.scheduleId!,
+          },
+        });
+      } else {
+        void navigate({
+          to: '/$workspaceName/schedules',
+          params: { workspaceName: resolution.slug },
+        });
+      }
+      return;
+    }
+    const machineId =
+      'machineId' in pendingAction ? (pendingAction.machineId as MachineId | undefined) : undefined;
+    const projectKey =
+      pendingAction.tab === 'projects'
+        ? pendingAction.repoFullName
+          ? getGithubProjectKey(pendingAction.repoFullName)
+          : pendingAction.localProjectId && pendingAction.machineId
+            ? getLocalProjectVisibilityKey(pendingAction.machineId, pendingAction.localProjectId)
+            : undefined
+        : undefined;
+    if (sameWorkspace) {
+      // Appearance is part of Preferences; older links still name it.
+      // Dynamic deep-link dispatch: tab and action are correlated by construction,
+      // which the per-tab options type cannot express for a union-typed action.
+      openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
+        machineId,
+        projectKey,
+        action: pendingAction,
+      } as never);
+      return;
+    }
+    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
+    void navigate({
+      to: `/$workspaceName/settings/${pendingAction.tab}`,
+      params: { workspaceName: resolution.slug },
+      search: {
+        ...(machineId ? { machine: machineId } : {}),
+        ...(projectKey ? { project: projectKey } : {}),
+      } as never,
+    });
+  }, [currentWorkspaceId, navigate, openSettings, pendingAction, store, workspaces]);
+  useEffect(() => {
+    // A Today page link (specs/today-outline.md): open that member's day in its workspace.
+    if (!pendingToday) return;
+    const resolution = resolveSessionLinkWorkspace(
+      { sessionId: '' as SessionLink['sessionId'], workspaceId: pendingToday.workspaceId },
+      workspaces,
+      currentWorkspaceId
+    );
+    if (resolution.kind === 'wait') return;
+    setPendingToday(null);
+    if (resolution.kind === 'unavailable') {
+      toast.error(
+        i18next.t(
+          'deepLink.workspaceUnavailable',
+          'This workspace is unavailable in this version of Lody. Open the link in the installation that owns it.'
+        )
+      );
+      return;
+    }
+    // Pinned beside this workspace's sidebar, the column opens the day in place.
+    openToday({
+      workspaceSlug: resolution.slug,
+      sameWorkspace: resolution.workspaceId === currentWorkspaceId,
+      member: pendingToday.userId,
+      date: pendingToday.date,
+      focus: pendingToday.focus,
+    });
+  }, [currentWorkspaceId, openToday, pendingToday, workspaces]);
   useEffect(() => {
     // Let auth/provisioning and the default landing settle before applying the explicit target.
     if (!pending) return;
@@ -616,7 +756,7 @@ function DesktopDeepLinkRouter() {
         }
         return;
       }
-      if (parseSessionLink(url)) {
+      if (isAppResourceLink(url)) {
         window.dispatchEvent(new CustomEvent(SESSION_DEEP_LINK_EVENT, { detail: url }));
         return;
       }
@@ -653,7 +793,8 @@ function DesktopDeepLinkRouter() {
       }
 
       if (invitePath) {
-        void navigate({ to: invitePath, replace: true });
+        const target = new URL(invitePath, 'https://lody.invalid');
+        void navigate({ to: target.pathname, hash: target.hash.slice(1), replace: true });
         return;
       }
 
@@ -664,13 +805,6 @@ function DesktopDeepLinkRouter() {
         return;
       }
 
-      // Mid-onboarding the install was kicked off from the projects step —
-      // returning to /settings/github would leave the user behind the
-      // overlay once they finish. Land them on the workspace home so the
-      // overlay continues uninterrupted and the projects list refreshes.
-      if (location.pathname === '/onboarding') {
-        return;
-      }
       const target = 'settings';
       const targetPath = resolveDesktopGitHubInstallDeepLinkPath(url, location.pathname, {
         target,

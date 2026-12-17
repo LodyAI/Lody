@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { Invitation } from 'better-auth/plugins';
@@ -10,7 +10,7 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { duration, space } from '@lody/ui/tokens/scales.stylex';
 import { Menu } from '@/ui/menu';
 import type { OrganizationMemberRef, OrganizationMemberRole } from '@/lib/organization-member-role';
 import { Dialog } from '@/ui/dialog';
@@ -27,8 +27,11 @@ import { LinkedAccountsList, type LinkedAccountInfo } from './linked-accounts-li
 import { MobileAccountSettings } from '@/components/mobile/mobile-account-settings';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { UserAvatar } from '@/components/user-avatar';
-import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { settingsSurface } from './surface';
+import { describeCliApiKey, partitionCliApiKeys } from './cli-api-key-display';
+import { Collapsible } from '@lody/ui/collapsible';
+import { Badge } from '@lody/ui/badge';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 
 const styles = stylex.create({
   loading: {
@@ -63,6 +66,11 @@ const styles = stylex.create({
   glyph: { width: '100%', height: '100%' },
 
   noteLoading: { display: 'flex', alignItems: 'center', gap: space[2] },
+  /** A token's "This computer" badge beside its Revoke answer. */
+  tokenControls: { display: 'inline-flex', alignItems: 'center', gap: space[2] },
+  chevron: { transitionProperty: 'transform', transitionDuration: duration.fast },
+  chevronOpen: { transform: 'rotate(180deg)' },
+  block: { display: 'block' },
 
   /** A dialog's body between its header and its answers. */
   dialogBody: { display: 'flex', flexDirection: 'column', gap: space[3] },
@@ -72,24 +80,7 @@ const styles = stylex.create({
   alignSelfStart: { alignSelf: 'flex-start' },
 });
 
-function formatCliApiKeyTimestamp(value: number | null, language: string): string | null {
-  if (value === null) {
-    return null;
-  }
-
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) {
-    return null;
-  }
-
-  return new Intl.DateTimeFormat(toIntlLocaleOrEn(language), {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date);
-}
+const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
 export interface AccountMember {
   id: string;
@@ -114,7 +105,47 @@ export type WorkspaceDeleteBillingGuard =
   | { kind: 'active-subscription' }
   | { kind: 'cancel-scheduled'; formattedPeriodEnd: string | null };
 
-export type AccountSettingsSurface = 'account' | 'workspace';
+/** The billing-overview fields the workspace deletion guard reads. */
+export type WorkspaceDeleteBillingOverview = {
+  readonly effectivePlanTier: string;
+  readonly entitlementSource: string;
+  readonly autoRenewAfterGift: boolean;
+  readonly cancelAtPeriodEnd: boolean;
+  readonly giftEndsAt: number | null;
+  readonly currentPeriodEnd: number | null;
+};
+
+/**
+ * The billing-aware guard on deleting a workspace: a live subscription blocks deletion
+ * (cancel first); a cancel-scheduled one gets a warning that deletion preserves its
+ * scheduled end and any accrued charges. A subscription belongs to the workspace, not to
+ * its content mode, so encrypted workspaces are guarded exactly like plaintext ones.
+ * No overview (loading, no billing capability, or none for this workspace) means no guard.
+ */
+export function deriveWorkspaceDeleteBillingGuard(
+  overview: WorkspaceDeleteBillingOverview | null | undefined,
+  now: number
+): WorkspaceDeleteBillingGuard | null {
+  if (
+    !overview ||
+    overview.effectivePlanTier === 'free' ||
+    (overview.entitlementSource === 'stripe_gift' && !overview.autoRenewAfterGift)
+  )
+    return null;
+  if (!overview.cancelAtPeriodEnd) return { kind: 'active-subscription' };
+  const entitlementEnd =
+    overview.giftEndsAt && overview.giftEndsAt > now
+      ? overview.giftEndsAt
+      : overview.currentPeriodEnd;
+  return {
+    kind: 'cancel-scheduled',
+    formattedPeriodEnd: entitlementEnd
+      ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(entitlementEnd))
+      : null,
+  };
+}
+
+export type AccountSettingsSurface = 'account' | 'workspace' | 'members';
 
 export interface AccountSettingsPureProps {
   surface?: AccountSettingsSurface;
@@ -135,7 +166,17 @@ export interface AccountSettingsPureProps {
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
+  /** Encrypted workspaces: draws the members from the verified ledger in place of the
+   * account list, which it receives for when the ledger cannot be read. */
+  encryptedMembersSlot?: (accountList: ReactNode) => ReactNode;
   workspaceOwnershipSlot?: ReactNode;
+  /**
+   * The encrypted workspace's security entry. It opens the workspace page inside
+   * the page column, so its heading and rows line up with the sections below.
+   */
+  workspaceSecuritySlot?: ReactNode;
+  /** An end-to-end encrypted workspace: leaving and deletion state their encryption consequences. */
+  encryptedWorkspace?: boolean;
   /** Account-only machine overview supplied by the runtime-aware container. */
   accountMachinesSlot?: ReactNode;
   accountBillingSlot?: ReactNode;
@@ -161,6 +202,7 @@ export interface AccountSettingsPureProps {
   onDeleteAccount: () => Promise<void>;
   onRenameOrganization?: (name: string) => Promise<void>;
   onOpenBilling?: () => void;
+  onOpenRecovery?: () => void;
   getInviteLink: (invitation: Invitation) => string;
   // Profile: user name + user/workspace avatar + OAuth bindings + password.
   onUpdateUserName?: (name: string) => Promise<void>;
@@ -177,6 +219,10 @@ export interface AccountSettingsPureProps {
   onSetupPassword?: () => Promise<void>;
   canGenerateCliApiKey?: boolean;
   cliApiKeys?: CliApiKeyRecord[];
+  /** Machine id → display name, to say which machine each token signs in. */
+  cliApiKeyMachineNames?: ReadonlyMap<string, string>;
+  /** The machine this page runs on, if a local runtime is reachable. */
+  currentMachineId?: string | null;
   isLoadingCliApiKeys?: boolean;
   isCreatingCliApiKey?: boolean;
   hasGeneratedCliApiKey?: boolean;
@@ -185,6 +231,9 @@ export interface AccountSettingsPureProps {
   onCopyGeneratedCliApiKey?: () => Promise<void> | void;
   onClearGeneratedCliApiKey?: () => void;
   onRevokeCliApiKey?: (keyId: string) => Promise<void> | void;
+  onOpenCliApiKeyMachine?: (machineId: string) => void;
+  machineCountsByOwnerId?: ReadonlyMap<string, number>;
+  onOpenMachinesForOwner?: (ownerUserId: string) => void;
 }
 
 export function AccountSettingsPure({
@@ -196,7 +245,10 @@ export function AccountSettingsPure({
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
+  encryptedMembersSlot,
   workspaceOwnershipSlot,
+  workspaceSecuritySlot,
+  encryptedWorkspace = false,
   accountMachinesSlot,
   accountBillingSlot,
   memberLimit = null,
@@ -216,6 +268,7 @@ export function AccountSettingsPure({
   onDeleteAccount,
   onRenameOrganization,
   onOpenBilling,
+  onOpenRecovery,
   getInviteLink,
   onUpdateUserName,
   onUploadAvatar,
@@ -229,6 +282,8 @@ export function AccountSettingsPure({
   onSetupPassword,
   canGenerateCliApiKey = false,
   cliApiKeys = [],
+  cliApiKeyMachineNames = EMPTY_MACHINE_NAMES,
+  currentMachineId = null,
   isLoadingCliApiKeys = false,
   isCreatingCliApiKey = false,
   hasGeneratedCliApiKey = false,
@@ -237,10 +292,15 @@ export function AccountSettingsPure({
   onCopyGeneratedCliApiKey,
   onClearGeneratedCliApiKey,
   onRevokeCliApiKey,
+  onOpenCliApiKeyMachine,
+  machineCountsByOwnerId,
+  onOpenMachinesForOwner,
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [deleteUserDialogOpen, setDeleteUserDialogOpen] = useState(false);
   const [userToDelete, setUserToDelete] = useState<string | null>(null);
@@ -265,6 +325,74 @@ export function AccountSettingsPure({
   const [cliApiKeyDialogOpen, setCliApiKeyDialogOpen] = useState(false);
   const [cliApiKeyNote, setCliApiKeyNote] = useState('');
   const [cliApiKeyToRevoke, setCliApiKeyToRevoke] = useState<CliApiKeyRecord | null>(null);
+  const describeApiKey = (apiKey: CliApiKeyRecord) =>
+    describeCliApiKey(apiKey, {
+      machineNamesById: cliApiKeyMachineNames,
+      currentMachineId,
+      language: i18n.language,
+      t,
+    });
+  const cliApiKeyToRevokeDisplay = cliApiKeyToRevoke ? describeApiKey(cliApiKeyToRevoke) : null;
+  const { listed: listedCliApiKeys, signIn: signInCliApiKeys } = partitionCliApiKeys(cliApiKeys);
+  const [signInCliApiKeysOpen, setSignInCliApiKeysOpen] = useState(false);
+  const renderCliApiKeyRow = (apiKey: CliApiKeyRecord) => {
+    const display = describeApiKey(apiKey);
+    const machineIds = apiKey.machineIds ?? [];
+    const linkedMachineId =
+      machineIds.length === 1 && cliApiKeyMachineNames.has(machineIds[0]!)
+        ? machineIds[0]!
+        : undefined;
+    return (
+      <CompactRow
+        key={apiKey.id}
+        label={display.title}
+        helper={
+          <span>
+            {[
+              apiKey.keyPreview,
+              linkedMachineId && onOpenCliApiKeyMachine ? (
+                <Button
+                  key="machine"
+                  type="button"
+                  variant="link"
+                  size="small"
+                  onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
+                >
+                  {cliApiKeyMachineNames.get(linkedMachineId)}
+                </Button>
+              ) : null,
+              display.sourceLabel,
+              display.lifetime,
+              display.createdAt,
+              display.lastUsed,
+            ]
+              .filter(Boolean)
+              .map((part, index) => (
+                <Fragment key={index}>
+                  {index > 0 ? ' · ' : null}
+                  {part}
+                </Fragment>
+              ))}
+          </span>
+        }
+      >
+        <span {...stylex.props(styles.tokenControls)}>
+          {display.isCurrentMachine ? (
+            <Badge>{t('settings.account.cliAuth.currentMachine')}</Badge>
+          ) : null}
+          <Button
+            variant="secondary"
+            size="small"
+            onClick={() => setCliApiKeyToRevoke(apiKey)}
+            disabled={revokingCliApiKeyId === apiKey.id}
+          >
+            {revokingCliApiKeyId === apiKey.id ? <Spinner size="small" /> : null}
+            {t('settings.account.cliAuth.revokeButton')}
+          </Button>
+        </span>
+      </CompactRow>
+    );
+  };
   const workspaceNameInputRef = useRef<HTMLInputElement>(null);
 
   // Profile: user display-name inline edit (mirrors the workspace name pattern).
@@ -484,70 +612,90 @@ export function AccountSettingsPure({
     }
   };
 
+  const securitySlot = surface === 'workspace' ? workspaceSecuritySlot : undefined;
+  const membersView = encryptedMembersSlot ?? ((accountList: ReactNode) => accountList);
+
   if (loading) {
     return (
-      <div {...stylex.props(styles.loading)}>
-        <Spinner size="large" />
-      </div>
+      <>
+        {securitySlot ? (
+          <div {...stylex.props(settingsSurface.container)}>{securitySlot}</div>
+        ) : null}
+        <div {...stylex.props(styles.loading)}>
+          <Spinner size="large" />
+        </div>
+      </>
     );
   }
 
   if (isMobile) {
     return (
-      <MobileAccountSettings
-        surface={surface}
-        currentUser={currentUser}
-        organization={organization}
-        role={role}
-        hasAdminPermission={hasAdminPermission}
-        members={members}
-        pendingInvitations={initialPendingInvitations}
-        workspaceJoinRequestsSlot={workspaceJoinRequestsSlot}
-        workspaceOwnershipSlot={workspaceOwnershipSlot}
-        memberLimit={memberLimit}
-        memberLimitReached={memberLimitReached}
-        billingUiAvailable={billingUiAvailable}
-        seatPreview={seatPreview}
-        onSignOut={onSignOut}
-        onInviteMember={onInviteMember}
-        onRemoveMember={onRemoveMember}
-        onUpdateRole={onUpdateRole}
-        onCopyInviteLink={onCopyInviteLink}
-        onCancelInvitation={onCancelInvitation}
-        onLeaveOrganization={onLeaveOrganization}
-        onDeleteOrganization={onDeleteOrganization}
-        deleteBillingGuard={deleteBillingGuard}
-        onDeleteAccount={onDeleteAccount}
-        onRenameOrganization={onRenameOrganization}
-        getInviteLink={getInviteLink}
-        onUpdateUserName={onUpdateUserName}
-        onUploadAvatar={onUploadAvatar}
-        linkedAccounts={linkedAccounts}
-        isLoadingLinkedAccounts={isLoadingLinkedAccounts}
-        onConnectAccount={onConnectAccount}
-        showLinkedAccounts={showLinkedAccounts}
-        hasPasswordCredential={hasPasswordCredential}
-        onChangePassword={onChangePassword}
-        onVerifyCurrentPassword={onVerifyCurrentPassword}
-        onSetupPassword={onSetupPassword}
-        canGenerateCliApiKey={canGenerateCliApiKey}
-        cliApiKeys={cliApiKeys}
-        isLoadingCliApiKeys={isLoadingCliApiKeys}
-        isCreatingCliApiKey={isCreatingCliApiKey}
-        hasGeneratedCliApiKey={hasGeneratedCliApiKey}
-        revokingCliApiKeyId={revokingCliApiKeyId}
-        onGenerateCliApiKey={onGenerateCliApiKey}
-        onCopyGeneratedCliApiKey={onCopyGeneratedCliApiKey}
-        onClearGeneratedCliApiKey={onClearGeneratedCliApiKey}
-        onRevokeCliApiKey={onRevokeCliApiKey}
-        accountMachinesSlot={accountMachinesSlot}
-        accountBillingSlot={accountBillingSlot}
-      />
+      <>
+        {securitySlot}
+        <MobileAccountSettings
+          surface={surface}
+          encryptedWorkspace={encryptedWorkspace}
+          currentUser={currentUser}
+          organization={organization}
+          role={role}
+          hasAdminPermission={hasAdminPermission}
+          members={members}
+          pendingInvitations={initialPendingInvitations}
+          workspaceJoinRequestsSlot={workspaceJoinRequestsSlot}
+          encryptedMembersSlot={encryptedMembersSlot}
+          workspaceOwnershipSlot={workspaceOwnershipSlot}
+          memberLimit={memberLimit}
+          memberLimitReached={memberLimitReached}
+          billingUiAvailable={billingUiAvailable}
+          seatPreview={seatPreview}
+          onSignOut={onSignOut}
+          onInviteMember={onInviteMember}
+          onRemoveMember={onRemoveMember}
+          onUpdateRole={onUpdateRole}
+          onCopyInviteLink={onCopyInviteLink}
+          onCancelInvitation={onCancelInvitation}
+          onLeaveOrganization={onLeaveOrganization}
+          onDeleteOrganization={onDeleteOrganization}
+          deleteBillingGuard={deleteBillingGuard}
+          onDeleteAccount={onDeleteAccount}
+          onRenameOrganization={onRenameOrganization}
+          onOpenRecovery={onOpenRecovery}
+          getInviteLink={getInviteLink}
+          onUpdateUserName={onUpdateUserName}
+          onUploadAvatar={onUploadAvatar}
+          linkedAccounts={linkedAccounts}
+          isLoadingLinkedAccounts={isLoadingLinkedAccounts}
+          onConnectAccount={onConnectAccount}
+          showLinkedAccounts={showLinkedAccounts}
+          hasPasswordCredential={hasPasswordCredential}
+          onChangePassword={onChangePassword}
+          onVerifyCurrentPassword={onVerifyCurrentPassword}
+          onSetupPassword={onSetupPassword}
+          canGenerateCliApiKey={canGenerateCliApiKey}
+          cliApiKeys={cliApiKeys}
+          cliApiKeyMachineNames={cliApiKeyMachineNames}
+          currentMachineId={currentMachineId}
+          isLoadingCliApiKeys={isLoadingCliApiKeys}
+          isCreatingCliApiKey={isCreatingCliApiKey}
+          hasGeneratedCliApiKey={hasGeneratedCliApiKey}
+          revokingCliApiKeyId={revokingCliApiKeyId}
+          onGenerateCliApiKey={onGenerateCliApiKey}
+          onCopyGeneratedCliApiKey={onCopyGeneratedCliApiKey}
+          onClearGeneratedCliApiKey={onClearGeneratedCliApiKey}
+          onRevokeCliApiKey={onRevokeCliApiKey}
+          onOpenCliApiKeyMachine={onOpenCliApiKeyMachine}
+          machineCountsByOwnerId={machineCountsByOwnerId}
+          onOpenMachinesForOwner={onOpenMachinesForOwner}
+          accountMachinesSlot={accountMachinesSlot}
+          accountBillingSlot={accountBillingSlot}
+        />
+      </>
     );
   }
 
   return (
     <div {...stylex.props(settingsSurface.container)}>
+      {securitySlot}
       {/* Profile: who the person is — email, display name, avatar, connected accounts. */}
       {surface === 'account' ? (
         <CompactSection title={t('settings.profile.title')}>
@@ -768,8 +916,11 @@ export function AccountSettingsPure({
               </AlertDialog.Title>
               <AlertDialog.Description>
                 {t('settings.account.cliAuth.revokeDialogDescription', {
-                  note: cliApiKeyToRevoke?.note ?? t('settings.account.cliAuth.recordNoteFallback'),
+                  note: cliApiKeyToRevokeDisplay?.title ?? '',
                 })}
+                {cliApiKeyToRevokeDisplay?.isCurrentMachine
+                  ? ` ${t('settings.account.cliAuth.revokeCurrentMachineWarning')}`
+                  : null}
               </AlertDialog.Description>
             </AlertDialog.Header>
             <AlertDialog.Footer>
@@ -800,82 +951,100 @@ export function AccountSettingsPure({
       ) : null}
 
       {/* Members: each a row answered by their role; the role menu also removes them. */}
-      {isWorkspaceSurface ? (
-        <CompactSection
-          title={t('workspace.members.title')}
-          actions={
-            hasAdminPermission && (
-              <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
-                {t('workspace.members.invite')}
-              </Button>
-            )
-          }
-        >
-          {members.map((member) => {
-            const isEditable =
-              hasAdminPermission && member.role !== 'owner' && member.userId !== currentUser?.id;
-            const name = member.user?.name || member.user?.email || '—';
-            const label =
-              member.userId === currentUser?.id
-                ? `${name} (${t('workspace.members.you', 'you')})`
-                : name;
+      {isMembersSurface
+        ? membersView(
+            <CompactSection
+              title={t('workspace.members.title')}
+              actions={
+                hasAdminPermission && (
+                  <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
+                    {t('workspace.members.invite')}
+                  </Button>
+                )
+              }
+            >
+              {members.map((member) => {
+                const isEditable =
+                  hasAdminPermission &&
+                  member.role !== 'owner' &&
+                  member.userId !== currentUser?.id;
+                const name = member.user?.name || member.user?.email || '—';
+                const label =
+                  member.userId === currentUser?.id
+                    ? `${name} (${t('workspace.members.you', 'you')})`
+                    : name;
 
-            return (
-              <CompactRow
-                key={member.id}
-                leading={<UserAvatar user={member.user} size="large" />}
-                label={label}
-                helper={member.user?.name ? member.user?.email : undefined}
-              >
-                {isEditable ? (
-                  <Menu.Root>
-                    <Menu.Trigger render={<Button variant="secondary" size="small" />}>
-                      {t(`organization.role.${member.role}`)}
-                      <ChevronDown {...stylex.props(styles.valueIcon)} />
-                    </Menu.Trigger>
-                    <Menu.Content align="end">
-                      {(['member', 'admin'] as const).map((nextRole) => (
-                        <Menu.Item
-                          key={nextRole}
-                          inset
-                          icon={
-                            member.role === nextRole ? (
-                              <Check {...stylex.props(styles.glyph)} />
-                            ) : undefined
-                          }
-                          onClick={() => {
-                            void onUpdateRole(member, nextRole);
-                          }}
-                        >
-                          {t(`organization.role.${nextRole}`)}
-                        </Menu.Item>
-                      ))}
-                      <Menu.Separator />
-                      <Menu.Item
-                        inset
-                        tone="destructive"
-                        onClick={() => {
-                          setUserToDelete(member.id);
-                          setDeleteUserDialogOpen(true);
-                        }}
+                return (
+                  <CompactRow
+                    key={member.id}
+                    leading={<UserAvatar user={member.user} size="large" />}
+                    label={label}
+                    helper={member.user?.name ? member.user?.email : undefined}
+                  >
+                    {!encryptedWorkspace &&
+                    onOpenMachinesForOwner &&
+                    (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                      <Button
+                        type="button"
+                        variant="link"
+                        size="small"
+                        onClick={() => onOpenMachinesForOwner(member.userId)}
                       >
-                        {t('workspace.members.removeFromWorkspace')}
-                      </Menu.Item>
-                    </Menu.Content>
-                  </Menu.Root>
-                ) : (
-                  <span {...stylex.props(styles.valueText, styles.valueQuiet)}>
-                    {t(`organization.role.${member.role}`)}
-                  </span>
-                )}
-              </CompactRow>
-            );
-          })}
-        </CompactSection>
-      ) : null}
+                        {t('workspace.members.machineCount', '{{count}} machines', {
+                          count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                        })}
+                      </Button>
+                    ) : null}
+                    {isEditable ? (
+                      <Menu.Root>
+                        <Menu.Trigger render={<Button variant="secondary" size="small" />}>
+                          {t(`organization.role.${member.role}`)}
+                          <ChevronDown {...stylex.props(styles.valueIcon)} />
+                        </Menu.Trigger>
+                        <Menu.Content align="end">
+                          {(['member', 'admin'] as const).map((nextRole) => (
+                            <Menu.Item
+                              key={nextRole}
+                              inset
+                              icon={
+                                member.role === nextRole ? (
+                                  <Check {...stylex.props(styles.glyph)} />
+                                ) : undefined
+                              }
+                              onClick={() => {
+                                void onUpdateRole(member, nextRole);
+                              }}
+                            >
+                              {t(`organization.role.${nextRole}`)}
+                            </Menu.Item>
+                          ))}
+                          <Menu.Separator />
+                          <Menu.Item
+                            inset
+                            tone="destructive"
+                            onClick={() => {
+                              setUserToDelete(member.id);
+                              setDeleteUserDialogOpen(true);
+                            }}
+                          >
+                            {t('workspace.members.removeFromWorkspace')}
+                          </Menu.Item>
+                        </Menu.Content>
+                      </Menu.Root>
+                    ) : (
+                      <span {...stylex.props(styles.valueText, styles.valueQuiet)}>
+                        {t(`organization.role.${member.role}`)}
+                      </span>
+                    )}
+                  </CompactRow>
+                );
+              })}
+            </CompactSection>
+          )
+        : null}
 
       {/* Pending invitations: each answered by its status; the menu copies or withdraws it. */}
-      {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+      {isMembersSurface && pendingInvitations.length > 0 ? (
         <CompactSection title={t('workspace.invitations.title')}>
           {pendingInvitations.map((invitation) => {
             const status = t(`workspace.invitations.${invitation.status.toLowerCase()}`);
@@ -926,7 +1095,7 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
-      {isWorkspaceSurface ? workspaceJoinRequestsSlot : null}
+      {isMembersSurface ? workspaceJoinRequestsSlot : null}
 
       {/* CLI tokens: each a row saying what it is and when it was used, answered by Revoke. */}
       {surface === 'account' && canGenerateCliApiKey ? (
@@ -955,44 +1124,81 @@ export function AccountSettingsPure({
               {t('settings.account.cliAuth.noRecords')}
             </p>
           ) : (
-            cliApiKeys.map((apiKey) => {
-              const createdAt = formatCliApiKeyTimestamp(apiKey.createdAt, i18n.language);
-              const lastRequest = formatCliApiKeyTimestamp(apiKey.lastRequest, i18n.language);
-              const sourceLabel =
-                apiKey.source === 'auto'
-                  ? t('settings.account.cliAuth.sourceAuto')
-                  : apiKey.source === 'manual'
-                    ? t('settings.account.cliAuth.sourceManual')
-                    : null;
-
-              return (
-                <CompactRow
-                  key={apiKey.id}
-                  label={apiKey.note || t('settings.account.cliAuth.recordNoteFallback')}
-                  helper={[
-                    apiKey.keyPreview,
-                    sourceLabel,
-                    createdAt,
-                    lastRequest
-                      ? t('settings.account.cliAuth.lastUsed', { at: lastRequest })
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
+            [
+              ...listedCliApiKeys.map(renderCliApiKeyRow),
+              signInCliApiKeys.length > 0 ? (
+                <Collapsible.Root
+                  key="sign-in-tokens"
+                  open={signInCliApiKeysOpen}
+                  onOpenChange={setSignInCliApiKeysOpen}
                 >
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    onClick={() => setCliApiKeyToRevoke(apiKey)}
-                    disabled={revokingCliApiKeyId === apiKey.id}
+                  <Collapsible.Trigger
+                    render={
+                      <button
+                        type="button"
+                        {...stylex.props(
+                          settingsSurface.row,
+                          settingsSurface.pressableLine,
+                          settingsSurface.linkRow
+                        )}
+                      />
+                    }
                   >
-                    {revokingCliApiKeyId === apiKey.id ? <Spinner size="small" /> : null}
-                    {t('settings.account.cliAuth.revokeButton')}
-                  </Button>
-                </CompactRow>
-              );
-            })
+                    <span {...stylex.props(settingsSurface.rowText)}>
+                      <span {...stylex.props(styles.block, settingsSurface.rowLabel)}>
+                        {t('settings.account.cliAuth.signInGroup')}
+                      </span>
+                      <span {...stylex.props(styles.block, settingsSurface.rowHelper)}>
+                        {t('settings.account.cliAuth.signInGroupHelper', {
+                          count: signInCliApiKeys.length,
+                        })}
+                      </span>
+                    </span>
+                    <span {...stylex.props(settingsSurface.rowControl, settingsSurface.linkEnd)}>
+                      {signInCliApiKeys.some(
+                        (apiKey) => describeApiKey(apiKey).isCurrentMachine
+                      ) ? (
+                        <Badge>{t('settings.account.cliAuth.currentMachine')}</Badge>
+                      ) : null}
+                      <ChevronDown
+                        aria-hidden="true"
+                        {...stylex.props(
+                          settingsSurface.linkMark,
+                          styles.chevron,
+                          signInCliApiKeysOpen && styles.chevronOpen
+                        )}
+                      />
+                    </span>
+                  </Collapsible.Trigger>
+                  <Collapsible.Panel>
+                    {signInCliApiKeys.map((apiKey) => (
+                      <div
+                        key={apiKey.id}
+                        {...stylex.props(settingsSurface.line, settingsSurface.lineRuled)}
+                      >
+                        {renderCliApiKeyRow(apiKey)}
+                      </div>
+                    ))}
+                  </Collapsible.Panel>
+                </Collapsible.Root>
+              ) : null,
+            ]
           )}
+        </CompactSection>
+      ) : null}
+
+      {surface === 'account' && onOpenRecovery ? (
+        <CompactSection title={t('e2ee.security.title')}>
+          <CompactRow label={t('e2ee.recovery.manage')} helper={t('e2ee.recovery.explanation')}>
+            <Button
+              variant="secondary"
+              size="small"
+              data-testid="e2ee-account-recovery"
+              onClick={onOpenRecovery}
+            >
+              {t('e2ee.recovery.passkeyManage')}
+            </Button>
+          </CompactRow>
         </CompactSection>
       ) : null}
 
@@ -1030,6 +1236,14 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
+      {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+        <CompactSection title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}>
+          {workspaceSubpages.map((tabId) => (
+            <SettingsSubpageRow key={tabId} tabId={tabId} />
+          ))}
+        </CompactSection>
+      ) : null}
+
       {/* Danger Zone */}
       {isWorkspaceSurface ? (
         <CompactSection title={t('workspace.danger.title')} tone="danger">
@@ -1037,22 +1251,32 @@ export function AccountSettingsPure({
           {role !== 'owner' && (
             <CompactRow
               label={t('workspace.danger.leaveWorkspace.title')}
-              helper={t('workspace.danger.leaveWorkspace.description')}
+              helper={t(
+                encryptedWorkspace
+                  ? 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+                  : 'workspace.danger.leaveWorkspace.description'
+              )}
             >
-              <Button
-                variant="secondary"
-                size="small"
-                tone="destructive"
-                onClick={() => setLeaveDialogOpen(true)}
-              >
-                {t('workspace.danger.leaveWorkspace.button')}
-              </Button>
+              {encryptedWorkspace ? null : (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  tone="destructive"
+                  onClick={() => setLeaveDialogOpen(true)}
+                >
+                  {t('workspace.danger.leaveWorkspace.button')}
+                </Button>
+              )}
             </CompactRow>
           )}
           {role === 'owner' && (
             <CompactRow
               label={t('workspace.danger.deleteWorkspace.title')}
-              helper={t('workspace.danger.deleteWorkspace.description')}
+              helper={t(
+                encryptedWorkspace
+                  ? 'workspace.danger.deleteWorkspace.encryptedDescription'
+                  : 'workspace.danger.deleteWorkspace.description'
+              )}
             >
               <Button
                 variant="secondary"
@@ -1209,6 +1433,16 @@ export function AccountSettingsPure({
             </Dialog.Description>
           </Dialog.Header>
           <div {...stylex.props(styles.dialogForm)}>
+            {encryptedWorkspace ? (
+              <Alert.Root tone="danger" data-testid="e2ee-delete-consequences">
+                <Alert.Description>
+                  {t('workspace.danger.deleteWorkspace.encryptedLoss')}
+                </Alert.Description>
+                <Alert.Description>
+                  {t('workspace.danger.deleteWorkspace.encryptedDownloaded')}
+                </Alert.Description>
+              </Alert.Root>
+            ) : null}
             {billingUiAvailable && deleteBillingGuard?.kind === 'cancel-scheduled' ? (
               <Alert.Root tone="warning">
                 <Alert.Description>
@@ -1227,6 +1461,9 @@ export function AccountSettingsPure({
               <Input
                 id="confirmText"
                 value={deleteConfirmText}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
                 placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
               />

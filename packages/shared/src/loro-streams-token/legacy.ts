@@ -1,9 +1,9 @@
 import { Cause, Effect, Exit, Fiber, Layer, ManagedRuntime } from 'effect';
 import {
   LoroStreamsTokenError,
-  LoroStreamsTokenAuthError,
   LoroStreamsTokenWebLive,
   type FetchLike,
+  type MinimalStorage,
   type LoroStreamsTokenProviderEvent,
 } from '../loro-streams-auth';
 import { LoroStreamsTokens, LoroStreamsTokensLive, type LoroStreamsTokenProvider } from './service';
@@ -42,6 +42,8 @@ type OwnedLegacyOptions = {
     | undefined
     | ((signal?: AbortSignal) => Promise<string | null | undefined> | string | null | undefined);
   fetchImpl?: FetchLike;
+  /** Token cache; defaults to `localStorage`. */
+  storage?: MinimalStorage;
   refreshSkewMs?: number;
   requestTimeoutMs?: number;
   cleanupTimeoutMs?: number;
@@ -75,6 +77,7 @@ export function createLoroStreamsTokenProviderLegacy(
                 typeof owned.authToken === 'function' ? owned.authToken(signal) : owned.authToken
               ),
             fetchImpl: owned.fetchImpl,
+            storage: owned.storage,
             cleanupTimeoutMs: owned.cleanupTimeoutMs,
           })
         )
@@ -114,7 +117,9 @@ export function createLoroStreamsTokenProviderLegacy(
     invalidate: (reason: 'manual' | 'unauthorized' = 'manual'): void => {
       // The imperative caller retains its old synchronous signature. A failed
       // invalidation stays observable through the retained provider/close receipt.
-      if (closing) throw new Error('Loro Streams token provider closed');
+      // Close already fenced publication. Teardown retries may invalidate the
+      // same retained owner again; cleanup/close receipts still report failure.
+      if (closing) return;
       const fiber = borrowed
         ? borrowed.executor.runFork(borrowed.provider.invalidate(reason))
         : runtime
@@ -134,19 +139,7 @@ export function createLoroStreamsTokenProviderLegacy(
       return (context?: { reason: string; previousToken?: string }, signal?: AbortSignal) =>
         run((tokens) => {
           auth ??= tokens.createAuthCallback();
-          // Undefined belongs only to the old transport protocol. Preserve every
-          // non-auth reason, including mixed auth/interruption/release Causes.
-          return auth(context).pipe(
-            Effect.catchCause((cause) =>
-              cause.reasons.length > 0 &&
-              cause.reasons.every(
-                (reason) =>
-                  Cause.isFailReason(reason) && reason.error instanceof LoroStreamsTokenAuthError
-              )
-                ? Effect.succeed(undefined)
-                : Effect.failCause(cause)
-            )
-          );
+          return auth(context);
         }, signal);
     },
     close: () => {

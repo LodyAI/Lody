@@ -8,6 +8,7 @@ import {
   type SessionMeta,
   type SessionPlanEntry,
   type SessionQueuePromotionRecord,
+  type SessionGoalMessage,
   type SessionSteerOperationRecord,
 } from '@lody/shared';
 import { resolveSessionHistoryStatus } from '@lody/shared';
@@ -29,6 +30,13 @@ import {
 } from '@lody/shared/session-data';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { SessionAgentWrites } from '@/lib/loro/session-agent-writes';
+import {
+  readDispatchHistory,
+  readDispatchSelection,
+  type SessionDispatchEntry,
+  type SessionDispatchSelection,
+  type SessionDispatchSelector,
+} from './session-dispatch-history';
 import type {
   QueuePromotionInput,
   QueuePromotionResult,
@@ -45,9 +53,45 @@ import type {
  */
 export type RoostSessionBackendServices = {
   readonly sessionData: RoostSessionData;
+  readonly readHistoryInspection?: SessionBackend['readHistoryInspection'];
+  readonly readHistoryCatchup?: SessionBackend['readHistoryCatchup'];
+  readonly readHistoryReplay?: SessionBackend['readHistoryReplay'];
+  readonly readHistoryTranscript?: SessionBackend['readHistoryTranscript'];
+  readonly readHistoryEntry?: SessionBackend['readHistoryEntry'];
+  readonly readLatestGoal?: () => Promise<SessionGoalMessage | null>;
+  readonly foldHistory?: <T>(
+    create: () => T,
+    visit: (state: T, entry: SessionHistoryInput) => void
+  ) => Promise<T>;
+  readonly readHistoryQuery?: (options?: {
+    from?: number;
+    to?: number;
+    transcriptVisibility?: boolean;
+  }) => Promise<readonly import('@lody/shared/session-data').HistoryQueryRow[]>;
+  readonly readHistorySelection?: (
+    select: (
+      rows: readonly import('@lody/shared/session-data').HistoryQueryRow[]
+    ) => readonly number[],
+    options?: { transcriptVisibility?: boolean }
+  ) => Promise<SessionHistoryInput[]>;
+  readonly readLatestUserId?: () => Promise<string | undefined>;
   readonly agentWrites: SessionAgentWrites;
+  readonly adoptPermissionOutcome?: SessionBackend['adoptPermissionOutcome'];
+  readonly readPermissionResponses?: SessionBackend['readPermissionResponses'];
   readonly setPlan: (entries: readonly SessionPlanEntry[]) => Promise<void>;
+  readonly readDispatchHistory?: (
+    includeTurnIds: readonly string[]
+  ) => Promise<SessionDispatchEntry[]>;
+  readonly readDispatchSelection?: (
+    includeTurnIds: readonly string[],
+    select: SessionDispatchSelector
+  ) => Promise<SessionDispatchSelection>;
   readonly initialize?: (options: { readonly skipAutoRead: boolean }) => Promise<void>;
+  /**
+   * True for non-owner read replicas: opening the session never arms auto-read
+   * seen-marking writes or pins an observation listener for auto-read.
+   */
+  readonly disableAutoRead?: boolean;
   readonly flushLocalWrites?: () => Promise<void>;
   /**
    * Confirms local history durability and any backend-owned synchronization
@@ -89,13 +133,91 @@ export class RoostSessionBackend implements SessionBackend {
     return this.services.sessionData.history;
   }
 
+  get readHistoryInspection() {
+    return this.services.readHistoryInspection;
+  }
+
+  get readHistoryCatchup() {
+    return this.services.readHistoryCatchup;
+  }
+
+  get readHistoryReplay() {
+    return this.services.readHistoryReplay;
+  }
+
+  get readHistoryTranscript() {
+    return this.services.readHistoryTranscript;
+  }
+
+  get readHistoryEntry() {
+    return this.services.readHistoryEntry;
+  }
+
+  async foldHistory<T>(
+    create: () => T,
+    visit: (state: T, entry: SessionHistoryInput) => void
+  ): Promise<T> {
+    if (!this.services.foldHistory) throw new Error('History traversal is unavailable');
+    return this.services.foldHistory(create, visit);
+  }
+
+  async readHistoryQuery(options?: { from?: number; to?: number; transcriptVisibility?: boolean }) {
+    if (!this.services.readHistoryQuery)
+      throw new Error('Selective history queries are unavailable');
+    return this.services.readHistoryQuery(options);
+  }
+
+  async readHistorySelection(
+    select: (
+      rows: readonly import('@lody/shared/session-data').HistoryQueryRow[]
+    ) => readonly number[],
+    options?: { transcriptVisibility?: boolean }
+  ) {
+    if (!this.services.readHistorySelection)
+      throw new Error('Selective history queries are unavailable');
+    return this.services.readHistorySelection(select, options);
+  }
+
+  readonly readLatestGoal = async (): Promise<SessionGoalMessage | null> => {
+    if (this.services.readLatestGoal) return this.services.readLatestGoal();
+    const history = await this.readHistorySelection((rows) => {
+      for (let index = rows.length - 1; index >= 0; index--)
+        if (
+          rows[index]?.items?.some(
+            (item) =>
+              item.type === 'goal' &&
+              typeof item.threadId === 'string' &&
+              typeof item.objective === 'string' &&
+              typeof item.status === 'string'
+          )
+        )
+          return [index];
+      return [];
+    });
+    for (let index = (history[0]?.items?.length ?? 0) - 1; index >= 0; index--) {
+      const item = history[0]?.items?.[index];
+      if (
+        item?.type === 'goal' &&
+        typeof item.threadId === 'string' &&
+        typeof item.objective === 'string' &&
+        typeof item.status === 'string'
+      )
+        return item;
+    }
+    return null;
+  };
+
+  get readLatestUserId() {
+    return this.services.readLatestUserId;
+  }
+
   get inputAcceptance() {
     return this.services.sessionData.inputAcceptance;
   }
 
   async initialize(options: { skipAutoRead: boolean }): Promise<void> {
     await this.services.initialize?.(options);
-    if (options.skipAutoRead) return;
+    if (options.skipAutoRead || this.services.disableAutoRead) return;
 
     const markLatestPendingUserAsSeen = async (): Promise<void> => {
       if (this.autoReadInFlight) return this.autoReadInFlight;
@@ -119,6 +241,8 @@ export class RoostSessionBackend implements SessionBackend {
     const observation = this.history.observe(() => {
       void markLatestPendingUserAsSeen().catch(() => {});
     });
+    void observation.initial.catch(() => {});
+    void observation.initialPage?.catch(() => {});
     this.autoReadUnsubscribe = observation.unsubscribe;
     await markLatestPendingUserAsSeen();
   }
@@ -127,8 +251,31 @@ export class RoostSessionBackend implements SessionBackend {
     const entries = await this.history.readAll();
     return entries.map((entry) => ({
       ...entry,
-      inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+      inputConfig: (() => {
+        try {
+          return normalizeSessionTurnInputConfig(entry.inputConfig);
+        } catch {
+          return undefined;
+        }
+      })(),
     })) as SessionHistoryInput[];
+  }
+
+  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]> {
+    return (
+      this.services.readDispatchHistory?.(includeTurnIds) ??
+      readDispatchHistory(this.history, includeTurnIds)
+    );
+  }
+
+  readDispatchSelection(
+    includeTurnIds: readonly string[],
+    select: SessionDispatchSelector
+  ): Promise<SessionDispatchSelection> {
+    return (
+      this.services.readDispatchSelection?.(includeTurnIds, select) ??
+      readDispatchSelection(this.history, includeTurnIds, select)
+    );
   }
 
   async captureForkSnapshot(): Promise<SessionBackendForkSnapshot> {
@@ -192,6 +339,8 @@ export class RoostSessionBackend implements SessionBackend {
 
   subscribeHistory(listener: () => void): () => void {
     const observation = this.history.observe(() => listener());
+    void observation.initial.catch(() => {});
+    void observation.initialPage?.catch(() => {});
     return observation.unsubscribe;
   }
 
@@ -210,6 +359,12 @@ export class RoostSessionBackend implements SessionBackend {
     return Promise.resolve(this.sessionDoc.applyAcpRuntimeConfigPatch(basedOnUserTurnId, patch));
   }
 
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    return Promise.resolve(this.sessionDoc.applyAcpRuntimeConfigPatchToCurrentSnapshot(patch));
+  }
+
   replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult> {
     return this.services.sessionData.commands.replaceEditableTail(input);
   }
@@ -224,6 +379,25 @@ export class RoostSessionBackend implements SessionBackend {
     options?: { readonly turnId?: string }
   ): Promise<boolean> {
     return this.services.sessionData.commands.respondPermission(requestId, outcome, options);
+  }
+
+  readPermissionResponses(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<PermissionOutcome[]> {
+    return this.services.readPermissionResponses
+      ? this.services.readPermissionResponses(requestId, options)
+      : Promise.resolve([]);
+  }
+
+  adoptPermissionOutcome(
+    requestId: string,
+    outcome: PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean> {
+    return this.services.adoptPermissionOutcome
+      ? this.services.adoptPermissionOutcome(requestId, outcome, options)
+      : Promise.resolve(false);
   }
 
   applyAgentBatch(input: SessionAgentBatchInput): Promise<void> {
@@ -380,13 +554,16 @@ export class RoostSessionBackend implements SessionBackend {
     await this.sessionDoc.flushLocalWrites();
   }
 
-  /** The local Node owner currently has no remote Roost transport. */
   async waitUntilSynced(options?: { timeoutMs?: number }): Promise<boolean> {
-    const [historySynced, controlSynced] = await Promise.all([
-      this.services.waitUntilSynced?.(options) ?? Promise.resolve(true),
-      this.sessionDoc.waitUntilSynced(options),
-    ]);
-    return historySynced && controlSynced;
+    await this.services.flushLocalWrites?.();
+    if (this.services.waitUntilSynced) {
+      const [historySynced, controlSynced] = await Promise.all([
+        this.services.waitUntilSynced(options),
+        this.sessionDoc.waitUntilSynced({ ...options, skipRoostHistory: true }),
+      ]);
+      return historySynced && controlSynced;
+    }
+    return await this.sessionDoc.waitUntilSynced(options);
   }
 
   async dispose(): Promise<void> {

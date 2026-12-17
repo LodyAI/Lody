@@ -14,6 +14,7 @@ export type AcceptInvitationPageState =
   | 'verification_required'
   | 'idle'
   | 'success'
+  | 'billing_blocked'
   | 'error';
 
 export interface AcceptInvitationPageProps {
@@ -30,6 +31,8 @@ export interface AcceptInvitationPageProps {
   onSwitchAccount?: () => void;
   onVerifyEmail?: () => void;
   onAccept?: () => void;
+  onOpenWorkspace?: () => void;
+  onRetry?: () => void;
   onBackHome?: () => void;
 }
 
@@ -59,6 +62,8 @@ export function AcceptInvitationPage({
   onSwitchAccount,
   onVerifyEmail,
   onAccept,
+  onOpenWorkspace,
+  onRetry,
   onBackHome,
 }: AcceptInvitationPageProps) {
   const { t } = useTranslation();
@@ -98,18 +103,34 @@ export function AcceptInvitationPage({
     );
   }
 
-  if (state === 'error') {
+  if (state === 'error' || state === 'billing_blocked') {
     return (
       <SecondaryPage
         state="blocked"
         from={avatar}
         markLabel={markLabel}
-        title={t('invite.error.title', 'Invitation unavailable')}
+        title={
+          state === 'billing_blocked'
+            ? t('invite.billing.title')
+            : t('invite.error.title', 'Invitation unavailable')
+        }
         description={errorMessage || t('invite.error.notFound', 'Invitation not found or expired.')}
         actions={
-          <Button size="large" variant="secondary" onClick={onBackHome}>
-            {t('invite.error.backButton', 'Back to home')}
-          </Button>
+          <>
+            {state === 'billing_blocked' && (
+              <Button size="large" onClick={onAccept}>
+                {t('invite.billing.retry')}
+              </Button>
+            )}
+            {state === 'error' && onRetry && (
+              <Button size="large" onClick={onRetry}>
+                {t('common.retry', 'Retry')}
+              </Button>
+            )}
+            <Button size="large" variant="secondary" onClick={onBackHome}>
+              {t('invite.error.backButton', 'Back to home')}
+            </Button>
+          </>
         }
       />
     );
@@ -129,6 +150,13 @@ export function AcceptInvitationPage({
             defaults="Welcome to <strong>{{workspace}}</strong> — taking you there now…"
             components={{ strong: <span {...stylex.props(styles.emphasis)} /> }}
           />
+        }
+        actions={
+          onOpenWorkspace ? (
+            <Button size="large" onClick={onOpenWorkspace}>
+              {t('invite.success.openWorkspace', 'Open workspace')}
+            </Button>
+          ) : undefined
         }
       />
     );

@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 
+import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
+
 import { act, type ComponentProps } from 'react';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
@@ -9,6 +14,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   PROVIDER_SETUP_PROTOCOL_VERSION,
   getAcpCapabilityCacheKey,
+  getMachineRoomId,
   machineFlockKeys,
   serializeMachineFlockKey,
   serializeCustomAcpLaunchSpec,
@@ -16,33 +22,45 @@ import {
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
-  type MachineFlockScanRow,
+  type AgentConfigControlOperation,
+  type MachineFlockRow,
   type WorkspaceId,
 } from '@lody/shared';
 import {
   cmdCreateProviderSetupAtom,
   cmdCreateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   getAllProviderSetupsAtom,
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
+import { userAtom } from '../src/atoms';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { getLodyMachinePresenceKey, type LodyPresenceInstanceId } from '@lody/shared';
 import {
   AgentConfigDialog,
+  buildCreateFormFromLinkTarget,
   type AgentConfigDialogMode,
   type AgentConfigSubmitPayload,
+  listAddableProviders,
 } from '../src/components/settings/agent-config-dialog';
-import * as machineAuthenticationHook from '../src/hooks/use-machine-acp-authentication';
+import i18next from 'i18next';
 import { initI18n } from '../src/i18n';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
+import { MachineAgentStore } from '../../../apps/cli/src/lib/machine-agent-store';
 
 const machineId = 'machine-test' as MachineId;
 const claudeConfigId = 'claude-config' as AgentConfigId;
 const kimiConfigId = 'kimi-config' as AgentConfigId;
 type RefreshCapabilities = ComponentProps<typeof AgentConfigDialog>['onRefreshCapabilities'];
 
-/** Omits `protocolCapabilities` by default, so the machine reads as legacy. */
+/** Owns its Agents; every other capability is absent unless named. */
 const createMachine = (
   name: string,
   protocolCapabilities?: MachineViewMeta['protocolCapabilities']
@@ -53,7 +71,7 @@ const createMachine = (
   os: 'macOS',
   sessions: [],
   raceLimits: {},
-  ...(protocolCapabilities ? { protocolCapabilities } : {}),
+  protocolCapabilities: { machineAgentConfig: 1, ...protocolCapabilities },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(claudeConfigId)]: {
       cliType: 'builtin',
@@ -146,6 +164,16 @@ const getOptionByText = (text: string): HTMLButtonElement => {
   return option;
 };
 
+const getTitleModelOptionByText = (text: string): HTMLElement => {
+  const option = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+    (element) => element.textContent?.includes(text)
+  );
+  if (!option) {
+    throw new Error(`Expected title model option containing text "${text}"`);
+  }
+  return option;
+};
+
 const setNativeTextAreaValue = (element: HTMLTextAreaElement, value: string): void => {
   const valueSetter = Object.getOwnPropertyDescriptor(
     window.HTMLTextAreaElement.prototype,
@@ -164,6 +192,22 @@ const setNativeInputValue = (element: HTMLInputElement, value: string): void => 
   element.dispatchEvent(new Event('input', { bubbles: true }));
 };
 
+const agentDirectories: string[] = [];
+const createAgentStore = () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
+  agentDirectories.push(directory);
+  return new MachineAgentStore({ file: join(directory, 'agents.json'), machineId, now: () => 1 });
+};
+/** What the machine does once the new Agent's runtime answered. */
+const finishSetup = (
+  agents: MachineAgentStore,
+  setup: { id: AgentConfigId; config: AgentConfigMeta }
+) => {
+  agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
+  agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
+  agents.flock.commit();
+};
+
 describe('AgentConfigDialog', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -171,7 +215,16 @@ describe('AgentConfigDialog', () => {
 
   beforeEach(async () => {
     store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+    );
     await initI18n('en');
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
@@ -201,14 +254,22 @@ describe('AgentConfigDialog', () => {
     container?.remove();
     container = undefined;
     document.body.innerHTML = '';
+    for (const directory of agentDirectories.splice(0))
+      rmSync(directory, { recursive: true, force: true });
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
   const renderDialog = async (
     mode: AgentConfigDialogMode,
     machine: MachineViewMeta,
-    onSubmit = vi.fn(async () => {}),
-    onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const })),
+    onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit'] = vi.fn(async () => undefined),
+    binary:
+      | ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']
+      | Pick<
+          ComponentProps<typeof AgentConfigDialog>,
+          'onCheckBinaryStatus' | 'onInstallBinary'
+        > = vi.fn(async () => ({ status: 'installed' as const })),
     onRefreshCapabilities: RefreshCapabilities = async (args) => ({
       type: 'machine/acp-capabilities-refresh_response' as const,
       machineId: args.machineId,
@@ -219,7 +280,8 @@ describe('AgentConfigDialog', () => {
     }),
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
-    onOpenChange = vi.fn()
+    onOpenChange = vi.fn(),
+    existingConfigs?: AgentConfigMeta[]
   ) => {
     await act(async () => {
       root?.render(
@@ -230,9 +292,10 @@ describe('AgentConfigDialog', () => {
               onOpenChange={onOpenChange}
               mode={mode}
               machine={machine}
+              existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
-              onCheckBinaryStatus={onCheckBinaryStatus}
+              {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
               onManagedRuntimeSelected={onManagedRuntimeSelected}
               onScanPiExtensions={onScanPiExtensions}
             />
@@ -241,6 +304,270 @@ describe('AgentConfigDialog', () => {
       );
     });
   };
+
+  const owned = { machineAgentConfig: 1 } as MachineViewMeta['protocolCapabilities'];
+  it.each([
+    ['e2ee', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['e2ee', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['e2ee', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+    ['plaintext', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['plaintext', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['plaintext', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+  ] as const)(
+    'explains in a workspace (%s) why %s cannot be managed before any write or probe',
+    async (contentMode, _name, accountId, protocolCapabilities, reason) => {
+      store.set(userAtom, { id: accountId } as never);
+      store.set(workspaceContentModeAtom, {
+        accountId: 'fixture-owner',
+        workspaceSlug: 'encrypted-fixture',
+        workspaceId: 'encrypted-fixture',
+        descriptor: { contentMode, contentModeVersion: 1 },
+      } as never);
+      store.set(runtimeAtom, {
+        contentMode,
+        protectedRpcAvailable: contentMode === 'e2ee',
+        accountId: 'fixture-owner',
+        workspaceId: 'encrypted-fixture',
+        workspaceSlug: 'encrypted-fixture',
+      } as unknown as WorkspaceRuntime);
+      store.set(localProbeResultAtom, { ok: true, machineId: 'fixture-local' });
+      const effects: string[] = [];
+      await renderDialog(
+        {
+          kind: 'create',
+          initialForm: {
+            name: 'Synthetic agent',
+            cliType: 'custom',
+            agentType: 'custom',
+            customCommandLine: 'fixture-agent --acp',
+          },
+        },
+        { ...createMachine('Remote fixture'), protocolCapabilities, ownerUserId: 'fixture-owner' },
+        async () => {
+          effects.push('write');
+        },
+        async () => {
+          effects.push('binary probe');
+          return { status: 'installed' as const };
+        },
+        async () => {
+          effects.push('capability probe');
+          throw new Error('unexpected probe');
+        }
+      );
+      expect(document.body.textContent).toContain(reason);
+      expect(document.querySelector('#custom-acp-command')).toBeNull();
+      expect(
+        Array.from(document.querySelectorAll('button')).some(
+          (button) => button.textContent?.trim() === 'Create'
+        )
+      ).toBe(false);
+      expect(effects).toEqual([]);
+    }
+  );
+
+  it('keeps the encrypted same-machine provider form usable through its existing local callbacks', async () => {
+    store.set(workspaceContentModeAtom, {
+      accountId: 'fixture-owner',
+      workspaceSlug: 'encrypted-fixture',
+      workspaceId: 'encrypted-fixture',
+      descriptor: { contentMode: 'e2ee', contentModeVersion: 1 },
+    } as never);
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    const saved: AgentConfigSubmitPayload[] = [];
+    const transitions: boolean[] = [];
+    await renderDialog(
+      { kind: 'edit', config: createBuiltinConfig() },
+      { ...createTitleConfigMachine(), protocolCapabilities: owned },
+      async (payload) => {
+        saved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (open: boolean) => {
+        transitions.push(open);
+      }
+    );
+    await act(async () => {
+      getPrimaryAction('Save').click();
+    });
+    expect(saved.map((payload) => payload.id)).toEqual([kimiConfigId]);
+    expect(transitions).toEqual([false]);
+    expect(document.body.textContent).not.toContain('Encrypted workspaces do not yet support');
+  });
+
+  describe('an Agent stored on its machine', () => {
+    const customConfig: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Stored agent',
+      description: undefined,
+      cliType: 'custom',
+      agentType: 'custom-stored',
+      customAcp: { command: 'fixture-agent' },
+      env: { SERVICE_BASE_URL: 'https://example.com' },
+    };
+    const buttonNamed = (label: string) =>
+      Array.from(document.querySelectorAll('button')).find(
+        (button) => button.getAttribute('aria-label') === label
+      );
+    const testedMachine = (): MachineViewMeta => {
+      const machine = createMachine('Stored');
+      const key = getAcpCapabilityCacheKey(claudeConfigId);
+      return {
+        ...machine,
+        acpCapabilities: {
+          [key]: {
+            ...machine.acpCapabilities![key]!,
+            cliType: 'custom',
+            agentType: 'custom-stored',
+            sourceVersion: 'custom:',
+          },
+        },
+      };
+    };
+
+    it.each(['unfinished', 'finished'] as const)(
+      'saves a correction made after testing a new builtin whose setup is %s',
+      async (progress) => {
+        const agents = createAgentStore();
+        const workspaceId = 'workspace-owned' as WorkspaceId;
+        store.set(runtimeAtom, {
+          contentMode: 'e2ee',
+          workspaceId,
+          workspaceSlug: 'workspace-owned',
+          requestMachineAgentConfig: async (
+            _machineId: MachineId,
+            operation: AgentConfigControlOperation
+          ) => agents.control(structuredClone(operation)),
+          getMachineAcpBinaryProgress: () => null,
+          subscribeMachineAcpBinaryProgress: () => () => {},
+        } as unknown as WorkspaceRuntime);
+        store.set(currentWorkspaceIdAtom, workspaceId);
+        store.set(currentWorkspaceSlugAtom, 'workspace-owned');
+        const closed: boolean[] = [];
+        await renderDialog(
+          {
+            kind: 'create',
+            initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
+          },
+          createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
+          ({ backgroundSetup, edit, ...config }) =>
+            store.set(cmdSubmitAgentConfigAtom, {
+              config: { ...config, machineId } as AgentConfigMeta,
+              isNew: true,
+              setup: backgroundSetup,
+              edit,
+            }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (open: boolean) => closed.push(open)
+        );
+        const rename = async (name: string) =>
+          act(async () => {
+            setNativeInputValue(
+              document.querySelector<HTMLInputElement>('#agent-config-name')!,
+              name
+            );
+          });
+        await act(async () => buttonNamed('Test agent capabilities')!.click());
+        const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
+        const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
+        expect(setup.config.name).toBe('First name');
+        if (progress === 'finished') finishSetup(agents, setup);
+        await rename('Second name');
+        await rename('Corrected name');
+        await act(async () => getPrimaryAction('Create').click());
+        expect(closed).toEqual([false]);
+        const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
+        const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
+        expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
+        expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
+        expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
+          progress === 'finished' ? ['Corrected name'] : []
+        );
+      }
+    );
+
+    it('keeps stored values it cannot show until the owner removes them', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        {
+          kind: 'edit',
+          config: customConfig,
+          edit: { revision: 3, keepEnv: ['API_KEY', 'OLD_TOKEN'] },
+        },
+        testedMachine(),
+        async (payload) => {
+          saved.push(payload);
+        }
+      );
+      const section = Array.from(document.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Environment variables')
+      )!;
+      expect(section.textContent).toContain('3');
+      await act(async () => section.click());
+      expect(document.body.textContent).toContain('API_KEY');
+      await act(async () => buttonNamed('Remove OLD_TOKEN')!.click());
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        env: { SERVICE_BASE_URL: 'https://example.com' },
+        edit: { revision: 3, keepEnv: ['API_KEY'] },
+      });
+    });
+
+    it('continues from the revision its own earlier save produced', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        { kind: 'edit', config: customConfig, edit: { revision: 3, keepEnv: [] } },
+        testedMachine(),
+        async (payload) => {
+          saved.push(payload);
+          return 4;
+        }
+      );
+      await act(async () => buttonNamed('Ready')!.click());
+      const name = Array.from(document.querySelectorAll('input')).find(
+        (input) => input.value === 'Stored agent'
+      )!;
+      await act(async () => setNativeInputValue(name, 'Renamed'));
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved.map((payload) => [payload.name, payload.edit?.revision])).toEqual([
+        ['Stored agent', 3],
+        ['Renamed', 4],
+      ]);
+    });
+
+    it('accepts a stored DeepSeek key without asking for it again', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        {
+          kind: 'edit',
+          config: {
+            ...customConfig,
+            cliType: 'builtin',
+            agentType: 'deepseek',
+            customAcp: undefined,
+            env: { DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+          },
+          edit: { revision: 1, keepEnv: ['DEEPSEEK_API_KEY'] },
+        },
+        createMachine('Stored'),
+        async (payload) => {
+          saved.push(payload);
+        }
+      );
+      expect(document.querySelector<HTMLInputElement>('#deepseek-api-key')?.value).toBe('');
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved[0]?.edit?.keepEnv).toEqual(['DEEPSEEK_API_KEY']);
+      expect(saved[0]?.env).not.toHaveProperty('DEEPSEEK_API_KEY');
+    });
+  });
 
   it('preserves managed Codex identity and disables editing on a downgraded machine', async () => {
     const saved: AgentConfigSubmitPayload[] = [];
@@ -272,7 +599,7 @@ describe('AgentConfigDialog', () => {
     expect(saved).toEqual([]);
   });
 
-  it('shows the immutable account binding without a sign-in action for managed ChatGPT', async () => {
+  it('allows in-place re-authentication for managed ChatGPT while keeping account mode locked', async () => {
     await renderDialog(
       {
         kind: 'edit',
@@ -286,41 +613,22 @@ describe('AgentConfigDialog', () => {
           codexAuth: { mode: 'chatgpt', profileId: '937c8a40-0e27-4d44-9716-0eb60b26a195' },
         },
       },
-      createMachine('Workstation', { codexAuthProfiles: 1 })
+      createMachine('Workstation', { codexAuthProfiles: 1, acpAuthenticationInteractions: 2 })
     );
 
     expect(document.body.textContent).toContain(
-      'This provider is bound to its ChatGPT account. Add a new provider to use another account.'
+      'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
     );
-    expect(document.body.textContent).not.toContain('Sign in again');
-  });
-
-  it('keeps API key replacement available when editing a managed Codex endpoint', async () => {
-    await renderDialog(
-      {
-        kind: 'edit',
-        config: {
-          id: 'managed-api-key' as AgentConfigId,
-          machineId,
-          name: 'Relay Codex',
-          cliType: 'builtin',
-          agentType: 'codex',
-          env: {},
-          codexAuth: {
-            mode: 'api-key',
-            profileId: '3e332bd5-96ab-4d35-b9fc-9a965a1be42c',
-            baseUrl: 'https://relay.example.invalid/v1',
-          },
-        },
-      },
-      createMachine('Workstation', { codexAuthProfiles: 1 })
-    );
-
+    expect(findSignInAgainButton()).toBeDefined();
+    const defaultTab = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
     expect(
-      Array.from(document.body.querySelectorAll('button')).some(
-        (button) => button.textContent?.trim() === 'Update API Key'
-      )
+      defaultTab?.getAttribute('aria-disabled') === 'true' ||
+        defaultTab?.hasAttribute('data-disabled') ||
+        (defaultTab as HTMLButtonElement | undefined)?.disabled === true
     ).toBe(true);
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
   });
 
   it('shows managed Codex endpoint choices only for capable machines and never saves a key in the form', async () => {
@@ -513,72 +821,6 @@ describe('AgentConfigDialog', () => {
     expect(closed).toEqual([false]);
   });
 
-  it('saves an unchanged Pi extension selection without starting a probe', async () => {
-    const saved: AgentConfigSubmitPayload[] = [];
-    const closed: boolean[] = [];
-    await renderDialog(
-      {
-        kind: 'edit',
-        config: {
-          id: 'pi-unchanged' as AgentConfigId,
-          machineId,
-          name: 'Pi',
-          cliType: 'builtin',
-          agentType: 'pi',
-          runtimeOverrides: { piExtensions: ['/fixture/plugin.ts'] },
-        },
-      },
-      createMachine('Pi machine', { piExtensions: 1 }),
-      vi.fn(async (payload: AgentConfigSubmitPayload) => {
-        saved.push(payload);
-      }),
-      undefined,
-      () => {
-        throw new Error('An unchanged selection must not be probed');
-      },
-      undefined,
-      undefined,
-      (open) => closed.push(open)
-    );
-    await act(async () => {
-      getPrimaryAction('Save').click();
-    });
-    expect(saved.at(-1)?.runtimeOverrides).toEqual({ piExtensions: ['/fixture/plugin.ts'] });
-    expect(closed).toEqual([false]);
-  });
-
-  it('names saved Pi extensions by package or folder before a scan', async () => {
-    const config: AgentConfigMeta = {
-      id: 'saved-pi' as AgentConfigId,
-      machineId,
-      name: 'Pi',
-      cliType: 'builtin',
-      agentType: 'pi',
-      env: {},
-      runtimeOverrides: {
-        piExtensions: [
-          '/u/.pi/agent/npm/node_modules/pi-smart-fetch/dist/index.js',
-          '/u/.pi/agent/npm/node_modules/@fradser/pi-vision/index.ts',
-          '/u/.pi/agent/npm/node_modules/@ff-labs/pi-fff/src/index.ts',
-          'C:\\Users\\u\\ext\\my-ext\\index.ts',
-          '/u/ext/single.ts',
-        ],
-      },
-    };
-    await renderDialog(
-      { kind: 'edit', config },
-      createMachine('Pi machine', { piExtensions: 1 }),
-      vi.fn(async () => {})
-    );
-    const field = document.querySelector('[aria-label="Pi extensions"]')!;
-    const paths = config.runtimeOverrides!.piExtensions!;
-    expect(Array.from(field.querySelectorAll('label')).map((row) => row.textContent)).toEqual(
-      ['pi-smart-fetch', '@fradser/pi-vision', '@ff-labs/pi-fff', 'my-ext', 'single.ts'].map(
-        (name, index) => `${name}${paths[index]}`
-      )
-    );
-  });
-
   it('creates a Pi provider with selected extensions through the live-probe path', async () => {
     const saved: AgentConfigSubmitPayload[] = [];
     const scan = async () => ({
@@ -713,16 +955,35 @@ describe('AgentConfigDialog', () => {
     expect(getSelectedOption()?.textContent).toContain('Kimi Code');
     expect(
       getOptionButtons()
-        .slice(0, 6)
+        .slice(0, 11)
         .map((option) => option.textContent)
     ).toEqual([
+      expect.stringContaining('Codex'),
+      expect.stringContaining('Claude'),
+      expect.stringContaining('Antigravity'),
+      expect.stringContaining('DeepSeek Harness'),
+      expect.stringContaining('Grok'),
+      expect.stringContaining('Pi'),
       expect.stringContaining('Kimi Code'),
       expect.stringContaining('Devin'),
-      expect.stringContaining('Grok'),
-      expect.stringContaining('Claude'),
-      expect.stringContaining('Codex'),
-      expect.stringContaining('DeepSeek Harness'),
+      expect.stringContaining('Bub'),
+      expect.stringContaining('Dimcode'),
+      expect.stringContaining('MiniMax Code'),
     ]);
+    expect(getOptionButtons().some((option) => option.textContent?.includes('Lody Agent'))).toBe(
+      false
+    );
+    expect(
+      getOptionButtons().some((option) => option.textContent?.includes('DeepSeek over Claude Code'))
+    ).toBe(false);
+    expect(getOptionButtons()[11]?.textContent).toContain('Custom command');
+    expect(
+      listAddableProviders(i18next.t).some(
+        (provider) =>
+          provider.key === 'preset:deepseek-over-claude-code' ||
+          provider.key === 'preset:deepseek-reasonix'
+      )
+    ).toBe(false);
 
     await act(async () => {
       getOptionByText('Custom command').dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -736,45 +997,212 @@ describe('AgentConfigDialog', () => {
     expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
   });
 
-  it('queues Bub for verification without publishing or probing it from the dialog', async () => {
-    const mode: AgentConfigDialogMode = { kind: 'create' };
+  it('offers managed Antigravity without exposing its deprecated registry launcher', async () => {
+    await renderDialog(
+      { kind: 'create' },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    const providers = listAddableProviders(i18next.t);
+    expect(providers.some((p) => p.cliType === 'builtin' && p.agentType === 'antigravity')).toBe(
+      true
+    );
+    expect(providers.some((p) => p.agentType === 'antigravity-acp')).toBe(false);
+    const option = getOptionButtons().find((b) => b.textContent?.includes('Antigravity'));
+    expect(option).toBeDefined();
+    await act(async () => option?.click());
+    expect(document.body.querySelector('#custom-acp-command')).toBeNull();
+    expect(getSelectedOption()?.textContent).toContain('Antigravity');
+  });
+
+  it('saves the Antigravity skip-permissions launch choice only on capable machines', async () => {
+    const saved: AgentConfigSubmitPayload[] = [];
+    const mode: AgentConfigDialogMode = {
+      kind: 'edit',
+      config: createBuiltinConfig({
+        id: 'agy-config' as AgentConfigId,
+        name: 'Antigravity',
+        agentType: 'antigravity',
+      }),
+    };
+    const toggle = () =>
+      document.querySelector<HTMLButtonElement>('#antigravity-skip-permissions')!;
+
+    await renderDialog(mode, createMachine('Old daemon'));
+    expect(toggle().disabled).toBe(true);
+    expect(document.body.textContent).toContain('Update Lody on this machine');
+
+    await renderDialog(
+      mode,
+      createMachine('Workstation', { antigravitySkipPermissions: 1 }),
+      vi.fn(async (payload: AgentConfigSubmitPayload) => {
+        saved.push(payload);
+      })
+    );
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    await act(async () => toggle().click());
+    await act(async () => getPrimaryAction('Save').click());
+    expect(saved.at(-1)?.runtimeOverrides).toEqual({ antigravitySkipPermissions: true });
+    await act(async () => toggle().click());
+    await act(async () => getPrimaryAction('Save').click());
+    expect(saved.at(-1)?.runtimeOverrides).toBeUndefined();
+  });
+
+  it('saves a default permission for new conversations and never offers Plan', async () => {
+    const saved: AgentConfigSubmitPayload[] = [];
+    const machine = createMachine('Workstation');
+    const capability = machine.acpCapabilities![getAcpCapabilityCacheKey(claudeConfigId)]!;
+    machine.acpCapabilities![getAcpCapabilityCacheKey(claudeConfigId)] = {
+      ...capability,
+      provenance: 'runtime',
+      modes: [
+        { id: 'default', name: 'Ask before edits' },
+        { id: 'bypassPermissions', name: 'Bypass permissions' },
+        { id: 'plan', name: 'Plan mode' },
+      ],
+    };
+    const config = createBuiltinConfig({
+      id: claudeConfigId,
+      name: 'Claude',
+      agentType: 'claude',
+      sessionDefaults: { modelId: 'opus', configOptionValues: {} },
+    });
+    await renderDialog(
+      { kind: 'edit', config },
+      machine,
+      vi.fn(async (payload: AgentConfigSubmitPayload) => {
+        saved.push(payload);
+      })
+    );
+
+    expect(document.body.textContent).toContain('Default permission');
+    const trigger = Array.from(document.body.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Last one I picked'
+    );
+    expect(trigger).toBeDefined();
+    await act(async () => trigger!.click());
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.some((option) => option.textContent?.includes('Plan mode'))).toBe(false);
+    await act(async () => {
+      getTitleModelOptionByText('Bypass permissions').dispatchEvent(
+        new MouseEvent('click', { bubbles: true })
+      );
+    });
+    await act(async () => getPrimaryAction('Save').click());
+    expect(saved.at(-1)?.sessionDefaults).toEqual({
+      modelId: 'opus',
+      modeId: 'bypassPermissions',
+      configOptionValues: {},
+    });
+  });
+
+  it('offers no presets to browse while keeping manual provider types', async () => {
+    await renderDialog(
+      { kind: 'create' },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(document.body.textContent).not.toContain('Presets');
+    for (const name of ['GLM over', 'MiMo over', 'MiniMax over']) {
+      expect(getOptionButtons().some((option) => option.textContent?.includes(name))).toBe(false);
+    }
+    expect(listAddableProviders(i18next.t).every((p) => p.cliType === 'builtin')).toBe(true);
+
+    const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search"]');
+    expect(search).not.toBeNull();
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, 'glm');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getOptionButtons().some((option) => option.textContent?.includes('GLM over'))).toBe(
+      false
+    );
+
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(search, '');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => getOptionByText('Custom command').click());
+    expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+  });
+
+  it('leaves Lody Agent to its own settings page even while its beta is on', async () => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    await renderDialog(
+      { kind: 'create' },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getOptionButtons().some((option) => option.textContent?.includes('Lody Agent'))).toBe(
+      false
+    );
+    expect(
+      listAddableProviders(i18next.t).some((provider) => provider.agentType === 'sorbet')
+    ).toBe(false);
+  });
+
+  it('pre-selects deep-linked builtin, preset, and custom targets while rejecting unknown registry ids', async () => {
+    const codexForm = buildCreateFormFromLinkTarget(
+      { kind: 'builtin', agentType: 'codex' },
+      i18next.t
+    );
+    expect(codexForm).toMatchObject({ cliType: 'builtin', agentType: 'codex', name: 'Codex' });
+    await renderDialog(
+      { kind: 'create', initialForm: codexForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()?.textContent).toContain('Codex');
+
+    const glmForm = buildCreateFormFromLinkTarget(
+      { kind: 'preset', presetId: 'glm-over-claude-code' },
+      i18next.t
+    );
+    await renderDialog(
+      { kind: 'create', initialForm: glmForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()).toBeUndefined();
+    expect(document.body.querySelector('#preset-token')).not.toBeNull();
+
+    const customForm = buildCreateFormFromLinkTarget({ kind: 'custom' }, i18next.t);
+    await renderDialog(
+      { kind: 'create', initialForm: customForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()?.textContent).toContain('Custom command');
+    expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+
+    expect(
+      buildCreateFormFromLinkTarget(
+        { kind: 'registry', agentType: 'nonexistent-registry-agent' },
+        i18next.t
+      )
+    ).toBeNull();
+  });
+
+  it('queues Lody Agent creation and requires provider setup support', async () => {
     const onSubmit = vi.fn(async () => {});
-    const onRefreshCapabilities = vi.fn<RefreshCapabilities>(async (args) => ({
-      type: 'machine/acp-capabilities-refresh_response' as const,
-      machineId: args.machineId,
-      configId: args.configId,
-      cliType: 'builtin',
-      agentType: 'bub',
-      success: true,
-    }));
+    const mode: AgentConfigDialogMode = {
+      kind: 'create',
+      initialForm: { agentType: 'sorbet', cliType: 'builtin', name: 'Lody Agent' },
+    };
+    await renderDialog(mode, createMachine('Legacy workstation'), onSubmit);
+    expect(getPrimaryAction('Create').disabled).toBe(true);
 
     await renderDialog(
       mode,
       createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
-      onSubmit,
-      vi.fn(async () => ({ status: 'installed' as const })),
-      onRefreshCapabilities
+      onSubmit
     );
-
     await act(async () => {
-      getOptionByText('Bub').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    expect(getSelectedOption()?.textContent).toContain('Bub');
-    expect(onSubmit).not.toHaveBeenCalled();
-
-    await act(async () => {
-      getPrimaryAction('Create').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      getPrimaryAction('Create').click();
     });
     await vi.waitFor(() => {
       expect(onSubmit).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cliType: 'builtin',
-          agentType: 'bub',
-          backgroundSetup: true,
-        })
+        expect.objectContaining({ cliType: 'builtin', agentType: 'sorbet', backgroundSetup: true })
       );
     });
-    expect(onRefreshCapabilities).not.toHaveBeenCalled();
   });
 
   it('does not create Bub against a daemon without deferred provider setup', async () => {
@@ -793,32 +1221,27 @@ describe('AgentConfigDialog', () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it.each(['bub', 'dimcode'])('%s setup supports retry and refresh', async (agentType) => {
+  it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
-    const mirrorRows = new Map<string, MachineFlockScanRow>();
+    const agents = createAgentStore();
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug,
-      repo: { openFlockDoc: async () => ({ flock: { scan: () => mirrorRows.values() } }) },
-      writer: {
-        flockRowPut: async (_docId: string, key: MachineFlockScanRow['key'], value: unknown) => {
-          mirrorRows.set(serializeMachineFlockKey(key), { key, value } as MachineFlockScanRow);
-        },
-        flockRowDelete: async (_docId: string, key: MachineFlockScanRow['key']) => {
-          mirrorRows.delete(serializeMachineFlockKey(key));
-        },
-      },
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: AgentConfigControlOperation
+      ) => agents.control(structuredClone(operation)),
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
     } as unknown as WorkspaceRuntime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceSlug);
-    const publishRows = () =>
+    const publishRow = (key: MachineFlockRow['key'], value: unknown) =>
       store.set(setMachineFlockRowsForMachineAtom, {
         workspaceId,
         machineId,
-        rows: Object.fromEntries(mirrorRows),
+        rows: { [serializeMachineFlockKey(key)]: { key, value } as MachineFlockRow },
       });
     const onSubmit = async (payload: AgentConfigSubmitPayload) => {
       const { backgroundSetup, ...fields } = payload;
@@ -859,11 +1282,7 @@ describe('AgentConfigDialog', () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!.click();
     });
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
-    expect(
-      mirrorRows.has(
-        serializeMachineFlockKey(machineFlockKeys.providerSetupCancellation(cancelledId))
-      )
-    ).toBe(true);
+    expect([...agents.flock.scan({ prefix: ['providerSetup'] })]).toEqual([]);
     expect(getOptionByText('Claude').disabled).toBe(false);
     await act(async () => {
       document.body
@@ -874,16 +1293,11 @@ describe('AgentConfigDialog', () => {
     expect(setup.id).not.toBe(cancelledId);
 
     await act(async () => {
-      const key = machineFlockKeys.providerSetup(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), {
-        key,
-        value: {
-          ...setup,
-          status: 'failed',
-          failureCode: 'runtime-unavailable',
-        },
+      publishRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        status: 'failed',
+        failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
       });
-      publishRows();
     });
     if (agentType === 'bub') {
       expect(document.body.textContent).toContain('Bub or its ACP server is not installed');
@@ -891,9 +1305,11 @@ describe('AgentConfigDialog', () => {
         'curl -fsSL https://bub.build/install.sh | bash -- --preset acp'
       );
       expect(document.body.textContent).toContain('Open install guide');
-    } else {
+    } else if (agentType === 'dimcode') {
       expect(document.body.textContent).toContain('npm install -g dimcode');
       expect(document.body.textContent).not.toContain('Open install guide');
+    } else {
+      expect(document.body.textContent).not.toContain('npm install -g dimcode');
     }
     await act(async () => {
       getPrimaryAction('Retry').click();
@@ -905,10 +1321,8 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('Install it in one step:');
 
     await act(async () => {
-      mirrorRows.delete(serializeMachineFlockKey(machineFlockKeys.providerSetup(setup.id)));
-      const key = machineFlockKeys.agentConfig(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), { key, value: setup.config });
-      publishRows();
+      finishSetup(agents, setup);
+      publishRow(machineFlockKeys.agentConfig(setup.id), setup.config);
     });
     expect(getPrimaryAction('Save').disabled).toBe(false);
     expect(document.body.querySelector('#agent-config-name')?.closest('[hidden]')).toBeNull();
@@ -920,69 +1334,9 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).toContain('Ready');
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
     expect(store.get(getAllAgentConfigAtom).map((config) => config.id)).toEqual([setup.id]);
-    expect(refresh).toHaveBeenCalledWith({ machineId, configId: setup.id });
-  });
-
-  it('offers installation guidance after an existing Bub refresh fails and allows retry', async () => {
-    let installed = false;
-    const refresh: RefreshCapabilities = async (args) => ({
-      type: 'machine/acp-capabilities-refresh_response',
-      ...args,
-      cliType: 'builtin',
-      agentType: 'bub',
-      success: installed,
-      ...(installed ? {} : { error: 'spawn bub ENOENT' }),
-    });
-    await renderDialog(
-      { kind: 'edit', config: createBuiltinConfig({ agentType: 'bub', name: 'Bub' }) },
-      createMachine('Workstation'),
-      vi.fn(async () => {}),
-      vi.fn(async () => ({ status: 'installed' as const })),
-      refresh
+    expect(refresh).toHaveBeenCalledWith(
+      expect.objectContaining({ machineId, configId: setup.id })
     );
-    await act(async () => {
-      document.body
-        .querySelector<HTMLButtonElement>('button[aria-label="Test agent capabilities"]')!
-        .click();
-    });
-    expect(document.body.textContent).toContain('spawn bub ENOENT');
-    expect(document.body.textContent).toContain('Install it in one step:');
-    installed = true;
-    await act(async () => {
-      document.body
-        .querySelector<HTMLButtonElement>('button[aria-label="Retry capability probe"]')!
-        .click();
-    });
-    expect(document.body.textContent).not.toContain('Install it in one step:');
-    expect(
-      document.body.querySelector('button[aria-label="Refresh agent capabilities"]')
-    ).not.toBeNull();
-  });
-
-  it('reports the selected managed runtime so onboarding can prioritize it', async () => {
-    const onManagedRuntimeSelected = vi.fn();
-    await renderDialog(
-      {
-        kind: 'create',
-        initialForm: { name: 'Codex', cliType: 'builtin', agentType: 'codex' },
-      },
-      createMachine('Workstation'),
-      undefined,
-      undefined,
-      undefined,
-      onManagedRuntimeSelected
-    );
-
-    await vi.waitFor(() => {
-      expect(onManagedRuntimeSelected).toHaveBeenLastCalledWith('codex');
-    });
-
-    await act(async () => {
-      getOptionByText('Claude').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    await vi.waitFor(() => {
-      expect(onManagedRuntimeSelected).toHaveBeenLastCalledWith('claude');
-    });
   });
 
   const getTabByName = (name: string): HTMLButtonElement => {
@@ -1089,11 +1443,15 @@ describe('AgentConfigDialog', () => {
     const onCheckBinaryStatus = vi.fn(async () => ({ status: 'not-installed' as const }));
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
     await renderDeepSeekCreate(onSubmit, onManagedRuntimeSelected, onCheckBinaryStatus);
+    const displayedConfigId = document
+      .querySelector('[data-testid="agent-config-dialog"]')
+      ?.getAttribute('data-agent-config-id');
+    expect(displayedConfigId).toMatch(/^[0-9a-f-]{36}$/u);
 
     expect(onManagedRuntimeSelected).not.toHaveBeenCalled();
     expect(onCheckBinaryStatus).not.toHaveBeenCalled();
     expect(getTabByName('DeepSeek official').getAttribute('aria-selected')).toBe('true');
-    expect(getTabByName('Custom Endpoint').getAttribute('aria-selected')).toBe('false');
+    expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('false');
     expect(getVisibleDeepSeekEndpointInput()).toBeNull();
     expect(document.body.querySelector('label[for="deepseek-api-key"]')?.textContent).toBe(
       'DeepSeek API Key'
@@ -1122,6 +1480,7 @@ describe('AgentConfigDialog', () => {
     await vi.waitFor(() => {
       expect(onSubmit).toHaveBeenCalledWith(
         expect.objectContaining({
+          id: displayedConfigId,
           cliType: 'builtin',
           agentType: 'deepseek',
           env: {
@@ -1180,8 +1539,8 @@ describe('AgentConfigDialog', () => {
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
     await renderDeepSeekCreate(onSubmit);
 
-    await selectTab('Custom Endpoint');
-    expect(getTabByName('Custom Endpoint').getAttribute('aria-selected')).toBe('true');
+    await selectTab('Custom endpoint');
+    expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('true');
     expect(document.body.querySelector('label[for="deepseek-api-key"]')?.textContent).toBe(
       'API Key'
     );
@@ -1283,21 +1642,6 @@ describe('AgentConfigDialog', () => {
     );
   });
 
-  it('opens the custom DeepSeek tab, fills its endpoint, and drops the legacy model override', async () => {
-    await renderDeepSeekEdit({
-      DEEPSEEK_API_KEY: 'sk-old',
-      DEEPSEEK_BASE_URL: 'https://llm.example.com/open',
-      ACP_EXTENSION_DSH_MODELS: '["gateway-model","reasoning-model"]',
-    });
-
-    expect(getTabByName('Custom Endpoint').getAttribute('aria-selected')).toBe('true');
-    expect(getVisibleDeepSeekEndpointInput()?.value).toBe('https://llm.example.com/open');
-    expect(document.body.querySelector<HTMLInputElement>('#deepseek-api-key')?.value).toBe(
-      'sk-old'
-    );
-    expect(document.body.querySelector('#deepseek-models')).toBeNull();
-  });
-
   it('keeps DeepSeek key and custom endpoint drafts when switching tabs, and official save drops the custom URL', async () => {
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
     await renderDeepSeekEdit(
@@ -1324,7 +1668,7 @@ describe('AgentConfigDialog', () => {
       'sk-updated'
     );
 
-    await selectTab('Custom Endpoint');
+    await selectTab('Custom endpoint');
     expect(getVisibleDeepSeekEndpointInput()?.value).toBe('https://llm.example.com/open/v1');
 
     await selectTab('DeepSeek official');
@@ -1413,52 +1757,278 @@ describe('AgentConfigDialog', () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it('prepares managed Kimi before creating it when its runtime is not downloaded', async () => {
-    const onSubmit = vi.fn(async () => {});
-    let finishRefresh: ((value: Awaited<ReturnType<RefreshCapabilities>>) => void) | undefined;
-    const onRefreshCapabilities = vi.fn<RefreshCapabilities>(
-      () =>
-        new Promise((resolve) => {
-          finishRefresh = (value) => resolve(value);
-        })
+  const runtimeButton = (text: string) =>
+    Array.from(document.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === text
     );
+  const showRuntime = (
+    check: NonNullable<ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']>,
+    install: NonNullable<ComponentProps<typeof AgentConfigDialog>['onInstallBinary']>
+  ) =>
+    renderDialog(
+      { kind: 'edit', config: createBuiltinConfig() },
+      createMachine('Test', { managedRuntimeUpdates: 1 }),
+      undefined,
+      { onCheckBinaryStatus: check, onInstallBinary: install }
+    );
+
+  it('keeps the installed version while updating and retries a failed update from the same dialog', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let phase: 'available' | 'failed' | 'done' = 'available';
+    await showRuntime(
+      async ({ includeRuntimeUpdate }) => ({
+        status: 'installed',
+        version: phase === 'done' ? '1.1' : '1.0',
+        runtimeUpdate:
+          includeRuntimeUpdate && phase !== 'done' ? { targetVersion: '1.1', phase } : undefined,
+      }),
+      async (args) => {
+        if (args.machineId !== machineId || args.agentType !== 'kimi')
+          throw new Error('wrong runtime');
+        if (phase === 'available') {
+          await transfer.promise;
+          phase = 'failed';
+          throw new Error('offline');
+        }
+        phase = 'done';
+      }
+    );
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1');
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Update to 1.1')).toBeUndefined();
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('download failed');
+    await act(async () => runtimeButton('Retry download')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1 is installed');
+    expect(document.body.textContent).not.toContain('Kimi Code 1.0');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('follows background progress while visible and reads the published version on return', async () => {
+    vi.useFakeTimers();
+    try {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      let percent = 41;
+      let published = false;
+      await showRuntime(
+        async () =>
+          published
+            ? { status: 'installed', version: '2.0' }
+            : {
+                status: 'installed',
+                version: '1.9',
+                runtimeUpdate: { targetVersion: '2.0', phase: 'downloading', percent },
+              },
+        async () => {
+          throw new Error('unexpected install');
+        }
+      );
+      expect(document.body.textContent).toContain('Kimi Code 1.9 is installed');
+      expect(document.body.textContent).toContain('Kimi Code 2.0');
+      expect(document.body.textContent).toContain('Downloading… 41%');
+      expect(runtimeButton('Update to 2.0')).toBeUndefined();
+      percent = 62;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      published = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(false);
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(document.body.textContent).toContain('Kimi Code 2.0 is installed');
+      expect(document.body.textContent).not.toContain('Downloading…');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks a failed status read before offering a first download and hides it for a custom path', async () => {
+    let unavailable = true;
+    await showRuntime(
+      async () => {
+        if (unavailable) throw new Error('status unavailable');
+        return {
+          status: 'not-installed',
+          version: '3.0',
+          runtimeUpdate: { targetVersion: '3.0', phase: 'available' },
+        };
+      },
+      async () => {}
+    );
+    expect(document.body.textContent).toContain('Could not check the agent download');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+    unavailable = false;
+    await act(async () => runtimeButton('Retry')?.click());
+    expect(runtimeButton('Download 3.0')).toBeDefined();
+    expect(document.body.textContent).not.toContain('3.0 is installed');
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/kimi'));
+    expect(runtimeButton('Download 3.0')).toBeUndefined();
+  });
+
+  it('continues showing verification after the update request times out', async () => {
+    let verifying = false;
+    await showRuntime(
+      async () => ({
+        status: 'installed',
+        version: '1.0',
+        runtimeUpdate: { targetVersion: '1.1', phase: verifying ? 'verifying' : 'available' },
+      }),
+      async () => {
+        verifying = true;
+        throw new Error('RPC timed out');
+      }
+    );
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('Verifying download…');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('ignores late install failures after switching to a provider on a legacy machine', async () => {
+    const transfer = Promise.withResolvers<void>();
+    await showRuntime(
+      async () => ({
+        status: 'not-installed',
+        version: '1.1',
+        runtimeUpdate: { targetVersion: '1.1', phase: 'available' },
+      }),
+      () => transfer.promise
+    );
+    await act(async () => runtimeButton('Download 1.1')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
     await renderDialog(
-      { kind: 'create', initialForm: { name: 'Kimi Code' } },
-      createMachine('Fresh workstation'),
+      {
+        kind: 'edit',
+        config: createBuiltinConfig({ id: claudeConfigId, name: 'Claude', agentType: 'claude' }),
+      },
+      createMachine('Legacy'),
+      undefined,
+      async (args) => {
+        if ('includeRuntimeUpdate' in args) throw new Error('unsupported request');
+        return { status: 'installed', version: '4.0' };
+      }
+    );
+    await act(async () => transfer.reject(new Error('offline')));
+    expect(document.body.textContent).toContain('Claude Code 4.0 is installed');
+    expect(document.body.textContent).not.toContain('download failed');
+    expect(document.body.textContent).not.toContain('Downloading…');
+  });
+
+  it('shows the sign-in button automatically after downloading Antigravity during creation', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let installed = false;
+    const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => undefined);
+    const onRefreshCapabilities = vi.fn<RefreshCapabilities>();
+    const machine = createMachine('Fresh workstation', {
+      managedRuntimeUpdates: 1,
+      providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION,
+      acpAuthenticationInteractions: 2,
+    });
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machine.id)]: machine });
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Antigravity', cliType: 'builtin', agentType: 'antigravity' },
+      },
+      machine,
       onSubmit,
-      vi.fn(async () => ({ status: 'not-installed' as const })),
+      {
+        onCheckBinaryStatus: async () =>
+          installed
+            ? { status: 'installed', version: '1.5.29' }
+            : {
+                status: 'not-installed',
+                version: '1.5.29',
+                runtimeUpdate: { targetVersion: '1.5.29', phase: 'available' },
+              },
+        onInstallBinary: async (args) => {
+          if (args.machineId !== machineId || args.agentType !== 'antigravity') {
+            throw new Error('wrong runtime');
+          }
+          await transfer.promise;
+          installed = true;
+        },
+      },
       onRefreshCapabilities
     );
 
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain(
-        'Lody will download and verify it before creating this provider.'
-      );
-    });
-    const createButton = Array.from(document.body.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'Create'
-    );
-    expect(createButton?.disabled).toBe(false);
-    await act(async () => {
-      createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    await vi.waitFor(() => expect(onRefreshCapabilities).toHaveBeenCalledOnce());
-    expect(onSubmit).toHaveBeenCalledOnce();
-    expect(onSubmit.mock.invocationCallOrder[0]).toBeLessThan(
-      onRefreshCapabilities.mock.invocationCallOrder[0]!
-    );
+    expect(runtimeButton('Download 1.5.29')).toBeDefined();
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
 
-    await act(async () => {
-      finishRefresh?.({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: onRefreshCapabilities.mock.calls[0]![0].configId,
-        cliType: 'builtin',
-        agentType: 'kimi',
-        success: true,
-      });
-    });
-    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    await act(async () => runtimeButton('Download 1.5.29')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Antigravity 1.5.29 is installed');
+    const signInButton = runtimeButton('Sign in with Google');
+    expect(signInButton).toBeDefined();
+    expect(signInButton?.disabled).toBe(false);
+    expect(runtimeButton('Sign in again')).toBeUndefined();
+    expect(document.body.textContent).not.toContain(
+      'Sign in again if this provider stopped accepting your account.'
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onRefreshCapabilities).not.toHaveBeenCalled();
+
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/agy'));
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+    await act(async () => setNativeInputValue(input, ''));
+    expect(runtimeButton('Sign in with Google')).toBeDefined();
+  });
+
+  it('keeps builtin sign-in hidden on create for env-authenticated Claude and Pi even when installed', async () => {
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Claude API',
+          cliType: 'builtin',
+          agentType: 'claude',
+          env: { ANTHROPIC_API_KEY: 'sk-ant-fixture' },
+        },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '2.1.0' }))
+    );
+    expect(runtimeButton('Sign in with Claude')).toBeUndefined();
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Pi', cliType: 'builtin', agentType: 'pi' },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '1.0.0' }))
+    );
+    expect(
+      Array.from(document.body.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Sign in')
+      )
+    ).toBeUndefined();
   });
 
   it('persists a managed builtin setup without waiting for its runtime download', async () => {
@@ -1493,192 +2063,6 @@ describe('AgentConfigDialog', () => {
       backgroundSetup: true,
     });
     expect(onRefreshCapabilities).not.toHaveBeenCalled();
-  });
-
-  it.each([{ agentType: 'codex', name: 'Codex', accountName: 'ChatGPT' }])(
-    'requires $accountName sign-in before creating the provider when credentials are missing',
-    async ({ agentType, name, accountName }) => {
-      const onSubmit = vi.fn(async () => {});
-      const onRefreshCapabilities = vi.fn<RefreshCapabilities>(async (args) => ({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId: args.machineId,
-        configId: args.configId,
-        cliType: 'builtin',
-        agentType,
-        success: false,
-        authRequired: true,
-        authMethods: [],
-        error: 'Authentication required',
-      }));
-      await renderDialog(
-        {
-          kind: 'create',
-          initialForm: { name, cliType: 'builtin', agentType },
-        },
-        createMachine('Fresh workstation'),
-        onSubmit,
-        vi.fn(async () => ({ status: 'installed' as const })),
-        onRefreshCapabilities
-      );
-
-      const createButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => button.textContent?.trim() === 'Create'
-      );
-      expect(createButton).toBeDefined();
-      await act(async () => {
-        createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
-
-      await vi.waitFor(() => {
-        expect(document.body.textContent).toContain(`Sign in with ${accountName}`);
-      });
-      expect(onRefreshCapabilities).toHaveBeenCalledOnce();
-      expect(onSubmit).toHaveBeenCalledOnce();
-      expect(onSubmit.mock.invocationCallOrder[0]).toBeLessThan(
-        onRefreshCapabilities.mock.invocationCallOrder[0]!
-      );
-    }
-  );
-
-  it('continues the pending create after provider sign-in and post-login verification succeed', async () => {
-    const authenticationRequestId = 'auth-request';
-    vi.spyOn(machineAuthenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
-      startAuthentication: () => ({
-        requestId: authenticationRequestId,
-        promise: Promise.resolve({
-          type: 'machine/acp-authenticate_response',
-          machineId,
-          requestId: authenticationRequestId,
-          agentType: 'codex',
-          success: true,
-          disposition: 'authenticated',
-          capabilitiesRefreshed: true,
-        }),
-      }),
-      cancelAuthentication: vi.fn(),
-      submitAuthorizationCode: vi.fn(async () => {}),
-      submitAuthenticationInput: vi.fn(async () => {}),
-    });
-    vi.spyOn(window, 'open').mockReturnValue(null);
-    const onSubmit = vi.fn(async () => {});
-    const onRefreshCapabilities = vi.fn<RefreshCapabilities>(async (args) => ({
-      type: 'machine/acp-capabilities-refresh_response',
-      machineId: args.machineId,
-      configId: args.configId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      success: false,
-      authRequired: true,
-      authMethods: [],
-      error: 'Authentication required',
-    }));
-    await renderDialog(
-      {
-        kind: 'create',
-        initialForm: { name: 'Codex', cliType: 'builtin', agentType: 'codex' },
-      },
-      createMachine('Fresh workstation'),
-      onSubmit,
-      vi.fn(async () => ({ status: 'installed' as const })),
-      onRefreshCapabilities
-    );
-
-    const createButton = Array.from(document.body.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'Create'
-    );
-    await act(async () => {
-      createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    const signInButton = await vi.waitFor(() => {
-      const button = Array.from(document.body.querySelectorAll('button')).find(
-        (candidate) => candidate.textContent?.trim() === 'Sign in with ChatGPT'
-      );
-      expect(button).toBeDefined();
-      return button;
-    });
-
-    await act(async () => {
-      signInButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-
-    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
-    expect(onRefreshCapabilities).toHaveBeenCalledOnce();
-  });
-
-  it.each([{ agentType: 'codex', name: 'Codex' }])(
-    'automatically creates a verified $agentType provider after its live probe succeeds',
-    async ({ agentType, name }) => {
-      const onSubmit = vi.fn(async () => {});
-      const onRefreshCapabilities = vi.fn<RefreshCapabilities>(async (args) => ({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId: args.machineId,
-        configId: args.configId,
-        cliType: 'builtin',
-        agentType,
-        success: true,
-      }));
-      await renderDialog(
-        {
-          kind: 'create',
-          initialForm: { name, cliType: 'builtin', agentType },
-        },
-        createMachine('Ready workstation'),
-        onSubmit,
-        vi.fn(async () => ({ status: 'installed' as const })),
-        onRefreshCapabilities
-      );
-
-      const createButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => button.textContent?.trim() === 'Create'
-      );
-      await act(async () => {
-        createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
-
-      await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
-      expect(onRefreshCapabilities).toHaveBeenCalledOnce();
-      expect(onSubmit.mock.invocationCallOrder[0]).toBeLessThan(
-        onRefreshCapabilities.mock.invocationCallOrder[0]!
-      );
-    }
-  );
-
-  it('persists the provider before probing and surfaces a live-probe failure', async () => {
-    const onSubmit = vi.fn(async () => {});
-    const onRefreshCapabilities = vi.fn<RefreshCapabilities>(async (args) => ({
-      type: 'machine/acp-capabilities-refresh_response',
-      machineId: args.machineId,
-      configId: args.configId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      success: false,
-      error: 'Codex could not reach OpenAI',
-    }));
-    await renderDialog(
-      {
-        kind: 'create',
-        initialForm: { name: 'Codex', cliType: 'builtin', agentType: 'codex' },
-      },
-      createMachine('Offline workstation'),
-      onSubmit,
-      vi.fn(async () => ({ status: 'installed' as const })),
-      onRefreshCapabilities
-    );
-
-    const createButton = Array.from(document.body.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'Create'
-    );
-    await act(async () => {
-      createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain('Codex could not reach OpenAI');
-    });
-    expect(onSubmit).toHaveBeenCalledOnce();
-    expect(onSubmit.mock.invocationCallOrder[0]).toBeLessThan(
-      onRefreshCapabilities.mock.invocationCallOrder[0]!
-    );
   });
 
   it('revalidates a built-in provider when its environment changes after a successful test', async () => {
@@ -1757,15 +2141,6 @@ describe('AgentConfigDialog', () => {
       },
       createMachine('Workstation')
     );
-
-  it.each(['claude'] as const)(
-    'offers signing in again while editing the built-in %s provider',
-    async (agentType) => {
-      await renderEditingBuiltin({ agentType });
-
-      expect(findSignInAgainButton()).toBeDefined();
-    }
-  );
 
   it.each([
     {
@@ -1878,7 +2253,7 @@ describe('AgentConfigDialog', () => {
     }
   );
 
-  it('shows a test hint while idle and updates title options in the open dialog after testing', async () => {
+  it('saves the selected title model after testing capabilities', async () => {
     const mode: AgentConfigDialogMode = { kind: 'edit', config: createBuiltinConfig() };
     const onSubmit = vi.fn(async () => {});
     let finishProbe!: (response: Awaited<ReturnType<RefreshCapabilities>>) => void;
@@ -1886,23 +2261,15 @@ describe('AgentConfigDialog', () => {
       new Promise((resolve) => {
         finishProbe = resolve;
       });
-    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
     const renderMachine = (machine: MachineViewMeta) =>
-      renderDialog(mode, machine, onSubmit, onCheckBinaryStatus, onRefreshCapabilities);
+      renderDialog(mode, machine, onSubmit, undefined, onRefreshCapabilities);
 
     await renderMachine(createMachine('Workstation'));
-    expect(document.body.textContent).toContain('Click Test to refresh available options.');
-    expect(document.body.textContent).not.toContain('Probing capabilities…');
-
     await act(async () => {
       document.body
         .querySelector<HTMLButtonElement>('button[aria-label="Test agent capabilities"]')!
         .click();
     });
-    expect(document.body.textContent).toContain('Probing capabilities…');
-    expect(document.body.textContent).not.toContain('Click Test to refresh available options.');
-
-    // The settings owner supplies a fresh Machine row without replacing dialog mode.
     await renderMachine(createTitleConfigMachine());
     await act(async () => {
       finishProbe({
@@ -1914,8 +2281,20 @@ describe('AgentConfigDialog', () => {
         success: true,
       });
     });
-    expect(document.body.textContent).toContain('Kimi K2');
-    expect(document.body.textContent).not.toContain('Probing capabilities…');
+
+    const modelTrigger = Array.from(document.body.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Kimi K2'
+    );
+    expect(modelTrigger).toBeDefined();
+    await act(async () => {
+      modelTrigger?.click();
+    });
+    await act(async () => {
+      getTitleModelOptionByText('Kimi K2 Turbo').dispatchEvent(
+        new MouseEvent('click', { bubbles: true })
+      );
+    });
+
     await act(async () => {
       Array.from(document.body.querySelectorAll('button'))
         .find((button) => button.textContent?.trim() === 'Save')!
@@ -1923,31 +2302,11 @@ describe('AgentConfigDialog', () => {
     });
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({
-        titleGeneration: expect.objectContaining({
-          configOptionValues: expect.objectContaining({ model: expect.any(String) }),
-        }),
+        titleGeneration: {
+          configOptionValues: { model: 'kimi-k2-turbo', reasoning_effort: 'low' },
+        },
       })
     );
-  });
-
-  it('returns to the test hint after a failed capability probe', async () => {
-    await renderDialog(
-      { kind: 'edit', config: createBuiltinConfig() },
-      createMachine('Workstation'),
-      undefined,
-      undefined,
-      async () => {
-        throw new Error('Agent unavailable');
-      }
-    );
-    await act(async () => {
-      document.body
-        .querySelector<HTMLButtonElement>('button[aria-label="Test agent capabilities"]')!
-        .click();
-    });
-    expect(document.body.textContent).toContain('Agent unavailable');
-    expect(document.body.textContent).toContain('Click Test to refresh available options.');
-    expect(document.body.textContent).not.toContain('Probing capabilities…');
   });
 
   it('saves a normalized title reasoning effort after the title model changes', async () => {
@@ -1983,5 +2342,226 @@ describe('AgentConfigDialog', () => {
         },
       })
     );
+  });
+
+  it('blocks submit and skips binary probe when target cloud machine is still provisioning', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-prov',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: null,
+          lifecycleState: 'provisioning',
+          powerState: 'waking',
+          provisionStage: 'booting_daemon',
+          provisionStartedAt: 1,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), protocolCapabilities: undefined, hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Starting Lody daemon…');
+    expect(document.body.textContent).toContain(
+      'Agent configuration will become available once this cloud machine finishes creating.'
+    );
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+    const createBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Create'
+    );
+    expect(createBtn?.disabled).toBe(true);
+  });
+
+  it('defers binary probe while a ready cloud machine is sleeping and runs it once real presence comes online', async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const }));
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-test',
+      machines: [
+        {
+          id: 'cm-sleep',
+          workspaceId: 'ws-test',
+          lodyMachineId: machineId,
+          displayName: 'Cloud Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          provisionStage: null,
+          provisionStartedAt: null,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Kimi on Cloud',
+          cliType: 'builtin',
+          agentType: 'kimi',
+        },
+      },
+      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      onSubmit,
+      onCheckBinaryStatus
+    );
+
+    expect(document.body.textContent).toContain('Waking cloud machine…');
+    expect(onCheckBinaryStatus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      const instanceId = 'daemon' as LodyPresenceInstanceId;
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+    });
+
+    expect(onCheckBinaryStatus).toHaveBeenCalledWith({
+      machineId,
+      agentType: 'kimi',
+    });
+  });
+
+  it('defaults first Claude provider to Machine default, second to New isolated account, hides binary override, and saves profileSharedAssets', async () => {
+    const firstSaved: AgentConfigSubmitPayload[] = [];
+    const capableMachine = createMachine('Workstation', {
+      agentAccountProfiles: 1,
+      providerSetup: 1,
+    });
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Claude 1', cliType: 'builtin', agentType: 'claude' },
+      },
+      capableMachine,
+      async (payload) => {
+        firstSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      []
+    );
+
+    const defaultTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    );
+    const isolatedTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(defaultTabFirst?.getAttribute('aria-selected')).toBe('true');
+    expect(isolatedTabFirst?.getAttribute('aria-selected')).toBe('false');
+    expect(document.querySelector('#builtin-runtime-path')).not.toBeNull();
+    expect(document.querySelector('#profile-shared-assets')).toBeNull();
+
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(firstSaved).toHaveLength(1));
+    expect(firstSaved[0]?.accountProfile).toBeUndefined();
+    expect(firstSaved[0]?.profileSharedAssets).toBeUndefined();
+
+    // When another Claude config already exists, create defaults to New isolated account.
+    act(() => root?.unmount());
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const secondSaved: AgentConfigSubmitPayload[] = [];
+    const existingClaude: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Claude 1',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Claude 2', cliType: 'builtin', agentType: 'claude' },
+      },
+      capableMachine,
+      async (payload) => {
+        secondSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [existingClaude]
+    );
+
+    const isolatedTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(isolatedTabSecond?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
+
+    // Switching back to Machine default warns about shared global login.
+    const defaultTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    await act(async () => {
+      defaultTabSecond?.click();
+    });
+    expect(document.body.textContent).toContain('shares its global CLI login');
+
+    await act(async () => {
+      (isolatedTabSecond as HTMLElement | undefined)?.click();
+    });
+    const sharedAssetsSwitch = document.querySelector(
+      '#profile-shared-assets'
+    ) as HTMLElement | null;
+    expect(sharedAssetsSwitch).not.toBeNull();
+    await act(async () => {
+      sharedAssetsSwitch?.click();
+    });
+
+    // Switching to New isolated account emits accountProfile and profileSharedAssets without overrides.
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(secondSaved).toHaveLength(1));
+    expect(secondSaved[0]?.accountProfile).toMatchObject({ mode: 'oauth' });
+    expect(secondSaved[0]?.profileSharedAssets).toBe(true);
+    expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
   });
 });

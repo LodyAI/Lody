@@ -1,3 +1,4 @@
+import { DIFF_BLOB_CACHE_DB } from './diff-blob-cache';
 /**
  * "Clear cache" support shared by web, mobile (Capacitor), and desktop (Electron).
  *
@@ -6,11 +7,11 @@
  * connection is open. So instead of deleting in place from the settings page, we
  * persist a flag and reload: a full reload closes every IndexedDB connection,
  * then `maybeClearLodyCacheOnBoot()` runs BEFORE the runtime reopens the repo DB
- * — at which point nothing holds a `lody*` database open and the delete succeeds.
+ * — at which point recoverable replica deletes can succeed.
  *
  * Two levels exist, both driven by the same boot flag:
  *
- * - **cache** (Settings → Clear cache): recoverable `lody*` caches only. The user
+ * - **cache** (Settings → Clear cache): explicitly known recoverable caches only. The user
  *   stays signed in and keeps their preferences.
  * - **hard** (crash screen → "Clear all data and sign out"): every local trace of
  *   the install — auth token, preferences, cookies, all IndexedDB databases, all
@@ -24,15 +25,21 @@
  */
 
 import { LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX } from '@lody/shared';
+import { AVATAR_CACHE_INDEX_KEY, AVATAR_IMAGE_IDB_NAME } from './avatar-cache';
 import { workspaceInfoCache } from './local-storage-cache';
+import {
+  WORKSPACE_MEMBERS_DIRECTORY_CACHE_KEY,
+  WORKSPACE_SENDER_PROFILES_CACHE_KEY,
+} from './workspace-sender-identity';
 import { EAGER_SYNC_HIGH_WATER_DB_NAME } from './eager-sync-high-water-cache';
+import { EAGER_SYNC_ADMISSION_DB } from '../providers/eager-sync-admission';
 import { EAGER_SYNC_CACHE_DB } from '../providers/eager-sync-snapshot-cache';
 import { replaceAppWindowLocation } from './app-location';
 import { getRegisteredAuthClient } from './auth-client-singleton';
 import { getIpcServices } from './electron-ipc-client';
 import { isWarmWindow } from './desktop-window';
-import { PROMPT_SHORTCUT_DATA_PREFIX } from './prompt-shortcut-storage';
 import { ROOST_HISTORY_CACHE_DB } from './roost-history-cache';
+import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './roost-replica/db-names';
 import { SESSION_INPUT_DATABASE } from './session-input-storage';
 import {
   CLIENT_LOG_DATABASE,
@@ -53,33 +60,50 @@ const CACHE_CLEAR_FLAG = 'lody:clearCacheOnBoot';
 const CACHE_CLEAR_VALUE = '1';
 /** Flag value for the full local wipe. */
 const HARD_RESET_VALUE = 'all';
-/**
- * Legacy flag values written by builds that kept a durable session-send journal
- * (`force-cache` / `force-all` meant "clear even if sends are pending"). Every
- * clear is unconditional now, so they are read as their plain modes, which lets
- * a clear armed by such a build still complete on the first boot after upgrade.
- * Nothing writes them any more; drop them after one release.
- */
-const LEGACY_FORCED_CACHE_CLEAR_VALUE = 'force-cache';
-const LEGACY_FORCED_HARD_RESET_VALUE = 'force-all';
-
 export type PendingLocalClearMode = 'cache' | 'hard';
 
 /** IndexedDB databases created with static names (not suffixed per workspace). */
 const KNOWN_INDEXEDDB_NAMES = [
+  DIFF_BLOB_CACHE_DB,
   SESSION_INPUT_DATABASE,
   CLIENT_LOG_DATABASE,
   ROOST_HISTORY_CACHE_DB,
+  // Prior position-keyed Roost history cache replaced by v4 message-ID keyed cache.
+  'lody:roost-history-v3',
   // Durable session-send journal of earlier builds; no longer written, but an
   // upgraded install may still hold it, and a cache clear should remove it.
   'lody-session-send-v1',
   EAGER_SYNC_HIGH_WATER_DB_NAME,
   EAGER_SYNC_CACHE_DB,
+  EAGER_SYNC_ADMISSION_DB,
   'lody:repo-file-paths',
   'lody:repo-issues-prs',
   'lody:github-pr-cache',
+  'lody:github-review-comments',
   'lody:project-skills',
+  AVATAR_IMAGE_IDB_NAME,
 ];
+
+/** Only these replicas are reconstructible. Unknown databases may hold custody,
+ * trust pins or unacknowledged originals, even when named lody*. Keep the same
+ * policy for enumeration and explicit late callers; application registration
+ * cannot protect a database when cache recovery runs before application boot. */
+const REBUILDABLE_DATABASE_PREFIXES = [
+  'lody-loro-repo-db-',
+  'lody-loro-stream-cursors-',
+  `${ROOST_HISTORY_CACHE_DB}:`,
+  'lody:roost-history-v3:',
+  ROOST_HISTORY_REPLICA_DB_PREFIX,
+  'lody-roost-replica-',
+];
+function isRecoverableDatabase(name: string): boolean {
+  return (
+    name !== SESSION_INPUT_DATABASE &&
+    name !== CLIENT_LOG_DATABASE &&
+    (KNOWN_INDEXEDDB_NAMES.includes(name) ||
+      REBUILDABLE_DATABASE_PREFIXES.some((prefix) => name.startsWith(prefix)))
+  );
+}
 
 /**
  * Per-workspace IndexedDB names (`lody-loro-repo-db-<id>`,
@@ -122,6 +146,7 @@ function knownWorkspaceDatabaseNames(): string[] {
  * them; an ordinary cache repair must not force every share link to be reset.
  */
 const LOCAL_STORAGE_CACHE_KEYS = [
+  'lody:referral',
   // slug → workspaceId/name map (`local-storage-cache.ts`). Read by
   // `knownWorkspaceDatabaseNames()` to enumerate per-workspace databases, so
   // the localStorage pass below must run AFTER that enumeration.
@@ -135,13 +160,23 @@ const LOCAL_STORAGE_CACHE_KEYS = [
   // `@session:` slug → sessionId map (`mention-session-source.ts`); rebuilt from
   // the live session list as soon as a composer mounts.
   'lody:session-mention-slugs',
+  WORKSPACE_MEMBERS_DIRECTORY_CACHE_KEY,
+  WORKSPACE_SENDER_PROFILES_CACHE_KEY,
+  AVATAR_CACHE_INDEX_KEY,
 ];
 
-const LOCAL_STORAGE_CACHE_KEY_PREFIXES = [
-  // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
-  `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
-  `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
-];
+let localStorageCacheKeyPrefixes: readonly string[] | undefined;
+const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
+  localStorageCacheKeyPrefixes ??= [
+    'lody:scheduledMessageDraft:',
+    // Per-session `genui` render-failure fingerprints (`genui-diagnostics.ts`).
+    'lody:genui-diagnostics:v1:',
+    // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
+    `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
+    `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
+  ];
+  return localStorageCacheKeyPrefixes;
+};
 
 /** Remove the connection-state caches above. Never throws. */
 function clearLodyLocalStorageCaches(): void {
@@ -151,10 +186,11 @@ function clearLodyLocalStorageCaches(): void {
   } catch {
     return;
   }
+  const prefixes = getLocalStorageCacheKeyPrefixes();
   for (const key of keys) {
     if (
       LOCAL_STORAGE_CACHE_KEYS.includes(key) ||
-      LOCAL_STORAGE_CACHE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+      prefixes.some((prefix) => key.startsWith(prefix))
     ) {
       try {
         localStorage.removeItem(key);
@@ -224,14 +260,14 @@ async function deleteDatabases(names: string[]): Promise<string[]> {
 }
 
 /**
- * Delete every `lody*` IndexedDB database and Cache Storage entry, plus the
+ * Delete known rebuildable IndexedDB databases and `lody*` Cache Storage entries, plus the
  * localStorage connection-state caches (Streams JWT/gateway, workspace-info
  * map, cursor-bypass markers — see `LOCAL_STORAGE_CACHE_KEYS`). Preserves the
  * localStorage auth token, language, and preferences — this clears recoverable
  * local cache (Loro replica, stream cursors, mention/PR/skill/eager-sync caches,
  * image caches), not the user's session or settings.
  *
- * @param extraNames Additional IndexedDB names to delete unconditionally — e.g.
+ * @param extraNames Additional known rebuildable IndexedDB names to delete — e.g.
  *   the current workspace's databases, in case its info isn't cached yet. All
  *   visited workspaces are already covered via the cached workspace-info map.
  */
@@ -246,7 +282,7 @@ export async function clearAllLodyLocalCache(extraNames: string[] = []): Promise
     try {
       const databases = (await indexedDB.databases?.()) ?? [];
       for (const database of databases) {
-        if (database.name && database.name.startsWith('lody')) {
+        if (database.name && isRecoverableDatabase(database.name)) {
           names.add(database.name);
         }
       }
@@ -257,14 +293,7 @@ export async function clearAllLodyLocalCache(extraNames: string[] = []): Promise
     // A Shortcut outbox may contain the only copy of an offline save. Only the
     // explicitly destructive hard reset below may remove these databases. The
     // client log is what explains why a clear was needed, so it stays too.
-    failed = await deleteDatabases(
-      [...names].filter(
-        (name) =>
-          !name.startsWith(PROMPT_SHORTCUT_DATA_PREFIX) &&
-          name !== SESSION_INPUT_DATABASE &&
-          name !== CLIENT_LOG_DATABASE
-      )
-    );
+    failed = await deleteDatabases([...names].filter(isRecoverableDatabase));
   }
 
   if (typeof caches !== 'undefined') {
@@ -603,8 +632,8 @@ export function readPendingLocalClearMode(): PendingLocalClearMode | null {
   } catch {
     return null;
   }
-  if (raw === HARD_RESET_VALUE || raw === LEGACY_FORCED_HARD_RESET_VALUE) return 'hard';
-  if (raw === CACHE_CLEAR_VALUE || raw === LEGACY_FORCED_CACHE_CLEAR_VALUE) return 'cache';
+  if (raw === HARD_RESET_VALUE) return 'hard';
+  if (raw === CACHE_CLEAR_VALUE) return 'cache';
   return null;
 }
 
@@ -695,11 +724,7 @@ export async function maybeClearLodyCacheOnBoot(extraNames: string[] = []): Prom
   // Nothing was pending, or this caller has no extra databases to contribute.
   if (!mode || extraNames.length === 0) return;
   const failed = await deleteDatabases(
-    extraNames.filter(
-      (name) =>
-        mode === 'hard' ||
-        (!name.startsWith(PROMPT_SHORTCUT_DATA_PREFIX) && name !== SESSION_INPUT_DATABASE)
-    )
+    extraNames.filter((name) => mode === 'hard' || isRecoverableDatabase(name))
   );
   if (failed.length > 0) recordLateClearFailures(failed.length);
 }

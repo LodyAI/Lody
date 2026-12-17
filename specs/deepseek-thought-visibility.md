@@ -1,4 +1,4 @@
-# DeepSeek Harness thought visibility
+# Thought visibility
 
 Status: draft
 Translation: current
@@ -7,18 +7,18 @@ Translation: current
 
 ## Behavior
 
-In a builtin DeepSeek Harness conversation, users can expand an activity group
-and read the provider's emitted thoughts in order alongside tool calls. A group
-containing only thoughts has a Thought disclosure rather than disappearing.
-Thought-only groups default to expanded, including inside an expanded finished-work
-region, while an explicit collapse remains respected. Mixed thought/tool groups
-retain their existing expansion default. This applies to saved history and incoming output.
+Conversations with every provider group adjacent thoughts and tool calls in one
+default-closed disclosure, preserving their order. Prose and plan approval separate groups.
+Explicit toggles remain respected and search can reveal matching thoughts. New thoughts or tools
+must not change the reader’s expansion choice for the existing group. During streaming, prose stays
+visible. After completion, the shared finished-work disclosure collapses earlier
+thoughts, tools and intermediate prose, keeping the final answer tail visible.
+Users can expand the whole process again; search reveals matching folded prose.
+Interrupted turns without a final answer remain expanded. These rules apply to incoming output and saved history.
 
-Existing activity and finished-turn folding remain available. Thoughts remain
-thoughts: rendering does not convert them into normal assistant text or change
-stored history. Other providers retain their current visibility behavior.
-Provider identity comes from Session metadata, not the selected model name;
-using a DeepSeek model through another provider does not enable this exception.
+Thoughts retain their label and stored type; rendering does not turn them into
+ordinary assistant text or rewrite history. Visibility does not depend on the
+provider, its executable or the model name.
 
 ## Evidence
 

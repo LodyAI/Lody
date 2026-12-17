@@ -21,6 +21,12 @@ current history so a preflight snapshot cannot overwrite an intervening update.
 The real-Mirror regression is in
 [operation-progress-feedback.test.ts](../../tests/operation-progress-feedback.test.ts).
 
+## Database startup degradation
+
+Synchronous Inbox startup failure leaves ordinary human dispatch available without Inbox. Dependent MCP tools return retryable `INBOX_UNAVAILABLE` before accessing even cached storage; the local runtime warning clears after recovery or stop.
+Temporary failures retry from 30 seconds, doubling to a 10-minute cap; incompatible schema/protocol does not auto-retry. `stop` and `recoverStop` cancel retry.
+Partial startup detaches Inbox and drains its resources through the stop owner before replacement, without canceling or waiting for ordinary turns. Unknown input is never replayed; the [Inbox decision record](../../../../.agents/notes/implemented/architecture/2026-10-12-operation-inbox.md#database-startup-degradation) explains the remaining adapter scope.
+
 ## Effect and transaction ownership
 
 The native coordinator lives in `coordinator-workflow.ts`; `coordinator-model.ts`
@@ -29,10 +35,12 @@ wake tickets and retry fibers. The old coordinator class is a registered applica
 entry point, not a second reconciliation loop. Concrete Session/history/OS effects
 are in `platform/`; these upstream Promise adapters still require their own migration.
 
-Ordinary coordinator steps compose directly with `yield*`. Only deadline,
-materialization retry and best-effort progress boundaries inspect failure Causes.
-Interruption propagates instead of becoming a completed Operation or a progress
-warning; recoverable failures keep the complete Cause. Activity/epoch admission
+Ordinary coordinator steps compose directly with `yield*`. Deadline,
+materialization retry, best-effort progress, per-batch receipt projection and
+per-operation reconciliation boundaries inspect failure Causes so one unreadable
+Session document cannot block unrelated Operations or Inbox wakes.
+Interruption propagates instead of becoming a completed Operation or a warning;
+recoverable failures keep the complete Cause. Activity/epoch admission
 remains authoritative; immutable repository aliases need no replacement checks.
 
 `OrchestrationDatabase` owns one scoped SQLite connection. Disk and `:memory:` Layers
@@ -46,7 +54,7 @@ the original cause and a busy/storage/invariant classification. Reopen and multi
 behavior still require disk tests. Session configuration is frozen in intents/batches;
 the unused session-row configuration read/write is removed without a schema migration.
 
-`inbox/execution-owner.ts` hides input/batch identity, resource registration, raw
+`inbox/execution-owner.ts` hides input/batch identity, cleanup terminate handles, raw
 requests, submission, settlement and release recovery. Session callers use this
 handle rather than SQL. Its `submit` starts transport and records the submitted
 receipt; callers cannot manually interleave begin/prepare/submit/settle through the
@@ -59,58 +67,33 @@ retry first recovers retained resources, then starts a replacement.
 ## Completion consumption
 
 `inbox/sqlite.ts` indexes results in the existing completion transaction, fixes release
-watermarks and persists input/batch/resource receipts. `inbox/service.ts` owns coalesced
+watermarks and persists input/batch/release receipts. `inbox/service.ts` owns coalesced
 signals, scoped workers and the shared admission gate. `inbox/legacy.ts` registers the
-single host runtime and the unfinished Session adapter. `inbox/recovery.ts` supplies the pure disappearance rule; the process probe is a platform capability. It proves
-resource disappearance conservatively; unsupported or missing identities remain blocked.
-Session admission locks retain both waiters and holders, then evict only at zero references.
-Projected receipt cache entries follow retained SQLite receipt identities/statuses. Release
-retries own a private mutable receipt, leaving the caller event unchanged.
+single host runtime and the unfinished Session adapter. Interrupted executions retire without replay; the Session layer may follow one with a separate Lody-authored `continue` input, detected from Session metadata, not from this store ([continuation spec](../../../../specs/interrupted-turn-continuation.md)). Startup retires old active inputs and clears legacy
+blocks; `blocked` and `inbox_resources` are otherwise neither read nor written. Restart retirement
+currently emits a warning rather than a history notice because activation owns SQLite only.
 
-Missing or incomplete journals stay fail-closed across restart, including the gap
-between `begin` and the first acquisition. A rejected send with confirmed blocked
-ownership writes a durable `chat_failed` notice containing exact machine, workspace,
-session and execution context plus an inspection-only command. Ordinary admission
-conflicts are not described as stale-resource proof.
+Unconfirmed release returns the slot and detaches the old
+Agent before waking a successor. Cleanup gets one background attempt with a five-second
+budget; cleanup failure is logged and cannot gate input or shutdown. Cleanup completion
+always retries the old execution's release write. Admission retries retirement once for a
+slot absent from the service's live execution ID set; a persistent write failure emits a disk-space chat notice instead
+of leaving the session dependent on restart. IDs stay live until successful release or
+detached retirement, independently of the replaceable turn runtime index. Preparation failure
+always drops its matching runtime/current-turn registration and any owned live execution ID,
+even if the compensating release rolls back; later admission can retry that stale database slot.
+Cleanup addresses only the
+retired execution, so it cannot clear a successor's slot. Failed exits grant no automatic
+intent, but later wakeable receipts can proceed. Process identities are not journaled;
+restart orphan-process cleanup is deferred. The offline recovery command and startup PID
+proof are removed. See the [availability decision](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md).
 
-Quit Desktop and stop the daemon on the owning machine. Outside an Agent session,
-run the notice's command using the same local account and `LODY_DATA_DIR`:
+Shared SQLite `busy` failures stop the current retry/prepare pass: another receipt cannot acquire the same writer lock, and repeating its synchronous five-second wait would freeze the daemon repeatedly. One interruptible scope-owned retry starts after 250 ms, doubles to a two-second cap, and coalesces scan wakes during backoff. Explicit admission, Stop and submit do not depend on that flag. Successful scanning resets the delay; scope closure cancels the retry. Row-local errors and `SQLITE_FULL` still attempt independent work, retaining failed receipts and full Causes. The native five-second wait for an individual SQL call remains unchanged.
 
-```sh
-lody session recover-inbox --machine '<machineId>' --workspace '<workspaceId>' -- '<sessionId>'
-```
+Session admission locks retain waiters and holders until zero references. Projected
+receipt caches follow SQLite identities/statuses; release retries own a private receipt.
 
-Inspection holds the Host lease and opens SQLite read-only without migrating. It
-returns resource evidence, a snapshot token and a separate recovery command; an
-unsupported schema fails explicitly. Commands are quoted for POSIX shells or
-PowerShell on Windows. Only after independently verifying **all** old processes and
-requests, including unrecorded descendants, are released, run the matching command:
-
-```sh
-# Exact execution; copy both values from inspection.
-lody session recover-inbox --machine '<machineId>' --workspace '<workspaceId>' --execution '<executionId>' --snapshot '<token>' --confirm-resources-released -- '<sessionId>'
-# blocked=1 with no active execution has a dedicated path, not a fabricated ID.
-lody session recover-inbox --machine '<machineId>' --workspace '<workspaceId>' --orphan '<token>' --confirm-resources-released -- '<sessionId>'
-```
-
-Missing ownership or a dead daemon PID is not release evidence. Known live roots,
-probe warnings, cross-platform records and ambiguous owners reject recovery. The
-transaction compares the snapshot of all session ownership, resource, input, batch
-and intent facts after the probe. Any change requires another inspection. A dedicated
-recovery audit stores the token and nullable real execution ID atomically with pause,
-old-input retirement and resource release. Repeating a completed request performs no
-writes and reports that the Inbox is no longer blocked.
-
-Unlike Stop, operator recovery does not cancel unrelated queued input. History and
-unconsumed results survive; already submitted/unknown results cannot enter another
-batch. Recovery creates no wake intent and stays paused. After restart, fresh human
-**or Agent-chat** input clears the pause and allows saved work to proceed; recovery
-is not a durable human-only hold. Unknown old requests require a new send. No remote
-RPC, MCP recovery tool, automatic Windows unlock, or live-process termination is added.
-See the [manual recovery decision](../../../../.agents/notes/implemented/bug-fix/2026-10-21-manual-inbox-recovery.md)
-and [deferred Windows containment proposal](../../../../.agents/notes/proposed/architecture/2026-10-21-windows-inbox-containment.md).
-
-`session-execution-service.ts` calls the actual prompt primitive while holding admission.
+`session-execution-service.ts` calls`session-execution-service.ts` calls the actual prompt primitive while holding admission.
 A batch is one system history item plus one model input, even when details require pages.
 Inline context intentionally previews at most 50 members and 64 KiB; batch_get reads all fixed members.
 `batch-page.ts` returns complete large members in bounded JSON fragments. The execution
@@ -137,18 +120,18 @@ Explicit no-pause cancellation and Operation cancellation remain supported.
 
 Batch membership is immutable. History projection is an idempotent stable-ID write outside the transaction and grants no dispatch permission. Enforce unique release records, intent-to-automatic-batch binding, human-input-to-submittable-batch binding, and at most one live claim per result. Superseded batches retain member history; only current claims/bindings grant eligibility. Automatic batches require `memberCount > 0`, consistent with actual membership; both batch creation and submission fencing validate this condition.
 
-| Transition | Atomic write set and conditions |
-| --- | --- |
-| Completion → queued receipt/pending intent | Persist result and wake eligibility in the completion transaction. If idle, unpaused, unblocked, without accepted input or an existing live intent, record one pending intent. Busy/paused results stay queued |
-| First normal release → boundary record/pending intent | Atomically save the unique release record. Create one pending intent only if wakeable results remain and no queued input takes priority. Duplicate releases never grant another intent |
-| Pending intent → prepared/settled_empty | Conditionally claim intent, snapshot the current queue watermark, require a wakeable result and include all unconsumed/unclaimed results through that watermark. Only nonempty results atomically create fixed batch/members, live claims and input binding. Empty results atomically settle intent as terminal settled_empty without batch/execution or reactivation. Pending human input prevents this automatic branch |
-| Human input → prepared/original batch-free path | With results, bind trusted input receipt to a nonempty batch; without results, create no batch and retain the ordinary human-input path. Freeze original prompt/attachments/configuration |
-| Unsubmitted automatic batch → yield to human | Require old batch still prepared; supersede old intent/batch, transfer all live claims, create new fixed membership and human-input binding in one transaction. Failure rolls everything back; never release and bind in separate transactions |
-| Prepared → submitting | Under the shared gate, conditionally update owner/pause/acceptance sequence/execution identity/claim/binding, also verify automatic batch memberCount > 0, and persist unique submission token; immediately start transport afterward |
-| Begun, unsubmitted → withdrawn | Only the active execution with no release receipt, journaled resource, or fenced/submitted batch for its input may clear the active slot. Write no receipt and leave the input unfinished, so the same execution ID may begin it again and its prepared batch keeps its claims. A turn that stays pending after an unverified machine-access check uses this instead of release |
-| Prepared → paused/invalid | Require no submission fence; invalidate intent/binding and release claims as passive queued data, with pause in the same transaction; do not restore automatic eligibility |
-| Submitting → submitted/unknown | Persist receipt and retain non-resubmittable members. Unknown never returns to prepared/queued. Proven non-invocation records not_submitted for the recovery entry, without automatic replay |
-| Submitted/unknown → settled | Update settlement/consumption and Cause only; duplicate settlement is idempotent and invokes no provider. Settled uncertainty is not confirmed model success |
+| Transition                                            | Atomic write set and conditions                                                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Completion → queued receipt/pending intent            | Persist result and wake eligibility in the completion transaction. If idle, unpaused, unblocked, without accepted input or an existing live intent, record one pending intent. Busy/paused results stay queued                                                                                                                                                                                                            |
+| First normal release → boundary record/pending intent | Atomically save the unique release record. Create one pending intent only if wakeable results remain and no queued input takes priority. Duplicate releases never grant another intent                                                                                                                                                                                                                                    |
+| Pending intent → prepared/settled_empty               | Conditionally claim intent, snapshot the current queue watermark, require a wakeable result and include all unconsumed/unclaimed results through that watermark. Only nonempty results atomically create fixed batch/members, live claims and input binding. Empty results atomically settle intent as terminal settled_empty without batch/execution or reactivation. Pending human input prevents this automatic branch |
+| Human input → prepared/original batch-free path       | With results, bind trusted input receipt to a nonempty batch; without results, create no batch and retain the ordinary human-input path. Freeze original prompt/attachments/configuration                                                                                                                                                                                                                                 |
+| Unsubmitted automatic batch → yield to human          | Require old batch still prepared; supersede old intent/batch, transfer all live claims, create new fixed membership and human-input binding in one transaction. Failure rolls everything back; never release and bind in separate transactions                                                                                                                                                                            |
+| Prepared → submitting                                 | Under the shared gate, conditionally update owner/pause/acceptance sequence/execution identity/claim/binding, also verify automatic batch memberCount > 0, and persist unique submission token; immediately start transport afterward                                                                                                                                                                                     |
+| Begun, unsubmitted → withdrawn                        | Only the active execution with no release receipt, journaled resource, or fenced/submitted batch for its input may clear the active slot. Write no receipt and leave the input unfinished, so the same execution ID may begin it again and its prepared batch keeps its claims. A turn that stays pending after an unverified machine-access check uses this instead of release                                           |
+| Prepared → paused/invalid                             | Require no submission fence; invalidate intent/binding and release claims as passive queued data, with pause in the same transaction; do not restore automatic eligibility                                                                                                                                                                                                                                                |
+| Submitting → submitted/unknown                        | Persist receipt and retain non-resubmittable members. Unknown never returns to prepared/queued. Proven non-invocation records not_submitted for the recovery entry, without automatic replay                                                                                                                                                                                                                              |
+| Submitted/unknown → settled                           | Update settlement/consumption and Cause only; duplicate settlement is idempotent and invokes no provider. Settled uncertainty is not confirmed model success                                                                                                                                                                                                                                                              |
 
 Use `BEGIN IMMEDIATE` for claims. All batches snapshot the current watermark at claim. Wake eligibility grants admission, not a membership filter. The replacement batch may include newly available results; old membership history stays unchanged. Post-claim arrivals remain queued. History failure is pre-submission; uncertainty beyond the fence remains unknown and rebuilding history cannot restore submission eligibility.
 
@@ -158,9 +141,12 @@ Operation completion writes directly into `inbox_results` in the same transactio
 there is no Delivery table, insert trigger or separate per-result execution claim.
 A persistent sequence counter survives deletion so post-claim results cannot enter a fixed batch.
 Settlement records consumption time; consumed payloads expire after seven days, while
-unfinished creation progress keeps its Operation until projection is settled. Retired
+unfinished operation progress keeps its Operation until projection is settled. An
+idempotent one-time `chat_progress_settlements_backfilled` flag settles pre-existing
+finished `session_chat*` rows without bumping `schema_version` above 2, so upgrading
+does not retroactively publish progress cards for old chats. Retired
 Operation IDs still prevent replay. Pending result data is passive, not busy work;
-automation admission observes active Operations, executions, blocked resources and runnable intents.
+automation admission observes active Operations, executions and runnable intents.
 
 Schema v2 deletes only `deliveries` and `delivery_execution_state`. Released Operation
 rows, author/input snapshots, materialization/progress state and retired IDs survive
@@ -176,6 +162,52 @@ Session/ACP consumers. It is not an old Delivery scheduler or data compatibility
 `operation_completion` and its stable `deliveryId` remain the batch member's display
 format; old per-member continuation statuses and notices are removed.
 
+Unclaimed `inbox_results` rows are also surfaced mid-turn: `lody_session_status_many`
+attaches `unreadCompletedOperations` per target Session, and non-error Session MCP tool
+replies append a compact `[Lody Inbox]` text block naming unread operations. Reading a
+finished Operation with `lody_operation` (`action: "get"`), or reading all succeeded
+assistant turns of an unclaimed Operation in full via `lody_session_history`, marks that
+unclaimed `inbox_results` row consumed without disturbing already-claimed batches or
+removing the durable `operations` row. `batchPreview` formats standard completions with
+structured operation/item headers and unescaped output text.
+
+## Output previews
+
+A succeeded item's `output` previews the target's visible assistant text: every text item,
+joined by blank lines. Up to 8,000 estimated tokens (`estimateTextTokens`, capped at 48 KiB
+UTF-8) it is the whole text; beyond that `output-preview.ts` keeps ~45% from the start and
+~55% from the end and records `totalChars`, the omitted `[from, to)` range and
+`continue {sessionId, turnId, offset}`, written before `text` so a reader that keeps only
+the start of the JSON still has them. Offsets count Unicode code points, like
+`lody_session_history` `maxChars`, and a history read by `turnId` pages the same joined text,
+so `continue` with `maxChars = to - from` (at most 100,000 per read, then `nextOffset`)
+returns exactly the omitted range. When the store bounds a whole completion to 128 KiB it
+re-cuts each preview from its own head and tail, keeping the range exact; previews stored
+before ranges keep their byte-only `omittedBytes` treatment. The copy written into Session
+history (`operation_completion`) stays bounded to 8 KiB per item (64 KiB total) and keeps
+only `text`/`truncated`/`omittedBytes`, because older desktop and mobile readers parse that
+shape strictly
+([decision](../../../../.agents/notes/implemented/feature/2026-12-01-operation-output-continuation.md)).
+
+## Chain depth cap
+
+Automatic receipt continuations keep
+`Math.max(current, sessionLastChainDepth, ...memberDepths)` without adding a hop, so
+receiving a delegated target's completion receipt does not accumulate hops across
+back-and-forth exchanges while chained dispatches (`A -> B -> C -> ...`) still advance
+by one per hop and an older idle receipt cannot regress a Session below an intervening
+agent turn's depth (until a fresh human input resets `last_chain_depth`). An automatic
+batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results and report,
+but the MCP guard stops it from delegating. A deeper batch marks its intent
+`depth_limited`, wakes reconciliation via `onDepthLimited`, and leaves its results
+queued so the next human input claims them (and supersedes any unreported
+`depth_limited` intent for that user). `CoordinatorWorkflow.reportDepthLimitedResults`
+upserts one `agent_warning` notice (`source: delegationChainResultsHeld`) per such
+intent with a positive user-scoped pending count, retiring zero-count intents silently,
+then marks it `depth_limited_reported`. A failed write warns and is retried on the next
+reconciliation; it never blocks other reconciliation. Rationale:
+[bound agent message chains](../../../../.agents/notes/implemented/bug-fix/2026-10-11-bound-agent-message-chains.md).
+
 ## Message-author snapshots
 
 `operation_authors` stores source identity and per-target Role display snapshots in
@@ -188,7 +220,6 @@ Never reconstruct historical display details from current catalogs. See the [con
 
 Decision rationale, verification limits and future steer conditions are maintained in
 the [implementation record](../../../../.agents/notes/implemented/architecture/2026-10-12-operation-inbox.md).
-
 
 ## Silent target Stop
 
@@ -205,3 +236,13 @@ have a consumed Inbox tombstone in the finish transaction: no intent, no future
 human batch, and no duplicate/restart replay, while normal retention still works.
 Partial batches deliver the remaining targets. Requester cancellation, failed
 turns and timeouts do not acquire a user-stop cause.
+
+## Standalone fire-and-forget creates
+
+When a single or batch `lody_session_create` item specifies `standalone: true`, the
+coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
+`assistantTurnId` per the XOR schema) as soon as its target input is durable, without
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+atomically persists the terminal `items_json` snapshot alongside `completion_json` so
+reconciliation stops polling, and `operation_progress` maps standalone terminal items to
+`'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

@@ -1,3 +1,5 @@
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import { control } from '@lody/ui/tokens/scales.stylex';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -18,7 +20,8 @@ import {
 } from '@/hooks/use-local-project-file-paths';
 import { buildFileTreeFromPaths, markFileTreeModified } from '@/lib/file-tree';
 import { getBasename } from '@/lib';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
+import * as stylex from '@stylexjs/stylex';
 import {
   flattenVisibleFileTreeRows,
   pruneExpandedFileTreeIds,
@@ -37,7 +40,7 @@ import {
   resolveSessionRepoFullName,
 } from '@/lib/session-local-file-source';
 import { chooseSessionFileSurfaceSource } from '@/lib/session-file-source-selection';
-import { logCodeCollabDebug } from '@/lib/code-collab-debug';
+import { logCodeCollabDebug, warnCodeCollab } from '@/lib/code-collab-debug';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import { currentWorkspaceIdAtom, getMachineMetaByIdAtomFamily, userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -51,6 +54,8 @@ import {
   DefaultFileIcon,
   DefaultFolderIcon,
 } from '@/components/icons/file-icons';
+import { themeColors } from '../../../style/theme-colors.stylex';
+import { themeDuration, themeSpace } from '../../../style/theme-scale.stylex';
 
 interface FileTreeViewProps {
   session: SessionMeta;
@@ -84,6 +89,81 @@ const VIRTUAL_FILE_TREE_OVERSCAN = 12;
 const TREE_INDENT_PX = 8;
 const EMPTY_FILE_TREE: FileTreeItem[] = [];
 
+const styles = stylex.create({
+  modified: { color: 'hsl(var(--modified-file))' },
+  skeletonSurface: { height: '100%', overflow: 'hidden' },
+  tree: { minWidth: 0 },
+  treeVirtual: { position: 'relative', minWidth: 0 },
+  row: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    paddingRight: themeSpace[2],
+    textAlign: 'left',
+    fontSize: '0.9em',
+    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
+    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
+    // and a utility-layer shadow beats the base layer's inset focus ring. So
+    // the row showed NO focus indicator at all. Keep it that way.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  /**
+   * The row's fill and ink. A selected row keeps the selection fill, and a
+   * focus-visible row shows the hover fill even when it is selected — the
+   * `:hover:not(:focus-visible)` split keeps the two states apart.
+   */
+  rowInk: {
+    backgroundColor: {
+      default: null,
+      ':hover': themeColors.hover,
+      ':focus-visible': themeColors.hover,
+    },
+    color: { default: null, ':hover': themeColors.hoverForeground },
+  },
+  rowSelected: {
+    backgroundColor: {
+      default: themeColors.selection,
+      ':hover:not(:focus-visible)': themeColors.selection,
+      ':focus-visible': themeColors.hover,
+    },
+    color: { default: themeColors.selectionForeground, ':hover': themeColors.selectionForeground },
+  },
+  rowDisabled: { cursor: 'not-allowed', opacity: control.disabledOpacity },
+  /** The virtualized row is placed by the virtualizer, not by the flow. */
+  rowVirtual: { position: 'absolute', left: 0, top: 0 },
+  chevron: {
+    marginRight: themeSpace[0.5],
+    height: themeSpace[4],
+    width: themeSpace[4],
+    flexShrink: 0,
+    color: 'hsl(var(--muted-foreground) / 0.7)',
+    transitionProperty: 'transform, translate, scale, rotate',
+    transitionDuration: themeDuration[200],
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  chevronOpen: { rotate: '90deg' },
+  rowIcon: {
+    marginRight: themeSpace[1],
+    height: themeSpace[4],
+    width: themeSpace[4],
+    flexShrink: 0,
+  },
+  rowName: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  scrollArea: { height: '100%' },
+  treePadding: { padding: themeSpace[1] },
+  retryIcon: { height: themeSpace[3.5], width: themeSpace[3.5] },
+  truncatedNote: {
+    paddingTop: themeSpace[2],
+    fontSize: '0.8em',
+    color: themeColors.mutedForeground,
+  },
+});
+
 // All loading phases map to the same skeleton surface for the user; the distinct
 // branch names are kept only so the debug console can tell them apart.
 type FileTreeRenderBranch =
@@ -101,7 +181,7 @@ type FileTreeRenderBranch =
 // of introducing its own scrollbar while real content is still loading.
 function FileTreeSkeletonSurface() {
   return (
-    <div className="h-full overflow-hidden">
+    <div {...stylex.props(styles.skeletonSurface)}>
       <FileTreeSkeleton />
     </div>
   );
@@ -146,7 +226,7 @@ const fileTreeToTreeData = (
         ...(lazyDirectoryId === undefined || onLazyDirectoryOpen === undefined
           ? {}
           : { onClick: () => onLazyDirectoryOpen(lazyDirectoryId) }),
-        className: item.modified ? 'text-modified-file' : undefined,
+        xstyle: item.modified ? styles.modified : undefined,
       };
     }
 
@@ -156,7 +236,7 @@ const fileTreeToTreeData = (
       name,
       icon: FileIcon,
       onClick: () => onFileOpen(item.path),
-      className: item.modified ? 'text-modified-file' : undefined,
+      xstyle: item.modified ? styles.modified : undefined,
     };
   };
 
@@ -310,7 +390,7 @@ function VirtualFileTree({
 
   if (!shouldVirtualizeRows) {
     return (
-      <div role="tree" className="min-w-0">
+      <div role="tree" {...stylex.props(styles.tree)}>
         {rows.map((row) => (
           <VirtualFileTreeRow
             key={row.item.id}
@@ -331,7 +411,7 @@ function VirtualFileTree({
   return (
     <div
       role="tree"
-      className="relative min-w-0"
+      {...stylex.props(styles.treeVirtual)}
       style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
     >
       {virtualItems.map((virtualItem) => {
@@ -376,6 +456,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   readonly onToggleDirectory: (itemId: string) => void;
   readonly fileMenuItems?: readonly SessionFileMenuItem[];
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const item = row.item;
   const disabled = item.disabled === true;
   const isLeaf = !row.hasChildren;
@@ -391,8 +472,9 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
     if (disabled) return;
     onSelect(item.id);
     if (row.hasChildren) {
+      const willOpen = !row.isOpen;
       onToggleDirectory(item.id);
-      item.onClick?.();
+      if (willOpen) item.onClick?.();
       return;
     }
     item.onClick?.();
@@ -402,6 +484,16 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   // uninitialized); only a file has none. `hasChildren` cannot stand in for
   // this — an empty directory has none either.
   const isFile = item.children === undefined;
+  const rowProps = stylex.props(
+    styles.row,
+    styles.rowInk,
+    selected && styles.rowSelected,
+    disabled && styles.rowDisabled,
+    // `w-full` resolves against the positioned ancestor once absolute, so
+    // the hover/selection background still spans the full row.
+    virtualStart !== undefined && styles.rowVirtual,
+    item.xstyle
+  );
   const rowButton = (
     <button
       type="button"
@@ -410,21 +502,14 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
       aria-level={row.level + 1}
       aria-selected={selected}
       disabled={disabled}
-      className={cn(
-        'group flex w-full items-center pr-2 text-left text-[0.9em] outline-none hover:bg-hover hover:text-hover-foreground focus-visible:bg-hover focus-visible:ring-1 focus-visible:ring-ring',
-        // `w-full` resolves against the positioned ancestor once absolute, so
-        // the hover/selection background still spans the full row.
-        virtualStart !== undefined && 'absolute left-0 top-0',
-        selected &&
-          'bg-selection text-selection-foreground hover:bg-selection hover:text-selection-foreground',
-        disabled && 'cursor-not-allowed opacity-50',
-        item.className
-      )}
+      {...rowProps}
       style={{
+        ...rowProps.style,
         height: `${virtualSize ?? VIRTUAL_FILE_TREE_ROW_HEIGHT_PX}px`,
         paddingLeft,
         ...(virtualStart === undefined ? {} : { transform: `translateY(${virtualStart}px)` }),
       }}
+      className={cn(rowProps.className, 'group', item.className)}
       onClick={activate}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -446,15 +531,10 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
       }}
     >
       {row.hasChildren ? (
-        <ChevronRight
-          className={cn(
-            'mr-0.5 h-4 w-4 shrink-0 text-muted-foreground/70 transition-transform duration-200',
-            row.isOpen && 'rotate-90'
-          )}
-        />
+        <ChevronRight {...stylex.props(styles.chevron, row.isOpen && styles.chevronOpen)} />
       ) : null}
-      <Icon className="mr-1 h-4 w-4 shrink-0" />
-      <span className="min-w-0 truncate" title={item.id}>
+      <Icon className={stylex.props(styles.rowIcon).className} />
+      <span {...stylex.props(styles.rowName)} title={item.id}>
         {item.name}
       </span>
     </button>
@@ -471,14 +551,14 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger>{rowButton}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-[190px]">
+      <ContextMenu.Content minWidth={190}>
         {visibleMenuItems.map((menuItem) => {
           const ItemIcon = menuItem.icon;
           return (
             <ContextMenu.Item
               key={menuItem.id}
               icon={ItemIcon}
-              onClick={() => menuItem.run(item.id)}
+              onClick={() => menuItem.run(item.id, writeTextToClipboard)}
             >
               {menuItem.label}
             </ContextMenu.Item>
@@ -489,6 +569,133 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   );
 });
 
+function useLazyDirectoryOpen(
+  fileProvider: FileWorkspaceProvider | null | undefined
+): (directoryId: string) => void {
+  const initializingDirectoriesRef = useRef<Set<string>>(new Set());
+  return useCallback(
+    (directoryId: string) => {
+      if (!fileProvider?.initializeDirectory) return;
+      if (initializingDirectoriesRef.current.has(directoryId)) return;
+      initializingDirectoriesRef.current.add(directoryId);
+      void fileProvider
+        .initializeDirectory(directoryId)
+        .catch((error: unknown) => {
+          warnCodeCollab('provider lazy directory load failed', {
+            directoryId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => {
+          initializingDirectoriesRef.current.delete(directoryId);
+        });
+    },
+    [fileProvider]
+  );
+}
+
+type FileTreeBodyProps = {
+  readonly branch: 'loading' | 'local-error' | 'unavailable' | 'empty' | 'tree';
+  readonly items: FileTreeItem[];
+  readonly changedFilePaths?: readonly string[];
+  readonly handleOpenFile: (filePath: string) => void;
+  readonly onLazyDirectoryOpen?: (directoryId: string) => void;
+  readonly viewStateKey?: string;
+  readonly fileMenuItems?: readonly SessionFileMenuItem[];
+  readonly message?: string;
+  readonly localError?: string | null;
+  readonly onRetry?: () => void;
+  readonly truncatedNote?: string | null;
+};
+
+function FileTreeBody({
+  branch,
+  items,
+  changedFilePaths,
+  handleOpenFile,
+  onLazyDirectoryOpen,
+  viewStateKey,
+  fileMenuItems,
+  message,
+  localError,
+  onRetry,
+  truncatedNote,
+}: FileTreeBodyProps) {
+  const { t } = useTranslation();
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
+  const fileTreeData = useMemo(() => {
+    const marked = changedFilePathSet ? markFileTreeModified(items, changedFilePathSet) : items;
+    return fileTreeToTreeData(marked, handleOpenFile, onLazyDirectoryOpen);
+  }, [changedFilePathSet, items, handleOpenFile, onLazyDirectoryOpen]);
+
+  if (branch === 'loading') {
+    return <FileTreeSkeletonSurface />;
+  }
+  if (branch === 'local-error') {
+    return (
+      <FileTreeStatePanel
+        icon={FileWarning}
+        tone="error"
+        title={t('sessions.codeSession.files.loadErrorTitle', "Couldn't load files")}
+        description={
+          localError ?? t('sessions.localProject.files.loadFailed', 'Failed to load files.')
+        }
+        action={
+          onRetry ? (
+            <Button variant="secondary" size="small" onClick={onRetry}>
+              <RefreshCw {...stylex.props(styles.retryIcon)} />
+              {t('sessions.codeSession.files.retry', 'Try again')}
+            </Button>
+          ) : undefined
+        }
+      />
+    );
+  }
+  if (branch === 'unavailable') {
+    return (
+      <FileTreeStatePanel
+        icon={CloudOff}
+        title={t('sessions.codeSession.files.unavailableTitle', 'Files unavailable')}
+        description={
+          message ?? t('sessions.codeSession.files.unavailable', 'Files are unavailable.')
+        }
+        action={
+          onRetry ? (
+            <Button variant="secondary" size="small" onClick={onRetry}>
+              <RefreshCw {...stylex.props(styles.retryIcon)} />
+              {t('sessions.codeSession.files.retry', 'Try again')}
+            </Button>
+          ) : undefined
+        }
+      />
+    );
+  }
+  if (branch === 'empty') {
+    return (
+      <FileTreeStatePanel
+        icon={FolderOpen}
+        title={t('sessions.codeSession.files.emptyTitle', 'No files here')}
+        description={message ?? t('sessions.codeSession.noFiles', 'This directory is empty.')}
+      />
+    );
+  }
+
+  return (
+    <ScrollArea {...stylex.props(styles.scrollArea)} viewportRef={scrollViewportRef}>
+      <div {...stylex.props(styles.treePadding)}>
+        <VirtualFileTree
+          data={fileTreeData}
+          viewportRef={scrollViewportRef}
+          viewStateKey={viewStateKey}
+          {...(fileMenuItems === undefined ? {} : { fileMenuItems })}
+        />
+        {truncatedNote ? <div {...stylex.props(styles.truncatedNote)}>{truncatedNote}</div> : null}
+      </div>
+    </ScrollArea>
+  );
+}
+
 function ControlledFileTreeView({
   handleOpenFile,
   fileProvider,
@@ -498,30 +705,10 @@ function ControlledFileTreeView({
   viewStateKey,
   fileMenuItems,
 }: ControlledFileTreeViewProps) {
-  const { t } = useTranslation();
-  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
-  const initializingDirectoriesRef = useRef<Set<string>>(new Set());
   const providerFileTree = useFileWorkspaceTree(fileProvider, {
     enabled: Boolean(fileProvider),
   });
-  const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
-  const handleLazyDirectoryOpen = useCallback(
-    (directoryId: string) => {
-      if (!fileProvider?.initializeDirectory) return;
-      if (initializingDirectoriesRef.current.has(directoryId)) return;
-      initializingDirectoriesRef.current.add(directoryId);
-      void fileProvider.initializeDirectory(directoryId).finally(() => {
-        initializingDirectoriesRef.current.delete(directoryId);
-      });
-    },
-    [fileProvider]
-  );
-  const fileTreeData = useMemo(() => {
-    const tree = changedFilePathSet
-      ? markFileTreeModified(providerFileTree.state, changedFilePathSet)
-      : providerFileTree.state;
-    return fileTreeToTreeData(tree, handleOpenFile, handleLazyDirectoryOpen);
-  }, [changedFilePathSet, providerFileTree.state, handleOpenFile, handleLazyDirectoryOpen]);
+  const handleLazyDirectoryOpen = useLazyDirectoryOpen(fileProvider);
   const message = providerFileTree.message ?? fileProviderMessage;
 
   // Collapse the connecting/ready phases into a single "loading" surface: the
@@ -557,41 +744,18 @@ function ControlledFileTreeView({
     renderBranch,
   ]);
 
-  if (renderBranch === 'loading') {
-    return <FileTreeSkeletonSurface />;
-  }
-  if (renderBranch === 'unavailable') {
-    return (
-      <FileTreeStatePanel
-        icon={CloudOff}
-        title={t('sessions.codeSession.files.unavailableTitle', 'Files unavailable')}
-        description={
-          message ?? t('sessions.codeSession.files.unavailable', 'Files are unavailable.')
-        }
-      />
-    );
-  }
-  if (renderBranch === 'empty') {
-    return (
-      <FileTreeStatePanel
-        icon={FolderOpen}
-        title={t('sessions.codeSession.files.emptyTitle', 'No files here')}
-        description={message ?? t('sessions.codeSession.noFiles', 'This directory is empty.')}
-      />
-    );
-  }
-
   return (
-    <ScrollArea className="h-full" viewportRef={scrollViewportRef}>
-      <div className="p-1">
-        <VirtualFileTree
-          data={fileTreeData}
-          viewportRef={scrollViewportRef}
-          viewStateKey={viewStateKey}
-          {...(fileMenuItems === undefined ? {} : { fileMenuItems })}
-        />
-      </div>
-    </ScrollArea>
+    <FileTreeBody
+      branch={renderBranch}
+      items={providerFileTree.state}
+      changedFilePaths={changedFilePaths}
+      handleOpenFile={handleOpenFile}
+      onLazyDirectoryOpen={handleLazyDirectoryOpen}
+      viewStateKey={viewStateKey}
+      fileMenuItems={fileMenuItems}
+      message={message}
+      onRetry={fileProvider ? providerFileTree.retry : undefined}
+    />
   );
 }
 
@@ -604,24 +768,22 @@ export const FileTreeView = (props: FileTreeViewProps) => {
   return <AutoFileTreeView {...props} />;
 };
 
-export function FileTreeProviderView(props: ControlledFileTreeViewProps) {
-  return <ControlledFileTreeView {...props} />;
-}
+export const FileTreeProviderView = ControlledFileTreeView;
+
+type AutoFileTreeViewProps = Omit<
+  FileTreeViewProps,
+  'fileProvider' | 'fileProviderPending' | 'autoCodeCollab'
+>;
 
 const AutoFileTreeView = ({
   session,
   handleOpenFile,
-  fileProvider,
-  fileProviderPending,
   fileProviderMessage,
-  autoCodeCollab = true,
   changedFilePaths,
   viewStateKey,
   fileMenuItems,
-}: FileTreeViewProps) => {
+}: AutoFileTreeViewProps) => {
   const { t } = useTranslation();
-  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
-  const initializingDirectoriesRef = useRef<Set<string>>(new Set());
   // Bumping this nonce changes the local file refresh token, which re-triggers a
   // load in useLocalProjectFilePaths — the cheap way to expose a "Try again" for
   // read errors without threading an imperative refetch through the hook.
@@ -678,9 +840,7 @@ const AutoFileTreeView = ({
       sessionId: localFileSource.sessionId,
     };
   }, [localFileSource, session.machineId]);
-  const hasControlledFileProvider = fileProvider !== undefined || fileProviderPending !== undefined;
-  const shouldPreferLocalBeforeAutoProvider =
-    !hasControlledFileProvider && Boolean(localFilePathsSource);
+  const shouldPreferLocalBeforeAutoProvider = Boolean(localFilePathsSource);
   const codeCollabRequestedRole = useCodeCollabRequestedRole();
   // Child-session tabs share the parent's worktree, so the Code Collab space is
   // keyed by the workspace-owning (parent) session. Mirrors localFileSource and
@@ -690,22 +850,19 @@ const AutoFileTreeView = ({
   const autoCodeCollabProvider = useCodeCollabSessionFileProvider({
     workspaceId: effectiveWorkspaceId,
     sessionId: codeCollabSessionId,
-    enabled: autoCodeCollab && !hasControlledFileProvider && !shouldPreferLocalBeforeAutoProvider,
+    enabled: !shouldPreferLocalBeforeAutoProvider,
+    acquireFileIndex: false,
     requestedRole: codeCollabRequestedRole,
     machineId: session.machineId,
     requestedByUserId: currentUser?.id ?? session.userId,
     githubRepoFullName: resolveSessionRepoFullName(session) || null,
     debugLabel: 'file-tree:auto-provider',
   });
-  const activeFileProvider = fileProvider ?? autoCodeCollabProvider.provider;
-  const autoCodeCollabProviderPending =
-    autoCodeCollab &&
-    !hasControlledFileProvider &&
+  const activeFileProvider = autoCodeCollabProvider.provider;
+  const effectiveFileProviderPending =
     !shouldPreferLocalBeforeAutoProvider &&
     !autoCodeCollabProvider.provider &&
     (autoCodeCollabProvider.status === 'checking' || autoCodeCollabProvider.status === 'loading');
-  const effectiveFileProviderPending =
-    fileProviderPending === true || autoCodeCollabProviderPending;
   const effectiveFileProviderMessage = fileProviderMessage ?? autoCodeCollabProvider.message;
   const fileTreeSource = chooseSessionFileSurfaceSource({
     hasFileProvider: Boolean(activeFileProvider),
@@ -720,10 +877,13 @@ const AutoFileTreeView = ({
     () => `${buildLocalFileRefreshToken(session)}:${localRetryNonce}`,
     [session, localRetryNonce]
   );
-  const localProjectFileData = useLocalProjectFilePaths(localFilePathsSource, {
-    refreshToken: shouldUseLocalFileList ? localFileRefreshToken : null,
-    refreshOnMount: shouldUseLocalFileList,
-  });
+  const localProjectFileData = useLocalProjectFilePaths(
+    shouldUseLocalFileList ? localFilePathsSource : undefined,
+    {
+      refreshToken: shouldUseLocalFileList ? localFileRefreshToken : null,
+      refreshOnMount: shouldUseLocalFileList,
+    }
+  );
   const handleRetryLocalFiles = useCallback(() => {
     setLocalRetryNonce((nonce) => nonce + 1);
   }, []);
@@ -731,44 +891,19 @@ const AutoFileTreeView = ({
     enabled: shouldUseProviderFileList,
   });
   const sessionFileActions = useSessionFileActions({ session, fileProvider: activeFileProvider });
+  const handleLazyDirectoryOpen = useLazyDirectoryOpen(activeFileProvider);
 
   const localFileTree = useMemo(
     () => buildFileTreeFromPaths(localProjectFileData.entry?.paths ?? []),
     [localProjectFileData.entry?.paths]
   );
+  const activeFileTree = shouldUseLocalFileList
+    ? localFileTree
+    : shouldUseProviderFileList
+      ? providerFileTree.state
+      : EMPTY_FILE_TREE;
 
-  const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
-  const activeFileTree = useMemo(() => {
-    const baseTree = shouldUseLocalFileList
-      ? localFileTree
-      : shouldUseProviderFileList
-        ? providerFileTree.state
-        : EMPTY_FILE_TREE;
-    return changedFilePathSet ? markFileTreeModified(baseTree, changedFilePathSet) : baseTree;
-  }, [
-    changedFilePathSet,
-    localFileTree,
-    providerFileTree.state,
-    shouldUseLocalFileList,
-    shouldUseProviderFileList,
-  ]);
-  const handleLazyDirectoryOpen = useCallback(
-    (directoryId: string) => {
-      if (!activeFileProvider?.initializeDirectory) return;
-      if (initializingDirectoriesRef.current.has(directoryId)) return;
-      initializingDirectoriesRef.current.add(directoryId);
-      void activeFileProvider.initializeDirectory(directoryId).finally(() => {
-        initializingDirectoriesRef.current.delete(directoryId);
-      });
-    },
-    [activeFileProvider]
-  );
-  const fileTreeData = useMemo(
-    () => fileTreeToTreeData(activeFileTree, handleOpenFile, handleLazyDirectoryOpen),
-    [activeFileTree, handleLazyDirectoryOpen, handleOpenFile]
-  );
   const localStatus = localProjectFileData.status;
-  const localError = localProjectFileData.error;
   const localHasEntry = Boolean(localProjectFileData.entry);
   const localIsLoading = localStatus === 'idle' || localStatus === 'loading';
   const localIsErrorWithoutData = localStatus === 'error' && !localHasEntry;
@@ -804,8 +939,6 @@ const AutoFileTreeView = ({
       sessionId: session.id,
       source: fileTreeSource,
       renderBranch: fileTreeRenderBranch,
-      autoCodeCollab,
-      hasControlledFileProvider,
       hasLocalFileSource: Boolean(localFilePathsSource),
       hasActiveFileProvider: Boolean(activeFileProvider),
       providerKind: activeFileProvider?.kind ?? null,
@@ -816,20 +949,16 @@ const AutoFileTreeView = ({
       providerTreeRootCount: providerFileTree.state.length,
       providerTreeMessage: providerFileTree.message ?? null,
       activeFileTreeRootCount: activeFileTree.length,
-      treeDataRootCount: fileTreeData.length,
       localStatus: localProjectFileData.status,
       localHasEntry: Boolean(localProjectFileData.entry),
     });
   }, [
     activeFileProvider,
     activeFileTree.length,
-    autoCodeCollab,
     effectiveFileProviderMessage,
     effectiveFileProviderPending,
-    fileTreeData.length,
     fileTreeRenderBranch,
     fileTreeSource,
-    hasControlledFileProvider,
     localFilePathsSource,
     localProjectFileData.entry,
     localProjectFileData.status,
@@ -839,6 +968,7 @@ const AutoFileTreeView = ({
     providerFileTree.state.length,
     session.id,
   ]);
+
   const localTruncatedLabel =
     localFileSource?.kind === 'session-worktree'
       ? t(
@@ -850,73 +980,36 @@ const AutoFileTreeView = ({
           'Project is very large; local file list was truncated.'
         );
 
-  if (
+  const bodyBranch: FileTreeBodyProps['branch'] =
     fileTreeRenderBranch === 'local-loading' ||
     fileTreeRenderBranch === 'provider-loading' ||
     fileTreeRenderBranch === 'provider-pending'
-  ) {
-    return <FileTreeSkeletonSurface />;
-  }
-
-  if (fileTreeRenderBranch === 'local-error') {
-    return (
-      <FileTreeStatePanel
-        icon={FileWarning}
-        tone="error"
-        title={t('sessions.codeSession.files.loadErrorTitle', "Couldn't load files")}
-        description={
-          localError ?? t('sessions.localProject.files.loadFailed', 'Failed to load files.')
-        }
-        action={
-          <Button variant="secondary" size="small" onClick={handleRetryLocalFiles}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            {t('sessions.codeSession.files.retry', 'Try again')}
-          </Button>
-        }
-      />
-    );
-  }
-
-  if (fileTreeRenderBranch === 'provider-unavailable' || fileTreeRenderBranch === 'unavailable') {
-    return (
-      <FileTreeStatePanel
-        icon={CloudOff}
-        title={t('sessions.codeSession.files.unavailableTitle', 'Files unavailable')}
-        description={
-          emptyFileTreeMessage ??
-          providerMessage ??
-          t('sessions.codeSession.files.unavailable', 'Files are unavailable.')
-        }
-      />
-    );
-  }
-
-  if (fileTreeRenderBranch === 'empty') {
-    return (
-      <FileTreeStatePanel
-        icon={FolderOpen}
-        title={t('sessions.codeSession.files.emptyTitle', 'No files here')}
-        description={
-          emptyFileTreeMessage ?? t('sessions.codeSession.noFiles', 'This directory is empty.')
-        }
-      />
-    );
-  }
+      ? 'loading'
+      : fileTreeRenderBranch === 'local-error'
+        ? 'local-error'
+        : fileTreeRenderBranch === 'provider-unavailable' || fileTreeRenderBranch === 'unavailable'
+          ? 'unavailable'
+          : fileTreeRenderBranch;
 
   return (
-    <ScrollArea className="h-full" viewportRef={scrollViewportRef}>
-      <div className="p-1">
-        <VirtualFileTree
-          data={fileTreeData}
-          viewportRef={scrollViewportRef}
-          viewStateKey={viewStateKey}
-          fileMenuItems={fileMenuItems ?? sessionFileActions.menuItems}
-        />
-
-        {shouldUseLocalFileList && localListTruncated ? (
-          <div className="pt-2 text-[0.8em] text-muted-foreground">{localTruncatedLabel}</div>
-        ) : null}
-      </div>
-    </ScrollArea>
+    <FileTreeBody
+      branch={bodyBranch}
+      items={activeFileTree}
+      changedFilePaths={changedFilePaths}
+      handleOpenFile={handleOpenFile}
+      onLazyDirectoryOpen={handleLazyDirectoryOpen}
+      viewStateKey={viewStateKey}
+      fileMenuItems={fileMenuItems ?? sessionFileActions.menuItems}
+      message={emptyFileTreeMessage ?? providerMessage}
+      localError={localProjectFileData.error}
+      onRetry={
+        fileTreeRenderBranch === 'local-error'
+          ? handleRetryLocalFiles
+          : fileTreeRenderBranch === 'provider-unavailable'
+            ? providerFileTree.retry
+            : undefined
+      }
+      truncatedNote={shouldUseLocalFileList && localListTruncated ? localTruncatedLabel : null}
+    />
   );
 };

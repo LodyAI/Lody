@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { Check, Copy, Download, Slash, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -23,8 +23,22 @@ import { useResolvedTheme } from '@/theme-provider';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
 import { Slider } from '@/ui/slider';
-import { copyShareImage, exportShareImage } from '@/lib/share-image-export';
+import {
+  copyShareImage,
+  exportShareImage,
+  MAX_SHARE_PNG_SIDE,
+  maxSharePngWidth,
+} from '@/lib/share-image-export';
+import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
+import { useShareCardImages } from '@/hooks/use-share-card-images';
+import {
+  chatShareCardContentWidth,
+  type ChatShareCardImage,
+} from '@/components/share-card/chat-share-card';
+import type { ShareCardImageResolver } from '@/lib/share-card-images';
+import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import {
   ChatShareCard,
@@ -102,7 +116,7 @@ const styles = stylex.create({
     letterSpacing: text.controlTracking,
     whiteSpace: 'nowrap',
     cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': 0.45 },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
     outlineStyle: 'none',
     boxShadow: { default: 'none', ':focus-visible': RING },
     transitionProperty: 'color, background-color, box-shadow, opacity',
@@ -127,7 +141,7 @@ const styles = stylex.create({
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  dimmed: { opacity: 0.45 },
+  dimmed: { opacity: control.disabledOpacity },
 
   swatches: { display: 'flex', alignItems: 'center', gap: space[1.5] },
   // A swatch is a pressable that paints its ground: raised, no edge of its own,
@@ -147,7 +161,7 @@ const styles = stylex.create({
     cornerShape: corner.round,
     backgroundColor: colors.raisedBackground,
     cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': 0.45 },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
     outlineStyle: 'none',
     boxShadow: {
       default: shadow.raised,
@@ -253,6 +267,14 @@ const styles = stylex.create({
     rowGap: space[3],
   },
   footer: { flexShrink: 0 },
+  pngSize: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginInlineEnd: 'auto',
+    flexShrink: 0,
+  },
+  pngInput: { width: '6.25rem' },
 
   // Drawer: the same preview, controls and actions, stacked for a thumb.
   drawerBody: {
@@ -331,7 +353,13 @@ function formatShareImageDate(timestamp: string | undefined): string | undefined
  * than not, and a percentage height that fails to resolve leaves the scroller
  * unbounded, so the card paints straight over the action row.
  */
-function FitPreview({ children }: { children: ReactNode }) {
+function FitPreview({
+  children,
+  onWidthLimit,
+}: {
+  children: ReactNode;
+  onWidthLimit: (width: number) => void;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
@@ -347,6 +375,7 @@ function FitPreview({ children }: { children: ReactNode }) {
       const width = content.offsetWidth;
       const height = content.offsetHeight;
       if (!width || !height || !container.clientWidth) return;
+      onWidthLimit(maxSharePngWidth(width, height));
       const next = Math.min(1, container.clientWidth / width);
       setScale(next);
       // The transform does not affect layout, so size the spacer explicitly;
@@ -358,7 +387,7 @@ function FitPreview({ children }: { children: ReactNode }) {
     observer.observe(container);
     observer.observe(content);
     return () => observer.disconnect();
-  }, []);
+  }, [onWidthLimit]);
 
   return (
     <div ref={containerRef} {...stylex.props(styles.fitScroller)}>
@@ -594,6 +623,8 @@ export interface ChatShareImageDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Session the card is captured from; drives the card's caption band. */
   session: SessionMeta | null;
+  /** Runtime that supplied this snapshot; never relabel an old selection on route changes. */
+  sourceRuntime?: WorkspaceRuntime | null;
   /**
    * Messages to render, already filtered by the caller. Round selection is a
    * chat-surface interaction (IM-style multi-select), not part of this dialog.
@@ -606,6 +637,12 @@ export interface ChatShareImageDialogProps {
    * to open on either card; the product never passes it.
    */
   initialDestination?: ChatShareCardDestination;
+  /**
+   * Injection seam for stories and tests: resolves share-card image references
+   * without the session image cache. The product never passes it and resolves
+   * through the current workspace's credentials.
+   */
+  imageResolver?: ShareCardImageResolver;
   /**
    * The image reached its destination — copied, or actually written to disk. The
    * host ends the whole flow here, this surface and the selection behind it. It
@@ -622,27 +659,21 @@ export interface ChatShareImageDialogProps {
 }
 
 /**
- * Preview and export for "Share as image". The card is a fixed template, so this
- * surface is a preview with four controls and two actions rather than an editor.
- * Two of them are the card's shape — where the image is going, which sets its
- * width and seeds its mat, and the mat itself on a slider — and two are its
- * surface: the ground it is printed on and the palette it is printed in. Its
- * bands, their order, their gutters and their type are not on offer. The device
- * chooses nothing about the image, only the opening guess at its destination and
- * whether this surface is a dialog or a drawer.
- *
- * The same preview, controls and actions render in a bottom drawer on a handset
- * and in a dialog on a desktop.
+ * Both surfaces use the same card. Destination sets the line length and seeds
+ * the mat, while PNG width scales the final bitmap including that mat.
  */
 export function ChatShareImageDialog({
   open,
   onOpenChange,
   session,
+  sourceRuntime = null,
   messages,
   agentName,
   initialDestination,
+  imageResolver,
   onCompleted,
 }: ChatShareImageDialogProps) {
+  const plaintextCopy = usePlaintextCopy(sourceRuntime, messages, open);
   const { t, i18n } = useTranslation();
   const postHog = usePostHog();
   const isMobile = useIsMobile();
@@ -674,6 +705,11 @@ export function ChatShareImageDialog({
     setDestination(next);
     setMat(DEFAULT_MAT[next]);
   };
+  const [widthText, setWidthText] = useState('');
+  const [widthLimit, setWidthLimit] = useState(MAX_SHARE_PNG_SIDE);
+  const pngWidth = widthText === '' ? undefined : Number(widthText);
+  const invalidWidth =
+    pngWidth !== undefined && (!/^\d+$/.test(widthText) || pngWidth < 1 || pngWidth > widthLimit);
   const exportRef = useRef<HTMLDivElement>(null);
   const exportingRef = useRef(false);
   const [exporting, setExporting] = useState(false);
@@ -693,24 +729,32 @@ export function ChatShareImageDialog({
       const opening = initialDestination ?? defaultDestination(isMobile);
       setDestination(opening);
       setMat(DEFAULT_MAT[opening]);
+      setWidthText('');
+      setWidthLimit(MAX_SHARE_PNG_SIDE);
       setExportError(false);
       setCopied(false);
     }
   }
 
   const handleExport = async () => {
-    if (!exportRef.current || exportingRef.current) return;
+    if (!exportRef.current || exportingRef.current || invalidWidth) return;
     exportingRef.current = true;
     setExporting(true);
     setOperation('export');
     setExportError(false);
     try {
-      const { saved } = await exportShareImage(
-        exportRef.current,
-        session?.title,
-        'lody-conversation'
+      const element = exportRef.current;
+      const result = await plaintextCopy.run((assertCurrent, admitOutput) =>
+        exportShareImage(
+          element,
+          session?.title,
+          'lody-conversation',
+          assertCurrent,
+          admitOutput,
+          pngWidth
+        )
       );
-      if (saved) {
+      if (result?.saved) {
         capturePostHogEvent(postHog, 'export/chat_png_created', {
           message_count: messages.length,
         });
@@ -726,14 +770,19 @@ export function ChatShareImageDialog({
   };
 
   const handleCopy = async () => {
-    if (!exportRef.current || exportingRef.current) return;
+    if (!exportRef.current || exportingRef.current || invalidWidth) return;
     exportingRef.current = true;
     setExporting(true);
     setOperation('copy');
     setExportError(false);
     setCopied(false);
     try {
-      await copyShareImage(exportRef.current);
+      const element = exportRef.current;
+      const copyCompleted = await plaintextCopy.run(async (assertCurrent, admitOutput) => {
+        await copyShareImage(element, assertCurrent, admitOutput, pngWidth);
+        return true;
+      });
+      if (!copyCompleted) return;
       capturePostHogEvent(postHog, 'export/chat_png_copied', { message_count: messages.length });
       setCopied(true);
       onCompleted?.('copied');
@@ -775,27 +824,101 @@ export function ChatShareImageDialog({
   const hasMessages = messages.length > 0;
   const dialogTitle = t('sessions.shareImage.dialogTitle', 'Share as image');
 
-  const preview = hasMessages ? (
-    <FitPreview>
-      <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
-        <ChatShareCard
-          messages={messages}
-          title={session?.title?.trim() || undefined}
-          destination={destination}
-          mat={mat}
-          theme={theme}
-          backdrop={backdrop}
-          meta={meta}
-        />
-      </div>
-    </FitPreview>
-  ) : (
-    <div {...stylex.props(styles.empty)}>
-      {t('sessions.shareImage.empty', 'No conversation to share')}
-    </div>
+  const shareCardImages = useShareCardImages(messages, {
+    enabled: open && hasMessages,
+    sourceRuntime,
+    sessionId: session?.id,
+    contentWidthPx: chatShareCardContentWidth(destination),
+    ...(imageResolver ? { resolver: imageResolver } : {}),
+  });
+  const cardMessages = useMemo(
+    () =>
+      messages.map((message) => {
+        const images: ChatShareCardImage[] = [];
+        for (const [index, image] of (message.images ?? []).entries()) {
+          const resolved = shareCardImages.images.get(`${message.id}:${index}:${image.imageId}`);
+          if (resolved)
+            images.push({
+              key: resolved.key,
+              src: resolved.src,
+              width: resolved.width,
+              height: resolved.height,
+            });
+        }
+        return {
+          id: message.id,
+          role: message.role,
+          text: message.text,
+          ...(message.spans ? { spans: message.spans } : {}),
+          ...(images.length > 0 ? { images } : {}),
+        };
+      }),
+    [messages, shareCardImages.images]
+  );
+  const hasRenderableContent = useMemo(
+    () =>
+      cardMessages.some(
+        (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+      ),
+    [cardMessages]
   );
 
-  const status = exportError ? (
+  const preview =
+    !hasMessages || (!shareCardImages.pending && !hasRenderableContent) ? (
+      <div {...stylex.props(styles.empty)}>
+        {t('sessions.shareImage.empty', 'No conversation to share')}
+      </div>
+    ) : shareCardImages.pending && !hasRenderableContent ? (
+      <div {...stylex.props(styles.empty)}>
+        <Spinner size="small" />
+      </div>
+    ) : (
+      <FitPreview onWidthLimit={setWidthLimit}>
+        <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
+          <ChatShareCard
+            messages={cardMessages}
+            title={session?.title?.trim() || undefined}
+            destination={destination}
+            mat={mat}
+            theme={theme}
+            backdrop={backdrop}
+            meta={meta}
+          />
+        </div>
+      </FitPreview>
+    );
+
+  const widthLabel = t('sessions.shareImage.pngWidth', 'PNG width');
+  const widthControl = (
+    <label {...stylex.props(styles.pngSize)}>
+      <span {...stylex.props(styles.controlLabel)}>{widthLabel}</span>
+      <Input
+        size={isMobile ? 'medium' : 'small'}
+        xstyle={styles.pngInput}
+        inputMode="numeric"
+        disabled={exporting}
+        aria-label={widthLabel}
+        aria-invalid={invalidWidth}
+        aria-describedby={invalidWidth ? 'chat-png-width-error' : undefined}
+        value={widthText}
+        placeholder={t('sessions.shareImage.widthAuto', 'Auto')}
+        trailing={<span {...stylex.props(styles.controlLabel)}>px</span>}
+        onChange={(event) => {
+          setWidthText(event.target.value);
+          setCopied(false);
+          setExportError(false);
+        }}
+      />
+    </label>
+  );
+
+  const status = invalidWidth ? (
+    <p id="chat-png-width-error" role="alert" {...stylex.props(styles.status, styles.statusError)}>
+      {t('sessions.shareImage.widthRange', 'Enter a whole number from 1 to {{max}} px.', {
+        max: widthLimit,
+      })}
+    </p>
+  ) : exportError ? (
     <p role="alert" {...stylex.props(styles.status, styles.statusError)}>
       {t(
         'sessions.shareImage.exportFailed',
@@ -818,7 +941,7 @@ export function ChatShareImageDialog({
       variant="secondary"
       size={actionSize}
       onClick={() => void handleCopy()}
-      disabled={exporting || !hasMessages}
+      disabled={exporting || invalidWidth || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'copy' ? (
         <Spinner size="small" label={null} />
@@ -838,7 +961,7 @@ export function ChatShareImageDialog({
       variant="primary"
       size={actionSize}
       onClick={() => void handleExport()}
-      disabled={exporting || !hasMessages}
+      disabled={exporting || invalidWidth || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'export' ? (
         <Spinner size="small" label={null} />
@@ -878,6 +1001,7 @@ export function ChatShareImageDialog({
       <Drawer open={open} onOpenChange={requestOpenChange}>
         {/* The sheet's height is a layout constraint over the primitive's own cap. */}
         <DrawerContent style={{ height: '92dvh', maxHeight: '92dvh' }}>
+          {plaintextCopy.confirmation}
           <div {...stylex.props(styles.drawerBody)}>
             <header {...stylex.props(styles.drawerHeader)}>
               <DrawerTitle className={stylex.props(styles.drawerTitle).className}>
@@ -915,6 +1039,7 @@ export function ChatShareImageDialog({
                 disabled={exporting || backdrop === 'none'}
               />
               <div {...stylex.props(styles.drawerRow)}>{surfaceControls}</div>
+              <div {...stylex.props(styles.drawerRow)}>{widthControl}</div>
               <div {...stylex.props(styles.drawerActions)}>
                 {copyButton}
                 {exportButton}
@@ -931,6 +1056,7 @@ export function ChatShareImageDialog({
       {/* The preview is the card at a readable scale, so the panel is wider than a
           dialog's column of prose. */}
       <Dialog.Content width="720px">
+        {plaintextCopy.confirmation}
         <Dialog.Header>
           <Dialog.Title>{dialogTitle}</Dialog.Title>
           <Dialog.Description>
@@ -949,6 +1075,7 @@ export function ChatShareImageDialog({
         </div>
 
         <Dialog.Footer className={stylex.props(styles.footer).className}>
+          {widthControl}
           {status}
           {copyButton}
           {exportButton}

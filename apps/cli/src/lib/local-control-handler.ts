@@ -1,18 +1,55 @@
 import {
+  pluginControlEnvelope,
+  type PluginControlEnvelope,
+} from '../plugins/plugin-control-approval';
+import {
+  LOCAL_E2EE_PAIRING_PATH,
+  LOCAL_E2EE_RESET_PATH,
+  LocalE2eeResetRequestSchema,
+  LocalE2eeResetResponseSchema,
+  LocalE2eePairingFailureSchema,
+  LocalE2eeRecoveryFailureSchema,
+  type LocalE2eeResetRequest,
+  type LocalE2eeResetResponse,
+  LocalE2eePairingRequestV2Schema,
+  LocalE2eePrepareReplyV2Schema,
+  LocalE2eeActivateResponseSchema,
+  type LocalE2eePairingRequestV2,
+  type LocalE2eePrepareReplyV2,
+  type LocalE2eeActivateResponse,
+} from '@lody/shared/e2ee-local-pairing';
+import {
+  LOCAL_WORKSPACE_BUNDLE_PATH,
+  WorkspaceBundleControlRequestSchema,
+  type WorkspaceBundleControlRequest,
+  type WorkspaceBundleControlResponse,
   LOCAL_SCHEDULE_CONTROL_PATH,
   ScheduleControlRequestSchema,
   type ScheduleControlRequest,
   type ScheduleControlResponse,
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverRequestSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
 } from '@lody/shared';
 import {
+  AUTOMATION_CONTROL_PATH,
+  automationControlRequestSchema,
+  type AutomationControlRequest,
+  type AutomationControlResponse,
+} from '@lody/shared/automations';
+import {
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
   LocalSessionControlResponseSchema,
+  safeParseLocalMachineRpcProxyRequest,
   safeParseLocalMachineRpcRequest,
   safeParseLocalProjectControlRequest,
   safeParseLocalSessionControlRequest,
+  type LocalMachineRpcProxyRequestValidated,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalProjectControlRequestValidated,
@@ -34,7 +71,20 @@ const PROJECT_CONTROL_TYPES: ReadonlyArray<LocalProjectControlRequestValidated['
   LocalProjectControlRequestSchema.options.map((option) => option.shape.type.value);
 
 export interface LocalSessionControlConfig {
+  approvePluginAction?: (request: object, signal?: AbortSignal) => Promise<boolean>;
+  dispatchPlugin?: (message: PluginControlEnvelope) => Promise<Record<string, unknown>>;
+  dispatchAutomation?: (message: AutomationControlRequest) => Promise<AutomationControlResponse>;
+  dispatchSessionInboxDeliver?: (
+    message: SessionInboxDeliverRequest
+  ) => Promise<SessionInboxDeliverResponse>;
+  dispatchE2eeReset?: (message: LocalE2eeResetRequest) => Promise<LocalE2eeResetResponse>;
+  dispatchE2eePairing?: (
+    message: LocalE2eePairingRequestV2
+  ) => Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse>;
   dispatchSchedule?: (message: ScheduleControlRequest) => Promise<ScheduleControlResponse>;
+  dispatchWorkspaceBundle?: (
+    message: WorkspaceBundleControlRequest
+  ) => Promise<WorkspaceBundleControlResponse>;
   machineId: MachineId;
   logger: Logger;
   dispatchSession: (
@@ -45,7 +95,12 @@ export interface LocalSessionControlConfig {
     message: LocalProjectControlRequestValidated
   ) => Promise<LocalProjectControlResponse>;
   dispatchMachineRpc?: (
-    message: LocalMachineRpcRequestValidated
+    message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal
+  ) => Promise<LocalMachineRpcResponse>;
+  dispatchMachineRpcProxy?: (
+    message: LocalMachineRpcProxyRequestValidated,
+    signal?: AbortSignal
   ) => Promise<LocalMachineRpcResponse>;
 }
 
@@ -157,7 +212,7 @@ async function handleSessionControlRequest(
     }
 
     config.logger.debug(
-      `[local-control:${requestId}] session request completed: type=${message.type} workspaceId=${message.workspaceId} responses=${responses.length} duration=${Date.now() - startedAtMs}ms`
+      `[local-control:${requestId}] session request completed: type=${message.type} workspaceId=${'workspaceId' in message ? message.workspaceId : '-'} responses=${responses.length} duration=${Date.now() - startedAtMs}ms`
     );
     return handlerResponse(200, { ok: true, responses });
   } catch (error) {
@@ -243,7 +298,8 @@ async function handleProjectControlRequest(
 async function handleMachineRpcRequest(
   config: LocalSessionControlConfig,
   raw: string,
-  requestId: number
+  requestId: number,
+  signal?: AbortSignal
 ): Promise<LocalControlHandlerResponse> {
   const parsed = safeParseLocalMachineRpcRequest(raw);
   if (!parsed.success) {
@@ -272,7 +328,11 @@ async function handleMachineRpcRequest(
   }
 
   try {
-    const response = await config.dispatchMachineRpc(message);
+    if (message.method === 'plugin/control' && message.params.action !== 'inspect') {
+      if (!(await config.approvePluginAction?.(message, signal)) || signal?.aborted)
+        return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+    }
+    const response = await config.dispatchMachineRpc(message, signal);
     const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
     if (!validated) {
       config.logger.error('Local machine RPC produced invalid response payload');
@@ -286,6 +346,75 @@ async function handleMachineRpcRequest(
   }
 }
 
+async function handleMachineRpcProxyRequest(
+  config: LocalSessionControlConfig,
+  rawBody: string,
+  requestId: number,
+  signal?: AbortSignal
+): Promise<LocalControlHandlerResponse> {
+  const parsed = safeParseLocalMachineRpcProxyRequest(rawBody);
+  if (!parsed.success) {
+    config.logger.debug(`[local-control:${requestId}] machine rpc proxy rejected: invalid_request`);
+    return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  }
+  const message = parsed.data;
+  if (message.requesterMachineId !== config.machineId) {
+    config.logger.debug(
+      `[local-control:${requestId}] machine rpc proxy requester mismatch: expected=${config.machineId} actual=${message.requesterMachineId}`
+    );
+    return handlerResponse(200, {
+      ok: false,
+      code: 'daemon_identity_mismatch',
+      error: 'Daemon identity mismatch',
+    });
+  }
+  if (!config.dispatchMachineRpcProxy) {
+    return handlerResponse(501, { ok: false, error: 'method_unavailable' });
+  }
+  try {
+    const response = await config.dispatchMachineRpcProxy(message, signal);
+    const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
+    if (!validated) {
+      config.logger.error('Local machine RPC proxy produced invalid response payload');
+      return handlerResponse(500, { ok: false, error: 'invalid_response' });
+    }
+    return handlerResponse(200, response as unknown as Record<string, unknown>);
+  } catch (error) {
+    const failureMessage = formatErrorMessage(error);
+    config.logger.debug(`Local machine RPC proxy dispatch failed: ${failureMessage}`);
+    return handlerResponse(500, { ok: false, error: failureMessage });
+  }
+}
+
+/**
+ * A control route whose request names this machine: invalid JSON or schema is 400,
+ * another machine 403, an absent dispatcher 501 and a thrown dispatcher 500.
+ */
+async function handleMachineScopedControl<T extends { machineId: string }>(
+  machineId: MachineId,
+  rawBody: string,
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  dispatch: ((message: T) => Promise<Record<string, unknown>>) | undefined,
+  errors: { unsupported: string; failed: string }
+): Promise<LocalControlHandlerResponse> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawBody);
+  } catch {
+    return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  if (parsed.data.machineId !== machineId)
+    return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
+  if (!dispatch) return handlerResponse(501, { ok: false, error: errors.unsupported });
+  try {
+    return handlerResponse(200, await dispatch(parsed.data));
+  } catch {
+    return handlerResponse(500, { ok: false, error: errors.failed });
+  }
+}
+
 export class LocalControlHandler {
   constructor(private readonly config: LocalSessionControlConfig) {}
 
@@ -294,8 +423,35 @@ export class LocalControlHandler {
     rawBody: string;
     requestId: number;
     onSessionResponse?: (response: LocalSessionControlResponse) => void;
+    signal?: AbortSignal;
   }): Promise<LocalControlHandlerResponse> {
-    if (request.path === LOCAL_SCHEDULE_CONTROL_PATH) {
+    if (request.path === '/plugin/control')
+      return (async () => {
+        if (!this.config.dispatchPlugin)
+          return handlerResponse(503, { ok: false, error: 'plugin_host_unavailable' });
+        try {
+          const parsed = pluginControlEnvelope.safeParse(JSON.parse(request.rawBody));
+          if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
+          const body = parsed.data;
+          if (
+            body.command.action !== 'logs' &&
+            body.command.action !== 'inspect' &&
+            (!(await this.config.approvePluginAction?.(
+              { machineId: this.config.machineId, ...body },
+              request.signal
+            )) ||
+              request.signal?.aborted)
+          )
+            return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+          return handlerResponse(200, {
+            ok: true,
+            ...(await this.config.dispatchPlugin(body)),
+          });
+        } catch {
+          return handlerResponse(400, { ok: false, error: 'plugin_control_failed' });
+        }
+      })();
+    if (request.path === AUTOMATION_CONTROL_PATH) {
       return (async () => {
         let raw: unknown;
         try {
@@ -303,16 +459,128 @@ export class LocalControlHandler {
         } catch {
           return handlerResponse(400, { ok: false, error: 'invalid_request' });
         }
-        const parsed = ScheduleControlRequestSchema.safeParse(raw);
+        const parsed = automationControlRequestSchema.safeParse(raw);
         if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
         if (parsed.data.machineId !== this.config.machineId)
           return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
-        if (!this.config.dispatchSchedule)
-          return handlerResponse(501, { ok: false, error: 'schedules_unsupported' });
+        if (!this.config.dispatchAutomation)
+          return handlerResponse(501, { ok: false, error: 'automations_unsupported' });
         try {
-          return handlerResponse(200, await this.config.dispatchSchedule(parsed.data));
+          return handlerResponse(200, await this.config.dispatchAutomation(parsed.data));
         } catch {
-          return handlerResponse(500, { ok: false, error: 'schedule_control_failed' });
+          return handlerResponse(500, { ok: false, error: 'automation_control_failed' });
+        }
+      })();
+    }
+    if (request.path === LOCAL_E2EE_RESET_PATH) {
+      return (async () => {
+        const parsed = LocalE2eeResetRequestSchema.safeParse(
+          (() => {
+            try {
+              return JSON.parse(request.rawBody);
+            } catch {
+              return null;
+            }
+          })()
+        );
+        if (!parsed.success)
+          return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
+        if (parsed.data.machineId !== this.config.machineId)
+          return handlerResponse(403, { ok: false, error: 'e2ee_machine_mismatch' });
+        if (!this.config.dispatchE2eeReset)
+          return handlerResponse(501, { ok: false, error: 'e2ee_reset_unavailable' });
+        try {
+          const result = LocalE2eeResetResponseSchema.parse(
+            await this.config.dispatchE2eeReset(parsed.data)
+          );
+          return handlerResponse(200, result);
+        } catch {
+          return handlerResponse(503, { ok: false, error: 'e2ee_reset_unavailable' });
+        }
+      })();
+    }
+    if (request.path === LOCAL_E2EE_PAIRING_PATH) {
+      return (async () => {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(request.rawBody);
+        } catch {
+          return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
+        }
+        const parsed = LocalE2eePairingRequestV2Schema.safeParse(raw);
+        if (!parsed.success)
+          return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
+        if (parsed.data.machineId !== this.config.machineId)
+          return handlerResponse(403, { ok: false, error: 'e2ee_machine_mismatch' });
+        if (!this.config.dispatchE2eePairing)
+          return handlerResponse(501, { ok: false, error: 'e2ee_pairing_unavailable' });
+        try {
+          const response = await this.config.dispatchE2eePairing(parsed.data);
+          const valid =
+            parsed.data.type === 'prepare'
+              ? LocalE2eePrepareReplyV2Schema.safeParse(response)
+              : LocalE2eeActivateResponseSchema.safeParse(response);
+          if (!valid.success)
+            return handlerResponse(500, { ok: false, error: 'e2ee_invalid_response' });
+          return handlerResponse(200, valid.data);
+        } catch (error) {
+          const code =
+            error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+          const recovery = LocalE2eeRecoveryFailureSchema.safeParse({
+            ok: false,
+            error: `e2ee_${code}`,
+          });
+          if (recovery.success) return handlerResponse(503, recovery.data);
+          // Fixed pairing refusals are thrown as their exact code; nothing else crosses IPC.
+          const refusal = LocalE2eePairingFailureSchema.safeParse({
+            ok: false,
+            error: error instanceof Error ? error.message : undefined,
+          });
+          return handlerResponse(
+            503,
+            refusal.success ? refusal.data : { ok: false, error: 'e2ee_pairing_unavailable' }
+          );
+        }
+      })();
+    }
+    if (request.path === LOCAL_WORKSPACE_BUNDLE_PATH)
+      return handleMachineScopedControl(
+        this.config.machineId,
+        request.rawBody,
+        WorkspaceBundleControlRequestSchema,
+        this.config.dispatchWorkspaceBundle,
+        { unsupported: 'workspace_bundle_unsupported', failed: 'workspace_bundle_failed' }
+      );
+    if (request.path === LOCAL_SCHEDULE_CONTROL_PATH)
+      return handleMachineScopedControl(
+        this.config.machineId,
+        request.rawBody,
+        ScheduleControlRequestSchema,
+        this.config.dispatchSchedule,
+        { unsupported: 'schedules_unsupported', failed: 'schedule_control_failed' }
+      );
+    if (request.path === LOCAL_SESSION_INBOX_DELIVER_PATH) {
+      return (async () => {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(request.rawBody);
+        } catch {
+          return handlerResponse(400, { status: 'retry', reason: 'invalid_json' });
+        }
+        const parsed = SessionInboxDeliverRequestSchema.safeParse(raw);
+        if (!parsed.success) {
+          return handlerResponse(400, { status: 'retry', reason: 'invalid_request' });
+        }
+        if (!this.config.dispatchSessionInboxDeliver) {
+          return handlerResponse(501, { status: 'retry', reason: 'session_inbox_unsupported' });
+        }
+        try {
+          return handlerResponse(200, await this.config.dispatchSessionInboxDeliver(parsed.data));
+        } catch (error) {
+          this.config.logger.debug(
+            `Local session inbox deliver failed: ${formatErrorMessage(error)}`
+          );
+          return handlerResponse(500, { status: 'retry', reason: 'session_inbox_deliver_failed' });
         }
       })();
     }
@@ -322,7 +590,20 @@ export class LocalControlHandler {
       });
     }
     if (request.path === LOCAL_MACHINE_RPC_PATH) {
-      return handleMachineRpcRequest(this.config, request.rawBody, request.requestId);
+      return handleMachineRpcRequest(
+        this.config,
+        request.rawBody,
+        request.requestId,
+        request.signal
+      );
+    }
+    if (request.path === LOCAL_MACHINE_RPC_PROXY_PATH) {
+      return handleMachineRpcProxyRequest(
+        this.config,
+        request.rawBody,
+        request.requestId,
+        request.signal
+      );
     }
     if (request.path === LOCAL_PROJECT_CONTROL_PATH) {
       return handleProjectControlRequest(this.config, request.rawBody, request.requestId);

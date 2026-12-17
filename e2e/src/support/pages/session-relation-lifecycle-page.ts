@@ -57,8 +57,14 @@ export class SessionRelationLifecyclePage {
   async archiveRelationRoot(resources: SessionRelationLifecycleResources): Promise<void> {
     await this.openRowMenu(this.activeRowById(resources.rootSessionId));
     await this.page.getByRole('menuitem', { name: /^(Archive Session|归档会话)$/u }).click();
-    // Archive follows containment and precise opened-by links, so the whole
-    // relation tree leaves the active sidebar together.
+    const confirmation = this.page.getByRole('alertdialog', {
+      name: /^(Archive sub-conversations too\?|同时归档子对话？)$/u,
+    });
+    await expect(confirmation).toBeVisible();
+    await confirmation.getByRole('button', { name: /^(Archive all|全部归档)$/u }).click();
+    await expect(confirmation).toBeHidden();
+    // Explicitly include opened sub-conversations so the whole relation tree
+    // leaves the active sidebar together.
     for (const sessionId of [
       resources.rootSessionId,
       resources.openedSessionId,
@@ -410,6 +416,12 @@ export class SessionRelationLifecyclePage {
           released: false,
           repoAssigned: false,
           startMetadataScans: () => {
+            if (repoValue && repoValue.metadataMode === 'external') {
+              // Native Workspace Meta: the full metadata read is listDoc.
+              void repoValue.listDoc();
+              void repoValue.listDoc();
+              return;
+            }
             const scanner = instrumentScanner(
               repoValue && repoValue.getMeta ? repoValue.getMeta() : null
             );
@@ -427,7 +439,21 @@ export class SessionRelationLifecyclePage {
           configurable: true,
           get: () => repoValue,
           set: (repo) => {
-            instrumentScanner(repo && repo.getMeta ? repo.getMeta() : null);
+            if (repo && repo.metadataMode === 'external') {
+              // External metadata has no legacy Meta Flock; hold its full listing instead.
+              const originalListDoc = repo.listDoc.bind(repo);
+              repo.listDoc = (...args) => {
+                if (control.released) return originalListDoc(...args);
+                control.blockedScans += 1;
+                return originalListDoc(...args)
+                  .then((rows) => gate.then(() => rows))
+                  .finally(() => {
+                    control.completedScans += 1;
+                  });
+              };
+            } else {
+              instrumentScanner(repo && repo.getMeta ? repo.getMeta() : null);
+            }
             repoValue = repo;
             control.repoAssigned = true;
           },

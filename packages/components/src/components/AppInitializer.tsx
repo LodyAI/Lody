@@ -7,12 +7,16 @@ import { registerBuiltInCommands } from '../lib/commands';
 import { CommandShortcutHost } from '../lib/commands/shortcut-host';
 import { rehydrateAvatarMemoryCacheFromPersistent } from '../lib/avatar-cache';
 import { languageAtom } from '../atoms/settings';
-import { maybeClearLodyCacheOnBoot } from '../lib/clear-local-cache';
+import { currentWorkspaceSlugAtom } from '../atoms/workspace-context';
+import { maybeClearLodyCacheOnBoot, readPendingLocalClearMode } from '../lib/clear-local-cache';
 import { installAppActivityTracking } from '../lib/app-activity-gap';
 import { installClientLog } from '../lib/client-log';
+import { isAuxiliaryWindow } from '../lib/desktop-window';
+import { isElectronRenderer } from '../lib/electron';
 import { getIpcServices } from '../lib/electron-ipc-client';
-import { useSetAtom } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { installFocusModality } from '@lody/ui/focus-modality';
+import { installScrollbarPresence } from '@lody/ui/scrollbar-presence';
 import {
   detectBrowserLanguage,
   fallbackLanguage,
@@ -35,6 +39,9 @@ const AppInitializer = ({ children }: { children: React.ReactNode }) => {
   // safe to call once during render.
   useState(() => {
     registerBuiltInCommands();
+    if (typeof window !== 'undefined' && readPendingLocalClearMode() === null) {
+      void rehydrateAvatarMemoryCacheFromPersistent();
+    }
   });
 
   // Before anything below can fail: the boot entry and the previous page's
@@ -60,6 +67,7 @@ const AppInitializer = ({ children }: { children: React.ReactNode }) => {
 
   // Focus rings follow keyboard navigation, not whatever key was pressed last.
   useEffect(() => installFocusModality(), []);
+  useEffect(() => installScrollbarPresence(), []);
 
   /* Run a pending "clear cache" / "clear all local data" request as early as
      possible. `RuntimeProvider` also awaits it (and shares the same one-shot
@@ -68,7 +76,7 @@ const AppInitializer = ({ children }: { children: React.ReactNode }) => {
      sign-in, which is exactly when the crash screen's hard reset gets used —
      would otherwise carry the pending flag forever. */
   useEffect(() => {
-    void maybeClearLodyCacheOnBoot();
+    void maybeClearLodyCacheOnBoot().then(() => rehydrateAvatarMemoryCacheFromPersistent());
   }, []);
 
   useEffect(() => installAppActivityTracking(), []);
@@ -105,23 +113,23 @@ const AppInitializer = ({ children }: { children: React.ReactNode }) => {
     };
   }, [hasCloudSync]);
 
-  /* Pre-warm the in-memory avatar blob-URL map from the persistent
-     CacheStorage so the first `<UserAvatar>` mount after a refresh
-     can hit the cache synchronously. Without this, every fresh app
-     load shows the initials fallback briefly while the persisted
-     blob is rehydrated lazily — that's the "blank then load"
-     flicker users see on GitHub avatars. Fire-and-forget; if it
-     fails, callers fall back to the raw URL path. */
-  useEffect(() => {
-    void rehydrateAvatarMemoryCacheFromPersistent();
-  }, []);
-
   return (
     <>
       <CommandShortcutHost />
+      <TodayWorkspaceSync />
       {children}
     </>
   );
 };
+
+/** Syncs the active workspace slug to Electron main for the global Today toggle shortcut. */
+function TodayWorkspaceSync() {
+  const workspace = useAtomValue(currentWorkspaceSlugAtom);
+  useEffect(() => {
+    if (!isElectronRenderer() || isAuxiliaryWindow()) return;
+    void getIpcServices()?.app.setActiveTodayWorkspace(workspace).catch(console.error);
+  }, [workspace]);
+  return null;
+}
 
 export default AppInitializer;

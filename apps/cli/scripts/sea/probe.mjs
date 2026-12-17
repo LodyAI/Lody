@@ -1,0 +1,152 @@
+// Runs only against a staged release, with an isolated data directory.
+import { execFileSync, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { Worker } from 'node:worker_threads';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
+const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-native-probe-'));
+try {
+  const Database = require('better-sqlite3');
+  const db = new Database(path.join(directory, 'probe.sqlite3'));
+  try {
+    db.exec("create table probe(value text); insert into probe values ('ok')");
+    if (db.prepare('select value from probe').get().value !== 'ok')
+      throw new Error('SQLite probe failed');
+  } finally {
+    db.close();
+  }
+  const keyring = require('@napi-rs/keyring');
+  if (typeof keyring.AsyncEntry !== 'function') throw new Error('Keyring binding unavailable');
+  if (typeof require('@lydell/node-pty').spawn !== 'function')
+    throw new Error('PTY binding unavailable');
+  require('@loro-dev/roost-node/native');
+  const { LoroDoc } = require('loro-crdt');
+  const doc = new LoroDoc();
+  doc.getText('probe').insert(0, 'ok');
+  if (doc.getText('probe').toString() !== 'ok') throw new Error('Loro WASM probe failed');
+  const sorbetIndexUrl = import.meta.resolve('@sorbetai/acp');
+  const sorbetStdioEntry = fileURLToPath(new URL('./stdio-cli.js', sorbetIndexUrl));
+  const sorbetManifestPath = path.resolve(
+    path.dirname(fileURLToPath(sorbetIndexUrl)),
+    '..',
+    'package.json'
+  );
+  const sorbetManifest = JSON.parse(await fs.readFile(sorbetManifestPath, 'utf8'));
+  const nodeExecutable = globalThis[Symbol.for('lody.sea.context')]?.nodePath ?? process.execPath;
+  const sorbetVersion = execFileSync(nodeExecutable, [sorbetStdioEntry, '--version'], {
+    encoding: 'utf8',
+    timeout: 20000,
+  }).trim();
+  if (sorbetVersion !== sorbetManifest.version) {
+    throw new Error(
+      `Sorbet probe version mismatch: expected ${sorbetManifest.version}, got ${sorbetVersion}`
+    );
+  }
+  const sorbetDataDir = path.join(directory, 'sorbet-data');
+  const sorbetWorkDir = path.join(directory, 'sorbet-work');
+  await fs.mkdir(sorbetDataDir, { recursive: true });
+  await fs.mkdir(sorbetWorkDir, { recursive: true });
+  const sorbetProxyOutcome = await new Promise((resolve, reject) => {
+    const child = spawn(nodeExecutable, [sorbetStdioEntry, '--standalone', '--no-session-title'], {
+      cwd: sorbetWorkDir,
+      env: {
+        ...process.env,
+        HOME: directory,
+        SORBET_DATA_DIR: sorbetDataDir,
+        SORBET_OBSERVABILITY_RECORDING: 'false',
+        SORBET_OBSERVABILITY_CONFIG: '',
+        HTTP_PROXY: 'http://127.0.0.1:7890',
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NO_PROXY: 'localhost,127.0.0.1',
+        NODE_PATH: '',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let initResponse;
+    let settled = false;
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      if (!settled) {
+        settled = true;
+        reject(new Error(`Timed out waiting for Sorbet proxy initialize:\n${stderr}`));
+      }
+    }, 30_000);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+      let newlineIndex;
+      while ((newlineIndex = stdout.indexOf('\n')) !== -1) {
+        const line = stdout.slice(0, newlineIndex).trim();
+        stdout = stdout.slice(newlineIndex + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 1) {
+            initResponse = msg;
+            child.stdin.end();
+          }
+        } catch {}
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve({ code, stderr, initResponse });
+    });
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      })}\n`
+    );
+  });
+  const sorbetProxyInitOk =
+    sorbetProxyOutcome.code === 0 &&
+    sorbetProxyOutcome.initResponse?.result?.agentInfo?.name === 'sorbet-acp' &&
+    sorbetProxyOutcome.initResponse?.result?.agentInfo?.version === sorbetManifest.version;
+  const sorbetHostSandboxUnavailable =
+    (process.platform === 'linux' || process.platform === 'win32') &&
+    sorbetProxyOutcome.stderr.includes('Required OS sandbox is unavailable') &&
+    !/^\s*TypeError:/m.test(sorbetProxyOutcome.stderr);
+  if (!sorbetProxyInitOk && !sorbetHostSandboxUnavailable) {
+    throw new Error(
+      `Sorbet proxy ACP initialize failed (exit ${String(sorbetProxyOutcome.code)}):\n${sorbetProxyOutcome.stderr}`
+    );
+  }
+  const worker = new Worker(new URL('./__managed-probe-worker.mjs', import.meta.url), {
+    workerData: { directory },
+  });
+  await new Promise((resolve, reject) => {
+    let ready = false;
+    worker.once('message', (value) => {
+      ready = value === 'ok';
+    });
+    worker.once('error', reject);
+    worker.once('exit', (code) =>
+      code === 0 && ready ? resolve() : reject(new Error('Native Worker probe failed'))
+    );
+  });
+  console.log(
+    JSON.stringify({ ok: true, node: process.versions.node, napi: process.versions.napi })
+  );
+} finally {
+  await fs.rm(directory, { recursive: true, force: true });
+}

@@ -138,9 +138,9 @@ this page is the full text of the rules summarised there.
     the composer (the "canonical cluster + fixed stage" bar detailed below; it
     replaced the header `PullRequestBadge` and the old `session-context-strip.tsx`)
     and in the "…" menu (Repository/Machine/branch info rows). `changesDiffStat`
-    reads the active sidebar session's `SessionMeta.diffStats.allChange`, matching
-    that sidebar row exactly; the bar must never trigger or independently total
-    diff loads.
+    uses the completed live Changes list's totals when available, with the active
+    sidebar session's `SessionMeta.diffStats.allChange` as its initial snapshot.
+    The Changes surface owns the live query and the bar consumes its result.
     In a multi-member workspace, `SessionAccessControl` sits in the desktop toolbar
     before the "…" menu only while effective access is `Private`; Team and unresolved
     states stay hidden. Single-member workspaces do not resolve or pass sharing state.
@@ -153,6 +153,12 @@ this page is the full text of the rules summarised there.
     must stay separate actions. Gated on `useWorkspaceMembers().isMultiMember`:
     a solo workspace has nobody to hand the session to, so no owner UI renders.
     Any member may transfer, mirroring task owner assignment.
+- Rename from the mobile menu, desktop toolbar and command uses
+  `handleRenameCurrentSession` and its shared `canRenameCurrentSession` check.
+  Metadata must match `activeTabSessionId` and be unarchived; mobile replacement
+  viewers suppress Rename while desktop side viewers do not. The ID match also
+  rejects a draft or pending child's display fallback to the parent. Opening the
+  existing dialog snapshots its target; saving does not re-read the active tab.
 - **The `?tab` search value is the single source of truth for the active
   conversation tab.** `session-detail.tsx` DERIVES the active tab from the
   route search (`resolveActiveSessionTab` in `lib/session-tab-url.ts`; drafts

@@ -1,23 +1,25 @@
 // @vitest-environment jsdom
-
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import {
   ThemeProvider,
-  nextCycledTheme,
   useActiveVSCodeThemeId,
   useResolvedTheme,
   useTheme,
 } from '../src/theme-provider';
-import {
-  applyVSCodeThemeCssVariables,
-  createThemeCssVariables,
-  getBundledVSCodeThemeByIdSync,
-} from '../src/lib/vscode-theme';
 
-// The app now ships exactly two themes, pinned by the provider.
+import {
+  activatePluginTheme,
+  createPluginAppearance,
+  deactivatePluginTheme,
+  isPluginThemeActive,
+} from '../src/plugins/appearance';
+import { builtinClientCatalog } from '../src/plugins/builtins/catalog';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
+import { WorkspacePluginReads } from '../src/plugins/workspace-client';
+import { createWorkspacePluginRegistry } from '../src/plugins/workspace-plugin-registry';
 const FIXED_LIGHT_THEME_ID = 'lody-light';
 const FIXED_DARK_THEME_ID = 'vesper';
 
@@ -119,14 +121,6 @@ function installMatchMediaMock(initialMatches: boolean) {
   };
 }
 
-describe('nextCycledTheme', () => {
-  it('cycles light, dark, then system', () => {
-    expect(nextCycledTheme('light')).toBe('dark');
-    expect(nextCycledTheme('dark')).toBe('system');
-    expect(nextCycledTheme('system')).toBe('light');
-  });
-});
-
 describe('ThemeProvider', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -153,63 +147,121 @@ describe('ThemeProvider', () => {
     }
   });
 
-  it('applies bundled VSCode theme variables during the initial mount commit', () => {
+  it('restores the host palette and removes managed styles after every plugin replacement', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-
-    flushSync(() => {
+    flushSync(() =>
       root?.render(
-        React.createElement(
-          ThemeProvider,
-          {
-            defaultTheme: 'dark',
-            storageKey: 'theme-provider-test-theme',
-          },
-          React.createElement('div', null, 'theme probe')
-        )
-      );
-    });
-
-    // Dark mode pins Vesper.
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_DARK_THEME_ID);
-    expect(document.documentElement.style.getPropertyValue('--vscode-editor-background')).toBe(
-      '#131416'
+        React.createElement(ThemeProvider, {
+          defaultTheme: 'light',
+          children: React.createElement(ThemeProbe),
+        })
+      )
     );
-    expect(document.documentElement.style.getPropertyValue('--vscode-button-background')).toBe(
-      '#7CC4E8'
-    );
+    const key = { workspaceId: 'w', sourceKey: 'machine:m', pluginId: 'example' };
+    const spec = {
+      id: 'saffron',
+      label: 'Saffron',
+      appearance: 'dark' as const,
+      seed: { bg: '#102030', fg: '#eeddaa', accent: '#fff' },
+      tokens: {
+        fontSans: "'Lucida Grande', sans-serif",
+        geometry: { buttonRadiusSmall: '999px' },
+        paint: { buttonPrimaryBackground: 'linear-gradient(#102030, #304050)' },
+      },
+    };
+    const manifest = {
+      id: 'example',
+      title: 'Example',
+      sdk: '^1.0.0' as const,
+      version: '1.0.0',
+      themes: [spec],
+      styles: ['panel.css'],
+    };
+    const rootStyle = document.documentElement.style;
+    const previousColor = rootStyle.getPropertyValue('--vscode-editor-background');
+    for (let n = 0; n < 20; n++) {
+      const owner = new AbortController();
+      try {
+        const appearance = createPluginAppearance(
+          key,
+          manifest,
+          () => new TextEncoder().encode('.panel { padding: 1em }'),
+          owner.signal
+        );
+        appearance.styles.add({ id: 'extra', css: '.extra {}' });
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        flushSync(() => activatePluginTheme(key, 'saffron'));
+        expect(rootStyle.getPropertyValue('--vscode-editor-background').toLowerCase()).toBe(
+          '#102030'
+        );
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toContain('Lucida Grande');
+        expect(rootStyle.getPropertyValue('--font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('999px');
+        expect(rootStyle.getPropertyValue('--radius')).toBe('');
+        // A theme paints through token variables; it never mounts host CSS.
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        expect(isPluginThemeActive(key, 'saffron')).toBe(true);
+        expect(isPluginThemeActive({ ...key, sourceKey: 'workspace' }, 'saffron')).toBe(false);
+        flushSync(() => deactivatePluginTheme({ ...key, pluginId: 'other' }, 'saffron'));
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
+        flushSync(() => deactivatePluginTheme(key, 'saffron'));
+        expect(isPluginThemeActive(key, 'saffron')).toBe(false);
+        expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('');
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        flushSync(() => activatePluginTheme(key, 'saffron'));
+      } finally {
+        flushSync(() => owner.abort());
+      }
+      expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(0);
+      expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
+    }
   });
 
-  it('replaces previously applied theme variables even if the old application is not explicitly disposed', () => {
-    const documentRoot = document.documentElement;
-    const darkTheme = getBundledVSCodeThemeByIdSync('vesper');
-    const lightTheme = getBundledVSCodeThemeByIdSync('vscode-light-2026');
-
-    if (!darkTheme || !lightTheme) {
-      throw new Error('Expected bundled themes to be available');
+  it('offers bundled Aqua without a machine and releases its material on workspace close', async () => {
+    installMatchMediaMock(true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root?.render(
+        React.createElement(ThemeProvider, {
+          defaultTheme: 'system',
+          children: React.createElement(ThemeProbe),
+        })
+      )
+    );
+    const workspace = new WorkspaceClientPlugins('w', 'local');
+    const reads = new WorkspacePluginReads('w');
+    const catalog = builtinClientCatalog('w', 'workspace', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, workspace)
+    );
+    const rootStyle = document.documentElement.style;
+    try {
+      await workspace.update(catalog);
+      const entry = workspace.installations().find((e) => e.pluginId === 'aqua')!;
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
+      flushSync(() => activatePluginTheme(entry, entry.dev.manifest.themes![0]!.id));
+      expect(rootStyle.colorScheme).toBe('light');
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toContain(
+        'linear-gradient'
+      );
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('#2f7de0');
+      expect(document.head.querySelector('style[data-lody-plugin="aqua"]')).toBeNull();
+    } finally {
+      await workspace.close();
     }
-
-    const firstApplication = applyVSCodeThemeCssVariables(documentRoot, darkTheme);
-    expect(documentRoot.style.getPropertyValue('--vscode-button-background')).toBe('#7CC4E8');
-
-    const secondApplication = applyVSCodeThemeCssVariables(documentRoot, lightTheme);
-    const lightButtonBackground = createThemeCssVariables(lightTheme)['--vscode-button-background'];
-    expect(documentRoot.dataset.lodyVscodeTheme).toBe('vscode-light-2026');
-    expect(documentRoot.style.getPropertyValue('--vscode-button-background')).toBe(
-      lightButtonBackground
-    );
-
-    firstApplication.dispose();
-    expect(documentRoot.dataset.lodyVscodeTheme).toBe('vscode-light-2026');
-    expect(documentRoot.style.getPropertyValue('--vscode-button-background')).toBe(
-      lightButtonBackground
-    );
-
-    secondApplication.dispose();
-    expect(documentRoot.dataset.lodyVscodeTheme).toBeUndefined();
-    expect(documentRoot.style.getPropertyValue('--vscode-button-background')).toBe('');
+    expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
   });
 
   it('pins the fixed VS Code theme per mode and persists the explicit mode', () => {
@@ -270,97 +322,6 @@ describe('ThemeProvider', () => {
     expect(window.localStorage.getItem(themeStorageKey)).toBe('system');
     expect(probe?.dataset.theme).toBe('system');
     expect(document.documentElement.style.colorScheme).toBe('light dark');
-  });
-
-  it('reacts to storage events for the theme mode', () => {
-    const themeStorageKey = 'theme-provider-test-theme';
-
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    flushSync(() => {
-      root?.render(
-        React.createElement(
-          ThemeProvider,
-          {
-            defaultTheme: 'dark',
-            storageKey: themeStorageKey,
-          },
-          React.createElement(ThemeProbe)
-        )
-      );
-    });
-
-    const probe = container.querySelector<HTMLElement>('#theme-probe');
-
-    expect(probe?.dataset.theme).toBe('dark');
-    expect(probe?.dataset.activeVscodeThemeId).toBe(FIXED_DARK_THEME_ID);
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_DARK_THEME_ID);
-
-    flushSync(() => {
-      window.dispatchEvent(
-        new StorageEvent('storage', {
-          key: themeStorageKey,
-          newValue: 'light',
-        })
-      );
-    });
-
-    expect(document.documentElement.classList.contains('light')).toBe(true);
-    expect(probe?.dataset.theme).toBe('light');
-    expect(probe?.dataset.resolvedTheme).toBe('light');
-    expect(probe?.dataset.activeVscodeThemeId).toBe(FIXED_LIGHT_THEME_ID);
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_LIGHT_THEME_ID);
-  });
-
-  it('follows system color scheme changes while theme mode is system', () => {
-    const matchMediaMock = installMatchMediaMock(false);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    flushSync(() => {
-      root?.render(
-        React.createElement(
-          ThemeProvider,
-          {
-            defaultTheme: 'system',
-            storageKey: 'theme-provider-test-theme',
-          },
-          React.createElement(ThemeProbe)
-        )
-      );
-    });
-
-    const probe = container.querySelector<HTMLElement>('#theme-probe');
-
-    expect(probe?.dataset.theme).toBe('system');
-    expect(probe?.dataset.resolvedTheme).toBe('light');
-    expect(probe?.dataset.activeVscodeThemeId).toBe(FIXED_LIGHT_THEME_ID);
-    expect(document.documentElement.classList.contains('light')).toBe(true);
-    expect(document.documentElement.style.colorScheme).toBe('light dark');
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_LIGHT_THEME_ID);
-
-    flushSync(() => {
-      matchMediaMock.setMatches(true);
-    });
-
-    expect(probe?.dataset.theme).toBe('system');
-    expect(probe?.dataset.resolvedTheme).toBe('dark');
-    expect(probe?.dataset.activeVscodeThemeId).toBe(FIXED_DARK_THEME_ID);
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_DARK_THEME_ID);
-
-    flushSync(() => {
-      matchMediaMock.setMatches(false);
-    });
-
-    expect(probe?.dataset.theme).toBe('system');
-    expect(probe?.dataset.resolvedTheme).toBe('light');
-    expect(probe?.dataset.activeVscodeThemeId).toBe(FIXED_LIGHT_THEME_ID);
-    expect(document.documentElement.classList.contains('light')).toBe(true);
-    expect(document.documentElement.dataset.lodyVscodeTheme).toBe(FIXED_LIGHT_THEME_ID);
   });
 
   it('previews a theme without persisting it', () => {

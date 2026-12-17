@@ -1,3 +1,4 @@
+import { onProductWindowMessage } from './ipc/product-window-ipc-service'
 import { closeDesktopE2eeAccount, resumeDesktopE2eeAccount } from './services/e2ee-account-runtime'
 import { makeApplicationRuntime } from '@lody/shared/node/application-runtime'
 import {
@@ -7,22 +8,27 @@ import {
 } from '@lody/shared/node/login-shell-env'
 import { squashProcessFailure } from '@lody/shared/node/process'
 import { Layer } from 'effect'
-import { bindUserShellEnvCacheLegacy } from './services/shell-env'
+import { bindUserShellEnvCacheLegacy, warmupUserShellEnvCacheLegacy } from './services/shell-env'
 import { handleWindowContentReady } from './window-target'
+import { installPowerStateBroadcast } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
-import { app, BrowserWindow, dialog, ipcMain, safeStorage } from 'electron'
-import { electronApp, optimizer } from '@electron-toolkit/utils'
+import { app, BrowserWindow, dialog, safeStorage, session } from 'electron'
+import { installSelfhostSession, type Selfhost } from './e2e-selfhost'
+import { electronApp, is } from '@electron-toolkit/utils'
 import dns from 'node:dns'
 import { writeHeapSnapshot } from 'node:v8'
 import icon from '../../resources/icon.png?asset'
 import macIcon from '../../build/icon-mac.padded.png?asset'
 import aquaIcon from '../../resources/app-icons/aqua.png?asset'
+import trayIcon from '../../build/icon-win-transparent.png?asset'
 import { createElectronAppIconService } from './services/app-icon-service'
 import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
+import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
+import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
   openOrFocusMainWindow,
@@ -32,17 +38,28 @@ import {
 } from './window'
 import {
   getMainWindow,
+  isAppQuitting,
   productWindows,
   setAppQuitting,
   setWindowsTrayAvailable
 } from './window-state'
 import { CliService } from './services/cli-service'
+import { createElectronStorageGuard } from './services/storage-guard-electron'
+import { observeCliStorageWriteFailures } from './services/storage-guard-cli'
 import type { DesktopExecutionHost } from './services/desktop-execution-host'
-import { createDesktopQuitBarrier } from './services/desktop-shutdown'
+import {
+  createDesktopQuitBarrier,
+  drainMainProcessQuitResources,
+  finishUnconfirmedDesktopQuit,
+  recordUnconfirmedDesktopQuit,
+  reportPreviousUnconfirmedDesktopQuit,
+  waitForQuitRecovery
+} from './services/desktop-shutdown'
 import { cancelRequestedRelaunch, relaunchIfRequested } from './relaunch-intent'
 import { applyPendingDesktopLocalReset } from './services/local-reset-service'
 import { TerminalRelay } from './services/terminal-relay'
 import { LoroDataPlaneRelay } from './services/loro-data-plane-relay'
+import { AppServerRuntime } from './services/app-server-runtime'
 import { NotificationService } from './services/notification-service'
 import { AuthService } from './services/auth-service'
 import { authClient } from './auth'
@@ -50,25 +67,27 @@ import { AppUpdaterService } from './services/app-updater-service'
 import { shouldConstructUpdaterEnabled } from './services/app-updater-sparkle-policy'
 import { startDevbarDevframeService, stopDevbarDevframeService } from './services/devbar/service'
 import { GlobalShortcutsService } from './services/global-shortcuts-service'
+import { toggleTodayWindow } from './today-windows'
 import { WindowsTrayService } from './services/windows-tray-service'
 import {
   WindowBadgeService,
   bindWindowBadgeToBrowserWindows
 } from './services/window-badge-service'
-import { setupApplicationMenu } from './menu'
-import { isRendererReloadShortcut } from './reload-shortcut'
+import { setupApplicationMenu, translateAppText } from './menu'
 import { requestRendererReload } from './renderer-recovery'
+import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
   flushElectronMainErrorReporting,
   installElectronMainErrorReporting
 } from './posthog-error-reporting'
 import { IPC_PUSH_CHANNELS, IPC_SEND_CHANNELS } from '@lody/shared/electron-ipc'
+import { BrowserCookieImportService } from './services/browser-cookie-import-service'
 import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
-import { getLocalLoroDataPlaneSocketPath } from '@lody/shared/node/local-ipc'
-import { getLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
+import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
+import { resolveLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
 import {
   getInitialDesktopPath,
   markOnboardingCompleted,
@@ -95,15 +114,25 @@ type E2EGlobal = typeof globalThis & {
   __LODY_E2E_WRITE_HEAP_SNAPSHOT__?: (path: string) => string
 }
 
-export function startApplication(executionHost?: DesktopExecutionHost): void {
-  const applicationRuntime = makeApplicationRuntime(
-    LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())),
-    {
+export function startApplication(
+  executionHost: DesktopExecutionHost | undefined,
+  selfhost: Selfhost | null
+): void {
+  initNativeEngineSwitch()
+  const appServerCutover = initAppServerCutoverSwitch()
+  if (appServerCutover.enabled) {
+    Object.assign(process.env, appServerCutoverDaemonEnv(appServerCutover))
+  }
+  const createShellRuntime = () =>
+    makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
       project: squashProcessFailure
-    }
-  )
+    })
+  let applicationRuntime = createShellRuntime()
   bindUserShellEnvCacheLegacy(applicationRuntime)
+  // Start probing the login shell immediately inside the app Scope so it
+  // overlaps app.whenReady(), window creation, and auth instead of blocking CLI launch.
+  warmupUserShellEnvCacheLegacy()
   if (typeof __LODY_DESKTOP_BUILD_JSON__ === 'string') {
     console.info('[desktop-build]', __LODY_DESKTOP_BUILD_JSON__)
   }
@@ -163,6 +192,12 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
           handler: () => {
             openOrFocusMainWindow({ icon: iconPath })
           }
+        },
+        {
+          id: 'today.toggleWindow',
+          handler: () => {
+            toggleTodayWindow()
+          }
         }
       ],
       {
@@ -185,6 +220,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
 
   recordE2EBootDiagnostic('waiting-for-app-ready')
   const appReady = app.whenReady().then(async () => {
+    if (selfhost) installSelfhostSession(session.defaultSession, selfhost)
     installLocalFileResourceProtocol()
     // Before any window can reopen the local stores: a reset armed with
     // `lody app reset-cache` is the way back for a user whose renderer is wedged,
@@ -192,6 +228,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     await applyPendingDesktopLocalReset()
     await startDevbarDevframeService()
     recordE2EBootDiagnostic('initializing-services')
+    installPowerStateBroadcast()
     if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
     const appIconService = createElectronAppIconService(macIcon, aquaIcon)
     if (process.platform === 'darwin' && app.isPackaged) {
@@ -229,8 +266,18 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         void cliService.restartAutoStart().catch(() => console.warn('[Auth] CLI restart failed'))
       }
     )
+    const storageGuard = createElectronStorageGuard()
+    const observeStorageFailure = observeCliStorageWriteFailures(storageGuard)
+    let terminalRelay: TerminalRelay
+    let loroDataPlaneRelay: LoroDataPlaneRelay | null = null
     const cliService = new CliService({
       executionHost,
+      onRuntimeState: (runtime) => {
+        loroDataPlaneRelay?.wake()
+        void observeStorageFailure(runtime).catch((error) =>
+          console.warn('[Storage guard] Could not observe CLI storage failure', error)
+        )
+      },
       resolveBootstrapSession: async () => {
         return await authService.getBootstrapSession()
       }
@@ -240,10 +287,14 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         await authService.login.complete(token)
       })
     }
-    const terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
-    const loroDataPlaneRelay = new LoroDataPlaneRelay(
-      getLocalLoroDataPlaneSocketPath(mainPlatformKind)
+    terminalRelay = new TerminalRelay(() =>
+      resolveLocalTerminalSocketPath(mainPlatformKind, getLocalDaemonRunFilePath(mainPlatformKind))
     )
+    loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
+      const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
+      if (!run.token || !run.dataPlaneSocketPath) throw new Error('local_ipc_credentials_missing')
+      return { socketPath: run.dataPlaneSocketPath, token: run.token }
+    })
     loroDataPlaneRelay.setEnabled(cliService.getCliAutoStartEnabled())
 
     const appUpdaterService = new AppUpdaterService({
@@ -252,22 +303,26 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
       })
     })
+    const appServerRuntime = new AppServerRuntime({
+      authService,
+      getCutoverSwitch: () => appServerCutover
+    })
     const notificationService = new NotificationService(() => getMainWindow())
     const windowsTrayService = new WindowsTrayService({
-      iconPath: icon,
+      iconPath: trayIcon,
       productName: PRODUCT_NAME,
       openOrFocusMainWindow: () => openOrFocusMainWindow({ icon })
     })
     const windowBadgeService = new WindowBadgeService()
-    const publicBrowserService = new PublicBrowserService(() => getMainWindow())
+    const publicBrowserService = new PublicBrowserService()
+    const browserCookieImportService = new BrowserCookieImportService()
     bindWindowBadgeToBrowserWindows(windowBadgeService)
 
     if (!isLocalPlatform() && !safeStorage.isEncryptionAvailable()) {
       const isLinux = process.platform === 'linux'
       const hint = isLinux
-        ? 'gnome-libsecret was already configured automatically. ' +
-          'Ensure gnome-keyring-daemon is running, or try launching with ' +
-          '--password-store=kwallet5 or --password-store=basic'
+        ? 'Ensure an OS keyring service (such as gnome-keyring-daemon or KWallet) is installed and running, ' +
+          'or launch with --password-store=gnome-libsecret, --password-store=kwallet5, or --password-store=kwallet6.'
         : 'Check that your OS keychain is configured and accessible.'
       console.warn(
         `[Auth] safeStorage encryption is not available. Authentication may fail. ${hint}`
@@ -278,19 +333,16 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     const globalShortcutsService = createGlobalShortcutsService(icon)
     globalShortcutsService.registerAll()
     app.once('will-quit', () => globalShortcutsService.dispose())
-    app.on('browser-window-created', (_, window) => {
-      // Keep Electron's native Cmd/Ctrl zoom shortcuts available. The toolkit
-      // blocks Minus and shifted Equal by default when zoom is not enabled.
-      optimizer.watchWindowShortcuts(window, { zoom: true })
-      // electron-toolkit deliberately blocks the production reload shortcut.
-      // Restore the normal desktop-app behavior requested by the user while
-      // routing both reload shortcuts through the renderer reload path.
-      window.webContents.on('before-input-event', (event, input) => {
-        if (isRendererReloadShortcut(input, process.platform)) {
-          event.preventDefault()
-          requestRendererReload(window, { ignoreCache: input.shift })
+    windowShortcuts.install(app, {
+      getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
+      isDev: is.dev,
+      platform: process.platform,
+      onReload: (window, reload) => requestRendererReload(window, reload),
+      onDockedFocusExit: (window) => {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          window.webContents.send(IPC_PUSH_CHANNELS.appPreviewFocusExit, null)
         }
-      })
+      }
     })
 
     const completeOnboarding = (window: BrowserWindow): void => {
@@ -302,7 +354,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       setMainWindowOnboardingReloadTarget(window)
       requestRendererReload(window)
     }
-    registerIpcServices({
+    const ipcDeps = {
       appIconService,
       cliService,
       appUpdaterService,
@@ -310,14 +362,18 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       notificationService,
       terminalRelay,
       publicBrowserService,
+      browserCookieImportService,
+      storageGuard,
       loroDataPlaneRelay,
+      appServerRuntime,
       windowBadgeService,
       globalShortcutsService,
       getMainWindow,
       completeOnboarding,
       restartOnboarding,
       reloadMainWindowForDevbar
-    })
+    }
+    registerIpcServices(ipcDeps)
 
     setupApplicationMenu({
       appUpdaterService,
@@ -335,15 +391,25 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     recordE2EBootDiagnostic('opening-main-window')
     openMainWindow({ icon, initialPath, hideWindowOnAutoLaunch })
     recordE2EBootDiagnostic('main-window-opened')
+    // Startup notification delivery never gates rendering or a subsequent quit.
+    void reportPreviousUnconfirmedDesktopQuit(app.getPath('userData'), () => {
+      if (isAppQuitting()) return Promise.resolve({ shown: false })
+      return notificationService.showQuitWarning({
+        title: translateAppText('desktop.quitUnconfirmed.title'),
+        body: translateAppText('desktop.quitUnconfirmed.detail')
+      })
+    }).catch(() => console.warn('[Electron] Previous quit warning remains pending'))
     // Warmup is off by default and only enabled from Developer mode. When it is
     // enabled, session-windows primes the spare after an auxiliary request so
     // ordinary single-window sessions never pay an idle renderer cost.
-    ipcMain.on(IPC_SEND_CHANNELS.appWindowReady, (event) => handleWindowWarmReady(event.sender.id))
-    ipcMain.on(IPC_SEND_CHANNELS.appPreparedWindowState, (event, state) => {
+    onProductWindowMessage(IPC_SEND_CHANNELS.appWindowReady, (event) =>
+      handleWindowWarmReady(event.sender.id)
+    )
+    onProductWindowMessage(IPC_SEND_CHANNELS.appPreparedWindowState, (event, state) => {
       if (event.senderFrame === event.sender.mainFrame)
         handlePreparedWindowState(event.sender.id, state)
     })
-    ipcMain.on(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
+    onProductWindowMessage(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
       if (event.senderFrame === event.sender.mainFrame)
         handleWindowContentReady(event.sender.id, target)
     })
@@ -352,10 +418,29 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       hideWindowOnAutoLaunch
     })
     setWindowsTrayAvailable(windowsTrayService.start())
-    cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    if (appServerCutover.enabled) {
+      void appServerRuntime
+        .start()
+        .then((started) => {
+          if (started && appServerRuntime.isHostControlActive) {
+            void appServerRuntime
+              .setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+              .catch(() => {})
+            return
+          }
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+        .catch(() => {
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+    } else {
+      cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    }
     appUpdaterService.start()
 
+    let quitRecoveryOnly = false
     app.on('activate', () => {
+      if (quitRecoveryOnly) return
       const windows = BrowserWindow.getAllWindows()
       if (windows.length === 0) {
         openMainWindow({ icon })
@@ -364,46 +449,129 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       openOrFocusMainWindow({ icon })
     })
 
+    const unconfirmedQuitResources = new Set<string>()
     const beforeQuit = createDesktopQuitBarrier({
       // Every renderer approves unload (closing its window) before anything is
       // torn down, so a Stay answer leaves relays and the CLI running.
-      prepare: closeProductWindowsForQuit,
+      prepare: () => closeProductWindowsForQuit(() => unconfirmedQuitResources.add('renderer')),
       stop: async () => {
         setAppQuitting(true)
         setWindowsTrayAvailable(false)
         windowsTrayService.stop()
         windowBadgeService.reset()
         terminalRelay.destroy()
-        loroDataPlaneRelay.destroy()
+        loroDataPlaneRelay?.destroy()
         appUpdaterService.stop()
         publicBrowserService.destroyAll()
-        const [cliResult, shellResult, e2eeResult] = await Promise.allSettled([
+        const [cliResult, shellResult] = await Promise.allSettled([
           cliService.shutdownForQuit(),
           applicationRuntime.closeLegacy(),
-          closeDesktopE2eeAccount({ quit: true }),
-          flushElectronMainErrorReporting(),
-          stopDevbarDevframeService()
+          drainMainProcessQuitResources(
+            [
+              appServerRuntime.createShutdownResource(),
+              { name: 'e2ee', close: () => closeDesktopE2eeAccount({ quit: true }) },
+              { name: 'error-reporting', close: flushElectronMainErrorReporting },
+              { name: 'devbar', close: stopDevbarDevframeService }
+            ],
+            15_000,
+            (resource, state) => console.info('[Electron] Quit resource', { resource, state })
+          ).then((unconfirmed) => {
+            for (const resource of unconfirmed) unconfirmedQuitResources.add(resource)
+          })
         ])
-        const failures = [cliResult, shellResult, e2eeResult].flatMap((result) =>
+        const failures = [cliResult, shellResult].flatMap((result) =>
           result.status === 'rejected' ? [result.reason] : []
         )
         if (failures.length > 0)
           throw new AggregateError(failures, 'Desktop resource cleanup failed')
       },
-      quit: () => app.quit(),
-      reportFailure: (error) => {
+      quit: () => {
+        if (unconfirmedQuitResources.size === 0) {
+          app.quit()
+          return
+        }
+        // Only main-owned work may end at process termination. The CLI and shell
+        // process owners above must first confirm release; never orphan them.
+        cancelRequestedRelaunch()
+        // A second menu/dock Quit while marker I/O is pending must not replace
+        // the nonzero terminal exit.
+        app.on('before-quit', (event) => event.preventDefault())
+        console.error('[Electron] Quit persistence unconfirmed', {
+          resources: [...unconfirmedQuitResources]
+        })
+        // No shutdown UI, including update installation and OS shutdown/logout.
+        void finishUnconfirmedDesktopQuit({
+          record: () => recordUnconfirmedDesktopQuit(app.getPath('userData')),
+          exit: (code) => app.exit(code)
+        })
+      },
+      recover: async () => {
+        // One bounded owner retry before rebuilding services, never a second live CLI.
+        const retried = await waitForQuitRecovery(
+          Promise.allSettled([
+            cliService.shutdownForQuit(),
+            applicationRuntime.closeLegacy(),
+            closeDesktopE2eeAccount({ quit: true })
+          ])
+        )
+        if (!retried || retried.some((result) => result.status === 'rejected')) return false
+        if (!applicationRuntime.isReleased()) return false
+        applicationRuntime = createShellRuntime()
+        bindUserShellEnvCacheLegacy(applicationRuntime)
+        warmupUserShellEnvCacheLegacy()
+        terminalRelay = new TerminalRelay(() =>
+          resolveLocalTerminalSocketPath(
+            mainPlatformKind,
+            getLocalDaemonRunFilePath(mainPlatformKind)
+          )
+        )
+        loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
+          const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
+          if (!run.token || !run.dataPlaneSocketPath)
+            throw new Error('local_ipc_credentials_missing')
+          return { socketPath: run.dataPlaneSocketPath, token: run.token }
+        })
+        loroDataPlaneRelay.setEnabled(cliService.getCliAutoStartEnabled())
+        ipcDeps.terminalRelay = terminalRelay
+        ipcDeps.loroDataPlaneRelay = loroDataPlaneRelay
+        quitRecoveryOnly = false
+        setAppQuitting(false)
+        setWindowsTrayAvailable(windowsTrayService.start())
+        appUpdaterService.start()
         resumeDesktopE2eeAccount()
+        if (appServerCutover.enabled) {
+          void appServerRuntime
+            .start()
+            .then((started) => {
+              if (!started || !appServerRuntime.isHostControlActive) {
+                cliService.autoStart(undefined)
+              }
+            })
+            .catch(() => cliService.autoStart(undefined))
+        } else {
+          cliService.autoStart(undefined)
+        }
+        openOrFocusMainWindow({ icon })
+        return true
+      },
+      reportFailure: (error, recovered) => {
         // A timeout does not prove exit. Keep ownership until quit succeeds.
         console.error('[Electron] Quit blocked by owned resources', error)
-        dialog.showErrorBox(
-          PRODUCT_NAME,
-          'A local process has not confirmed that it stopped. Lody will stay open to prevent ' +
-            'another desktop from using its data. Wait for the agent to stop, then quit again.'
-        )
-        // Quit preparation already closed every window; keep a surface to retry from.
-        openOrFocusMainWindow({ icon })
+        if (recovered) return
+        quitRecoveryOnly = true
+        // Both actions re-enter the ownership barrier; neither force-exits a live owner.
+        dialog.showMessageBoxSync({
+          type: 'error',
+          title: PRODUCT_NAME,
+          message: translateAppText('Lody could not fully quit. Please restart Lody.'),
+          buttons: [translateAppText('desktop.unloadConfirm.quit'), translateAppText('Retry quit')],
+          defaultId: 1,
+          cancelId: 1
+        })
+        queueMicrotask(() => app.quit())
       },
       cancelled: () => {
+        unconfirmedQuitResources.clear()
         resumeDesktopE2eeAccount()
         cancelRequestedRelaunch()
       }
@@ -417,7 +585,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       setWindowsTrayAvailable(false)
       windowsTrayService.stop()
       terminalRelay.destroy()
-      loroDataPlaneRelay.destroy()
+      loroDataPlaneRelay?.destroy()
       cliService.killAllProcesses()
       appUpdaterService.stop()
       publicBrowserService.destroyAll()

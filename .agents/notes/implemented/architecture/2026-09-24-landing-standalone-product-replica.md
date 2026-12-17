@@ -108,4 +108,4 @@ moves far enough to misrepresent it.
 - `scripts/generate-landing-agents.mjs` still reads the app's agent icon assets
   at generation time; the output is a committed, site-owned file.
 
-Related: [#937 stop-gap](../bug-fix/2026-09-24-landing-app-preview-mention-expansion.md).
+Related: #937 stop-gap.

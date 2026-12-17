@@ -78,6 +78,50 @@ grok——既产生不了观测到的 `pi-acp`/`opencode`/`kimi` 请求，也不
 且年龄在 `ACP_CAPABILITY_REFRESH_CACHE_TTL_MS` 之内。该判定由
 `@lody/shared` 的 `decideAcpCapabilityRefreshCache` 拥有，并给出每种 miss 的原因，机器会记录它。
 
+### Machine Flock 写入量与混合版本
+
+能力比较包含 `goalActions`。同一 source、相同选项结构保留已存 `currentValue` 默认值；
+会话的模型、模式和推理强度不替换基线。先记录传入模型的选项声明，再保留旧基线。
+模型指针复用同版本、仅当前值不同的结构行，无引用结构行会删除。新 source 或真实选项
+变化仍写入新声明。
+
+`['acpCapability', configId]` 保持完整，读取不需要拼接新键。当前 Flock 替换整份 JSON，
+没有字段补丁，因此半个 TTL 续期和真实 `authMethods` 变化仍重写完整行。拆字段后继续镜像
+完整旧行不会省字节；停止镜像会使旧 Web/CLI/Mobile 读取到过期的缓存时间或认证方式。
+把选项、命令替换为引用同样会让旧读取方失去已理解的数据。提高 cache version 不能教会旧读取方拼接键。
+
+未来拆键需要先部署读取方，明确最低读取版本后才能停止完整旧行，并使用绑定 source 的引用
+和原子发布的代次。旧写入方必须继续使用旧格式，或者让其整行写入使新代次失效，避免旧的
+拆分字段与新的完整行混用。本次只落地现有格式内去重，没有启动迁移，也不会压缩已有 Streams 历史。
+
+配额行保持原格式。窗口集合及用量、账户范围、套餐、钱包不变时，仅重置时间相对持久化基线
+偏差最多两秒则跳过写入，极短窗口使用更小容差。持久化基线避免连续小漂移无限掩盖真实变化。
+空值切换、用量变化和跨周期重置正常写入。`machine-document-capabilities.test.ts` 检查真实
+Flock 版本；共享 `machine-flock.test.ts` 覆盖结构复用与配额写入边界。这些测试不代表已安装
+旧客户端或已部署传输的验收。
+
+### 后续修复：降级条目永不命中缓存（2026-11-08，#2441）
+
+此前只要版本、provenance、启动输入与寿命都吻合，缓存就会信任持久化条目——包括"探测本身成功但
+Agent 声明了一个 model 类型 select configOption、选项数为零"这种病态结果（Devin 3000.11.3 在
+`model_configs_v6` 缓存冷启动时返回 `options: []`，见 #2440）。这样的空模型列表一旦持久化，会在
+条目整个寿命内应答所有刷新请求；同时 `getAcpCapabilityCacheEntryAuthority` 仍称其为
+authoritative，于是 onboarding 和 Provider Settings 可能把模型选择器为空的 provider 显示为已
+验证。
+
+`getAcpCapabilityCacheStaleReason` 现在会在持久化 `configOptions` 显示空 model select 时以
+`empty-model-catalog` miss——直接读行，不持久化任何 flag——因此该规则出现之前写入的行同样生效。
+同一谓词也喂给 `getAcpCapabilityCacheEntryAuthority`：此类条目返回新增的 `degraded` 档位——所有
+`=== 'authoritative'` 的验证检查（onboarding 状态、provider test、session fork、steer）都不再
+接受它，而选择器构建把 `degraded` 当 `provisional` 处理，保留当前已选模型而不是渲染空列表。
+agent config 弹窗与 onboarding provider test 还会把空目录显示为验证失败（带专门的原因文案），
+而不是"passed"。此修复的早期版本持久化了 `modelsDegraded` flag、并在 `models` 非空时不判降级；
+评审后两者都被移除——flag 完全可派生，且选择器直接渲染 select，`models` 有值并不能让空 select
+可用。
+
+开销分析：降级条目在每次非强制刷新时重探，直到自愈。强制请求本来就重探；自动的启动刷新按
+config、按 runtime 生命周期做 latch，因此一个持续降级的 config 至多每次渲染端启动探一次。
+
 不显然的一点是如何算出"一次探测会打上的版本"。存下的版本是*启动器*产生的，对 managed builtin
 还包含已安装的 runtime 版本（`builtin-kimi:0.36.0`），单靠
 `getAcpCapabilitySourceVersion(input)` 复现不出来。因此
@@ -106,18 +150,17 @@ Flock 同步。现在写入方在已存条目年龄小于 `ACP_CAPABILITY_FETCH_
 
 取 TTL 的一半，是因为这是同时给出两项关键保证的取值。写入有界：无论会话启动多频繁、强制刷新多
 频繁，未变条目每个 config 每 12 小时至多重写一次。免费刷新的说法也随之成立：一个每 12 小时至少
-启动一次会话的 Agent，其条目会在过期前被续期，因此根本不需要探测。阈值取整个 TTL 也能同样约束
+启动一次会话的 Agent，在首次探测确认命令预览和启动输入后，其条目会在过期前被续期。阈值取整个 TTL 也能同样约束
 写入，却会让每 20 小时用一次的条目照样过期；取更小的值只会增加写入。过期后的探测总会续期，因为
 过期条目必然已超过一半寿命。
 
 ### TTL 为何取 24 小时
 
-source version 已覆盖 Lody 能控制的全部输入，所以 TTL 只用来限定 Lody 观察不到的漂移：用户在
-Agent 自己的配置里改动的斜杠命令、子 Agent 或模型权限。有两条路径比任何 TTL 都收敛得更快——
-`scheduleCreatedSessionCapabilityUpdate` 会用每个真实会话的 `session/new` 响应确认条目（在其
-超过一半寿命后续期，见下文——第一版在这一点尚不成立时就这么写了），所以真正在用的 Agent 无需
-探测即可刷新；设置页还提供显式强制刷新。留给 TTL 覆盖的只剩没人启动的 Agent，
-在那里取更短的值收益很小：一小时在这台机器上约 144 次探测/天，一天约 6 次，两者都远低于实测的
+TTL 限定未启动 Agent 自身配置的漂移，包括命令预览和模型权限。
+`scheduleCreatedSessionCapabilityUpdate` 从真实会话确认模型和选项，并在超过一半寿命时续期。
+实际命令现在归各 Session 所有；会话续期保留原有探测预览，因此条目持续续期时预览本身仍可能较旧，
+设置页可以显式刷新它。[命令归属决策](2026-10-29-session-command-catalogs.zh.md)部分替代了本记录
+将命令视为 Provider 共享能力的旧处理。对没人启动的 Agent 取更短的 TTL 收益很小：一小时在这台机器上约 144 次探测/天，一天约 6 次，两者都远低于实测的
 约 1700 次。`fetchedAt` 落在未来算作新鲜而不是重探的理由，因为写方与读方用的是同一个服务器时钟，
 负年龄意味着时钟调整。
 
@@ -134,8 +177,9 @@ Agent 自己的配置里改动的斜杠命令、子 Agent 或模型权限。有�
 按评审规则属于 secret leak。
 
 选定方案：应答的 daemon 为每个 config 在进程内存的 map 中保存一份 SHA-256 指纹，覆盖探测启动时
-用到的一切——与 in-flight 去重已在使用的同一序列化，含环境变量。每当本进程写入或确认一个条目
-（无论经由探测还是新建会话）就设置它；缓存命中要求它等于当前输入的指纹。没有任何新内容被持久化、
+用到的一切——与 in-flight 去重已在使用的同一序列化，含环境变量。只有探测会记录该身份；
+新建会话不能确认独立于项目的命令预览。缓存命中要求身份与当前输入匹配，且条目包含已确认的
+探测命令列表，包括明确的空列表。没有任何新内容被持久化、
 同步或记录日志。做哈希只是为了不让这个长寿命的 map 再多持有一份环境变量明文。
 
 代价是明确的：daemon 重启后 map 为空，每个 config 会先探测一次，之后才再次信任缓存。每个 daemon
@@ -188,15 +232,15 @@ CLI 的进程内调用方——`session-execution-service.ts` 里认证后的校
 
 ## 全部调用方，以及各自是否 force
 
-| 调用方 | 是否 force | 原因 |
-| --- | --- | --- |
-| `create-workspace-runtime.ts` 启动扫描 | 否 | 它要的就是缓存；被消除的正是这项开销 |
-| `use-agent-role-schema-reconciliation.ts` | 否 | 它对照的是当前条目，不关心是谁产生的 |
-| `machine-agent-settings.tsx` 设置页刷新 | 是 | 有人改了启动输入之外的东西 |
-| `providers-screen.tsx` 引导 Provider 测试 | 是 | 它存在就是为了证明 Agent 能启动 |
-| `commands/agent-config.ts` `refresh-capabilities` | 是 | 与设置页同一意图；第一版漏掉了 |
-| `session-execution-service.ts` 认证后 | 是 | 新凭据会改变权限授予 |
-| `provider-setup-manager.ts` 校验 | 是 | 证明刚安装的 runtime 能启动 |
+| 调用方                                            | 是否 force | 原因                                 |
+| ------------------------------------------------- | ---------- | ------------------------------------ |
+| `create-workspace-runtime.ts` 启动扫描            | 否         | 它要的就是缓存；被消除的正是这项开销 |
+| `use-agent-role-schema-reconciliation.ts`         | 否         | 它对照的是当前条目，不关心是谁产生的 |
+| `machine-agent-settings.tsx` 设置页刷新           | 是         | 有人改了启动输入之外的东西           |
+| `providers-screen.tsx` 引导 Provider 测试         | 是         | 它存在就是为了证明 Agent 能启动      |
+| `commands/agent-config.ts` `refresh-capabilities` | 是         | 与设置页同一意图；第一版漏掉了       |
+| `session-execution-service.ts` 认证后             | 是         | 新凭据会改变权限授予                 |
+| `provider-setup-manager.ts` 校验                  | 是         | 证明刚安装的 runtime 能启动          |
 
 这是请求构造点的完整集合；该清查可用 `grep -rn "'machine/acp-capabilities-refresh'"` 过滤出
 请求字面量来复现。

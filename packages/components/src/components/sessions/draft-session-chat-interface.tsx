@@ -1,4 +1,22 @@
+import { themeColors } from '../../style/theme-colors.stylex';
+
+const draftStyles = stylex.create({
+  root: {
+    display: 'flex',
+    height: '100%',
+    flexDirection: 'column',
+  },
+  body: {
+    position: 'relative',
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    backgroundColor: themeColors.background,
+  },
+});
 import { snapshotAgentRole, type McpServerId } from '@lody/shared';
+import * as stylex from '@stylexjs/stylex';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import {
   forwardRef,
@@ -28,6 +46,7 @@ import {
   buildSessionTurnInputConfig,
   extractPromptPreviewFromInputBlocks,
   getMachineFlockLocalProjects,
+  isAcpPlanModeConfigOption,
   resolveSessionConversationConfig,
 } from '@lody/shared';
 
@@ -39,7 +58,6 @@ import {
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -52,10 +70,12 @@ import {
   resolveSessionRepoFullName,
 } from '@/lib/session-local-file-source';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import type { ComposerAgentState } from '@/lib/session-agent-switch';
 import { buildDraftSessionAgentRolePatch, type DraftSessionTab } from '@/lib/session-draft-tabs';
-import { agentDefaultsCache } from '@/lib/local-storage-cache';
+import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
@@ -63,7 +83,10 @@ import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
 } from '@/hooks/use-acp-session-config-selection';
-import { filterAcpSessionConfigOptionValues } from '@/lib/acp-session-config-selection';
+import {
+  filterAcpSessionConfigOptionValues,
+  overlayFlatAcpSessionConfigPreferences,
+} from '@/lib/acp-session-config-selection';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { ChildTabEmptyState } from './child-tab-empty-state';
 import { useSessionDoc } from '@/hooks/use-session-doc';
@@ -79,7 +102,6 @@ import {
   useWorkspaceAgentRoles,
 } from '@/hooks/use-workspace-agent-roles';
 import type { SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
-import { buildAgentPrompt } from '@/lib';
 
 const areConfigOptionValuesEqual = (
   left?: Record<string, AcpConfigOptionValue>,
@@ -118,11 +140,15 @@ export type DraftSessionSendPayload = {
    * here, never carried or reconstructed separately.
    */
   inputConfig: SessionTurnInputConfig;
+  /** Runs after durable acceptance, before promoting the child composer. */
+  onAccepted?: () => void;
 };
 
 export interface DraftSessionChatInterfaceProps {
   draft: DraftSessionTab;
   parentSession: SessionMeta;
+  isRepoPublic?: boolean;
+  isRepoLinked?: boolean;
   commandsEnabled?: boolean;
   onDraftChange: (draftId: DraftSessionTab['id'], patch: Partial<DraftSessionTab>) => void;
   onSendDraft: (payload: DraftSessionSendPayload) => Promise<boolean>;
@@ -144,6 +170,8 @@ export const DraftSessionChatInterface = memo(
       {
         draft,
         parentSession,
+        isRepoPublic,
+        isRepoLinked,
         commandsEnabled = true,
         onDraftChange,
         onSendDraft,
@@ -187,14 +215,25 @@ export const DraftSessionChatInterface = memo(
       // A blank tab creates a new Session in the parent's project, so it starts
       // from that project's defaults; the first turn records the selection.
       const mcpSelection = useSessionMcpSelection(undefined, {
+        agent: draft,
         scopeKey: draft.id,
         defaultsTarget: { project: parentSession.project, machineId: parentSession.machineId },
       });
+      const acceptMcpSend = mcpSelection.acceptSend;
       // Same resolution the composer uses: a local project may carry its repo
       // only in project.githubRepoFullName, not in repoFullName.
       const parentRepoFullName = resolveSessionRepoFullName(parentSession);
+      const issuePrRepoFullName =
+        parentSession.project?.kind === 'local'
+          ? isRepoLinked
+            ? parentRepoFullName || undefined
+            : undefined
+          : isRepoLinked === false
+            ? undefined
+            : parentRepoFullName || undefined;
       const { knownItems: knownIssuePrItems } = useKnownIssuePrItems(
-        parentRepoFullName || undefined
+        issuePrRepoFullName,
+        isRepoPublic
       );
       const {
         doc: parentSessionDoc,
@@ -224,40 +263,31 @@ export const DraftSessionChatInterface = memo(
       const draftAgentDefaults = useMemo(
         () =>
           preferAgentDefaults && draft.agentConfigId
-            ? agentDefaultsCache.get(draft.agentConfigId)
+            ? readAgentStartDefaults(
+                agentConfigs.find((config) => config.id === draft.agentConfigId)
+              )
             : null,
-        [draft.agentConfigId, preferAgentDefaults]
+        [agentConfigs, draft.agentConfigId, preferAgentDefaults]
       );
       const preferredSessionConfig = useMemo(() => {
         if (agentRolePreference) {
           return agentRolePreference.runConfig;
         }
-        const inheritedConfigOptionValues = preferAgentDefaults
-          ? draftAgentDefaults?.configOptionValues
-          : parentConversationConfig.configOptionValues;
-        return {
-          modeId:
-            draft.modeId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modeId : parentConversationConfig.modeId),
-          modelId:
-            draft.modelId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modelId : parentConversationConfig.modelId),
-          configOptionValues: {
-            ...(inheritedConfigOptionValues ?? {}),
-            ...(draft.configOptionValues ?? {}),
-          },
-        };
+        return overlayFlatAcpSessionConfigPreferences(
+          preferAgentDefaults ? draftAgentDefaults : parentConversationConfig,
+          {
+            modeId: draft.modeId,
+            modelId: draft.modelId,
+            configOptionValues: draft.configOptionValues,
+          }
+        );
       }, [
         agentRolePreference,
         draft.configOptionValues,
         draft.modeId,
         draft.modelId,
-        draftAgentDefaults?.configOptionValues,
-        draftAgentDefaults?.modeId,
-        draftAgentDefaults?.modelId,
-        parentConversationConfig.configOptionValues,
-        parentConversationConfig.modeId,
-        parentConversationConfig.modelId,
+        draftAgentDefaults,
+        parentConversationConfig,
         preferAgentDefaults,
       ]);
       const sessionConfigPreferenceRevision = agentRolePreference
@@ -322,8 +352,26 @@ export const DraftSessionChatInterface = memo(
       const thinkEffortCurrent = thinkEffortSelector
         ? configOptionValues[thinkEffortSelector.configId]
         : undefined;
+      const planModeSelector = useMemo(
+        () =>
+          configOptionSelectors.find(
+            (selector): selector is AcpBooleanConfigOptionSelector =>
+              selector.type === 'boolean' &&
+              isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+          ),
+        [configOptionSelectors]
+      );
       useComposerCycleCommands({
         enabled: commandsEnabled,
+        plan: planModeSelector
+          ? {
+              current:
+                typeof configOptionValues[planModeSelector.configId] === 'boolean'
+                  ? (configOptionValues[planModeSelector.configId] as boolean)
+                  : planModeSelector.currentValue,
+              onSelect: (value) => selectConfigOption(planModeSelector.configId, value),
+            }
+          : null,
         mode: {
           values: modeOptions.map((option) => option.value),
           current: selectedModeId,
@@ -503,13 +551,10 @@ export const DraftSessionChatInterface = memo(
         (
           inputBlocks: SessionInputBlock[],
           preservedInputText?: string,
+          effectivePrompt?: string,
           mcpServerIds: readonly McpServerId[] = mcpSelection.selectedIds
         ): DraftSessionSendPayload => {
           const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
-          // A Role is a new-Session preset even inside a parent Session's blank
-          // tab. Its instruction belongs before this child Session's first
-          // task, while the parent Agent Config's prompt remains excluded.
-          const promptPayload = buildAgentPrompt(prompt, activeAgentRole?.promptPrefix ?? '');
           return {
             draftId: draft.id,
             sessionId: draft.sessionId,
@@ -527,13 +572,9 @@ export const DraftSessionChatInterface = memo(
             customAcp: sessionAgentConfig?.customAcp,
             runtimeOverrides: sessionAgentConfig?.runtimeOverrides,
             configOptionSelectors,
-            // Unlike Chat Landing's first turn, this deliberately has no
-            // Agent Config prompt prefix: a child tab continues the parent's
-            // workspace context. A selected Role's own first-turn instruction
-            // is already included in `promptPayload` above.
             inputConfig: buildSessionTurnInputConfig({
               inputBlocks,
-              prompt: promptPayload,
+              prompt: effectivePrompt ?? prompt,
               cliType: draft.cliType,
               agentType: draft.agentType,
               modeId: selectedModeId,
@@ -580,11 +621,17 @@ export const DraftSessionChatInterface = memo(
           options?: SessionSendMessageOptions
         ) => {
           return await onSendDraft({
-            ...buildSendPayload(inputBlocks, undefined, options?.mcpServerIds),
+            ...buildSendPayload(
+              inputBlocks,
+              undefined,
+              options?.effectivePrompt,
+              options?.mcpServerIds
+            ),
             attachments: options?.attachments,
+            onAccepted: () => acceptMcpSend(draft.sessionId, options?.skipMcpOnce),
           });
         },
-        [buildSendPayload, onSendDraft]
+        [buildSendPayload, draft.sessionId, acceptMcpSend, onSendDraft]
       );
 
       const handleAgentConfigChange = useCallback(
@@ -594,7 +641,7 @@ export const DraftSessionChatInterface = memo(
             return;
           }
           const useParentConfig = nextConfig.id === parentSession.agentConfigId;
-          const agentDefaults = useParentConfig ? null : agentDefaultsCache.get(nextConfig.id);
+          const agentDefaults = useParentConfig ? null : readAgentStartDefaults(nextConfig);
           onDraftChange(draft.id, {
             agentConfigId: nextConfig.id,
             cliType: nextConfig.cliType,
@@ -623,13 +670,36 @@ export const DraftSessionChatInterface = memo(
         []
       );
 
+      const draftComposerAgent = useMemo<ComposerAgentState>(
+        () => ({
+          target: {
+            agentConfigId: draft.agentConfigId,
+            agentConfig: sessionAgentConfig,
+            cliType: draft.cliType,
+            agentType: draft.agentType,
+          },
+          mode: {
+            kind: 'unlocked',
+            onSelectAgent: handleAgentConfigChange,
+          },
+        }),
+        [
+          draft.agentConfigId,
+          draft.agentType,
+          draft.cliType,
+          handleAgentConfigChange,
+          sessionAgentConfig,
+        ]
+      );
+
       return (
-        <div className="flex h-full flex-col">
-          <div className="relative min-h-0 flex-1 bg-background">
+        <div {...stylex.props(draftStyles.root)}>
+          <div {...stylex.props(draftStyles.body)}>
             <ChildTabEmptyState onSuggest={(text) => inputAreaRef.current?.setInputText(text)} />
           </div>
           <SessionChatInputArea
             ref={inputAreaRef}
+            firstTurnPromptPrefix={activeAgentRole?.promptPrefix}
             session={transientSession}
             sessionLocalProjectRootPath={sessionLocalProjectRootPath}
             isMachineRemoved={!sessionMachine && docMetaCacheReady}
@@ -655,29 +725,22 @@ export const DraftSessionChatInterface = memo(
                 ? sessionMachine?.raceLimits
                 : undefined
             }
-            /* Judged here, with the resolved config: a side chat can run a
-               Codex-compatible provider whose identity `cliType`/`agentType`
-               alone would not reveal. */
-            showCodexResetForecast={
-              (!draft.agentConfigId || !!sessionAgentConfig) &&
-              canShowCodexResetForecast({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-              })
-            }
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}
+            isRepoPublic={isRepoPublic}
+            isRepoLinked={isRepoLinked}
             availableCommands={availableCommands}
             onModeChange={selectMode}
             onModelChange={selectModel}
             onConfigOptionChange={selectConfigOption}
             mcp={mcpSelection.menu}
             mcpSelectionReady={mcpSelection.ready}
+            mcpDefaultsFailed={mcpSelection.defaultsFailed}
+            onRetryMcpDefaults={mcpSelection.retryDefaults}
             onSendMessage={handleSendMessage}
             onStop={() => {}}
             onRemoveQueueItem={async () => {}}
-            onAgentConfigChange={handleAgentConfigChange}
+            composerAgent={draftComposerAgent}
             agentRoleControl={draftAgentRoleControl}
             onAgentRoleSaved={handleAgentRoleSaved}
             initialInputText={draft.prompt}

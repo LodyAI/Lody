@@ -1,4 +1,5 @@
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import {
   createContext,
   useContext,
@@ -9,33 +10,40 @@ import {
   type ReactNode,
 } from 'react';
 import { useAtomValue } from 'jotai';
-import { LoroRepo } from 'loro-repo';
-import { IndexedDBStorageAdaptor } from 'loro-repo/storage/indexeddb';
-import {
-  LocalShortcutStore,
-  PromptShortcutRuntime,
-  PromptShortcutSync,
-  shortcutByteLength,
-  type ShortcutRuntimeSnapshot,
-} from '@lody/shared/prompt-shortcuts';
-import {
-  useCloudAction,
-  useCloudMutation,
-  useCloudQuery,
-  usePlatform,
-  usePlatformSession,
-} from '@lody/platform/react';
+import type { LoroRepo } from 'loro-repo';
+import { createLoroStreamsWebSocketAuth, loroStreamsWebSocketAuthPoolKey } from '@lody/shared';
+import type { PromptShortcutRuntime, ShortcutRuntimeSnapshot } from '@lody/shared/prompt-shortcuts';
+import { getShortcutResourceStreamId } from '@lody/shared/prompt-shortcuts/access';
+import { usePlatform, usePlatformSession } from '@lody/platform/react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { cloudOperations as api } from '@/lib/cloud-api-operations';
 import { scheduleIdleTask } from '@/lib/idle-task';
-import { promptShortcutDatabaseName } from '@/lib/prompt-shortcut-storage';
+import {
+  promptShortcutDatabaseName,
+  registerPromptShortcutDatabase,
+} from '@/lib/prompt-shortcut-storage';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+
+/** Whether a legacy store exists, so replaying it never creates an empty one. */
+async function databaseExists(name: string) {
+  const list = await globalThis.indexedDB?.databases?.().catch(() => undefined);
+  return list ? list.some((entry) => entry.name === name) : true;
+}
 
 const Context = createContext<{
   runtime: PromptShortcutRuntime | null;
   error?: unknown;
   retry?: () => void;
+  disabled?: boolean;
+  canWrite?: boolean;
 }>({ runtime: null });
+const DISABLED: ShortcutRuntimeSnapshot = {
+  entries: [],
+  pendingIds: [],
+  errors: {},
+  loading: false,
+};
+const disabledSnapshot = () => DISABLED;
 const EMPTY: ShortcutRuntimeSnapshot = { entries: [], pendingIds: [], errors: {}, loading: true };
 const noopSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY;
@@ -43,15 +51,30 @@ const emptySnapshot = () => EMPTY;
 // durable writes before reopening the same IndexedDB as a new replica.
 const closingDatabases = new Map<string, Promise<void>>();
 
+/**
+ * Hands settings an already-open runtime. Storybook renders the real Prompts page
+ * through this; the product always mounts `PromptShortcutProvider`.
+ */
+export function PromptShortcutRuntimeProvider({
+  runtime,
+  children,
+}: {
+  runtime: PromptShortcutRuntime;
+  children: ReactNode;
+}) {
+  return <Context.Provider value={{ runtime }}>{children}</Context.Provider>;
+}
+
 export function usePromptShortcuts() {
-  const { runtime, error, retry } = useContext(Context);
+  const { runtime, error, retry, disabled, canWrite } = useContext(Context);
   const snapshot = useSyncExternalStore(
     runtime?.subscribe ?? noopSubscribe,
-    runtime?.getSnapshot ?? emptySnapshot,
-    emptySnapshot
+    runtime?.getSnapshot ?? (disabled ? disabledSnapshot : emptySnapshot),
+    disabled ? disabledSnapshot : emptySnapshot
   );
   return {
     runtime,
+    canWrite: canWrite ?? true,
     ...snapshot,
     ...(error ? { loading: false, errors: { initialization: error } } : {}),
     retry: () => {
@@ -88,30 +111,65 @@ export function PromptShortcutProvider({
   const platform = usePlatform();
   const session = usePlatformSession();
   const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const mode = useAtomValue(workspaceContentModeAtom);
+
   const scope = useResolvedWorkspaceScope({ enabled });
   const userId = session.status === 'authenticated' ? session.user.id : null;
-  const encrypted = mode?.accountId === userId && mode?.workspaceId === scope.workspaceId && mode?.descriptor && 'contentMode' in mode.descriptor && mode.descriptor.contentMode === 'e2ee';
-  const workspaceId =
-    !encrypted && scope.enabled && scope.workspaceId === workspaceRuntime?.workspaceId ? scope.workspaceId : null;
   const cloud = platform.capabilities.has('cloudAccount');
-  const stage = useCloudMutation(api.promptShortcuts.stageDocument);
-  const activate = useCloudMutation(api.promptShortcuts.activateDocument);
-  const revoke = useCloudMutation(api.promptShortcuts.revokeShortcut);
-  const settle = useCloudMutation(api.promptShortcuts.settleDocument);
-  const grant = useCloudAction(api.promptShortcuts.getStreamToken);
-  const directory = useCloudQuery(
-    api.promptShortcuts.listAccessibleDocuments,
-    cloud && workspaceId && userId ? { workspaceId } : 'skip'
-  );
-  const current = useRef({ workspaceId, userId, stage, activate, revoke, grant, settle });
-  current.current = { workspaceId, userId, stage, activate, revoke, grant, settle };
+  const encrypted = workspaceRuntime?.contentMode === 'e2ee';
+  const streamsContent = workspaceRuntime?.streamsContent;
+  // The runtime's own verdict, so Shortcuts never take a different path than its rooms.
+  const nativeEngine = workspaceRuntime?.nativeEngine === true;
+  const localDataScope = workspaceRuntime?.localDataScope;
+  const waitForContentAdmission = workspaceRuntime?.waitForContentAdmission;
+  const workspaceGrantProvider = workspaceRuntime?.getWorkspaceStreamsGrant;
+  const workspaceWebSocketAuth = workspaceRuntime?.streamsWebSocketAuth;
+  const shortcutRole = workspaceRuntime?.shortcutRole;
+  const canWrite =
+    useSyncExternalStore(
+      shortcutRole?.subscribe ?? noopSubscribe,
+      shortcutRole?.get ?? (() => (encrypted ? 'read' : 'write'))
+    ) === 'write';
+  const cloudSyncEnabled = cloud && workspaceRuntime?.cloudStreamsEnabled !== false;
+  const streamsWebSocketEnabled = workspaceRuntime?.streamsWebSocketEnabled === true;
+  const wsAuthPoolAccountId = workspaceRuntime?.accountId ?? userId;
+  const legacyStatus = useLegacyWorkspaceQueryStatus(scope.workspaceId);
+  const auth = useOptionalAuthenticatedConvex();
+  const tokenSession = useRef({ userId, id: auth?.authSessionId ?? null });
+  // A userless/refetching auth response is not another login or a new outage.
+  if (tokenSession.current.userId !== userId || auth?.confirmedUnauthenticated)
+    tokenSession.current = { userId, id: auth?.authSessionId ?? null };
+  else if (auth?.authSessionId) tokenSession.current.id = auth.authSessionId;
+  const authSessionId = tokenSession.current.id;
+  const workspaceId =
+    (!cloud || (!auth?.confirmedUnauthenticated && (encrypted || legacyStatus === 'allowed'))) &&
+    scope.enabled &&
+    scope.workspaceId === workspaceRuntime?.workspaceId
+      ? scope.workspaceId
+      : null;
+  const current = useRef({
+    workspaceId,
+    userId,
+    auth,
+    authSessionId,
+    getWorkspaceStreamsGrant: workspaceGrantProvider,
+    shortcutRole,
+  });
+  current.current = {
+    workspaceId,
+    userId,
+    auth,
+    authSessionId,
+    getWorkspaceStreamsGrant: workspaceGrantProvider,
+    shortcutRole,
+  };
   const [generation, setGeneration] = useState(0);
   const [instance, setInstance] = useState<{
     runtime: PromptShortcutRuntime;
     generation: number;
     platform: typeof platform;
     cloud: boolean;
+    streamsContent: typeof streamsContent;
+    localDataScope: typeof localDataScope;
     isActive: () => boolean;
   } | null>(null);
   const [failure, setFailure] = useState<{
@@ -126,7 +184,9 @@ export function PromptShortcutProvider({
     instance.runtime.userId === userId &&
     instance.generation === generation &&
     instance.platform === platform &&
-    instance.cloud === cloud &&
+    instance.cloud === cloudSyncEnabled &&
+    instance.streamsContent === streamsContent &&
+    instance.localDataScope === localDataScope &&
     instance.isActive()
       ? instance.runtime
       : null;
@@ -142,7 +202,13 @@ export function PromptShortcutProvider({
     let disposed = false;
     let owned: PromptShortcutRuntime | undefined;
     let repo: LoroRepo | undefined;
-    const databaseName = promptShortcutDatabaseName(workspaceId, userId);
+    if (encrypted && (!cloudSyncEnabled || !localDataScope || streamsContent?.mode !== 'protected'))
+      return undefined;
+    const databaseName = promptShortcutDatabaseName(
+      workspaceId,
+      userId,
+      encrypted ? localDataScope : undefined
+    );
     const previousClose = closingDatabases.get(databaseName);
     const check = () => {
       const identity = platform.identity.session.get();
@@ -150,105 +216,158 @@ export function PromptShortcutProvider({
         disposed ||
         current.current.workspaceId !== workspaceId ||
         current.current.userId !== userId ||
+        current.current.authSessionId !== authSessionId ||
         identity.status !== 'authenticated' ||
         identity.user.id !== userId
       )
         throw new Error('Shortcut identity changed');
     };
+    const replayAbort = new AbortController();
+    const webSocketAuth =
+      workspaceWebSocketAuth ??
+      (workspaceGrantProvider
+        ? createLoroStreamsWebSocketAuth(async ({ reason, previousToken }) => {
+            const identity = platform.identity.session.get();
+            if (
+              current.current.workspaceId !== workspaceId ||
+              current.current.userId !== userId ||
+              identity.status !== 'authenticated' ||
+              identity.user.id !== userId
+            )
+              throw new Error('Shortcut identity changed');
+            return (
+              await workspaceGrantProvider({
+                forceRefresh: reason === 'unauthorized',
+                ...(reason === 'unauthorized' && previousToken !== undefined
+                  ? { previousToken }
+                  : {}),
+              })
+            ).token;
+          })
+        : undefined);
     const opening = (async () => {
       await previousClose;
+      if (encrypted) await waitForContentAdmission?.();
       check();
-      repo = await LoroRepo.create({
-        storageAdapter: new IndexedDBStorageAdaptor({
-          dbName: databaseName,
-        }),
-      });
+      // This provider file is statically reachable from the boot chunk (the
+      // mention textarea imports usePromptShortcuts), so loro-repo and the
+      // shortcut Streams stack load only once a workspace/user pair actually
+      // needs the shortcut store.
+      const desktop = !!getIpcServices()?.nativeWorkspaceMeta;
+      const [{ LoroRepo }, { IndexedDBStorageAdaptor }, shortcuts, native, nativeMeta] =
+        await Promise.all([
+          import('loro-repo'),
+          import('loro-repo/storage/indexeddb'),
+          import('@lody/shared/prompt-shortcuts'),
+          desktop ? import('@/lib/prompt-shortcut-native') : undefined,
+          desktop ? import('./native-workspace-meta') : undefined,
+        ]);
+      const { LocalShortcutStore, PromptShortcutRuntime, PromptShortcutSync } = shortcuts;
       check();
+      if (nativeEngine && native) {
+        repo = await native.openNativeShortcutRepo(workspaceId);
+        check();
+        if (await databaseExists(databaseName)) {
+          const legacy = new IndexedDBStorageAdaptor({ dbName: databaseName });
+          try {
+            await native.replayLegacyShortcuts({
+              workspaceId,
+              databaseName,
+              storage: legacy,
+              signal: replayAbort.signal,
+            });
+          } finally {
+            if (replayAbort.signal.aborted) await legacy.close().catch(() => {});
+            else replayAbort.signal.addEventListener('abort', () => void legacy.close());
+          }
+          check();
+        }
+      } else {
+        repo = await LoroRepo.create({
+          storageAdapter: new IndexedDBStorageAdaptor({
+            dbName: databaseName,
+          }),
+        });
+        check();
+        if (native && nativeMeta) {
+          nativeMeta.markLegacyReplicaUse(native.legacyShortcutReplicaName(databaseName));
+          // A failed merge keeps the file; the next open merges it again.
+          await native
+            .mergeShortcutHandoff(repo, workspaceId)
+            .catch((error: unknown) =>
+              console.warn('Failed to merge the Prompt Shortcut write-back', error)
+            );
+          check();
+        }
+      }
       const store = await LocalShortcutStore.open({ repo, workspaceId, userId });
-      const sync = cloud
+      const nativeRemote =
+        nativeEngine && native && cloudSyncEnabled
+          ? native.nativeShortcutRemote(
+              workspaceId,
+              () => !encrypted || current.current.shortcutRole?.get() === 'write'
+            )
+          : undefined;
+      const sync = !nativeEngine && cloudSyncEnabled
         ? new PromptShortcutSync({
-            content: { mode: 'plaintext' },
+            content: encrypted ? streamsContent! : { mode: 'plaintext' },
+            canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
             repo,
+            workspaceId,
+            authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
+            webSocketEnabled: streamsWebSocketEnabled,
+            webSocketAuth,
             now: Date.now,
-            grant: async (resource, write) => {
+            grant: async (resource, write, force) => {
               check();
-              const result = await current.current.grant({
-                workspaceId,
+              if (encrypted && write && current.current.shortcutRole?.get() !== 'write')
+                throw new Error('e2ee_shortcuts_read_only');
+              if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body') {
+                throw new Error(
+                  encrypted ? 'e2ee_shortcut_legacy_forbidden' : 'shortcut_legacy_forbidden'
+                );
+              }
+              const getWorkspaceGrant = current.current.getWorkspaceStreamsGrant;
+              if (!getWorkspaceGrant) {
+                throw new Error('Workspace Streams grant provider unavailable');
+              }
+              const result = await getWorkspaceGrant({
                 write,
-                target:
-                  resource.kind === 'body'
-                    ? resource
-                    : {
-                        kind: 'index',
-                        ownerUserId: resource.domain.ownerUserId,
-                        visibility: resource.domain.visibility,
-                      },
+                forceRefresh: force,
               });
               check();
-              return result;
+              return {
+                ...result,
+                expiresIn: 300,
+                streamId: getShortcutResourceStreamId(resource),
+              };
             },
           })
         : undefined;
       owned = new PromptShortcutRuntime(
         store,
-        sync
+        nativeRemote ??
+        (sync
           ? {
+              canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
               acquire: (resource, write) => {
                 check();
                 return sync.acquire(resource, write);
               },
-              stage: async ({ entry }) => {
-                check();
-                const result = await current.current.stage({
-                  workspaceId,
-                  ownerUserId: userId,
-                  shortcutId: entry.id,
-                  bodyDocId: entry.bodyDocId,
-                  visibility: entry.visibility,
-                });
-                check();
-                return result.status;
-              },
-              activate: async ({ entry, published }) => {
-                check();
-                await current.current.activate({
-                  workspaceId,
-                  bodyDocId: entry.bodyDocId,
-                  previousBodyDocId: published?.bodyDocId ?? null,
-                  previousRevision: published?.revision ?? null,
-                  revision: entry.revision,
-                  slug: entry.slug,
-                  indexBytes: shortcutByteLength(JSON.stringify(entry)),
-                });
-                check();
-              },
-              revoke: async (entry) => {
-                check();
-                await current.current.revoke({
-                  workspaceId,
-                  shortcutId: entry.id,
-                  bodyDocId: entry.bodyDocId,
-                  visibility: entry.visibility,
-                });
-                check();
-              },
-              settle: async ({ entry }) => {
-                check();
-                const status = await current.current.settle({
-                  workspaceId,
-                  shortcutId: entry.id,
-                  bodyDocId: entry.bodyDocId,
-                  visibility: entry.visibility,
-                });
-                check();
-                return status;
-              },
               dispose: () => sync.dispose(),
             }
-          : undefined
+          : undefined)
       );
       check();
-      setInstance({ runtime: owned, generation, platform, cloud, isActive: () => !disposed });
+      setInstance({
+        runtime: owned,
+        generation,
+        platform,
+        cloud: cloudSyncEnabled,
+        streamsContent,
+        localDataScope,
+        isActive: () => !disposed && current.current.authSessionId === authSessionId,
+      });
       void owned.flush();
     })().catch((error) => {
       if (!disposed) {
@@ -256,42 +375,66 @@ export function PromptShortcutProvider({
         setFailure({ workspaceId, userId, generation, error });
       }
     });
-    return () => {
+    let closing: Promise<void> | undefined;
+    const close = () => {
+      if (closing) return closing;
       disposed = true;
-      // Identity can return before the replacement finishes opening. Retire this
-      // effect's instance immediately, even while its durable close is pending.
+      replayAbort.abort();
       setInstance((value) => (value?.runtime === owned ? null : value));
-      // Close a late initialization as well; no leaked IndexedDB/Streams leases.
-      const closing = opening
-        .then(async () => {
-          await owned?.dispose();
-          await repo?.destroy();
-        })
-        .catch((error) => console.error('Failed to close Prompt Shortcuts', error));
-      closingDatabases.set(databaseName, closing);
-      void closing.then(() => {
-        if (closingDatabases.get(databaseName) === closing) closingDatabases.delete(databaseName);
+      closing = opening.then(async () => {
+        const results = await Promise.allSettled([owned?.dispose()]);
+        await repo?.destroy();
+        const failed = results.find((result) => result.status === 'rejected');
+        if (failed?.status === 'rejected') throw failed.reason;
       });
+      const barrier = closing.catch((error) => {
+        console.error('Failed to close Prompt Shortcuts', error);
+        closing = undefined;
+      });
+      closingDatabases.set(databaseName, barrier);
+      void barrier.then(() => {
+        if (closing) unregister();
+        if (closingDatabases.get(databaseName) === barrier) closingDatabases.delete(databaseName);
+      });
+      return closing;
     };
-  }, [workspaceId, userId, cloud, platform, generation]);
+    const unregister = registerPromptShortcutDatabase(databaseName, close);
+    return () => {
+      void close().catch(() => undefined);
+    };
+  }, [
+    workspaceId,
+    userId,
+    authSessionId,
+    cloudSyncEnabled,
+    streamsWebSocketEnabled,
+    wsAuthPoolAccountId,
+    workspaceGrantProvider,
+    workspaceWebSocketAuth,
+    platform,
+    generation,
+    encrypted,
+    streamsContent,
+    localDataScope,
+    waitForContentAdmission,
+    nativeEngine,
+  ]);
 
-  useEffect(() => {
-    if (runtime && directory) void runtime.setDirectory(directory);
-  }, [runtime, directory]);
   useEffect(() => {
     if (!runtime) return undefined;
     const retry = () => {
       void runtime.flush();
-      if (directory) void runtime.setDirectory(directory);
     };
     window.addEventListener('online', retry);
     return () => window.removeEventListener('online', retry);
-  }, [runtime, directory]);
+  }, [runtime]);
   return (
     <Context.Provider
       value={{
         runtime,
         error: initializationError,
+        disabled: cloud && !encrypted && legacyStatus === 'blocked',
+        canWrite,
         retry: () => setGeneration((value) => value + 1),
       }}
     >

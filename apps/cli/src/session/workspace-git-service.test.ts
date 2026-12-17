@@ -1,59 +1,26 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { archiveProjectGroup } from './worktree/project-worktree-archive';
+import { existsSync } from 'node:fs';
+import {
+  materializeProjectGroup,
+  ProjectRepositoryNotOnMachineError,
+  resolveProjectGroupRepositories,
+} from './worktree/project-worktrees';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ProjectRef, SessionId } from '@lody/shared';
-import type { LoroDocumentManager } from '@/lib/loro/doc';
+import type { SessionProjectRun } from '@lody/shared';
+import { projectRunMetaPatch } from './project-run-state';
 import type { Logger } from '@/utils/logger';
-import type { SessionExec } from '@/lib/git/resolve-git-branch-name';
-import { WorkspaceGitService } from './workspace-git-service';
-
-const exec = promisify(execFile);
-const owner = 'owner' as SessionId;
-const child = 'child' as SessionId;
-function fixture() {
-  const meta = new Map<
-    SessionId,
-    { branchName?: string; parentSessionId?: SessionId; project?: ProjectRef }
-  >([
-    [owner, {}],
-    [child, { parentSessionId: owner }],
-  ]);
-  const service = new WorkspaceGitService({
-    logger: { debug() {} } as unknown as Logger,
-    workspaceDocument: {
-      async getOrCreateSessionDoc(id: SessionId) {
-        return {
-          async getMetaState() {
-            return meta.get(id);
-          },
-          async setProject(project: ProjectRef) {
-            meta.set(id, { ...meta.get(id), project });
-          },
-          async setBranchName(branchName: string) {
-            meta.set(id, { ...meta.get(id), branchName });
-          },
-        };
-      },
-    } as unknown as LoroDocumentManager,
-  });
-  return { service, meta };
-}
-async function withRepo(
-  run: (cwd: string, git: (args: string[]) => Promise<string>) => Promise<void>
-) {
-  const cwd = await mkdtemp(join(tmpdir(), 'lody-branch-'));
-  const git = async (args: string[]) => (await exec('git', args, { cwd })).stdout;
-  try {
-    await git(['init', '-b', 'feature/local']);
-    await run(cwd, git);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
-}
-
+import {
+  child,
+  fixture,
+  owner,
+  projectRun,
+  registerGitSeedCleanup,
+  withRepo,
+} from '../../tests/workspace-git-service-helpers';
+registerGitSeedCleanup();
 describe('WorkspaceGitService', () => {
   beforeEach(() => {
     // Exercise the fixture's native Git URLs, not the caller's transport rewrites,
@@ -65,38 +32,100 @@ describe('WorkspaceGitService', () => {
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     vi.stubEnv('GIT_CONFIG_GLOBAL', devNull);
   });
+
   afterEach(() => vi.unstubAllEnvs());
 
-  it('publishes a local repository without a remote, including its unborn branch and later checkout', async () => {
-    await withRepo(async (cwd, git) => {
-      const { service, meta } = fixture();
-      await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)?.branchName).toBe('feature/local');
-      await git(['checkout', '-b', 'feature/next']);
-      await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)?.branchName).toBe('feature/next');
-    });
-  });
-
-  it('backfills an existing local owner from its GitHub remote without changing project identity', async () => {
-    await withRepo(async (cwd, git) => {
-      const { service, meta } = fixture();
-      const project: ProjectRef = { kind: 'local', localProjectId: 'local-1' as never };
-      meta.set(owner, { project });
-      await git(['remote', 'add', 'origin', 'git@github.com:owner/repo.git']);
-      await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)).toEqual({
-        branchName: 'feature/local',
-        project: { ...project, githubRepoFullName: 'owner/repo' },
+  it('re-observes ranked local copies, separates managed fallback, and rejects duplicate identities', async () => {
+    await withRepo(async (root, git) => {
+      await git(['remote', 'add', 'origin', 'https://github.com/example/web.git']);
+      await withRepo(async (stale, staleGit) => {
+        await staleGit(['remote', 'add', 'origin', 'https://github.com/example/other.git']);
+        const run = projectRun();
+        const [webId, apiId] = Object.keys(run.members) as Array<keyof typeof run.members>;
+        const web = run.members[webId!]!;
+        web.src = { kind: 'github', repoFullName: 'example/web', preferLocal: true };
+        const candidates = [
+          {
+            id: 'missing' as never,
+            rootPath: join(stale, 'missing'),
+            name: 'missing',
+            createdAtMs: 3,
+            githubRepoFullName: 'example/web',
+          },
+          {
+            id: 'stale' as never,
+            rootPath: stale,
+            name: 'stale',
+            createdAtMs: 2,
+            githubRepoFullName: 'example/web',
+          },
+          {
+            id: 'valid' as never,
+            rootPath: root,
+            name: 'valid',
+            createdAtMs: 1,
+            githubRepoFullName: 'EXAMPLE/WEB',
+          },
+        ];
+        const options = {
+          machineId: 'machine',
+          resolveLocalRoot: async (id: string) => (id === 'valid' ? root : stale),
+          listLocalProjects: async () => [...candidates],
+          allowManagedClone: false,
+        };
+        const resolved = await resolveProjectGroupRepositories(run, options);
+        expect(resolved.get(webId!)?.source).toEqual({
+          kind: 'local-shared',
+          originalRootPath: await realpath(root),
+        });
+        expect(resolved.get(webId!)?.repositoryCheckout).toEqual({
+          kind: 'local',
+          machineId: 'machine',
+          localProjectId: 'valid',
+        });
+        expect(resolved.get(apiId!)?.source.kind).toBe('github');
+        await expect(
+          resolveProjectGroupRepositories(run, {
+            ...options,
+            listLocalProjects: async () => candidates.slice(0, 2),
+          })
+        ).rejects.toMatchObject({ code: 'project_repository_not_on_machine', memberId: webId });
+        const managed = await resolveProjectGroupRepositories(run, {
+          ...options,
+          listLocalProjects: async () => [],
+          allowManagedClone: true,
+        });
+        expect(managed.get(webId!)?.source.kind).toBe('github');
+        expect(managed.get(webId!)?.repositoryCheckout).toEqual({ kind: 'github' });
+        web.repositoryCheckout = { kind: 'github' };
+        expect(
+          (await resolveProjectGroupRepositories(run, { ...options, allowManagedClone: true })).get(
+            webId!
+          )?.source.kind
+        ).toBe('github');
+        delete web.repositoryCheckout;
+        run.members[apiId!]!.src = {
+          kind: 'local',
+          machineId: 'machine' as never,
+          localProjectId: 'valid' as never,
+        };
+        await expect(resolveProjectGroupRepositories(run, options)).rejects.toThrow(
+          /same Git root|duplicate/
+        );
+        run.members[apiId!]!.src = { ...web.src };
+        await expect(resolveProjectGroupRepositories(run, options)).rejects.toThrow(
+          /same Git root|duplicate/
+        );
+        await git(['remote', 'remove', 'origin']);
+        await expect(resolveProjectGroupRepositories(run, options)).rejects.toBeInstanceOf(
+          ProjectRepositoryNotOnMachineError
+        );
       });
-      await git(['remote', 'set-url', 'origin', 'git@github.com:another/repo.git']);
-      await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)?.project).toEqual({ ...project, githubRepoFullName: 'owner/repo' });
     });
-  });
+  }, 180_000);
 
-  it('observes the actual worktree and publishes child observations only to its owner', async () => {
-    await withRepo(async (cwd, git) => {
+  it('pins a repository local copy through archive and restore and uses native member credentials', async () => {
+    await withRepo(async (root, git) => {
       await git([
         '-c',
         'user.name=Test',
@@ -105,93 +134,165 @@ describe('WorkspaceGitService', () => {
         'commit',
         '--allow-empty',
         '-m',
-        'fixture',
+        'base',
       ]);
-      const worktree = join(cwd, 'checkout');
-      await git(['worktree', 'add', '-b', 'session/12345678', worktree]);
-      const { service, meta } = fixture();
-      await service.syncSession(child, {
-        getWorkdir: () => worktree,
-        exec: async (command, args, workdir) =>
-          (await exec(command, args, { cwd: workdir })).stdout,
-      });
-      expect(meta.get(owner)?.branchName).toBe('session/12345678');
-      expect(meta.get(child)).toEqual({ parentSessionId: owner });
-      expect((await git(['branch', '--show-current'])).trim()).toBe('feature/local');
-      await git(['-C', worktree, 'branch', '-m', 'feature/worktree']);
-      await service.syncLocalWorkspace(owner, worktree);
-      expect(meta.get(owner)?.branchName).toBe('feature/worktree');
-      await git(['-C', worktree, 'checkout', '--detach']);
-      await service.syncLocalWorkspace(owner, worktree);
-      expect(meta.get(owner)?.branchName).toBe('feature/worktree');
-    });
-  });
-
-  it('does not invent a branch for non-Git folders or overwrite a known branch after a probe failure', async () => {
-    const cwd = await mkdtemp(join(tmpdir(), 'lody-nongit-'));
-    try {
-      const { service, meta } = fixture();
-      expect(await service.syncLocalWorkspace(owner, cwd)).toBeNull();
-      expect(meta.get(owner)).toEqual({});
-      meta.set(owner, { branchName: 'feature/known' });
-      await service.syncSession(owner, {
-        getWorkdir: () => cwd,
-        exec: async () => {
-          throw new Error('unavailable');
+      await git(['remote', 'add', 'origin', 'https://github.com/example/web.git']);
+      const data = await mkdtemp(join(tmpdir(), 'repository-member-'));
+      vi.stubEnv('LODY_DATA_DIR', data);
+      const { meta, workspaceDocument } = fixture();
+      const run = projectRun();
+      const first = Object.keys(run.members)[0] as keyof typeof run.members;
+      const member = run.members[first]!;
+      member.src = { kind: 'github', repoFullName: 'example/web', preferLocal: true };
+      member.base = 'HEAD';
+      const docs = join(data, 'docs');
+      await mkdir(docs);
+      const second = Object.keys(run.members)[1] as keyof typeof run.members;
+      run.members[second]!.src = {
+        kind: 'local',
+        machineId: 'machine' as never,
+        localProjectId: 'docs' as never,
+      };
+      meta.set(owner, { projectRun: run, machineId: 'machine' as never });
+      const options = {
+        sessionId: owner,
+        machineId: 'machine',
+        workspaceDocument,
+        logger: { debug() {}, info() {}, warn() {}, trace() {} } as unknown as Logger,
+        resolveLocalRoot: async (id: string) => (id === 'copy' ? root : docs),
+        listLocalProjects: async () => [
+          {
+            id: 'copy' as never,
+            name: 'copy',
+            rootPath: root,
+            createdAtMs: 1,
+            githubRepoFullName: 'example/web',
+          },
+        ],
+        brokerAuth: async (source: { kind: string }) => {
+          if (source.kind !== 'local-shared')
+            throw new Error('Unexpected managed credential enrollment');
+          return undefined;
         },
-      });
-      expect(meta.get(owner)?.branchName).toBe('feature/known');
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
+        setup: async () => {},
+      };
+      try {
+        const prepared = await materializeProjectGroup(options);
+        const receipt = prepared.run.members[first]!.repositoryCheckout;
+        expect(receipt).toEqual({ kind: 'local', machineId: 'machine', localProjectId: 'copy' });
+        expect(prepared.run.members[first]!.repoFullName).toBe('example/web');
+        await writeFile(join(prepared.workdir, member.path, 'saved.txt'), 'durable');
+        meta.set(owner, { ...meta.get(owner), isArchived: true });
+        await archiveProjectGroup({
+          ...options,
+          worktreePath: prepared.workdir,
+          cleanup: async () => {},
+        });
+        expect(existsSync(prepared.workdir)).toBe(false);
+        const branch = Object.values(meta.get(owner)!.projectRun!.members)[0]!.branch!;
+        expect((await git(['show', `${branch}:saved.txt`])).trim()).toBe('durable');
+        // Registry ranking is irrelevant after the receipt is published.
+        const restored = await materializeProjectGroup({
+          ...options,
+          listLocalProjects: async () => [],
+        });
+        expect(await readFile(join(restored.workdir, member.path, 'saved.txt'), 'utf8')).toBe(
+          'durable'
+        );
+        expect(restored.run.members[first]!.repositoryCheckout).toEqual(receipt);
+      } finally {
+        await rm(data, { recursive: true, force: true });
+      }
+    });
+  }, 180_000);
 
-  it('preserves branch metadata when a deleted or inaccessible workdir throws before probing', async () => {
-    const { service, meta } = fixture();
-    meta.set(owner, { branchName: 'feature/known' });
+  it('lets an encrypted guard reject the Project group snapshot it actually read', async () => {
+    const { meta, workspaceDocument } = fixture();
+    meta.set(owner, { projectRun: projectRun() });
+    const resolved: string[] = [];
+    const seen: SessionProjectRun[] = [];
     await expect(
-      service.syncSession(owner, {
-        getWorkdir: () => {
-          throw new Error('ENOENT');
+      materializeProjectGroup({
+        sessionId: owner,
+        machineId: 'machine',
+        workspaceDocument,
+        logger: { debug() {}, info() {}, warn() {}, trace() {} } as unknown as Logger,
+        resolveLocalRoot: async (id) => {
+          resolved.push(id);
+          return null;
         },
-        exec: async () => 'feature/unreachable',
+        brokerAuth: async () => undefined,
+        allowManagedClone: true,
+        setup: async () => {},
+        authorizeRun: async (run) => {
+          seen.push(run);
+          throw new Error('e2ee_machine_not_shared');
+        },
       })
-    ).resolves.toBeNull();
-    expect(meta.get(owner)?.branchName).toBe('feature/known');
-    await service.syncSession(owner, {
-      getWorkdir: () => '/restored',
-      exec: async () => 'feature/restored',
-    });
-    expect(meta.get(owner)?.branchName).toBe('feature/restored');
+    ).rejects.toThrow('e2ee_machine_not_shared');
+    expect(seen.map((run) => Object.keys(run.members))).toEqual([
+      Object.keys(projectRun().members),
+    ]);
+    expect(resolved).toEqual([]);
+    // Nothing was published from the rejected snapshot.
+    expect(meta.get(owner)?.projectRun).toEqual(projectRun());
   });
 
-  it('serializes startup and child-turn observations so the final metadata is the newer branch', async () => {
+  it('serializes owner and child member mutations and recovers after a failed mutation', async () => {
     const { service, meta } = fixture();
-    let release: (branch: string) => void = () => {
-      throw new Error('not initialized');
-    };
-    let started: () => void = () => {
-      throw new Error('not initialized');
-    };
-    const firstStarted = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    const firstResult = new Promise<string>((resolve) => {
+    meta.set(owner, { projectRun: projectRun() });
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const slowExec: SessionExec = async () => {
-      started();
-      return firstResult;
-    };
-    const first = service.syncSession(owner, { getWorkdir: () => '/fixture', exec: slowExec });
-    await firstStarted;
-    const second = service.syncSession(child, {
-      getWorkdir: () => '/fixture',
-      exec: async () => 'feature/new',
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
     });
-    release('feature/old');
+    const first = service.updateProjectRun(owner, async (run) => {
+      started();
+      await gate;
+      Object.values(run.members)[0]!.branch = 'feature/web';
+      return run;
+    });
+    await entered;
+    const second = service.updateProjectRun(child, async (run) => {
+      Object.values(run.members)[1]!.branch = 'feature/api';
+      return run;
+    });
+    release();
     await Promise.all([first, second]);
-    expect(meta.get(owner)?.branchName).toBe('feature/new');
+    await expect(
+      service.updateProjectRun(owner, async (run) => {
+        run.name = 'Uncommitted';
+        throw new Error('failed');
+      })
+    ).rejects.toThrow('failed');
+    await service.updateProjectRun(child, async (run) => ({ ...run, instructions: 'Ready' }));
+    expect(
+      Object.values(meta.get(owner)!.projectRun!.members).map((member) => member.branch)
+    ).toEqual(['feature/web', 'feature/api']);
+    expect(meta.get(owner)).toMatchObject({
+      branchName: 'feature/web',
+      repoFullName: 'example/web',
+      projectRun: { name: 'Example', instructions: 'Ready' },
+    });
     expect(meta.get(child)).toEqual({ parentSessionId: owner });
+  });
+
+  it('projects known member state without treating unknown probes as clean', () => {
+    const run = projectRun();
+    const [web, api] = Object.values(run.members);
+    web!.dirty = false;
+    web!.unpushed = true;
+    web!.diff = { add: 2, del: 3 };
+    expect(projectRunMetaPatch(run)).not.toHaveProperty('workspaceDirty');
+    expect(projectRunMetaPatch(run)).toHaveProperty('workspaceUnpushed', true);
+    api!.dirty = true;
+    api!.diff = { add: 5, del: 7 };
+    expect(projectRunMetaPatch(run)).toMatchObject({
+      workspaceDirty: true,
+    });
+    expect(projectRunMetaPatch(run)).not.toHaveProperty('diffStats');
   });
 });

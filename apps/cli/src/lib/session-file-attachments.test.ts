@@ -4,171 +4,18 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  ATTACHMENTS_EXCLUDE_ENTRY,
-  buildAttachmentFileName,
-  buildAttachmentPromptText,
-  buildUnavailableAttachmentPromptText,
-  computeExcludeFileContent,
-  ensureAttachmentsGitExcluded,
-  resolveContainedUploadPath,
-  sanitizeAttachmentFileName,
-} from './session-file-attachments';
+import { SessionAttachmentTransfer } from './session-attachment-transfer';
+import { materializeACPAgentRichContent } from './acp-agent-attachments';
+import type { SessionId, WorkspaceId } from '@lody/shared';
 
-describe('sanitizeAttachmentFileName', () => {
-  it('strips directory traversal to the final component', () => {
-    expect(sanitizeAttachmentFileName('../../etc/passwd')).toBe('passwd');
-    expect(sanitizeAttachmentFileName('a/b/c/report.log')).toBe('report.log');
-    expect(sanitizeAttachmentFileName('C:\\Windows\\evil.txt')).toBe('evil.txt');
-  });
-
-  it('replaces control chars and separators', () => {
-    expect(sanitizeAttachmentFileName('na\u0000me\tfoo.txt')).toBe('na_me_foo.txt');
-    expect(sanitizeAttachmentFileName('a:b.txt')).toBe('a_b.txt');
-  });
-
-  it('never produces dot-only or hidden dotfiles', () => {
-    expect(sanitizeAttachmentFileName('.')).toBe('file');
-    expect(sanitizeAttachmentFileName('..')).toBe('file');
-    expect(sanitizeAttachmentFileName('.gitignore')).toBe('gitignore');
-    expect(sanitizeAttachmentFileName('   ')).toBe('file');
-  });
-
-  it('bounds length', () => {
-    const long = `${'a'.repeat(500)}.txt`;
-    expect(sanitizeAttachmentFileName(long).length).toBeLessThanOrEqual(200);
-  });
-});
-
-describe('buildAttachmentFileName', () => {
-  it('prefixes with the first 8 chars of the fileId', () => {
-    expect(buildAttachmentFileName('a1b2c3d4e5f6', 'build.log')).toBe('a1b2c3d4-build.log');
-  });
-
-  it('sanitizes the fileId prefix', () => {
-    expect(buildAttachmentFileName('../weird/id', 'x.txt')).toBe('weirdid-x.txt');
-  });
-
-  it('adds a numeric suffix before the extension on collision', () => {
-    const existing = new Set(['a1b2c3d4-build.log']);
-    expect(buildAttachmentFileName('a1b2c3d4', 'build.log', existing)).toBe('a1b2c3d4-build-1.log');
-  });
-
-  it('keeps incrementing past multiple collisions', () => {
-    const existing = new Set(['a1b2c3d4-build.log', 'a1b2c3d4-build-1.log']);
-    expect(buildAttachmentFileName('a1b2c3d4', 'build.log', existing)).toBe('a1b2c3d4-build-2.log');
-  });
-
-  it('handles extensionless names', () => {
-    const existing = new Set(['a1b2c3d4-LICENSE']);
-    expect(buildAttachmentFileName('a1b2c3d4', 'LICENSE', existing)).toBe('a1b2c3d4-LICENSE-1');
-  });
-});
-
-describe('computeExcludeFileContent', () => {
-  it('appends the entry with a header comment to empty content', () => {
-    const result = computeExcludeFileContent('');
-    expect(result).not.toBeNull();
-    expect(result).toContain(ATTACHMENTS_EXCLUDE_ENTRY);
-    expect(result).toContain('# Added by Lody');
-  });
-
-  it('is idempotent when the entry is already present', () => {
-    const existing = `# existing\nnode_modules/\n${ATTACHMENTS_EXCLUDE_ENTRY}\n`;
-    expect(computeExcludeFileContent(existing)).toBeNull();
-  });
-
-  it('preserves existing content and appends after a blank line', () => {
-    const result = computeExcludeFileContent('node_modules/\ndist/\n');
-    expect(result).not.toBeNull();
-    expect(result?.startsWith('node_modules/\ndist/\n\n')).toBe(true);
-    expect(result?.trimEnd().endsWith(ATTACHMENTS_EXCLUDE_ENTRY)).toBe(true);
-  });
-
-  it('does not match a substring or commented occurrence', () => {
-    const existing = '# .lody/ is intentionally commented\nsomething.lody/foo\n';
-    expect(computeExcludeFileContent(existing)).not.toBeNull();
-  });
-});
-
-describe('buildAttachmentPromptText', () => {
-  it('formats name, size, type, and relative path without inlining content', () => {
-    const text = buildAttachmentPromptText({
-      fileName: 'build.log',
-      sizeBytes: 2_411_724,
-      mimeType: 'text/plain',
-      relativePath: '.lody/attachments/a1b2c3d4-build.log',
-    });
-    expect(text).toContain('[User sent a file: build.log (2.3 MB, text/plain)]');
-    expect(text).toContain('Saved to: .lody/attachments/a1b2c3d4-build.log');
-  });
-
-  it('falls back to octet-stream for an empty mime type', () => {
-    const text = buildAttachmentPromptText({
-      fileName: 'x',
-      sizeBytes: 10,
-      mimeType: '',
-      relativePath: '.lody/attachments/x',
-    });
-    expect(text).toContain('application/octet-stream');
-    expect(text).toContain('10 B');
-  });
-});
-
-describe('buildUnavailableAttachmentPromptText', () => {
-  it('explains the file is not available without a path', () => {
-    const text = buildUnavailableAttachmentPromptText({
-      fileName: 'big.bin',
-      sizeBytes: 1024,
-      mimeType: 'application/octet-stream',
-    });
-    expect(text).toContain('[User sent a file: big.bin (1 KB, application/octet-stream)]');
-    expect(text).toContain('not available yet');
-  });
-});
-
-describe('ensureAttachmentsGitExcluded', () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-attach-'));
-  });
-
-  afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  it('is a no-op for a non-git directory', async () => {
-    await ensureAttachmentsGitExcluded(tmpDir);
-    expect(fs.existsSync(path.join(tmpDir, '.git'))).toBe(false);
-  });
-
-  it('appends the entry once and is idempotent in a git repo', async () => {
-    execFileSync('git', ['init', '-q'], { cwd: tmpDir });
-
-    await ensureAttachmentsGitExcluded(tmpDir);
-    const excludePath = path.join(tmpDir, '.git', 'info', 'exclude');
-    const first = fs.readFileSync(excludePath, 'utf8');
-    expect(first).toContain(ATTACHMENTS_EXCLUDE_ENTRY);
-
-    // Second call must not duplicate the entry.
-    await ensureAttachmentsGitExcluded(tmpDir);
-    const second = fs.readFileSync(excludePath, 'utf8');
-    expect(second).toBe(first);
-    const occurrences = second
-      .split('\n')
-      .filter((line) => line.trim() === ATTACHMENTS_EXCLUDE_ENTRY).length;
-    expect(occurrences).toBe(1);
-  });
-});
-
-describe('resolveContainedUploadPath', () => {
+describe('SessionAttachmentTransfer.validateSessionFileUploadPath', () => {
   let root: string;
   let outside: string;
+  const transfer = new SessionAttachmentTransfer('token');
 
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-contain-root-'));
-    outside = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-contain-outside-'));
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-upload-root-'));
+    outside = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-upload-outside-'));
   });
 
   afterEach(() => {
@@ -176,38 +23,159 @@ describe('resolveContainedUploadPath', () => {
     fs.rmSync(outside, { recursive: true, force: true });
   });
 
-  it('accepts absolute and relative paths inside the workspace', async () => {
-    const nested = path.join(root, 'sub');
-    fs.mkdirSync(nested);
-    const inside = path.join(nested, 'a.txt');
-    fs.writeFileSync(inside, 'x');
-    await expect(resolveContainedUploadPath(inside, root)).resolves.toBe(
-      path.join(fs.realpathSync(nested), 'a.txt')
-    );
-    await expect(resolveContainedUploadPath(path.join('sub', 'a.txt'), root)).resolves.toBe(
-      path.join(fs.realpathSync(nested), 'a.txt')
-    );
+  it('accepts readable regular files outside the session workspace and resolves relative paths against baseDir', async () => {
+    const external = path.join(outside, 'report.md');
+    fs.writeFileSync(external, '# External report\n');
+    const local = path.join(root, 'notes.txt');
+    fs.writeFileSync(local, 'workspace notes');
+
+    const externalValidated = await transfer.validateSessionFileUploadPath(external, {
+      baseDir: root,
+    });
+    expect(externalValidated).toMatchObject({
+      absolutePath: path.resolve(external),
+      fileName: 'report.md',
+      mimeType: 'text/markdown',
+      textPreview: true,
+    });
+
+    const relativeValidated = await transfer.validateSessionFileUploadPath('notes.txt', {
+      baseDir: root,
+    });
+    expect(relativeValidated).toMatchObject({
+      absolutePath: path.resolve(local),
+      fileName: 'notes.txt',
+      mimeType: 'text/plain',
+    });
   });
 
-  it('rejects paths outside the workspace', async () => {
-    const secret = path.join(outside, 'secret.txt');
-    fs.writeFileSync(secret, 'x');
-    await expect(resolveContainedUploadPath(secret, root)).rejects.toThrow(
-      /outside the session workspace/
+  it('rejects symlinks, directories, and empty files', async () => {
+    const target = path.join(outside, 'target.txt');
+    fs.writeFileSync(target, 'data');
+    const link = path.join(root, 'link.txt');
+    fs.symlinkSync(target, link);
+    const empty = path.join(root, 'empty.txt');
+    fs.writeFileSync(empty, '');
+
+    await expect(transfer.validateSessionFileUploadPath(link, { baseDir: root })).rejects.toThrow(
+      /must not be a symlink/
     );
-    await expect(
-      resolveContainedUploadPath(path.join('..', path.basename(outside), 'secret.txt'), root)
-    ).rejects.toThrow(/outside the session workspace|File not found/);
+    await expect(transfer.validateSessionFileUploadPath(root)).rejects.toThrow(/not a file/);
+    await expect(transfer.validateSessionFileUploadPath(empty)).rejects.toThrow(/File is empty/);
   });
 
-  it('rejects parent-symlink escapes', async () => {
-    const escapeDir = path.join(root, 'escape');
-    fs.symlinkSync(outside, escapeDir, 'dir');
-    const secret = path.join(outside, 'leak.txt');
-    fs.writeFileSync(secret, 'x');
-    // Path LOOKS inside the workspace but its parent realpath is outside.
-    await expect(
-      resolveContainedUploadPath(path.join(escapeDir, 'leak.txt'), root)
-    ).rejects.toThrow(/outside the session workspace/);
+  it('materializes ACP resource_link files outside the session roots without publishing host sourcePath', async () => {
+    const external = path.join(outside, 'artifact.md');
+    fs.writeFileSync(external, 'agent artifact');
+
+    const blocks = await materializeACPAgentRichContent({
+      workspaceId: 'ws-1' as WorkspaceId,
+      sessionId: 'sess-1' as SessionId,
+      notification: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'resource_link',
+            uri: `file://${external}`,
+            name: 'artifact.md',
+          },
+        },
+      },
+      logger: { debug: () => undefined, warn: () => undefined } as never,
+      resolveSessionWorkspaceRoot: () => root,
+      resolveSessionFileRoots: async () => [{ id: 'main', absolutePath: root }],
+      validateSessionImageUploadPath: async (filePath) =>
+        await transfer.validateSessionImageUploadPath(filePath),
+      uploadSessionImageFile: async () => {
+        throw new Error('Unexpected image upload');
+      },
+      validateSessionFileUploadPath: async (filePath, options) =>
+        await transfer.validateSessionFileUploadPath(filePath, options),
+      uploadValidatedSessionFile: async ({ file }) => ({
+        type: 'file',
+        fileId: 'file-1',
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+        textPreview: file.textPreview,
+        transport: 'r2',
+        uploadedAt: 1,
+        downloadUrl: 'https://relay.invalid/file-1',
+      }),
+    });
+
+    expect(blocks).toEqual([
+      expect.objectContaining({
+        type: 'file',
+        fileId: 'file-1',
+        fileName: 'artifact.md',
+      }),
+    ]);
+    expect((blocks[0] as { sourcePath?: string }).sourcePath).toBeUndefined();
   });
+
+  it('omits workspace sourcePath when a symlinked parent directory inside the workspace points outside', async () => {
+    const escapedDir = path.join(root, 'linked-outside');
+    fs.symlinkSync(outside, escapedDir, 'dir');
+    const escapedFile = path.join(outside, 'escaped.md');
+    fs.writeFileSync(escapedFile, 'external via symlinked parent');
+
+    const blocks = await materializeACPAgentRichContent({
+      workspaceId: 'ws-1' as WorkspaceId,
+      sessionId: 'sess-1' as SessionId,
+      notification: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'resource_link',
+            uri: `file://${path.join(escapedDir, 'escaped.md')}`,
+            name: 'escaped.md',
+          },
+        },
+      },
+      logger: { debug: () => undefined, warn: () => undefined } as never,
+      resolveSessionWorkspaceRoot: () => root,
+      resolveSessionFileRoots: async () => [{ id: 'main', absolutePath: root }],
+      validateSessionImageUploadPath: async (filePath) =>
+        await transfer.validateSessionImageUploadPath(filePath),
+      uploadSessionImageFile: async () => {
+        throw new Error('Unexpected image upload');
+      },
+      validateSessionFileUploadPath: async (filePath, options) =>
+        await transfer.validateSessionFileUploadPath(filePath, options),
+      uploadValidatedSessionFile: async ({ file }) => ({
+        type: 'file',
+        fileId: 'file-2',
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+        textPreview: file.textPreview,
+        transport: 'r2',
+        uploadedAt: 1,
+        downloadUrl: 'https://relay.invalid/file-2',
+      }),
+    });
+
+    expect(blocks).toEqual([
+      expect.objectContaining({
+        type: 'file',
+        fileId: 'file-2',
+        fileName: 'escaped.md',
+      }),
+    ]);
+    expect((blocks[0] as { sourcePath?: string }).sourcePath).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a named pipe (FIFO) immediately without blocking',
+    async () => {
+      const fifoPath = path.join(outside, 'named.pipe');
+      execFileSync('mkfifo', [fifoPath]);
+      await expect(transfer.validateSessionFileUploadPath(fifoPath)).rejects.toThrow(/not a file/);
+    }
+  );
 });

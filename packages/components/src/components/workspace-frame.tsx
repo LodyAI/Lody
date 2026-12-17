@@ -1,20 +1,25 @@
+import { cn } from '@lody/views/lib/cn';
 import type { ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { WORKSPACE_FRAME_CSS } from '@/lib/workspace-frame';
-import { cn } from '@/lib/utils';
 import { DocumentStyle } from './document-style';
 
 const styles = stylex.create({
   /**
-   * The content area is a card set into the sidebar's ground: the sidebar's colour
-   * runs under the whole window and the page sits on it with a gutter all round
-   * (the left is the sidebar's own edge). Pages therefore start 8px below the window
-   * top.
+   * The content area is separated from the window ground by a thin rim rather than
+   * floating in a wide gutter. The left edge still anchors directly to a visible
+   * sidebar; the other edges keep one spacing step of shell colour around the page.
    */
   card: {
-    '--lody-frame-gutter': space[2],
-    '--lody-frame-radius': radius.medium,
+    display: 'flex',
+    minWidth: 'calc(var(--spacing) * 0)',
+    width: '100%',
+    flex: 1,
+    flexDirection: 'column',
+    overflow: 'hidden',
+    '--lody-frame-gutter': space[1],
+    '--lody-frame-radius': radius.large,
   },
 });
 
@@ -39,11 +44,7 @@ export function WorkspaceCard({
       <div
         data-workspace-card
         data-anchored={anchored}
-        className={cn(
-          'lody-workspace-card flex min-w-0 w-full flex-1 flex-col overflow-hidden',
-          stylex.props(styles.card).className,
-          className
-        )}
+        className={cn('lody-workspace-card', stylex.props(styles.card).className, className)}
       >
         {children}
       </div>

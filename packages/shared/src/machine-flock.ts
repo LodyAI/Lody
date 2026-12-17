@@ -1,10 +1,22 @@
+import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
+import { readPluginAnnotations } from './plugins/annotations';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
+import { normalizeRemoteRepoRef } from './git-host';
 import type { RateLimit } from 'acp-extension-core';
-import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
+import { CodexAuthProfileSchema } from './codex-auth-profile';
+import {
+  AgentAccountProfileSchema,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
+  hasManagedAccountProfile,
+  stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
+} from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
   hasBuiltinRuntimeOverrideValues,
+  hasPersistedBuiltinRuntimeOverrides,
   isBuiltinRuntimeOverrides,
   isBuiltinAgentType,
   isCustomAcpLaunchSpec,
@@ -16,7 +28,17 @@ import {
   type ManagedBuiltinAgentType,
 } from './ai';
 import { isAcpModelCapabilities, type AcpModelCapabilities } from './acp-model-capabilities';
-import type { AgentConfigId, MachineId, SessionId, WorkspaceId } from './ids';
+import {
+  getAcpConfigOptionStructureKey,
+  getAcpConfigOptionsShapeId,
+  isAcpModelConfigOptions,
+  isAcpModelConfigOptionsShape,
+  toAcpModelConfigOptions,
+  type AcpModelConfigOptions,
+  type AcpModelConfigOptionsShape,
+} from './acp-model-config-options';
+import type { AcpConfigOptionSummary } from './ai';
+import type { AgentConfigId, MachineId, McpServerId, SessionId, WorkspaceId } from './ids';
 import type { LocalProjectWorktreeCleanupItem, LocalProjectWorktreeCleanupResult } from './message';
 import type {
   LocalProjectId,
@@ -30,6 +52,16 @@ import {
   type SessionLaunchConfig,
   type SessionMeta,
 } from './schema';
+import {
+  McpMachineReadinessSchema,
+  mcpConnectionFingerprint,
+  type McpMachineReadiness,
+} from './mcp-readiness';
+import {
+  normalizeMcpDefaultSelection,
+  type McpDefaultSelection,
+  type WorkspaceMcpServerMeta,
+} from './workspace-mcp';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -108,12 +140,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -170,6 +204,72 @@ export type BuiltinAgentOptOut = {
   removedAt: number;
 };
 
+/**
+ * Sorbet's machine-wide store, mirrored as descriptors so a client that cannot
+ * ask the machine still draws its Providers, endpoints and model catalog.
+ *
+ * One machine's Sorbet store serves every config on it: the data directory is
+ * machine-scoped and a config only authorizes a caller. The rows therefore carry
+ * no config id — one store, one mirror — and the machine's own Flock doc supplies
+ * the machine half of the key.
+ *
+ * A descriptor is never a secret: a credential is `{ providerId, type }`, the
+ * same pair Machine RPC lists. Endpoint names, base URLs and model ids are
+ * machine metadata a workspace member can already infer from a session, while
+ * the key that authenticates them stays in Sorbet's store.
+ */
+export type SorbetMirrorCredential = { providerId: string; type: string };
+export type SorbetMirrorProviderProtocol =
+  | 'anthropic-messages'
+  | 'openai-responses'
+  | 'openai-completions';
+/**
+ * A custom Provider as the machine holds it. Each model keeps its id and name
+ * only: curated fields (context window, reasoning, catalog refs) stay Sorbet's,
+ * and a client that cannot write the store has nothing to do with them.
+ */
+export type SorbetMirrorProvider = {
+  id: string;
+  name: string;
+  protocol: SorbetMirrorProviderProtocol;
+  baseUrl: string;
+  models: Array<{ id: string; name?: string }>;
+};
+/** One selectable model, by the `providerId/modelId` selector a session uses. */
+export type SorbetMirrorModel = {
+  selector: string;
+  providerId: string;
+  modelId: string;
+  displayName: string;
+};
+/**
+ * When the machine last read this family out of its Sorbet store. A reader uses
+ * it to say how old the mirror is instead of presenting it as a live answer;
+ * the daemon renews it on a whole hour of unchanged content so an idle machine
+ * still shows a bounded staleness rather than a write every probe.
+ */
+export type SorbetMirrorStamp = { v: 1; mirroredAt: number };
+
+export type SorbetMirrorCredentials = SorbetMirrorStamp & {
+  credentials: SorbetMirrorCredential[];
+};
+export type SorbetMirrorProviders = SorbetMirrorStamp & { providers: SorbetMirrorProvider[] };
+export type SorbetMirrorModels = SorbetMirrorStamp & { models: SorbetMirrorModel[] };
+
+/** What one successful read of the machine's store puts in the Flock. */
+export type SorbetStoreMirror = {
+  credentials: readonly SorbetMirrorCredential[];
+  providers: readonly SorbetMirrorProvider[];
+  models: readonly SorbetMirrorModel[];
+};
+
+/** The mirror families a reader got, each stamped with its own read time. */
+export type MachineFlockSorbetStore = {
+  credentials?: SorbetMirrorCredentials;
+  providers?: SorbetMirrorProviders;
+  models?: SorbetMirrorModels;
+};
+
 export type MachineFlockDotlodyPathKey = ['dotlodyPath'];
 export type MachineFlockArchiveSessionCommandKey = ['cmd', 'archiveSession', SessionId];
 export type MachineFlockDeleteSessionCommandKey = ['cmd', 'deleteSession', SessionId];
@@ -185,8 +285,23 @@ export type MachineFlockProviderSetupKey = ['providerSetup', AgentConfigId];
 export type MachineFlockProviderSetupCancellationKey = ['providerSetupCancellation', AgentConfigId];
 export type MachineFlockAgentConfigIndexKey = ['agentConfigIndex', AgentConfigId];
 export type MachineFlockAcpCapabilityKey = ['acpCapability', AgentConfigId];
+export type MachineFlockSorbetCredentialsKey = ['sorbetStore', 'credentials'];
+export type MachineFlockSorbetProvidersKey = ['sorbetStore', 'providers'];
+export type MachineFlockSorbetModelsKey = ['sorbetStore', 'models'];
+export type MachineFlockSorbetStoreKey =
+  | MachineFlockSorbetCredentialsKey
+  | MachineFlockSorbetProvidersKey
+  | MachineFlockSorbetModelsKey;
 /** Per-model controls an agent config's adapter declared (`AcpModelCapabilities`). */
 export type MachineFlockAcpModelCapabilityKey = ['acpModelCapability', AgentConfigId];
+/** Which stored option list one model has (`AcpModelConfigOptions`). */
+export type MachineFlockAcpModelConfigOptionsKey = ['acpModelConfigOptions', AgentConfigId, string];
+/** One option list shared by every model of a config that reported it. */
+export type MachineFlockAcpModelConfigOptionsShapeKey = [
+  'acpModelConfigOptionsShape',
+  AgentConfigId,
+  string,
+];
 /** @deprecated Compatibility read for rate limits written before provider-scoped quotas. */
 export type MachineFlockLegacyRateLimitKey = ['rateLimit', CliType, string];
 export type MachineFlockProviderRateLimitKey = ['rateLimit', AgentConfigId, string, string];
@@ -194,6 +309,10 @@ export type MachineFlockRateLimitKey =
   | MachineFlockLegacyRateLimitKey
   | MachineFlockProviderRateLimitKey;
 export type MachineFlockBuiltinAgentOptOutKey = ['builtinAgentOptOut', ManagedBuiltinAgentType];
+/** Credential-free MCP observation by this machine's owner; see `mcp-readiness.ts`. */
+export type MachineFlockMcpReadinessKey = ['mcpReadiness', McpServerId];
+/** This machine's default MCP server selection; absent inherits workspace defaults. */
+export type MachineFlockMcpDefaultKey = ['mcpDefault'];
 /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
 export type MachineFlockSessionLaunchConfigKey = ['sessionLaunchConfig', SessionId];
 
@@ -209,9 +328,14 @@ export type MachineFlockKey =
   | MachineFlockProviderSetupCancellationKey
   | MachineFlockAgentConfigIndexKey
   | MachineFlockAcpCapabilityKey
+  | MachineFlockSorbetStoreKey
   | MachineFlockAcpModelCapabilityKey
+  | MachineFlockAcpModelConfigOptionsKey
+  | MachineFlockAcpModelConfigOptionsShapeKey
   | MachineFlockRateLimitKey
   | MachineFlockBuiltinAgentOptOutKey
+  | MachineFlockMcpReadinessKey
+  | MachineFlockMcpDefaultKey
   | MachineFlockSessionLaunchConfigKey;
 
 export type ParsedMachineFlockKey =
@@ -254,10 +378,25 @@ export type ParsedMachineFlockKey =
       key: MachineFlockAcpCapabilityKey;
       configId: AgentConfigId;
     }
+  | { kind: 'sorbetStoreCredentials'; key: MachineFlockSorbetCredentialsKey }
+  | { kind: 'sorbetStoreProviders'; key: MachineFlockSorbetProvidersKey }
+  | { kind: 'sorbetStoreModels'; key: MachineFlockSorbetModelsKey }
   | {
       kind: 'acpModelCapability';
       key: MachineFlockAcpModelCapabilityKey;
       configId: AgentConfigId;
+    }
+  | {
+      kind: 'acpModelConfigOptions';
+      key: MachineFlockAcpModelConfigOptionsKey;
+      configId: AgentConfigId;
+      modelId: string;
+    }
+  | {
+      kind: 'acpModelConfigOptionsShape';
+      key: MachineFlockAcpModelConfigOptionsShapeKey;
+      configId: AgentConfigId;
+      shapeId: string;
     }
   | {
       kind: 'rateLimit';
@@ -271,6 +410,8 @@ export type ParsedMachineFlockKey =
       key: MachineFlockBuiltinAgentOptOutKey;
       agentType: ManagedBuiltinAgentType;
     }
+  | { kind: 'mcpReadiness'; key: MachineFlockMcpReadinessKey; mcpServerId: McpServerId }
+  | { kind: 'mcpDefault'; key: MachineFlockMcpDefaultKey }
   | {
       kind: 'sessionLaunchConfig';
       key: MachineFlockSessionLaunchConfigKey;
@@ -320,10 +461,21 @@ export const machineFlockKeys = {
     'acpCapability',
     configId,
   ],
+  sorbetStoreCredentials: (): MachineFlockSorbetCredentialsKey => ['sorbetStore', 'credentials'],
+  sorbetStoreProviders: (): MachineFlockSorbetProvidersKey => ['sorbetStore', 'providers'],
+  sorbetStoreModels: (): MachineFlockSorbetModelsKey => ['sorbetStore', 'models'],
   acpModelCapability: (configId: AgentConfigId): MachineFlockAcpModelCapabilityKey => [
     'acpModelCapability',
     configId,
   ],
+  acpModelConfigOptions: (
+    configId: AgentConfigId,
+    modelId: string
+  ): MachineFlockAcpModelConfigOptionsKey => ['acpModelConfigOptions', configId, modelId],
+  acpModelConfigOptionsShape: (
+    configId: AgentConfigId,
+    shapeId: string
+  ): MachineFlockAcpModelConfigOptionsShapeKey => ['acpModelConfigOptionsShape', configId, shapeId],
   rateLimit: (
     agentConfigId: AgentConfigId,
     cliType: string,
@@ -339,6 +491,11 @@ export const machineFlockKeys = {
     'builtinAgentOptOut',
     agentType,
   ],
+  mcpReadiness: (mcpServerId: McpServerId): MachineFlockMcpReadinessKey => [
+    'mcpReadiness',
+    mcpServerId,
+  ],
+  mcpDefault: (): MachineFlockMcpDefaultKey => ['mcpDefault'],
   /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
   sessionLaunchConfig: (sessionId: SessionId): MachineFlockSessionLaunchConfigKey => [
     'sessionLaunchConfig',
@@ -463,6 +620,36 @@ export const parseMachineFlockKey = (
     };
   }
 
+  if (
+    key.length === 3 &&
+    key[0] === 'acpModelConfigOptions' &&
+    isNonEmptyString(key[1]) &&
+    isNonEmptyString(key[2])
+  ) {
+    const configId = key[1] as AgentConfigId;
+    return {
+      kind: 'acpModelConfigOptions',
+      key: machineFlockKeys.acpModelConfigOptions(configId, key[2]),
+      configId,
+      modelId: key[2],
+    };
+  }
+
+  if (
+    key.length === 3 &&
+    key[0] === 'acpModelConfigOptionsShape' &&
+    isNonEmptyString(key[1]) &&
+    isNonEmptyString(key[2])
+  ) {
+    const configId = key[1] as AgentConfigId;
+    return {
+      kind: 'acpModelConfigOptionsShape',
+      key: machineFlockKeys.acpModelConfigOptionsShape(configId, key[2]),
+      configId,
+      shapeId: key[2],
+    };
+  }
+
   if (key.length === 2 && key[0] === 'acpCapability' && isNonEmptyString(key[1])) {
     const configId = key[1] as AgentConfigId;
     return {
@@ -470,6 +657,18 @@ export const parseMachineFlockKey = (
       key: machineFlockKeys.acpCapability(configId),
       configId,
     };
+  }
+
+  if (key.length === 2 && key[0] === 'sorbetStore' && key[1] === 'credentials') {
+    return { kind: 'sorbetStoreCredentials', key: machineFlockKeys.sorbetStoreCredentials() };
+  }
+
+  if (key.length === 2 && key[0] === 'sorbetStore' && key[1] === 'providers') {
+    return { kind: 'sorbetStoreProviders', key: machineFlockKeys.sorbetStoreProviders() };
+  }
+
+  if (key.length === 2 && key[0] === 'sorbetStore' && key[1] === 'models') {
+    return { kind: 'sorbetStoreModels', key: machineFlockKeys.sorbetStoreModels() };
   }
 
   if (key.length === 3 && key[0] === 'rateLimit' && isCliType(key[1]) && isNonEmptyString(key[2])) {
@@ -512,6 +711,15 @@ export const parseMachineFlockKey = (
     };
   }
 
+  if (key.length === 2 && key[0] === 'mcpReadiness' && isNonEmptyString(key[1])) {
+    const mcpServerId = key[1] as McpServerId;
+    return { kind: 'mcpReadiness', key: machineFlockKeys.mcpReadiness(mcpServerId), mcpServerId };
+  }
+
+  if (key.length === 1 && key[0] === 'mcpDefault') {
+    return { kind: 'mcpDefault', key: machineFlockKeys.mcpDefault() };
+  }
+
   if (key.length === 2 && key[0] === 'sessionLaunchConfig' && isNonEmptyString(key[1])) {
     const sessionId = key[1] as SessionId;
     return {
@@ -542,9 +750,16 @@ export type MachineFlockRow =
     }
   | { key: MachineFlockAgentConfigIndexKey; value: AgentConfigListSummary }
   | { key: MachineFlockAcpCapabilityKey; value: AcpCapabilityCacheEntry }
+  | { key: MachineFlockSorbetCredentialsKey; value: SorbetMirrorCredentials }
+  | { key: MachineFlockSorbetProvidersKey; value: SorbetMirrorProviders }
+  | { key: MachineFlockSorbetModelsKey; value: SorbetMirrorModels }
   | { key: MachineFlockAcpModelCapabilityKey; value: AcpModelCapabilities }
+  | { key: MachineFlockAcpModelConfigOptionsKey; value: AcpModelConfigOptions }
+  | { key: MachineFlockAcpModelConfigOptionsShapeKey; value: AcpModelConfigOptionsShape }
   | { key: MachineFlockRateLimitKey; value: RateLimit }
   | { key: MachineFlockBuiltinAgentOptOutKey; value: BuiltinAgentOptOut }
+  | { key: MachineFlockMcpReadinessKey; value: McpMachineReadiness }
+  | { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection }
   | { key: MachineFlockSessionLaunchConfigKey; value: SessionLaunchConfig };
 
 export type MachineFlockRowId = string & { __brand: 'MachineFlockRowId' };
@@ -586,9 +801,14 @@ export type MachineFlockRowFamily =
   | 'providerSetupCancellation'
   | 'agentConfigIndex'
   | 'acpCapability'
+  | 'sorbetStore'
   | 'acpModelCapability'
+  | 'acpModelConfigOptions'
+  | 'acpModelConfigOptionsShape'
   | 'rateLimit'
   | 'builtinAgentOptOut'
+  | 'mcpReadiness'
+  | 'mcpDefault'
   | 'sessionLaunchConfig';
 
 const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly unknown[]> = {
@@ -603,9 +823,14 @@ const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly 
   providerSetupCancellation: ['providerSetupCancellation'],
   agentConfigIndex: ['agentConfigIndex'],
   acpCapability: ['acpCapability'],
+  sorbetStore: ['sorbetStore'],
   acpModelCapability: ['acpModelCapability'],
+  acpModelConfigOptions: ['acpModelConfigOptions'],
+  acpModelConfigOptionsShape: ['acpModelConfigOptionsShape'],
   rateLimit: ['rateLimit'],
   builtinAgentOptOut: ['builtinAgentOptOut'],
+  mcpReadiness: ['mcpReadiness'],
+  mcpDefault: ['mcpDefault'],
   sessionLaunchConfig: ['sessionLaunchConfig'],
 };
 
@@ -678,6 +903,16 @@ const isMachineFlockAcpModelCapabilityRow = (
 ): row is Extract<MachineFlockRow, { key: MachineFlockAcpModelCapabilityKey }> =>
   row.key[0] === 'acpModelCapability';
 
+const isMachineFlockAcpModelConfigOptionsRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockAcpModelConfigOptionsKey }> =>
+  row.key[0] === 'acpModelConfigOptions';
+
+const isMachineFlockAcpModelConfigOptionsShapeRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockAcpModelConfigOptionsShapeKey }> =>
+  row.key[0] === 'acpModelConfigOptionsShape';
+
 const isMachineFlockAgentConfigRow = (
   row: MachineFlockRow
 ): row is Extract<MachineFlockRow, { key: MachineFlockAgentConfigKey }> =>
@@ -714,11 +949,6 @@ const isMachineFlockBuiltinAgentOptOutRow = (
   row: MachineFlockRow
 ): row is Extract<MachineFlockRow, { key: MachineFlockBuiltinAgentOptOutKey }> =>
   row.key[0] === 'builtinAgentOptOut';
-
-const isMachineFlockSessionLaunchConfigRow = (
-  row: MachineFlockRow
-): row is Extract<MachineFlockRow, { key: MachineFlockSessionLaunchConfigKey }> =>
-  row.key[0] === 'sessionLaunchConfig';
 
 export function getMachineFlockLocalProjects(
   rows: MachineFlockRowMap
@@ -758,7 +988,12 @@ export function getMachineFlockDeleteLocalProjectIds(
  * Row families a capability reader asks for, so per-model controls are never
  * dropped by a reader that forgot the second family.
  */
-export const ACP_CAPABILITY_ROW_FAMILIES = ['acpCapability', 'acpModelCapability'] as const;
+export const ACP_CAPABILITY_ROW_FAMILIES = [
+  'acpCapability',
+  'acpModelCapability',
+  'acpModelConfigOptions',
+  'acpModelConfigOptionsShape',
+] as const;
 
 /**
  * Merged entries keyed by the stored capability row and then by the stored
@@ -787,11 +1022,42 @@ const withDeclaredModelControls = (
   return merged;
 };
 
+// Readers rebuild the merged entry on every read; keep its identity while the
+// observed lists are unchanged so React consumers do not re-render.
+const observedAcpCapabilityEntries = new WeakMap<
+  AcpCapabilityCacheEntry,
+  { signature: string; merged: AcpCapabilityCacheEntry }
+>();
+
+const withObservedModelConfigOptions = (
+  entry: AcpCapabilityCacheEntry,
+  observed: Record<string, AcpConfigOptionSummary[]>,
+  sourceVersions: Record<string, string>
+): AcpCapabilityCacheEntry => {
+  const signature = JSON.stringify(
+    Object.keys(observed)
+      .sort()
+      .map((modelId) => [modelId, sourceVersions[modelId], observed[modelId]])
+  );
+  const cached = observedAcpCapabilityEntries.get(entry);
+  if (cached?.signature === signature) return cached.merged;
+  const merged = {
+    ...entry,
+    observedModelConfigOptions: observed,
+    observedModelConfigOptionSourceVersions: sourceVersions,
+  };
+  observedAcpCapabilityEntries.set(entry, { signature, merged });
+  return merged;
+};
+
 /**
  * Capability entries by cache key. When the rows include the config's
  * `acpModelCapability` row for the same source version, the entry carries its
  * per-model controls as `declaredModelControls`, so every reader resolves effort
- * and Fast for the selected model rather than the probed one.
+ * and Fast for the selected model rather than the probed one. The config's
+ * `acpModelConfigOptions` rows are attached as `observedModelConfigOptions`
+ * whatever their source version: an older answer for a model is still closer
+ * than another model's snapshot, and the next answer replaces it.
  */
 export function getMachineFlockAcpCapabilities(
   rows: MachineFlockRowMap
@@ -808,6 +1074,37 @@ export function getMachineFlockAcpCapabilities(
     const entry = capabilities[key];
     if (entry && entry.sourceVersion === row.value.sourceVersion) {
       capabilities[key] = withDeclaredModelControls(entry, row.value);
+    }
+  }
+  const shapes = new Map<string, AcpConfigOptionSummary[]>();
+  for (const row of Object.values(rows)) {
+    if (isMachineFlockAcpModelConfigOptionsShapeRow(row)) {
+      shapes.set(JSON.stringify([row.key[1], row.key[2]]), row.value.configOptions);
+    }
+  }
+  const observedByKey = new Map<
+    string,
+    { lists: Record<string, AcpConfigOptionSummary[]>; sourceVersions: Record<string, string> }
+  >();
+  for (const row of Object.values(rows)) {
+    if (!isMachineFlockAcpModelConfigOptionsRow(row)) continue;
+    const key = getAcpCapabilityCacheKey(row.key[1]);
+    // A pointer whose shape has not synced yet is unknown, not an empty list.
+    const configOptions = shapes.get(JSON.stringify([row.key[1], row.value.shape]));
+    if (!capabilities[key] || !configOptions) continue;
+    const observed = observedByKey.get(key) ?? { lists: {}, sourceVersions: {} };
+    observed.lists[row.key[2]] = configOptions;
+    observed.sourceVersions[row.key[2]] = row.value.sourceVersion;
+    observedByKey.set(key, observed);
+  }
+  for (const [key, observed] of observedByKey) {
+    const entry = capabilities[key];
+    if (entry) {
+      capabilities[key] = withObservedModelConfigOptions(
+        entry,
+        observed.lists,
+        observed.sourceVersions
+      );
     }
   }
   return capabilities;
@@ -1052,15 +1349,23 @@ export function deleteAgentConfigFromFlock(
   return true;
 }
 
-export function getMachineFlockSessionLaunchConfig(
-  rows: MachineFlockRowMap,
-  sessionId: SessionId
-): SessionLaunchConfig | undefined {
-  const row = rows[serializeMachineFlockKey(machineFlockKeys.sessionLaunchConfig(sessionId))];
-  if (!row || !isMachineFlockSessionLaunchConfigRow(row)) {
-    return undefined;
+export function clearProviderRateLimitsFromFlock(
+  flock: MachineFlockWritableFlock,
+  agentConfigId: AgentConfigId,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, {
+    families: ['rateLimit'],
+  });
+  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
+  if (rateLimitKeys.length === 0) {
+    return false;
   }
-  return row.value;
+  for (const rateLimitKey of rateLimitKeys) {
+    flock.delete(rateLimitKey, nowMs);
+  }
+  flock.commit();
+  return true;
 }
 
 export function buildSessionLaunchConfig(
@@ -1073,10 +1378,16 @@ export function buildSessionLaunchConfig(
   if (input.magpieGatewayUrl !== undefined)
     config.magpieGatewayUrl = normalizeMagpieGateway(input.magpieGatewayUrl);
   if (input.codexAuth) config.codexAuth = CodexAuthProfileSchema.parse(input.codexAuth);
+  if (input.accountProfile) {
+    config.accountProfile = AgentAccountProfileSchema.parse(input.accountProfile);
+  }
+  if (input.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+    config.profileSharedAssets = true;
+  }
   if (input.customAcp) {
     config.customAcp = input.customAcp;
   }
-  if (hasBuiltinRuntimeOverrideValues(input.runtimeOverrides)) {
+  if (hasPersistedBuiltinRuntimeOverrides(input.runtimeOverrides)) {
     config.runtimeOverrides = input.runtimeOverrides;
   }
   if (input.env && Object.keys(input.env).length > 0) {
@@ -1091,25 +1402,44 @@ export function buildSessionLaunchConfig(
   return Object.keys(config).length > 0 ? config : undefined;
 }
 
-export function mergeSessionLaunchConfig(
-  primary: SessionLaunchConfig | undefined,
-  fallback: SessionLaunchConfig | undefined
-): SessionLaunchConfig | undefined {
-  return buildSessionLaunchConfig({
-    codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
-    magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
-    customAcp: primary?.customAcp ?? fallback?.customAcp,
-    runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
-    env: primary?.env ?? fallback?.env,
-    worktreeSetup: primary?.worktreeSetup ?? fallback?.worktreeSetup,
-    worktreeCleanup: primary?.worktreeCleanup ?? fallback?.worktreeCleanup,
-  });
-}
-
 export function getSessionLaunchConfigLegacyFields(
   session: SessionMeta | null | undefined
 ): SessionLaunchConfig | undefined {
   return normalizeSessionLaunchConfig(session);
+}
+
+/** Compare against the persisted reset, so repeated jitter cannot accumulate. */
+function rateLimitsEqualWithinClockJitter(previous: RateLimit, next: RateLimit): boolean {
+  if (
+    !Array.isArray(previous.windows) ||
+    !Array.isArray(next.windows) ||
+    !previous.windows.every(isRecord) ||
+    !next.windows.every(isRecord)
+  )
+    return false;
+  const { windows: previousWindows, ...previousFields } = previous;
+  const { windows: nextWindows, ...nextFields } = next;
+  if (JSON.stringify(previousFields) !== JSON.stringify(nextFields)) return false;
+  if (previousWindows.length !== nextWindows.length) return false;
+  // Windows form a multiset: equal durations may belong to different labels.
+  const sorted = (windows: RateLimit['windows']) =>
+    windows
+      .map(({ resetsAtEpochSeconds, ...fields }) => ({
+        core: JSON.stringify(fields),
+        reset: resetsAtEpochSeconds,
+        duration: fields.windowDurationSeconds,
+      }))
+      .sort((a, b) => a.core.localeCompare(b.core) || (a.reset ?? 0) - (b.reset ?? 0));
+  const oldWindows = sorted(previousWindows);
+  return sorted(nextWindows).every((window, index) => {
+    const old = oldWindows[index];
+    if (!old || old.core !== window.core) return false;
+    if (old.reset === window.reset) return true;
+    if (old.reset === null || window.reset === null) return false;
+    // Do not hide a complete rollover of a very short window.
+    const tolerance = window.duration === null ? 2 : Math.min(2, window.duration / 4);
+    return Math.abs(old.reset - window.reset) <= tolerance;
+  });
 }
 
 export function writeMachineFlockRowToFlock(
@@ -1124,21 +1454,110 @@ export function writeMachineFlockRowToFlock(
   const previous = readMachineFlockRowsFromFlock(flock, {
     prefixes: [normalized.key],
   })[serializeMachineFlockKey(normalized.key)];
-  if (machineFlockRowsEqual(previous, normalized)) {
+  if (
+    machineFlockRowsEqual(previous, normalized) ||
+    (previous &&
+      isMachineFlockRateLimitRow(previous) &&
+      isMachineFlockRateLimitRow(normalized) &&
+      rateLimitsEqualWithinClockJitter(previous.value, normalized.value))
+  ) {
     return false;
   }
   const persisted =
     normalized.key[0] === 'agentConfig'
-      ? encodeCodexProfileConfig(normalized.value as AgentConfigMeta)
+      ? encodeAgentAccountProfileConfig(normalized.value as AgentConfigMeta)
       : normalized.key[0] === 'providerSetup'
         ? {
             ...(normalized.value as ProviderSetupTask),
-            config: encodeCodexProfileConfig((normalized.value as ProviderSetupTask).config),
+            config: encodeAgentAccountProfileConfig((normalized.value as ProviderSetupTask).config),
           }
         : normalized.value;
   flock.set(normalized.key, persisted, nowMs);
   flock.commit();
   return true;
+}
+
+/**
+ * Records each model's own option list for one config in a single commit.
+ * Identical lists share one shape row; a model points at its shape. A model
+ * whose stored list differs only in current values keeps its pointer, so a new
+ * selection never costs a write, and a shape no model points at is removed.
+ * Returns whether anything changed.
+ */
+export function writeAcpModelConfigOptionsToFlock(
+  flock: MachineFlockWritableFlock,
+  configId: AgentConfigId,
+  sourceVersion: string,
+  answers: Record<string, readonly AcpConfigOptionSummary[]>,
+  nowMs?: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, {
+    prefixes: [
+      ['acpModelConfigOptions', configId],
+      ['acpModelConfigOptionsShape', configId],
+    ],
+  });
+  const shapes = new Map<string, AcpConfigOptionSummary[]>();
+  const pointers = new Map<string, AcpModelConfigOptions>();
+  for (const row of Object.values(rows)) {
+    if (isMachineFlockAcpModelConfigOptionsShapeRow(row) && row.key[1] === configId) {
+      shapes.set(row.key[2], row.value.configOptions);
+    } else if (isMachineFlockAcpModelConfigOptionsRow(row) && row.key[1] === configId) {
+      pointers.set(row.key[2], row.value);
+    }
+  }
+  const shapeByStructure = new Map<string, string>();
+  for (const pointer of pointers.values()) {
+    const shape = shapes.get(pointer.shape);
+    if (pointer.sourceVersion !== sourceVersion || !shape) continue;
+    const structure = getAcpConfigOptionStructureKey(shape);
+    if (!shapeByStructure.has(structure)) shapeByStructure.set(structure, pointer.shape);
+  }
+  let changed = false;
+  for (const [modelId, answer] of Object.entries(answers)) {
+    const stored = toAcpModelConfigOptions(answer);
+    const structure = getAcpConfigOptionStructureKey(stored);
+    const current = pointers.get(modelId);
+    const currentShape = current ? shapes.get(current.shape) : undefined;
+    const sharedShape = shapeByStructure.get(structure);
+    if (
+      current?.sourceVersion === sourceVersion &&
+      currentShape &&
+      current.shape === sharedShape &&
+      getAcpConfigOptionStructureKey(currentShape) === structure
+    ) {
+      continue;
+    }
+    const content = JSON.stringify(stored);
+    const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
+    let shapeId = baseId;
+    for (let suffix = 1; ; suffix += 1) {
+      const existing = shapes.get(shapeId);
+      if (!existing || shapeId === sharedShape || JSON.stringify(existing) === content) break;
+      shapeId = `${baseId}-${suffix}`;
+    }
+    if (!shapes.has(shapeId)) {
+      flock.set(
+        machineFlockKeys.acpModelConfigOptionsShape(configId, shapeId),
+        { version: 1, configOptions: stored },
+        nowMs
+      );
+      shapes.set(shapeId, stored);
+    }
+    shapeByStructure.set(structure, shapeId);
+    const pointer: AcpModelConfigOptions = { version: 1, sourceVersion, shape: shapeId };
+    flock.set(machineFlockKeys.acpModelConfigOptions(configId, modelId), pointer, nowMs);
+    pointers.set(modelId, pointer);
+    changed = true;
+  }
+  const referenced = new Set([...pointers.values()].map((pointer) => pointer.shape));
+  for (const shapeId of shapes.keys()) {
+    if (referenced.has(shapeId)) continue;
+    flock.delete(machineFlockKeys.acpModelConfigOptionsShape(configId, shapeId), nowMs);
+    changed = true;
+  }
+  if (changed) flock.commit();
+  return changed;
 }
 
 export function deleteMachineFlockRowFromFlock(
@@ -1258,8 +1677,32 @@ export function parseMachineFlockRow(
     }
     case 'acpCapability':
       return isAcpCapabilityCacheEntry(value) ? { key: parsedKey.key, value } : undefined;
+    case 'sorbetStoreCredentials': {
+      const mirror = normalizeSorbetMirrorCredentials(value);
+      return mirror ? { key: parsedKey.key, value: mirror } : undefined;
+    }
+    case 'sorbetStoreProviders': {
+      const mirror = normalizeSorbetMirrorProviders(value);
+      return mirror ? { key: parsedKey.key, value: mirror } : undefined;
+    }
+    case 'sorbetStoreModels': {
+      const mirror = normalizeSorbetMirrorModels(value);
+      return mirror ? { key: parsedKey.key, value: mirror } : undefined;
+    }
+    case 'mcpReadiness': {
+      const result = McpMachineReadinessSchema.safeParse(value);
+      return result.success ? { key: parsedKey.key, value: result.data } : undefined;
+    }
+    case 'mcpDefault': {
+      const preference = normalizeMcpDefaultSelection(value);
+      return preference ? { key: parsedKey.key, value: preference } : undefined;
+    }
     case 'acpModelCapability':
       return isAcpModelCapabilities(value) ? { key: parsedKey.key, value } : undefined;
+    case 'acpModelConfigOptions':
+      return isAcpModelConfigOptions(value) ? { key: parsedKey.key, value } : undefined;
+    case 'acpModelConfigOptionsShape':
+      return isAcpModelConfigOptionsShape(value) ? { key: parsedKey.key, value } : undefined;
     case 'rateLimit':
       return isRecord(value) ? { key: parsedKey.key, value: value as RateLimit } : undefined;
     case 'builtinAgentOptOut': {
@@ -1350,6 +1793,18 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
   }
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
+  }
   if (!isMissing(value.magpieGatewayUrl)) {
     if (!isMagpieGatewayUrl(value.magpieGatewayUrl)) return undefined;
     config.magpieGatewayUrl = value.magpieGatewayUrl;
@@ -1372,7 +1827,7 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
     if (!isBuiltinRuntimeOverrides(value.runtimeOverrides)) {
       return undefined;
     }
-    if (hasBuiltinRuntimeOverrideValues(value.runtimeOverrides)) {
+    if (hasPersistedBuiltinRuntimeOverrides(value.runtimeOverrides)) {
       config.runtimeOverrides = value.runtimeOverrides;
     }
   }
@@ -1557,6 +2012,7 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   const project: LocalProjectMeta = {
     id: value.id as LocalProjectId,
     name: value.name,
+    annotations: readPluginAnnotations(value.annotations),
     rootPath: value.rootPath,
     createdAtMs: value.createdAtMs,
   };
@@ -1569,7 +2025,83 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (!isMissing(value.history)) {
     project.history = value.history as LocalProjectMeta['history'];
   }
+  if (typeof value.standaloneVisible === 'boolean') {
+    project.standaloneVisible = value.standaloneVisible;
+  }
+  if (
+    typeof value.githubRepoFullName === 'string' &&
+    /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
+  ) {
+    project.githubRepoFullName = value.githubRepoFullName;
+  }
+  const normalizedRemoteRepo = normalizeRemoteRepoRef(value.remoteRepo);
+  if (normalizedRemoteRepo) {
+    project.remoteRepo = normalizedRemoteRepo;
+  }
+  if (typeof value.git === 'boolean') {
+    project.git = value.git;
+  }
+  if (value.defaultBranch === null) {
+    project.defaultBranch = null;
+  } else if (
+    typeof value.defaultBranch === 'string' &&
+    value.defaultBranch.trim().length > 0 &&
+    value.defaultBranch.length <= 1024
+  ) {
+    project.defaultBranch = value.defaultBranch.trim();
+  }
+  if (value.currentBranch === null) {
+    project.currentBranch = null;
+  } else if (
+    typeof value.currentBranch === 'string' &&
+    value.currentBranch.trim().length > 0 &&
+    value.currentBranch.length <= 1024
+  ) {
+    project.currentBranch = value.currentBranch.trim();
+  }
   return project;
+};
+
+const normalizeAgentSessionDefaults = (
+  value: unknown
+): AgentConfigMeta['sessionDefaults'] | undefined => {
+  if (!isRecord(value)) return undefined;
+  const configOptionValues: Record<string, string | boolean> = {};
+  if (isRecord(value.configOptionValues)) {
+    for (const [configId, optionValue] of Object.entries(value.configOptionValues)) {
+      if (!configId || isSensitiveAcpConfigOptionId(configId)) continue;
+      if (typeof optionValue === 'string' || typeof optionValue === 'boolean')
+        configOptionValues[configId] = optionValue;
+    }
+  }
+  const modelConfigOptionValues: Record<string, Record<string, string | boolean>> = {};
+  if (isRecord(value.modelConfigOptionValues)) {
+    for (const [entryModelId, modelRecord] of Object.entries(value.modelConfigOptionValues)) {
+      if (!entryModelId || !isRecord(modelRecord)) continue;
+      const normalizedModelValues: Record<string, string | boolean> = {};
+      for (const [configId, optionValue] of Object.entries(modelRecord)) {
+        if (!configId || isSensitiveAcpConfigOptionId(configId)) continue;
+        if (typeof optionValue === 'string' || typeof optionValue === 'boolean') {
+          normalizedModelValues[configId] = optionValue;
+        }
+      }
+      if (Object.keys(normalizedModelValues).length > 0) {
+        modelConfigOptionValues[entryModelId] = normalizedModelValues;
+      }
+    }
+  }
+  const hasModelValues = Object.keys(modelConfigOptionValues).length > 0;
+  const modelId = isNonEmptyString(value.modelId) ? value.modelId : undefined;
+  const modeId = isNonEmptyString(value.modeId) ? value.modeId : undefined;
+  if (!modelId && !modeId && !Object.keys(configOptionValues).length && !hasModelValues) {
+    return undefined;
+  }
+  return {
+    ...(modelId ? { modelId } : {}),
+    ...(modeId ? { modeId } : {}),
+    configOptionValues,
+    ...(hasModelValues ? { modelConfigOptionValues } : {}),
+  };
 };
 
 const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined => {
@@ -1586,7 +2118,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     return undefined;
   }
 
-  const config = {
+  let config = {
     id: value.id as AgentConfigId,
     machineId: value.machineId as MachineId,
     name: value.name,
@@ -1615,6 +2147,9 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
       delete runtimeOverrides.piExtensions;
       delete runtimeOverrides.piPath;
     }
+    if (config.agentType !== 'antigravity') {
+      delete runtimeOverrides.antigravitySkipPermissions;
+    }
     config.runtimeOverrides = runtimeOverrides;
   }
   if (!isMissing(value.prompt)) {
@@ -1629,18 +2164,38 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
+  if (value.usesManagedRuntime === true) config.usesManagedRuntime = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
+  if (!isMissing(value.sessionDefaults)) {
+    const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
+    if (sessionDefaults) config.sessionDefaults = sessionDefaults;
+  }
 
   if (!isMissing(value.codexAuth)) {
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
+  }
+
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
+  }
+
+  if (hasManagedAccountProfile(config)) {
+    config = stripManagedProfileLegacyGuards(config);
     try {
-      if (
-        config.runtimeOverrides?.codexPath === CODEX_PROFILE_LEGACY_LAUNCH_GUARD &&
-        Object.keys(config.runtimeOverrides).length === 1
-      )
-        delete config.runtimeOverrides;
-      assertManagedCodexProfileConfig(config);
+      assertManagedAgentAccountProfileConfig(config);
     } catch {
       return undefined;
     }
@@ -1650,11 +2205,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||
@@ -1776,7 +2327,192 @@ const isAcpCapabilityCacheEntry = (value: unknown): value is AcpCapabilityCacheE
   Array.isArray(value.modes) &&
   Array.isArray(value.models) &&
   typeof value.fetchedAt === 'number';
-import { encodeCodexProfileConfig, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
+
+const isSorbetMirrorProtocol = (value: unknown): value is SorbetMirrorProviderProtocol =>
+  value === 'anthropic-messages' || value === 'openai-responses' || value === 'openai-completions';
+
+/** A mirror row's shared half; every family carries the read it came from. */
+const isSorbetMirrorStamp = (value: Record<string, unknown>): boolean =>
+  value.v === 1 && typeof value.mirroredAt === 'number' && Number.isFinite(value.mirroredAt);
+
+const normalizeSorbetMirrorCredential = (value: unknown): SorbetMirrorCredential | undefined =>
+  isRecord(value) && isNonEmptyString(value.providerId) && isNonEmptyString(value.type)
+    ? { providerId: value.providerId, type: value.type }
+    : undefined;
+
+const normalizeSorbetMirrorProvider = (value: unknown): SorbetMirrorProvider | undefined => {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.name) ||
+    !isSorbetMirrorProtocol(value.protocol) ||
+    !isNonEmptyString(value.baseUrl) ||
+    !Array.isArray(value.models)
+  ) {
+    return undefined;
+  }
+  const models: SorbetMirrorProvider['models'] = [];
+  for (const model of value.models) {
+    if (!isRecord(model) || !isNonEmptyString(model.id)) return undefined;
+    models.push({
+      id: model.id,
+      ...(isNonEmptyString(model.name) ? { name: model.name } : {}),
+    });
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    protocol: value.protocol,
+    baseUrl: value.baseUrl,
+    models,
+  };
+};
+
+const normalizeSorbetMirrorCredentials = (value: unknown): SorbetMirrorCredentials | undefined => {
+  if (!isRecord(value) || !isSorbetMirrorStamp(value) || !Array.isArray(value.credentials)) {
+    return undefined;
+  }
+  const credentials = value.credentials.map(normalizeSorbetMirrorCredential);
+  if (credentials.some((credential) => credential === undefined)) return undefined;
+  return {
+    v: 1,
+    mirroredAt: value.mirroredAt as number,
+    credentials: credentials as SorbetMirrorCredential[],
+  };
+};
+
+const normalizeSorbetMirrorProviders = (value: unknown): SorbetMirrorProviders | undefined => {
+  if (!isRecord(value) || !isSorbetMirrorStamp(value) || !Array.isArray(value.providers)) {
+    return undefined;
+  }
+  const providers = value.providers.map(normalizeSorbetMirrorProvider);
+  if (providers.some((provider) => provider === undefined)) return undefined;
+  return {
+    v: 1,
+    mirroredAt: value.mirroredAt as number,
+    providers: providers as SorbetMirrorProvider[],
+  };
+};
+
+const normalizeSorbetMirrorModels = (value: unknown): SorbetMirrorModels | undefined => {
+  if (!isRecord(value) || !isSorbetMirrorStamp(value) || !Array.isArray(value.models)) {
+    return undefined;
+  }
+  const models: SorbetMirrorModel[] = [];
+  for (const model of value.models) {
+    if (
+      !isRecord(model) ||
+      !isNonEmptyString(model.selector) ||
+      !isNonEmptyString(model.providerId) ||
+      !isNonEmptyString(model.modelId) ||
+      !isNonEmptyString(model.displayName)
+    ) {
+      return undefined;
+    }
+    models.push({
+      selector: model.selector,
+      providerId: model.providerId,
+      modelId: model.modelId,
+      displayName: model.displayName,
+    });
+  }
+  return { v: 1, mirroredAt: value.mirroredAt as number, models };
+};
+
+/**
+ * The mirror families a machine published, by family. A missing family means the
+ * daemon has not mirrored that part of its store yet — an older daemon mirrors
+ * nothing — and is never read as "the machine has none".
+ */
+const isMachineFlockSorbetCredentialsRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockSorbetCredentialsKey }> =>
+  row.key[0] === 'sorbetStore' && row.key[1] === 'credentials';
+
+const isMachineFlockSorbetProvidersRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockSorbetProvidersKey }> =>
+  row.key[0] === 'sorbetStore' && row.key[1] === 'providers';
+
+const isMachineFlockSorbetModelsRow = (
+  row: MachineFlockRow
+): row is Extract<MachineFlockRow, { key: MachineFlockSorbetModelsKey }> =>
+  row.key[0] === 'sorbetStore' && row.key[1] === 'models';
+
+export function getMachineFlockSorbetStore(rows: MachineFlockRowMap): MachineFlockSorbetStore {
+  const store: MachineFlockSorbetStore = {};
+  for (const row of Object.values(rows)) {
+    if (isMachineFlockSorbetCredentialsRow(row)) store.credentials = row.value;
+    else if (isMachineFlockSorbetProvidersRow(row)) store.providers = row.value;
+    else if (isMachineFlockSorbetModelsRow(row)) store.models = row.value;
+  }
+  return store;
+}
+
+/**
+ * An unchanged family keeps its row: the only thing a rewrite would add is a
+ * newer `mirroredAt`, and that stamp is what a reader uses to age the view. It
+ * is renewed once the stored read is an hour old, so an idle machine's mirror
+ * stays within the staleness the page can state rather than drifting for days.
+ */
+export const SORBET_MIRROR_STAMP_RENEWAL_MS = 60 * 60_000;
+
+const sorbetMirrorPayload = (row: { mirroredAt: number }): string => {
+  const { mirroredAt: _stamp, ...payload } = row;
+  return JSON.stringify(payload);
+};
+
+/**
+ * Replaces every mirror family in one commit, so a reader never sees half a
+ * read. Whole-family replacement is also how a deletion converges: a Provider
+ * the machine dropped is absent from the next payload, so no row can survive it.
+ * Returns whether anything was written.
+ */
+export function writeSorbetStoreMirrorToFlock(
+  flock: MachineFlockWritableFlock,
+  mirror: SorbetStoreMirror,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] });
+  const stored = getMachineFlockSorbetStore(rows);
+  let changed = false;
+  const write = <T extends SorbetMirrorStamp>(
+    key: MachineFlockSorbetStoreKey,
+    value: T,
+    previous: T | undefined
+  ): void => {
+    if (
+      previous &&
+      sorbetMirrorPayload(previous) === sorbetMirrorPayload(value) &&
+      value.mirroredAt - previous.mirroredAt < SORBET_MIRROR_STAMP_RENEWAL_MS
+    ) {
+      return;
+    }
+    flock.set(key, value, nowMs);
+    changed = true;
+  };
+  write(
+    machineFlockKeys.sorbetStoreCredentials(),
+    {
+      v: 1,
+      mirroredAt: nowMs,
+      credentials: [...mirror.credentials],
+    } satisfies SorbetMirrorCredentials,
+    stored.credentials
+  );
+  write(
+    machineFlockKeys.sorbetStoreProviders(),
+    { v: 1, mirroredAt: nowMs, providers: [...mirror.providers] } satisfies SorbetMirrorProviders,
+    stored.providers
+  );
+  write(
+    machineFlockKeys.sorbetStoreModels(),
+    { v: 1, mirroredAt: nowMs, models: [...mirror.models] } satisfies SorbetMirrorModels,
+    stored.models
+  );
+  if (changed) flock.commit();
+  return changed;
+}
 
 export function getMachineFlockMemories(
   rows: MachineFlockRowMap,
@@ -1787,4 +2523,73 @@ export function getMachineFlockMemories(
     const parsed = MemoryAssociationSchema.safeParse(row.value);
     return parsed.success && parsed.data.machineId === machineId ? [parsed.data] : [];
   });
+}
+
+const readMcpReadinessRow = (
+  rows: MachineFlockRowMap,
+  mcpServerId: McpServerId
+): McpMachineReadiness | undefined => {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpReadiness(mcpServerId))];
+  return row?.key[0] === 'mcpReadiness' ? (row.value as McpMachineReadiness) : undefined;
+};
+
+/**
+ * This machine's latest observation of `server`, or undefined when there is none
+ * or it was made for an earlier connection: an observation never outlives an edit.
+ */
+export function getMachineFlockMcpReadiness(
+  rows: MachineFlockRowMap,
+  server: Pick<WorkspaceMcpServerMeta, 'id' | 'connection'>
+): McpMachineReadiness | undefined {
+  const observed = readMcpReadinessRow(rows, server.id);
+  return observed?.fingerprint === mcpConnectionFingerprint(server.connection)
+    ? observed
+    : undefined;
+}
+
+/**
+ * Records one observation. An unchanged state, tool count and fingerprint keeps
+ * the stored row, so repeated checks do not grow the document; the stamp is
+ * renewed hourly like the Sorbet mirror. A "ready" row is never replaced by
+ * "authorized" for the same connection: a sign-in says less than a tool listing.
+ * Returns whether anything was written.
+ */
+export function writeMcpReadinessToFlock(
+  flock: MachineFlockWritableFlock,
+  mcpServerId: McpServerId,
+  readiness: McpMachineReadiness,
+  nowMs: number
+): boolean {
+  const value = McpMachineReadinessSchema.parse(readiness);
+  const previous = readMcpReadinessRow(
+    readMachineFlockRowsFromFlock(flock, {
+      prefixes: [machineFlockKeys.mcpReadiness(mcpServerId)],
+    }),
+    mcpServerId
+  );
+  const sameConnection = previous?.fingerprint === value.fingerprint;
+  if (
+    sameConnection &&
+    ((previous.state === value.state &&
+      previous.toolCount === value.toolCount &&
+      value.observedAt - previous.observedAt < SORBET_MIRROR_STAMP_RENEWAL_MS) ||
+      (previous.state === 'ready' && value.state === 'authorized'))
+  )
+    return false;
+  flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);
+  flock.commit();
+  return true;
+}
+
+const isMcpDefaultRow = (
+  row: MachineFlockRow | undefined
+): row is { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection } =>
+  row?.key[0] === 'mcpDefault';
+
+/** This machine's own default MCP selection, or undefined when inheriting workspace defaults. */
+export function getMachineFlockMcpDefault(
+  rows: MachineFlockRowMap
+): McpDefaultSelection | undefined {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpDefault())];
+  return isMcpDefaultRow(row) ? row.value : undefined;
 }

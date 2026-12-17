@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Ban, Check, ChevronRight, CircleDashed, CircleHelp, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
+import { Tabs } from '@lody/ui/tabs';
 import { Dialog } from '@/ui/dialog';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
@@ -12,7 +13,9 @@ import { dialogLayout, styles as detailStyles } from './subagent-task-detail.sty
 import { SubagentTaskDetail } from './subagent-task-detail';
 import {
   actorOf,
+  configurationLabelOf,
   durationOf,
+  groupOf,
   isRunning,
   latestActionOf,
   LiveElapsed,
@@ -20,6 +23,7 @@ import {
   stateLabel,
   stateOf,
   type SubagentTask,
+  type TaskGroup,
   type TaskState,
 } from './subagent-task-state';
 
@@ -50,13 +54,10 @@ function SubagentTaskRow({
   const state = stateOf(task);
   const running = isRunning(task);
   const duration = durationOf(task);
+  const configuration = configurationLabelOf(task, t);
   const latest = latestActionOf(task, t);
   const tone = SETTLED_TONE[state];
 
-  // The trailing word answers the question a reader has of a task in that state:
-  // how long so far, how long it took, or how it ended when that was not well.
-  // What it is doing is the second line's job, so the time never gives way to a
-  // tool name.
   const meta = running ? (
     typeof task.startedAtEpochSeconds === 'number' ? (
       <LiveElapsed startedAtEpochSeconds={task.startedAtEpochSeconds} />
@@ -71,7 +72,7 @@ function SubagentTaskRow({
     <button
       type="button"
       aria-haspopup="dialog"
-      aria-label={task.description ? `${actor} · ${task.description}` : actor}
+      aria-label={[actor, task.description, configuration].filter(Boolean).join(' · ')}
       data-subagent-task-id={task.taskId}
       onClick={() => onOpen(task.taskId)}
       {...stylex.props(styles.row, depth === 1 && styles.depth1, depth >= 2 && styles.depth2)}
@@ -91,6 +92,7 @@ function SubagentTaskRow({
           <span {...stylex.props(styles.meta, tone === 'danger' && styles.danger)}>{meta}</span>
         ) : null}
       </span>
+      {configuration ? <span {...stylex.props(styles.configuration)}>{configuration}</span> : null}
       {latest ? (
         <span data-subagent-latest-action="" {...stylex.props(styles.latest)}>
           {latest}
@@ -126,6 +128,45 @@ function TaskMark({ state }: { state: TaskState }) {
   );
 }
 
+function TaskRows({
+  tasks,
+  onOpen,
+}: {
+  tasks: readonly SubagentTask[];
+  onOpen: (taskId: string) => void;
+}) {
+  const ordered = useMemo(() => orderAsTree(tasks), [tasks]);
+  return (
+    <div {...withClassName(stylex.props(styles.rows), SCROLLBAR)}>
+      {ordered.map(({ task, depth }, index) => (
+        <div key={task.taskId} {...stylex.props(index > 0 && styles.rowRuled)}>
+          <SubagentTaskRow task={task} depth={depth} onOpen={onOpen} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * A tab's label, with a spinner while any of its tasks is still live. The mark
+ * is cut to the label's cap height: at its usual size it outweighs the 13px
+ * label beside it and pulls the eye off the text's centre.
+ */
+function GroupTab({ group, tasks }: { group: TaskGroup; tasks: readonly SubagentTask[] }) {
+  const { t } = useTranslation();
+  const running = tasks.some(isRunning);
+  const label =
+    group === 'subagents'
+      ? t('sessions.subagentTasks.subagentsTab', 'Subagents')
+      : t('sessions.subagentTasks.tasksTab', 'Tasks');
+  return (
+    <Tabs.Tab value={group} data-subagent-task-tab={group}>
+      {running ? <Spinner size="small" diameter="calc(var(--spacing) * 3)" label={null} /> : null}
+      <span>{label}</span>
+    </Tabs.Tab>
+  );
+}
+
 export const SubagentTaskPanel = ({
   tasks,
   onCancel,
@@ -148,12 +189,16 @@ export const SubagentTaskPanel = ({
   renderHistory?: (task: SubagentTask) => ReactNode;
 }) => {
   const { t } = useTranslation();
-  const ordered = useMemo(() => orderAsTree(tasks), [tasks]);
+  const groups = useMemo(() => {
+    const subagents: SubagentTask[] = [];
+    const others: SubagentTask[] = [];
+    for (const task of tasks) (groupOf(task) === 'tasks' ? others : subagents).push(task);
+    return { subagents, tasks: others };
+  }, [tasks]);
+  const [group, setGroup] = useState<TaskGroup>('subagents');
   const runningCount = useMemo(() => tasks.filter(isRunning).length, [tasks]);
   const hasRunning = runningCount > 0;
   const [userExpanded, setUserExpanded] = useState(false);
-  // One dialog for the group, pointed at a task id rather than a snapshot, so
-  // an open dialog follows the run as its item is replaced in history.
   const [open, setOpen] = useState(false);
   // The dialog keeps the last task it showed while it animates closed.
   const [shownTaskId, setShownTaskId] = useState<string | null>(null);
@@ -167,12 +212,10 @@ export const SubagentTaskPanel = ({
 
   if (tasks.length === 0) return null;
 
-  // While work is in flight the group stays open (live status). Once every task
-  // has settled it folds to its summary line, which opens it again.
   const expanded = hasRunning || userExpanded;
+  const grouped = groups.subagents.length > 0 && groups.tasks.length > 0;
   const canToggle = !hasRunning;
 
-  // Background-ness is stated once in the summary rather than badged per row.
   const backgroundCount = tasks.filter((task) => task.isBackgrounded).length;
   const allBackground = backgroundCount === tasks.length;
   const headerLabel = allBackground
@@ -217,13 +260,24 @@ export const SubagentTaskPanel = ({
         </span>
       </button>
       {expanded ? (
-        <div {...withClassName(stylex.props(styles.rows), SCROLLBAR)}>
-          {ordered.map(({ task, depth }, index) => (
-            <div key={task.taskId} {...stylex.props(index > 0 && styles.rowRuled)}>
-              <SubagentTaskRow task={task} depth={depth} onOpen={openTask} />
-            </div>
-          ))}
-        </div>
+        grouped ? (
+          <div {...stylex.props(styles.tabs)}>
+            <Tabs.Root value={group} onValueChange={(value) => setGroup(value as TaskGroup)}>
+              <Tabs.List size="small">
+                <GroupTab group="subagents" tasks={groups.subagents} />
+                <GroupTab group="tasks" tasks={groups.tasks} />
+              </Tabs.List>
+              <Tabs.Panel value="subagents">
+                <TaskRows tasks={groups.subagents} onOpen={openTask} />
+              </Tabs.Panel>
+              <Tabs.Panel value="tasks">
+                <TaskRows tasks={groups.tasks} onOpen={openTask} />
+              </Tabs.Panel>
+            </Tabs.Root>
+          </div>
+        ) : (
+          <TaskRows tasks={tasks} onOpen={openTask} />
+        )
       ) : null}
       <Dialog.Root open={open && shownTask !== null} onOpenChange={setOpen}>
         <Dialog.Content

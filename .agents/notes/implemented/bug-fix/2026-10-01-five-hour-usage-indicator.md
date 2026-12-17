@@ -22,7 +22,7 @@ five-hour window before falling back to the first displayed window. Zero usage i
 a valid selection. Provider/model resolution and normalization remain with the
 existing helpers.
 
-The [display Spec](../../../../specs/session-usage-indicator.md) owns the intended
+The display Spec owns the intended
 behavior; the [session directory map](../../../../packages/components/src/components/sessions/README.md)
 links to it. The existing `QuotaOnly` Storybook case already supplies both windows.
 

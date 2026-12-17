@@ -9,9 +9,14 @@ To keep workflows smooth across desktop and mobile, Lody treats GitHub integrati
 of the product. After installing the Lody GitHub App for your repositories, Lody can clone your
 projects from any device, fetch Issue and PR context, and provide a more streamlined workflow.
 
+<Callout type="info" title="Using GitLab or self-hosted GitLab?">
+  See [GitLab & Self-Hosted Git](/docs/gitlab) for machine-scoped setup, automatic host discovery,
+  Merge Request tracking, and local-only credentials under **Settings → Git integrations → GitLab**.
+</Callout>
+
 ## Setup
 
-Open **Settings** -> **GitHub** -> **Manage** to jump to the GitHub App installation page.
+Open **Settings** → **Git integrations** → **GitHub** → **Manage** to jump to the GitHub App installation page.
 Select the repositories you want Lody to access, then return to Lody. The selected repositories
 appear under **Repositories available to add to workspace**. Add the ones you need to the current
 workspace.
@@ -30,10 +35,10 @@ The simplest fix is to start the authorization over:
 1. Open [github.com/settings/installations](https://github.com/settings/installations) (for personal
    repos) or your organization's **Settings → GitHub Apps → Lody → Configure** page.
 2. Uninstall the **Lody** GitHub App.
-3. Back in Lody, open **Settings → GitHub → Manage** and reinstall the app, this time selecting
+3. Back in Lody, open **Settings → Git integrations → GitHub → Manage** and reinstall the app, this time selecting
    every repository you want Lody to access.
 
-After the reinstall completes, return to the Settings page — the repositories appear in the list
+After the reinstall completes, return to the GitHub tab under Git integrations — the repositories appear in the list
 and can be added to the workspace.
 
 ## Personal GitHub Identity
@@ -41,9 +46,9 @@ and can be added to the workspace.
 The GitHub App installation gives Lody repository access. Personal identity is separate and
 optional: enable it only if you want PR comments, review actions, and merges to be performed as
 your own GitHub user. To use it, turn on **Act as you for PRs, comments, and merges** in
-**Settings** -> **GitHub**, then authorize your GitHub account.
+**Settings** → **Git integrations** → **GitHub**, then authorize your GitHub account.
 
-After authorization, the Settings page shows the connected GitHub account. This does not change
+After authorization, the GitHub tab shows the connected GitHub account. This does not change
 which repositories Lody can access; repository access still comes from the GitHub App installation.
 You can turn the option off later if you want Lody to use only the workspace GitHub App identity
 again.
@@ -82,28 +87,14 @@ it to the session automatically.
 
 ## PR Actions in Lody
 
-Click the PR badge at the top of a linked session to open the PR panel. From there you can review
-the PR title, description, branch, CI, comments, and reviews without leaving Lody.
+Click the PR badge at the top of a linked session — or any GitHub PR link inside a conversation,
+PR description, comment, or Markdown file preview — to open the PR panel. From there you can review
+the PR title, description, branch, CI, comments, and reviews without leaving Lody. Opening a PR
+link for another repository or from a session without a repository binding opens that PR directly
+without associating it with the session.
 
 Draft PRs show a **Ready for review** action in the PR panel. After the PR is ready and mergeable,
 you can also merge it from Lody and delete the branch after merge when GitHub still has the branch.
-
-## Auto-Archive Finished PR Sessions
-
-In **Settings** -> **Preferences** -> **Auto-archive sessions**, enable rules for PR-linked sessions:
-
-- archive when the PR is merged
-- archive when the PR is closed
-
-These rules apply to sessions you own when this device observes a PR status transition; opening
-Lody with an already merged or closed PR does not retroactively archive its session.
-
-Auto-archive uses the same lifecycle as manual archive: the conversation remains in the archive
-list, while the owning machine can reclaim the Lody-managed worktree directory before permanent
-deletion. The local branch is kept, and pending non-ignored changes are backed up in a commit
-before removal. Ignored files, such as `.env` and build output, can be discarded. Save files you
-need outside the worktree before enabling these rules. See
-[Worktree retention and recovery](/docs/worktrees#automatic-cleanup) for the protection boundary.
 
 ## Commit and Push for PR Sessions
 

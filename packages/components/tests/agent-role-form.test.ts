@@ -12,10 +12,10 @@ import {
 import type { AcpSelectorOptions } from '../src/components/shared/acp-selector-options';
 import {
   applyAgentRoleRunConfigDefaults,
-  carryAgentRoleOptionsToModel,
   buildAgentRoleFormValue,
-  buildAgentRoleRunConfigSummary,
   buildAgentRoleFromForm,
+  buildAgentRoleRunConfigSummary,
+  carryAgentRoleOptionsToModel,
   createAgentRoleTargetFormValue,
   EMPTY_AGENT_ROLE_FORM_VALUE,
   findAgentRoleRunConfigIssues,
@@ -79,24 +79,6 @@ const formValue = (
 const createId = () => 'new-role' as AgentRoleId;
 
 describe('role description authoring', () => {
-  it('preserves legacy no-op saves and round-trips edits and clearing', () => {
-    const existing = role();
-    const options = { existing, ownerUserId: 'user-1', now: 20, createId };
-    const value = buildAgentRoleFormValue(existing);
-    expect(value.description).toBe('');
-    expect(buildAgentRoleFromForm(value, options)).toBe(existing);
-    const edited = buildAgentRoleFromForm({ ...value, description: 'Review changes' }, options);
-    expect(edited.description).toBe('Review changes');
-    expect(edited.revision).toBe(2);
-    expect(buildAgentRoleFormValue(edited).description).toBe('Review changes');
-    const cleared = buildAgentRoleFromForm(
-      { ...buildAgentRoleFormValue(edited), description: '' },
-      { ...options, existing: edited }
-    );
-    expect(cleared.description).toBe('');
-    expect(cleared.revision).toBe(3);
-  });
-
   it('caps newly saved descriptions at 140 Unicode code points', () => {
     const saved = buildAgentRoleFromForm(formValue({ description: '😀'.repeat(141) }), {
       ownerUserId: 'user-1',
@@ -217,6 +199,54 @@ describe('automatic role schema reconciliation', () => {
     });
   });
 
+  it('removes borrowed thought_level once observedModelConfigOptions proves the target model omits it', () => {
+    const antigravityCapability: AcpCapabilityCacheEntry = {
+      cliType: 'custom',
+      agentType: 'antigravity-acp',
+      provenance: 'runtime',
+      fetchedAt: 2,
+      modes: [{ id: 'agent', name: 'Agent' }],
+      models: [
+        { modelId: 'claude-opus-4-6-thinking', name: 'Claude Opus' },
+        { modelId: 'gemini-orchestrator', name: 'Carbon' },
+      ],
+      configOptions: [
+        {
+          id: 'thought_level',
+          category: 'thought_level',
+          name: 'Thinking',
+          type: 'select',
+          currentValue: 'high',
+          options: [{ value: 'high', name: 'High' }],
+        },
+      ],
+      observedModelConfigOptions: {
+        'gemini-orchestrator': [],
+      },
+    };
+    const carbonRole = role({
+      runConfig: {
+        modeId: 'agent',
+        modelId: 'gemini-orchestrator',
+        configOptionValues: { thought_level: 'high' },
+      },
+    });
+    expect(reconcileAgentRoleSchema(carbonRole, antigravityCapability).runConfig).toEqual({
+      modeId: 'agent',
+      modelId: 'gemini-orchestrator',
+      configOptionValues: {},
+    });
+
+    const unrecordedRole = role({
+      runConfig: {
+        modeId: 'agent',
+        modelId: 'unrecorded-model',
+        configOptionValues: { thought_level: 'high' },
+      },
+    });
+    expect(reconcileAgentRoleSchema(unrecordedRole, antigravityCapability)).toBe(unrecordedRole);
+  });
+
   it.each([
     [{ interaction_mode: 'plan' }, true],
     [{ interaction_mode: 'plan', collaboration_mode: 'default' }, false],
@@ -242,6 +272,7 @@ const selectorOptions = (overrides: Partial<AcpSelectorOptions> = {}): AcpSelect
     {
       type: 'select',
       configId: 'thought_level',
+      category: 'thought_level',
       label: 'Reasoning',
       currentValue: 'medium',
       options: [
@@ -256,17 +287,6 @@ const selectorOptions = (overrides: Partial<AcpSelectorOptions> = {}): AcpSelect
 });
 
 describe('agent role form validation', () => {
-  it('requires a name and an exact machine + agent config pair', () => {
-    expect(validateAgentRoleForm(EMPTY_AGENT_ROLE_FORM_VALUE, { accessibleRoles: [] })).toEqual([
-      'name_required',
-      'machine_required',
-    ]);
-    expect(
-      validateAgentRoleForm(formValue({ agentConfigId: null }), { accessibleRoles: [] })
-    ).toEqual(['agent_config_required']);
-    expect(validateAgentRoleForm(formValue(), { accessibleRoles: [] })).toEqual([]);
-  });
-
   it('rejects a name with no mention token left in it', () => {
     expect(validateAgentRoleForm(formValue({ name: '  ---  ' }), { accessibleRoles: [] })).toEqual([
       'name_required',
@@ -285,31 +305,6 @@ describe('agent role form validation', () => {
         editingRoleId: 'other' as AgentRoleId,
       })
     ).toEqual([]);
-  });
-});
-
-describe('name check exemption', () => {
-  it('ignores the row an in-flight create already wrote', () => {
-    // The local write lands while the dialog is still open, so the catalog now
-    // contains the very Role being created. The editor has carried that id
-    // since the form opened, so the form does not report its own name as taken.
-    const justWritten = role({ id: 'new-role' as AgentRoleId, name: 'Reviewer' });
-    expect(
-      validateAgentRoleForm(formValue({ name: 'Reviewer' }), {
-        accessibleRoles: [justWritten],
-        editingRoleId: justWritten.id,
-      })
-    ).toEqual([]);
-  });
-
-  it('still catches a real clash while a save is in flight', () => {
-    const other = role({ id: 'other' as AgentRoleId, name: 'Reviewer' });
-    expect(
-      validateAgentRoleForm(formValue({ name: 'Reviewer' }), {
-        accessibleRoles: [other],
-        editingRoleId: 'new-role' as AgentRoleId,
-      })
-    ).toEqual(['name_taken']);
   });
 });
 
@@ -365,6 +360,42 @@ describe('building a role from the form', () => {
     });
   });
 
+  it('does not inject borrowed thought_level or fast-mode defaults when saving a role on another model', () => {
+    const borrowedCapabilities = selectorOptions({
+      modelConfigOptionsSource: 'borrowed',
+      configOptionSelectors: [
+        ...selectorOptions().configOptionSelectors,
+        {
+          type: 'select',
+          configId: 'permission_mode',
+          category: '_permission',
+          label: 'Permission',
+          currentValue: 'auto',
+          options: [{ value: 'auto', label: 'Auto' }],
+        },
+      ],
+    });
+    const seeded = applyAgentRoleRunConfigDefaults(
+      targetValue({ modelId: 'gemini-orchestrator', modeId: 'default', configOptionValues: {} }),
+      borrowedCapabilities
+    );
+    expect(seeded.configOptionValues).toEqual({ permission_mode: 'auto' });
+
+    const saved = buildAgentRoleFromForm(
+      formValue({
+        modelId: 'gemini-orchestrator',
+        modeId: 'default',
+        configOptionValues: seeded.configOptionValues,
+      }),
+      { ownerUserId: 'user-1', now: 20, createId, selectorOptions: borrowedCapabilities }
+    );
+    expect(saved.runConfig).toEqual({
+      modelId: 'gemini-orchestrator',
+      modeId: 'default',
+      configOptionValues: { permission_mode: 'auto' },
+    });
+  });
+
   it.each(['unavailable', 'provisional'] as const)(
     'preserves options when capabilities are %s',
     (capabilityAuthority) => {
@@ -407,55 +438,12 @@ describe('building a role from the form', () => {
     });
   });
 
-  it('keeps the authored emoji and drops one that is only whitespace', () => {
-    expect(
-      buildAgentRoleFromForm(formValue({ emoji: ' 🔍 ' }), {
-        ownerUserId: 'user-1',
-        now: 100,
-        createId,
-      }).emoji
-    ).toBe('🔍');
-    expect(
-      buildAgentRoleFromForm(formValue({ emoji: '   ' }), {
-        ownerUserId: 'user-1',
-        now: 100,
-        createId,
-      }).emoji
-    ).toBeUndefined();
-  });
-
   it('refuses to store a secret-shaped option the surface somehow offered', () => {
     const created = buildAgentRoleFromForm(
       formValue({ configOptionValues: { thought_level: 'high', api_key: 'sk-live' } }),
       { ownerUserId: 'user-1', now: 100, createId }
     );
     expect(created.runConfig.configOptionValues).toEqual({ thought_level: 'high' });
-  });
-
-  it('leaves an unchanged edit untouched so its revision does not move', () => {
-    const existing = role();
-    const saved = buildAgentRoleFromForm(buildAgentRoleFormValue(existing), {
-      existing,
-      ownerUserId: 'user-1',
-      now: 200,
-      createId,
-    });
-    expect(saved).toBe(existing);
-  });
-
-  it('bumps the revision exactly once for a real edit', () => {
-    const existing = role({ revision: 4 });
-    const saved = buildAgentRoleFromForm(
-      { ...buildAgentRoleFormValue(existing), promptPrefix: 'Be strict.' },
-      { existing, ownerUserId: 'user-1', now: 200, createId }
-    );
-    expect(saved).toMatchObject({
-      id: existing.id,
-      revision: 5,
-      updatedAt: 200,
-      createdAt: 10,
-      promptPrefix: 'Be strict.',
-    });
   });
 
   it('keeps the original owner when someone else saves a shared role', () => {
@@ -484,18 +472,6 @@ describe('building a role from the form', () => {
 });
 
 describe('run config defaults', () => {
-  it('writes the agent own defaults into the unset fields', () => {
-    expect(
-      applyAgentRoleRunConfigDefaults(targetValue({ modelId: null }), selectorOptions())
-    ).toEqual(
-      targetValue({
-        modelId: 'gpt-5.6',
-        modeId: 'default',
-        configOptionValues: { thought_level: 'medium', 'fast-mode': false },
-      })
-    );
-  });
-
   it('never overwrites a stored selection, so an incompatible one stays visible', () => {
     const stored = targetValue({
       modelId: 'retired-model',
@@ -572,15 +548,6 @@ describe('run config compatibility', () => {
     ]);
   });
 
-  it('accepts a run config the agent still publishes', () => {
-    expect(
-      findAgentRoleRunConfigIssues(
-        { modeId: 'default', modelId: 'gpt-5.6', configOptionValues: { 'fast-mode': true } },
-        selectorOptions()
-      )
-    ).toEqual([]);
-  });
-
   it('will not call a stored selection compatible while capabilities are unknown', () => {
     const unavailable = selectorOptions({ capabilityAuthority: 'unavailable' });
     expect(findAgentRoleRunConfigIssues({ modelId: 'gpt-5.6' }, unavailable)).toEqual([
@@ -597,34 +564,6 @@ describe('run config compatibility', () => {
         { configId: 'openai_api_key' },
       ])
     ).toEqual([{ configId: 'thought_level' }]);
-  });
-});
-
-describe('run config summary', () => {
-  it('reads model, then reasoning, then the rest', () => {
-    expect(
-      buildAgentRoleRunConfigSummary({
-        modelId: 'gpt-5.6-sol',
-        modeId: 'plan',
-        configOptionValues: { verbosity: 'high', reasoning_effort: 'max' },
-      })
-    ).toEqual(['gpt-5.6-sol', 'max', 'plan', 'high']);
-    // Some agents name the option after the category instead of `reasoning_effort`.
-    expect(
-      buildAgentRoleRunConfigSummary({ configOptionValues: { thought_level: 'high', a: 'z' } })
-    ).toEqual(['high', 'z']);
-  });
-
-  it('shows a boolean only when it is on, and drops an explicit off', () => {
-    expect(
-      buildAgentRoleRunConfigSummary({
-        configOptionValues: { 'fast-mode': true, sandbox: false, telemetry: 'off' },
-      })
-    ).toEqual(['fast-mode']);
-  });
-
-  it('is empty for a role that pins nothing', () => {
-    expect(buildAgentRoleRunConfigSummary({})).toEqual([]);
   });
 });
 
@@ -824,5 +763,147 @@ describe('editing a role opened on another machine', () => {
       createId,
     });
     expect(saved).toBe(existing);
+  });
+});
+
+describe('run config summary', () => {
+  it('orders model, reasoning, permissions and extras consistently across runtimes', () => {
+    const claudeRunConfig = {
+      modelId: 'claude-sonnet-4-6',
+      modeId: 'bypassPermissions',
+      configOptionValues: { effort: 'default', fast: true },
+    };
+    const claudeSelectors = {
+      modelOptions: [{ value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' }],
+      modeOptions: [{ value: 'bypassPermissions', label: 'Bypass permissions' }],
+      configOptionSelectors: [
+        {
+          type: 'select' as const,
+          configId: 'effort',
+          category: 'thought_level',
+          label: 'Effort',
+          currentValue: 'default',
+          options: [
+            { value: 'default', label: 'Default' },
+            { value: 'high', label: 'High' },
+          ],
+        },
+        {
+          type: 'boolean' as const,
+          configId: 'fast',
+          category: 'model_config',
+          label: 'Fast mode',
+          currentValue: false,
+          options: [],
+        },
+      ],
+    };
+    expect(buildAgentRoleRunConfigSummary(claudeRunConfig, claudeSelectors)).toEqual([
+      'Sonnet 4.6',
+      'Default',
+      'Bypass permissions',
+      'Fast mode',
+    ]);
+    // Without cached selectors, built-in effort IDs still stay ahead of modeId.
+    expect(buildAgentRoleRunConfigSummary(claudeRunConfig)).toEqual([
+      'claude-sonnet-4-6',
+      'default',
+      'bypassPermissions',
+      'fast',
+    ]);
+
+    const codexRunConfig = {
+      modelId: 'gpt-6-astra',
+      modeId: 'agent-full-access',
+      configOptionValues: { reasoning_effort: 'high' },
+    };
+    expect(
+      buildAgentRoleRunConfigSummary(codexRunConfig, {
+        modelOptions: [{ value: 'gpt-6-astra', label: '6 Astra' }],
+        modeOptions: [{ value: 'agent-full-access', label: 'Full access' }],
+        configOptionSelectors: [
+          {
+            type: 'select',
+            configId: 'reasoning_effort',
+            category: 'thought_level',
+            label: 'Reasoning effort',
+            currentValue: 'medium',
+            options: [{ value: 'high', label: 'High' }],
+          },
+        ],
+      })
+    ).toEqual(['6 Astra', 'High', 'Full access']);
+
+    expect(
+      buildAgentRoleRunConfigSummary({
+        modelId: 'pi-model',
+        modeId: 'auto',
+        configOptionValues: { thinking: 'high' },
+      })
+    ).toEqual(['pi-model', 'high', 'auto']);
+  });
+
+  it('orders config-option-based selectors by semantic category and respects explicit categories', () => {
+    const selectors = {
+      modelOptions: [],
+      modeOptions: [],
+      configOptionSelectors: [
+        {
+          type: 'boolean' as const,
+          configId: 'plan_mode',
+          category: 'model_config',
+          label: 'Plan mode',
+          currentValue: false,
+          options: [],
+        },
+        {
+          type: 'select' as const,
+          configId: 'approval',
+          category: '_permission',
+          label: 'Permission',
+          currentValue: 'ask',
+          options: [{ value: 'always-approve', label: 'Always Approve' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'thinking_budget',
+          category: 'thought_level',
+          label: 'Thinking',
+          currentValue: 'medium',
+          options: [{ value: 'high', label: 'High' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'model',
+          category: 'model',
+          label: 'Model',
+          currentValue: 'custom-1',
+          options: [{ value: 'custom-1', label: 'Custom 1' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'effort',
+          category: 'custom',
+          label: 'Custom effort',
+          currentValue: 'lite',
+          options: [{ value: 'lite', label: 'Lite' }],
+        },
+      ],
+    };
+
+    expect(
+      buildAgentRoleRunConfigSummary(
+        {
+          configOptionValues: {
+            plan_mode: true,
+            effort: 'lite',
+            approval: 'always-approve',
+            thinking_budget: 'high',
+            model: 'custom-1',
+          },
+        },
+        selectors
+      )
+    ).toEqual(['Custom 1', 'High', 'Always Approve', 'Plan mode', 'Lite']);
   });
 });

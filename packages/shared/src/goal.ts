@@ -6,6 +6,10 @@ const LODY_INTERNAL_PROMPT_MARKERS = [
   'The "lody" MCP server provides tools for this conversation:',
 ] as const;
 
+/** Prefix context sufficient to detect an instruction marker across an append. */
+export const LODY_INTERNAL_PROMPT_SCAN_TAIL =
+  Math.max(...LODY_INTERNAL_PROMPT_MARKERS.map((marker) => marker.length)) - 1;
+
 export type SessionGoalMessage = Extract<MessageContent, { type: 'goal' }>;
 
 export const SESSION_GOAL_COMMANDS = ['pause', 'resume', 'clear'] as const;
@@ -100,12 +104,6 @@ export const resolveVisibleSessionGoal = (
 /** A persistent objective can be active while the ACP session has no running prompt. */
 export const isSessionGoalActive = (goal: SessionGoalMessage | null | undefined): boolean =>
   goal?.status === 'active';
-
-/**
- * @deprecated Use `isSessionGoalActive`. This reports persistent goal state,
- * not whether an ACP prompt is currently running.
- */
-export const isSessionGoalWorking = isSessionGoalActive;
 
 export const isSessionGoalPaused = (goal: SessionGoalMessage | null | undefined): boolean =>
   goal?.status === 'paused';

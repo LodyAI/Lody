@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import { act, createElement, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
@@ -11,6 +10,12 @@ import { currentWorkspaceIdAtom } from '../src/atoms';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import type { PendingSessionSend } from '../src/lib/session-pending-sends';
 import { initI18n } from '../src/i18n';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
+import { useQueuedMessageComposerEdit } from '../src/components/sessions/message-queue/use-queued-message-composer-edit';
+import {
+  QUEUED_EDIT_RENEW_INTERVAL_MS,
+  queuedRunConfigOf,
+} from '../src/components/sessions/message-queue/queued-message-edit';
 
 // Each variant resolves to a distinct URL so the test can tell the row's
 // thumbnail from the full-size image the preview loads.
@@ -40,31 +45,20 @@ function makeItem(): MessageQueueItem {
   } as unknown as MessageQueueItem;
 }
 
-function setTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-  setter?.call(textarea, value);
-  textarea.dispatchEvent(new Event('input', { bubbles: true }));
-}
-
 describe('queued message editing commits', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
-  let saved: Array<{ cid: string; task: string }>;
-  let cancelled: string[];
-  let releaseSave: (() => void) | undefined;
+  let started: string[];
 
   beforeEach(async () => {
     await initI18n('en');
-    saved = [];
-    cancelled = [];
-    releaseSave = undefined;
+    started = [];
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
   afterEach(async () => {
-    releaseSave?.();
     if (root) {
       await act(async () => {
         root?.unmount();
@@ -75,311 +69,401 @@ describe('queued message editing commits', () => {
     container = undefined;
   });
 
-  // The save promise stays pending until the test releases it, so the row is
-  // observable in its mid-write state instead of racing a microtask.
-  const renderQueue = async (options?: { holdSave?: boolean; failSaveOnce?: boolean }) => {
+  it('offers Send for each retained row while idle and sends only the selected row', async () => {
+    const sent: string[] = [];
+    const items = ['B', 'C', 'D', 'E', 'F'].map((name) => ({
+      ...makeItem(),
+      $cid: `cid-${name}`,
+      task: name,
+      userTurnId: name,
+      paused: true,
+    }));
+    function StoppedQueue() {
+      const [queued, setQueued] = useState(items);
+      return createElement(MessageQueueDisplay, {
+        sessionId: 'session-test' as SessionId,
+        items: queued,
+        showSteerAction: true,
+        sendWhileIdle: true,
+        onRemove: () => {},
+        onReorder: () => {},
+        onEditStart: () => {},
+        onSteer: (item) => {
+          sent.push(item.task);
+          setQueued((rows) => rows.filter((row) => row.$cid !== item.$cid));
+        },
+      });
+    }
+    await act(async () => root?.render(createElement(StoppedQueue)));
+    const sends = container!.querySelectorAll<HTMLButtonElement>('[aria-label="Send"]');
+    expect(sends).toHaveLength(5);
+    expect(sent).toEqual([]);
+    await act(async () => sends[1]!.click());
+    expect(sent).toEqual(['C']);
+    expect(container!.querySelectorAll('[aria-label="Send"]')).toHaveLength(4);
+    for (const name of ['B', 'D', 'E', 'F']) expect(container!.textContent).toContain(name);
+  });
+
+  it('labels an active-turn row Steer only when native steering is available', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const steered: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: true,
+      sendWhileIdle: false,
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const actions = [
+      ...view.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Steer the active response with this message"]'
+      ),
+    ];
+    expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
+    await act(async () => actions[1]!.click());
+    expect(steered).toEqual(['cid-1']);
+  });
+
+  it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const steered: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: false,
+      sendWhileIdle: false,
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const fallback = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect([...fallback].map((button) => button.textContent)).toEqual(['Interrupt & send']);
+    const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(
+      first!.querySelector('[aria-label="Interrupt the active response and send this message"]')
+    ).toBeTruthy();
+    expect(later!.querySelector('[aria-label*="Steer"]')).toBeNull();
+    expect(later!.querySelector('[aria-label*="Interrupt"]')).toBeNull();
+    await act(async () => fallback[0]!.click());
+    expect(steered).toEqual(['cid-0']);
+  });
+
+  it('hides later-row steering and labels fallback when !isSessionActive gates native steering off', async () => {
+    const isSessionActive = false;
+    const nativeSteerAvailable = true;
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: isSessionActive && nativeSteerAvailable,
+      sendWhileIdle: false,
+    });
+    expect(
+      view.querySelector('[aria-label="Interrupt the active response and send this message"]')
+        ?.textContent
+    ).toBe('Interrupt & send');
+    const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(
+      first!.querySelector('[aria-label="Steer the active response with this message"]')
+    ).toBeNull();
+    expect(later!.querySelector('[aria-label*="Steer"]')).toBeNull();
+  });
+
+  it('uses the interrupt-and-send label inside the touch More menu when steering falls back', async () => {
+    await act(async () => {
+      root?.render(
+        createElement(
+          ForceMobileLayoutProvider,
+          { force: true },
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [makeItem()],
+            showSteerAction: true,
+            nativeSteerAvailable: false,
+            sendWhileIdle: false,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+            roomy: true,
+          })
+        )
+      );
+    });
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[aria-label="More"]')!.click();
+    });
+    const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
+      item.textContent?.includes('Interrupt & send')
+    );
+    expect(action).toBeTruthy();
+    expect(
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((item) =>
+        item.textContent?.includes('Steer')
+      )
+    ).toBe(false);
+  });
+
+  it('renders dedicated scheduled rows in a final section without queue affordances', async () => {
+    const opened: string[] = [];
+    const cancelledRows: string[] = [];
     const items = [makeItem()];
     await act(async () => {
       root?.render(
         createElement(MessageQueueDisplay, {
           sessionId: 'session-test' as SessionId,
           items,
+          scheduledItems: [
+            {
+              scheduleId: 'later',
+              content: 'Later scheduled message',
+              at: 30,
+              timeZone: 'UTC',
+              state: 'pending',
+            },
+            {
+              scheduleId: 'earlier',
+              content: 'Earlier scheduled message',
+              at: 10,
+              timeZone: 'UTC',
+              state: 'failed',
+            },
+          ],
+          onOpenScheduled: (item) => opened.push(item.scheduleId),
+          onCancelScheduled: (item) => cancelledRows.push(item.scheduleId),
+          onRemove: () => {},
+          onReorder: () => {},
+          onEditStart: () => {},
+          onSteer: () => {},
+        })
+      );
+    });
+    expect(container!.textContent).toContain('Scheduled');
+    const scheduledRows = [...container!.querySelectorAll<HTMLElement>('[data-scheduled-row]')];
+    expect(scheduledRows.map((row) => row.title)).toEqual([
+      'Earlier scheduled message',
+      'Later scheduled message',
+    ]);
+    // Failure is marked on the time itself, never as a separate status column.
+    expect(container!.textContent).not.toContain('Not sent');
+    expect(container!.textContent).not.toContain('Pending');
+    const timeButton = (row: HTMLElement) =>
+      row.querySelector<HTMLButtonElement>('button[aria-label*="Edit scheduled time"]')!;
+    expect(timeButton(scheduledRows[0]!).getAttribute('aria-label')).toContain('Not sent');
+    expect(timeButton(scheduledRows[1]!).getAttribute('aria-label')).not.toContain('Not sent');
+    for (const row of scheduledRows) {
+      expect(row.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+      expect(row.querySelector('[aria-label*="Steer"]')).toBeNull();
+      expect(timeButton(row)).not.toBeNull();
+    }
+    await act(async () =>
+      scheduledRows[0]!.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')!.click()
+    );
+    await act(async () =>
+      scheduledRows[1]!
+        .querySelector<HTMLButtonElement>('button[aria-label="Cancel scheduled message"]')!
+        .click()
+    );
+    expect(opened).toEqual(['earlier']);
+    expect(cancelledRows).toEqual(['later']);
+  });
+
+  it('routes the scheduled time to the time editor rather than details', async () => {
+    const edited: string[] = [];
+    const opened: string[] = [];
+    await act(async () => {
+      root?.render(
+        createElement(MessageQueueDisplay, {
+          sessionId: 'session-test' as SessionId,
+          items: [],
+          scheduledItems: [
+            {
+              scheduleId: 'scheduled-only',
+              content: 'Send the weekly summary',
+              at: Date.parse('2026-10-27T09:00:00Z'),
+              timeZone: 'UTC',
+              state: 'pending',
+            },
+          ],
+          onOpenScheduled: (item) => opened.push(item.scheduleId),
+          onEditScheduledTime: (item) => edited.push(item.scheduleId),
+          onRemove: () => {},
+          onReorder: () => {},
+          onEditStart: () => {},
+          onSteer: () => {},
+        })
+      );
+    });
+    const row = container!.querySelector<HTMLElement>('[data-scheduled-row]')!;
+    const time = row.querySelector<HTMLButtonElement>('button[aria-label*="Edit scheduled time"]')!;
+    expect(time.textContent).toContain('9:00');
+    await act(async () => time.click());
+    expect(edited).toEqual(['scheduled-only']);
+    expect(opened).toEqual([]);
+  });
+
+  const renderQueue = async (props: Partial<Parameters<typeof MessageQueueDisplay>[0]> = {}) => {
+    await act(async () => {
+      root?.render(
+        createElement(MessageQueueDisplay, {
+          sessionId: 'session-test' as SessionId,
+          items: [makeItem()],
           onRemove: () => undefined,
           onReorder: () => undefined,
-          onEditStart: () => undefined,
-          onEditCancel: (item: MessageQueueItem) => {
-            cancelled.push(item.$cid);
-          },
-          onEditSave: (item: MessageQueueItem, task: string) => {
-            saved.push({ cid: item.$cid, task });
-            if (options?.failSaveOnce && saved.length === 1)
-              return Promise.reject(new Error('Synthetic save failure'));
-            if (!options?.holdSave) return undefined;
-            return new Promise<void>((resolve) => {
-              releaseSave = resolve;
-            });
+          onEditStart: (item: MessageQueueItem) => {
+            started.push(item.$cid);
           },
           onSteer: () => undefined,
+          showSteerAction: true,
+          ...props,
         })
       );
     });
     return container as HTMLDivElement;
   };
 
-  const startEditing = async (view: HTMLDivElement): Promise<HTMLTextAreaElement> => {
-    const editButton = view.querySelector<HTMLButtonElement>('[aria-label="Edit queued message"]');
-    expect(editButton).toBeTruthy();
-    await act(async () => {
-      editButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    const textarea = view.querySelector('textarea');
-    expect(textarea).toBeTruthy();
-    return textarea as HTMLTextAreaElement;
-  };
-
-  const pressEnter = async (
-    textarea: HTMLTextAreaElement,
-    init: KeyboardEventInit = {}
-  ): Promise<KeyboardEvent> => {
-    const event = new KeyboardEvent('keydown', {
-      key: 'Enter',
-      bubbles: true,
-      cancelable: true,
-      ...init,
-    });
-    await act(async () => {
-      textarea.dispatchEvent(event);
-    });
-    return event;
-  };
-
-  it('folds and reopens without committing or losing an editing draft', async () => {
+  it('starts a composer edit from the row without opening an inline editor', async () => {
     const view = await renderQueue();
-    const textarea = await startEditing(view);
-    await act(async () => setTextareaValue(textarea, 'Keep this unfinished draft'));
-    const toggle = view.querySelector<HTMLButtonElement>('[data-message-queue-toggle]')!;
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-
-    // The focus transition is shared by pointer presses and keyboard navigation.
-    await act(async () => toggle.focus());
-    await act(async () => toggle.click());
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(view.querySelector('textarea')).toBe(textarea);
-    expect(textarea.value).toBe('Keep this unfinished draft');
-    expect(saved).toEqual([]);
-    expect(cancelled).toEqual([]);
-
-    await act(async () => toggle.click());
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(view.querySelector('textarea')).toBe(textarea);
-    await act(async () => textarea.focus());
-    await pressEnter(textarea);
-    expect(saved).toEqual([{ cid: 'cid-0', task: 'Keep this unfinished draft' }]);
-  });
-
-  it('saves the edit when Enter is pressed', async () => {
-    const view = await renderQueue();
-    const textarea = await startEditing(view);
-
     await act(async () => {
-      setTextareaValue(textarea, 'Rewrite the queue instead');
+      view.querySelector<HTMLButtonElement>('[aria-label="Edit queued message"]')!.click();
     });
-    const event = await pressEnter(textarea);
-
-    expect(event.defaultPrevented).toBe(true);
-    expect(saved).toEqual([{ cid: 'cid-0', task: 'Rewrite the queue instead' }]);
+    expect(started).toEqual(['cid-0']);
+    expect(view.querySelector('textarea')).toBeNull();
   });
 
-  it('focuses the editor when the editing flag arrives before the start write completes', async () => {
-    let finishStart!: () => void;
-    function QueueWithEarlyUpdate() {
-      const [items, setItems] = useState([makeItem()]);
-      return createElement(MessageQueueDisplay, {
-        sessionId: 'session-test' as SessionId,
-        items,
-        onRemove: () => undefined,
-        onReorder: () => undefined,
-        onSteer: () => undefined,
-        onEditCancel: () => undefined,
-        onEditSave: (item, task) => {
-          saved.push({ cid: item.$cid, task });
-          setItems((current) => current.map((entry) => ({ ...entry, isEditing: false, task })));
-        },
-        onEditStart: (item) => {
-          setItems([{ ...item, isEditing: true }]);
-          return new Promise<void>((resolve) => {
-            finishStart = resolve;
-          });
-        },
-      });
-    }
-    await act(async () => root?.render(createElement(QueueWithEarlyUpdate)));
-    const textarea = await startEditing(container!);
-    expect(textarea.disabled).toBe(true);
-    expect(document.activeElement).not.toBe(textarea);
-
-    await act(async () => finishStart());
-    expect(textarea.disabled).toBe(false);
-    expect(document.activeElement).toBe(textarea);
-    expect(textarea.selectionStart).toBe(ORIGINAL_TASK.length);
-    expect(textarea.selectionEnd).toBe(ORIGINAL_TASK.length);
-    await act(async () => setTextareaValue(textarea, 'Clarified queued instruction'));
-    await pressEnter(textarea);
-    expect(saved).toEqual([{ cid: 'cid-0', task: 'Clarified queued instruction' }]);
+  it('holds the edited row in place: dimmed, labelled, and without drag, steer or delete', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const focused: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      editingCid: 'cid-0',
+      onFocusEdit: (item) => focused.push(item.$cid),
+    });
+    const [held, other] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(held!.dataset.queueRowState).toBe('editing');
+    expect(held!.textContent).toContain(ORIGINAL_TASK);
+    expect(held!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+    expect(held!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
+    expect(held!.querySelector('[aria-label*="Steer"]')).toBeNull();
+    await act(async () => {
+      held!.querySelector<HTMLButtonElement>('[aria-label="Editing in the composer"]')!.click();
+    });
+    expect(focused).toEqual(['cid-0']);
+    // One edit at a time: the other row cannot start a second one.
+    const otherEdit = other!.querySelector<HTMLButtonElement>('[aria-label="Edit queued message"]');
+    expect(otherEdit!.disabled).toBe(true);
+    expect(other!.querySelector('[aria-label="Remove from queue"]')).toBeTruthy();
   });
 
-  for (const nextEditPending of [false, true]) {
-    it(`keeps the next editor when an earlier save settles (next pending=${nextEditPending})`, async () => {
-      let finishSave!: () => void;
-      let finishStart!: () => void;
-      function QueueWithOverlappingEdits() {
-        const [items, setItems] = useState([
-          makeItem(),
-          {
-            ...makeItem(),
-            $cid: 'cid-1',
-            userTurnId: 'turn-1',
-            task: 'Add regression tests',
-            acpSessionConfig: { ...makeItem().acpSessionConfig, prompt: 'Add regression tests' },
-          },
-        ]);
-        return createElement(MessageQueueDisplay, {
-          sessionId: 'session-test' as SessionId,
-          items,
-          onRemove: () => undefined,
-          onReorder: () => undefined,
-          onSteer: () => undefined,
-          onEditStart: (item) => {
-            setItems((current) =>
-              current.map((row) => (row.$cid === item.$cid ? { ...row, isEditing: true } : row))
-            );
-            if (nextEditPending && item.$cid === 'cid-1')
-              return new Promise<void>((resolve) => {
-                finishStart = resolve;
-              });
-            return undefined;
-          },
-          onEditCancel: (item) => {
-            setItems((current) =>
-              current.map((row) => (row.$cid === item.$cid ? { ...row, isEditing: false } : row))
-            );
-          },
-          onEditSave: (item, task) => {
-            saved.push({ cid: item.$cid, task });
-            setItems((current) =>
-              current.map((row) =>
-                row.$cid === item.$cid
-                  ? {
-                      ...row,
-                      isEditing: false,
-                      task,
-                      acpSessionConfig: { ...row.acpSessionConfig, prompt: task },
-                    }
-                  : row
-              )
-            );
-            if (item.$cid === 'cid-0')
-              return new Promise<void>((resolve) => {
-                finishSave = resolve;
-              });
-            return undefined;
-          },
-        });
-      }
-      await act(async () => root?.render(createElement(QueueWithOverlappingEdits)));
-      const first = await startEditing(container!);
-      await act(async () => setTextareaValue(first, 'Preserve queue ordering'));
-      await act(async () => first.blur());
-      const nextButton = container!.querySelector<HTMLButtonElement>(
-        'button[aria-label="Edit queued message"]'
+  it('fits the held state into the single touch action box', async () => {
+    const focused: string[] = [];
+    await act(async () => {
+      root?.render(
+        createElement(
+          ForceMobileLayoutProvider,
+          { force: true },
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [makeItem()],
+            editingCid: 'cid-0',
+            onFocusEdit: (item: MessageQueueItem) => focused.push(item.$cid),
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+            roomy: true,
+          })
+        )
       );
-      await act(async () => nextButton!.click());
-      let next = container!.querySelector('textarea')!;
-      expect(next.value).toBe(nextEditPending ? 'Preserve queue ordering' : 'Add regression tests');
-      if (!nextEditPending)
-        await act(async () => setTextareaValue(next, 'Cover ordering and cancellation'));
-      await act(async () => finishSave());
-      expect(container!.querySelector('textarea')).toBe(next);
-      expect(next.value).toBe(
-        nextEditPending ? 'Preserve queue ordering' : 'Cover ordering and cancellation'
+    });
+    const row = container!.querySelector<HTMLElement>('[data-message-queue-row]')!;
+    const held = row.querySelector<HTMLButtonElement>('[aria-label="Editing in the composer"]')!;
+    // The glyph takes the More box's place; no text label competes for the 40 px column.
+    expect(held.textContent).toBe('');
+    expect(row.querySelector('[aria-label="More"]')).toBeNull();
+    await act(async () => held.click());
+    expect(focused).toEqual(['cid-0']);
+  });
+
+  it('shows the full message and how it will run in the details', async () => {
+    const long = `${ORIGINAL_TASK} — and keep the cancellation tokens in the second pass.`;
+    const item = {
+      ...makeItem(),
+      userName: 'Ada',
+      task: long,
+      acpSessionConfig: { ...makeItem().acpSessionConfig!, prompt: long, modelId: 'opus' },
+    } as MessageQueueItem;
+    const view = await renderQueue({
+      items: [item],
+      describeRunConfig: () => ({
+        agentLabel: 'Claude Code',
+        modelLabel: 'Opus',
+        modeLabel: 'Plan',
+        reasoningLabel: 'High',
+      }),
+    });
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const details = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(details).toBeTruthy();
+    expect(details!.querySelector('[data-text-selectable]')!.textContent).toBe(long);
+    for (const text of ['Ada', 'Claude Code', 'Opus', 'Plan', 'High'])
+      expect(details!.textContent).toContain(text);
+    await act(async () => {
+      [...details!.querySelectorAll('button')]
+        .find((button) => button.textContent?.trim() === 'Edit')!
+        .click();
+    });
+    expect(started).toEqual(['cid-0']);
+
+    const ryugiItem = {
+      ...makeItem(),
+      $cid: 'cid-ryugi',
+      userName: 'Ada',
+      author: {
+        v: 1,
+        kind: 'external',
+        source: 'ryugi',
+        label: 'Ryugi',
+        artifact: 'document/spec',
+      },
+    } as unknown as MessageQueueItem;
+    const ryugiView = await renderQueue({ items: [ryugiItem] });
+    expect(ryugiView.textContent).toContain('[From Ryugi]');
+    await act(async () => {
+      ryugiView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const ryugiDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(ryugiDetails?.textContent).toContain('Ryugi · document/spec');
+    expect(ryugiDetails?.textContent).not.toContain('Ada');
+  });
+
+  it('marks a row that runs differently, and leaves the hint out on phones', async () => {
+    const describeRunConfig = () => ({ modelLabel: 'Opus', differenceTag: 'Opus · Plan' });
+    let view = await renderQueue({ describeRunConfig });
+    expect(view.querySelector('[data-queue-config-tag]')?.textContent).toBe('Opus · Plan');
+    await act(async () => {
+      root?.render(
+        createElement(
+          ForceMobileLayoutProvider,
+          { force: true },
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [makeItem()],
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+            describeRunConfig,
+            roomy: true,
+          })
+        )
       );
-      if (nextEditPending) {
-        await act(async () => finishStart());
-        next = container!.querySelector('textarea')!;
-        expect(next.value).toBe('Add regression tests');
-        await act(async () => setTextareaValue(next, 'Cover ordering and cancellation'));
-      }
-      expect(document.activeElement).toBe(next);
-      await pressEnter(next);
-      expect(container!.querySelector('textarea')).toBeNull();
-      expect(container!.textContent).toContain('Preserve queue ordering');
-      expect(container!.textContent).toContain('Cover ordering and cancellation');
-      expect(saved).toEqual([
-        { cid: 'cid-0', task: 'Preserve queue ordering' },
-        { cid: 'cid-1', task: 'Cover ordering and cancellation' },
-      ]);
     });
-  }
-
-  it('leaves Shift+Enter to the textarea as a newline', async () => {
-    const view = await renderQueue();
-    const textarea = await startEditing(view);
-
-    await act(async () => {
-      setTextareaValue(textarea, 'First line');
-    });
-    const event = await pressEnter(textarea, { shiftKey: true });
-
-    expect(event.defaultPrevented).toBe(false);
-    expect(saved).toEqual([]);
-    expect(view.querySelector('textarea')).toBeTruthy();
-  });
-
-  it('ignores the Enter that commits an IME candidate', async () => {
-    const view = await renderQueue();
-    const textarea = await startEditing(view);
-
-    await act(async () => {
-      setTextareaValue(textarea, '排队消息');
-    });
-    const event = await pressEnter(textarea, { isComposing: true });
-
-    expect(event.defaultPrevented).toBe(false);
-    expect(saved).toEqual([]);
-  });
-
-  it('saves once when the confirm button is clicked, even if a blur follows', async () => {
-    const view = await renderQueue({ holdSave: true });
-    const textarea = await startEditing(view);
-
-    await act(async () => {
-      setTextareaValue(textarea, 'Confirmed by button');
-    });
-
-    const confirmButton = view.querySelector<HTMLButtonElement>(
-      '[aria-label="Save changes (Enter)"]'
-    );
-    expect(confirmButton).toBeTruthy();
-    await act(async () => {
-      confirmButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-
-    // The pending write disables the textarea, which blurs it in a real browser.
-    await act(async () => {
-      textarea.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
-    });
-
-    expect(saved).toEqual([{ cid: 'cid-0', task: 'Confirmed by button' }]);
-    expect(cancelled).toEqual([]);
-  });
-
-  it('preserves a rejected draft and lets the user save it again', async () => {
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      const view = await renderQueue({ failSaveOnce: true });
-      const textarea = await startEditing(view);
-      await act(async () => setTextareaValue(textarea, 'Keep this clarification'));
-      await pressEnter(textarea);
-      expect(view.querySelector('textarea')).toBe(textarea);
-      expect(textarea.disabled).toBe(false);
-      expect(textarea.value).toBe('Keep this clarification');
-      expect(document.activeElement).toBe(textarea);
-      await pressEnter(textarea);
-      expect(view.querySelector('textarea')).toBeNull();
-      expect(saved.at(-1)).toEqual({ cid: 'cid-0', task: 'Keep this clarification' });
-    } finally {
-      consoleError.mockRestore();
-    }
-  });
-
-  it('reverts instead of writing when the text is unchanged', async () => {
-    const view = await renderQueue();
-    const textarea = await startEditing(view);
-
-    await pressEnter(textarea);
-
-    expect(saved).toEqual([]);
-    expect(cancelled).toEqual(['cid-0']);
+    view = container as HTMLDivElement;
+    expect(view.querySelector('[data-queue-config-tag]')).toBeNull();
   });
 });
 
@@ -439,8 +523,6 @@ describe('queued message images', () => {
             onRemove: () => undefined,
             onReorder: () => undefined,
             onEditStart: () => undefined,
-            onEditCancel: () => undefined,
-            onEditSave: () => undefined,
             onSteer: () => undefined,
           })
         )
@@ -461,6 +543,84 @@ describe('queued message images', () => {
     await act(async () => toggle.click());
     expect(container!.querySelectorAll('[data-pending-queue-row]').length).toBe(3);
     expect(container!.querySelector('[aria-label="Continue sending"]')).toBeTruthy();
+  });
+
+  it('shows why a queued send failed and gives visible feedback while it is retried', async () => {
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'workspace-test' as WorkspaceId);
+    const reason = "Lody on this computer couldn't prepare this attachment (request_timeout).";
+    let records = [
+      {
+        id: 'held',
+        error: reason,
+        sessionId: 'session-test',
+        workspaceId: 'workspace-test',
+        sequence: 1,
+        attachments: [],
+        delivery: { kind: 'queue' },
+        queue: { task: 'Remove these three metrics' },
+        entry: { id: 'held', role: 'user', items: [] },
+      } as unknown as PendingSessionSend,
+    ];
+    const listeners = new Set<() => void>();
+    const publish = (error: string | undefined) => {
+      records = records.map((send) => ({ ...send, error }));
+      listeners.forEach((listener) => listener());
+    };
+    let attempts = 0;
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-test',
+      pendingSends: {
+        getSnapshot: () => records,
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        // The cause persists: the retried attempt fails again at once.
+        retry: () => {
+          attempts += 1;
+          publish(undefined);
+          publish(reason);
+        },
+      },
+    } as unknown as WorkspaceRuntime);
+    vi.useFakeTimers();
+    try {
+      await act(async () =>
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [],
+              onRemove: () => undefined,
+              onReorder: () => undefined,
+              onEditStart: () => undefined,
+              onSteer: () => undefined,
+            })
+          )
+        )
+      );
+      const row = () => container!.querySelector<HTMLElement>('[data-pending-queue-row="held"]')!;
+      const retryButton = () =>
+        row().querySelector<HTMLButtonElement>('[aria-label="Continue sending"]');
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe(reason);
+
+      await act(async () => retryButton()!.click());
+      expect(attempts).toBe(1);
+      // The click is acknowledged even though the attempt already failed again.
+      expect(retryButton()).toBeNull();
+      expect(row().querySelector('[role="alert"]')).toBeNull();
+      expect(row().querySelector('[role="status"]')?.textContent).toBe('Sending');
+
+      await act(async () => vi.advanceTimersByTime(600));
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe(reason);
+      await act(async () => retryButton()!.click());
+      expect(attempts).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('opens the full-size image in the viewer without editing the row', async () => {
@@ -496,8 +656,6 @@ describe('queued message images', () => {
             onEditStart: (started: MessageQueueItem) => {
               editsStarted.push(started.$cid);
             },
-            onEditCancel: () => undefined,
-            onEditSave: () => undefined,
             onSteer: () => undefined,
           })
         )
@@ -514,5 +672,532 @@ describe('queued message images', () => {
     expect(images).toContain('blob:original/image-1');
     expect(editsStarted).toEqual([]);
     expect(container!.querySelector('textarea')).toBeNull();
+  });
+
+  it('keeps the scroll fade off the scroller and clamps a phone row to one line', async () => {
+    const long =
+      '暂时只写代码，不需要改任何的约定或者是 agent 的提示，后面还有很多不会发出去的说明。';
+    await act(async () => {
+      root?.render(
+        createElement(MessageQueueDisplay, {
+          sessionId: 'session-test' as SessionId,
+          items: [{ ...makeItem(), $cid: 'cid-long', task: long }],
+          onRemove: () => undefined,
+          onReorder: () => undefined,
+          onEditStart: () => undefined,
+          onSteer: () => undefined,
+          roomy: true,
+          footerPosition: 'inline',
+        })
+      );
+    });
+
+    const scroller = container!.querySelector<HTMLElement>('[data-message-queue-scroll-region]');
+    expect(scroller).toBeTruthy();
+    expect(scroller!.style.maxHeight).toBe('min(25vh, 240px)');
+    // Unset mask properties are '' in some jsdom builds and undefined in others.
+    expect(scroller!.style.getPropertyValue('mask-image')).toBe('');
+    expect(scroller!.style.getPropertyValue('-webkit-mask-image')).toBe('');
+    expect(scroller!.parentElement?.style.overflow).toBe('hidden');
+    expect(scroller!.parentElement?.style.maxHeight).toBe('min(25vh, 240px)');
+
+    // The row wrapper has the same text. The clamp lives on the preview itself.
+    const preview = [...container!.querySelectorAll('div')].find(
+      (node) => node.textContent === long && node.style.whiteSpace === 'nowrap'
+    );
+    expect(preview).toBeTruthy();
+    expect(preview?.style.display).not.toBe('-webkit-box');
+  });
+
+  it.each(['ios', 'android'] as const)(
+    'uses touch More actions and drops drag handles in Capacitor %s landscape even when desktop layout is active',
+    async (platform) => {
+      const win = window as Window & {
+        Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+      };
+      const previousCapacitor = win.Capacitor;
+      const reordered: Array<[string, string]> = [];
+      win.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+      };
+      try {
+        const first = { ...makeItem(), $cid: 'cid-1', task: 'First queued message' };
+        const second = { ...makeItem(), $cid: 'cid-2', task: 'Second queued message' };
+        await act(async () => {
+          root?.render(
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [first, second],
+              scheduledItems: [
+                {
+                  scheduleId: 'sched-1',
+                  content: 'Scheduled follow-up',
+                  at: 30,
+                  timeZone: 'UTC',
+                  state: 'pending',
+                },
+              ],
+              showSteerAction: true,
+              roomy: false,
+              footerPosition: 'below',
+              onOpenScheduled: () => undefined,
+              onEditScheduledTime: () => undefined,
+              onCancelScheduled: () => undefined,
+              onRemove: () => undefined,
+              onReorder: (activeCid, overCid) => {
+                reordered.push([activeCid, overCid]);
+              },
+              onEditStart: () => undefined,
+              onSteer: () => undefined,
+            })
+          );
+        });
+
+        // Every queued and scheduled row folds into a More trigger and omits desktop drag/inline controls.
+        const moreButtons = [
+          ...container!.querySelectorAll<HTMLButtonElement>('[aria-label="More"]'),
+        ];
+        expect(moreButtons).toHaveLength(3);
+        expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+        expect(container!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
+
+        // Previews stay single-line ellipsis in touch rows.
+        const preview = [...container!.querySelectorAll('div')].find(
+          (node) => node.textContent === second.task && node.style.whiteSpace === 'nowrap'
+        );
+        expect(preview).toBeTruthy();
+
+        // Opening the second row's More menu exposes Move to top so touch users can reorder without dragging.
+        await act(async () => {
+          moreButtons[1]!.click();
+        });
+        const moveToTop = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+          (item) => item.textContent?.includes('Move to top')
+        );
+        expect(moveToTop).toBeTruthy();
+        await act(async () => {
+          moveToTop!.click();
+        });
+        expect(reordered).toEqual([['cid-2', 'cid-1']]);
+      } finally {
+        if (previousCapacitor === undefined) {
+          delete win.Capacitor;
+        } else {
+          win.Capacitor = previousCapacitor;
+        }
+      }
+    }
+  );
+
+  it('uses touch More actions on coarse-pointer wide viewports without relying on roomy', async () => {
+    const previousMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const first = { ...makeItem(), $cid: 'cid-1', task: 'First item' };
+      const second = { ...makeItem(), $cid: 'cid-2', task: 'Second item' };
+      await act(async () => {
+        root?.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [first, second],
+            showSteerAction: true,
+            roomy: false,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+
+      expect(container!.querySelectorAll('[aria-label="More"]')).toHaveLength(2);
+      expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
+      expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
+    } finally {
+      window.matchMedia = previousMatchMedia;
+    }
+  });
+});
+
+describe('composer edit of a queued message', () => {
+  type Harness = ReturnType<typeof useQueuedMessageComposerEdit>;
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+  let current: Harness | undefined;
+  let writes: Array<{ cid: string; next: MessageQueueItem }>;
+  let saves: Array<{ cid: string; patch: Record<string, unknown> }>;
+  let finished: string[];
+  let begun: Array<{ text: string; extra?: unknown }>;
+  let now: number;
+
+  const composer = {
+    beginQueueEdit: (text: string, _mentions?: unknown, extra?: unknown) => {
+      begun.push({ text, extra });
+    },
+    finishQueueEdit: (mode: 'restore' | 'keep') => {
+      finished.push(mode);
+    },
+  };
+
+  function Probe(props: { items: MessageQueueItem[]; visible: boolean }) {
+    current = useQueuedMessageComposerEdit({
+      sessionId: 'session-edit' as SessionId,
+      items: props.items,
+      ready: true,
+      visible: props.visible,
+      composerRef: { current: composer },
+      updateMessageQueueItem: async (cid, updater) => {
+        const item = props.items.find((row) => row.$cid === cid);
+        if (item) writes.push({ cid, next: updater(item) });
+      },
+      saveMessageQueueEdit: async (cid, patch) => {
+        saves.push({ cid, patch: patch as Record<string, unknown> });
+      },
+      editor: { userId: 'editor', userName: 'Editor' },
+      finishDraftWithoutComposer: () => {},
+    });
+    return null;
+  }
+
+  const render = async (items: MessageQueueItem[], visible = true) => {
+    await act(async () => {
+      root?.render(createElement(Provider, { store }, createElement(Probe, { items, visible })));
+    });
+  };
+  let store: ReturnType<typeof createStore>;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    store = createStore();
+    writes = [];
+    saves = [];
+    finished = [];
+    begun = [];
+    now = Date.parse('2026-11-27T10:00:00Z');
+    vi.useFakeTimers({ now, toFake: ['setInterval', 'clearInterval', 'Date'] });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    container?.remove();
+    vi.useRealTimers();
+  });
+
+  const locked = (item: MessageQueueItem) =>
+    ({ ...item, isEditing: true, editingStartedAt: Date.now() }) as MessageQueueItem;
+
+  it('writes only the lock on start, and renews it only while the editor is visible', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.next).toMatchObject({ isEditing: true, task: ORIGINAL_TASK });
+    expect(writes[0]!.next.acpSessionConfig).toEqual(item.acpSessionConfig);
+    await render([locked(item)]);
+    writes = [];
+
+    await act(async () => vi.advanceTimersByTime(QUEUED_EDIT_RENEW_INTERVAL_MS));
+    expect(writes.map((write) => write.next.isEditing)).toEqual([true]);
+
+    // Hidden (left the Session, minimized): renewal stops and the lease lapses.
+    await render([locked(item)], false);
+    writes = [];
+    await act(async () => vi.advanceTimersByTime(QUEUED_EDIT_RENEW_INTERVAL_MS * 6));
+    expect(writes).toEqual([]);
+  });
+
+  it('treats an untouched save as a cancel and keeps the author', async () => {
+    const externalAuthor = { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' } as const;
+    const item = { ...makeItem(), author: externalAuthor } as unknown as MessageQueueItem;
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    let accepted = false;
+    await act(async () => {
+      accepted = await current!.save({
+        composerBlocks: [
+          {
+            type: 'text',
+            text: ORIGINAL_TASK,
+            spans: [{ start: 0, end: 8, kind: 'file', label: '@Refactor', target: 'Refactor' }],
+          },
+        ],
+        attachments: [],
+        runConfig: queuedRunConfigOf(item),
+        buildConfig: () => {
+          throw new Error('unchanged edits keep the frozen config');
+        },
+      });
+    });
+    expect(accepted).toBe(true);
+    expect(saves).toEqual([]);
+    expect(writes.at(-1)!.next).toMatchObject({
+      isEditing: false,
+      userId: 'user-1',
+      author: externalAuthor,
+    });
+    expect(current!.edit).toBeUndefined();
+  });
+
+  it('saves a real change under the editor and keeps the frozen Role revision', async () => {
+    const item = {
+      ...makeItem(),
+      author: { v: 1, kind: 'external', source: 'ryugi', label: 'Ryugi' },
+      acpSessionConfig: {
+        ...makeItem().acpSessionConfig!,
+        agentRoleId: 'role-reviewer',
+        agentRoleRevision: 3,
+      },
+    } as unknown as MessageQueueItem;
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    await act(async () => {
+      await current!.save({
+        composerBlocks: [{ type: 'text', text: 'Refactor the queue, keep the order' }],
+        attachments: [],
+        runConfig: queuedRunConfigOf(item),
+        buildConfig: () => {
+          throw new Error('an unchanged run config keeps its frozen fields');
+        },
+      });
+    });
+    expect(saves).toHaveLength(1);
+    expect('author' in saves[0]!.patch).toBe(true);
+    expect(saves[0]!.patch.author).toBeUndefined();
+    expect(saves[0]!.patch).toMatchObject({
+      task: 'Refactor the queue, keep the order',
+      userId: 'editor',
+      userName: 'Editor',
+      isEditing: false,
+      acpSessionConfig: {
+        prompt: 'Refactor the queue, keep the order',
+        agentRoleId: 'role-reviewer',
+        agentRoleRevision: 3,
+      },
+    });
+  });
+
+  it('rebuilds the config when the edit picks another model', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    await act(async () => {
+      await current!.save({
+        composerBlocks: [{ type: 'text', text: ORIGINAL_TASK }],
+        attachments: [],
+        runConfig: { ...queuedRunConfigOf(item), modelId: 'opus' },
+        buildConfig: (inputBlocks) => ({
+          prompt: ORIGINAL_TASK,
+          inputBlocks,
+          cliType: 'claude-code',
+          agentType: 'claude-code',
+          modelId: 'opus',
+        }),
+      });
+    });
+    expect(saves[0]!.patch).toMatchObject({
+      userId: 'editor',
+      acpSessionConfig: { modelId: 'opus' },
+    });
+  });
+
+  it('keeps the edit as a draft when its row ran or was removed meanwhile', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    await render([]);
+    expect(finished).toEqual(['keep']);
+    expect(current!.edit).toBeUndefined();
+  });
+
+  it('offers Edit on a failed pending queue row and invokes onEditPendingSend', async () => {
+    const store = createStore();
+    const failedSend = {
+      id: 'failed-queued-turn',
+      sessionId: 'session-test' as SessionId,
+      workspaceId: 'workspace-test' as WorkspaceId,
+      sequence: 1,
+      error: 'Image upload failed',
+      delivery: { kind: 'queue' as const },
+      queue: { task: 'Check this image' },
+      attachments: [
+        {
+          id: 'img-1',
+          kind: 'image' as const,
+          source: new Blob(['img']),
+          name: 'shot.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: 'Image upload failed',
+          progress: 0,
+        },
+      ],
+      entry: {
+        id: 'failed-queued-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-10-01T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        finished: true,
+        items: [{ type: 'text', text: 'Check this image' }],
+        fileDiff: [],
+      },
+    };
+    const snapshot = [failedSend];
+    const pendingSends = {
+      getSnapshot: () => snapshot,
+      subscribe: () => () => {},
+      retry: () => {},
+      cancel: async () => {},
+    };
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-test',
+      pendingSends,
+    } as never);
+    const edited: string[] = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const hostRoot = createRoot(host);
+    try {
+      await act(async () => {
+        hostRoot.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [],
+              onRemove: () => undefined,
+              onReorder: () => undefined,
+              onEditStart: () => undefined,
+              onEditPendingSend: (record) => {
+                edited.push(record.id);
+              },
+              onSteer: () => undefined,
+            })
+          )
+        );
+      });
+      const row = host.querySelector<HTMLElement>('[data-pending-queue-row="failed-queued-turn"]')!;
+      const editButton = row.querySelector<HTMLButtonElement>('[aria-label="Edit"]');
+      expect(editButton).not.toBeNull();
+      await act(async () => {
+        editButton!.click();
+      });
+      expect(edited).toEqual(['failed-queued-turn']);
+    } finally {
+      await act(async () => hostRoot.unmount());
+      host.remove();
+    }
+  });
+
+  it('resumes a failed held queue edit with its kept blocks and failed draft attachments', async () => {
+    const item = {
+      ...makeItem(),
+      acpSessionConfig: {
+        ...makeItem().acpSessionConfig!,
+        inputBlocks: [
+          {
+            type: 'image',
+            imageId: 'kept-img-1',
+            mimeType: 'image/png',
+            sizeBytes: 120,
+            fileName: 'kept.png',
+          },
+          { type: 'text', text: ORIGINAL_TASK },
+        ],
+      },
+    } as unknown as MessageQueueItem;
+    const failedPendingEdit = {
+      id: 'failed-edit-turn',
+      sessionId: 'session-test' as SessionId,
+      workspaceId: 'workspace-test' as WorkspaceId,
+      sequence: 1,
+      error: 'Upload failed',
+      delivery: { kind: 'queue' as const },
+      queue: { task: 'Updated text with new image' },
+      queueReplace: { cid: item.$cid },
+      attachments: [
+        {
+          id: 'added-img-1',
+          kind: 'image' as const,
+          source: new Blob(['new-img']),
+          name: 'added.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: 'Upload failed',
+          progress: 0,
+        },
+      ],
+      entry: {
+        id: 'failed-edit-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-10-01T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        finished: true,
+        items: [{ type: 'text', text: 'Updated text with new image' }],
+        inputConfig: {
+          prompt: 'Updated text with new image',
+          inputBlocks: [
+            {
+              type: 'image',
+              imageId: 'kept-img-1',
+              mimeType: 'image/png',
+              sizeBytes: 120,
+              fileName: 'kept.png',
+            },
+            { type: 'text', text: 'Updated text with new image' },
+          ],
+        },
+        fileDiff: [],
+      },
+    };
+    await render([locked(item)]);
+    await act(async () => {
+      await current!.resumeFailedSave(item, failedPendingEdit as never);
+    });
+    expect(current!.edit).toMatchObject({
+      cid: item.$cid,
+      text: 'Updated text with new image',
+      keptBlocks: [
+        {
+          type: 'image',
+          imageId: 'kept-img-1',
+          fileName: 'kept.png',
+        },
+      ],
+    });
+    expect(begun).toHaveLength(1);
+    expect(begun[0]!.text).toBe('Updated text with new image');
+    expect(begun[0]!.extra).toMatchObject({
+      images: [
+        expect.objectContaining({
+          localId: 'added-img-1',
+          source: 'restored',
+          status: 'failed',
+          error: 'Upload failed',
+        }),
+      ],
+    });
   });
 });

@@ -23,6 +23,10 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  buildAttachmentMentionRewrites,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { buildPastedTextRewrites, type PastedTextDraft } from '@/lib/pasted-text-draft';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 
@@ -45,9 +49,8 @@ import type { Mention as MentionRange } from '@/ui/mention/index';
  * expand-sessions, each re-reading a string the previous one had already
  * resized. Now nothing depends on who runs first.
  *
- * Composed in one place on purpose: there are exactly two send paths (chat
- * landing and the session composer), and before this hook each of them wired
- * every expandable type by hand, so adding one meant editing both.
+ * Shared by chat landing, the session composer, and scheduled task authoring,
+ * so each surface uses the same transformations when it freezes agent-facing text.
  */
 export type MentionPromptExpansionInput = {
   source: MentionProjectSource | undefined;
@@ -62,6 +65,7 @@ export type MentionPromptExpansionArgs = {
   /** Every committed range, from `CombinedMentionTextarea.onMentionRangesChange`. */
   mentions?: readonly MentionRange[];
   pastedTextDrafts?: readonly PastedTextDraft[];
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
 };
 
 export type ExpandedMentionPrompt = {
@@ -86,14 +90,20 @@ const REWRITTEN_SPAN_KINDS = [
   'session',
   'agent_role',
   'pasted_text',
+  'message_quote',
+  'attachment',
 ] satisfies MessageTextSpanKind[];
 
 /** Kinds whose composer text is already what the agent should read. */
-const VERBATIM_SPAN_KINDS: ReadonlySet<string> = new Set(
-  MESSAGE_TEXT_SPAN_KINDS.filter(
-    (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
-  )
-);
+let verbatimSpanKinds: ReadonlySet<string> | undefined;
+const getVerbatimSpanKinds = (): ReadonlySet<string> => {
+  verbatimSpanKinds ??= new Set(
+    MESSAGE_TEXT_SPAN_KINDS.filter(
+      (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
+    )
+  );
+  return verbatimSpanKinds;
+};
 
 /**
  * Identity rewrites for the mentions that need no text change. They contribute
@@ -107,7 +117,7 @@ export function buildVerbatimMentionRewrites(
   const rewrites: TextRewrite[] = [];
   for (const mention of mentions) {
     const kind = mention.kind;
-    if (!kind || !VERBATIM_SPAN_KINDS.has(kind)) continue;
+    if (!kind || !getVerbatimSpanKinds().has(kind)) continue;
     const label = text.slice(mention.start, mention.end);
     if (!label) continue;
     rewrites.push({
@@ -130,6 +140,7 @@ export function buildMentionPromptRewrites({
   text,
   mentions = [],
   pastedTextDrafts = [],
+  attachmentItems = [],
   skillRewrites,
   sessionItems,
   agentRoleItems,
@@ -141,7 +152,8 @@ export function buildMentionPromptRewrites({
   agentRoleItems: readonly AgentRoleMentionItem[];
 }): TextRewrite[] {
   return [
-    ...buildPastedTextRewrites(pastedTextDrafts),
+    ...buildPastedTextRewrites(pastedTextDrafts, text),
+    ...buildAttachmentMentionRewrites(text, mentions, attachmentItems),
     ...skillRewrites(text),
     ...buildSessionMentionRewrites(text, mentions, { items: sessionItems, workspaceId }),
     ...buildAgentRoleMentionRewrites(text, mentions, agentRoleItems),
@@ -173,11 +185,17 @@ export function useMentionPromptExpansion({
   const sessionItems = useSessionMentionItems(currentSessionId);
 
   const getRewrites = React.useCallback(
-    ({ text, mentions = [], pastedTextDrafts = [] }: MentionPromptExpansionArgs) =>
+    ({
+      text,
+      mentions = [],
+      pastedTextDrafts = [],
+      attachmentItems = [],
+    }: MentionPromptExpansionArgs) =>
       buildMentionPromptRewrites({
         text,
         mentions,
         pastedTextDrafts,
+        attachmentItems,
         skillRewrites,
         sessionItems,
         agentRoleItems,

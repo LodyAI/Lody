@@ -14,6 +14,11 @@ Apply this to edit evidence as well as history, after terminal-output compaction
 
 ## Ownership is bound at enqueue time
 
+During run-config setup or without a target, `config_option_update` records passive option
+discovery only, and `current_mode_update` is ignored during setup; only
+`available_commands_update` patches out-of-turn. Buffered selections carry `configGeneration`
+so earlier batches never overwrite a newer confirmed patch.
+
 Negotiated Core subagent events retain root/run ownership through the shared
 history reducer. Enrich child tools per `(sessionId, runId, toolCallId)`; root
 permission mirrors must not duplicate child edit evidence. Child turn IDs never
@@ -67,6 +72,11 @@ goes silently empty (unit tests fabricate history and will not catch it).
 The former `_meta.claudeCode.toolName` carrier is read only by the centralized
 one-release compatibility path; new provider output must use the Core contract.
 
+Replay and content settlement use separate per-epoch facts. Stamp ACP content at
+enqueue; generated images count after a matched nonempty history write. Bound the existing image upload wait by the runtime deadline and shutdown signal before observing content; keep raw uploads owned, and write late images only to their captured turn. Image lifecycle events block
+replay but are not replies. Late/suppressed events cannot mark a new epoch; unknown
+state refuses replay and lets settlement fail open. Cases: [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-26-silent-turn-content-observation.md).
+
 ## Flush, evidence, and shutdown
 
 Permission requests must drain earlier buffered/in-flight ACP updates before
@@ -98,7 +108,7 @@ into Code Collab evidence. Evidence arriving for a finalized target is serialize
 through the same per-turn persistence chain as normal finalization; a failed attempt
 restores both captured evidence sets ahead of concurrently collected evidence and
 schedules bounded, evidence-only backoff retries that never replay the
-already-persisted ACP history update.
+already-persisted ACP history update. Budget/shutdown cancellation discards the captured gap-fill attempt instead of retrying against a successor's files.
 
 Shutdown order: cancel those timers, stop SessionManager producers while keeping
 workspace documents open, wait for already-started async evidence collectors, flush
@@ -120,3 +130,9 @@ first `await awaitTurnHistoryGate(sessionId)` — see
 `../../session/turn-history-gate.ts`. Add the same await to any NEW code path that
 appends or positions history entries during a turn; map-keyed status/meta writes stay
 ungated.
+
+Pre-open assistant-entry callbacks check their gate's abort signal before issuing a write.
+Finalization disposes its captured gate before persisting `finish-assistant`, so pending
+metadata reads cannot reopen finished history; an old finalization never disposes a successor gate.
+The original gate deadline and disposal release waiters even if preparation remains pending;
+cancellation does not prove that an already-issued write was undone.

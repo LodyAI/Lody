@@ -1,16 +1,47 @@
 import * as React from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { Button } from '@lody/ui/button';
+import { Quote, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
-import { cn } from '@/lib/utils';
+import {
+  parseInlineAttachmentSpanIndex,
+  readMessageQuote,
+  sanitizeMessageTextSpans,
+  type MessageTextSpan,
+  type SessionId,
+} from '@lody/shared';
+import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
+import { buildSessionLink } from '@lody/shared/session-link';
+import { cn } from '@lody/views/lib/cn';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { Dialog } from '@/ui/dialog';
+import { Drawer } from '@lody/ui/drawer';
+import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { useQuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
+import { useSessionLinkNavigator } from '@/components/ai-gui/session-link-context';
+import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
+import {
+  resolveAttachmentChipTrailingLabel,
+  truncateMiddleFileName,
+} from '@/components/mentions/mention-attachment-source';
 import {
   getMentionKindIcon,
   MENTION_CHIP_CLASS_NAME,
   MENTION_ICON_CLASS_NAME,
   MENTION_NEUTRAL_CHIP_CLASS_NAME,
 } from '@/components/mentions/mention-chips';
+
+export type MessageInlineAttachmentChipItem = {
+  kind: 'image' | 'file';
+  name: string;
+  sizeLabel?: string;
+  ordinal: number;
+  icon?: React.ReactNode;
+  onActivate?: () => void;
+};
 
 /**
  * Mention chips inside a sent message.
@@ -49,7 +80,6 @@ import {
  * `anywhere` still prefers the ordinary break points (after a `/` or a `-`), so
  * a path breaks on a segment boundary whenever one fits.
  */
-const CHIP_CLASS_NAME = '[overflow-wrap:anywhere]';
 
 /**
  * The label supplies the button's baseline, matching the surrounding prose.
@@ -57,6 +87,17 @@ const CHIP_CLASS_NAME = '[overflow-wrap:anywhere]';
  * Keep the short line-height so collapsed messages retain their line boxes.
  */
 const styles = stylex.create({
+  chip: { overflowWrap: 'anywhere' },
+  inlineIcon: {
+    marginRight: 'calc(var(--spacing) * 1)',
+    display: 'inline-block',
+    verticalAlign: 'middle',
+  },
+  mark: { fontSize: '1.05em', lineHeight: 1 },
+  toggle: { cursor: 'pointer', textDecorationLine: { default: null, ':hover': 'underline' } },
+  interactive: { cursor: 'pointer', textDecorationLine: { default: null, ':hover': 'underline' } },
+  label: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  head: { whiteSpace: 'nowrap' },
   pasteButton: {
     display: 'inline-flex',
     maxWidth: '100%',
@@ -65,9 +106,68 @@ const styles = stylex.create({
     gap: space[1],
     lineHeight: 1.15,
   },
+  quoteButton: {
+    paddingRight: space[1.5],
+  },
   pasteIcon: {
     display: 'inline-flex',
     alignSelf: 'center',
+  },
+  attachmentTrailing: {
+    marginLeft: 'calc(var(--spacing) * 1)',
+    fontSize: textScale.captionSize,
+    fontWeight: 400,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
+  snapshot: { whiteSpace: 'pre-wrap' },
+  fallbackTitle: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: textScale.headlineSize,
+    lineHeight: textScale.headlineLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  fallbackGlyph: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  fallbackCloseGlyph: {
+    width: '16px',
+    height: '16px',
+  },
+  fallbackHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+  },
+  fallbackQuoteBlock: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: space[3],
+    maxHeight: '60vh',
+    overflowY: 'auto',
+    paddingRight: space[1],
+  },
+  fallbackQuoteBar: {
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: colors.tertiaryLabel,
+  },
+  fallbackQuoteBody: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+  },
+  fallbackDrawerContent: {
+    padding: space[4],
+    gap: space[3],
   },
 });
 
@@ -78,7 +178,6 @@ const styles = stylex.create({
  * and width/height do not apply to a non-replaced inline box — left inline they
  * collapse to nothing.
  */
-const CHIP_INLINE_ICON_CLASS_NAME = 'mr-1 inline-block align-middle';
 
 /** Keep the icon's unbreakable prefix on Unicode grapheme boundaries. */
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -100,42 +199,84 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'graphem
  */
 const CHIP_UNBREAKABLE_HEAD_CHARS = 4;
 
+function formatChipDisplayLabel(kind: MessageTextSpan['kind'], label: string): string {
+  if (kind === 'attachment') {
+    return truncateMiddleFileName(label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1'));
+  }
+  if (kind !== 'pasted_text' && kind !== 'message_quote') return label;
+  return label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1');
+}
+
+/**
+ * Spans arrive unvalidated: a corrupt `target` is any string, while activation
+ * goes through `buildSessionLink`, which throws on a non-identifier. Resolve
+ * once here so a bad stored span renders an ordinary chip instead of a link
+ * affordance whose click throws.
+ */
+function navigableSessionId(target: string | undefined): SessionId | undefined {
+  if (!target) return undefined;
+  try {
+    buildSessionLink({ sessionId: target });
+  } catch {
+    return undefined;
+  }
+  return target as SessionId;
+}
+
 function MessageTextChip({
   span,
   label,
+  customIcon,
+  trailing,
   onToggle,
+  onActivate,
 }: {
   span: MessageTextSpan;
   /** Resolved by the parent so a chip costs no i18n subscription of its own. */
   label: string;
-  /** Only pasted text has an action: it expands in place. */
+  customIcon?: React.ReactNode;
+  trailing?: React.ReactNode;
+  /** Pasted text expands in place; quotes jump to origin or open a snapshot dialog. */
   onToggle?: () => void;
+  /** Session mentions navigate; inline attachments open their preview. */
+  onActivate?: () => void;
 }) {
   const isBoxed = Boolean(onToggle);
-  const className = cn(
-    !isBoxed && CHIP_CLASS_NAME,
-    span.kind === 'pasted_text' ? MENTION_NEUTRAL_CHIP_CLASS_NAME : MENTION_CHIP_CLASS_NAME,
-    // With no fill to darken, the hover affordance has to be typographic.
-    onToggle && 'cursor-pointer hover:underline'
+  const displayLabel = formatChipDisplayLabel(span.kind, label);
+  const chipProps = stylex.props(
+    !isBoxed && styles.chip,
+    onToggle && styles.toggle,
+    isBoxed && styles.pasteButton
   );
-  // A frozen mark (an Agent Role's emoji) stands in for the kind's icon, so the
-  // bubble shows the same thing the composer did.
-  const icon = span.mark ? (
+  const className = cn(
+    chipProps.className,
+    span.kind === 'pasted_text' ? MENTION_NEUTRAL_CHIP_CLASS_NAME : MENTION_CHIP_CLASS_NAME,
+    span.kind === 'message_quote' && 'text-markdown-link',
+    span.kind === 'message_quote' && stylex.props(styles.quoteButton).className,
+    (onToggle || onActivate) && stylex.props(styles.interactive).className
+  );
+  // A frozen mark (an Agent Role's emoji) or resolved attachment thumbnail stands
+  // in for the kind's icon, so the bubble shows the same thing the composer did.
+  const icon = customIcon ? (
+    <span aria-hidden="true" className={stylex.props(!isBoxed && styles.inlineIcon).className}>
+      {customIcon}
+    </span>
+  ) : span.mark ? (
     <span
       aria-hidden="true"
-      className={cn('text-[1.05em] leading-none', !isBoxed && CHIP_INLINE_ICON_CLASS_NAME)}
+      className={stylex.props(styles.mark, !isBoxed && styles.inlineIcon).className}
     >
       {span.mark}
     </span>
   ) : (
     getMentionKindIcon(span.kind, {
-      path: span.target,
-      className: cn(MENTION_ICON_CLASS_NAME, !isBoxed && CHIP_INLINE_ICON_CLASS_NAME),
+      path: span.kind === 'attachment' ? label : span.target,
+      className: cn(MENTION_ICON_CLASS_NAME, stylex.props(!isBoxed && styles.inlineIcon).className),
     })
   );
   // Split by grapheme rather than code point so a surrogate pair, combining
   // mark, variation selector, or ZWJ sequence cannot be cut in half.
-  const labelChars = Array.from(GRAPHEME_SEGMENTER.segment(label), ({ segment }) => segment);
+  const labelChars = Array.from(GRAPHEME_SEGMENTER.segment(displayLabel), ({ segment }) => segment);
   const head = labelChars.slice(0, CHIP_UNBREAKABLE_HEAD_CHARS).join('');
   const tail = labelChars.slice(CHIP_UNBREAKABLE_HEAD_CHARS).join('');
   // Truncation belongs to the boxed form alone: a wrapping label has nowhere to
@@ -144,29 +285,63 @@ function MessageTextChip({
   const content = isBoxed ? (
     <>
       <span {...stylex.props(styles.pasteIcon)}>{icon}</span>
-      <span className="truncate">{label}</span>
+      <span {...stylex.props(styles.label)}>{displayLabel}</span>
+      {trailing}
     </>
   ) : (
     <>
-      <span className="whitespace-nowrap">
+      <span {...stylex.props(styles.head)}>
         {icon}
         {head}
       </span>
       {tail}
+      {trailing}
     </>
   );
 
-  return onToggle ? (
-    <button
-      type="button"
-      {...stylex.props(styles.pasteButton)}
-      className={cn(stylex.props(styles.pasteButton).className, className)}
-      onClick={onToggle}
+  if (onToggle) {
+    return (
+      <button
+        type="button"
+        {...chipProps}
+        data-message-quote-chip={span.kind === 'message_quote' ? '' : undefined}
+        className={className}
+        onClick={onToggle}
+      >
+        {content}
+      </button>
+    );
+  }
+  // The chip is ordinary inline content, so the link form stays a span: a
+  // <button> is an atomic box that could not wrap the way the comments above
+  // require. role="link" + Enter keeps it keyboard-reachable instead.
+  if (onActivate) {
+    return (
+      <span
+        role="link"
+        tabIndex={0}
+        data-session-link={span.kind === 'session' ? span.target : undefined}
+        data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
+        className={className}
+        onClick={onActivate}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            onActivate();
+          }
+        }}
+      >
+        {content}
+      </span>
+    );
+  }
+  return (
+    <span
+      data-inline-attachment-index={span.kind === 'attachment' ? span.target : undefined}
+      className={className}
     >
       {content}
-    </button>
-  ) : (
-    <span className={className}>{content}</span>
+    </span>
   );
 }
 
@@ -181,13 +356,72 @@ function MessageTextChip({
 export function MessageTextWithChips({
   text,
   spans,
+  inlineAttachments,
+  inlineAttachmentChipDetail = 'smart',
+  messageId,
 }: {
   text: string;
   spans: readonly MessageTextSpan[] | undefined;
+  inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
+  inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
+  messageId?: string;
 }) {
   const { t } = useTranslation();
+  const isMobile = useIsMobile();
+  // Session mention chips navigate through the same deep-link dispatch as
+  // Markdown session links; absent the provider (share pages, settings,
+  // read-only views) they keep their ordinary chip presentation.
+  const navigateSession = useSessionLinkNavigator();
+  const navigateQuoteSource = useQuoteSourceNavigator();
+  const readonly = React.useContext(SessionReadonlyContext);
   const resolved = React.useMemo(() => sanitizeMessageTextSpans(text, spans), [spans, text]);
   const [expanded, setExpanded] = React.useState<ReadonlySet<number>>(() => new Set());
+  const attachmentCandidateSummary = React.useMemo(
+    () =>
+      inlineAttachments?.map((item, idx) => ({
+        id: String(idx),
+        kind: item.kind,
+        name: item.name,
+        sizeLabel: item.sizeLabel,
+        ordinal: item.ordinal,
+        attachmentIndex: idx,
+      })),
+    [inlineAttachments]
+  );
+  const [fallbackQuote, setFallbackQuote] = React.useState<string | null>(null);
+  const quoteActivateTokenRef = React.useRef(0);
+  React.useEffect(
+    () => () => {
+      quoteActivateTokenRef.current += 1;
+    },
+    []
+  );
+
+  const handleQuoteActivate = React.useCallback(
+    (snapshot: string) => {
+      const token = ++quoteActivateTokenRef.current;
+      if (!navigateQuoteSource) {
+        setFallbackQuote(snapshot);
+        return;
+      }
+      const result = navigateQuoteSource({ snapshot, fromMessageId: messageId });
+      if (result === false) {
+        setFallbackQuote(snapshot);
+        return;
+      }
+      if (result && typeof result === 'object' && 'then' in result) {
+        void result.then(
+          (found) => {
+            if (quoteActivateTokenRef.current === token && !found) setFallbackQuote(snapshot);
+          },
+          () => {
+            if (quoteActivateTokenRef.current === token) setFallbackQuote(snapshot);
+          }
+        );
+      }
+    },
+    [messageId, navigateQuoteSource]
+  );
 
   if (!resolved) return <>{text}</>;
 
@@ -201,30 +435,72 @@ export function MessageTextWithChips({
       );
     }
 
-    const isExpanded = span.kind === 'pasted_text' && expanded.has(span.start);
+    const isQuote = span.kind === 'message_quote';
+    const isPasted = span.kind === 'pasted_text';
+    const isExpanded = isPasted && expanded.has(span.start);
     const start = span.start;
+    const quoteSnapshot = isQuote
+      ? readMessageQuote(text.slice(span.start, span.end), span.quoteVersion)
+      : undefined;
+    const sessionId =
+      !readonly && navigateSession && span.kind === 'session'
+        ? navigableSessionId(span.target)
+        : undefined;
+    const attachmentIdx =
+      span.kind === 'attachment' ? parseInlineAttachmentSpanIndex(span.target) : null;
+    const attachmentItem =
+      attachmentIdx !== null && inlineAttachments ? inlineAttachments[attachmentIdx] : undefined;
+    const attachmentSummaryItem =
+      attachmentIdx !== null && attachmentCandidateSummary
+        ? attachmentCandidateSummary[attachmentIdx]
+        : undefined;
+    const attachmentTrailingText =
+      span.kind === 'attachment' && attachmentSummaryItem && attachmentCandidateSummary
+        ? resolveAttachmentChipTrailingLabel(
+            attachmentSummaryItem,
+            attachmentCandidateSummary,
+            inlineAttachmentChipDetail
+          )
+        : undefined;
     nodes.push(
       <React.Fragment key={`s-${start}`}>
         <MessageTextChip
           span={span}
+          customIcon={attachmentItem?.icon}
+          trailing={
+            attachmentTrailingText ? (
+              <span {...stylex.props(styles.attachmentTrailing)}>{attachmentTrailingText}</span>
+            ) : undefined
+          }
+          onActivate={
+            sessionId && navigateSession
+              ? () => navigateSession({ sessionId })
+              : !readonly && attachmentItem?.onActivate
+                ? attachmentItem.onActivate
+                : undefined
+          }
           label={
             isExpanded
               ? t('sessions.messageChip.collapsePastedText', 'Collapse pasted text')
-              : span.label
+              : (attachmentItem?.name ?? span.label)
           }
           onToggle={
-            span.kind === 'pasted_text'
-              ? () =>
-                  setExpanded((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(start)) next.delete(start);
-                    else next.add(start);
-                    return next;
-                  })
-              : undefined
+            isQuote && quoteSnapshot !== undefined
+              ? () => handleQuoteActivate(quoteSnapshot)
+              : isPasted
+                ? () =>
+                    setExpanded((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(start)) next.delete(start);
+                      else next.add(start);
+                      return next;
+                    })
+                : undefined
           }
         />
-        {isExpanded ? text.slice(span.start, span.end) : null}
+        {isExpanded ? (
+          <span {...stylex.props(styles.snapshot)}>{text.slice(span.start, span.end)}</span>
+        ) : null}
       </React.Fragment>
     );
 
@@ -235,5 +511,78 @@ export function MessageTextWithChips({
     nodes.push(<React.Fragment key="t-end">{text.slice(copiedTo)}</React.Fragment>);
   }
 
-  return <>{nodes}</>;
+  const quoteTitle = t('composer.messageQuoteTitle', 'Quoted message');
+  const closeLabel = t('common.close', 'Close');
+  const fallbackBody =
+    fallbackQuote !== null ? (
+      <div
+        data-quote-fallback-snapshot=""
+        className={cn('input-scrollbar', stylex.props(styles.fallbackQuoteBlock).className)}
+      >
+        <div aria-hidden="true" {...stylex.props(styles.fallbackQuoteBar)} />
+        <div {...stylex.props(styles.fallbackQuoteBody)}>
+          <MarkdownRenderer text={fallbackQuote} size="default" isStreaming={false} flush />
+        </div>
+      </div>
+    ) : null;
+
+  return (
+    <>
+      {nodes}
+      {fallbackQuote !== null ? (
+        isMobile ? (
+          <Drawer.Root
+            side="bottom"
+            open
+            onOpenChange={(open) => {
+              if (!open) setFallbackQuote(null);
+            }}
+          >
+            <Drawer.Content side="bottom" closeButton={false} xstyle={styles.fallbackDrawerContent}>
+              <div {...stylex.props(styles.fallbackHeader)}>
+                <Drawer.Title className={stylex.props(styles.fallbackTitle).className}>
+                  <Quote {...stylex.props(styles.fallbackGlyph)} aria-hidden="true" />
+                  {quoteTitle}
+                </Drawer.Title>
+                <Drawer.Close
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="small"
+                      icon
+                      aria-label={closeLabel}
+                    />
+                  }
+                >
+                  <X {...stylex.props(styles.fallbackCloseGlyph)} />
+                </Drawer.Close>
+              </div>
+              {fallbackBody}
+            </Drawer.Content>
+          </Drawer.Root>
+        ) : (
+          <Dialog.Root
+            open
+            onOpenChange={(open) => {
+              if (!open) setFallbackQuote(null);
+            }}
+          >
+            <Dialog.Content closeButton={false} width="40rem">
+              <div {...stylex.props(styles.fallbackHeader)}>
+                <Dialog.Title className={stylex.props(styles.fallbackTitle).className}>
+                  <Quote {...stylex.props(styles.fallbackGlyph)} aria-hidden="true" />
+                  {quoteTitle}
+                </Dialog.Title>
+                <Dialog.Close aria-label={closeLabel}>
+                  <X {...stylex.props(styles.fallbackCloseGlyph)} />
+                </Dialog.Close>
+              </div>
+              {fallbackBody}
+            </Dialog.Content>
+          </Dialog.Root>
+        )
+      ) : null}
+    </>
+  );
 }

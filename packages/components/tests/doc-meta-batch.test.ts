@@ -1,141 +1,100 @@
+import { LoroRepo } from 'loro-repo';
 import { describe, expect, it, vi } from 'vitest';
-import type { LoroRepo } from 'loro-repo';
+import { listDocMetaEntries } from '../src/lib/doc-meta-batch';
 
-import { listDocMetaEntries, readSessionAndMachineMetas } from '../src/lib/doc-meta-batch';
+async function createRepoWithManyRooms() {
+  const repo = await LoroRepo.create({});
+  const flock = repo.getMeta();
+  for (let i = 0; i < 260; i++) {
+    const roomId = 'session-' + String(i).padStart(3, '0');
+    flock.put(['e', roomId], i !== 129);
+    flock.put(['m', roomId, 'title'], roomId);
+  }
+  return repo;
+}
 
-describe('listDocMetaEntries', () => {
-  it('hydrates metadata with batched Flock prefix scans', async () => {
-    const scan = vi.fn(async ({ prefix }: { prefix?: readonly unknown[] } = {}) => {
-      if (prefix?.[0] === 'm') {
-        return [
-          { key: ['m', 'machine-1'], value: { id: 'machine-1', name: 'dev-box' } },
-          { key: ['m', 'machine-1', 'lastSeen'], value: 2 },
-          { key: ['m', 'machine-deleted'], value: { id: 'machine-deleted' } },
-        ];
-      }
-      if (prefix?.[0] === 'e') {
-        return [
-          { key: ['e', 'machine-1'], value: true },
-          { key: ['e', 'machine-deleted'], value: false },
-        ];
-      }
-      return [];
-    });
-    const listDoc = vi.fn(async () => {
-      throw new Error('listDoc fallback should not run');
-    });
-    const repo = {
-      getMeta: () => ({ scan }),
-      listDoc,
-    } as unknown as LoroRepo;
+describe('Flock metadata bootstrap', () => {
+  it('preserves sorted live rooms and merges legacy and field rows across range boundaries', async () => {
+    const repo = await createRepoWithManyRooms();
+    try {
+      const flock = repo.getMeta();
+      flock.put(['m', 'session-128'], { title: 'Legacy', removed: true, kept: true });
+      flock.put(['m', 'session-128', 'removed'], true);
+      flock.delete(['m', 'session-128', 'removed']);
+      flock.put(['m', 'session-without-existence', 'title'], 'Orphan');
+      vi.spyOn(repo, 'listDoc').mockRejectedValue(new Error('Unexpected listDoc fallback'));
 
-    await expect(listDocMetaEntries(repo)).resolves.toEqual([
-      {
-        docId: 'machine-1',
-        exists: true,
-        meta: { id: 'machine-1', name: 'dev-box', lastSeen: 2 },
-      },
-    ]);
-    expect(scan).toHaveBeenCalledWith({ prefix: ['m'] });
-    expect(scan).toHaveBeenCalledWith({ prefix: ['e'] });
-    expect(listDoc).not.toHaveBeenCalled();
+      const entries = await listDocMetaEntries(repo);
+      const expectedIds = Array.from({ length: 260 }, (_, i) => i)
+        .filter((i) => i !== 129)
+        .map((i) => 'session-' + String(i).padStart(3, '0'));
+      expect(entries.map(({ docId }) => docId)).toEqual(expectedIds);
+      expect(entries[128]?.meta).toEqual({ title: 'session-128', removed: null, kept: true });
+    } finally {
+      await repo.destroy();
+    }
   });
 
-  it('skips metadata rows without an active existence marker', async () => {
-    const scan = vi.fn(async ({ prefix }: { prefix?: readonly unknown[] } = {}) => {
-      if (prefix?.[0] === 'm') {
-        return [
-          { key: ['m', 'machine-active'], value: { id: 'machine-active' } },
-          { key: ['m', 'machine-metadata-only'], value: { id: 'machine-metadata-only' } },
-          { key: ['m', 'machine-deleted'], value: { id: 'machine-deleted' } },
-          { key: ['m', 'machine-missing'], value: { id: 'machine-missing' } },
-        ];
-      }
-      if (prefix?.[0] === 'e') {
-        return [
-          { key: ['e', 'machine-active'], value: true },
-          { key: ['e', 'machine-deleted'], value: false },
-          { key: ['e', 'machine-missing'] },
-        ];
-      }
-      return [];
-    });
-    const repo = {
-      getMeta: () => ({ scan }),
-      listDoc: vi.fn(async () => []),
-    } as unknown as LoroRepo;
+  it('can cancel a large bootstrap before it finishes without falling back to a full read', async () => {
+    const repo = await createRepoWithManyRooms();
+    const listDoc = vi.spyOn(repo, 'listDoc');
+    try {
+      const controller = new AbortController();
+      const reading = listDocMetaEntries(repo, controller.signal);
+      controller.abort();
 
-    await expect(listDocMetaEntries(repo)).resolves.toEqual([
-      {
-        docId: 'machine-active',
-        exists: true,
-        meta: { id: 'machine-active' },
-      },
-    ]);
+      await expect(reading).rejects.toMatchObject({ name: 'AbortError' });
+      expect(listDoc).not.toHaveBeenCalled();
+    } finally {
+      await repo.destroy();
+    }
   });
 
-  it('falls back to repo.listDoc when direct Flock scanning is unavailable', async () => {
-    const listDoc = vi.fn(async () => [
-      {
-        docId: 'machine-fallback',
-        meta: { id: 'machine-fallback', name: 'fallback' },
+  it('defers reading SESSION_DOC_PREFIX until runtime so circular chunk evaluation never hits TDZ', async () => {
+    let initialized = false;
+    vi.resetModules();
+    vi.doMock('@lody/shared', () => ({
+      isLoroRepoDocDeleted: () => false,
+      isMachineDocRoomId: (id: string) => id.startsWith('machine-'),
+      isSessionDocRoomId: (id: string) => id.startsWith('session-'),
+      get SESSION_DOC_PREFIX() {
+        if (!initialized) {
+          throw new ReferenceError("Cannot access 'SESSION_DOC_PREFIX' before initialization");
+        }
+        return 'session-';
       },
-    ]);
-    const repo = { listDoc } as unknown as LoroRepo;
+    }));
+    try {
+      const mod = await import('../src/lib/doc-meta-batch');
+      initialized = true;
+      const scannedRanges: Array<{ start?: string; end?: string }> = [];
+      const fakeRepo = {
+        metadataMode: 'flock',
+        getMeta: () => ({
+          scan: () => [],
+          scanValues: (opts: {
+            prefix: string[];
+            start?: { key: string[] };
+            end?: { key: string[] };
+          }) => {
+            if (opts.prefix[0] === 'e') {
+              scannedRanges.push({ start: opts.start?.key[1], end: opts.end?.key[1] });
+            }
+            return [];
+          },
+        }),
+        listDoc: async () => [],
+      } as unknown as LoroRepo;
 
-    await expect(listDocMetaEntries(repo)).resolves.toEqual([
-      {
-        docId: 'machine-fallback',
-        meta: { id: 'machine-fallback', name: 'fallback' },
-      },
-    ]);
-  });
-});
-
-describe('readSessionAndMachineMetas', () => {
-  const scanningRepo = () =>
-    ({
-      getMeta: () => ({
-        scan: ({ prefix }: { prefix?: readonly unknown[] } = {}) => {
-          if (prefix?.[0] === 'm') {
-            return [
-              { key: ['m', 'session-a', 'title'], value: 'scanned' },
-              { key: ['m', 'machine-1', 'name'], value: 'dev-box' },
-              { key: ['m', 'agent-1', 'name'], value: 'agent' },
-            ];
-          }
-          return [
-            { key: ['e', 'session-a'], value: true },
-            { key: ['e', 'machine-1'], value: true },
-            { key: ['e', 'agent-1'], value: true },
-          ];
-        },
-      }),
-    }) as unknown as LoroRepo;
-
-  it('answers from the ready projection instead of scanning', async () => {
-    const repo = {
-      getMeta: () => ({
-        scan: () => {
-          throw new Error('a ready projection must not be rescanned');
-        },
-      }),
-    } as unknown as LoroRepo;
-    const cached = {
-      sessions: { 'session-a': { title: 'live' } },
-      machines: { 'machine-1': { name: 'dev-box' } },
-    };
-
-    await expect(readSessionAndMachineMetas(repo, () => cached)).resolves.toBe(cached);
-  });
-
-  it('scans when no ready projection exists for the repo', async () => {
-    const expected = {
-      sessions: { 'session-a': { title: 'scanned' } },
-      machines: { 'machine-1': { name: 'dev-box' } },
-    };
-
-    await expect(readSessionAndMachineMetas(scanningRepo(), () => null)).resolves.toEqual(expected);
-    await expect(readSessionAndMachineMetas(scanningRepo(), undefined)).resolves.toEqual(expected);
+      const entries = await mod.listDocMetaEntries(fakeRepo);
+      expect(entries).toEqual([]);
+      expect(scannedRanges[0]).toEqual({ start: undefined, end: 'session-0' });
+      expect(scannedRanges[1]).toEqual({ start: 'session-0', end: 'session-08' });
+      expect(scannedRanges.at(-1)).toEqual({ start: 'session-f8', end: undefined });
+      expect(scannedRanges).toHaveLength(33);
+    } finally {
+      vi.doUnmock('@lody/shared');
+      vi.resetModules();
+    }
   });
 });

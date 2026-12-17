@@ -116,9 +116,21 @@ export function useConversationStreamItems(
       setVisibleRange((current) => {
         if (
           current?.source === source &&
+          current.range.from === next.from &&
+          current.range.to === next.to
+        ) {
+          return current;
+        }
+        if (
+          current?.source === source &&
           Math.abs(current.range.from - next.from) < VISIBLE_RANGE_HYSTERESIS_TURNS &&
           Math.abs(current.range.to - next.to) < VISIBLE_RANGE_HYSTERESIS_TURNS &&
-          !(source.hasMoreOlder && isUnloadedTurnId(source.index(next.from - 1)?.id ?? ''))
+          !(
+            source.hasMoreOlder &&
+            (next.from <= 2 ||
+              current.range.from <= 2 ||
+              isUnloadedTurnId(source.index(next.from - 1)?.id ?? ''))
+          )
         ) {
           return current;
         }

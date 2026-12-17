@@ -1,3 +1,9 @@
+import { codexMagpieSkillEntries, magpieProfileDirectory } from '../agent/magpie-profile';
+import {
+  binaryPreviewLimit,
+  readPreviewBytes,
+  type BinaryPreviewAccess,
+} from './file-preview/preview-read';
 import { toShared } from '@/platform/process-options';
 import fs from 'node:fs';
 import path, { isAbsolute, relative, resolve as resolvePath } from 'node:path';
@@ -32,15 +38,38 @@ import {
 } from '@lody/shared/node/local-project';
 import {
   deriveRepoIdFromGitHubRepo,
+  isGitLabRepoId,
+  isLocalRepoId,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
+import {
+  collectGitWorkspacePaths,
+  hasGitMetadataSegment,
+  isWithinCanonicalRoot,
+} from './workspace-path-containment';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
+import {
+  buildPrecomputedFileSearchIndex,
+  searchPrecomputedFilePaths,
+  type PrecomputedFileSearchIndex,
+} from './local-project-file-search';
+import {
+  CODE_COLLAB_IGNORED_DIRECTORY_NAMES,
+  isInCodeCollabIgnoredDirectory,
+} from './code-collab/workspace-watch-path-policy';
 
 const DEFAULT_LOCAL_PROJECT_MAX_FILES = 80_000;
 const HARD_LOCAL_PROJECT_MAX_FILES = 200_000;
+const DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT = 100;
+const HARD_LOCAL_PROJECT_SEARCH_LIMIT = 1_000;
+/**
+ * Consecutive keystrokes reuse one scan of the project instead of re-running
+ * `git ls-files` (or the directory walk) per character.
+ */
+const LOCAL_PROJECT_SEARCH_INDEX_TTL_MS = 10_000;
 const DEFAULT_LOCAL_PROJECT_LIST_DIR_LIMIT = 1_000;
 const HARD_LOCAL_PROJECT_LIST_DIR_LIMIT = 10_000;
 const DEFAULT_LOCAL_PROJECT_BROWSE_DIR_LIMIT = 500;
@@ -55,7 +84,6 @@ const HARD_LOCAL_PROJECT_READ_MAX_BYTES = 5 * 1024 * 1024;
 const GIT_COMMAND_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const LOCAL_PROJECT_GIT_COMMAND_TIMEOUT_MS = 5_000;
 const LOCAL_PROJECT_WALK_YIELD_EVERY_ENTRIES = 1_000;
-const LOCAL_REPO_ID_RE = /^local---[0-9a-f]{12}$/;
 
 const yieldToEventLoop = (): Promise<void> =>
   new Promise((resolve) => {
@@ -85,9 +113,7 @@ function normalizeProjectRelativePath(pathValue: string): string {
 }
 
 function isPathWithinRoot(rootPath: string, targetPath: string): boolean {
-  const relPath = relative(rootPath, targetPath);
-  if (relPath === '') return true;
-  return !relPath.startsWith('..') && !isAbsolute(relPath);
+  return isWithinCanonicalRoot(rootPath, targetPath);
 }
 
 function toProjectRelativePath(rootPath: string, absolutePath: string): string {
@@ -96,8 +122,7 @@ function toProjectRelativePath(rootPath: string, absolutePath: string): string {
 
 function isBlockedLocalProjectRelativePath(relativePath: string): boolean {
   const normalized = normalizeProjectRelativePath(relativePath);
-  if (!normalized) return false;
-  return normalized.split('/').some((segment) => segment === '.git');
+  return normalized ? hasGitMetadataSegment(normalized) : false;
 }
 
 function shouldExcludeLocalProjectRelativePath(
@@ -135,26 +160,26 @@ function resolveSafeProjectDirectoryPath(rootPath: string, relativePath: string)
   return absolutePath;
 }
 
-function readLocalFileAtRoot(
+async function readLocalFileAtRootAsync(
   rootPath: string,
   relativePath: string,
   maxBytes: number,
-  allowBinary = false
-): LocalProjectFileReadResult | null {
+  access: 'text' | BinaryPreviewAccess = 'text'
+): Promise<LocalProjectFileReadResult | null> {
   const requestedRelativePath = normalizeProjectRelativePath(relativePath.trim());
   const safePath = resolveSafeProjectFilePath(rootPath, requestedRelativePath);
   if (!safePath) return null;
 
   let rootRealPath: string;
   try {
-    rootRealPath = fs.realpathSync(rootPath);
+    rootRealPath = await fs.promises.realpath(rootPath);
   } catch {
     return null;
   }
 
   let targetRealPath: string;
   try {
-    targetRealPath = fs.realpathSync(safePath);
+    targetRealPath = await fs.promises.realpath(safePath);
   } catch {
     return null;
   }
@@ -164,7 +189,7 @@ function readLocalFileAtRoot(
   }
 
   const targetRelativePath = toProjectRelativePath(rootRealPath, targetRealPath);
-  const shouldIgnorePath = buildGitignoreMatcher(rootRealPath);
+  const shouldIgnorePath = await buildGitignoreMatcherAsync(rootRealPath);
   if (
     shouldExcludeLocalProjectRelativePath(requestedRelativePath, shouldIgnorePath) ||
     shouldExcludeLocalProjectRelativePath(targetRelativePath, shouldIgnorePath)
@@ -172,76 +197,38 @@ function readLocalFileAtRoot(
     return null;
   }
 
-  let fd: number;
+  let handle: fs.promises.FileHandle;
   try {
-    fd = fs.openSync(targetRealPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    handle = await fs.promises.open(
+      targetRealPath,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+    );
   } catch {
     return null;
   }
 
+  let result;
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = await handle.stat();
     if (!stat.isFile()) return null;
-
-    // Read to EOF, or to one byte past the budget so a file AT the limit is not
-    // reported as truncated.
-    //
-    // The buffer starts at the stat size rather than at the budget, because
-    // `Buffer.alloc(maxBytes + 1)` reserved the whole ceiling on every read and
-    // a viewer-sized budget would tax every small read with it. That makes
-    // `stat` a HINT, never the end condition: an agent appending to the file
-    // between the stat and the read would otherwise fill the buffer exactly,
-    // and returning that prefix as the whole file is worse than any budget —
-    // it is wrong content with no flag on it. A full buffer therefore grows and
-    // keeps reading, and only `read === 0` (EOF) or the budget stops the loop.
-    // The loop is also what makes a SHORT read safe, which a single `readSync`
-    // never was.
-    const readLimit = maxBytes + 1;
-    let buffer = Buffer.alloc(Math.max(1, Math.min(readLimit, stat.size + 1)));
-    let bytesRead = 0;
-    for (;;) {
-      if (bytesRead >= readLimit) break;
-      if (bytesRead === buffer.length) {
-        const grown = Buffer.alloc(Math.min(readLimit, buffer.length * 2));
-        buffer.copy(grown, 0, 0, bytesRead);
-        buffer = grown;
-      }
-      const read = fs.readSync(fd, buffer, bytesRead, buffer.length - bytesRead, bytesRead);
-      if (read === 0) break;
-      bytesRead += read;
-    }
-    // Derived from what was actually read, never from the possibly stale
-    // `stat.size`: a file that SHRANK to fit is not truncated either.
-    const truncated = bytesRead > maxBytes;
-    const safeBytes = Math.min(bytesRead, maxBytes);
-    const resolvedRelativePath = toProjectRelativePath(rootRealPath, targetRealPath);
-    // Image files are read as raw bytes and base64-encoded so they survive the
-    // JSON/Streams transport intact; a UTF-8 decode would corrupt them. A
-    // truncated image is unusable, so the caller treats `truncated` as
-    // "too large to preview" rather than rendering a partial blob.
-    if (allowBinary && isBinaryImagePath(resolvedRelativePath)) {
-      return {
-        path: resolvedRelativePath,
-        content: buffer.subarray(0, safeBytes).toString('base64'),
-        truncated,
-        encoding: 'base64',
-      };
-    }
-    // Backward compatibility: text reads must NOT carry `encoding`. Older
-    // clients validate this response with a `.strict()` zod schema that rejects
-    // unknown keys, so emitting `encoding: 'utf8'` here would make a newer CLI
-    // break *every* text read for an older web/mobile bundle (version skew is
-    // real: the CLI auto-updates on the machine independently of the loaded
-    // client). Absent `encoding` is the documented UTF-8 default, so omitting it
-    // keeps the wire format byte-identical to the legacy format.
-    return {
-      path: resolvedRelativePath,
-      content: buffer.subarray(0, safeBytes).toString('utf8'),
-      truncated,
-    };
+    result = await readPreviewBytes(handle, stat.size, maxBytes);
   } finally {
-    fs.closeSync(fd);
+    await handle.close();
   }
+
+  const { bytes, truncated } = result;
+  const path = toProjectRelativePath(rootRealPath, targetRealPath);
+  if (access === 'text' || !isBinaryImagePath(path)) {
+    return { path, content: bytes.toString('utf8'), truncated };
+  }
+  // A remote image must be complete. Never send a partial image on refusal.
+  if (
+    access !== 'local-ipc' &&
+    (truncated || bytes.length > (await binaryPreviewLimit(bytes.length, maxBytes, access)))
+  ) {
+    return { path, content: '', truncated: true, encoding: 'base64' };
+  }
+  return { path, content: bytes.toString('base64'), truncated, encoding: 'base64' };
 }
 
 type GitCommandResult = {
@@ -457,6 +444,12 @@ async function buildRegisteredProjectPathIndex(
   }
 
   for (const [localProjectId, rootPath] of Object.entries(registeredProjects)) {
+    // A legacy catalog row can omit rootPath. That is not a filesystem failure:
+    // calling trim on it threw while opening an unrelated directory, and the
+    // picker surfaced the TypeError as "can't open this folder".
+    if (typeof rootPath !== 'string') {
+      continue;
+    }
     const trimmedRootPath = rootPath.trim();
     if (!trimmedRootPath) {
       continue;
@@ -474,34 +467,24 @@ async function listLocalProjectFilesFromGit(
   rootPath: string,
   maxFiles: number
 ): Promise<LocalProjectFileListResult | null> {
-  const tracked = await runGitCommand(rootPath, ['ls-files', '-z']);
-  if (tracked.status !== 0) return null;
-
-  const untracked = await runGitCommand(rootPath, [
-    'ls-files',
-    '--others',
-    '--exclude-standard',
-    '-z',
+  const [tracked, untracked, deleted] = await Promise.all([
+    runGitCommand(rootPath, ['ls-files', '-z']),
+    runGitCommand(rootPath, ['ls-files', '--others', '--exclude-standard', '-z']),
+    runGitCommand(rootPath, ['ls-files', '--deleted', '-z']),
   ]);
-  if (untracked.status !== 0) return null;
+  if (tracked.status !== 0 || untracked.status !== 0) return null;
 
-  const merged = `${tracked.stdout}${untracked.stdout}`;
-  const deduped = new Set<string>();
-  let truncated = false;
-
-  for (const entry of merged.split('\0')) {
-    const normalized = normalizeProjectRelativePath(entry);
-    if (!normalized) continue;
-    if (deduped.has(normalized)) continue;
-    if (deduped.size >= maxFiles) {
-      truncated = true;
-      break;
-    }
-    deduped.add(normalized);
-  }
+  const { paths, truncated } = collectGitWorkspacePaths({
+    trackedStdout: tracked.stdout,
+    untrackedPaths: untracked.stdout.split('\0'),
+    deletedStdout: deleted.status === 0 ? deleted.stdout : undefined,
+    normalizePath: normalizeProjectRelativePath,
+    isAllowedPath: (normalized) => normalized.length > 0,
+    maxFiles,
+  });
 
   return {
-    paths: Array.from(deduped).sort((a, b) => a.localeCompare(b)),
+    paths: paths.sort((a, b) => a.localeCompare(b)),
     truncated,
   };
 }
@@ -557,14 +540,7 @@ function globToRegexSource(pattern: string): string {
   return source;
 }
 
-function buildGitignoreMatcher(rootPath: string): ((relativePath: string) => boolean) | null {
-  let content = '';
-  try {
-    content = fs.readFileSync(path.join(rootPath, '.gitignore'), 'utf8');
-  } catch {
-    return null;
-  }
-
+function compileGitignoreMatcher(content: string): ((relativePath: string) => boolean) | null {
   const rules: Array<{ negated: boolean; regex: RegExp }> = [];
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -613,6 +589,27 @@ function buildGitignoreMatcher(rootPath: string): ((relativePath: string) => boo
   };
 }
 
+function buildGitignoreMatcher(rootPath: string): ((relativePath: string) => boolean) | null {
+  let content = '';
+  try {
+    content = fs.readFileSync(path.join(rootPath, '.gitignore'), 'utf8');
+  } catch {
+    return null;
+  }
+  return compileGitignoreMatcher(content);
+}
+
+async function buildGitignoreMatcherAsync(
+  rootPath: string
+): Promise<((relativePath: string) => boolean) | null> {
+  try {
+    const content = await fs.promises.readFile(path.join(rootPath, '.gitignore'), 'utf8');
+    return compileGitignoreMatcher(content);
+  } catch {
+    return null;
+  }
+}
+
 async function listLocalProjectFilesByWalk(
   rootPath: string,
   maxFiles: number
@@ -621,7 +618,7 @@ async function listLocalProjectFilesByWalk(
   const stack: Array<{ absolutePath: string; relativePath: string }> = [
     { absolutePath: rootPath, relativePath: '' },
   ];
-  const shouldIgnorePath = buildGitignoreMatcher(rootPath);
+  const shouldIgnorePath = await buildGitignoreMatcherAsync(rootPath);
   let truncated = false;
   let entriesSinceYield = 0;
 
@@ -645,6 +642,9 @@ async function listLocalProjectFilesByWalk(
 
       const name = entry.name;
       if (!name || name === '.' || name === '..') {
+        continue;
+      }
+      if (entry.isDirectory() && CODE_COLLAB_IGNORED_DIRECTORY_NAMES.has(name)) {
         continue;
       }
 
@@ -707,7 +707,7 @@ async function listDirectoryAtRootPath(
   }
 
   const directoryRelativePath = toProjectRelativePath(rootRealPath, directoryRealPath);
-  const shouldIgnorePath = buildGitignoreMatcher(rootRealPath);
+  const shouldIgnorePath = await buildGitignoreMatcherAsync(rootRealPath);
   if (
     shouldExcludeLocalProjectRelativePath(requestedRelativePath, shouldIgnorePath) ||
     shouldExcludeLocalProjectRelativePath(directoryRelativePath, shouldIgnorePath)
@@ -742,30 +742,49 @@ async function listDirectoryAtRootPath(
       continue;
     }
 
-    let childRealPath: string;
-    try {
-      childRealPath = await fs.promises.realpath(path.join(directoryRealPath, name));
-    } catch {
-      continue;
-    }
-    if (!isPathWithinRoot(rootRealPath, childRealPath)) {
+    let entryType: 'directory' | 'file';
+    // Fast path: `directoryRealPath` is already canonical and within `rootRealPath`,
+    // so non-symlink regular files/directories need ZERO extra `realpath` or `stat` syscalls!
+    if (entry.isDirectory()) {
+      const canonicalChildRel = directoryRelativePath ? `${directoryRelativePath}/${name}` : name;
+      if (shouldExcludeLocalProjectRelativePath(canonicalChildRel, shouldIgnorePath)) {
+        continue;
+      }
+      entryType = 'directory';
+    } else if (entry.isFile()) {
+      const canonicalChildRel = directoryRelativePath ? `${directoryRelativePath}/${name}` : name;
+      if (shouldExcludeLocalProjectRelativePath(canonicalChildRel, shouldIgnorePath)) {
+        continue;
+      }
+      entryType = 'file';
+    } else if (entry.isSymbolicLink()) {
+      let childRealPath: string;
+      try {
+        childRealPath = await fs.promises.realpath(path.join(directoryRealPath, name));
+      } catch {
+        continue;
+      }
+      if (!isPathWithinRoot(rootRealPath, childRealPath)) {
+        continue;
+      }
+      const childRelativePath = toProjectRelativePath(rootRealPath, childRealPath);
+      if (shouldExcludeLocalProjectRelativePath(childRelativePath, shouldIgnorePath)) {
+        continue;
+      }
+      let childStat: fs.Stats;
+      try {
+        childStat = await fs.promises.stat(childRealPath);
+      } catch {
+        continue;
+      }
+      if (!childStat.isDirectory() && !childStat.isFile()) {
+        continue;
+      }
+      entryType = childStat.isDirectory() ? 'directory' : 'file';
+    } else {
       continue;
     }
 
-    const childRelativePath = toProjectRelativePath(rootRealPath, childRealPath);
-    if (shouldExcludeLocalProjectRelativePath(childRelativePath, shouldIgnorePath)) {
-      continue;
-    }
-
-    let childStat: fs.Stats;
-    try {
-      childStat = await fs.promises.stat(childRealPath);
-    } catch {
-      continue;
-    }
-    if (!childStat.isDirectory() && !childStat.isFile()) {
-      continue;
-    }
     if (entries.length >= limit) {
       truncated = true;
       break;
@@ -773,7 +792,7 @@ async function listDirectoryAtRootPath(
 
     entries.push({
       name,
-      type: childStat.isDirectory() ? 'directory' : 'file',
+      type: entryType,
     });
   }
 
@@ -909,19 +928,29 @@ async function resolveProjectEntry(
   };
 }
 
-async function readSkillMarkdownFile(
+/**
+ * A `SKILL.md` found by the stat-only scan. Its body is read only when the
+ * caller's fingerprint no longer matches (see `materializeSkillGroup`).
+ */
+type SkillCandidate = {
+  displaySkillDir: string;
+  relativePath: string;
+  realPath: string;
+  isSymlink: boolean;
+};
+
+type ScannedSkillGroup = {
+  scope: ProjectSkillScope;
+  dir: string;
+  candidates: SkillCandidate[];
+  truncated: boolean;
+  skippedExternalSymlinks: number;
+};
+
+async function statSkillMarkdownFile(
   rootRealPath: string,
   absolutePath: string
-): Promise<
-  | {
-      content: string;
-      stat: fs.Stats;
-      realPath: string;
-      isSymlink: boolean;
-    }
-  | null
-  | 'external-symlink'
-> {
+): Promise<{ stat: fs.Stats; realPath: string; isSymlink: boolean } | null | 'external-symlink'> {
   const resolved = await resolveProjectEntry(rootRealPath, absolutePath);
   if (!resolved) {
     return null;
@@ -935,11 +964,11 @@ async function readSkillMarkdownFile(
   if (resolved.stat.size > DEFAULT_LOCAL_PROJECT_SKILL_MD_MAX_BYTES) {
     throw new Error('SKILL.md is too large to read.');
   }
+  return { stat: resolved.stat, realPath: resolved.realPath, isSymlink: resolved.isSymlink };
+}
 
-  const handle = await fs.promises.open(
-    resolved.realPath,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
-  );
+async function readSkillMarkdownContent(realPath: string): Promise<string | null> {
+  const handle = await fs.promises.open(realPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) {
@@ -948,12 +977,7 @@ async function readSkillMarkdownFile(
     if (stat.size > DEFAULT_LOCAL_PROJECT_SKILL_MD_MAX_BYTES) {
       throw new Error('SKILL.md is too large to read.');
     }
-    return {
-      content: await handle.readFile('utf8'),
-      stat,
-      realPath: resolved.realPath,
-      isSymlink: resolved.isSymlink,
-    };
+    return await handle.readFile('utf8');
   } finally {
     await handle.close();
   }
@@ -966,11 +990,11 @@ async function addProjectSkillFromDirectory(args: {
   displaySkillDir: string;
   realSkillDir: string;
   inheritedSymlink: boolean;
-  skills: ProjectSkill[];
+  candidates: SkillCandidate[];
   fingerprintParts: SkillFingerprintPart[];
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMdPath = path.join(args.realSkillDir, 'SKILL.md');
-  const skillMd = await readSkillMarkdownFile(args.rootRealPath, skillMdPath);
+  const skillMd = await statSkillMarkdownFile(args.rootRealPath, skillMdPath);
   if (skillMd === null) {
     return 'missing';
   }
@@ -979,21 +1003,12 @@ async function addProjectSkillFromDirectory(args: {
   }
 
   const relativePath = normalizeProjectRelativePath(`${args.displaySkillDir}/SKILL.md`);
-  const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
-  const skill = buildProjectSkill({
-    groupDir: args.groupDir,
+  args.candidates.push({
     displaySkillDir: args.displaySkillDir,
-    markdown: skillMd.content,
     relativePath,
-    // Home-scoped skills (global + system) carry the absolute SKILL.md path for
-    // prompt expansion; project-relative skills intentionally omit it.
-    absolutePath: args.scope === 'project' ? undefined : skillMd.realPath,
-    isSymlink,
-    symlinkTarget: isSymlink
-      ? toProjectRelativePath(args.rootRealPath, path.dirname(skillMd.realPath))
-      : undefined,
+    realPath: skillMd.realPath,
+    isSymlink: args.inheritedSymlink || skillMd.isSymlink,
   });
-  args.skills.push(skill);
   args.fingerprintParts.push({
     groupDir: args.groupDir,
     scope: args.scope,
@@ -1009,15 +1024,17 @@ async function scanProjectSkillGroup(args: {
   rootRealPath: string;
   scope: ProjectSkillScope;
   skillDir: string;
+  singleSkillPath?: string;
   shouldIgnorePath: ((relativePath: string) => boolean) | null;
   fingerprintParts: SkillFingerprintPart[];
-}): Promise<ProjectSkillGroup | null> {
+}): Promise<ScannedSkillGroup | null> {
   const groupDir = normalizeSkillScanDir(args.skillDir);
   if (shouldExcludeLocalProjectRelativePath(groupDir, args.shouldIgnorePath)) {
     return null;
   }
 
-  const groupPath = resolveSafeProjectDirectoryPath(args.rootRealPath, groupDir);
+  const groupPath =
+    args.singleSkillPath ?? resolveSafeProjectDirectoryPath(args.rootRealPath, groupDir);
   const resolvedGroup = await resolveProjectEntry(args.rootRealPath, groupPath);
   if (!resolvedGroup) {
     return null;
@@ -1028,7 +1045,7 @@ async function scanProjectSkillGroup(args: {
     return {
       scope: args.scope,
       dir: groupDir,
-      skills: [],
+      candidates: [],
       truncated: false,
       skippedExternalSymlinks: 1,
     };
@@ -1045,7 +1062,7 @@ async function scanProjectSkillGroup(args: {
     return null;
   }
 
-  const skills: ProjectSkill[] = [];
+  const candidates: SkillCandidate[] = [];
 
   // No realpath dedup: a symlinked skill or a duplicate that resolves to the
   // same target as another entry is still listed under its own path, so the UI
@@ -1057,11 +1074,17 @@ async function scanProjectSkillGroup(args: {
     displaySkillDir: groupDir,
     realSkillDir: resolvedGroup.realPath,
     inheritedSymlink: resolvedGroup.isSymlink,
-    skills,
+    candidates,
     fingerprintParts: args.fingerprintParts,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
+  }
+
+  if (args.singleSkillPath) {
+    return candidates.length || skippedExternalSymlinks
+      ? { scope: args.scope, dir: groupDir, candidates, truncated: false, skippedExternalSymlinks }
+      : null;
   }
 
   const entries = await fs.promises.readdir(resolvedGroup.realPath, { withFileTypes: true });
@@ -1109,7 +1132,7 @@ async function scanProjectSkillGroup(args: {
       displaySkillDir,
       realSkillDir: resolvedChild.realPath,
       inheritedSymlink: resolvedGroup.isSymlink || resolvedChild.isSymlink,
-      skills,
+      candidates,
       fingerprintParts: args.fingerprintParts,
     });
     if (addResult === 'external-symlink') {
@@ -1171,7 +1194,7 @@ async function scanProjectSkillGroup(args: {
         realSkillDir: resolvedNested.realPath,
         inheritedSymlink:
           resolvedGroup.isSymlink || resolvedChild.isSymlink || resolvedNested.isSymlink,
-        skills,
+        candidates,
         fingerprintParts: args.fingerprintParts,
       });
       if (nestedAddResult === 'external-symlink') {
@@ -1180,48 +1203,100 @@ async function scanProjectSkillGroup(args: {
     }
   }
 
+  if (candidates.length === 0 && skippedExternalSymlinks === 0 && !truncated) {
+    return null;
+  }
+
+  return { scope: args.scope, dir: groupDir, candidates, truncated, skippedExternalSymlinks };
+}
+
+/** Reads the bodies the stat-only scan found and builds the wire group. */
+async function materializeSkillGroup(
+  rootRealPath: string,
+  scanned: ScannedSkillGroup
+): Promise<ProjectSkillGroup> {
+  const skills: ProjectSkill[] = [];
+  try {
+    for (const candidate of scanned.candidates) {
+      const markdown = await readSkillMarkdownContent(candidate.realPath);
+      if (markdown === null) continue;
+      skills.push(
+        buildProjectSkill({
+          groupDir: scanned.dir,
+          displaySkillDir: candidate.displaySkillDir,
+          markdown,
+          relativePath: candidate.relativePath,
+          // Home-scoped skills (global + system) carry the absolute SKILL.md path for
+          // prompt expansion; project-relative skills intentionally omit it.
+          absolutePath: scanned.scope === 'project' ? undefined : candidate.realPath,
+          isSymlink: candidate.isSymlink,
+          symlinkTarget: candidate.isSymlink
+            ? toProjectRelativePath(rootRealPath, path.dirname(candidate.realPath))
+            : undefined,
+        })
+      );
+    }
+  } catch (error) {
+    return {
+      scope: scanned.scope,
+      dir: scanned.dir,
+      skills: [],
+      truncated: false,
+      error: formatErrorMessage(error),
+    };
+  }
+
   skills.sort((left, right) => {
     const nameCompare = left.name.localeCompare(right.name);
     return nameCompare === 0 ? left.relativePath.localeCompare(right.relativePath) : nameCompare;
   });
 
-  if (skills.length === 0 && skippedExternalSymlinks === 0 && !truncated) {
-    return null;
-  }
-
   return {
-    scope: args.scope,
-    dir: groupDir,
+    scope: scanned.scope,
+    dir: scanned.dir,
     skills,
-    truncated,
-    ...(skippedExternalSymlinks > 0 ? { skippedExternalSymlinks } : {}),
+    truncated: scanned.truncated,
+    ...(scanned.skippedExternalSymlinks > 0
+      ? { skippedExternalSymlinks: scanned.skippedExternalSymlinks }
+      : {}),
   };
 }
 
+type ScannedSkillGroupResult =
+  | { kind: 'scanned'; rootRealPath: string; group: ScannedSkillGroup }
+  | { kind: 'error'; group: ProjectSkillGroup };
+
+/**
+ * Built from paths and `SKILL.md` stats only, so the host can tell an unchanged
+ * catalog apart without reading (or sending) any Markdown body.
+ */
 function buildProjectSkillsFingerprint(
-  groups: readonly ProjectSkillGroup[],
-  fingerprintParts: readonly SkillFingerprintPart[]
+  groups: readonly ScannedSkillGroupResult[],
+  fingerprintParts: readonly SkillFingerprintPart[],
+  includeDisplayNames?: boolean
 ): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
-        groups: groups.map((group) => ({
-          dir: group.dir,
-          scope: group.scope,
-          skills: group.skills.map((skill) => ({
-            id: skill.id,
-            name: skill.name,
-            description: skill.description,
-            version: skill.version,
-            author: skill.author,
-            relativePath: skill.relativePath,
-            isSymlink: skill.isSymlink,
-            symlinkTarget: skill.symlinkTarget,
-          })),
-          truncated: group.truncated,
-          skippedExternalSymlinks: group.skippedExternalSymlinks ?? 0,
-          error: group.error,
-        })),
+        includeDisplayNames: includeDisplayNames || undefined,
+        groups: groups
+          .map((entry) =>
+            entry.kind === 'error'
+              ? { dir: entry.group.dir, scope: entry.group.scope, error: entry.group.error }
+              : {
+                  dir: entry.group.dir,
+                  scope: entry.group.scope,
+                  skills: entry.group.candidates.map((candidate) => ({
+                    relativePath: candidate.relativePath,
+                    isSymlink: candidate.isSymlink,
+                  })),
+                  truncated: entry.group.truncated,
+                  skippedExternalSymlinks: entry.group.skippedExternalSymlinks,
+                }
+          )
+          .sort((left, right) =>
+            `${left.scope}:${left.dir}`.localeCompare(`${right.scope}:${right.dir}`)
+          ),
         files: [...fingerprintParts].sort((left, right) =>
           `${left.scope}:${left.relativePath}`.localeCompare(`${right.scope}:${right.relativePath}`)
         ),
@@ -1230,64 +1305,96 @@ function buildProjectSkillsFingerprint(
     .digest('hex');
 }
 
+type SkillListOptions = { knownFingerprint?: string; includeDisplayNames?: boolean };
+
+export function skillGroupForClient(
+  group: ProjectSkillGroup,
+  includeDisplayNames?: boolean
+): ProjectSkillGroup {
+  if (includeDisplayNames) return group;
+  return { ...group, skills: group.skills.map(({ displayName: _displayName, ...skill }) => skill) };
+}
+
+async function finishSkillsResult(
+  scanned: readonly ScannedSkillGroupResult[],
+  fingerprintParts: readonly SkillFingerprintPart[],
+  { knownFingerprint, includeDisplayNames }: SkillListOptions,
+  toWireGroup: (group: ProjectSkillGroup) => ProjectSkillGroup = (group) => group
+): Promise<ProjectSkillsResult> {
+  const contentFingerprint = buildProjectSkillsFingerprint(
+    scanned,
+    fingerprintParts,
+    includeDisplayNames
+  );
+  if (knownFingerprint !== undefined && knownFingerprint === contentFingerprint) {
+    return { groups: [], contentFingerprint, unchanged: true };
+  }
+  const groups = await Promise.all(
+    scanned.map(async (entry) =>
+      entry.kind === 'error'
+        ? entry.group
+        : skillGroupForClient(
+            toWireGroup(await materializeSkillGroup(entry.rootRealPath, entry.group)),
+            includeDisplayNames
+          )
+    )
+  );
+  groups.sort((left, right) => left.dir.localeCompare(right.dir));
+  return { groups: applyProjectSkillsResultBudget(groups), contentFingerprint };
+}
+
 async function listProjectSkillsAtRootPath(
   rootPath: string,
-  skillDirs: readonly string[]
+  skillDirs: readonly string[],
+  options: SkillListOptions
 ): Promise<ProjectSkillsResult> {
   const normalizedRootPath = normalizeRootPath(rootPath);
   const rootRealPath = await fs.promises.realpath(normalizedRootPath);
   const shouldIgnorePath = buildGitignoreMatcher(rootRealPath);
-  const groups: ProjectSkillGroup[] = [];
   const fingerprintParts: SkillFingerprintPart[] = [];
   const uniqueSkillDirs = [
     ...new Set(skillDirs.map((skillDir) => normalizeSkillScanDir(skillDir))),
   ];
 
   // The known skill dirs (dozens of candidates, mostly nonexistent) are
-  // independent, so scan them concurrently. Order is irrelevant: `groups` is
-  // sorted below and `fingerprintParts` is sorted before hashing.
+  // independent, so scan them concurrently. Order is irrelevant: groups and
+  // `fingerprintParts` are sorted before hashing and before returning.
   const scannedGroups = await Promise.all(
-    uniqueSkillDirs.map(async (skillDir): Promise<ProjectSkillGroup | null> => {
+    uniqueSkillDirs.map(async (skillDir): Promise<ScannedSkillGroupResult | null> => {
       try {
-        return await scanProjectSkillGroup({
+        const group = await scanProjectSkillGroup({
           rootRealPath,
           scope: 'project',
           skillDir,
           shouldIgnorePath,
           fingerprintParts,
         });
+        return group ? { kind: 'scanned', rootRealPath, group } : null;
       } catch (error) {
         return {
-          scope: 'project',
-          dir: normalizeSkillScanDir(skillDir),
-          skills: [],
-          truncated: false,
-          error: formatErrorMessage(error),
+          kind: 'error',
+          group: {
+            scope: 'project',
+            dir: normalizeSkillScanDir(skillDir),
+            skills: [],
+            truncated: false,
+            error: formatErrorMessage(error),
+          },
         };
       }
     })
   );
-  for (const group of scannedGroups) {
-    if (group) {
-      groups.push(group);
-    }
-  }
 
-  groups.sort((left, right) => left.dir.localeCompare(right.dir));
-
-  return {
-    groups: applyProjectSkillsResultBudget(groups),
-    contentFingerprint: buildProjectSkillsFingerprint(groups, fingerprintParts),
-  };
+  return await finishSkillsResult(
+    scannedGroups.filter((entry): entry is ScannedSkillGroupResult => entry !== null),
+    fingerprintParts,
+    options
+  );
 }
 
-function toHomeSkillGroup(
-  group: ProjectSkillGroup,
-  scope: Extract<ProjectSkillScope, 'global' | 'system'>
-): ProjectSkillGroup {
+function toHomeSkillGroup(group: ProjectSkillGroup): ProjectSkillGroup {
   return {
     ...group,
-    scope,
     dir: toHomeDisplayPath(group.dir),
     skills: group.skills.map((skill) => ({
       ...skill,
@@ -1302,8 +1409,9 @@ async function scanHomeSkillDirs(
   homeRealPath: string,
   knownSkillDirs: readonly string[],
   scope: Extract<ProjectSkillScope, 'global' | 'system'>,
-  fingerprintParts: SkillFingerprintPart[]
-): Promise<ProjectSkillGroup[]> {
+  fingerprintParts: SkillFingerprintPart[],
+  singleSkillPaths?: ReadonlyMap<string, string>
+): Promise<ScannedSkillGroupResult[]> {
   const uniqueSkillDirs = [
     ...new Map(
       knownSkillDirs.map((skillDir) => {
@@ -1314,28 +1422,32 @@ async function scanHomeSkillDirs(
   ];
 
   const scannedGroups = await Promise.all(
-    uniqueSkillDirs.map(async (skillDir): Promise<ProjectSkillGroup | null> => {
+    uniqueSkillDirs.map(async (skillDir): Promise<ScannedSkillGroupResult | null> => {
       try {
         const group = await scanProjectSkillGroup({
           rootRealPath: homeRealPath,
           scope,
           skillDir: skillDir.relativeDir,
+          singleSkillPath: singleSkillPaths?.get(skillDir.displayDir),
           shouldIgnorePath: null,
           fingerprintParts,
         });
-        return group ? toHomeSkillGroup(group, scope) : null;
+        return group ? { kind: 'scanned', rootRealPath: homeRealPath, group } : null;
       } catch (error) {
         return {
-          scope,
-          dir: skillDir.displayDir,
-          skills: [],
-          truncated: false,
-          error: formatErrorMessage(error),
+          kind: 'error',
+          group: {
+            scope,
+            dir: skillDir.displayDir,
+            skills: [],
+            truncated: false,
+            error: formatErrorMessage(error),
+          },
         };
       }
     })
   );
-  return scannedGroups.filter((group): group is ProjectSkillGroup => group !== null);
+  return scannedGroups.filter((entry): entry is ScannedSkillGroupResult => entry !== null);
 }
 
 /**
@@ -1344,7 +1456,11 @@ async function scanHomeSkillDirs(
  * machine RPC. System dirs are tagged with the dedicated `'system'` scope so
  * the UI can present them separately from `global`.
  */
-async function listGlobalSkillsAtHomePath(homePath: string): Promise<ProjectSkillsResult> {
+async function listGlobalSkillsAtHomePath(
+  homePath: string,
+  options: SkillListOptions & { magpieGatewayUrl?: string }
+): Promise<ProjectSkillsResult> {
+  const { magpieGatewayUrl } = options;
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
 
@@ -1352,14 +1468,38 @@ async function listGlobalSkillsAtHomePath(homePath: string): Promise<ProjectSkil
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts),
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_SYSTEM_SKILL_DIRS, 'system', fingerprintParts),
   ]);
-  const groups = [...globalGroups, ...systemGroups];
 
-  groups.sort((left, right) => left.dir.localeCompare(right.dir));
-
-  return {
-    groups: applyProjectSkillsResultBudget(groups),
-    contentFingerprint: buildProjectSkillsFingerprint(groups, fingerprintParts),
-  };
+  if (magpieGatewayUrl) {
+    const profile = magpieProfileDirectory(
+      path.join(getLodyDataDir(undefined, homePath), 'magpie'),
+      magpieGatewayUrl,
+      'codex'
+    );
+    const paths = new Map<string, string>();
+    for (const entry of await codexMagpieSkillEntries(profile, homeRealPath)) {
+      if (entry.existing || entry.writable) {
+        paths.set(
+          `~/.codex/skills/${entry.name}`,
+          entry.existing ? entry.destination : entry.native
+        );
+      }
+    }
+    globalGroups.push(
+      ...(await scanHomeSkillDirs(
+        homeRealPath,
+        [...paths.keys()],
+        'global',
+        fingerprintParts,
+        paths
+      ))
+    );
+  }
+  return await finishSkillsResult(
+    [...globalGroups, ...systemGroups],
+    fingerprintParts,
+    options,
+    toHomeSkillGroup
+  );
 }
 
 function resolveSessionWorktreeRootPath(repoKey: string, sessionId: string): string | null {
@@ -1370,9 +1510,10 @@ function resolveSessionWorktreeRootPath(repoKey: string, sessionId: string): str
   }
 
   try {
-    const repoId = LOCAL_REPO_ID_RE.test(normalizedRepoKey)
-      ? (normalizedRepoKey as RepoId)
-      : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
+    const repoId: RepoId =
+      isLocalRepoId(normalizedRepoKey) || isGitLabRepoId(normalizedRepoKey)
+        ? normalizedRepoKey
+        : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
     return getWorktreeHostPathFromDotlodyPath(
       repoId,
       normalizedSessionId as SessionId,
@@ -1383,8 +1524,21 @@ function resolveSessionWorktreeRootPath(repoKey: string, sessionId: string): str
   }
 }
 
+type LocalProjectSearchIndex = {
+  readonly createdAtMs: number;
+  readonly result: Promise<PrecomputedFileSearchIndex>;
+};
+
 export class LocalProjectControlService {
-  constructor(private readonly logger: Logger) {}
+  private readonly searchIndexes = new Map<string, LocalProjectSearchIndex>();
+  private readonly now: () => number;
+
+  constructor(
+    private readonly logger: Logger,
+    options: { now?: () => number } = {}
+  ) {
+    this.now = options.now ?? Date.now;
+  }
 
   prepareProject(rootPath: string): {
     localProjectId: LocalProjectId;
@@ -1409,7 +1563,17 @@ export class LocalProjectControlService {
   }
 
   async getProjectGitState(rootPath: string): Promise<LocalProjectGitState> {
-    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+    const { getDefaultGitHostService } = await import('@/lib/git-hosts');
+    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+      gitHostInstances: getDefaultGitHostService().listDescriptors(),
+    });
+  }
+
+  async listProjectBranches(
+    rootPath: string,
+    options?: { query?: string; limit?: number; cursor?: string }
+  ) {
+    return await localProjectsLegacy.listLocalProjectBranchesAtRootPath(rootPath, options);
   }
 
   async listBrowseRoots(): Promise<LocalProjectBrowseRootsResult> {
@@ -1498,7 +1662,9 @@ export class LocalProjectControlService {
       }
 
       const name = dirent.name;
-      if (!name || name === '.' || name === '..') {
+      // A directory entry with no name is not a path we can open. Skip it
+      // instead of calling string methods on a missing name.
+      if (typeof name !== 'string' || name.length === 0 || name === '.' || name === '..') {
         continue;
       }
       const hidden = name.startsWith('.');
@@ -1508,10 +1674,18 @@ export class LocalProjectControlService {
 
       const entryPath = path.join(directoryRealPath, name);
       const isSymlink = dirent.isSymbolicLink();
-      if (!dirent.isDirectory() && !isSymlink) {
+      if (dirent.isDirectory()) {
+        // The parent is already canonical and this entry is not a link, so its
+        // joined path is its real path; it needs no I/O until it lands on a page.
+        candidates.push({ name, absolutePath: entryPath, isSymlink: false, hidden });
+        continue;
+      }
+      if (!isSymlink) {
         continue;
       }
 
+      // Only a link has to be resolved before paging: whether it is listed at
+      // all depends on its target being a directory.
       let entryRealPath: string;
       let entryStat: fs.Stats;
       try {
@@ -1586,6 +1760,48 @@ export class LocalProjectControlService {
     return await listFilesAtRootPath(rootPath, maxFiles);
   }
 
+  async searchProjectFiles(
+    rootPath: string,
+    options: { query: string; limit?: number }
+  ): Promise<LocalProjectFileListResult> {
+    const limit = clampInteger(
+      options.limit,
+      1,
+      HARD_LOCAL_PROJECT_SEARCH_LIMIT,
+      DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT
+    );
+    const index = await this.getSearchIndex(rootPath);
+    return {
+      paths: searchPrecomputedFilePaths(index, options.query, limit),
+      truncated: index.truncated,
+    };
+  }
+
+  private async getSearchIndex(rootPath: string): Promise<PrecomputedFileSearchIndex> {
+    const key = normalizeRootPath(rootPath);
+    const nowMs = this.now();
+    for (const [cachedKey, cached] of this.searchIndexes) {
+      if (nowMs - cached.createdAtMs > LOCAL_PROJECT_SEARCH_INDEX_TTL_MS) {
+        this.searchIndexes.delete(cachedKey);
+      }
+    }
+    const cached = this.searchIndexes.get(key);
+    if (cached) return await cached.result;
+
+    const result = listFilesAtRootPath(key, DEFAULT_LOCAL_PROJECT_MAX_FILES).then((listed) =>
+      buildPrecomputedFileSearchIndex(listed.paths, listed.truncated)
+    );
+    const entry: LocalProjectSearchIndex = { createdAtMs: nowMs, result };
+    this.searchIndexes.set(key, entry);
+    try {
+      return await result;
+    } catch (error) {
+      // A failed scan is not reused: the next keystroke starts a new attempt.
+      if (this.searchIndexes.get(key) === entry) this.searchIndexes.delete(key);
+      throw error;
+    }
+  }
+
   async listProjectDirectory(
     rootPath: string,
     relativePath: string,
@@ -1603,20 +1819,26 @@ export class LocalProjectControlService {
 
   async listProjectSkills(
     rootPath: string,
-    skillDirs: readonly string[]
+    skillDirs: readonly string[],
+    options: SkillListOptions = {}
   ): Promise<ProjectSkillsResult> {
-    return await listProjectSkillsAtRootPath(rootPath, skillDirs);
+    return await listProjectSkillsAtRootPath(rootPath, skillDirs, options);
   }
 
-  async listGlobalSkills(options?: { homePath?: string }): Promise<ProjectSkillsResult> {
-    return await listGlobalSkillsAtHomePath(options?.homePath ?? os.homedir());
+  async listGlobalSkills(
+    options: SkillListOptions & {
+      magpieGatewayUrl?: string;
+      homePath?: string;
+    } = {}
+  ): Promise<ProjectSkillsResult> {
+    return await listGlobalSkillsAtHomePath(options.homePath ?? os.homedir(), options);
   }
 
-  readProjectFile(
+  async readProjectFileAsync(
     rootPath: string,
     relativePath: string,
-    options?: { maxBytes?: number }
-  ): LocalProjectFileReadResult | null {
+    options?: { maxBytes?: number; remoteEntitlement?: () => Promise<boolean> }
+  ): Promise<LocalProjectFileReadResult | null> {
     const maxBytes = clampInteger(
       options?.maxBytes,
       1,
@@ -1626,7 +1848,12 @@ export class LocalProjectControlService {
 
     // Local-project reads back the file browser, which can render images, so
     // image files are returned as base64 bytes here.
-    return readLocalFileAtRoot(rootPath, relativePath, maxBytes, true);
+    return await readLocalFileAtRootAsync(
+      rootPath,
+      relativePath,
+      maxBytes,
+      options?.remoteEntitlement ?? 'local-ipc'
+    );
   }
 
   async checkoutProjectBranch(
@@ -1670,12 +1897,12 @@ export class LocalProjectControlService {
     return await listFilesAtRootPath(rootPath, maxFiles);
   }
 
-  readWorktreeFile(
+  async readWorktreeFileAsync(
     repoKey: string,
     sessionId: string,
     relativePath: string,
     options?: { maxBytes?: number }
-  ): LocalProjectFileReadResult | null {
+  ): Promise<LocalProjectFileReadResult | null> {
     const rootPath = resolveSessionWorktreeRootPath(repoKey, sessionId);
     if (!rootPath) {
       return null;
@@ -1688,6 +1915,6 @@ export class LocalProjectControlService {
       DEFAULT_LOCAL_PROJECT_READ_MAX_BYTES
     );
 
-    return readLocalFileAtRoot(rootPath, relativePath, maxBytes);
+    return await readLocalFileAtRootAsync(rootPath, relativePath, maxBytes);
   }
 }

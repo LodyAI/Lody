@@ -1,7 +1,27 @@
-import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
+import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
+import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
+import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
+import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
+import {
+  confirmManagedProcessTreesGone,
+  pruneManagedProcessTrees,
+  getManagedWorkerLaunchContext,
+} from '@/lib/managed-process-observation';
+import { Effect } from 'effect';
+import { requestManagedPreparation } from '@/lib/managed-daemon-ipc';
+import {
+  activeMachineTurnCount,
+  drainMachineTurnsForRestart,
+  pauseMachineTurnsIfIdle,
+  pauseMachineTurnsForUpdate,
+  resumeMachineTurns,
+} from '@/session/machine-turn-admission';
+import {
+  closeLoginShellApplicationLegacy,
+  warmupLoginShellEnvLegacy,
+} from '@/agent/login-shell-env';
 import { Command } from 'commander';
 import chalk from 'chalk';
-import os from 'os';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
 import { Logger, createHybridLogger, getLogger } from '../utils/logger';
@@ -11,6 +31,7 @@ import {
   isMachinePairingCredential,
   performLogin,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
 import { CliType, MachineId } from '@lody/shared';
@@ -18,14 +39,9 @@ import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
-import { createStartShutdownController } from './start-shutdown';
-import {
-  LODY_AUTH_SITE_URL,
-  LODY_AUTH_URL,
-  LODY_SERVER_URL,
-  SITE_URL,
-  getOrCreateStableMachineIdAsync,
-} from '@/utils/const';
+import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
+import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
+import { getEnvMachineId, getOrCreateMachineId } from '@/lib/machine-identity';
 import {
   applyLocalPlatformEnv,
   getCliPlatformKind,
@@ -33,6 +49,12 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
+import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
+import {
+  loroMemoryRestartDrainMs,
+  loroWasmMemoryRecovery,
+  observeUnhandledLoroMemoryLimits,
+} from '@/lib/loro/wasm-memory-recovery';
 import { startEventLoopStallProfiler } from '@/utils/event-loop-stall-profiler';
 import { registerProcessExitTrace } from '@/utils/process-exit-trace';
 import { LODY_LOG_DIR } from '@/utils/log-retention';
@@ -56,11 +78,15 @@ import {
   acquireLocalCliHostLease,
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  acquireLocalCliWorkerLease,
+  type LocalCliWorkerLease,
+} from '@lody/shared/node/local-cli-worker-lease';
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
   captureCliActivePing,
-  captureCliActiveUser,
+  createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
 import {
@@ -73,8 +99,13 @@ import { createLocalCloudPort, type CloudPort, type PlatformKind } from '@lody/p
 import { createCloudCliPort } from '@/lib/cloud-cli-port';
 import { configureManagedAgentRuntimeManager } from '@/agent/managed-agent-runtime';
 import { configureManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
+import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
+
+const { protocol: managedDaemonProtocol, candidate: managedCandidate } =
+  getManagedWorkerLaunchContext();
 
 type StartAuthMethod =
+  | 'e2ee_machine_service'
   | 'api_key'
   | 'machine_pairing'
   | 'device_auth'
@@ -88,6 +119,7 @@ interface StartOptions {
   machineName?: string;
   heartbeatLog?: boolean;
   auth?: string;
+  pairedWorkspace?: string;
 }
 
 const EXIT_CODE_ALREADY_RUNNING = 3;
@@ -118,8 +150,13 @@ export const startCommand = new Command('start')
   )
   .option('--debug', 'enable debug output')
   .option('--heartbeat-log', 'output current timestamp every 5 seconds')
+  .option(
+    '--paired-workspace <account/workspace>',
+    'Run only an already paired encrypted workspace, without account login'
+  )
   .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
   .action(async (options: StartOptions) => {
+    configureLoroWasmBudget();
     createHybridLogger({ level: options.debug ? 'debug' : 'info' });
     const logger = getLogger('start');
     registerProcessExitTrace({ scope: 'start' });
@@ -143,8 +180,10 @@ export const startCommand = new Command('start')
     }
     const supervisorIdentity =
       identityResolution.status === 'supervised' ? identityResolution.identity : null;
+    if (managedCandidate) pauseMachineTurnsIfIdle();
     const machineLifecycleCapability = resolveMachineLifecycleCapability(
-      supervisorIdentity?.launchMode
+      supervisorIdentity?.launchMode,
+      { managed: managedDaemonProtocol, encrypted: !!options.pairedWorkspace }
     );
     const unregisterStartupSupervisorControl = registerLocalSupervisorControl({
       identity: supervisorIdentity,
@@ -176,6 +215,14 @@ export const startCommand = new Command('start')
       return;
     }
 
+    let platformKind: ReturnType<typeof getCliPlatformKind>;
+    try {
+      platformKind = getCliPlatformKind();
+    } catch (error) {
+      logger.error(formatErrorMessage(error));
+      process.exit(1);
+    }
+
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
       const leaseResult = await acquireLocalCliHostLease({
@@ -192,13 +239,32 @@ export const startCommand = new Command('start')
       foregroundHostLease = leaseResult.lease;
     }
 
-    let platformKind: ReturnType<typeof getCliPlatformKind>;
-    try {
-      platformKind = getCliPlatformKind();
-    } catch (error) {
-      logger.error(formatErrorMessage(error));
-      process.exit(1);
+    // Acquire the Worker exclusivity socket before touching any data-dir files so
+    // an orphaned draining Worker whose Host lease was lost stays mutually excluded.
+    const workerLeaseResult = await acquireLocalCliWorkerLease({ platform: platformKind });
+    if (workerLeaseResult.status === 'occupied') {
+      logger.error(
+        'Cannot start: another Lody worker is still running or draining for this data directory.'
+      );
+      await foregroundHostLease?.close();
+      process.exit(EXIT_CODE_ALREADY_RUNNING);
     }
+    const workerLease: LocalCliWorkerLease | null = workerLeaseResult.lease;
+
+    if (supervisorIdentity?.launchMode === 'daemon' && platformKind === 'cloud') {
+      const { applyPendingMachineIdentityRestore, machineIdentityRestoreStartupExitCode } =
+        await import('@/lib/machine-identity-restore');
+      try {
+        await applyPendingMachineIdentityRestore({ readOnly: managedCandidate });
+      } catch (error) {
+        logger.error(
+          'Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials.',
+          error
+        );
+        process.exit(machineIdentityRestoreStartupExitCode(error));
+      }
+    }
+
     if (platformKind === 'local') {
       // Zero-cloud-I/O invariant (specs/platform-providers.md): blank the
       // cloud endpoints before anything reads them.
@@ -206,9 +272,9 @@ export const startCommand = new Command('start')
       logger.info('Starting in local platform mode (no account, no cloud services).');
     }
 
-    const machineNameOverride = options.machineName?.trim();
-    const defaultMachineName = machineNameOverride || os.hostname();
-    const authClient = platformKind === 'cloud' ? new AuthClient(logger) : null;
+    const defaultMachineName = resolveDefaultMachineName(options.machineName);
+    const authClient =
+      platformKind === 'cloud' && !options.pairedWorkspace ? new AuthClient(logger) : null;
     const requireCloudAuthClient = (): AuthClient => {
       if (!authClient) {
         throw new Error('Cloud authentication is not available on the local platform');
@@ -219,6 +285,7 @@ export const startCommand = new Command('start')
     const runtimeStateReporter = new CliRuntimeStateReporter({
       supervisor: toRuntimeSupervisorIdentity(supervisorIdentity),
       trackBackendConnectionAge: platformKind === 'cloud',
+      cliVersion: version,
     });
     runtimeStateReporter.setStartupStage('bootstrap');
     const electronManaged = supervisorIdentity?.launchMode === 'electron';
@@ -228,9 +295,10 @@ export const startCommand = new Command('start')
 
     const cliDetectionStartedAt = Date.now();
     const cliAvailability = {
-      kimi: 'managed-runtime',
+      kimi: hasBuiltinAgentCredentials('kimi') && 'configured',
+      antigravity: 'managed-runtime',
       pi: 'managed-runtime',
-      grok: 'managed-runtime',
+      grok: hasBuiltinAgentCredentials('grok') && 'configured',
       devin: 'managed-runtime',
       claude: checkClaude(),
       codex: checkCodex(),
@@ -240,8 +308,8 @@ export const startCommand = new Command('start')
     );
     logCliDetectionResults(logger, cliAvailability);
     captureAgentServiceEvent('agent_service_cli_detection', {
-      kimi_available: true,
-      grok_available: true,
+      kimi_available: Boolean(cliAvailability.kimi),
+      grok_available: Boolean(cliAvailability.grok),
       claude_available: Boolean(cliAvailability.claude),
       codex_available: Boolean(cliAvailability.codex),
     });
@@ -332,7 +400,11 @@ export const startCommand = new Command('start')
     let machineId: string;
     let machineName: string;
     let authMethod: StartAuthMethod = 'existing_credentials';
-    const existingAuth = authClient?.getAuthInfo() ?? null;
+    const existingAuth = options.pairedWorkspace ? null : (authClient?.getAuthInfo() ?? null);
+    if (options.pairedWorkspace && (platformKind !== 'cloud' || options.auth !== undefined))
+      throw new Error(
+        'Paired workspace mode requires cloud composition and cannot use account authentication.'
+      );
 
     if (options.auth !== undefined && !providedAuth) {
       logger.error('Missing credential for --auth.');
@@ -343,14 +415,22 @@ export const startCommand = new Command('start')
       process.exit(1);
     }
 
-    if (platformKind === 'local') {
+    if (options.pairedWorkspace) {
+      const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
+      machineId = getOrCreateMachineId();
+      const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      token = '';
+      userId = paired.bootstrap.accountId;
+      machineName = defaultMachineName;
+      authMethod = 'e2ee_machine_service';
+    } else if (platformKind === 'local') {
       // No account exists on the local platform: author everything under the
       // persisted synthetic identity. The empty token is safe because every
       // cloud endpoint env was blanked above, so token consumers are inert.
       const localIdentity = await loadOrCreateLocalIdentity(logger);
       token = '';
       userId = localIdentity.userId;
-      machineId = await getOrCreateStableMachineIdAsync();
+      machineId = getOrCreateMachineId();
       machineName = defaultMachineName;
       authMethod = 'local_platform';
     } else if (providedAuth) {
@@ -379,7 +459,7 @@ export const startCommand = new Command('start')
         logger.debug('Found existing authentication; restoring cached local identity');
         token = existingAuth.token;
         userId = existingAuth.user.id;
-        machineId = existingAuth.machine.machineId;
+        machineId = getEnvMachineId() ? getOrCreateMachineId() : existingAuth.machine.machineId;
         machineName = defaultMachineName;
         authMethod = 'existing_credentials';
       } else {
@@ -441,6 +521,12 @@ export const startCommand = new Command('start')
     );
 
     const recoverRejectedCredential = async (): Promise<RejectedCredentialRecovery> => {
+      if (options.pairedWorkspace) {
+        logger.error(
+          'Machine access was revoked or its protected credential is unavailable. Pair the machine again.'
+        );
+        return { exitCode: authFailureExitCode, reason: 'Machine access revoked; pair again' };
+      }
       const cleanup = requireCloudAuthClient().clearRejectedToken(token);
       const recovery = resolveRejectedCredentialRecovery({
         cleanup,
@@ -462,7 +548,7 @@ export const startCommand = new Command('start')
     };
 
     const startupTimeSync =
-      platformKind !== 'local' && LODY_SERVER_URL
+      !options.pairedWorkspace && platformKind !== 'local' && LODY_SERVER_URL
         ? syncCliServerTime(logger, LODY_SERVER_URL)
         : undefined;
     try {
@@ -479,6 +565,7 @@ export const startCommand = new Command('start')
         startupTimeSync,
         recoverRejectedCredential,
         foregroundHostLease,
+        workerLease,
         supervisorIdentity,
         machineLifecycleCapability,
         unregisterStartupSupervisorControl,
@@ -500,6 +587,7 @@ export const startCommand = new Command('start')
         logger,
       });
       await flushTelemetry();
+      await workerLease?.close();
       process.exit(1);
     }
   });
@@ -520,17 +608,15 @@ async function startAgentService(
   startupTimeSync: ReturnType<typeof syncCliServerTime> | undefined,
   recoverRejectedCredential: () => Promise<RejectedCredentialRecovery>,
   foregroundHostLease: LocalCliHostLease | null,
+  workerLease: LocalCliWorkerLease | null,
   supervisorIdentity: LocalSupervisorIdentity | null,
   machineLifecycleCapability: ReturnType<typeof resolveMachineLifecycleCapability>,
   unregisterStartupSupervisorControl: () => void,
   platformKind: PlatformKind
 ): Promise<void> {
-  // The startup listener protects authentication/bootstrap. From this point to
-  // the graceful controller registration below there is no async yield.
-  unregisterStartupSupervisorControl();
   logger.info(`Starting agent service...`);
 
-  // `app/active` distinct_id is the machine_id (non-PII) for cross-client DAU.
+  const dailyActive = createCliDailyActiveTracker();
   const serviceStartMs = Date.now();
   let activePingTimer: ReturnType<typeof setInterval> | null = null;
   const stopActivePing = () => {
@@ -555,7 +641,27 @@ async function startAgentService(
     null;
 
   let cloudPort: CloudPort;
-  if (platformKind === 'local') {
+  let pendingRemoteActivation: CliE2eeRemoteActivation | undefined;
+  if (options.pairedWorkspace) {
+    const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
+    const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+    pendingRemoteActivation = paired.pendingActivation;
+    const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
+    if (!serverBaseUrl) {
+      throw new Error('Cloud platform startup requires LODY_SERVER_URL');
+    }
+    const { createCloudE2eeMachinePort } = await import('@/lib/cloud-cli-port');
+    cloudPort = createCloudE2eeMachinePort({
+      accountId: userId,
+      workspaceId: paired.bootstrap.workspaceId,
+      genesisHash: paired.bootstrap.genesisHash,
+      machineId,
+      credential: paired.credential,
+      authBaseUrl: paired.bootstrap.deploymentUrl,
+      serverBaseUrl,
+      logger,
+    });
+  } else if (platformKind === 'local') {
     cloudPort = createLocalCloudPort({
       identity: { userId },
       workspaces: [],
@@ -588,9 +694,13 @@ async function startAgentService(
     manager: managedRuntimeManager,
     logger,
   });
+  // Warm the login-shell env in the background for standalone CLI launches so
+  // the first new session does not stall on `$SHELL -ilc` (no-op when Electron
+  // already injected the login-shell environment).
+  warmupLoginShellEnvLegacy();
+  let managedRuntimeShutdownRequested = false;
+  let managedRuntimeStartup: Promise<void> = Promise.resolve();
   try {
-    await managedRuntimeManager.prepareCache();
-    await managedRuntimeUpdates.start();
     fleet = new LodyFleet({
       logger,
       builtinAgentConfigCliTypes,
@@ -600,27 +710,69 @@ async function startAgentService(
       machineName,
       runtimeStateReporter,
       cloudPort,
+      ...(options.pairedWorkspace ? { localFirstBootstrap: false } : {}),
+      ...(pendingRemoteActivation ? { pendingRemoteActivation } : {}),
       startupTimeSync: startupTimeSync?.ready,
       machineLifecycleCapability,
+      prepareManagedUpgrade:
+        supervisorIdentity && machineLifecycleCapability.canRemoteUpgrade
+          ? (requestId, target, upgrade) =>
+              requestManagedPreparation(requestId, target, supervisorIdentity.token, upgrade)
+          : undefined,
       onFatalAuthFailure: (error) => triggerFatalAuthShutdown?.(error),
       onProcessLifecycleAction: (action) => triggerProcessLifecycleAction?.(action),
     });
+    // Run managed-runtime cache pruning and update checks concurrently instead
+    // of blocking local socket binding and workspace bootstrap.
+    managedRuntimeStartup = managedRuntimeManager
+      .prepareCache()
+      .then(async () => {
+        if (managedRuntimeShutdownRequested) return;
+        await managedRuntimeUpdates.start();
+      })
+      .catch((error: unknown) => {
+        logger.warn(`Managed runtime startup maintenance failed: ${formatErrorMessage(error)}`);
+      });
   } catch (error) {
+    managedRuntimeShutdownRequested = true;
+    await managedRuntimeStartup;
     await managedRuntimeUpdates.shutdown();
     await cloudPort.dispose();
     throw error;
   }
+  const treeObservationTimer = managedDaemonProtocol
+    ? setInterval(() => {
+        void Effect.runPromise(pruneManagedProcessTrees()).catch((error) =>
+          logger.debug('Process ownership observation remains unknown', error)
+        );
+      }, 60_000).unref()
+    : undefined;
   const eventLoopLagMonitor = startEventLoopLagMonitor(logger, { label: 'lody start' });
+  loroWasmMemoryRecovery.setLogger(logger);
+  const wasmHeapMonitor = startWasmHeapMonitor(logger, undefined, undefined, undefined, (stats) =>
+    loroWasmMemoryRecovery.observe(stats)
+  );
   const closeForegroundHostLease = async () => {
     const lease = foregroundHostLease;
     foregroundHostLease = null;
     await lease?.close();
   };
+  const closeWorkerLease = async () => {
+    const lease = workerLease;
+    workerLease = null;
+    await lease?.close();
+  };
   const stopDaemonAndApplication = async () => {
+    if (treeObservationTimer) clearInterval(treeObservationTimer);
+    await fleet.prepareForShutdown();
     const failures: unknown[] = [];
     for (const stop of [
       () => startupTimeSync?.stop(),
-      () => managedRuntimeUpdates.shutdown(),
+      async () => {
+        managedRuntimeShutdownRequested = true;
+        await managedRuntimeStartup;
+        await managedRuntimeUpdates.shutdown();
+      },
       () => fleet.shutdown(),
       closeLoginShellApplicationLegacy,
     ]) {
@@ -630,14 +782,25 @@ async function startAgentService(
         failures.push(error);
       }
     }
+    if (failures.length === 0 && managedDaemonProtocol && process.send) {
+      await Effect.runPromise(confirmManagedProcessTreesGone);
+      await new Promise<void>((resolve, reject) =>
+        process.send?.(
+          { type: 'lody/managed-drained', instanceId: supervisorIdentity?.instanceId },
+          (error) => (error ? reject(error) : resolve())
+        )
+      );
+    }
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1)
       throw new AggregateError(failures, 'Daemon and application cleanup failed');
   };
   registerProcessCleanup(async () => {
     eventLoopLagMonitor.stop();
+    wasmHeapMonitor.stop();
     await stopDaemonAndApplication();
     await closeForegroundHostLease();
+    await closeWorkerLease();
   });
   const shutdownSignals: NodeJS.Signals[] =
     process.platform === 'win32'
@@ -653,19 +816,52 @@ async function startAgentService(
       unregisterProcessCleanup();
       stopActivePing();
       eventLoopLagMonitor.stop();
+      wasmHeapMonitor.stop();
       await stopDaemonAndApplication();
       await closeForegroundHostLease();
     },
     flushTelemetry: async () => {
-      captureAgentServiceEvent('agent_service_shutdown', {
-        uptime_ms: Date.now() - serviceStartMs,
-        auth_method: authMethod,
-      });
-      await flushTelemetry();
+      try {
+        captureAgentServiceEvent('agent_service_shutdown', {
+          uptime_ms: Date.now() - serviceStartMs,
+          auth_method: authMethod,
+        });
+        await flushTelemetry();
+      } finally {
+        // Hold the Worker lease until all cleanup and telemetry have drained,
+        // right before process exit.
+        await closeWorkerLease();
+      }
     },
     exit: (code) => process.exit(code),
   });
   shutdownController.register();
+  // A trapped WebAssembly instance stays broken for every later call, so restart
+  // through the ordinary shutdown (agent processes stopped first) instead of
+  // limping on until an unguarded caller throws.
+  const uninstallWasmFaultMonitor = installWasmFaultMonitor((fault) => {
+    logger.error(
+      `WebAssembly runtime fault (${fault.source}); shutting down for restart: ${fault.detail}`
+    );
+    void shutdownController.shutdown({ exitCode: 1, reason: 'WebAssembly runtime fault' });
+  });
+  // Loro memory limits leave documents intact: drain first, and only restart when supervised.
+  const stopObservingLoroMemoryLimits = observeUnhandledLoroMemoryLimits();
+  const uninstallLoroMemoryRestart = loroWasmMemoryRecovery.onRestartRequired((request) => {
+    handleLoroMemoryRestart(request, loroMemoryRestartDrainMs(request.reason), {
+      supervised: supervisorIdentity !== null,
+      logger,
+      runtimeState: runtimeStateReporter,
+      shutdown: (shutdownRequest) => shutdownController.shutdown(shutdownRequest),
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    }).catch((error: unknown) => {
+      logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
+    });
+  });
+  // Hand off synchronously from the startup IPC listener to the graceful
+  // controller with zero async yield so supervisor shutdown messages are never dropped.
+  unregisterStartupSupervisorControl();
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,
     logger,
@@ -700,16 +896,93 @@ async function startAgentService(
       });
   };
 
+  if (supervisorIdentity && managedDaemonProtocol) {
+    process.on('message', (message: unknown) => {
+      if (typeof message !== 'object' || message === null) return;
+      if (
+        'type' in message &&
+        message.type === 'lody/managed-resume' &&
+        'token' in message &&
+        message.token === supervisorIdentity.token
+      )
+        resumeMachineTurns();
+      if (
+        'type' in message &&
+        message.type === 'lody/managed-local-upgrade' &&
+        'token' in message &&
+        message.token === supervisorIdentity.token &&
+        'requestId' in message &&
+        typeof message.requestId === 'string' &&
+        'upgrade' in message
+      ) {
+        const upgrade = ManagedDaemonUpgradeOptionsSchema.safeParse(message.upgrade);
+        if (upgrade.success)
+          triggerProcessLifecycleAction?.({
+            action: 'upgrade',
+            exitCode: EXIT_CODE_REMOTE_UPGRADE,
+            requestId: message.requestId,
+            switchPolicy: upgrade.data.switchPolicy,
+            expiresAtMs: Date.now() + 24 * 60 * 60_000,
+          });
+      }
+    });
+  }
   triggerProcessLifecycleAction = (action) => {
     if (processLifecycleTriggered || fatalAuthTriggered) return;
     processLifecycleTriggered = true;
-    logger.info(
-      `Machine lifecycle ${action.action} requested; shutting down worker with exit code ${action.exitCode}.`
-    );
-    void shutdownController.shutdown({
-      exitCode: action.exitCode,
-      reason: `machine ${action.action} requested`,
-    });
+    const cancelPreparedUpdate = () => {
+      if (action.action === 'upgrade') action.onAbandoned?.();
+      if (action.action === 'upgrade' && process.connected && supervisorIdentity)
+        process.send?.(
+          {
+            type: 'lody/managed-cancel',
+            requestId: action.requestId,
+            supervisorToken: supervisorIdentity.token,
+          },
+          () => {}
+        );
+    };
+    const switchWhenIdle = async (): Promise<void> => {
+      if (
+        action.action === 'upgrade' &&
+        action.expiresAtMs !== undefined &&
+        Date.now() >= action.expiresAtMs
+      ) {
+        cancelPreparedUpdate();
+        processLifecycleTriggered = false;
+        logger.warn('Prepared update expired; old daemon remains running.');
+        return;
+      }
+      if (
+        action.action === 'upgrade' &&
+        action.switchPolicy !== 'immediate' &&
+        !pauseMachineTurnsIfIdle()
+      ) {
+        setTimeout(() => void switchWhenIdle(), 1000);
+        return;
+      }
+      if (action.action === 'upgrade' && action.switchPolicy === 'immediate')
+        pauseMachineTurnsForUpdate();
+      try {
+        if (action.action === 'upgrade' && action.revalidate && !(await action.revalidate())) {
+          resumeMachineTurns();
+          cancelPreparedUpdate();
+          processLifecycleTriggered = false;
+          logger.warn('Update authorization expired or was revoked; old daemon remains running.');
+          return;
+        }
+        await shutdownController.shutdown({
+          exitCode: action.exitCode,
+          reason: `machine ${action.action} requested`,
+        });
+      } catch (error) {
+        resumeMachineTurns();
+        cancelPreparedUpdate();
+        processLifecycleTriggered = false;
+        logger.error('Managed update could not switch', error);
+      }
+    };
+    void switchWhenIdle();
   };
 
   try {
@@ -728,14 +1001,14 @@ async function startAgentService(
       builtin_agent_config_cli_types: builtinAgentConfigCliTypes,
       startup_duration_ms: Date.now() - startupStartMs,
     });
-    captureCliActiveUser({ auth_method: authMethod });
+    dailyActive.recordIfNewDay({ auth_method: authMethod });
 
-    // app/active_ping: emit while the service is doing work (>=1 active
-    // session). >=60s interval (tier C), idle-stop (skipped when no active
-    // session) so an idle daemon does not generate a steady ping stream.
+    // Emit daily `app/active` rollover only while the daemon is doing work
+    // (>=1 active session), so an idle daemon does not inflate DAU.
     activePingTimer = setInterval(() => {
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
+      dailyActive.recordIfNewDay({ auth_method: authMethod });
       captureCliActivePing({
         active_context: 'cli_agent_service',
         active_session_count: snapshot.activeSessionCount,
@@ -752,10 +1025,10 @@ async function startAgentService(
     }
     logger.info(`Press ${chalk.yellow('Ctrl+C')} to stop`);
 
-    // 保持进程活跃
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;
+    unregisterStartupSupervisorControl();
     unregisterSupervisorControl();
     runtimeStateReporter.upsertIssue({
       code: 'agent_service_failed',
@@ -764,15 +1037,20 @@ async function startAgentService(
       message: formatErrorMessage(error),
     });
     shutdownController.unregister();
+    uninstallWasmFaultMonitor();
+    uninstallLoroMemoryRestart();
+    stopObservingLoroMemoryLimits();
     unregisterProcessCleanup();
     stopActivePing();
     eventLoopLagMonitor.stop();
+    wasmHeapMonitor.stop();
     try {
       await stopDaemonAndApplication();
     } catch (cleanupError) {
       failure = new AggregateError([error, cleanupError], 'Startup and resource cleanup failed');
     }
     await closeForegroundHostLease();
+    await closeWorkerLease();
     await reportError('start:agent', failure, {
       message: 'Agent service failed to start',
       logger,

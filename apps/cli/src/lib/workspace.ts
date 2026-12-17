@@ -1,7 +1,9 @@
 import { ConvexHttpClient } from 'convex/browser';
+import { makeFunctionReference } from 'convex/server';
+import { CloudE2eeDeviceRevoked } from './cloud-e2ee-errors';
 import { z } from 'zod';
-import { api } from '@lody/cloud-api';
-import { BILLING_PLAN_TIERS } from '@lody/shared';
+import { api, type CloudMachineLifecycleState, type CloudMachinePowerState } from '@lody/cloud-api';
+import { BILLING_PLAN_TIERS, type ScheduleTrigger } from '@lody/shared';
 import { LODY_AUTH_URL } from '@/utils/const';
 
 export const WorkspaceSummarySchema = z.object({
@@ -9,6 +11,11 @@ export const WorkspaceSummarySchema = z.object({
   name: z.string(),
   slug: z.string().nullable(),
   role: z.string(),
+  contentMode: z.string().optional(),
+  genesisHash: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
 });
 
 export const WorkspaceGitHubRepositorySchema = z.object({
@@ -58,6 +65,21 @@ const WorkspaceBillingEntitlementResultSchema = z.discriminatedUnion('valid', [
   z.object({ valid: z.literal(false) }),
   WorkspaceBillingEntitlementSchema.extend({ valid: z.literal(true) }),
 ]);
+
+const MachineWorkspaceEntitlementResultSchema = z.discriminatedUnion('valid', [
+  z.object({ valid: z.literal(false), reason: z.string() }),
+  WorkspaceBillingEntitlementSchema.extend({ valid: z.literal(true) }),
+]);
+
+/** A paired machine's plan from its device credential; a refusal is never a plan. */
+export function parseMachineWorkspaceEntitlement(raw: unknown): WorkspaceBillingEntitlement {
+  const parsed = MachineWorkspaceEntitlementResultSchema.parse(raw);
+  if (!parsed.valid) {
+    if (parsed.reason === 'e2ee_device_revoked') throw new CloudE2eeDeviceRevoked();
+    throw new Error('e2ee_machine_service_revoked_pair_again');
+  }
+  return WorkspaceBillingEntitlementSchema.parse(parsed);
+}
 
 const RegisterMachineAccessResultSchema = z.object({
   success: z.literal(true),
@@ -114,7 +136,10 @@ function createAuthConvexClient(): ConvexHttpClient {
 
 export async function listWorkspacesForToken(token: string): Promise<WorkspaceSummary[]> {
   const client = createAuthConvexClient();
-  const raw = await client.query(api.deviceAuth.listMyWorkspacesForCliToken, { token });
+  const raw = await client.query(api.deviceAuth.listMyWorkspacesForCliToken, {
+    token,
+    includeEncrypted: true,
+  });
   const parsed = WorkspaceListResultSchema.parse(raw);
   if (!parsed.valid) {
     throw new Error('CLI token is invalid or expired. Run `lody login` again.');
@@ -239,6 +264,145 @@ export async function canUseMachineForCliToken(input: {
 // Convex's reply when a deploy predates a public function, so a newer CLI can
 // keep its older conservative check until the backend rolls out.
 const MISSING_PUBLIC_FUNCTION_ERROR = /Could not find (public )?function/;
+
+export type UpsertScheduleAlarmForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  scheduleId: string;
+  enabled: boolean;
+  trigger: ScheduleTrigger;
+  activeFrom: number;
+};
+
+export type DeleteScheduleAlarmForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  scheduleId: string;
+};
+
+const UpsertScheduleAlarmResultSchema = z
+  .object({
+    synced: z.boolean(),
+    reason: z.string().optional(),
+  })
+  .passthrough();
+
+const DeleteScheduleAlarmResultSchema = z
+  .object({
+    deleted: z.boolean(),
+  })
+  .passthrough();
+
+export type UpsertScheduleAlarmForCliResult = z.infer<typeof UpsertScheduleAlarmResultSchema>;
+export type DeleteScheduleAlarmForCliResult = z.infer<typeof DeleteScheduleAlarmResultSchema>;
+
+const upsertScheduleAlarmForCliMutation = makeFunctionReference<
+  'mutation',
+  UpsertScheduleAlarmForCliInput,
+  unknown
+>('cloudMachines:upsertScheduleAlarmForCli');
+
+const deleteScheduleAlarmForCliMutation = makeFunctionReference<
+  'mutation',
+  DeleteScheduleAlarmForCliInput,
+  unknown
+>('cloudMachines:deleteScheduleAlarmForCli');
+
+export async function upsertScheduleAlarmForCliToken(
+  input: UpsertScheduleAlarmForCliInput
+): Promise<UpsertScheduleAlarmForCliResult> {
+  const client = createAuthConvexClient();
+  const raw = await client.mutation(upsertScheduleAlarmForCliMutation, input);
+  return UpsertScheduleAlarmResultSchema.parse(raw);
+}
+
+export async function deleteScheduleAlarmForCliToken(
+  input: DeleteScheduleAlarmForCliInput
+): Promise<DeleteScheduleAlarmForCliResult> {
+  const client = createAuthConvexClient();
+  const raw = await client.mutation(deleteScheduleAlarmForCliMutation, input);
+  return DeleteScheduleAlarmResultSchema.parse(raw);
+}
+
+const CLOUD_MACHINE_LIFECYCLE_STATES = [
+  'provisioning',
+  'ready',
+  'updating_spec',
+  'error',
+  'removing',
+  'removed',
+] as const satisfies readonly CloudMachineLifecycleState[];
+
+const CLOUD_MACHINE_POWER_STATES = [
+  'asleep',
+  'waking',
+  'awake',
+  'stopping',
+  'unknown',
+] as const satisfies readonly CloudMachinePowerState[];
+
+export type EnsureCloudMachineAwakeForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  requesterUserId?: string;
+  localProjectId?: string;
+  callerObservedOffline?: boolean;
+};
+
+const EnsureCloudMachineAwakeForCliResultSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('not_cloud_machine'),
+      wakeScheduled: z.literal(false),
+    })
+    .passthrough(),
+  z
+    .object({
+      kind: z.literal('cloud_machine'),
+      wakeable: z.boolean(),
+      wakeScheduled: z.boolean(),
+      lifecycleState: z.enum(CLOUD_MACHINE_LIFECYCLE_STATES),
+      powerState: z.enum(CLOUD_MACHINE_POWER_STATES),
+    })
+    .passthrough(),
+]);
+
+export type EnsureCloudMachineAwakeForCliResult = z.infer<
+  typeof EnsureCloudMachineAwakeForCliResultSchema
+>;
+
+const ensureCloudMachineAwakeForCliMutation = makeFunctionReference<
+  'mutation',
+  EnsureCloudMachineAwakeForCliInput,
+  unknown
+>('cloudMachines:ensureAwakeForCli');
+
+export async function ensureCloudMachineAwakeForCliToken(
+  input: EnsureCloudMachineAwakeForCliInput
+): Promise<EnsureCloudMachineAwakeForCliResult | null> {
+  const client = createAuthConvexClient();
+  try {
+    const raw = await client.mutation(ensureCloudMachineAwakeForCliMutation, {
+      cliToken: input.cliToken,
+      workspaceId: input.workspaceId,
+      lodyMachineId: input.lodyMachineId,
+      ...(input.requesterUserId !== undefined ? { requesterUserId: input.requesterUserId } : {}),
+      ...(input.localProjectId !== undefined ? { localProjectId: input.localProjectId } : {}),
+      ...(input.callerObservedOffline !== undefined
+        ? { callerObservedOffline: input.callerObservedOffline }
+        : {}),
+    });
+    return EnsureCloudMachineAwakeForCliResultSchema.parse(raw);
+  } catch (error) {
+    if (error instanceof Error && MISSING_PUBLIC_FUNCTION_ERROR.test(error.message)) {
+      return null;
+    }
+    throw error;
+  }
+}
 
 /**
  * Delegated access: the token user (the executing machine's owner) and the

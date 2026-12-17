@@ -10,66 +10,88 @@ Read parent rules and linked context.
   Hide IDE/share pills below `SESSION_PAGE_HEADER_PILLS_MIN_WIDTH_PX`; keep them on `⋯`.
 - Conversation and side-panel tabs share `TAB_PILL_*_CLASS`. Never
   `--tab-active`/`--tab-inactive` (both collapse onto `--background` in dark).
-- One leading status slot per tab, `waiting > working > unread > agent icon`;
-  Test `isWaiting` first; use `sessionHasUnreadMessages` to exclude closed/archived output.
+- One leading status slot per tab, `waiting > working > unseen failed > unread > agent icon`;
+  Test `isWaiting` first; use `sessionHasUnreadMessages` and `hasUnseenFailedLatestTurn` to exclude closed/archived output.
 - `?tab` owns selection; never mirror it in state (#193). Confirmed shared closure
   may replace the current choice with a neighbour or local draft. Close writes
   `isTabClosed`, never archive/delete; reopen clears only it, never unarchives.
 - Cmd/Ctrl+W ownership: [command rules](../../lib/commands/AGENTS.md).
-- `Change owner` writes the OWNER `SessionMeta.userId`, never sharing/visibility;
-  they stay separate actions.
+- `Change owner` writes the OWNER `SessionMeta.userId`, never sharing;
+  candidates need machine/project access.
+
+## Opener provenance
+
+- Keep `openedBySessionId` / `openerRootSessionId` (immutable creation provenance)
+  distinct from `parentConversationId` / `openedByRowSessionId` (mutable logical parent
+  row, where `null` detaches without falling back). `resolveSidebarLogicalParentRowId`
+  and `resolveSidebarOpenerProvenanceRootId` live in `lib/session-opened-by-tree.ts`;
+  `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using sidebar
+  `allActiveSessions`, never visible rows. Preserve the precise opener and independent
+  child workspace; `parentSessionId` children stay out of `sessionListAtom` rows.
 
 ## [Shell, side panel, side chats](../../../../../.agents/docs/sessions-side-panel.md)
 
 - Desktop file/diff/browser/PR viewers are closeable right-panel tabs; never split
   the conversation. `sidePanelTabs` owns order and close fallback neighbours.
-- A Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
-  no top tab, no sidebar row, but it still rolls up into the parent row. Only explicit
-  tab close deletes it; mount it lazily.
+  Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
+  [side-panel/AGENTS.md](side-panel/AGENTS.md).
+- Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
+  no top tab or sidebar row; rolls up into the parent row. Only tab close deletes it;
+  mount lazily.
 - `SessionMeta.openedBySessionId` is presentation-only provenance: never
   `parentSessionId`, never rolled into the opener, never filtered out of the
   list. Navigation carries root + exact tab ids.
-- The collapsed side panel stays mounted: anything polling or connected in it
-  must take an on-screen prop and pause itself.
+- The collapsed side panel stays mounted: polling/connections need an on-screen
+  prop and must pause while hidden.
 - Panel mount is not preview ownership — never release an endpoint or revoke a
   tunnel from component cleanup.
 
 ## [Browser and Managed Preview](../../../../../.agents/docs/sessions-browser.md)
 
-- Managed Preview accepts only the agent machine's LOOPBACK. All other addresses
-  require public-browser capability; no iframe/system-browser/CLI/gateway fallback.
-- Approval cannot authorize LAN previews. Agent-authored navigation
-  (`fromPageContent`) never opens private LAN; only the address bar may.
-- Preload one bounded frame after live confirmation; require atomic moves, no
-  polling, and cleanup safe after Browser takeover.
-- Static HTML requires policy-owned `srcdoc`. Scripts require credentialless and
-  `allow-scripts` only; otherwise use navigation-stripped HTML with an empty sandbox.
-  Never preview truncated text; static frames die with their tab.
+- Managed Preview accepts only agent LOOPBACK; everything else uses public-browser capability without iframe/system-browser/CLI/gateway fallback.
+- Approval never authorizes LAN previews; `fromPageContent` refuses private LAN (address bar only).
+- Preload one bounded frame after live confirmation; require atomic moves, no polling, and safe cleanup after takeover.
+- Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or consented `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
+- `PublicBrowserSurface` uses `observeBlockingOverlay(..., { includeMenus: true })` so native `WebContentsView` never covers popovers or menus; external links use `openExternalUrl`.
+- Encrypted remote preview controls require the protected feature host and verified write role, never ordinary proofs, and disclose plaintext tunnel transit.
 - Preview comment writes go through `runtime.writer.mutatePreviewVisualComments`, never the store's `setState`.
 
 ## [Conversation surface](../../../../../.agents/docs/sessions-surface.md)
 
-- Message-list crash fallback preserves the composer and copies the shared report,
-  including the original error and caught React component stacks.
-- Read receipts require per-surface `isVisible`, never mere mounting.
+- Mobile chat composers/questions own keyboard lift; other side panels use
+  `nativeKeyboardInset`. Wide sessions inherit root padding once.
+- Message-list crash fallback preserves the composer and copies the shared report
+  with the original error and React component stacks.
+- Read receipts require per-surface `isVisible`, foreground and interaction; not mounting alone.
+- Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
+- `RenameSessionDialog` and `ParentConversationPickerHost` mount zero hooks or active-list
+  subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
+  regeneration draft-only until explicit Save, treats unknown presence as non-offline,
+  and fences/cancels in-flight generation on edit, dismiss, or target switch.
+  `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
+  displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
+  sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
+  switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
+- Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
+- Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
 - Markdown copy uses `buildConversationMarkdown`, not `buildReplayPromptFromHistory`:
   keep prose whole, cap thinking rather than drop it, toast every omission, and
   include the selected message regardless of ACP fork support.
 - Read ACP capabilities via `useResolvedMachineMeta()` and selectors via
-  `useSessionAcpSelectorContext()`; the controlled composer must not recompute
-  selector options.
-- Most rendering changes belong in `../ai-gui/view.tsx`; the conversation
-  `VList` is vertical-only and wide content owns its own scroller.
+  `useSessionAcpSelectorContext()`; never recompute options in the composer.
+- Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
+  is vertical-only; wide content owns its scroller.
+- Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 
 - A Role never falls back: `machineId + agentConfigId` are exact, and an
   unavailable one stays listed, disabled, with its reason. A draft authorizes the
   whole Role; an existing session applies only its run config.
-- A Role IS the whole configuration: other knobs render inert,
-  `DesktopPermissionModeButton` is absent when the Role pins permission, and
-  moving a knob unnames the Role instead of clearing values.
+- A Role IS the whole configuration: other knobs are inert;
+  `DesktopPermissionModeButton` is absent when permission is pinned; moving a
+  knob unnames the Role without clearing values.
 - Selection flows through `useAcpSessionConfigSelectionState`, a pure derivation:
   never store the resolved selection or reconcile it in an effect (#185).
 - Freeze `agentRoleId` + `agentRoleRevision` into the Turn `inputConfig` on send;
@@ -81,27 +103,23 @@ Read parent rules and linked context.
 - `AgentRoleDetailPane` is the ONE pane that reads a Role and shows only what it
   pins; `AgentRoleEditorDialog` is the one editor. When the pane cannot fit,
   `ComposerAgentRolePanel` puts agent · model on a second line instead.
+- Mid-session agent switching flows through `useSessionAgentSwitch` and `ComposerAgentState`, scopes Role drafts per switch target, clears staged switches on scheduled send, resolves base identity (`pendingSends > mq > history > SessionMeta`), locks `queuedEdit` to its agent/commands, and derives `forkBlockedByAgentSwitch` in `useSessionDocSyncState`.
 
 ## [Live status and dispatch](../../../../../.agents/docs/sessions-live-status.md)
 
-- Presence owns Working/Waiting UI, never `SessionMeta.status`,
-  `lastRunningSeen`, or CLI dispatch pointers.
-- Only derived activity: dispatched-but-not-started; anchor on the durable turn
-  timestamp and stop at 30s.
-- No presence: queue behind unfinished turns; never relight Working UI.
-- Busy composer without authoritative steer support uses Queue.
+- Presence owns Working/Waiting UI, not `SessionMeta.status`, `lastRunningSeen`,
+  or CLI dispatch pointers.
+- Only derived activity: dispatched-but-not-started; use durable turn time, stop at 30s.
+- No presence: queue behind unfinished turns; never relight Working.
+- Busy composer without authoritative steer uses Queue.
+- Interrupt-and-send cancels with `{ interrupt: true }`, never the Stop identity:
+  Stop retains paused drafts; only explicit queue actions reissue them.
 - Uploads: [contract](../../../../../specs/composer-send-during-upload.md).
 
 ## [Composer info bar](../../../../../.agents/docs/sessions-info-bar.md)
 
-- Keep canonical cluster order and one nonempty stage when items exist. Hide
-  the bar only without items or ambient content. Machine control stays outside
-  staging (desktop name, mobile icon); ownership appears only in its details card.
-- The stage icon is inert, colour is reserved for genuine status, and nothing
-  in the bar pulses.
-- Open preview stays gated on a real reported target; repository actions are
-  priority-ordered (dirty ⇒ Commit & Push), collapse into one, never duplicated
-  below the reply.
+Follow the linked composer contract for cluster visibility, stage interaction,
+preview admission, repository-action priority and workspace diff presentation.
 
 ## [Session status slot](../../../../../.agents/docs/sessions-auto-review.md)
 
@@ -119,12 +137,15 @@ Read parent rules and linked context.
 - A RESTORED side-panel state must not animate: bump `sidebarRestoreSeq` in the
   same commit as any non-user `isSidebarOpen` write.
 - "Current branch" copy uses `SessionMeta.branchName` only.
-- PR summaries do not enable hosted detail/mutation APIs; local PR links open externally.
+- PR summaries: shared lifecycle reads, no UI writes/API grants; local PRs open externally.
 
 ## [File surfaces](../../../../../.agents/docs/sessions-file-surfaces.md)
 
+- Visible Changes lists fetch the complete Branch manifest on opening; hidden lists cancel paging, and file bodies load on demand.
 - File actions use `hooks/use-session-file-actions.ts` + `lib/session-file-actions.ts`;
   never duplicate capability checks or expose unavailable local-host actions.
+- A failed conversation file-link index must release its optional cache lease and
+  pause until the conversation is shown again, leaving Files/Changes free to recover.
 - Mobile Changes starts at the shared file list; exact file/comment links open diffs.
   Retain diffs on Back; preserve drafts/expansion/focus. Viewport-gate bodies,
   pause hidden reads and use shared parse Workers for multi-file cache misses.
@@ -137,3 +158,5 @@ Read parent rules and linked context.
 
 - Stories render real components and only mock data; appearance lives in production.
   Keep stories minimal; verify UI changes in the app.
+
+Automation identity markers follow [their source rules](automation/AGENTS.md).

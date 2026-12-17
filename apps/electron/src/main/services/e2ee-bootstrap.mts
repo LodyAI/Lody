@@ -1,16 +1,25 @@
-import { randomBytes } from 'node:crypto'
+import { rm } from 'node:fs/promises'
+import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
+import { createHash, randomBytes } from 'node:crypto'
+import { makeDesktopPersonalJoins, type PersonalPairingOffer } from './e2ee-personal-pairing.mjs'
+import { makeDesktopMemberJoins } from './e2ee-member-join.mjs'
+import type { E2eeMemberOffer, E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Data, Effect, Layer, Result, Semaphore } from 'effect'
 import { InstalledEpochKeys, VerifiedLedger, verifyRetainedWorkspaceGenesis } from '@lody/e2ee-core'
 import {
+  accountUserId,
   Bytes,
   decodeRecord,
+  deviceIdOf,
   hashRecordBytes,
   signGenesisRecord,
-  verifyLedgerEffect
+  verifyLedgerEffect,
+  type LedgerView,
+  type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
   InstalledKeyStore,
@@ -25,6 +34,10 @@ import {
   type DesktopE2eeDevice
 } from '../e2ee-custody.mjs'
 
+/** The deviceId that ledger records name this device by (formats-v1 §3.2). */
+const ledgerDeviceId = (device: { readonly deviceId: Uint8Array }) =>
+  Result.getOrThrow(Bytes.deviceId(device.deviceId))
+
 /** Immutable public intent. A retry must supply exactly the original values. */
 export interface DesktopE2eeCreationIntent {
   readonly accountId: string
@@ -37,6 +50,7 @@ export interface DesktopE2eeCreationIntent {
 export interface PreparedDesktopE2eeCreation extends DesktopE2eeCreationIntent {
   readonly genesisRecordHex: string
   readonly genesisHashHex: string
+  readonly deviceCredentialHash: string
 }
 
 export class DesktopE2eeBootstrapError extends Data.TaggedError('DesktopE2eeBootstrapError')<{
@@ -49,21 +63,42 @@ export class DesktopE2eeBootstrapError extends Data.TaggedError('DesktopE2eeBoot
     | 'storage'
     | 'closed'
     | 'missing-binding'
+    | 'credential-required'
 }> {}
 
 const fail = (code: DesktopE2eeBootstrapError['code']) => new DesktopE2eeBootstrapError({ code })
 const applicationId = 0x4c454243
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
+function storageFailure(cause: unknown) {
+  if (cause instanceof DesktopE2eeBootstrapError) return cause
+  const error = cause as { code?: string; errcode?: number } | null
+  const sqliteCode = typeof error?.errcode === 'number' ? error.errcode & 0xff : undefined
+  return fail(
+    sqliteCode === 11 ||
+      sqliteCode === 26 ||
+      error?.code === 'SQLITE_CORRUPT' ||
+      error?.code === 'SQLITE_NOTADB'
+      ? 'corrupt'
+      : 'storage'
+  )
+}
+
 function sql<A>(work: () => A) {
   return Effect.try({
     try: work,
-    catch: (cause) => (cause instanceof DesktopE2eeBootstrapError ? cause : fail('storage'))
+    catch: (cause) => {
+      rememberDesktopE2eeFailure('bootstrap-storage', cause)
+      return storageFailure(cause)
+    }
   })
 }
 function io<A>(work: () => Promise<A>) {
   return Effect.tryPromise({
     try: work,
-    catch: (cause) => (cause instanceof DesktopE2eeBootstrapError ? cause : fail('storage'))
+    catch: (cause) => {
+      rememberDesktopE2eeFailure('bootstrap-storage', cause)
+      return storageFailure(cause)
+    }
   })
 }
 
@@ -86,7 +121,7 @@ export function validateDesktopE2eeCreationIntent(input: DesktopE2eeCreationInte
   }
 }
 
-async function openOwnedDatabase(path: string) {
+async function openOwnedDatabase(path: string, busyTimeoutMs: number) {
   try {
     const file = await open(path, 'wx', 0o600)
     await file.close()
@@ -96,14 +131,20 @@ async function openOwnedDatabase(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
     const info = await file.stat()
-    if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0))
-      throw fail('corrupt')
+    if (!info.isFile()) throw fail('corrupt')
+    if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+      try {
+        await file.chmod(0o600)
+      } catch (cause) {
+        rememberDesktopE2eeFailure('bootstrap-permissions', cause)
+      }
+    }
   } finally {
     await file.close()
   }
   const db = new DatabaseSync(path)
   try {
-    db.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL')
+    db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=FULL`)
   } catch (cause) {
     db.close()
     if ((cause as { errcode?: number }).errcode === 5) throw fail('busy')
@@ -139,19 +180,21 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
   yield* io(async () => {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const info = await lstat(directory)
-    if (
-      !info.isDirectory() ||
-      info.isSymbolicLink() ||
-      (process.platform !== 'win32' && (info.mode & 0o077) !== 0)
-    )
-      throw fail('corrupt')
+    if (!info.isDirectory() || info.isSymbolicLink()) throw fail('corrupt')
+    if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+      try {
+        await chmod(directory, 0o700)
+      } catch (cause) {
+        rememberDesktopE2eeFailure('bootstrap-permissions', cause)
+      }
+    }
   })
   const mutex = yield* Effect.acquireRelease(
-    io(() => openOwnedDatabase(join(directory, 'creation-mutex.sqlite'))),
+    io(() => openOwnedDatabase(join(directory, 'creation-mutex.sqlite'), 100)),
     (resource) => Effect.sync(() => resource.close())
   )
   const db = yield* Effect.acquireRelease(
-    io(() => openOwnedDatabase(join(directory, 'creations.sqlite'))),
+    io(() => openOwnedDatabase(join(directory, 'creations.sqlite'), 5000)),
     (resource) => Effect.sync(() => resource.close())
   )
   const serial = yield* Semaphore.make(1)
@@ -201,7 +244,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         }
       } else if (version !== 1 || id !== applicationId) throw fail('corrupt')
       db.exec(
-        'CREATE TABLE IF NOT EXISTS workspace_bindings(workspace_id TEXT PRIMARY KEY, genesis TEXT UNIQUE NOT NULL, request_id TEXT NOT NULL)'
+        'CREATE TABLE IF NOT EXISTS removed_workspaces(workspace_id TEXT PRIMARY KEY,genesis TEXT NOT NULL,signing_key TEXT NOT NULL); CREATE TABLE IF NOT EXISTS revoked_devices(workspace_id TEXT PRIMARY KEY,genesis TEXT NOT NULL,signing_key TEXT NOT NULL); CREATE TABLE IF NOT EXISTS workspace_bindings(workspace_id TEXT PRIMARY KEY, genesis TEXT UNIQUE NOT NULL, request_id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS creation_credentials(request_id TEXT PRIMARY KEY, credential_hash TEXT)'
       )
       if (
         db.prepare('SELECT account_id FROM metadata').all().length !== 1 ||
@@ -210,6 +253,12 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         throw fail('corrupt')
     })
   )
+
+  const ledgerUserId = Effect.mapError(Effect.fromResult(accountUserId(accountId)), () =>
+    fail('invalid-input')
+  )
+  const joins = yield* withLock(sql(() => makeDesktopPersonalJoins({ db, custody })))
+  const memberJoins = yield* withLock(sql(() => makeDesktopMemberJoins({ db, custody })))
 
   const load = (requestId: string) => {
     const value = db
@@ -230,6 +279,40 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     return value as CreationRow
   }
 
+  const credentialForCreation = Effect.fnUntraced(function* (
+    requestId: string,
+    genesis: Bytes.GenesisHash,
+    device: DesktopE2eeDevice
+  ) {
+    const state = yield* sql(() =>
+      db
+        .prepare('SELECT credential_hash FROM creation_credentials WHERE request_id=?')
+        .get(requestId)
+    )
+    if (!state) return yield* fail('credential-required')
+    const credential =
+      state.credential_hash === null
+        ? (yield* custody.prepareDeviceCredential(genesis, device.deviceId)).credential
+        : yield* custody.deviceCredential(genesis, device.deviceId)
+    const credentialBytes = Buffer.from(credential, 'hex')
+    let hash: string
+    try {
+      hash = createHash('sha256').update(credentialBytes).digest('hex')
+    } finally {
+      credentialBytes.fill(0)
+    }
+    if (state.credential_hash !== null && state.credential_hash !== hash)
+      return yield* fail('corrupt')
+    yield* sql(() =>
+      db
+        .prepare(
+          'UPDATE creation_credentials SET credential_hash=? WHERE request_id=? AND credential_hash IS NULL'
+        )
+        .run(hash, requestId)
+    )
+    return hash
+  })
+
   const retained = Effect.fn('DesktopE2eeBootstrap.verifyRetained')(function* (
     requestId: string,
     record: Uint8Array,
@@ -239,8 +322,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     const decoded = yield* Effect.fromResult(decodeRecord(record))
     if (
       decoded.body.type !== 'genesis' ||
-      !decoded.body.signer.equals(device.publicKey) ||
-      !decoded.body.encryptionPublicKey.equals(device.enc)
+      !decoded.body.signer.equals(ledgerDeviceId(device)) ||
+      hex(deviceIdOf(decoded.body.keyBundle)) !== hex(device.deviceId)
     )
       return yield* fail('corrupt')
     const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(record).toBytes()))
@@ -266,7 +349,13 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         write: (pin) =>
           pin.length === 1 && pin.head.equals(view.head)
             ? Effect.void
-            : Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' }))
+            : Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' })),
+        upgradeRequired: {
+          read: () => Effect.succeed(null),
+          record: () =>
+            Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' })),
+          clear: () => Effect.void
+        }
       }),
       Layer.succeed(InstalledKeyStore, {
         load: (epoch) =>
@@ -294,7 +383,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       yield* verifyRetainedWorkspaceGenesis({
         genesis,
         record,
-        signer: device.publicKey,
+        signer: ledgerDeviceId(device),
         installed: keys
       })
     }).pipe(Effect.provide(installed))
@@ -318,15 +407,36 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     if (row && (row.name !== intent.name || row.slug !== intent.slug))
       return yield* fail('conflict')
     if (!row) {
-      yield* sql(() =>
-        db
-          .prepare('INSERT INTO creations(request_id,name,slug) VALUES(?,?,?)')
-          .run(intent.requestId, intent.name, intent.slug)
-      )
+      yield* sql(() => {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          db.prepare('INSERT INTO creations(request_id,name,slug) VALUES(?,?,?)').run(
+            intent.requestId,
+            intent.name,
+            intent.slug
+          )
+          db.prepare(
+            'INSERT INTO creation_credentials(request_id,credential_hash) VALUES(?,NULL)'
+          ).run(intent.requestId)
+          db.exec('COMMIT')
+        } catch (cause) {
+          db.exec('ROLLBACK')
+          throw cause
+        }
+      })
       row = yield* sql(() => load(intent.requestId))
     }
+    if (
+      !(yield* sql(() =>
+        db
+          .prepare('SELECT request_id FROM creation_credentials WHERE request_id=?')
+          .get(intent.requestId)
+      ))
+    )
+      return yield* fail('credential-required')
     let record = row!.record
     if (!record) {
+      const userId = yield* ledgerUserId
       yield* Effect.acquireUseRelease(
         custody.prepareDevice(),
         (prepared) =>
@@ -335,10 +445,9 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
             const initialKey = Result.getOrThrow(Bytes.epochKey(raw))
             raw.fill(0)
             const signed = yield* signGenesisRecord({
-              signer: prepared,
-              encryptionPublicKey: prepared.enc,
+              signer: prepared.ledgerSigner,
               initialKey,
-              userId: Result.getOrThrow(Bytes.userId(randomBytes(32))),
+              userId,
               membershipId: Result.getOrThrow(Bytes.membershipId(randomBytes(16)))
             })
             // Write-ahead identity: retries can locate every retained private original.
@@ -359,9 +468,10 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     if (parsed.body.type !== 'genesis') return yield* fail('corrupt')
     const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(original).toBytes()))
     // Always reopen native private handles and the actual installed key, even for ready retries.
-    yield* Effect.gen(function* () {
+    const deviceCredentialHash = yield* Effect.gen(function* () {
       const device = yield* custody.openDevice(genesis)
       yield* retained(intent.requestId, original, device)
+      return yield* credentialForCreation(intent.requestId, genesis, device)
     }).pipe(Effect.mapError(() => fail(row!.ready === 1 ? 'corrupt' : 'incomplete-local')))
     yield* sql(() => {
       db.prepare('UPDATE creations SET ready=1 WHERE request_id=?').run(intent.requestId)
@@ -372,7 +482,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     return Object.freeze({
       ...intent,
       genesisRecordHex: hex(original),
-      genesisHashHex: hex(genesis.toBytes())
+      genesisHashHex: hex(genesis.toBytes()),
+      deviceCredentialHash
     })
   })
   const recordCreated = (input: { workspaceId: string; genesisHash: string; requestId?: string }) =>
@@ -417,30 +528,288 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     )
   const creationFor = (workspaceId: string) =>
     withLock(
-      sql(() => {
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId)) throw fail('invalid-input')
-        const bound = db
-          .prepare('SELECT genesis,request_id FROM workspace_bindings WHERE workspace_id=?')
-          .get(workspaceId)
-        if (!bound) throw fail('missing-binding')
-        const row = load(String(bound.request_id))
-        if (
-          !row?.ready ||
-          !row.record ||
-          !row.epoch_blob ||
-          hex(hashRecordBytes(row.record).toBytes()) !== bound.genesis
+      Effect.gen(function* () {
+        const creation = yield* sql(() => {
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId)) throw fail('invalid-input')
+          const bound = db
+            .prepare('SELECT genesis,request_id FROM workspace_bindings WHERE workspace_id=?')
+            .get(workspaceId)
+          if (!bound) return null
+          const row = load(String(bound.request_id))
+          if (
+            !row?.ready ||
+            !row.record ||
+            !row.epoch_blob ||
+            hex(hashRecordBytes(row.record).toBytes()) !== bound.genesis
+          )
+            throw fail('corrupt')
+          return {
+            genesisHash: String(bound.genesis),
+            record: new Uint8Array(row.record),
+            epochBlob: new Uint8Array(row.epoch_blob)
+          }
+        })
+        return (
+          creation ??
+          ((yield* memberJoins.has(workspaceId))
+            ? yield* memberJoins.origin(workspaceId)
+            : yield* joins.origin(workspaceId))
         )
-          throw fail('corrupt')
-        return {
-          genesisHash: String(bound.genesis),
-          record: new Uint8Array(row.record),
-          epochBlob: new Uint8Array(row.epoch_blob)
+      })
+    )
+  const removedRow = (workspaceId: string) =>
+    db
+      .prepare('SELECT genesis,signing_key FROM removed_workspaces WHERE workspace_id=?')
+      .get(workspaceId) as { genesis: string; signing_key: string } | undefined
+  // Additive reason row for the same exact receipt; absent means whole-member removal.
+  const removedReason = (workspaceId: string): 'member_removed' | 'device_revoked' | null => {
+    const row = removedRow(workspaceId)
+    if (!row) return null
+    const revoked = db
+      .prepare('SELECT genesis,signing_key FROM revoked_devices WHERE workspace_id=?')
+      .get(workspaceId) as { genesis: string; signing_key: string } | undefined
+    return revoked?.genesis === row.genesis && revoked.signing_key === row.signing_key
+      ? 'device_revoked'
+      : 'member_removed'
+  }
+  const eraseRemoved = Effect.fnUntraced(function* (workspaceId: string) {
+    const row = yield* sql(() => removedRow(workspaceId))
+    if (!row) return false
+    const genesis = yield* Effect.fromResult(Bytes.genesisHash(Buffer.from(row.genesis, 'hex')))
+    const key = yield* Effect.fromResult(
+      Bytes.signingPublicKey(Buffer.from(row.signing_key, 'hex'))
+    )
+    if (!(yield* custody.forgetDevice(genesis, key, 'personal'))) return false
+    yield* Effect.tryPromise({
+      try: () => rm(join(directory, 'workspaces', workspaceId), { recursive: true, force: true }),
+      catch: () => fail('storage')
+    })
+    yield* sql(() => {
+      const binding = db
+        .prepare('SELECT request_id FROM workspace_bindings WHERE workspace_id=? AND genesis=?')
+        .get(workspaceId, row.genesis)
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (binding) {
+          db.prepare('DELETE FROM creation_credentials WHERE request_id=?').run(
+            binding.request_id as string
+          )
+          db.prepare('DELETE FROM creations WHERE request_id=?').run(binding.request_id as string)
+          db.prepare('DELETE FROM workspace_bindings WHERE workspace_id=? AND genesis=?').run(
+            workspaceId,
+            row.genesis
+          )
         }
+        db.prepare('DELETE FROM personal_joins WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM retired_personal_joins WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM personal_join_histories WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM personal_join_checkpoints WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM member_joins WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM member_join_checkpoints WHERE workspace_id=?').run(workspaceId)
+        db.exec('COMMIT')
+      } catch (cause) {
+        db.exec('ROLLBACK')
+        throw cause
+      }
+    })
+    return true
+  })
+  const recordRemovedWorkspace = Effect.fnUntraced(function* (input: {
+    workspaceId: string
+    genesisHash: string
+    signingPublicKey: string
+    credential: string
+    /** Exact authenticated reason; device revocation is scoped to this device's identity. */
+    reason?: 'member_removed' | 'device_revoked'
+  }) {
+    // This is private host plumbing. Only the authenticated cloud removal result calls it.
+    const creation = yield* creationFor(input.workspaceId)
+    if (creation.genesisHash !== input.genesisHash) return false
+    return yield* withLock(
+      Effect.gen(function* () {
+        const genesis = yield* Effect.fromResult(
+          Bytes.genesisHash(Buffer.from(input.genesisHash, 'hex'))
+        )
+        const current = yield* custody.openDevice(genesis)
+        if (Buffer.from(current.publicKey.toBytes()).toString('hex') !== input.signingPublicKey)
+          return false
+        if ((yield* custody.deviceCredential(genesis, current.deviceId)) !== input.credential)
+          return false
+        yield* sql(() => {
+          const prior = removedRow(input.workspaceId)
+          if (
+            prior &&
+            (prior.genesis !== input.genesisHash || prior.signing_key !== input.signingPublicKey)
+          )
+            throw fail('conflict')
+          db.exec('BEGIN IMMEDIATE')
+          try {
+            db.prepare(
+              'INSERT OR IGNORE INTO removed_workspaces(workspace_id,genesis,signing_key) VALUES(?,?,?)'
+            ).run(input.workspaceId, input.genesisHash, input.signingPublicKey)
+            // The first authenticated reason for this exact device is retained.
+            if (!prior && input.reason === 'device_revoked')
+              db.prepare(
+                'INSERT OR REPLACE INTO revoked_devices(workspace_id,genesis,signing_key) VALUES(?,?,?)'
+              ).run(input.workspaceId, input.genesisHash, input.signingPublicKey)
+            db.exec('COMMIT')
+          } catch (cause) {
+            db.exec('ROLLBACK')
+            throw cause
+          }
+        })
+        return true
+      })
+    )
+  })
+  const forgetRemovedWorkspace = Effect.fnUntraced(function* (
+    input: Parameters<typeof recordRemovedWorkspace>[0]
+  ) {
+    const prior = yield* sql(() => removedRow(input.workspaceId))
+    if (!prior && !(yield* recordRemovedWorkspace(input))) return false
+    if (
+      prior &&
+      (prior.genesis !== input.genesisHash || prior.signing_key !== input.signingPublicKey)
+    )
+      return false
+    return yield* withLock(eraseRemoved(input.workspaceId))
+  })
+  const acceptJoin = (
+    workspaceId: string,
+    accept: Effect.Effect<void, unknown>,
+    installedOrigin: Effect.Effect<{ genesisHash: string }, unknown>
+  ) =>
+    withLock(
+      Effect.gen(function* () {
+        yield* accept
+        // The origin verifies the admission and binds it to the actual retained device.
+        const origin = yield* installedOrigin
+        const genesis = yield* Effect.fromResult(
+          Bytes.genesisHash(Buffer.from(origin.genesisHash, 'hex'))
+        )
+        const device = yield* custody.openDevice(genesis)
+        yield* sql(() => {
+          const previous = removedRow(workspaceId)
+          if (
+            previous?.genesis === origin.genesisHash &&
+            previous.signing_key !== hex(device.publicKey.toBytes())
+          ) {
+            db.prepare(
+              'DELETE FROM removed_workspaces WHERE workspace_id=? AND genesis=? AND signing_key=?'
+            ).run(workspaceId, previous.genesis, previous.signing_key)
+            db.prepare(
+              'DELETE FROM revoked_devices WHERE workspace_id=? AND genesis=? AND signing_key=?'
+            ).run(workspaceId, previous.genesis, previous.signing_key)
+          }
+        })
       })
     )
   return Object.freeze({
+    recordRemovedWorkspace,
+    hasRemovedWorkspace: (workspaceId: string) => sql(() => Boolean(removedRow(workspaceId))),
+    removedReason: (workspaceId: string) => sql(() => removedReason(workspaceId)),
+    forgetRemovedWorkspace,
+    resumeRemovedWorkspace: (workspaceId: string) => withLock(eraseRemoved(workspaceId)),
+    pendingPersonalJoin: (workspaceId: string) => withLock(joins.pending(workspaceId)),
+    pendingMemberJoin: (workspaceId: string) => withLock(memberJoins.pending(workspaceId)),
+    retireMemberJoin: (expected: Parameters<typeof memberJoins.retire>[0]) =>
+      withLock(memberJoins.retire(expected)),
+    prepareMemberJoin: (offer: E2eeMemberOffer) =>
+      withLock(Effect.flatMap(ledgerUserId, (userId) => memberJoins.prepare(offer, userId))),
+    acceptedMemberJoin: (workspaceId: string) => withLock(memberJoins.accepted(workspaceId)),
+    isMemberJoinUpgradeHalted: (workspaceId: string) =>
+      withLock(memberJoins.isUpgradeHalted(workspaceId)),
+    recordMemberJoinUpgradeHalt: (workspaceId: string) =>
+      withLock(memberJoins.recordUpgradeHalt(workspaceId)),
+    acceptMemberJoin: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
+      acceptJoin(
+        workspaceId,
+        memberJoins.accept(workspaceId, pages),
+        memberJoins.origin(workspaceId)
+      ),
+    acceptMemberJoinCheckpoint: (
+      workspaceId: string,
+      joined: import('@lody/e2ee-core').LedgerJoin,
+      options?: { readonly requireReplayedAdmission?: boolean }
+    ) =>
+      acceptJoin(
+        workspaceId,
+        memberJoins.acceptCheckpoint(workspaceId, joined, options),
+        memberJoins.origin(workspaceId)
+      ),
+    retirePersonalJoin: (workspaceId: string, pairingSessionId: string) =>
+      withLock(joins.retire(workspaceId, pairingSessionId)),
+    preparePersonalJoin: (offer: PersonalPairingOffer) => withLock(joins.prepare(offer)),
+    /** Recovery alone may rebind an unfinished join after verifying this device's admission. Completed anchors remain immutable. */
+    prepareRecoveryPersonalJoin: (
+      offer: PersonalPairingOffer,
+      pagesOrView: readonly E2eeWorkspaceHistoryPage[] | LedgerView
+    ) => withLock(joins.prepareRecovery(offer, pagesOrView)),
+    /** The new device a restore admits through R; see `recoveryIdentity`. */
+    recoveryIdentity: (pin: {
+      genesisHash: string
+      genesisRecordHex: string
+      membershipId: string
+    }) => withLock(joins.recoveryIdentity(pin)),
+    /** Account-wide pairing identity for one workspace; see `accountIdentity`. */
+    accountPairingIdentity: (pin: {
+      genesisHash: string
+      genesisRecordHex: string
+      membershipId: string
+    }) => withLock(joins.accountIdentity(pin)),
+    acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
+      acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
+    acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptCheckpoint(workspaceId, joined),
+        joins.origin(workspaceId)
+      ),
+    acceptPersonalRetained: (workspaceId: string, state: RetainedLedgerState, offset: string) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptRetained(workspaceId, state, offset),
+        joins.origin(workspaceId)
+      ),
     prepareCreation: (input: DesktopE2eeCreationIntent) => withLock(prepare(input)),
     recordCreated,
-    creationFor
+    creationFor,
+    deviceCredential: (workspaceId: string, genesisHash?: string) =>
+      Effect.gen(function* () {
+        const creation = yield* Effect.result(creationFor(workspaceId))
+        let resolvedGenesisHash: string
+        let hasBinding = false
+        if (Result.isSuccess(creation)) {
+          resolvedGenesisHash = creation.success.genesisHash
+          hasBinding = true
+        } else {
+          const isMissingBinding =
+            creation.failure !== null &&
+            typeof creation.failure === 'object' &&
+            'code' in creation.failure &&
+            (creation.failure as { code: unknown }).code === 'missing-binding'
+          if (!isMissingBinding) return yield* Effect.fail(creation.failure)
+          const pending = yield* joins.pending(workspaceId)
+          if (pending) {
+            resolvedGenesisHash = pending.offer.genesisHash
+            hasBinding = true
+          } else if (genesisHash) {
+            resolvedGenesisHash = genesisHash
+          } else {
+            return yield* Effect.fail(creation.failure)
+          }
+        }
+        const genesis = yield* Effect.fromResult(
+          Bytes.genesisHash(Buffer.from(resolvedGenesisHash, 'hex'))
+        )
+        const device = yield* custody
+          .openDevice(genesis)
+          .pipe(
+            Effect.mapError((error): unknown =>
+              !hasBinding && error.code === 'identity-lost' ? fail('missing-binding') : error
+            )
+          )
+        return yield* custody.deviceCredential(genesis, device.deviceId)
+      })
   })
 })

@@ -58,7 +58,8 @@ const error = (code: LabContentError['code'], cause?: unknown) =>
  * failures retain an active, retryable document. Recovery reloads its durable native
  * state and replays encrypted history from -1. Snapshot publication is explicit. */
 export function makeLabDocumentSession<TVersion extends JsonObject>(
-  input: Parameters<typeof makeStreamsUpdateBinding>[0] & {
+  input: Omit<Parameters<typeof makeStreamsUpdateBinding>[0], 'model'> & {
+    readonly model: 'loro' | 'flock';
     readonly binding?: import('effect').Effect.Success<ReturnType<typeof makeStreamsUpdateBinding>>;
     readonly path: string;
     readonly mode: 'create' | 'open';
@@ -103,6 +104,17 @@ export function makeLabDocumentSession<TVersion extends JsonObject>(
       if (storageFailure) return storageFailure;
       const original = provider.takeFailure();
       if (original instanceof LabDocumentError) return original;
+      // A rejected snapshot may have been followed by a verified origin read.
+      // Its 410 is the recovery failure; an earlier provider error is not the
+      // cause of missing history and must not turn it into local corruption.
+      if (
+        cause.code === 'protocol_error' &&
+        cause.status === 410 &&
+        cause.context?.source === 'payload_protection' &&
+        cause.context.stage === 'bootstrap' &&
+        cause.context.originalCode === 'gone'
+      )
+        return error('protocol_error', cause);
       if (!original && cause.code === 'internal_error' && cause.context?.stage === 'payload_decode')
         return error('corrupt', cause);
       return error(

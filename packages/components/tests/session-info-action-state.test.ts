@@ -37,15 +37,6 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
       ).toEqual(['commit-and-push']);
     }
   });
-  it('offers Create PR and Commit & Push for a dirty GitHub-capable workspace without a PR', () => {
-    expect(
-      resolveSessionInfoBarGitHubActionIds({
-        ...BASE_INPUT,
-        workspaceDirty: true,
-        hasChanges: true,
-      })
-    ).toEqual(['create-pr', 'create-draft-pr', 'commit-and-push']);
-  });
 
   it('offers Create PR (but not Commit & Push) for a committed, clean GitHub-capable workspace without a PR', () => {
     // The agent committed everything: tree is clean (not dirty) but there are
@@ -60,27 +51,34 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
     ).toEqual(['create-pr', 'create-draft-pr']);
   });
 
+  it('offers Auto delivery last, only where there is something to deliver and the agent is idle', () => {
+    const enabled = { ...BASE_INPUT, canAutoDeliver: true };
+    expect(resolveSessionInfoBarGitHubActionIds({ ...enabled, hasChanges: true })).toEqual([
+      'create-pr',
+      'create-draft-pr',
+      'auto-deliver',
+    ]);
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...enabled,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prCiState: 'f',
+        prMergeState: 'c',
+      })
+    ).toEqual(['fix-ci-errors', 'merge', 'auto-deliver']);
+    for (const prStatus of ['draft', 'merged', 'closed'] as const)
+      expect(
+        resolveSessionInfoBarGitHubActionIds({ ...enabled, hasExistingPr: true, prStatus })
+      ).not.toContain('auto-deliver');
+    expect(resolveSessionInfoBarGitHubActionIds(enabled)).toEqual([]);
+    expect(
+      resolveSessionInfoBarGitHubActionIds({ ...enabled, hasChanges: true, isAgentBusy: true })
+    ).toEqual([]);
+  });
+
   it('does not offer Create PR before the workspace has any changes', () => {
     expect(resolveSessionInfoBarGitHubActionIds(BASE_INPUT)).toEqual([]);
-  });
-
-  it('keeps commit and push for a dirty PR workspace', () => {
-    expect(
-      resolveSessionInfoBarGitHubActionIds({
-        ...BASE_INPUT,
-        hasExistingPr: true,
-        workspaceDirty: true,
-      })
-    ).toEqual(['commit-and-push']);
-  });
-
-  it('does not infer an action from review comments on a clean PR', () => {
-    expect(
-      resolveSessionInfoBarGitHubActionIds({
-        ...BASE_INPUT,
-        hasExistingPr: true,
-      })
-    ).toEqual([]);
   });
 
   it('offers Commit & Push ahead of Ready for review on a dirty draft PR', () => {
@@ -92,22 +90,8 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         prStatus: 'draft',
         prMergeState: 'd',
         prCiState: 'f',
-        prReadiness: 'y',
       })
     ).toEqual(['commit-and-push', 'ready-for-review']);
-  });
-
-  it('offers only Ready for review on a clean draft PR', () => {
-    expect(
-      resolveSessionInfoBarGitHubActionIds({
-        ...BASE_INPUT,
-        hasExistingPr: true,
-        prStatus: 'draft',
-        prMergeState: 'd',
-        prCiState: 'f',
-        prReadiness: 'y',
-      })
-    ).toEqual(['ready-for-review']);
   });
 
   it('ranks conflict repair, CI repair, and direct merge when the worktree is clean', () => {
@@ -122,7 +106,6 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         ...existingPr,
         prMergeState: 'd',
         prCiState: 'f',
-        prReadiness: 'n',
       })
     ).toEqual(['resolve-conflicts', 'fix-ci-errors']);
     expect(
@@ -130,17 +113,31 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         ...existingPr,
         prMergeState: 'c',
         prCiState: 'f',
-        prReadiness: 'n',
       })
-    ).toEqual(['fix-ci-errors']);
+    ).toEqual(['fix-ci-errors', 'merge']);
     expect(
       resolveSessionInfoBarGitHubActionIds({
         ...existingPr,
         prMergeState: 'c',
         prCiState: 's',
-        prReadiness: 'y',
       })
     ).toEqual(['merge']);
+  });
+
+  it('offers Merge whenever GitHub would accept it, including while CI runs', () => {
+    const openPr = { ...BASE_INPUT, hasExistingPr: true, prStatus: 'open' as const };
+    expect(
+      resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'u', prCiState: 'p' })
+    ).toEqual(['merge']);
+    expect(
+      resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'u', prCiState: 'f' })
+    ).toEqual(['fix-ci-errors', 'merge']);
+    for (const prMergeState of ['b', 'h', 'd'] as const) {
+      expect(
+        resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState, prCiState: 'p' })
+      ).not.toContain('merge');
+    }
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, prCiState: 'p' })).toEqual([]);
   });
 
   it('puts Commit & Push ahead of conflict repair, CI repair, and merge on a dirty PR', () => {
@@ -160,7 +157,6 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         ...dirtyPr,
         prMergeState: 'd',
         prCiState: 'f',
-        prReadiness: 'n',
       })
     ).toEqual(['commit-and-push', 'resolve-conflicts', 'fix-ci-errors']);
     expect(
@@ -168,7 +164,6 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         ...dirtyPr,
         prMergeState: 'c',
         prCiState: 's',
-        prReadiness: 'y',
       })
     ).toEqual(['commit-and-push', 'merge']);
   });
@@ -188,7 +183,6 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         prStatus: 'open',
         prMergeState: 'c',
         prCiState: 's',
-        prReadiness: 'y',
       })
     ).toEqual(['commit-and-push', 'merge']);
   });
@@ -200,7 +194,53 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         hasExistingPr: true,
         workspaceDirty: true,
         prStatus: 'merged',
-        prReadiness: 'y',
+      })
+    ).toEqual([]);
+  });
+
+  it('offers merge-when-ready for blocked PRs when auto-merge is allowed and hides merge once queued or armed', () => {
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'b',
+        prCiState: 'p',
+        canEnableAutoMerge: true,
+      })
+    ).toEqual(['merge-when-ready']);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'c',
+        prCiState: 's',
+        prQueuedForMerge: true,
+      })
+    ).toEqual([]);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'h',
+        prCiState: 's',
+        prMergeQueueEnabled: true,
+      })
+    ).toEqual(['merge']);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'b',
+        prCiState: 'p',
+        prAutoMergeEnabled: true,
+        canEnableAutoMerge: true,
       })
     ).toEqual([]);
   });
@@ -259,7 +299,6 @@ it('keeps local agent repair actions without offering unavailable hosted mutatio
       canMutatePr: false,
       hasExistingPr: true,
       prStatus: 'open',
-      prReadiness: 'y',
       prCiState: 'f',
     })
   ).toEqual(['fix-ci-errors']);

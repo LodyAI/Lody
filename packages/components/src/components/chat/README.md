@@ -6,20 +6,22 @@ reasoning behind those rules.
 
 ## Ownership
 
-| Area                   | Owner                                                                                                                                                                                    | Responsibility                                                                                   |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Composer shell         | [`chat-composer.tsx`](chat-composer.tsx)                                                                                                                                                 | Prompt, attachment chips, status, selector slots, and actions.                                   |
-| New-chat orchestration | [`chat-landing.tsx`](chat-landing.tsx)                                                                                                                                                   | Selector and draft state, mobile sheets, submission, and `ChatComposer` inputs.                  |
-| Landing layout         | [`chat-landing-view.tsx`](chat-landing-view.tsx)                                                                                                                                         | Render-only layout around `ChatComposer`.                                                        |
-| Derived selection      | [`chat-landing-derived.ts`](chat-landing-derived.ts)                                                                                                                                     | Pure landing selection state.                                                                    |
-| Selector controls      | [`chat-landing-selectors.tsx`](chat-landing-selectors.tsx), [`unified-project-selector.tsx`](unified-project-selector.tsx)                                                               | Project and branch wrappers over shared selectors.                                               |
-| Attachment menu        | [`attachment-add-menu.tsx`](attachment-add-menu.tsx)                                                                                                                                     | The single "+" menu and per-turn MCP selection.                                                  |
-| Reference chips        | `comment-reference-*`, `visual-annotation-reference-*`                                                                                                                                   | State and rendering for outgoing references.                                                     |
-| Host chrome            | [`context-switch.tsx`](context-switch.tsx), [`machine-pairing-dialog.tsx`](machine-pairing-dialog.tsx), [`web-chat-landing-screen.tsx`](web-chat-landing-screen.tsx)                     | Context controls and host-specific entry points.                                                 |
-| Submission             | [`submission/`](submission/AGENTS.md)                                                                                                                                                    | Composer submission lifecycle and local rules.                                                   |
-| Draft persistence      | [`../../atoms/local-storage-cache.ts`](../../atoms/local-storage-cache.ts), [`../../atoms/chat-landing-draft.ts`](../../atoms/chat-landing-draft.ts)                                     | Durable text and in-memory attachment state, scoped by workspace.                                |
-| Attachment uploads     | [`../../hooks/use-chat-landing-image-draft.ts`](../../hooks/use-chat-landing-image-draft.ts), [`../../hooks/use-chat-landing-file-draft.ts`](../../hooks/use-chat-landing-file-draft.ts) | Image and file upload state, including Electron's local transport.                               |
-| Held sends             | [`session-pending-messages.tsx`](session-pending-messages.tsx), [`session-pending-sends-host.tsx`](session-pending-sends-host.tsx)                                                       | In-memory sends awaiting attachments; pending cards reuse delivered layouts and cached previews. |
+| Area                   | Owner                                                                                                                                                                                    | Responsibility                                                                                                |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Composer shell         | [`chat-composer.tsx`](chat-composer.tsx)                                                                                                                                                 | Prompt, attachment chips, status, selector slots, and actions.                                                |
+| New-chat orchestration | [`chat-landing.tsx`](chat-landing.tsx)                                                                                                                                                   | Selector and draft state, mobile sheets, submission, and `ChatComposer` inputs.                               |
+| Landing layout         | [`chat-landing-view.tsx`](chat-landing-view.tsx)                                                                                                                                         | Render-only layout around `ChatComposer`.                                                                     |
+| GitHub Star card       | [`github-star-card.tsx`](github-star-card.tsx), [`../../lib/github-star-card-policy.ts`](../../lib/github-star-card-policy.ts)                                                           | Optional open-source Signal star card, local engagement/snooze policy, and geometry-measured corner placement that lifts above the composer instead of overlapping it.   |
+| Session-limit notice   | [`session-limit-notice.tsx`](session-limit-notice.tsx)                                                                                                                                   | Presentational notice and optional upgrade action; landing retains quota, translation and callback ownership. |
+| Derived selection      | [`chat-landing-derived.ts`](chat-landing-derived.ts)                                                                                                                                     | Pure landing selection state.                                                                                 |
+| Selector controls      | [`chat-landing-selectors.tsx`](chat-landing-selectors.tsx), [`unified-project-selector.tsx`](unified-project-selector.tsx)                                                               | Project and branch wrappers over shared selectors.                                                            |
+| Attachment menu        | [`attachment-add-menu.tsx`](attachment-add-menu.tsx)                                                                                                                                     | The single "+" menu and per-turn MCP selection.                                                               |
+| Reference chips        | `comment-reference-*`, `visual-annotation-reference-*`                                                                                                                                   | State and rendering for outgoing references.                                                                  |
+| Host chrome            | [`context-switch.tsx`](context-switch.tsx), [`machine-pairing-dialog.tsx`](machine-pairing-dialog.tsx), [`web-chat-landing-screen.tsx`](web-chat-landing-screen.tsx)                     | Context controls and host-specific entry points.                                                              |
+| Submission             | [`submission/`](submission/AGENTS.md)                                                                                                                                                    | Composer submission lifecycle and local rules.                                                                |
+| Draft persistence      | [`../../atoms/local-storage-cache.ts`](../../atoms/local-storage-cache.ts), [`../../atoms/chat-landing-draft.ts`](../../atoms/chat-landing-draft.ts)                                     | Durable text and in-memory attachment state, scoped by workspace.                                             |
+| Attachment uploads     | [`../../hooks/use-chat-landing-image-draft.ts`](../../hooks/use-chat-landing-image-draft.ts), [`../../hooks/use-chat-landing-file-draft.ts`](../../hooks/use-chat-landing-file-draft.ts) | Image and file upload state, including Electron's local transport.                                            |
+| Held sends             | [`session-pending-messages.tsx`](session-pending-messages.tsx), [`session-pending-sends-host.tsx`](session-pending-sends-host.tsx)                                                       | In-memory sends awaiting attachments; pending cards reuse delivered layouts and cached previews.              |
 
 Attachment preparation and history publication share the final card layout;
 see [attachment rendering](../ai-gui/session-files-rendering.md#upload-to-history-continuity).
@@ -28,13 +30,22 @@ UI rows and leaves attachment preparation in the trailing slot. It retains local
 bodies until matching formal history is hydrated; only real owner receipts mark
 delivery. The wrapper component keeps the standalone pending-message surface.
 
+The composer sharing reminder follows the selected machine and projects, and only
+offers sharing to their owner. Private resources elsewhere in the workspace do
+not trigger it; the Inbox retains its workspace-wide sharing review.
+
 ## Home dashboard transitions
+
+The Now summary and running session rows reuse the sidebar's
+[`WorkingGrid`](../../ui/working-grid.tsx): a 12px grid centred in the existing
+14px icon slot, with the shared animation and reduced-motion behavior. A zero
+running count keeps a muted static grid, without the active accent colour.
 
 [`home/home-dashboard.tsx`](home/home-dashboard.tsx) owns board selection, the summary
 segments and their typed View Transition; [`home/home-dashboard-host.tsx`](home/home-dashboard-host.tsx)
 supplies the live models and device-local preference. The landing stage in
 [`web-chat-landing-screen.tsx`](web-chat-landing-screen.tsx) re-centres when board height changes.
-The transition rules in [`../../tailwind/index.css`](../../tailwind/index.css) move the
+The transition rules in [`../../style/index.css`](../../style/index.css) move the
 segments, labels, fold control and pill with that same stage change. Snapshot stacking
 is explicit: pill below segments, persistent labels above both. Changing summaries
 cross-fade at natural size inside the segments' animated bounds, so their text never
@@ -44,6 +55,10 @@ records the failure and browser verification.
 
 [`home/week-bento.tsx`](home/week-bento.tsx) keeps each agent's icon beside its name and
 session share, above its own meter, rather than collecting icons in the tile header.
+
+The plan-usage Provider picker in [`home/tiles.tsx`](home/tiles.tsx) closes when a
+Provider is selected, including the current selection. Its radio items explicitly
+set `closeOnClick`; Base UI otherwise keeps radio menus open.
 
 The stage also tells its group how tall it is: [`landing-stage.ts`](landing-stage.ts) provides
 the stage and group elements, and `useLandingRoom` turns them into the height the dashboard may
@@ -64,11 +79,18 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
 - **MCP as a second menu level.** The workspace MCP catalog is multi-select and
   unbounded, so it cannot sit in the footer selector row. Desktop has hover and
   opens a submenu; touch does not, so mobile pushes the panel onto the same
-  surface with a back row.
+  surface with a back row. With the built-in Antigravity provider the same menu
+  offers an explicit empty workspace selection if a large tool catalog hides
+  Lody tools. It keeps the built-in server and leaves project and machine defaults
+  alone. Select individual servers again to add them back.
 - **The 20-row picker cap.** The complete option set is unbounded; the cap keeps
   the menu mountable while search still ranks over everything. The project
   picker uses `DropdownMenuSearchInput` for mount-owned autofocus and to route
   typing back to search after pointer movement focuses a project row.
+- **Composer and queue typography.** Queued-message text matches the session
+  prompt's size and line height; peer context selectors use regular-weight subheadline text.
+  Composer text follows the interface font-size setting. The sheet keeps its
+  larger text scale, and font-size changes remeasure an existing draft.
 - **Project context material.** The selected project and its Private segment use
   the same raised tokens as the machine and worktree controls above the composer.
   [Decision](../../../../../.agents/notes/implemented/bug-fix/2026-09-27-project-context-pill-elevation.md).
@@ -94,7 +116,18 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
   sidebar writes a mention into the composer this layout renders, and nothing above
   it participates, so plumbing the handle up to `chat-landing.tsx` would buy
   nothing.
+- **The dialog layout as a create form.** An embedded landing (`layout: 'dialog'`,
+  `ChatComposer` `modal`) follows Linear's create-issue modal: the prompt is the
+  page with no box, every selector sits in one wrapping pill row under it, and a
+  ruled footer holds "+", Cancel and the labelled submit. Because the pill row sits
+  above that footer, the run-config and permission menus there open upward too
+  (`menuSide="top"`), like the scope menus, and never cover the actions.
 
 Chat Landing no longer emits the legacy onboarding project-source, project-selection,
 or agent-selection events. Onboarding owns its route-scoped flow, step and operation
 telemetry; see [event semantics](../../../../../specs/onboarding-analytics.md).
+
+The desktop page landing may render the open-source GitHub Star card in its corner slot
+only after local multi-day session activity or shipped work, while no setup hint,
+composer notice, sidebar promo, urgent triage backlog or pre-existing draft is present,
+and only when the pane is at least 1024px wide — `useLandingCornerSlotPlacement` measures the rendered composer box and lifts the card into the empty margin above the composer whenever the resting corner position would overlap it, so laptops with the sidebar open still see it without covering composer controls ([decision](../../../../../.agents/notes/implemented/feature/2026-12-03-chat-landing-star-card.md)).

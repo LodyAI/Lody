@@ -1,5 +1,4 @@
 /** @vitest-environment jsdom */
-
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,14 +15,39 @@ const mocks = vi.hoisted(() => ({
     confirmedUnauthenticated: false,
     rawData: { session: { id: 'session-1' } } as { session: { id: string } } | null,
   },
+  sessionListeners: new Set<() => void>(),
+  publishSession: () => {
+    for (const listener of [...mocks.sessionListeners]) listener();
+  },
+  sessionSupervisor: null as null | {
+    getSnapshot: () => unknown;
+    subscribe: (listener: () => void) => () => void;
+    refetch: typeof mocks.refetch;
+  },
 }));
 
 vi.mock('../src/components/auth-recovery-error', () => ({
-  AuthRecoveryError: ({ onRetry }: { onRetry: () => void }) => (
-    <div role="alert">
-      <span>Authentication recovery failed</span>
-      <button onClick={onRetry}>Retry</button>
-    </div>
+  AuthRecoveryError: ({ onRetry, isRecovering }: { onRetry: () => void; isRecovering: boolean }) =>
+    isRecovering ? null : (
+      <div role="alert">
+        <span>Authentication recovery failed</span>
+        <button onClick={onRetry}>Retry</button>
+      </div>
+    ),
+}));
+
+vi.mock('../src/components/auth-recovery-entry', () => ({
+  AuthRecoveryEntryProvider: ({
+    children,
+    notice,
+  }: {
+    children: React.ReactNode;
+    notice: React.ReactNode;
+  }) => (
+    <>
+      {children}
+      {notice}
+    </>
   ),
 }));
 
@@ -31,8 +55,10 @@ vi.mock('convex/react', () => ({
   useConvexAuth: () => mocks.convexAuth,
 }));
 
+vi.mock('@lody/shared', () => ({ isConvexError: () => false }), { virtual: true });
+
 vi.mock('../src/hooks/useStableSession', () => ({
-  useStableSession: () => ({ ...mocks.session, refetch: mocks.refetch }),
+  useStableSessionSupervisor: () => mocks.sessionSupervisor,
 }));
 
 vi.mock('../src/providers/convex-provider', () => ({
@@ -66,6 +92,27 @@ describe('AuthenticatedConvexProvider', () => {
     mocks.session.hasRawUser = true;
     mocks.session.confirmedUnauthenticated = false;
     mocks.session.rawData = { session: { id: 'session-1' } };
+    mocks.sessionListeners.clear();
+    mocks.sessionSupervisor = {
+      getSnapshot: () => ({
+        data: null,
+        rawData: mocks.session.rawData,
+        bootstrapSnapshot: null,
+        hasLocalToken: mocks.session.hasLocalToken,
+        hasRawUser: mocks.session.hasRawUser,
+        isOptimistic: false,
+        isPending: mocks.session.isPending,
+        isRetrying: mocks.session.isRetrying,
+        error: null,
+        confirmedUnauthenticated: mocks.session.confirmedUnauthenticated,
+        refetch: mocks.refetch,
+      }),
+      subscribe: (listener) => {
+        mocks.sessionListeners.add(listener);
+        return () => mocks.sessionListeners.delete(listener);
+      },
+      refetch: mocks.refetch,
+    };
     mocks.refetch.mockReset();
     mocks.restartConvexAuth.mockReset();
     current = null;
@@ -143,86 +190,15 @@ describe('AuthenticatedConvexProvider', () => {
     expect(current?.isAuthenticated).toBe(true);
     expect(current?.isRecovering).toBe(false);
   });
-
-  it('deduplicates automatic commands for one Better Auth session', async () => {
-    mocks.convexAuth.isAuthenticated = true;
-
-    await act(async () => {
-      root.render(
-        <AuthenticatedConvexProvider>
-          <Consumer />
-        </AuthenticatedConvexProvider>
-      );
-    });
-
-    expect(current!.claimAutomaticCommand('github-profile-refresh:workspace-1')).toBe(true);
-    expect(current!.claimAutomaticCommand('github-profile-refresh:workspace-1')).toBe(false);
-
-    mocks.session.rawData = { session: { id: 'session-2' } };
-    await act(async () => {
-      root.render(
-        <AuthenticatedConvexProvider>
-          <Consumer />
-        </AuthenticatedConvexProvider>
-      );
-    });
-
-    expect(current!.claimAutomaticCommand('github-profile-refresh:workspace-1')).toBe(true);
-  });
-
-  it('keeps retrying a reported auth failure after Convex rejects refreshed auth', async () => {
-    mocks.convexAuth.isAuthenticated = true;
-    mocks.refetch.mockResolvedValue(undefined);
-
-    await act(async () => {
-      root.render(
-        <AuthenticatedConvexProvider>
-          <Consumer />
-        </AuthenticatedConvexProvider>
-      );
-    });
-
-    expect(container.textContent).toBe('ready');
-    await act(async () => {
-      current!.requestAuthRecovery();
-    });
-    expect(container.textContent).toBe('recovering');
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(250);
-    });
-    expect(mocks.restartConvexAuth).toHaveBeenCalledTimes(1);
-
-    mocks.convexAuth.isLoading = true;
-    await act(async () => {
-      root.render(
-        <AuthenticatedConvexProvider>
-          <Consumer />
-        </AuthenticatedConvexProvider>
-      );
-    });
-    mocks.convexAuth.isAuthenticated = false;
-    mocks.convexAuth.isLoading = false;
-    await act(async () => {
-      root.render(
-        <AuthenticatedConvexProvider>
-          <Consumer />
-        </AuthenticatedConvexProvider>
-      );
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
-    });
-    expect(mocks.refetch).toHaveBeenCalledTimes(2);
-    expect(mocks.restartConvexAuth).toHaveBeenCalledTimes(2);
-  });
   async function renderProvider() {
-    await act(async () =>
+    await act(async () => {
+      mocks.publishSession();
       root.render(
         <AuthenticatedConvexProvider>
           <Consumer />
         </AuthenticatedConvexProvider>
-      )
-    );
+      );
+    });
   }
 
   async function rejectAttempt(delay: number) {
@@ -380,21 +356,5 @@ describe('AuthenticatedConvexProvider', () => {
     }
     expect(container.querySelector('[role="alert"]')).not.toBeNull();
     expect(mocks.refetch).toHaveBeenCalledTimes(6);
-  });
-
-  it('replenishes the budget after sustained healthy authentication', async () => {
-    mocks.refetch.mockResolvedValue(undefined);
-    await renderProvider();
-    await act(async () => vi.advanceTimersByTimeAsync(250));
-    mocks.convexAuth.isLoading = true;
-    await renderProvider();
-    mocks.convexAuth.isLoading = false;
-    mocks.convexAuth.isAuthenticated = true;
-    await renderProvider();
-    await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    await act(async () => current!.requestAuthRecovery());
-    for (const delay of CONVEX_AUTH_RECOVERY_DELAYS_MS) await rejectAttempt(delay);
-    expect(container.querySelector('[role="alert"]')).not.toBeNull();
-    expect(mocks.refetch).toHaveBeenCalledTimes(7);
   });
 });

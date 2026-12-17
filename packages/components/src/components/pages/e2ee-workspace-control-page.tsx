@@ -1,13 +1,30 @@
+import { cleanE2eeDeviceLabel, type E2eeDeviceNotes } from '@lody/shared/e2ee-device-notes';
+import { formatE2eeApprovalTime } from '../e2ee/e2ee-device-note';
+import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
+import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
+import { E2eeMemberActions, type E2eeMemberManagement } from './e2ee-member-actions';
 import * as stylex from '@stylexjs/stylex';
 import { Accordion } from '@lody/ui/accordion';
 import { Alert } from '@lody/ui/alert';
 import { Avatar } from '@lody/ui/avatar';
+import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { Button } from '@lody/ui/button';
+import { Collapsible } from '@lody/ui/collapsible';
+import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text as type } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState } from 'react';
+import {
+  Children,
+  Fragment,
+  isValidElement,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, CircleHelp, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronLeft, RefreshCw } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { ledgerRecordFields, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 import {
@@ -17,45 +34,18 @@ import {
   type LedgerMemberLabel,
   type LedgerOverview,
 } from '@/lib/e2ee-ledger-overview';
-import type { E2eeControlFailure } from '@/lib/e2ee-control-failure';
+import { custodyFailureMessages, type E2eeControlFailure } from '@/lib/e2ee-control-failure';
 import { LedgerVerificationCard } from './e2ee-ledger-verification';
+import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { CompactSection } from '../settings/compact-layout';
+import { useKeyReplacement } from '../settings/e2ee/key-replacement';
+import { SettingsPageActions } from '../settings/settings-page-header';
+import { settingsSurface as surface } from '../settings/surface';
 
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 
 const styles = stylex.create({
-  page: {
-    minHeight: '100vh',
-    overflowY: 'auto',
-    backgroundColor: colors.background,
-    color: colors.label,
-    paddingBlock: space[6],
-    paddingInline: { default: space[6], '@media (max-width: 520px)': space[4] },
-    fontSize: type.bodySize,
-    lineHeight: 1.45,
-  },
-  column: {
-    maxWidth: 600,
-    marginInline: 'auto',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[6],
-  },
-  back: { marginInlineStart: `calc(-1 * ${space[2]})`, alignSelf: 'flex-start' },
-  header: { display: 'flex', alignItems: 'center', gap: space[2] },
-  titleBlock: { flexGrow: 1, minWidth: 0 },
-  title: { fontSize: type.titleSize, lineHeight: type.titleLeading, fontWeight: 600, margin: 0 },
-  preview: { fontSize: type.footnoteSize, color: colors.tertiaryLabel },
-  help: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
-    padding: space[4],
-    borderRadius: radius.large,
-    backgroundColor: colors.secondaryBackground,
-    color: colors.secondaryLabel,
-    fontSize: type.subheadlineSize,
-    lineHeight: 1.6,
-  },
   helpIds: {
     display: 'grid',
     gridTemplateColumns: 'max-content minmax(0, 1fr)',
@@ -72,57 +62,6 @@ const styles = stylex.create({
     userSelect: 'text',
   },
   section: { display: 'flex', flexDirection: 'column', gap: space[2] },
-  sectionHeading: {
-    display: 'flex',
-    alignItems: 'baseline',
-    gap: space[2],
-    paddingInline: space[1],
-    fontSize: type.subheadlineSize,
-    fontWeight: 500,
-    color: colors.secondaryLabel,
-    margin: 0,
-  },
-  count: { color: colors.tertiaryLabel, fontWeight: 400 },
-  list: {
-    listStyle: 'none',
-    margin: 0,
-    paddingBlock: space[1],
-    paddingInline: space[4],
-    borderRadius: radius.large,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
-  },
-  memberRow: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[3],
-    minHeight: 44,
-    borderBottomWidth: { default: 1, ':last-child': 0 },
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
-  },
-  memberName: {
-    flexGrow: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontWeight: 500,
-  },
-  you: { color: colors.tertiaryLabel, fontWeight: 400, marginInlineStart: space[1.5] },
-  memberRole: {
-    width: '5em',
-    color: colors.secondaryLabel,
-    fontSize: type.subheadlineSize,
-    whiteSpace: 'nowrap',
-  },
-  memberDevices: {
-    minWidth: '4.5em',
-    textAlign: 'end',
-    color: colors.tertiaryLabel,
-    fontSize: type.footnoteSize,
-    whiteSpace: 'nowrap',
-  },
   history: {
     paddingInline: space[4],
     borderRadius: radius.large,
@@ -189,55 +128,229 @@ const styles = stylex.create({
     fontSize: type.footnoteSize,
   },
   quiet: { color: colors.tertiaryLabel, fontSize: type.footnoteSize },
+  loadingRow: { display: 'flex', alignItems: 'center', gap: space[2] },
   muted: { color: colors.secondaryLabel },
+  page: {
+    boxSizing: 'border-box',
+    height: { default: '100vh', '@supports (height: 100dvh)': '100dvh' },
+    overflowY: 'auto',
+    backgroundColor: colors.background,
+    color: colors.label,
+    paddingTop: `max(${space[6]}, env(safe-area-inset-top))`,
+    paddingBottom: `max(${space[6]}, env(safe-area-inset-bottom))`,
+    paddingInline: { default: space[6], '@media (max-width: 520px)': space[4] },
+    fontSize: type.bodySize,
+    lineHeight: 1.45,
+  },
+  column: {
+    maxWidth: 640,
+    marginInline: 'auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[6],
+  },
+  pageHeader: { display: 'flex', alignItems: 'center', gap: space[2] },
+  pageTitle: {
+    flexGrow: 1,
+    minWidth: 0,
+    margin: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: type.titleSize,
+    lineHeight: type.titleLeading,
+    fontWeight: 600,
+  },
+  sections: { display: 'flex', flexDirection: 'column', gap: space[6], minWidth: 0 },
+  group: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    minWidth: 0,
+    paddingTop: space[3],
+  },
+  /** Name, role and menu stay on one line at every width. */
+  memberRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[3],
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  memberText: { flexGrow: 1, minWidth: 0, overflowWrap: 'anywhere' },
+  groupTitle: {
+    margin: 0,
+    fontSize: type.headlineSize,
+    lineHeight: type.headlineLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
 });
 
-const failureMessage: Record<E2eeControlFailure['kind'], string> = {
-  network: 'e2ee.control.failure.network',
-  auth: 'e2ee.control.failure.auth',
-  server: 'e2ee.control.failure.server',
-  mode: 'e2ee.control.failure.mode',
-  upgrade: 'e2ee.control.failure.upgrade',
-  'identity-conflict': 'e2ee.control.failure.identityConflict',
-  'progress-conflict': 'e2ee.control.failure.progressConflict',
-  'local-corrupt': 'e2ee.control.failure.localCorrupt',
+/** Splits host children by their `E2eeConsoleSection` tab; unmarked children stay on Overview. */
+function sectionsByTab(children: ReactNode) {
+  const byTab = new Map<E2eeConsoleTab, ReactNode[]>();
+  const visit = (nodes: ReactNode) =>
+    Children.forEach(nodes, (child) => {
+      if (child === null || child === undefined || child === false) return;
+      // Hosts group sections in fragments; React does not flatten those for us.
+      if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment) {
+        visit(child.props.children);
+        return;
+      }
+      place(child);
+    });
+  const place = (child: ReactNode) => {
+    const tab =
+      isValidElement<{ tab?: E2eeConsoleTab }>(child) && child.type === E2eeConsoleSection
+        ? (child.props.tab ?? 'overview')
+        : 'overview';
+    byTab.set(tab, [...(byTab.get(tab) ?? []), child]);
+  };
+  visit(children);
+  return byTab;
+}
+
+type FailureAction = 'refresh' | 'devices' | 'recovery' | 'security' | 'repair' | 'update';
+
+/** One card per failure: a conclusion, one reason that says what is still safe, and
+ * the single next step. Diagnostics stay available but secondary. */
+const failureCards: Record<
+  E2eeControlFailure['kind'],
+  { title: string; body: string; action?: FailureAction; secondary?: FailureAction }
+> = {
+  'approval-required': {
+    title: 'e2ee.pair.desktopApprovalRequired',
+    body: 'e2ee.pair.help',
+    action: 'devices',
+  },
+  'local-identity': {
+    title: 'e2ee.failure.identity.title',
+    body: 'e2ee.failure.identity.body',
+    action: 'devices',
+    secondary: 'recovery',
+  },
+  'custody-locked': {
+    title: 'e2ee.custody.locked.title',
+    body: custodyFailureMessages['custody-locked'],
+    action: 'refresh',
+  },
+  'custody-indeterminate': {
+    title: 'e2ee.custody.indeterminate.title',
+    body: custodyFailureMessages['custody-indeterminate'],
+    action: 'refresh',
+  },
+  'custody-unavailable': {
+    title: 'e2ee.custody.unavailable.title',
+    body: custodyFailureMessages['custody-unavailable'],
+    action: 'update',
+  },
+  network: {
+    title: 'e2ee.control.status.unreachable',
+    body: 'e2ee.control.failure.network',
+    action: 'refresh',
+  },
+  auth: { title: 'e2ee.failure.auth.title', body: 'e2ee.control.failure.auth' },
+  server: {
+    title: 'e2ee.failure.server.title',
+    body: 'e2ee.control.failure.server',
+    action: 'refresh',
+  },
+  mode: {
+    title: 'e2ee.control.status.stopped',
+    body: 'e2ee.control.failure.mode',
+    action: 'refresh',
+  },
+  upgrade: {
+    title: 'e2ee.failure.upgrade.title',
+    body: 'e2ee.control.failure.upgrade',
+    action: 'update',
+  },
+  'wasm-unavailable': {
+    title: 'e2ee.failure.wasmUnavailable.title',
+    body: 'e2ee.failure.wasmUnavailable.body',
+  },
+  'identity-conflict': {
+    title: 'e2ee.failure.identityConflict.title',
+    body: 'e2ee.control.failure.identityConflict',
+    action: 'security',
+  },
+  'progress-conflict': {
+    title: 'e2ee.failure.progressConflict.title',
+    body: 'e2ee.control.failure.progressConflict',
+  },
+  'local-corrupt': {
+    title: 'e2ee.failure.localCorrupt.title',
+    body: 'e2ee.control.failure.localCorrupt',
+    action: 'repair',
+  },
+};
+
+const failureActionLabel: Record<FailureAction, string> = {
+  refresh: 'e2ee.failure.action.refresh',
+  devices: 'e2ee.failure.action.devices',
+  recovery: 'e2ee.failure.action.recovery',
+  security: 'e2ee.failure.action.security',
+  repair: 'e2ee.control.repairLocal',
+  update: 'e2ee.failure.action.update',
 };
 
 /** Network and sign-in problems clear on their own; the rest stop verification. */
 const failureTone = (kind: E2eeControlFailure['kind']) =>
-  kind === 'network' || kind === 'auth' ? 'warning' : 'danger';
+  kind === 'network' || kind === 'auth' || kind === 'approval-required' || kind === 'custody-locked'
+    ? 'warning'
+    : 'danger';
 
 function FailurePanel(props: {
   failure: E2eeControlFailure;
   diagnostics: () => string;
   onRepairLocal: () => void;
   onResetProgress: () => void;
+  onRefresh: () => void;
+  /** Undefined for a section this surface can neither show nor open. */
+  navigate: (tab: E2eeConsoleTab) => (() => void) | undefined;
+  /** Pairs this device; the device list cannot. Undefined where nothing here can start it. */
+  onAuthorizeDevice?: () => void;
+  /** Absent where the host cannot check for app updates; the card then has no update button. */
+  onCheckForUpdates?: () => void;
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState<'idle' | 'copied' | 'shown'>('idle');
   const [confirmReset, setConfirmReset] = useState(false);
   const [report, setReport] = useState<string | null>(null);
+  const card = failureCards[props.failure.kind];
   const copy = async () => {
     const text = props.diagnostics();
     setReport(text);
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextToClipboard(text);
       setCopied('copied');
     } catch {
       // Clipboard access can be denied; the report stays selectable below.
       setCopied('shown');
     }
   };
+  const handlers: Record<FailureAction, (() => void) | undefined> = {
+    refresh: props.onRefresh,
+    devices: props.onAuthorizeDevice,
+    recovery: props.navigate('recovery'),
+    security: props.navigate('security'),
+    repair: props.onRepairLocal,
+    update: props.onCheckForUpdates,
+  };
+  // Only actions that do something are shown.
+  const actionButton = (action: FailureAction | undefined, variant: 'primary' | 'secondary') => {
+    const run = action ? handlers[action] : undefined;
+    return action && run ? (
+      <Button variant={variant} data-failure-action={action} onClick={run}>
+        {t(failureActionLabel[action])}
+      </Button>
+    ) : null;
+  };
   return (
-    <Alert.Root tone={failureTone(props.failure.kind)}>
-      <Alert.Title>
-        {failureTone(props.failure.kind) === 'warning'
-          ? t('e2ee.control.status.unreachable')
-          : t('e2ee.control.status.stopped')}
-      </Alert.Title>
-      <Alert.Description>
-        {t(failureMessage[props.failure.kind], { code: props.failure.code })}
-      </Alert.Description>
+    <Alert.Root tone={failureTone(props.failure.kind)} data-failure-kind={props.failure.kind}>
+      <Alert.Title>{t(card.title)}</Alert.Title>
+      <Alert.Description>{t(card.body)}</Alert.Description>
       {confirmReset && (
         <Alert.Description>{t('e2ee.control.resetProgressWarning')}</Alert.Description>
       )}
@@ -253,16 +366,16 @@ function FailurePanel(props: {
           </>
         ) : (
           <>
-            <Button variant="secondary" onClick={() => void copy()}>
+            {actionButton(card.action, 'primary')}
+            {actionButton(card.secondary, 'secondary')}
+            <Button
+              variant={card.action && handlers[card.action] ? 'ghost' : 'secondary'}
+              onClick={() => void copy()}
+            >
               {copied === 'copied'
                 ? t('e2ee.control.diagnosticsCopied')
                 : t('e2ee.control.copyDiagnostics')}
             </Button>
-            {props.failure.kind === 'local-corrupt' && (
-              <Button variant="secondary" onClick={props.onRepairLocal}>
-                {t('e2ee.control.repairLocal')}
-              </Button>
-            )}
             {props.failure.kind === 'progress-conflict' && (
               <Button variant="ghost" onClick={() => setConfirmReset(true)}>
                 {t('e2ee.control.resetProgress')}
@@ -271,6 +384,7 @@ function FailurePanel(props: {
           </>
         )}
       </Alert.Actions>
+      {props.failure.kind === 'server' && <E2eeDiagnosticCode code={props.failure.code} />}
       {report !== null && (
         <details open={copied === 'shown'}>
           <summary>{t('e2ee.control.diagnostics')}</summary>
@@ -298,11 +412,20 @@ function useMemberNames(
 ) {
   const { t } = useTranslation();
   return useMemo(() => {
-    const merged = new Map(profiles);
+    const merged = new Map<string, E2eeMemberProfile>();
+    for (const member of overview?.members ?? []) {
+      const profile = profiles?.get(member.userId);
+      if (profile) merged.set(member.membershipId, profile);
+    }
     let self: string | null = null;
     // Only a creation pin on this device ties the genesis member to this account.
     const genesis = overview?.events[0];
-    if (history?.locallyPinned === true && you && genesis?.type === 'genesis') {
+    if (
+      profiles === undefined &&
+      history?.locallyPinned === true &&
+      you &&
+      genesis?.type === 'genesis'
+    ) {
       self = genesis.actor.membershipId;
       merged.set(self, you);
     }
@@ -313,13 +436,25 @@ function useMemberNames(
     const name: ResolveMember = (member) =>
       member === null
         ? t('e2ee.summary.unknownSigner')
-        : (merged.get(member.membershipId)?.name ?? fallback(member));
+        : (cleanE2eeDeviceLabel(merged.get(member.membershipId)?.name) ?? fallback(member));
     return { name, profile: (id: string) => merged.get(id), self, fallback };
   }, [history, overview, profiles, you, t]);
 }
 
-function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSummary): string {
+const noteLabel = (label: string | undefined, t: TFunction) =>
+  label && `${label} (${t('e2ee.deviceIdentity.noteMarker')})`;
+
+function eventSentence(
+  t: TFunction,
+  name: ResolveMember,
+  notes: E2eeDeviceNotes | undefined,
+  event: LedgerEventSummary
+): string {
   const actor = name(event.actor);
+  const device = (id: string) => {
+    const label = notes?.get(id)?.label;
+    return label ? `${label} · ${shortId(id)}` : shortId(id);
+  };
   switch (event.type) {
     case 'genesis':
       return t('e2ee.summary.genesis', { actor });
@@ -332,86 +467,177 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
         role: t(`e2ee.values.${event.role}`),
       });
     case 'admitDevice':
+      if (event.kind === 'personal' && notes?.get(event.device)?.label)
+        return t('e2ee.summary.admitNamedDevice', { actor, device: device(event.device) });
       return t('e2ee.summary.admitDevice', {
         actor,
-        device: shortId(event.device),
+        device: device(event.device),
         kind: t(`e2ee.values.${event.kind}`),
       });
     case 'revokeDevice':
       return event.owner === null
-        ? t('e2ee.summary.revokeUnknownDevice', { actor, device: shortId(event.device) })
+        ? t('e2ee.summary.revokeUnknownDevice', { actor, device: device(event.device) })
         : t('e2ee.summary.revokeDevice', {
             actor,
             owner: name(event.owner),
-            device: shortId(event.device),
+            device: device(event.device),
           });
     case 'transferOwner':
       return t('e2ee.summary.transferOwner', { actor, member: name(event.member) });
+    case 'abandonEpoch':
+      return t('e2ee.summary.abandonEpoch', {
+        actor,
+        epoch: event.epoch,
+        baseEpoch: event.baseEpoch,
+      });
     case 'publishEpoch':
       return t('e2ee.summary.publishEpoch', { actor, epoch: event.epoch });
+    case 'removeMember':
+      return t('e2ee.summary.removeMember', { actor, member: name(event.member) });
+    case 'admitCloudMachine':
+      return t(event.rekey ? 'e2ee.summary.rekeyCloudMachine' : 'e2ee.summary.admitCloudMachine', {
+        actor,
+        machine: event.machineId,
+        device: device(event.machine),
+      });
+    case 'revokeCloudMachine':
+      return t('e2ee.summary.revokeCloudMachine', { actor, device: device(event.machine) });
+    case 'revokeCloudMachineAndPublishEpoch':
+      return t('e2ee.summary.revokeCloudMachineAndPublishEpoch', {
+        actor,
+        device: device(event.machine),
+      });
     case 'removeMemberAndPublishEpoch':
       return t('e2ee.summary.removeMemberAndPublishEpoch', {
         actor,
         member: name(event.member),
         epoch: event.epoch,
       });
+    case 'revokeDeviceAndPublishEpoch':
+      return event.owner === null
+        ? t('e2ee.summary.revokeUnknownDeviceAndPublishEpoch', {
+            actor,
+            device: device(event.device),
+          })
+        : t('e2ee.summary.revokeDeviceAndPublishEpoch', {
+            actor,
+            owner: name(event.owner),
+            device: device(event.device),
+          });
+    case 'checkpoint':
+      return t('e2ee.summary.checkpoint', { actor, position: event.parentPosition });
     case 'declareCapabilities':
     default:
       return t('e2ee.summary.declareCapabilities', { actor, capabilities: event.capabilities });
   }
 }
 
+/** The device a record is about, in the order its note is worth showing. */
+const eventDevice = (event: LedgerEventSummary): string | undefined =>
+  'device' in event ? event.device : 'machine' in event ? event.machine : undefined;
+/** Only records that add a device happened at its approval time. */
+const addsDevice = (event: LedgerEventSummary) =>
+  event.type === 'admitDevice' ||
+  event.type === 'admitMember' ||
+  event.type === 'admitCloudMachine';
+
 function MembersSection(props: {
   overview: LedgerOverview;
+  deviceNotes?: E2eeDeviceNotes | undefined;
   names: ReturnType<typeof useMemberNames>;
+  management?: E2eeMemberManagement;
+  description?: string;
+  replaceKey: (rotate: () => Promise<void>) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const { names } = props;
+  const [actionError, setActionError] = useState<string>();
   return (
-    <section aria-label={t('e2ee.control.members')} {...stylex.props(styles.section)}>
-      <h2 {...stylex.props(styles.sectionHeading)}>
-        {t('e2ee.control.members')}
-        <span {...stylex.props(styles.count)}>{props.overview.members.length}</span>
-      </h2>
-      <ul {...stylex.props(styles.list)}>
+    <div data-testid="e2ee-members" {...stylex.props(styles.group)}>
+      {actionError && (
+        <Alert.Root tone="warning" data-testid="e2ee-member-action-error">
+          <Alert.Description>{t(actionError)}</Alert.Description>
+        </Alert.Root>
+      )}
+      <CompactSection
+        title={t('workspace.members.title')}
+        {...(props.description ? { description: props.description } : {})}
+      >
         {props.overview.members.map((member) => {
           const profile = names.profile(member.membershipId);
           const name = names.name(member);
+          const role = t(`e2ee.values.${member.role}`);
           return (
-            <li key={member.membershipId} {...stylex.props(styles.memberRow)}>
+            <div
+              data-testid="e2ee-member"
+              data-membership-id={member.membershipId}
+              key={member.membershipId}
+              {...stylex.props(styles.memberRow)}
+            >
               <Avatar.Root size="medium">
-                {profile?.image != null && profile.image !== '' ? (
-                  <Avatar.Image src={profile.image} alt="" />
-                ) : null}
+                <CachedAvatarImage src={profile?.image} alt="" />
                 <Avatar.Fallback>
                   {profile ? name.slice(0, 1).toUpperCase() : (member.ordinal ?? '?')}
                 </Avatar.Fallback>
               </Avatar.Root>
-              <span {...stylex.props(styles.memberName)}>
-                {name}
-                {names.self === member.membershipId && (
-                  <span {...stylex.props(styles.you)}>{t('e2ee.control.you')}</span>
-                )}
-              </span>
-              <span {...stylex.props(styles.memberRole)}>{t(`e2ee.values.${member.role}`)}</span>
-              <span
-                title={member.devices
-                  .map((device) => `${shortId(device.key)} · ${t(`e2ee.values.${device.kind}`)}`)
-                  .join('\n')}
-                {...stylex.props(styles.memberDevices)}
-              >
-                {t('e2ee.control.deviceCount', { count: member.devices.length })}
-              </span>
-            </li>
+              <div {...stylex.props(styles.memberText)}>
+                <p {...stylex.props(surface.rowLabel)}>
+                  {names.self === member.membershipId ? `${name}${t('e2ee.control.you')}` : name}
+                </p>
+                <p
+                  title={member.devices
+                    .map((device) =>
+                      [
+                        noteLabel(props.deviceNotes?.get(device.key)?.label, t),
+                        shortId(device.key),
+                        t(`e2ee.values.${device.kind}`),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    )
+                    .join('\n')}
+                  {...stylex.props(surface.rowHelper)}
+                >
+                  {t('e2ee.control.deviceCount', { count: member.devices.length })}
+                </p>
+              </div>
+              <span {...stylex.props(styles.muted)}>{role}</span>
+              {props.management && (
+                <E2eeMemberActions
+                  member={member}
+                  name={name}
+                  management={props.management}
+                  replaceKey={props.replaceKey}
+                  onError={setActionError}
+                />
+              )}
+            </div>
           );
         })}
-      </ul>
-    </section>
+      </CompactSection>
+    </div>
   );
 }
 
+export type E2eeControlPresentation = 'page' | 'encryption' | 'members';
+
 export interface E2eeWorkspaceControlPageProps {
+  memberManagement?: E2eeMemberManagement;
+  accountId?: string | null;
   workspaceId: string;
+  /** Display name for the title; the ledger never carries one. */
+  workspaceName?: string;
+  /** `page` fills the window for a workspace that cannot be opened; `encryption` and
+   * `members` are the bodies of the Settings pages of the same name. */
+  presentation?: E2eeControlPresentation;
+  /** The section to bring into view once the ledger has loaded. */
+  initialSection?: E2eeConsoleTab;
+  /** Opens a section this presentation does not draw; undefined where nothing can. */
+  openSection?: (tab: E2eeConsoleTab) => (() => void) | undefined;
+  /** Shown instead of the verified member list while there is no ledger to read. */
+  membersFallback?: ReactNode;
+  /** This device's verified role, when the host has opened it. Display only. */
+  memberRole?: 'owner' | 'admin' | 'member' | 'guest' | null;
   genesisHash?: string;
   history: VerifiedLedgerHistory | null;
   loading: boolean;
@@ -419,8 +645,11 @@ export interface E2eeWorkspaceControlPageProps {
   unavailable?: boolean;
   /** The signed-in account; shown on the genesis member only when this device holds the creation pin. */
   you?: E2eeMemberProfile;
-  /** Server-provided display profiles by membership ID. Display only: verify with the ledger code. */
+  /** Server-provided display profiles by crypto user ID. Display only: verify with the ledger code. */
   memberProfiles?: ReadonlyMap<string, E2eeMemberProfile>;
+  /** Device notes from the open workspace's encrypted content. Display only; absent or
+   * empty when the workspace is not open, and rows then show device IDs. */
+  deviceNotes?: E2eeDeviceNotes;
   /** Builds the support report on demand; it contains no keys or record bodies. */
   diagnostics: () => string;
   /** Deletes only unreadable optional caches, then refreshes. */
@@ -429,170 +658,375 @@ export interface E2eeWorkspaceControlPageProps {
   onResetProgress: () => void;
   onLoadMore: () => void;
   onRefresh: () => void;
-  onBack: () => void;
+  /** Leaves the full-screen page for another workspace. */
+  onBack?: () => void;
+  /** Present only after the owning host accepted this device's read-open. */
+  onOpen?: () => void;
+  /** Disables the Open workspace button while route metadata is still settling. */
+  openDisabled?: boolean;
+  /** Additional status notices rendered inside the main scroll body. */
+  notices?: ReactNode;
+  /** Present where the host can check for app updates (desktop). */
+  onCheckForUpdates?: () => void;
+  /** Host-owned content; wrap it in `E2eeConsoleSection` to place it in a section. */
+  children?: ReactNode;
 }
 
-/** Standalone control surface: it never mounts a workspace document or execution runtime. */
+/** The verified ledger's views: Settings > Encryption, the member list of Settings >
+ * Members, and the full-screen page for a workspace this device cannot open. It never
+ * mounts a workspace document or execution runtime. */
 export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { history } = props;
   const overview = useMemo(() => (history ? ledgerOverview(history) : null), [history]);
   const names = useMemberNames(history, overview, props.memberProfiles, props.you);
-  const [helpOpen, setHelpOpen] = useState(false);
+  const sections = sectionsByTab(props.children);
   const total = history?.page.checkpoint.length ?? 0;
-  return (
-    <main {...stylex.props(styles.page)}>
-      <div {...stylex.props(styles.column)}>
-        <Button variant="ghost" size="small" onClick={props.onBack} {...stylex.props(styles.back)}>
-          <ChevronLeft size={14} aria-hidden="true" />
-          {t('e2ee.control.back')}
-        </Button>
-        <header {...stylex.props(styles.header)}>
-          <div {...stylex.props(styles.titleBlock)}>
-            <h1 {...stylex.props(styles.title)}>{t('e2ee.control.title')}</h1>
-            <span {...stylex.props(styles.preview)}>{t('e2ee.control.badge')}</span>
-          </div>
-          <Button
-            variant="ghost"
-            icon
-            aria-label={t('e2ee.control.refresh')}
-            title={t('e2ee.control.refresh')}
-            disabled={props.loading}
-            onClick={props.onRefresh}
-          >
-            <RefreshCw size={16} aria-hidden="true" />
-          </Button>
-          <Button
-            variant="ghost"
-            icon
-            aria-label={t('e2ee.control.help')}
-            aria-expanded={helpOpen}
-            title={t('e2ee.control.help')}
-            onClick={() => setHelpOpen((open) => !open)}
-          >
-            <CircleHelp size={16} aria-hidden="true" />
-          </Button>
-        </header>
-        {helpOpen && (
-          <div {...stylex.props(styles.help)}>
-            <p>{t('e2ee.verify.hint')}</p>
-            <p>{t('e2ee.verify.hintCaveat')}</p>
-            <p>{t('e2ee.control.contentUnavailable')}</p>
-            <dl {...stylex.props(styles.helpIds)}>
-              <dt>{t('e2ee.control.workspace')}</dt>
-              <dd {...stylex.props(styles.id)}>{props.workspaceId}</dd>
-              {props.genesisHash !== undefined && (
+  const presentation = props.presentation ?? 'page';
+  const anchors = useRef(new Map<E2eeConsoleTab, HTMLElement>());
+  const anchor = (tab: E2eeConsoleTab) => (element: HTMLElement | null) => {
+    if (element) anchors.current.set(tab, element);
+    else anchors.current.delete(tab);
+  };
+  const show = (tab: E2eeConsoleTab) =>
+    anchors.current.get(tab)?.scrollIntoView?.({ block: 'start' });
+  const drawn: Record<E2eeConsoleTab, boolean> = {
+    overview: false,
+    members: false,
+    devices: presentation === 'encryption' && sections.has('devices'),
+    recovery: presentation !== 'members' && sections.has('recovery'),
+    security: presentation !== 'members' && history !== null,
+  };
+  const navigate = (tab: E2eeConsoleTab) =>
+    drawn[tab] ? () => show(tab) : props.openSection?.(tab);
+  const settled = !props.loading;
+  useEffect(() => {
+    if (settled && props.initialSection) show(props.initialSection);
+  }, [settled, props.initialSection]);
+  const mayManage =
+    props.memberManagement !== undefined ||
+    props.memberRole === 'owner' ||
+    props.memberRole === 'admin';
+  const rotationRequired = history?.view.inspectState().epoch.rotationRequired === true;
+  const rotate = props.memberManagement?.rotate;
+  const replacement = useKeyReplacement(props.accountId, props.workspaceId, rotationRequired);
+  const replaceKeyAfterRemoval = (work: () => Promise<void>) =>
+    replacement.run(async () => {
+      try {
+        await work();
+      } catch (error) {
+        // The page was left before the replacement started; the ledger still asks for it.
+        if (!(error instanceof Error && error.message === 'e2ee_not_open')) throw error;
+      }
+    }, true);
+  const failureKind = replacement.failure && managementFailureKind(replacement.failure.error);
+  const keyUpdateMessage = replacement.running
+    ? 'e2ee.members.rotateRetrying'
+    : replacement.failure?.afterRemoval
+      ? 'e2ee.members.rotateFailed'
+      : failureKind === 'generic'
+        ? 'e2ee.members.rotateRetryFailed'
+        : failureKind && `e2ee.members.rotateError.${failureKind}`;
+
+  const statusNotices = (
+    <>
+      {props.unavailable === true && (
+        <Alert.Root tone="neutral">
+          <Alert.Description>{t('e2ee.control.unavailable')}</Alert.Description>
+        </Alert.Root>
+      )}
+      {props.failure && (
+        <FailurePanel
+          failure={props.failure}
+          diagnostics={props.diagnostics}
+          onRepairLocal={props.onRepairLocal}
+          onResetProgress={props.onResetProgress}
+          onRefresh={props.onRefresh}
+          navigate={navigate}
+          onAuthorizeDevice={props.openSection?.('devices')}
+          {...(props.onCheckForUpdates ? { onCheckForUpdates: props.onCheckForUpdates } : {})}
+        />
+      )}
+      {history?.upgradeRequiredAt !== undefined && (
+        <Alert.Root tone="warning">
+          <Alert.Description>
+            {t('e2ee.control.upgradeStop', { position: history.upgradeRequiredAt })}
+          </Alert.Description>
+        </Alert.Root>
+      )}
+      {props.notices}
+      {props.loading && !history && (
+        <p role="status" {...stylex.props(styles.quiet, styles.loadingRow)}>
+          <Spinner size="small" />
+          {t('e2ee.control.loading')}
+        </p>
+      )}
+      {presentation === 'members' && keyUpdateMessage && (
+        <Alert.Root
+          tone={replacement.running ? 'neutral' : 'warning'}
+          data-testid="e2ee-member-rotate-failed"
+        >
+          <Alert.Description role="status">{t(keyUpdateMessage)}</Alert.Description>
+          <Alert.Actions>
+            <Button
+              data-testid="e2ee-member-rotate-retry"
+              size="small"
+              disabled={!rotate || replacement.running}
+              onClick={() => {
+                if (rotate) void replacement.run(rotate);
+              }}
+            >
+              {replacement.running ? (
                 <>
-                  <dt>{t('e2ee.control.genesis')}</dt>
-                  <dd {...stylex.props(styles.id)}>{props.genesisHash}</dd>
+                  <Spinner size="small" />
+                  {t('e2ee.security.complete')}
                 </>
+              ) : (
+                t('e2ee.members.rotateRetry')
               )}
-            </dl>
-          </div>
-        )}
-        {props.unavailable === true && (
-          <Alert.Root tone="neutral">
-            <Alert.Description>{t('e2ee.control.unavailable')}</Alert.Description>
-          </Alert.Root>
-        )}
-        {props.failure && (
-          <FailurePanel
-            failure={props.failure}
-            diagnostics={props.diagnostics}
-            onRepairLocal={props.onRepairLocal}
-            onResetProgress={props.onResetProgress}
-          />
-        )}
-        {history?.upgradeRequiredAt !== undefined && (
-          <Alert.Root tone="warning">
-            <Alert.Description>
-              {t('e2ee.control.upgradeStop', { position: history.upgradeRequiredAt })}
-            </Alert.Description>
-          </Alert.Root>
-        )}
-        {props.loading && !history && (
-          <p role="status" {...stylex.props(styles.quiet)}>
-            {t('e2ee.control.loading')}
-          </p>
-        )}
-        {history && <LedgerVerificationCard history={history} />}
-        {history && overview && <MembersSection overview={overview} names={names} />}
-        {history && overview && (
-          <section aria-label={t('e2ee.control.history')} {...stylex.props(styles.section)}>
-            <h2 {...stylex.props(styles.sectionHeading)}>
-              {t('e2ee.control.history')}
-              <span {...stylex.props(styles.count)}>
-                {history.view.length < total ? `${history.view.length} / ${total}` : total}
-              </span>
-            </h2>
-            <div {...stylex.props(styles.history)}>
-              <Accordion.Root multiple>
-                {history.records.map((record, position) => {
-                  const event = overview.events[position];
-                  return (
-                    <Accordion.Item key={record.hash} value={record.hash}>
-                      <Accordion.Trigger>
-                        <span {...stylex.props(styles.eventRow)}>
-                          <span {...stylex.props(styles.eventIndex)}>{record.index + 1}</span>
-                          <span {...stylex.props(styles.eventText)}>
-                            {eventSentence(t, names.name, event)}
-                          </span>
+            </Button>
+          </Alert.Actions>
+        </Alert.Root>
+      )}
+      {presentation === 'members' && !keyUpdateMessage && rotationRequired && (
+        <Alert.Root tone="warning">
+          <Alert.Description>{t('e2ee.members.rotationHint')}</Alert.Description>
+          {rotate && (
+            <Alert.Actions>
+              <Button
+                variant="primary"
+                size="small"
+                data-testid="e2ee-rotation-required-rotate"
+                onClick={() => void replacement.run(rotate)}
+              >
+                {t('e2ee.security.complete')}
+              </Button>
+            </Alert.Actions>
+          )}
+        </Alert.Root>
+      )}
+    </>
+  );
+
+  // The full record, with hashes and fields, is for auditing: closed until asked for.
+  // It stays mounted so its loaded pages and open rows survive closing it.
+  const historySection = history && overview && (
+    <section aria-label={t('e2ee.control.history')} {...stylex.props(styles.section)}>
+      <Collapsible.Root>
+        <Collapsible.Trigger
+          render={<Button variant="ghost" size="small" data-testid="e2ee-history-toggle" />}
+        >
+          {t('e2ee.control.historyToggle', {
+            shown: history.view.length < total ? `${history.view.length} / ${total}` : total,
+          })}
+          <ChevronDown size={14} aria-hidden="true" />
+        </Collapsible.Trigger>
+        <Collapsible.Panel keepMounted>
+          <div {...stylex.props(styles.history)}>
+            <Accordion.Root multiple>
+              {history.records.map((record, position) => {
+                const event = overview.events[position];
+                const note = props.deviceNotes?.get(eventDevice(event) ?? '');
+                const approvedAt = addsDevice(event) ? note?.approvedAt : undefined;
+                return (
+                  <Accordion.Item key={record.hash} value={record.hash}>
+                    <Accordion.Trigger>
+                      <span {...stylex.props(styles.eventRow)}>
+                        <span {...stylex.props(styles.eventIndex)}>{record.index + 1}</span>
+                        <span {...stylex.props(styles.eventText)}>
+                          {eventSentence(t, names.name, props.deviceNotes, event)}
+                          {approvedAt !== undefined && (
+                            <span {...stylex.props(styles.muted)}>
+                              {' · '}
+                              <time dateTime={new Date(approvedAt).toISOString()}>
+                                {formatE2eeApprovalTime(approvedAt, i18n?.language)}
+                              </time>
+                            </span>
+                          )}
                         </span>
-                      </Accordion.Trigger>
-                      <Accordion.Panel>
-                        <div {...stylex.props(styles.panel)}>
-                          <dl {...stylex.props(styles.fields)}>
-                            <dt {...stylex.props(styles.fieldName)}>
-                              {t('e2ee.control.operation')}
-                            </dt>
-                            <dd {...stylex.props(styles.muted)}>
-                              {t(`e2ee.events.${event.type}`)}
-                            </dd>
-                            <dt {...stylex.props(styles.fieldName)}>{t('e2ee.fields.hash')}</dt>
-                            <dd {...stylex.props(styles.value)}>{record.hash}</dd>
-                            {Object.entries(ledgerRecordFields(record.body)).map(([key, value]) => (
-                              <div key={key} {...stylex.props(styles.fieldPair)}>
-                                <dt {...stylex.props(styles.fieldName)}>
-                                  {t(`e2ee.fields.${key}`)}
-                                </dt>
-                                <dd {...stylex.props(styles.value)}>
-                                  {value === null
-                                    ? t('e2ee.fields.noExpiry')
-                                    : key === 'role' || key === 'kind'
-                                      ? t(`e2ee.values.${value}`)
-                                      : value}
-                                </dd>
-                              </div>
-                            ))}
-                          </dl>
-                          <details>
-                            <summary {...stylex.props(styles.rawToggle)}>
-                              {t('e2ee.control.raw')}
-                            </summary>
-                            <pre {...stylex.props(styles.raw)}>{record.rawHex}</pre>
-                          </details>
-                        </div>
-                      </Accordion.Panel>
-                    </Accordion.Item>
-                  );
-                })}
-              </Accordion.Root>
+                      </span>
+                    </Accordion.Trigger>
+                    <Accordion.Panel>
+                      <div {...stylex.props(styles.panel)}>
+                        <dl {...stylex.props(styles.fields)}>
+                          <dt {...stylex.props(styles.fieldName)}>{t('e2ee.control.operation')}</dt>
+                          <dd {...stylex.props(styles.muted)}>{t(`e2ee.events.${event.type}`)}</dd>
+                          {note?.label && (
+                            <div {...stylex.props(styles.fieldPair)}>
+                              <dt {...stylex.props(styles.fieldName)}>
+                                {t('e2ee.deviceIdentity.note')}
+                              </dt>
+                              <dd dir="auto" {...stylex.props(styles.muted)}>
+                                {note.label}
+                              </dd>
+                            </div>
+                          )}
+                          <dt {...stylex.props(styles.fieldName)}>{t('e2ee.fields.hash')}</dt>
+                          <dd {...stylex.props(styles.value)}>{record.hash}</dd>
+                          {Object.entries(ledgerRecordFields(record.body)).map(([key, value]) => (
+                            <div key={key} {...stylex.props(styles.fieldPair)}>
+                              <dt {...stylex.props(styles.fieldName)}>{t(`e2ee.fields.${key}`)}</dt>
+                              <dd {...stylex.props(styles.value)}>
+                                {value === null
+                                  ? t('e2ee.fields.noExpiry')
+                                  : key === 'role' || key === 'kind'
+                                    ? t(`e2ee.values.${value}`)
+                                    : value}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                        <details>
+                          <summary {...stylex.props(styles.rawToggle)}>
+                            {t('e2ee.control.raw')}
+                          </summary>
+                          <pre {...stylex.props(styles.raw)}>{record.rawHex}</pre>
+                        </details>
+                      </div>
+                    </Accordion.Panel>
+                  </Accordion.Item>
+                );
+              })}
+            </Accordion.Root>
+          </div>
+          {history.page.nextCursor !== null && history.upgradeRequiredAt === undefined && (
+            <div {...stylex.props(styles.footer)}>
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={props.loading}
+                onClick={props.onLoadMore}
+              >
+                {t('e2ee.control.loadMore')}
+              </Button>
+              {history.continuityPending && <span>{t('e2ee.control.continuityPending')}</span>}
             </div>
-            {history.page.nextCursor !== null && history.upgradeRequiredAt === undefined && (
-              <div {...stylex.props(styles.footer)}>
-                <Button
-                  size="small"
-                  variant="secondary"
-                  disabled={props.loading}
-                  onClick={props.onLoadMore}
-                >
-                  {t('e2ee.control.loadMore')}
-                </Button>
-                {history.continuityPending && <span>{t('e2ee.control.continuityPending')}</span>}
-              </div>
-            )}
-          </section>
+          )}
+        </Collapsible.Panel>
+      </Collapsible.Root>
+    </section>
+  );
+
+  const supportIds = (
+    <details>
+      <summary {...stylex.props(styles.rawToggle)}>{t('e2ee.control.supportIds')}</summary>
+      <dl {...stylex.props(styles.helpIds)}>
+        <dt>{t('e2ee.control.workspace')}</dt>
+        <dd {...stylex.props(styles.id)}>{props.workspaceId}</dd>
+        {props.genesisHash !== undefined && (
+          <>
+            <dt>{t('e2ee.control.genesis')}</dt>
+            <dd {...stylex.props(styles.id)}>{props.genesisHash}</dd>
+          </>
         )}
+      </dl>
+    </details>
+  );
+  const refreshButton = (
+    <Button
+      variant="ghost"
+      size="small"
+      icon
+      aria-label={t('e2ee.control.refresh')}
+      title={t('e2ee.control.refresh')}
+      disabled={props.loading}
+      onClick={props.onRefresh}
+    >
+      <RefreshCw size={16} aria-hidden="true" />
+    </Button>
+  );
+  const group = (tab: E2eeConsoleTab, content: ReactNode) => (
+    <section
+      ref={anchor(tab)}
+      data-e2ee-section={tab}
+      aria-label={t(`e2ee.console.tabs.${tab}`)}
+      {...stylex.props(styles.group)}
+    >
+      <h2 {...stylex.props(styles.groupTitle)}>{t(`e2ee.console.tabs.${tab}`)}</h2>
+      {content}
+    </section>
+  );
+  const recovery = sections.has('recovery')
+    ? group('recovery', sections.get('recovery'))
+    : presentation === 'encryption' &&
+      group(
+        'recovery',
+        <p {...stylex.props(styles.quiet)}>{t('e2ee.console.recoveryUnavailable')}</p>
+      );
+
+  if (presentation === 'members')
+    return (
+      <div data-testid="e2ee-members-settings" {...stylex.props(styles.sections)}>
+        {statusNotices}
+        {history && overview ? (
+          <MembersSection
+            overview={overview}
+            deviceNotes={props.deviceNotes}
+            names={names}
+            management={props.memberManagement}
+            replaceKey={replaceKeyAfterRemoval}
+            {...(mayManage ? {} : { description: t('e2ee.console.adminRequired') })}
+          />
+        ) : (
+          props.membersFallback
+        )}
+        {sections.get('members')}
+      </div>
+    );
+
+  if (presentation === 'encryption')
+    return (
+      <div data-testid="e2ee-encryption-settings" {...stylex.props(surface.container)}>
+        <SettingsPageActions>{refreshButton}</SettingsPageActions>
+        {statusNotices}
+        {sections.get('overview')}
+        {sections.has('devices') && group('devices', sections.get('devices'))}
+        {recovery}
+        {group(
+          'security',
+          <>
+            {history && <LedgerVerificationCard history={history} />}
+            {historySection}
+            {sections.get('security')}
+            {supportIds}
+          </>
+        )}
+      </div>
+    );
+
+  return (
+    <main data-testid="e2ee-workspace-page" {...stylex.props(styles.page)}>
+      <div {...stylex.props(styles.column)}>
+        <header {...stylex.props(styles.pageHeader)}>
+          {props.onBack && (
+            <Button
+              variant="ghost"
+              size="small"
+              icon
+              aria-label={t('e2ee.control.back')}
+              onClick={props.onBack}
+            >
+              <ChevronLeft size={16} aria-hidden="true" />
+            </Button>
+          )}
+          <h1 data-testid="e2ee-workspace-control" {...stylex.props(styles.pageTitle)}>
+            {props.workspaceName ?? t('e2ee.control.title')}
+          </h1>
+          {refreshButton}
+          {props.onOpen && (
+            <Button
+              variant="primary"
+              disabled={props.loading || Boolean(props.failure) || props.openDisabled}
+              onClick={props.onOpen}
+            >
+              {t('e2ee.control.openWorkspace')}
+            </Button>
+          )}
+        </header>
+        {statusNotices}
+        {recovery}
+        {history && group('security', <LedgerVerificationCard history={history} />)}
+        {supportIds}
       </div>
     </main>
   );

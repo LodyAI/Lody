@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LoroRepo } from 'loro-repo';
 import type { MachineId, WorkspaceId } from '@lody/shared';
+import { machineFlockKeys, writeMachineFlockRowToFlock } from '@lody/shared';
+import { Flock } from '@loro-dev/flock-wasm';
 import { MachineFlockSyncCoordinator } from './machine-flock-sync-coordinator';
 
 const noopLogger = {
@@ -48,15 +50,77 @@ const makeCoordinator = (syncOnce: () => Promise<unknown>) => {
 };
 
 describe('MachineFlockSyncCoordinator sync confirmation', () => {
-  it('confirms only a non-empty ok report', async () => {
-    const coordinator = makeCoordinator(async () => ({
-      ok: true,
-      transports: [{ transportId: 'streams', ok: true, failures: [] }],
-    }));
+  it('observes loaded project registrations without acquiring, syncing or rewriting a catalog', async () => {
     const machineId = 'machine-1' as MachineId;
-    coordinator.markDirty(machineId, { scheduleRetry: false });
-    await expect(coordinator.syncNow(machineId, { scheduleRetry: false })).resolves.toBe(true);
-    await coordinator.cleanUp();
+    const projectId = 'synthetic-project' as import('@lody/shared').LocalProjectId;
+    const flock = new Flock();
+    let allowIo = false;
+    const handle = {
+      flock,
+      joinRoom: async () => {
+        if (!allowIo) throw new Error('query tried to join');
+        return {
+          unsubscribe() {},
+          firstSyncedWithRemote: Promise.resolve(),
+          status: 'detached',
+          onStatusChange: () => () => {},
+          subscription: () => ({
+            status: 'detached',
+            firstSyncedWithRemote: Promise.resolve(),
+            onStatusChange: () => () => {},
+          }),
+        };
+      },
+    };
+    const coordinator = new MachineFlockSyncCoordinator({
+      repo: {
+        openFlockDoc: async () => {
+          if (!allowIo) throw new Error('query tried to open storage');
+          return handle;
+        },
+      } as unknown as LoroRepo,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      logger: noopLogger as never,
+    });
+    expect(coordinator.peekLocalProjectRootPath(machineId, projectId)).toBeNull();
+    writeMachineFlockRowToFlock(
+      flock,
+      {
+        key: machineFlockKeys.localProject(projectId),
+        value: {
+          id: projectId,
+          name: 'Synthetic',
+          rootPath: '/synthetic/first',
+          createdAtMs: 1,
+        },
+      },
+      1
+    );
+    try {
+      allowIo = true;
+      await coordinator.ensureJoined(machineId);
+      allowIo = false;
+      expect(coordinator.peekLocalProjectRootPath(machineId, projectId)).toBe('/synthetic/first');
+      writeMachineFlockRowToFlock(
+        flock,
+        {
+          key: machineFlockKeys.localProject(projectId),
+          value: {
+            id: projectId,
+            name: 'Synthetic',
+            rootPath: '/synthetic/current',
+            createdAtMs: 1,
+          },
+        },
+        2
+      );
+      const before = await flock.exportFile();
+      expect(coordinator.peekLocalProjectRootPath(machineId, projectId)).toBe('/synthetic/current');
+      expect(await flock.exportFile()).toEqual(before);
+    } finally {
+      await coordinator.cleanUp();
+    }
+    expect(coordinator.peekLocalProjectRootPath(machineId, projectId)).toBeNull();
   });
 
   it('treats a zero-transport (offline) resolve as unconfirmed and keeps the doc dirty', async () => {
@@ -76,5 +140,36 @@ describe('MachineFlockSyncCoordinator sync confirmation', () => {
       expect.objectContaining({ reason: 'meta-room-synced' })
     );
     await coordinator.cleanUp();
+  });
+
+  it('bounds markDirtyAndWait to its timeout even when an earlier longer sync is in flight', async () => {
+    vi.useFakeTimers();
+    let releaseSync!: (value: { ok: boolean; transports: Array<{ ok: boolean }> }) => void;
+    const coordinator = makeCoordinator(
+      () =>
+        new Promise((resolve) => {
+          releaseSync = resolve;
+        })
+    );
+    const machineId = 'machine-1' as MachineId;
+    try {
+      // Simulate an unrelated background write holding a 30s default activeSync.
+      coordinator.markDirty(machineId, { reason: 'earlier-write', scheduleRetry: false });
+      let settled = false;
+      const waited = coordinator
+        .markDirtyAndWait(machineId, { reason: 'rate-limit-refresh', timeoutMs: 5_000 })
+        .then((ok) => {
+          settled = true;
+          return ok;
+        });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(waited).resolves.toBe(false);
+      releaseSync({ ok: true, transports: [{ ok: true }] });
+    } finally {
+      await coordinator.cleanUp();
+      vi.useRealTimers();
+    }
   });
 });

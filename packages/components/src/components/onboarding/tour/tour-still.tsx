@@ -1,3 +1,4 @@
+import { useReducedMotion } from 'framer-motion';
 import {
   memo,
   useCallback,
@@ -6,8 +7,8 @@ import {
   useMemo,
   useRef,
   type MutableRefObject,
-  type ReactNode,
 } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import {
   cameraAtRest,
   centreFromPose,
@@ -21,6 +22,7 @@ import {
 } from './camera';
 import { TourApp, type TourAppTracks, type TourConfigurationState } from './tour-app';
 import { DEFAULT_TOUR_IDENTITY, type TourIdentity } from './tour-fixtures';
+import { tourSurface } from './surface';
 
 // The setup screens' right-hand panel: the same window the film is about,
 // standing still.
@@ -71,10 +73,6 @@ export const TourStill = memo(function TourStill({
   tracks,
   configurationState,
   debug,
-  overlay,
-  windowShadow = '0 30px 80px -30px rgba(4,12,40,0.7)',
-  windowSize,
-  tilt = false,
 }: {
   identity?: TourIdentity;
   /** What to frame. Defaults to the whole window. */
@@ -85,31 +83,15 @@ export const TourStill = memo(function TourStill({
   configurationState?: TourConfigurationState;
   /** Development-only visual diagnostics for camera authoring stories. */
   debug?: TourStillDebugOptions;
-  /**
-   * Drawn over the window in the window's own coordinates, so it moves with
-   * every shot: the onboarding blueprint's pencil layer lives here.
-   */
-  overlay?: ReactNode;
-  /** The window's shadow on the stage it stands on. */
-  windowShadow?: string;
-  /**
-   * Re-lays the product out at another window size. The onboarding handoff
-   * uses it to make the window exactly the screen it is about to become.
-   */
-  windowSize?: { width: number; height: number };
-  /**
-   * Lean the window with the camera's velocity while it travels, as a real
-   * dolly shot does, and settle level when the camera parks.
-   */
-  tilt?: boolean;
 }): React.JSX.Element {
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const cameraRef = useRef(createCameraMotion());
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number | null>(null);
-  const inputsRef = useRef({ shot, tilt });
-  inputsRef.current = { shot, tilt };
+  const reducedMotion = useReducedMotion();
+  const inputsRef = useRef({ shot, reducedMotion });
+  inputsRef.current = { shot, reducedMotion };
   const resolvedTracks = useMemo(() => ({ ...STILL_TRACKS, ...tracks }), [tracks]);
 
   const startCamera = useCallback((): void => {
@@ -161,9 +143,6 @@ export const TourStill = memo(function TourStill({
 
       const currentShot = inputsRef.current.shot;
       const applied = cameraRef.current.scale > 0 ? cameraRef.current.scale : 1;
-      // Measure level. A perspective tilt distorts every rect under it, and a
-      // camera that aims at distorted rects parks in the wrong place.
-      if (viewport.style.transform) viewport.style.transform = '';
       const rect = measureAnchor(content, currentShot.anchor, applied) ?? {
         x: 0,
         y: 0,
@@ -174,7 +153,12 @@ export const TourStill = memo(function TourStill({
       const dt =
         lastFrameRef.current === null ? 0 : Math.min(0.05, (now - lastFrameRef.current) / 1000);
       lastFrameRef.current = now;
-      cameraRef.current = stepCamera(cameraRef.current, target, dt);
+      cameraRef.current = stepCamera(
+        cameraRef.current,
+        target,
+        dt,
+        Boolean(inputsRef.current.reducedMotion)
+      );
 
       if (cameraAtRest(cameraRef.current, target)) {
         cameraRef.current = {
@@ -185,22 +169,8 @@ export const TourStill = memo(function TourStill({
       const pose = poseFromMotion(cameraRef.current, size);
       content.style.transform = `translate3d(${pose.x.toFixed(2)}px, ${pose.y.toFixed(2)}px, 0) scale(${pose.scale.toFixed(4)})`;
       content.style.visibility = 'visible';
-      if (inputsRef.current.tilt) {
-        // Screen-space velocity, in px/s. A few degrees at the fastest pan:
-        // felt as weight, not seen as a trick.
-        const vx = cameraRef.current.velocity.centreX * pose.scale;
-        const vy = cameraRef.current.velocity.centreY * pose.scale;
-        const clamp = (value: number): number => Math.max(-3.2, Math.min(3.2, value));
-        const yaw = clamp(vx * 0.0016);
-        const pitch = clamp(-vy * 0.0016);
-        viewport.style.transform =
-          Math.abs(yaw) + Math.abs(pitch) < 0.02
-            ? ''
-            : `perspective(2200px) rotateY(${yaw.toFixed(3)}deg) rotateX(${pitch.toFixed(3)}deg)`;
-      }
 
       if (cameraAtRest(cameraRef.current, target)) {
-        viewport.style.transform = '';
         rafRef.current = null;
         lastFrameRef.current = null;
         return;
@@ -218,6 +188,7 @@ export const TourStill = memo(function TourStill({
     configurationState,
     identity,
     resolvedTracks,
+    reducedMotion,
     shot.anchor,
     shot.maxScale,
     shot.minScale,
@@ -237,9 +208,6 @@ export const TourStill = memo(function TourStill({
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(startCamera);
     observer.observe(viewport);
-    // The window itself resizes too (`windowSize` animates), and a camera
-    // parked on its old size would frame a window that is no longer there.
-    if (contentRef.current) observer.observe(contentRef.current);
     return () => observer.disconnect();
   }, [startCamera]);
 
@@ -252,15 +220,13 @@ export const TourStill = memo(function TourStill({
   );
 
   return (
-    <div ref={viewportRef} className="relative h-full w-full overflow-clip">
+    <div ref={viewportRef} {...stylex.props(tourSurface.cameraViewport)}>
       <div
-        className="absolute left-0 top-0 origin-top-left"
+        {...stylex.props(tourSurface.cameraWindow)}
         style={{
-          width: windowSize?.width ?? WINDOW_WIDTH,
-          height: windowSize?.height ?? WINDOW_HEIGHT,
-          // Only the size moves on its own; position and scale are the camera's.
-          transition: 'width 700ms cubic-bezier(.3,0,.1,1), height 700ms cubic-bezier(.3,0,.1,1)',
-          boxShadow: windowShadow,
+          width: WINDOW_WIDTH,
+          height: WINDOW_HEIGHT,
+          boxShadow: '0 30px 80px -30px rgba(4,12,40,0.7)',
           borderRadius: 14,
           visibility: 'hidden',
         }}
@@ -268,23 +234,18 @@ export const TourStill = memo(function TourStill({
           contentRef.current = node;
         }}
       >
-        {/* Its own stacking context: a raised node inside the product (the
-            composer's card) must not climb over whatever is drawn above it. */}
-        <div style={{ position: 'relative', zIndex: 0, width: '100%', height: '100%' }}>
-          <TourApp
-            identity={identity}
-            tracks={resolvedTracks}
-            configurationState={configurationState}
-            permissionAnswer="allow"
-            onPermissionAnswer={() => undefined}
-            activeSidePanelTab="files"
-            onSidePanelTabSelect={() => undefined}
-            selectedTaskId="tour-1"
-            activeTabIndex={0}
-            onSelectTabIndex={() => undefined}
-          />
-        </div>
-        {overlay}
+        <TourApp
+          identity={identity}
+          tracks={resolvedTracks}
+          configurationState={configurationState}
+          permissionAnswer="allow"
+          onPermissionAnswer={() => undefined}
+          activeSidePanelTab="files"
+          onSidePanelTabSelect={() => undefined}
+          selectedTaskId="tour-1"
+          activeTabIndex={0}
+          onSelectTabIndex={() => undefined}
+        />
         {debug?.showAnchors ? (
           <TourAnchorDebugOverlay
             activeAnchor={debug.activeAnchor}
@@ -359,23 +320,23 @@ function TourAnchorDebugOverlay({
   }, [cameraRef, contentRef]);
 
   return (
-    <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-[100]">
+    <div ref={overlayRef} {...stylex.props(tourSurface.debugOverlay)}>
       {DEBUG_ANCHORS.map((anchor) => {
         const active = activeAnchor === anchor;
         return (
           <div
             key={anchor}
             data-debug-anchor={anchor}
-            className={`absolute left-0 top-0 rounded-sm border ${
-              active
-                ? 'border-amber-300 bg-amber-300/15 shadow-[0_0_0_2px_rgba(251,191,36,0.22)]'
-                : 'border-cyan-300/70 bg-cyan-300/5'
-            }`}
+            {...stylex.props(
+              tourSurface.debugMarker,
+              active ? tourSurface.debugMarkerActive : tourSurface.debugMarkerIdle
+            )}
           >
             <span
-              className={`absolute -top-5 left-0 whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[10px] leading-none ${
-                active ? 'bg-amber-300 text-slate-950' : 'bg-cyan-300 text-slate-950'
-              }`}
+              {...stylex.props(
+                tourSurface.debugLabel,
+                active ? tourSurface.debugLabelActive : tourSurface.debugLabelIdle
+              )}
             >
               {anchor}
             </span>

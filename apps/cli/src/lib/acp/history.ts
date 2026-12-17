@@ -1,5 +1,8 @@
+import path from 'node:path';
+import { formatPatch, parsePatch } from 'diff';
 import { v4 as uuidV4 } from 'uuid';
 import { isLodySubagentEvent, isLodySubagentOutput } from 'acp-extension-core';
+import type { CanonicalDiff, CanonicalFileChange } from '@lody/shared/agent-domain';
 
 import type {
   AcpSessionNotification,
@@ -11,6 +14,7 @@ import type {
 import {
   getServerNow,
   sanitizeGoalObjective,
+  stripToolCallPayloadsForHistory,
   truncateTerminalOutputForHistory,
   ToolCallContentSchema,
   parseHistoryWrite,
@@ -21,11 +25,19 @@ import {
   getDevinSubagentContextId,
 } from '@lody/shared';
 import type { ModelInfo } from '@lody/shared';
-import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from '@/agent/drivers/protocol-driver';
+import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionHistoryWritePort,
+} from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
@@ -38,9 +50,10 @@ export {
 } from './history-apply';
 
 type ACPHistoryCallbacksBackend = Pick<
-  SessionBackend,
-  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn' | 'applyAgentBatch' | 'setPlan'
->;
+  SessionHistoryReadPort,
+  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn'
+> &
+  Pick<SessionHistoryWritePort, 'applyAgentBatch' | 'setPlan'>;
 
 /**
  * Production SessionDocuments are always bound during initialization. Keep a
@@ -61,14 +74,15 @@ const resolveBoundHistoryBackend = <T>(
   return bound;
 };
 
-// ---------------------------------------------------------------------------
-// Cross-call enrichment state
-// ---------------------------------------------------------------------------
 //
 // When notifications arrive one at a time (streamed mode), a completed update
 // may arrive in a separate `handleACPUpdateMessage()` call from the in-progress
 // updates that carried the refined title or tool parameters. We persist the
 // collected state per SessionDocument via a WeakMap so it's GC'd automatically.
+
+// Cache committed subagent run key -> owning assistant turnId per session so
+// streaming tool updates avoid scanning history from index 0 on every flush.
+const subagentEvidenceTurnIdCache = new WeakMap<object, Map<string, string>>();
 
 /** Per-toolCallId metadata collected from in-progress notifications. */
 type ToolCallAccumulator = {
@@ -88,8 +102,14 @@ type ToolCallAccumulator = {
    * carries nothing to reconstruct from.
    */
   editDiffsByPath?: Map<string, { oldText?: string; newText: string; isCreate: boolean }>;
+  /** Unprojected ACP v2 canonical diffs retained from non-terminal updates. */
+  editV2Diffs?: readonly CanonicalDiff[];
   /** Edit-tool `old_string`/`new_string` from an in-progress update's rawInput. */
-  editReplacement?: { oldString: string; newString: string };
+  editReplacement?: TextReplacementPair;
+  /** Retained `rawInput` record from non-terminal edit tool notifications. */
+  editRawInput?: Record<string, unknown>;
+  /** Retained file locations from non-terminal edit tool notifications. */
+  editLocations?: Array<{ path: string }>;
 };
 
 type EnrichmentState = Map<string, ToolCallAccumulator>;
@@ -102,9 +122,30 @@ type TerminalOutputAccumulator = {
 
 type TerminalOutputState = Map<string, TerminalOutputAccumulator>;
 
+/**
+ * Running non-terminal tool text, per toolCallId. ACP content is a snapshot that
+ * replaces the previous one, but every replaced CRDT write stays in the document
+ * history. Once a call has written its budget, later snapshots wait in memory and
+ * only the last one is stored when the call ends.
+ */
+type RunningToolTextAccumulator = {
+  written: number;
+  deferred?: AcpToolCallUpdateContent;
+};
+
+type RunningToolTextState = Map<string, RunningToolTextAccumulator>;
+
+type AcpToolCallUpdateContent = NonNullable<
+  Extract<AcpSessionNotification['update'], { sessionUpdate: 'tool_call_update' }>['content']
+>;
+
+/** Text a single running tool call may write to history before it is deferred. */
+const RUNNING_TOOL_TEXT_HISTORY_BUDGET = 64 * 1024;
+
 const enrichmentStateByDoc = new WeakMap<SessionDocument, EnrichmentState>();
 const subagentEnrichmentByDoc = new WeakMap<SessionDocument, Map<string, EnrichmentState>>();
 const terminalOutputStateByDoc = new WeakMap<SessionDocument, TerminalOutputState>();
+const runningToolTextStateByDoc = new WeakMap<SessionDocument, RunningToolTextState>();
 
 const getEnrichmentState = (doc: SessionDocument): EnrichmentState => {
   let state = enrichmentStateByDoc.get(doc);
@@ -120,6 +161,15 @@ const getTerminalOutputState = (doc: SessionDocument): TerminalOutputState => {
   if (!state) {
     state = new Map();
     terminalOutputStateByDoc.set(doc, state);
+  }
+  return state;
+};
+
+const getRunningToolTextState = (doc: SessionDocument): RunningToolTextState => {
+  let state = runningToolTextStateByDoc.get(doc);
+  if (!state) {
+    state = new Map();
+    runningToolTextStateByDoc.set(doc, state);
   }
   return state;
 };
@@ -184,6 +234,10 @@ export const handleACPUpdateMessage = async (
     ) => void | Promise<void>;
     /** Stable per-notification identities aligned with the input batch. */
     operationIds?: readonly string[];
+    onPersistedBatch?: (
+      notifications: readonly AcpSessionNotification[],
+      targetAssistantEntryId?: string
+    ) => void;
     logger?: Logger;
     backend?: ACPHistoryCallbacksBackend;
   },
@@ -238,8 +292,15 @@ export const handleACPUpdateMessage = async (
   }
   const terminalOutputState = getTerminalOutputState(doc);
   const terminalOutputSnapshot = cloneTerminalOutputState(terminalOutputState);
+  const runningToolTextState = getRunningToolTextState(doc);
+  const runningToolTextSnapshot = new Map(
+    [...runningToolTextState].map(([id, running]) => [id, { ...running }])
+  );
   const persistable = filterNotificationsForHistory(
-    compactTerminalNotificationsForHistory(enrichedBatch, terminalOutputState),
+    boundRunningToolTextForHistory(
+      compactTerminalNotificationsForHistory(enrichedBatch, terminalOutputState),
+      runningToolTextState
+    ),
     valid.operationIds
   );
   const persistableBatch = persistable.notifications;
@@ -291,6 +352,7 @@ export const handleACPUpdateMessage = async (
           createId,
           ...(model ? { model } : {}),
         });
+        callbacks?.onPersistedBatch?.(persistableBatch, targetTurnId);
       }
     }
     // Evidence is derived from the same enriched notification, but it is only
@@ -316,15 +378,20 @@ export const handleACPUpdateMessage = async (
     if (evidenceRunKeys.size > 0 && (callbacks?.editCallback || callbacks?.standardDiffCallback)) {
       // Ownership comes from the committed run, not the turn that happened to flush it.
       const backend = boundBackend;
-      const directory = backend
-        ? await backend.readHistoryDirectory(0, await backend.readHistoryCount())
-        : await doc.sessionData.history.readDirectory(0, await doc.sessionData.history.count());
-      for (const row of directory) {
-        if (!row.turnId || row.scalars?.role !== 'assistant') continue;
+      const cacheOwner: object = backend ?? doc;
+      let runTurnCache = subagentEvidenceTurnIdCache.get(cacheOwner);
+      if (!runTurnCache) {
+        runTurnCache = new Map();
+        subagentEvidenceTurnIdCache.set(cacheOwner, runTurnCache);
+      }
+      const inspectedTurnIds = new Set<string>();
+      const inspectTurn = async (turnId: string): Promise<void> => {
+        if (inspectedTurnIds.has(turnId)) return;
+        inspectedTurnIds.add(turnId);
         const read = backend
-          ? await backend.readTurn(row.turnId)
-          : await doc.sessionData.history.readTurn(row.turnId);
-        if (read.state !== 'ready') continue;
+          ? await backend.readTurn(turnId)
+          : await doc.sessionData.history.readTurn(turnId);
+        if (read.state !== 'ready') return;
         for (const stored of read.turn.items ?? []) {
           if (
             !stored ||
@@ -338,6 +405,11 @@ export const handleACPUpdateMessage = async (
           const item = parsed.data;
           if (!item.run) continue;
           const key = JSON.stringify([item.run.sessionId, item.taskId]);
+          if (runTurnCache.size >= 256 && !runTurnCache.has(key)) {
+            const oldestKey = runTurnCache.keys().next().value;
+            if (oldestKey !== undefined) runTurnCache.delete(oldestKey);
+          }
+          runTurnCache.set(key, read.turn.id);
           if (!evidenceRunKeys.has(key)) continue;
           childEvidenceOwners.set(key, {
             entryId: read.turn.id,
@@ -349,7 +421,33 @@ export const handleACPUpdateMessage = async (
           });
           evidenceRunKeys.delete(key);
         }
-        if (evidenceRunKeys.size === 0) break;
+      };
+
+      for (const key of [...evidenceRunKeys]) {
+        const cachedTurnId = runTurnCache.get(key);
+        if (!cachedTurnId) continue;
+        await inspectTurn(cachedTurnId);
+        if (evidenceRunKeys.has(key)) {
+          runTurnCache.delete(key);
+        }
+      }
+
+      if (evidenceRunKeys.size > 0) {
+        const total = backend
+          ? await backend.readHistoryCount()
+          : await doc.sessionData.history.count();
+        const PAGE_SIZE = 32;
+        for (let hi = total; hi > 0 && evidenceRunKeys.size > 0; hi = Math.max(0, hi - PAGE_SIZE)) {
+          const lo = Math.max(0, hi - PAGE_SIZE);
+          const directory = backend
+            ? await backend.readHistoryDirectory(lo, hi)
+            : await doc.sessionData.history.readDirectory(lo, hi);
+          for (let i = directory.length - 1; i >= 0 && evidenceRunKeys.size > 0; i--) {
+            const row = directory[i];
+            if (!row?.turnId || row.scalars?.role !== 'assistant') continue;
+            await inspectTurn(row.turnId);
+          }
+        }
       }
     }
     if (callbacks?.editCallback) {
@@ -392,6 +490,13 @@ export const handleACPUpdateMessage = async (
         ['completed', 'failed', 'cancelled'].includes(event.snapshot.state)
       ) {
         childStates.delete(JSON.stringify([event.sessionId, event.runId]));
+        const subagentScopePrefix = `${JSON.stringify(['subagent', event.sessionId, event.runId]).slice(0, -1)},`;
+        for (const key of terminalOutputState.keys()) {
+          if (key.startsWith(subagentScopePrefix)) terminalOutputState.delete(key);
+        }
+        for (const key of runningToolTextState.keys()) {
+          if (key.startsWith(subagentScopePrefix)) runningToolTextState.delete(key);
+        }
       }
     }
   } catch (error) {
@@ -399,6 +504,8 @@ export const handleACPUpdateMessage = async (
     // write. Restore it when that write fails so retrying the original terminal
     // notification can still emit the accumulated output.
     restoreTerminalOutputState(terminalOutputState, terminalOutputSnapshot);
+    runningToolTextState.clear();
+    for (const [id, running] of runningToolTextSnapshot) runningToolTextState.set(id, running);
     throw error;
   }
 
@@ -624,11 +731,6 @@ const describeValue = (value: unknown): string => {
   return typeof value;
 };
 
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Title-to-kind heuristic for agents that don't send `kind`
-// ---------------------------------------------------------------------------
-
 /** Tool kind values used in enrichment — superset of ACP ToolKind to cover internal kinds. */
 type EnrichmentToolKind =
   | 'read'
@@ -686,10 +788,6 @@ const normalizeToolKind = (kind: unknown): EnrichmentToolKind | undefined =>
     ? (kind as EnrichmentToolKind)
     : undefined;
 
-// ---------------------------------------------------------------------------
-// Content block helpers
-// ---------------------------------------------------------------------------
-
 type AcpContentLike = ReadonlyArray<{ type: string; content?: { type: string; text?: string } }>;
 
 /** Extract all non-empty text strings from ACP tool-call content blocks of type "content". */
@@ -722,10 +820,8 @@ const tryParseJsonFromContentBlocks = (content: AcpContentLike): Record<string, 
   return null;
 };
 
-// ---------------------------------------------------------------------------
 // Notification enrichment (single pass — replaces the former
 // `propagateToolCallState` + `enrichKimiToolData` two-pass pipeline)
-// ---------------------------------------------------------------------------
 
 /**
  * Enrich a batch of ACP notifications before history filtering.
@@ -788,8 +884,15 @@ const enrichNotificationBatch = (
       }
     }
 
+    const v2Diffs = readV2DiffsFromMeta((update as { readonly _meta?: unknown })._meta);
     // A present list supersedes every earlier diff, including an explicit clear.
-    if (Array.isArray(update.content)) state.get(id)?.editDiffsByPath?.clear();
+    if (Array.isArray(update.content)) {
+      const existingAcc = state.get(id);
+      existingAcc?.editDiffsByPath?.clear();
+      if (existingAcc && v2Diffs === undefined) {
+        existingAcc.editV2Diffs = undefined;
+      }
+    }
 
     // Accumulate edit evidence from non-terminal updates (Claude Code's completed update is
     // bare; see ToolCallAccumulator.editDiffsByPath).
@@ -802,19 +905,27 @@ const enrichNotificationBatch = (
         rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
           ? (rawInput as Record<string, unknown>)
           : undefined;
-      const replacement =
-        rawInputRecord !== undefined &&
-        typeof rawInputRecord.old_string === 'string' &&
-        typeof rawInputRecord.new_string === 'string'
-          ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-          : undefined;
-      if (diffs.length > 0 || replacement !== undefined) {
+      const replacement = extractEditReplacement(rawInputRecord);
+      const updateLocations = Array.isArray(update.locations)
+        ? update.locations.filter((loc): loc is { path: string } =>
+            Boolean(loc && typeof loc.path === 'string' && loc.path.trim().length > 0)
+          )
+        : [];
+      const hasV2Diffs = v2Diffs !== undefined && v2Diffs.length > 0;
+      const remembersEditPayload =
+        (update.kind === 'edit' || state.get(id)?.kind === 'edit') &&
+        (rawInputRecord !== undefined || updateLocations.length > 0);
+      if (diffs.length > 0 || hasV2Diffs || replacement !== undefined || remembersEditPayload) {
         let acc = state.get(id);
         if (!acc) {
           acc = { parsedInput: {} };
           state.set(id, acc);
         }
+        if (update.kind === 'edit') acc.kind = 'edit';
+        if (hasV2Diffs) acc.editV2Diffs = v2Diffs;
         if (replacement !== undefined) acc.editReplacement = replacement;
+        if (rawInputRecord !== undefined) acc.editRawInput = rawInputRecord;
+        if (updateLocations.length > 0) acc.editLocations = updateLocations;
         for (const diff of diffs) {
           if (typeof diff.path !== 'string' || typeof diff.newText !== 'string') continue;
           acc.editDiffsByPath ??= new Map();
@@ -827,7 +938,6 @@ const enrichNotificationBatch = (
       }
     }
 
-    // Parse JSON from in-progress content (skip if agent already provides rawInput)
     if (
       update.sessionUpdate === 'tool_call_update' &&
       !isTerminal &&
@@ -959,9 +1069,63 @@ const terminalOutputFromNotification = (
   };
 };
 
-const withoutTerminalSources = (message: AcpSessionNotification): AcpSessionNotification => {
-  if (message.update.sessionUpdate !== 'tool_call_update') return message;
-  const update = message.update;
+type ToolCallOrUpdate = Extract<
+  AcpSessionNotification['update'],
+  { sessionUpdate: 'tool_call' | 'tool_call_update' }
+>;
+
+type ScopedToolNotification = {
+  scopeKey: string;
+  update: ToolCallOrUpdate;
+  asMessage: AcpSessionNotification;
+  isSubagent: boolean;
+  rewrite: (nextUpdate: ToolCallOrUpdate) => AcpSessionNotification;
+};
+
+const unwrapScopedToolNotification = (
+  message: AcpSessionNotification
+): ScopedToolNotification | undefined => {
+  const { update } = message;
+  if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+    return {
+      scopeKey: JSON.stringify(['root', update.toolCallId]),
+      update,
+      asMessage: message,
+      isSubagent: false,
+      rewrite: (nextUpdate) => ({ ...message, update: nextUpdate }) as AcpSessionNotification,
+    };
+  }
+  if (update.sessionUpdate === 'subagent_event' && update.event.type === 'output') {
+    const event = update.event;
+    const childUpdate = event.update;
+    if (
+      childUpdate.sessionUpdate !== 'tool_call' &&
+      childUpdate.sessionUpdate !== 'tool_call_update'
+    ) {
+      return undefined;
+    }
+    return {
+      scopeKey: JSON.stringify(['subagent', event.sessionId, event.runId, childUpdate.toolCallId]),
+      update: childUpdate,
+      asMessage: { sessionId: event.sessionId, update: childUpdate } as AcpSessionNotification,
+      isSubagent: true,
+      rewrite: (nextUpdate) =>
+        ({
+          ...message,
+          update: {
+            ...update,
+            event: {
+              ...event,
+              update: nextUpdate,
+            },
+          },
+        }) as AcpSessionNotification,
+    };
+  }
+  return undefined;
+};
+
+const withoutTerminalSourcesFromToolUpdate = (update: ToolCallOrUpdate): ToolCallOrUpdate => {
   const meta = (update as Record<string, unknown>)._meta;
   const claudeCode =
     meta && typeof meta === 'object' && !Array.isArray(meta)
@@ -976,17 +1140,14 @@ const withoutTerminalSources = (message: AcpSessionNotification): AcpSessionNoti
       : meta;
 
   return {
-    ...message,
-    update: {
-      ...update,
-      rawOutput: undefined,
-      // A provider may put the same terminal snapshot in a fenced `content`
-      // block. Keep only structured diffs here; the command is derived from
-      // rawInput/enrichment and the output is materialized on completion.
-      content: update.content?.filter((content) => content.type === 'diff'),
-      ...(nextMeta === undefined ? {} : { _meta: nextMeta }),
-    },
-  } as AcpSessionNotification;
+    ...update,
+    rawOutput: undefined,
+    // A provider may put the same terminal snapshot in a fenced `content`
+    // block. Keep only structured diffs here; the command is derived from
+    // rawInput/enrichment and the output is materialized on completion.
+    content: update.content?.filter((content) => content.type === 'diff'),
+    ...(nextMeta === undefined ? {} : { _meta: nextMeta }),
+  } as ToolCallOrUpdate;
 };
 
 /**
@@ -999,13 +1160,16 @@ const compactTerminalNotificationsForHistory = (
   state: TerminalOutputState
 ): AcpSessionNotification[] =>
   batch.map((message) => {
-    if (message.update.sessionUpdate !== 'tool_call_update') return message;
+    const scoped = unwrapScopedToolNotification(message);
+    if (!scoped) return message;
 
-    const { toolCallId, status } = message.update;
-    const extracted = terminalOutputFromNotification(message);
+    const { scopeKey, update, asMessage, isSubagent, rewrite } = scoped;
+    const { status } = update;
+    const extracted =
+      terminalOutputFromNotification(asMessage) ?? runningExecuteTextOutput(asMessage);
     if (extracted) {
-      const previous = state.get(toolCallId);
-      state.set(toolCallId, {
+      const previous = state.get(scopeKey);
+      state.set(scopeKey, {
         output: appendTerminalTail(previous?.output ?? '', extracted.output),
         truncated: previous?.truncated === true || extracted.truncated,
         exitStatus: extracted.exitStatus ?? previous?.exitStatus,
@@ -1014,31 +1178,111 @@ const compactTerminalNotificationsForHistory = (
 
     const isTerminalStatus = status === 'completed' || status === 'failed';
     if (!isTerminalStatus) {
-      return extracted ? withoutTerminalSources(message) : message;
+      return extracted ? rewrite(withoutTerminalSourcesFromToolUpdate(update)) : message;
     }
 
-    const terminal = state.get(toolCallId);
-    state.delete(toolCallId);
+    const terminal = state.get(scopeKey);
+    state.delete(scopeKey);
     if (!terminal) return message;
 
-    const stripped = withoutTerminalSources(message);
-    if (stripped.update.sessionUpdate !== 'tool_call_update') return stripped;
-    return {
+    const stripped = withoutTerminalSourcesFromToolUpdate(update);
+    if (isSubagent) {
+      return rewrite({
+        ...stripped,
+        // `isLodySubagentOutput` only accepts ACP wire `content` blocks, so pass the
+        // compacted 1 KiB tail through `rawOutput` for `buildToolCallMessageForHistory`.
+        rawOutput: {
+          output: terminal.output,
+          truncated: terminal.truncated,
+          ...(terminal.exitStatus?.exitCode != null
+            ? { exit_code: terminal.exitStatus.exitCode }
+            : {}),
+        },
+      } as ToolCallOrUpdate);
+    }
+
+    return rewrite({
       ...stripped,
-      update: {
-        ...stripped.update,
-        content: [
-          ...(stripped.update.content ?? []),
-          {
-            type: 'terminal_output',
-            output: terminal.output,
-            stream: 'combined',
-            truncated: terminal.truncated,
-            exitStatus: terminal.exitStatus,
-          },
-        ],
-      },
-    } as AcpSessionNotification;
+      content: [
+        ...(stripped.content ?? []),
+        {
+          type: 'terminal_output',
+          output: terminal.output,
+          stream: 'combined',
+          truncated: terminal.truncated,
+          exitStatus: terminal.exitStatus,
+        },
+      ],
+    } as ToolCallOrUpdate);
+  });
+
+/**
+ * A running execute call's plain `content` text is a terminal snapshot even when
+ * no structured or fenced form identifies it. Completion updates keep their own
+ * path: enrichment turns their text into `rawOutput`.
+ */
+const runningExecuteTextOutput = (
+  message: AcpSessionNotification
+): TerminalOutputAccumulator | undefined => {
+  const update = message.update;
+  if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
+    return undefined;
+  }
+  if (update.status === 'completed' || update.status === 'failed') return undefined;
+  if (update.kind !== 'execute' || !Array.isArray(update.content)) return undefined;
+  const texts = extractTextFromContentBlocks(update.content);
+  if (texts.length === 0) return undefined;
+  return { output: texts.join('\n'), truncated: false };
+};
+
+const toolTextLength = (content: AcpToolCallUpdateContent): number =>
+  extractTextFromContentBlocks(content).reduce((total, text) => total + text.length, 0);
+
+const boundToolCallUpdateContentForMemory = (
+  content: AcpToolCallUpdateContent
+): AcpToolCallUpdateContent =>
+  content.flatMap((block) =>
+    block.type === 'terminal'
+      ? [block]
+      : (stripToolCallPayloadsForHistory([
+          block as unknown as Parameters<typeof stripToolCallPayloadsForHistory>[0][number],
+        ]) as unknown as AcpToolCallUpdateContent)
+  );
+
+/**
+ * Bounds how much replaced running-tool text a call can leave in the CRDT
+ * history. Read/edit payloads are stripped by the shared compactor, and
+ * execute output has already been reduced to a terminal tail above.
+ */
+const boundRunningToolTextForHistory = (
+  batch: AcpSessionNotification[],
+  state: RunningToolTextState
+): AcpSessionNotification[] =>
+  batch.map((message) => {
+    const scoped = unwrapScopedToolNotification(message);
+    if (!scoped) return message;
+    const { scopeKey, update, rewrite } = scoped;
+    if (update.status === 'completed' || update.status === 'failed') {
+      const running = state.get(scopeKey);
+      state.delete(scopeKey);
+      if (!running?.deferred || update.content !== undefined) return message;
+      return rewrite({ ...update, content: running.deferred } as ToolCallOrUpdate);
+    }
+    if (update.kind === 'read' || update.kind === 'edit' || !Array.isArray(update.content)) {
+      return message;
+    }
+    const length = toolTextLength(update.content);
+    if (length === 0) return message;
+    const running = state.get(scopeKey) ?? { written: 0 };
+    state.set(scopeKey, running);
+    if (!running.deferred && running.written + length <= RUNNING_TOOL_TEXT_HISTORY_BUDGET) {
+      running.written += length;
+      return message;
+    }
+    running.deferred = boundToolCallUpdateContentForMemory(update.content);
+    const withoutContent = { ...update };
+    delete withoutContent.content;
+    return rewrite(withoutContent as ToolCallOrUpdate);
   });
 
 const filterNotificationsForHistory = (
@@ -1111,30 +1355,45 @@ const filterNotificationsForHistory = (
   };
 };
 
-/**
- * Evidence of one agent file edit extracted from a completed edit tool call. Per-turn diff
- * capture reconstructs full old/new text from it (specs/code-collab.md "ACP 可见编辑").
- *
- * `unifiedDiff` comes from Codex apply_patch payloads (`rawOutput.changes`) and supports exact
- * reconstruction. `fullNewText` is only set when the payload proves the complete new text
- * (an ACP diff content block with `oldText: null` — a created file). `contentOldText`/
- * `contentNewText` carry the raw diff content block texts and `oldString`/`newString` the
- * Edit-tool replacement pair from `rawInput`; both MAY be fragments, so the capture side must
- * verify them against the on-disk post-edit text before trusting them as file content —
- * treating fragments as full text is how truncated bases corrupted per-turn diffs before
- * this evidence shape.
- */
-export type AcpAgentEditEvidence = {
-  readonly path: string;
-  readonly changeType: 'update' | 'add' | 'delete';
-  readonly unifiedDiff?: string;
-  readonly movePath?: string;
-  readonly fullNewText?: string;
-  readonly contentOldText?: string;
-  readonly contentNewText?: string;
-  readonly oldString?: string;
-  readonly newString?: string;
+/** Paired pre/post text (full file or fragment) that must be verified against post-edit disk text. */
+export type TextReplacementPair = {
+  readonly oldText: string;
+  readonly newText: string;
 };
+
+/**
+ * Evidence of one agent file edit extracted from a completed edit tool call.
+ *
+ * `unifiedDiff` comes from ACP v2 `git_patch` or Codex v1 `rawOutput.changes` and supports exact
+ * reverse-apply reconstruction. `contentDiff` and `replacement` MAY be fragments, so consumers
+ * must verify them against post-edit disk text before trusting them as full file content.
+ */
+export type AcpAgentEditEvidence =
+  | {
+      readonly changeType: 'add';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+    }
+  | {
+      readonly changeType: 'update';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+      readonly contentDiff?: TextReplacementPair;
+      readonly replacement?: TextReplacementPair;
+    }
+  | {
+      readonly changeType: 'delete';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+      /** Exact pre-delete file text (never a fragment). */
+      readonly deletedText?: string;
+    }
+  | {
+      readonly changeType: 'move';
+      readonly path: string;
+      readonly movePath: string;
+      readonly unifiedDiff?: string;
+    };
 
 export type AcpStandardDiffBlockEvidence = {
   readonly path: string;
@@ -1142,34 +1401,318 @@ export type AcpStandardDiffBlockEvidence = {
   readonly newText: string;
 };
 
-const RAW_CHANGE_TYPES = new Set(['update', 'add', 'delete']);
+function extractEditReplacement(
+  rawInput: Record<string, unknown> | undefined
+): TextReplacementPair | undefined {
+  if (rawInput === undefined) return undefined;
+  if (typeof rawInput.old_string === 'string' && typeof rawInput.new_string === 'string') {
+    return { oldText: rawInput.old_string, newText: rawInput.new_string };
+  }
+  if (typeof rawInput.oldText === 'string' && typeof rawInput.newText === 'string') {
+    return { oldText: rawInput.oldText, newText: rawInput.newText };
+  }
+  return undefined;
+}
 
 function editEvidenceFromRawChanges(rawValue: unknown): Map<string, AcpAgentEditEvidence> {
   const evidence = new Map<string, AcpAgentEditEvidence>();
   if (typeof rawValue !== 'object' || rawValue === null) return evidence;
   const changes = (rawValue as { readonly changes?: unknown }).changes;
   if (typeof changes !== 'object' || changes === null) return evidence;
-  for (const [path, change] of Object.entries(changes)) {
-    if (!path || typeof change !== 'object' || change === null) continue;
+  for (const [entryPath, change] of Object.entries(changes)) {
+    if (!entryPath || typeof change !== 'object' || change === null) continue;
     const record = change as Record<string, unknown>;
     const rawType = typeof record.type === 'string' ? record.type : 'update';
-    const changeType = (RAW_CHANGE_TYPES.has(rawType) ? rawType : 'update') as
-      | 'update'
-      | 'add'
-      | 'delete';
     const unifiedDiff = typeof record.unified_diff === 'string' ? record.unified_diff : undefined;
     const movePath =
       typeof record.move_path === 'string' && record.move_path.length > 0
         ? record.move_path
         : undefined;
-    evidence.set(path, {
-      path,
-      changeType,
-      ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
-      ...(movePath === undefined ? {} : { movePath }),
-    });
+    if (movePath !== undefined) {
+      evidence.set(entryPath, {
+        changeType: 'move',
+        path: entryPath,
+        movePath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else if (rawType === 'add') {
+      evidence.set(entryPath, {
+        changeType: 'add',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else if (rawType === 'delete') {
+      evidence.set(entryPath, {
+        changeType: 'delete',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else {
+      evidence.set(entryPath, {
+        changeType: 'update',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    }
   }
   return evidence;
+}
+
+function readV2DiffsFromMeta(meta: unknown): readonly CanonicalDiff[] | undefined {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+  const raw = (meta as Record<string, unknown>)[V2_LEGACY_DIFFS_META_KEY];
+  if (!Array.isArray(raw)) return undefined;
+  const diffs: CanonicalDiff[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (record.kind === 'git_patch' && typeof record.patch === 'string') {
+      diffs.push(entry as CanonicalDiff);
+    } else if (record.kind === 'changes' && Array.isArray(record.changes)) {
+      diffs.push(entry as CanonicalDiff);
+    }
+  }
+  return diffs;
+}
+
+function resolveV2DiffPath(targetPath: string, rootPath?: string): string {
+  if (!rootPath || path.isAbsolute(targetPath)) return targetPath;
+  return path.resolve(rootPath, targetPath);
+}
+
+function normalizeGitHeaderPath(rawName: string | undefined): string | undefined {
+  if (!rawName) return undefined;
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed === '/dev/null') return undefined;
+  return trimmed.replace(/\\/g, '/');
+}
+
+function stripGitDiffPrefix(filePath: string, prefix: 'a/' | 'b/'): string {
+  return filePath.startsWith(prefix) ? filePath.slice(2) : filePath;
+}
+
+function patchMatchesPath(
+  headerName: string | undefined,
+  candidatePath: string,
+  prefix: 'a/' | 'b/',
+  rootPath?: string
+): boolean {
+  const normalizedHeader = normalizeGitHeaderPath(headerName);
+  if (!normalizedHeader) return false;
+  const normalizedCandidate = candidatePath.replace(/\\/g, '/');
+  if (normalizedHeader === normalizedCandidate) return true;
+  const stripped = stripGitDiffPrefix(normalizedHeader, prefix);
+  if (stripped === normalizedCandidate) return true;
+  if (rootPath) {
+    const resolvedCandidate = resolveV2DiffPath(candidatePath, rootPath).replace(/\\/g, '/');
+    if (normalizedHeader === resolvedCandidate) return true;
+    if (resolveV2DiffPath(stripped, rootPath).replace(/\\/g, '/') === resolvedCandidate)
+      return true;
+  }
+  return false;
+}
+
+type ParsedUnifiedPatch = ReturnType<typeof parsePatch>[number];
+
+function safeParsePatchList(patchText: string): ParsedUnifiedPatch[] {
+  try {
+    return parsePatch(patchText);
+  } catch {
+    return [];
+  }
+}
+
+function evidenceFromCanonicalFileChange(
+  ch: CanonicalFileChange,
+  options: {
+    readonly rootPath?: string;
+    readonly unifiedDiff?: string;
+    readonly includeInlineText?: boolean;
+  }
+): AcpAgentEditEvidence | null {
+  const { rootPath, unifiedDiff, includeInlineText } = options;
+  switch (ch.type) {
+    case 'create':
+      return {
+        changeType: 'add',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+      };
+    case 'delete': {
+      const deletedText =
+        includeInlineText && typeof ch.oldText === 'string' && ch.oldText.length > 0
+          ? ch.oldText
+          : undefined;
+      return {
+        changeType: 'delete',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+        ...(deletedText !== undefined ? { deletedText } : {}),
+      };
+    }
+    case 'modify': {
+      const contentDiff =
+        includeInlineText &&
+        typeof ch.oldText === 'string' &&
+        typeof ch.newText === 'string' &&
+        ch.oldText !== ch.newText
+          ? { oldText: ch.oldText, newText: ch.newText }
+          : undefined;
+      return {
+        changeType: 'update',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+        ...(contentDiff ? { contentDiff } : {}),
+      };
+    }
+    case 'rename':
+      return {
+        changeType: 'move',
+        path: resolveV2DiffPath(ch.oldPath, rootPath),
+        movePath: resolveV2DiffPath(ch.newPath, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+      };
+    case 'binary':
+      return null;
+  }
+}
+
+function inferChangeFromParsedPatch(candidate: ParsedUnifiedPatch): CanonicalFileChange | null {
+  const rawOld = normalizeGitHeaderPath(candidate.oldFileName);
+  const rawNew = normalizeGitHeaderPath(candidate.newFileName);
+  const oldName = rawOld ? stripGitDiffPrefix(rawOld, 'a/') : undefined;
+  const newName = rawNew ? stripGitDiffPrefix(rawNew, 'b/') : undefined;
+  if (!oldName && newName) return { type: 'create', path: newName, newText: '' };
+  if (oldName && !newName) return { type: 'delete', path: oldName, oldText: '' };
+  if (oldName && newName && oldName !== newName) {
+    return { type: 'rename', oldPath: oldName, newPath: newName };
+  }
+  const single = newName ?? oldName;
+  return single ? { type: 'modify', path: single, oldText: '', newText: '' } : null;
+}
+
+function splitRawGitPatchSections(patchText: string): string[] {
+  const sections = patchText.split(/^(?=diff --git )/m).filter((s) => s.startsWith('diff --git '));
+  return sections;
+}
+
+function sectionMatchesChange(
+  section: string,
+  oldPath: string,
+  newPath: string,
+  rootPath?: string
+): boolean {
+  const firstLine = section.split('\n', 1)[0] ?? '';
+  const parsed = safeParsePatchList(section)[0];
+  if (
+    parsed &&
+    (patchMatchesPath(parsed.newFileName, newPath, 'b/', rootPath) ||
+      patchMatchesPath(parsed.oldFileName, oldPath, 'a/', rootPath))
+  ) {
+    return true;
+  }
+  const headerMatch = /^diff --git (?:"([^"]+)"|(\S+)) (?:"([^"]+)"|(\S+))/.exec(firstLine);
+  if (!headerMatch) return false;
+  const headerOld = headerMatch[1] ?? headerMatch[2];
+  const headerNew = headerMatch[3] ?? headerMatch[4];
+  return (
+    patchMatchesPath(headerNew, newPath, 'b/', rootPath) ||
+    patchMatchesPath(headerOld, oldPath, 'a/', rootPath)
+  );
+}
+
+export function editEvidenceFromV2Diffs(diffs: readonly CanonicalDiff[]): AcpAgentEditEvidence[] {
+  const out: AcpAgentEditEvidence[] = [];
+  for (const diff of diffs) {
+    if (diff.kind === 'changes') {
+      for (const ch of diff.changes) {
+        const entry = evidenceFromCanonicalFileChange(ch, { includeInlineText: true });
+        if (entry) out.push(entry);
+      }
+      continue;
+    }
+
+    const changes = diff.changes ?? [];
+    // Single-file patches keep raw text verbatim: `formatPatch` drops hunkless Git headers
+    // (`deleted file mode`, `similarity index 100%`, `rename from/to`).
+    if (changes.length === 1) {
+      const entry = evidenceFromCanonicalFileChange(changes[0]!, {
+        rootPath: diff.rootPath,
+        unifiedDiff: diff.patch,
+      });
+      if (entry) out.push(entry);
+      continue;
+    }
+
+    if (changes.length > 1) {
+      const rawSections = splitRawGitPatchSections(diff.patch);
+      if (rawSections.length > 0) {
+        const usedSections = new Set<number>();
+        for (const ch of changes) {
+          if (ch.type === 'binary') continue;
+          const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
+          const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
+          const matchIndex = rawSections.findIndex(
+            (section, index) =>
+              !usedSections.has(index) &&
+              sectionMatchesChange(section, oldPath, newPath, diff.rootPath)
+          );
+          const filePatch = matchIndex >= 0 ? rawSections[matchIndex] : undefined;
+          if (matchIndex >= 0) usedSections.add(matchIndex);
+          const entry = evidenceFromCanonicalFileChange(ch, {
+            rootPath: diff.rootPath,
+            unifiedDiff: filePatch,
+          });
+          if (entry) out.push(entry);
+        }
+        continue;
+      }
+
+      const parsed = safeParsePatchList(diff.patch);
+      const usedPatchIndices = new Set<number>();
+      for (const ch of changes) {
+        if (ch.type === 'binary') continue;
+        const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
+        const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
+        const matchIndex = parsed.findIndex(
+          (candidate, index) =>
+            !usedPatchIndices.has(index) &&
+            (patchMatchesPath(candidate.newFileName, newPath, 'b/', diff.rootPath) ||
+              patchMatchesPath(candidate.oldFileName, oldPath, 'a/', diff.rootPath))
+        );
+        let filePatch: string | undefined;
+        if (matchIndex >= 0) {
+          usedPatchIndices.add(matchIndex);
+          const matched = parsed[matchIndex]!;
+          if (matched.hunks.length > 0) filePatch = formatPatch(matched);
+        }
+        const entry = evidenceFromCanonicalFileChange(ch, {
+          rootPath: diff.rootPath,
+          unifiedDiff: filePatch,
+        });
+        if (entry) out.push(entry);
+      }
+      continue;
+    }
+
+    const parsed = safeParsePatchList(diff.patch);
+    for (const candidate of parsed) {
+      const inferred = inferChangeFromParsedPatch(candidate);
+      if (!inferred) continue;
+      const filePatch =
+        parsed.length === 1
+          ? diff.patch
+          : candidate.hunks.length > 0
+            ? formatPatch(candidate)
+            : undefined;
+      const entry = evidenceFromCanonicalFileChange(inferred, {
+        rootPath: diff.rootPath,
+        unifiedDiff: filePatch,
+      });
+      if (entry) out.push(entry);
+    }
+  }
+  return out;
 }
 
 const triggerEditCallbacksFromNotifications = async (
@@ -1186,18 +1729,28 @@ const triggerEditCallbacksFromNotifications = async (
     const acc = state.get(update.toolCallId);
     // Read from the enriched notification batch (not from persisted history), because history
     const contents = update.content ?? [];
+    const updateV2Diffs = readV2DiffsFromMeta((update as { readonly _meta?: unknown })._meta);
+    const effectiveV2Diffs =
+      updateV2Diffs ?? (update.content == null ? acc?.editV2Diffs : undefined);
+    const v2Evidence =
+      effectiveV2Diffs && effectiveV2Diffs.length > 0
+        ? editEvidenceFromV2Diffs(effectiveV2Diffs)
+        : [];
     // ACP marks `kind` as optional on tool updates. Codex can send terminal updates with diff
     // content but no kind, and accumulator state is best-effort across flush/doc lifetimes.
     // A completed diff payload is already file-edit evidence, so accept it as the fallback.
     const hasDiffContent =
-      contents.some((content) => content.type === 'diff') || (acc?.editDiffsByPath?.size ?? 0) > 0;
+      contents.some((content) => content.type === 'diff') ||
+      (acc?.editDiffsByPath?.size ?? 0) > 0 ||
+      v2Evidence.length > 0;
     // Codex apply_patch reports its change map on the completed update's rawOutput (rawInput on
     // the begin notification); it is the only payload carrying full unified diffs.
     const evidenceByPath = editEvidenceFromRawChanges(
       (update as { readonly rawOutput?: unknown }).rawOutput ??
         (update as { readonly rawInput?: unknown }).rawInput
     );
-    if (update.kind !== 'edit' && !hasDiffContent && evidenceByPath.size === 0) continue;
+    const effectiveKind = update.kind ?? acc?.kind;
+    if (effectiveKind !== 'edit' && !hasDiffContent && evidenceByPath.size === 0) continue;
 
     // Edit-tool replacement pair: a fragment-level old/new string the capture side can verify
     // against disk to reconstruct the full pre-image. Kimi puts it on the completed update's
@@ -1207,12 +1760,16 @@ const triggerEditCallbacksFromNotifications = async (
       rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
         ? (rawInput as Record<string, unknown>)
         : undefined;
-    const replacement =
-      rawInputRecord !== undefined &&
-      typeof rawInputRecord.old_string === 'string' &&
-      typeof rawInputRecord.new_string === 'string'
-        ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-        : acc?.editReplacement;
+    const replacement = extractEditReplacement(rawInputRecord) ?? acc?.editReplacement;
+
+    for (const item of v2Evidence) {
+      if (evidenceByPath.has(item.path)) continue;
+      if (replacement !== undefined && v2Evidence.length === 1 && item.changeType === 'update') {
+        evidenceByPath.set(item.path, { ...item, replacement });
+      } else {
+        evidenceByPath.set(item.path, item);
+      }
+    }
 
     // Only omission reuses the earlier list; an explicit list replaces it wholly.
     const diffBlocks = new Map<string, { oldText?: string; newText: string; isCreate: boolean }>(
@@ -1230,24 +1787,56 @@ const triggerEditCallbacksFromNotifications = async (
       });
     }
 
-    for (const [path, { oldText, newText, isCreate }] of diffBlocks) {
-      const existing = evidenceByPath.get(path);
-      if (existing) {
-        // unified_diff evidence wins; a created-file content block can still contribute the
-        // proven full new text.
-        if (isCreate && existing.fullNewText === undefined) {
-          evidenceByPath.set(path, { ...existing, fullNewText: newText });
-        }
-        continue;
+    for (const [diffPath, { oldText, newText, isCreate }] of diffBlocks) {
+      if (evidenceByPath.has(diffPath)) continue;
+      if (isCreate) {
+        evidenceByPath.set(diffPath, { changeType: 'add', path: diffPath });
+      } else {
+        evidenceByPath.set(diffPath, {
+          changeType: 'update',
+          path: diffPath,
+          ...(oldText !== undefined ? { contentDiff: { oldText, newText } } : {}),
+          ...(replacement !== undefined ? { replacement } : {}),
+        });
       }
-      evidenceByPath.set(path, {
-        path,
-        changeType: isCreate ? 'add' : 'update',
-        ...(isCreate ? { fullNewText: newText } : {}),
-        ...(oldText === undefined ? {} : { contentOldText: oldText }),
-        ...(isCreate ? {} : { contentNewText: newText }),
-        ...(replacement === undefined ? {} : replacement),
-      });
+    }
+
+    if (evidenceByPath.size === 0 && effectiveKind === 'edit') {
+      const effectiveRawInput = rawInputRecord ?? acc?.editRawInput;
+      const rawOutput = (update as { readonly rawOutput?: unknown }).rawOutput;
+      const rawOutputRecord =
+        rawOutput && typeof rawOutput === 'object' && !Array.isArray(rawOutput)
+          ? (rawOutput as Record<string, unknown>)
+          : undefined;
+      const inputPath =
+        typeof effectiveRawInput?.path === 'string' && effectiveRawInput.path.trim().length > 0
+          ? effectiveRawInput.path.trim()
+          : typeof rawOutputRecord?.path === 'string' && rawOutputRecord.path.trim().length > 0
+            ? rawOutputRecord.path.trim()
+            : (update.locations ?? acc?.editLocations)?.find(
+                (loc) => typeof loc?.path === 'string' && loc.path.trim().length > 0
+              )?.path;
+      if (inputPath) {
+        const editsList = Array.isArray(effectiveRawInput?.edits)
+          ? effectiveRawInput.edits.filter((entry): entry is TextReplacementPair =>
+              Boolean(
+                entry &&
+                typeof entry === 'object' &&
+                typeof (entry as { oldText?: unknown }).oldText === 'string' &&
+                typeof (entry as { newText?: unknown }).newText === 'string'
+              )
+            )
+          : undefined;
+        const singleEdit =
+          editsList && editsList.length === 1
+            ? { oldText: editsList[0]!.oldText, newText: editsList[0]!.newText }
+            : replacement;
+        evidenceByPath.set(inputPath, {
+          changeType: 'update',
+          path: inputPath,
+          ...(singleEdit !== undefined ? { replacement: singleEdit } : {}),
+        });
+      }
     }
 
     if (evidenceByPath.size === 0) continue;
@@ -1365,7 +1954,7 @@ const createAssistantHistoryEntry = (id: string): SessionHistoryInput => ({
 export type ThreadGoalHistoryOptions = {
   targetEntryId?: string;
   createId?: () => string;
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>;
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
 };
 
 export const upsertThreadGoalInHistory = async (
@@ -1397,7 +1986,7 @@ export const upsertThreadGoalInHistory = async (
 export const clearThreadGoalFromHistory = async (
   doc: SessionDocument,
   threadId: string,
-  options: { backend?: Pick<SessionBackend, 'applyHistoryAction'> } = {}
+  options: { backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'> } = {}
 ): Promise<void> => {
   // Mark the goal as cleared in-place so the snapshot remains visible until a new
   // goal arrives. The previous behavior removed the entry entirely, which made
@@ -1420,7 +2009,7 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
@@ -1439,7 +2028,7 @@ export const updatePermissionOutcomeInHistory = async (
   requestId: string,
   outcome: RequestPermissionResponse['outcome'],
   logger: Logger,
-  backend?: Pick<SessionBackend, 'respondPermission'>
+  backend?: Pick<SessionHistoryWritePort, 'respondPermission'>
 ): Promise<boolean> => {
   // Domain command instead of a whole-history callback: the adapter locates the
   // matching tool call by request id and writes only that turn's outcome.

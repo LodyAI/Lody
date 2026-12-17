@@ -1,3 +1,4 @@
+import { createDaemonLossTasks } from './e2ee/client-loss-observer';
 import { type LocalSessionControlRequestValidated, SessionId } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { EventEmitter } from 'eventemitter3';
@@ -22,9 +23,18 @@ interface ProcessorEvents {
 export class MessageProcessor extends EventEmitter<ProcessorEvents> {
   private readonly queue: ConcurrentQueue<MessageQueueKey>;
   private readonly historyReads: ConcurrentQueue<MessageQueueKey>;
-  private readonly historyWatches = new ConcurrentQueue<MessageQueueKey>(128);
-  private historyWatchOrdinal = 0;
+  private readonly historySubscriptions = new ConcurrentQueue<MessageQueueKey>(128);
+  private historySubscriptionOrdinal = 0;
   private isStopped = false;
+  private readonly clientLossTasks = createDaemonLossTasks();
+  inspectClientLoss() {
+    const active = this.getActiveSessions();
+    return {
+      stopped: this.isStopped,
+      active,
+      queued: Math.max(0, this.clientLossTasks.size - active),
+    };
+  }
   private static readonly QUEUE_WAIT_WARNING_MS = 10_000;
   private static readonly PROCESSING_WARNING_MS = 30_000;
 
@@ -76,12 +86,12 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
     );
 
     const queue =
-      message.type === 'session/history-read'
-        ? message.query.kind === 'watchChanges'
-          ? this.historyWatches
-          : this.historyReads
-        : this.queue;
-    void queue.enqueue(queueKey, async () => {
+      message.type === 'session/history-subscription' && message.subscription.action === 'open'
+        ? this.historySubscriptions
+        : message.type === 'session/history-read' || message.type === 'session/history-subscription'
+          ? this.historyReads
+          : this.queue;
+    const queued = queue.enqueue(queueKey, async () => {
       const startTime = Date.now();
       started = true;
       clearInterval(waitWarning);
@@ -131,20 +141,21 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
         clearInterval(processingWarning);
       }
     });
+    void this.clientLossTasks.track(queued);
   }
 
   /**
    * 获取当前活跃的 session 数量
    */
   getActiveSessions(): number {
-    return this.queue.active + this.historyReads.active + this.historyWatches.active;
+    return this.queue.active + this.historyReads.active + this.historySubscriptions.active;
   }
 
   /**
    * 获取队列中等待的任务数量
    */
   getQueueSize(): number {
-    return this.queue.waiting + this.historyReads.waiting + this.historyWatches.waiting;
+    return this.queue.waiting + this.historyReads.waiting + this.historySubscriptions.waiting;
   }
 
   /**
@@ -163,7 +174,11 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
       `Draining MessageProcessor: active=${this.queue.active} waiting=${this.queue.waiting}`
     );
 
-    await Promise.all([this.queue.drain(), this.historyReads.drain(), this.historyWatches.drain()]);
+    await Promise.all([
+      this.queue.drain(),
+      this.historyReads.drain(),
+      this.historySubscriptions.drain(),
+    ]);
     this.emit('queue:drained');
   }
 
@@ -180,7 +195,7 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
       await Promise.all([
         this.queue.drainWithTimeout(timeoutMs),
         this.historyReads.drainWithTimeout(timeoutMs),
-        this.historyWatches.drainWithTimeout(timeoutMs),
+        this.historySubscriptions.drainWithTimeout(timeoutMs),
       ])
     ).every(Boolean);
 
@@ -201,7 +216,7 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
       case 'session/image-upload':
       case 'session/history-read':
       case 'session/history-write':
-      case 'session/code-collab-host-start':
+      case 'session/history-subscription':
       case 'session/preview-candidate-report':
       case 'session/preview-create':
       case 'session/preview-revoke':
@@ -230,9 +245,9 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
       case 'session/create':
       case 'session/chat':
         return `session:${message.sessionId}:main`;
+      case 'session/history-subscription':
+        return `history-subscription:${this.historySubscriptionOrdinal++}`;
       case 'session/history-read':
-        if (message.query.kind === 'watchChanges')
-          return `history-watch:${this.historyWatchOrdinal++}`;
         return `session:${message.sessionId}:history-read`;
       case 'session/history-write':
         // History requests must not wait behind a long-running ACP prompt.
@@ -241,8 +256,6 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
         return `session:${message.sessionId}:history`;
       case 'session/image-upload':
         return `session:${message.sessionId}:image-upload`;
-      case 'session/code-collab-host-start':
-        return `session:${message.sessionId}:code-collab`;
       case 'session/preview-candidate-report':
       case 'session/preview-create':
       case 'session/preview-revoke':
@@ -252,7 +265,22 @@ export class MessageProcessor extends EventEmitter<ProcessorEvents> {
           ? 'machine:acp-authenticate:start'
           : 'machine:acp-authenticate:control';
       case 'session/cancel':
-        return null;
+        return `session:${message.sessionId}:cancel`;
+      case 'machine/status':
+        return 'machine:status';
+      case 'machine/ping':
+        return 'machine:ping';
+      case 'machine/acp-capabilities-refresh':
+        return `machine:acp-capabilities-refresh:${message.configId}`;
+      case 'machine/provider-rate-limits-refresh':
+        return `machine:provider-rate-limits-refresh:${message.configId}`;
+      case 'machine/acp-binary-status':
+        return 'machine:acp-binary-status';
+      case 'machine/acp-binary-install':
+        return `machine:acp-binary-install:${message.agentType}`;
+      case 'machine/restart':
+      case 'machine/upgrade':
+        return 'machine:lifecycle';
       default:
         return null;
     }

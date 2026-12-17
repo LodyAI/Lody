@@ -23,8 +23,9 @@ export const field = stylex.defineVars({
   text: text.subheadlineSize,
   labelSize: text.footnoteSize,
   labelLeading: text.footnoteLeading,
+  labelWeight: '500',
   gap: space[1.5],
-  ringWidth: '2px',
+  ringWidth: '1px',
   textareaMinHeight: '72px',
   // A checkbox and a radio are the rules' "16px things", so they take the mini
   // radius; a radio overrides it with a full round because it is a circle.
@@ -42,11 +43,10 @@ export const field = stylex.defineVars({
   // a chevron in the hint colour, and the gap keeps the value off it.
   iconSize: '16px',
   triggerGap: space[2],
-  // The rules put disabled at 45% opacity on the control. It is one value for
-  // the whole family, so the control and its label cannot drift apart.
-  disabledOpacity: '0.45',
+  // The family API shares the system state, including the label and help.
+  disabledOpacity: control.disabledOpacity,
   background: colors.wellBackground,
-  well: shadow.inset,
+  well: `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 10%, transparent)`,
   value: colors.label,
   label: colors.label,
   placeholder: colors.tertiaryLabel,
@@ -54,21 +54,22 @@ export const field = stylex.defineVars({
   // The chevron on a trigger and any icon at rest: a hint, not a label.
   icon: colors.tertiaryLabel,
   error: colors.destructive,
-  ring: colors.accent,
+  ring: `color-mix(in oklab, ${colors.label} 34%, transparent)`,
   invalidRing: colors.destructive,
   // Stored state is the accent fill: a checked box and a switch that is on take
   // the `accent` fill with `background` on top of it, and the raised ink edge
   // as the top highlight. In the dark palette `accent` is the warm tone, so
   // stored state follows the palette rather than staying blue.
-  checkedFill: colors.accent,
+  checkedFill: `var(--lody-paint-field-checked-fill, ${colors.accent})`,
   checkedMark: colors.background,
-  checkedEdge: shadow.inkEdge,
-  checkedSheen: sheen.ink,
+  checkedEdge: `var(--lody-paint-field-checked-edge, ${shadow.inkEdge})`,
+  checkedSheen: `var(--lody-paint-field-checked-sheen, ${sheen.ink})`,
+  fillImage: 'var(--lody-paint-field-fill-image, none)',
   // The switch thumb is raised on both tracks: it reads against the well when
   // the switch is off and against the accent fill when it is on.
-  thumb: colors.raisedBackground,
-  thumbShadow: shadow.raised,
-  thumbSheen: sheen.raised,
+  thumb: `var(--lody-paint-field-thumb, ${colors.raisedBackground})`,
+  thumbShadow: `var(--lody-paint-field-thumb-shadow, ${shadow.raised})`,
+  thumbSheen: `var(--lody-paint-field-thumb-sheen, ${sheen.raised})`,
 });
 
 /**
@@ -78,20 +79,20 @@ export const field = stylex.defineVars({
  */
 export const fieldPaletteTheme = stylex.createTheme(field, {
   background: colors.wellBackground,
-  well: shadow.inset,
+  well: `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 10%, transparent)`,
   value: colors.label,
   label: colors.label,
   placeholder: colors.tertiaryLabel,
   hint: colors.tertiaryLabel,
   icon: colors.tertiaryLabel,
   error: colors.destructive,
-  ring: colors.accent,
+  ring: `color-mix(in oklab, ${colors.label} 34%, transparent)`,
   invalidRing: colors.destructive,
-  checkedFill: colors.accent,
+  checkedFill: `var(--lody-paint-field-checked-fill, ${colors.accent})`,
   checkedMark: colors.background,
-  checkedEdge: shadow.inkEdge,
-  checkedSheen: sheen.ink,
-  thumb: colors.raisedBackground,
-  thumbShadow: shadow.raised,
-  thumbSheen: sheen.raised,
+  checkedEdge: `var(--lody-paint-field-checked-edge, ${shadow.inkEdge})`,
+  checkedSheen: `var(--lody-paint-field-checked-sheen, ${sheen.ink})`,
+  thumb: `var(--lody-paint-field-thumb, ${colors.raisedBackground})`,
+  thumbShadow: `var(--lody-paint-field-thumb-shadow, ${shadow.raised})`,
+  thumbSheen: `var(--lody-paint-field-thumb-sheen, ${sheen.raised})`,
 });

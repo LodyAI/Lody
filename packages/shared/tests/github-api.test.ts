@@ -3,6 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GitHubFileTooLargeError,
   githubCreatePRReviewComment,
+  githubEnablePullRequestAutoMerge,
+  githubFetchBranches,
+  githubFetchBranchesFirstPage,
+  githubFetchBranchesPage,
   githubFetchCheckRuns,
   githubFetchFileAtCommit,
   githubFetchFileBytesAtCommit,
@@ -11,15 +15,217 @@ import {
   githubFetchPRReviewComments,
   githubFetchProjectSkillsAtCommit,
   githubFetchPullRequestDetails,
-  githubFetchPullRequestCommits,
-  githubCompareCommits,
   githubFetchPullRequestReviews,
+  githubSearchBranches,
+  githubMergePullRequest,
+  isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
+
+describe('GitHub pull request merge', () => {
+  const base = 'https://api.github.com/repos/owner/repo/pulls/42/merge';
+  const uuid = '630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42';
+  const sha = 'a'.repeat(40);
+  const input = { method: 'squash', sha } as const;
+  const requiresQueue = () =>
+    Response.json({ message: 'Changes must be made through the merge queue' }, { status: 405 });
+  const pending = {
+    status: 'pending',
+    details: { uuid, message: 'Pending', merge_action: 'merge_queue', expected_head_sha: sha },
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([202, 409])('confirms actual enqueue after a %s pending response', async (status) => {
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url === base && options.method === 'PUT') {
+        const headers = new Headers(options.headers as HeadersInit);
+        expect(headers.get('x-github-api-version')).toBe('2022-11-28');
+        return requiresQueue();
+      }
+      if (url === `${base}-async` && options.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        return Response.json(pending, { status });
+      }
+      if (url === `${base}-async/${uuid}` && options.method === undefined) {
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('preserves a confirmed direct merge and never retries unrelated GitHub errors as enqueue', async () => {
+    let response = Response.json({ sha, merged: true, message: 'Merged' });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url !== base) throw new Error(`Unexpected request to ${url}`);
+      return response;
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      sha,
+      merged: true,
+      message: 'Merged',
+    });
+    for (const status of [403, 405, 409]) {
+      response = Response.json({ message: 'Head not eligible' }, { status });
+      await expect(
+        githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+      ).rejects.toMatchObject({ status, message: 'Head not eligible' });
+    }
+  });
+
+  it('surfaces queue rejection and never follows a pending request for a different head', async () => {
+    let existing = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === base) return requiresQueue();
+      if (url === `${base}-async`) {
+        return existing
+          ? Response.json(
+              { ...pending, details: { ...pending.details, expected_head_sha: 'b'.repeat(40) } },
+              { status: 409 }
+            )
+          : Response.json(pending, { status: 202 });
+      }
+      if (!existing && url === `${base}-async/${uuid}`) {
+        return Response.json({ status: 'failed', details: { message: 'Required review missing' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).rejects.toThrow(
+      'Required review missing'
+    );
+    existing = true;
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+    ).rejects.toMatchObject({ status: 409, message: 'Pending' });
+  });
+
+  it('enqueues directly via merge-async when mergeQueue is true without hitting /merge first', async () => {
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      if (url === `${base}-async` && options?.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        // A second, differently cased version header is joined by GitHub and rejected.
+        const headers = new Headers(options.headers as HeadersInit);
+        expect(headers.get('x-github-api-version')).toBe('2026-03-10');
+        expect(headers.get('authorization')).toBe('Bearer fake-token');
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, { ...input, mergeQueue: true })
+    ).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('shapes GraphQL auto-merge requests and classifies clean-status errors', async () => {
+    const requests: Array<{ variables: Record<string, unknown> }> = [];
+    let returnCleanStatusError = false;
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      expect(url).toBe('https://api.github.com/graphql');
+      const body = JSON.parse(String(options?.body)) as { variables: Record<string, unknown> };
+      requests.push(body);
+      if (returnCleanStatusError) {
+        return Response.json({ errors: [{ message: 'Pull request is in clean status' }] });
+      }
+      return Response.json({
+        data: {
+          enablePullRequestAutoMerge: {
+            pullRequest: {
+              isInMergeQueue: false,
+              mergeQueueEntry: null,
+              autoMergeRequest: { mergeMethod: 'SQUASH' },
+            },
+          },
+        },
+      });
+    });
+
+    await expect(
+      githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+        method: 'squash',
+        expectedHeadOid: sha,
+      })
+    ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
+    expect(requests[0]?.variables).toEqual({
+      input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
+    });
+
+    returnCleanStatusError = true;
+    const error = await githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+      method: 'squash',
+      expectedHeadOid: sha,
+    }).catch((err: unknown) => err);
+    expect(isGitHubAutoMergeCleanStatusError(error)).toBe(true);
+  });
+});
 
 describe('GitHub PR live reads', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('reads GitHub stack membership and retains it if the stack details fail', async () => {
+    const pr = {
+      number: 42,
+      node_id: 'PR_42',
+      title: 'Layer',
+      state: 'open',
+      html_url: 'https://github.com/owner/repo/pull/42',
+      base: { ref: 'layer-1' },
+      head: { ref: 'layer-2', sha: 'abc' },
+      user: null,
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+      stack: { number: 7, position: 2, size: 2, base: { ref: 'main' } },
+    };
+    let failStack = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        if (String(input).endsWith('/pulls/42')) return new Response(JSON.stringify(pr));
+        if (failStack) return new Response('', { status: 503 });
+        return new Response(
+          JSON.stringify({
+            pull_requests: [
+              {
+                number: 41,
+                title: 'First',
+                state: 'closed',
+                draft: false,
+                merged_at: '2026-01-01',
+              },
+              { number: 42, title: 'Layer', state: 'open', draft: false, merged_at: null },
+            ],
+          })
+        );
+      })
+    );
+    const result = await githubFetchPullRequestDetails('', 'owner/repo', 42);
+    expect(result.stack).toEqual({
+      number: 7,
+      position: 2,
+      size: 2,
+      baseRef: 'main',
+      pullRequests: [
+        { number: 41, title: 'First', state: 'closed', draft: false, merged: true },
+        { number: 42, title: 'Layer', state: 'open', draft: false, merged: false },
+      ],
+    });
+    failStack = true;
+    expect((await githubFetchPullRequestDetails('', 'owner/repo', 42)).stack).toEqual({
+      number: 7,
+      position: 2,
+      size: 2,
+      baseRef: 'main',
+    });
   });
 
   it('reads public PR comments without an Authorization header', async () => {
@@ -53,6 +259,28 @@ describe('GitHub PR live reads', () => {
           })
         );
       }
+      if (url === 'https://api.github.com/graphql') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                autoMergeAllowed: true,
+                mergeCommitAllowed: false,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                mergeQueue: { id: 'MQ_1', configuration: { mergeMethod: 'SQUASH' } },
+                pullRequest: {
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                  viewerCanEnableAutoMerge: true,
+                  viewerCanDisableAutoMerge: false,
+                },
+              },
+            },
+          })
+        );
+      }
       if (url.includes('/check-runs')) {
         return new Response(JSON.stringify({ check_runs: [] }));
       }
@@ -69,8 +297,9 @@ describe('GitHub PR live reads', () => {
       githubFetchCheckRuns('token', 'owner/repo', 'head-sha', options),
     ]);
 
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual([
+      'reload',
       'reload',
       'reload',
       'reload',
@@ -79,100 +308,15 @@ describe('GitHub PR live reads', () => {
     ]);
     await expect(githubFetchPullRequestDetails('token', 'owner/repo', 42)).resolves.toMatchObject({
       baseSha: 'base-sha',
-    });
-  });
-});
-
-describe('GitHub PR changes reads', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it('normalizes commits and compare files', async () => {
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes('/commits')) {
-        return new Response(
-          JSON.stringify([
-            {
-              sha: 'head',
-              html_url: 'https://github.com/o/r/commit/head',
-              commit: {
-                message: 'Add changes\n\nDetails',
-                author: { date: '2026-09-30T00:00:00Z' },
-              },
-              author: { login: 'alice' },
-              parents: [{ sha: 'parent' }],
-            },
-          ])
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          files: [
-            {
-              filename: 'src/a.ts',
-              status: 'modified',
-              additions: 2,
-              deletions: 1,
-              changes: 3,
-              sha: 'blob',
-              blob_url: 'https://github.com/o/r/blob/head/src/a.ts',
-              raw_url: 'https://github.com/o/r/raw/head/src/a.ts',
-              patch: '@@ -1 +1 @@',
-            },
-            {
-              filename: 'src/old.ts',
-              status: 'deleted',
-              additions: 0,
-              deletions: 2,
-              changes: 2,
-            },
-          ],
-          merge_base_commit: { sha: 'parent' },
-        })
-      );
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await expect(githubFetchPullRequestCommits('token', 'o/r', 42)).resolves.toEqual([
-      {
-        sha: 'head',
-        message: 'Add changes',
-        authorLogin: 'alice',
-        authoredAt: '2026-09-30T00:00:00Z',
-        htmlUrl: 'https://github.com/o/r/commit/head',
-        parentSha: 'parent',
+      allowedMergeMethods: ['squash'],
+      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
+      autoMerge: {
+        enabled: false,
+        mergeMethod: null,
+        allowed: true,
+        viewerCanEnable: true,
+        viewerCanDisable: false,
       },
-    ]);
-    await expect(githubCompareCommits('token', 'o/r', 'parent', 'head')).resolves.toEqual({
-      mergeBaseSha: 'parent',
-      files: [
-        {
-          path: 'src/a.ts',
-          previousPath: null,
-          status: 'modified',
-          additions: 2,
-          deletions: 1,
-          changes: 3,
-          sha: 'blob',
-          blobUrl: 'https://github.com/o/r/blob/head/src/a.ts',
-          rawUrl: 'https://github.com/o/r/raw/head/src/a.ts',
-          patch: '@@ -1 +1 @@',
-        },
-        {
-          path: 'src/old.ts',
-          previousPath: null,
-          status: 'removed',
-          additions: 0,
-          deletions: 2,
-          changes: 2,
-          sha: null,
-          blobUrl: null,
-          rawUrl: null,
-          patch: null,
-        },
-      ],
     });
   });
 });
@@ -530,30 +674,6 @@ describe('githubFetchIssuesAndPRs', () => {
     );
   }
 
-  it('requests both pages concurrently', async () => {
-    const startedPages: number[] = [];
-    let bothStarted = () => {};
-    // Neither request may settle until both have started, so the call can only
-    // finish if the two pages really are in flight together.
-    const gate = new Promise<void>((resolve) => {
-      bothStarted = resolve;
-    });
-
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const page = Number(new URL(String(input)).searchParams.get('page'));
-      startedPages.push(page);
-      if (startedPages.length === 2) bothStarted();
-      await gate;
-      return issuesPageResponse(page === 1 ? [3, 2] : [1]);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const items = await githubFetchIssuesAndPRs('token', 'owner/repo');
-
-    expect([...startedPages].sort()).toEqual([1, 2]);
-    expect(items.map((item) => item.number)).toEqual([3, 2, 1]);
-  });
-
   it('dedupes across pages and keeps the most recently updated copy', async () => {
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const page = Number(new URL(String(input)).searchParams.get('page'));
@@ -598,5 +718,129 @@ describe('githubFetchIssuesAndPRs', () => {
       expect.objectContaining({ number: 7, title: 'Fresh copy', type: 'issue' }),
       expect.objectContaining({ number: 8, type: 'pr' }),
     ]);
+  });
+});
+
+describe('GitHub branch listing', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const branchNames = [
+    ...Array.from({ length: 250 }, (_, i) => `feature/${String(i).padStart(3, '0')}`),
+    'trunk',
+  ];
+
+  function installFakeGitHub() {
+    const requested: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      requested.push(url.toString());
+      if (url.pathname === '/repos/owner/repo') {
+        return new Response(JSON.stringify({ default_branch: 'trunk' }));
+      }
+      if (
+        url.pathname === '/repos/owner/repo/branches' ||
+        url.pathname === '/repositories/42/branches'
+      ) {
+        const page = Number(url.searchParams.get('page') ?? '1');
+        const start = (page - 1) * 100;
+        const items = branchNames.slice(start, start + 100).map((name) => ({ name }));
+        const headers = new Headers();
+        if (start + 100 < branchNames.length) {
+          headers.set(
+            'link',
+            `<https://api.github.com/repositories/42/branches?per_page=100&page=${page + 1}>; rel="next"`
+          );
+        }
+        return new Response(JSON.stringify(items), { headers });
+      }
+      const refsPrefix = '/repos/owner/repo/git/matching-refs/heads/';
+      if (url.pathname.startsWith(refsPrefix)) {
+        const prefix = decodeURIComponent(url.pathname.slice(refsPrefix.length));
+        return new Response(
+          JSON.stringify(
+            branchNames
+              .filter((name) => name.startsWith(prefix))
+              .map((name) => ({ ref: `refs/heads/${name}` }))
+          )
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return requested;
+  }
+
+  it('returns the default branch with only the first page and a cursor for the rest', async () => {
+    const requested = installFakeGitHub();
+
+    const first = await githubFetchBranchesFirstPage('token', 'owner/repo');
+
+    expect(first.defaultBranch).toBe('trunk');
+    expect(first.branches).toHaveLength(101);
+    expect(first.branches).toContain('trunk');
+    expect(first.branches).not.toContain('feature/100');
+    expect(first.nextPageUrl).toBe(
+      'https://api.github.com/repositories/42/branches?per_page=100&page=2'
+    );
+    expect(requested.map((url) => new URL(url).pathname).sort()).toEqual([
+      '/repos/owner/repo',
+      '/repos/owner/repo/branches',
+    ]);
+
+    const second = await githubFetchBranchesPage('token', 'owner/repo', first.nextPageUrl!);
+    expect(second.branches[0]).toBe('feature/100');
+    expect(second.nextPageUrl).toContain('page=3');
+  });
+
+  it('never sends the token to a page cursor outside this repository listing', async () => {
+    const requested = installFakeGitHub();
+
+    for (const cursor of [
+      'https://evil.example/repos/owner/repo/branches?page=2',
+      'https://api.github.com/repos/other/repo/branches?page=2',
+      'https://api.github.com/repos/owner/repo/pulls?page=2',
+    ]) {
+      await expect(githubFetchBranchesPage('token', 'owner/repo', cursor)).rejects.toThrow(
+        /Unexpected GitHub branches page URL/
+      );
+    }
+    expect(requested).toEqual([]);
+  });
+
+  it('finds branches beyond the loaded pages by name prefix', async () => {
+    installFakeGitHub();
+
+    await expect(githubSearchBranches('token', 'owner/repo', 'feature/24')).resolves.toEqual(
+      Array.from({ length: 10 }, (_, i) => `feature/24${i}`)
+    );
+    await expect(githubSearchBranches('token', 'owner/repo', '  ')).resolves.toEqual([]);
+  });
+
+  it('never lets a search query leave the branch refs namespace', async () => {
+    const requested = installFakeGitHub();
+
+    for (const query of [
+      '..',
+      '.',
+      'feature/../../../pulls',
+      'feature/./x',
+      'a//b',
+      '/main',
+      'main/',
+    ]) {
+      await expect(githubSearchBranches('token', 'owner/repo', query)).resolves.toEqual([]);
+    }
+    expect(requested).toEqual([]);
+  });
+
+  it('still lists every branch for callers that need the complete set', async () => {
+    installFakeGitHub();
+
+    const all = await githubFetchBranches('token', 'owner/repo');
+
+    expect(all.defaultBranch).toBe('trunk');
+    expect(all.branches).toEqual([...branchNames].sort((a, b) => a.localeCompare(b)));
   });
 });

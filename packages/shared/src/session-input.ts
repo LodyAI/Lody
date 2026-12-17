@@ -13,7 +13,7 @@ import type {
 } from './ai';
 import { isSessionFileSourcePath } from './ai';
 import type { SessionHistoryInput } from './schema';
-import type { AgentRoleId, McpServerId } from './ids';
+import type { AgentConfigId, AgentRoleId, McpServerId } from './ids';
 import { reanchorMessageTextSpansForTrim, sanitizeMessageTextSpans } from './message-text-spans';
 import {
   AgentConfigCliTypeSchema,
@@ -47,7 +47,7 @@ export type SessionInputHistoryItem =
 export type PendingUserHistoryEntry = {
   userId: string;
   role: 'user';
-  author: { v: 1; kind: 'human'; userId: string };
+  author: { v: 1; kind: 'human'; userId: string; name?: string };
   items: NonNullable<SessionHistoryInput['items']>;
   timestamp: string;
   status: 'pending' | 'pending_apply';
@@ -59,6 +59,9 @@ export type PendingUserHistoryEntry = {
 
 export type SessionConversationConfig = {
   sourceConfigKey?: string;
+  agentConfigId?: AgentConfigId;
+  cliType?: AgentConfigCliType;
+  agentType?: string;
   modeId?: string;
   modelId?: string;
   configOptionValues?: Record<string, AcpConfigOptionValue>;
@@ -167,6 +170,9 @@ export const resolveSessionConversationConfig = (
 
     return {
       sourceConfigKey,
+      ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
+      ...(inputConfig.cliType ? { cliType: inputConfig.cliType } : {}),
+      ...(inputConfig.agentType ? { agentType: inputConfig.agentType } : {}),
       ...(inputConfig.modeId ? { modeId: inputConfig.modeId } : {}),
       ...(inputConfig.modelId ? { modelId: inputConfig.modelId } : {}),
       ...(inputConfig.configOptionValues && Object.keys(inputConfig.configOptionValues).length > 0
@@ -298,6 +304,10 @@ const toImagePayload = (
 
   return {
     imageId: block.imageId,
+    transport: block.transport,
+    machineId: block.machineId,
+    localImageId: block.localImageId,
+    ...(block.encryption ? { encryption: block.encryption } : {}),
     mimeType: block.mimeType,
     fileName,
     sizeBytes: block.sizeBytes,
@@ -325,6 +335,7 @@ const toFilePayload = (
   return {
     type: 'file',
     fileId: block.fileId,
+    ...(block.encryption ? { encryption: block.encryption } : {}),
     fileName: block.fileName,
     mimeType: block.mimeType,
     sizeBytes: block.sizeBytes,
@@ -466,6 +477,17 @@ export const normalizeSessionInputBlocks = (
   fallbackPrompt: string
 ): SessionInputBlock[] => {
   const parsedInputBlocks = SessionInputBlocksSchema.safeParse(inputBlocks);
+  if (
+    !parsedInputBlocks.success &&
+    Array.isArray(inputBlocks) &&
+    inputBlocks.some(
+      (block) =>
+        block?.type === 'local_attachment' ||
+        (block?.type === 'image' && block?.transport === 'local')
+    )
+  ) {
+    throw new Error('Invalid or unsupported local attachment input');
+  }
   if (parsedInputBlocks.success && parsedInputBlocks.data.length > 0) {
     const normalized: SessionInputBlock[] = [];
     for (const block of parsedInputBlocks.data) {
@@ -489,6 +511,24 @@ export const normalizeSessionInputBlocks = (
   }
   return [{ type: 'text', text: trimmedFallback }];
 };
+
+/**
+ * Drop only `kind: 'attachment'` UI spans when targeting an older daemon whose
+ * strict `MessageTextSpanSchema` predates `inlineAttachments` v1. The rewritten
+ * positional text (`[Image #1: …]`) and all attachment blocks remain intact.
+ */
+export const stripInlineAttachmentSpansFromInputBlocks = (
+  inputBlocks: readonly SessionInputBlock[]
+): SessionInputBlock[] =>
+  inputBlocks.map((block) => {
+    if (block.type !== 'text' || !block.spans?.some((span) => span.kind === 'attachment')) {
+      return block;
+    }
+    const remaining = block.spans.filter((span) => span.kind !== 'attachment');
+    return remaining.length > 0
+      ? { type: 'text', text: block.text, spans: remaining }
+      : { type: 'text', text: block.text };
+  });
 
 export const extractPromptPreviewFromInputBlocks = (
   inputBlocks: readonly SessionInputBlock[]
@@ -569,6 +609,11 @@ export const inputBlocksToHistoryItems = (
       continue;
     }
 
+    if (block.type === 'local_attachment') {
+      items.push({ ...block });
+      continue;
+    }
+
     if (block.type === 'file') {
       items.push({
         text: undefined,
@@ -600,6 +645,17 @@ export const historyItemsToInputBlocks = (
   const blocks: SessionInputBlock[] = [];
 
   for (const item of items) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      'type' in item &&
+      item.type === 'local_attachment'
+    ) {
+      const parsed = SessionInputBlocksSchema.safeParse([item]);
+      if (!parsed.success) throw new Error('Invalid local attachment');
+      blocks.push(...parsed.data);
+      continue;
+    }
     if (isTextHistoryItem(item)) {
       // `item` came out of the session document, where spans ride an untyped
       // catchall — whatever wrote them, including an older or newer client,
@@ -663,6 +719,7 @@ export const historyItemsToInputBlocks = (
 
 export const buildSessionTurnInputConfig = (args: {
   inputBlocks: readonly SessionInputBlock[];
+  agentConfigId?: AgentConfigId;
   cliType: AgentConfigCliType;
   agentType: string;
   modeId?: string | null;
@@ -678,10 +735,13 @@ export const buildSessionTurnInputConfig = (args: {
   prompt?: string;
 }): ACPSessionConfig => {
   const normalizedInputBlocks = normalizeSessionInputBlocks(args.inputBlocks, '');
+  const trimmedAgentConfigId =
+    typeof args.agentConfigId === 'string' ? args.agentConfigId.trim() : '';
 
   return {
     prompt: args.prompt ?? extractPromptPreviewFromInputBlocks(normalizedInputBlocks),
     inputBlocks: normalizedInputBlocks.length > 0 ? normalizedInputBlocks : undefined,
+    ...(trimmedAgentConfigId ? { agentConfigId: trimmedAgentConfigId as AgentConfigId } : {}),
     cliType: args.cliType,
     agentType: args.agentType,
     modeId: args.modeId ?? undefined,
@@ -705,6 +765,40 @@ export const buildSessionTurnInputConfig = (args: {
   };
 };
 
+export const sortedJson = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(sortedJson)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(
+          Object.entries(value)
+            .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+            .map(([key, item]) => [key, sortedJson(item)])
+        )
+      : value;
+
+/**
+ * Canonical bytes of what a queued input's author chose, comparable across the
+ * composer's config and the promoted history row. Promotion replaces `resume`
+ * from Session metadata; absent and empty MCP selections mean the same input.
+ */
+export const queuedInputEvidence = (config: unknown): string | undefined => {
+  const input = normalizeSessionTurnInputConfig(config);
+  const cliType = input?.cliType;
+  const agentType = input?.agentType;
+  if (!input || !cliType || !agentType) return undefined;
+  const inputBlocks = normalizeSessionInputBlocks(input.inputBlocks, input.prompt ?? '');
+  if (inputBlocks.length === 0) return undefined;
+  const { resume: _resume, ...chosen } = buildSessionTurnInputConfig({
+    ...input,
+    cliType,
+    agentType,
+    inputBlocks,
+    mcpServerIds: input.mcpServerIds?.length ? input.mcpServerIds : undefined,
+  });
+  const evidence = { ...chosen, _lodyAutomation: input._lodyAutomation };
+  return JSON.stringify(sortedJson(JSON.parse(JSON.stringify(evidence))));
+};
+
 export const buildInitialSessionTurnInputConfig = (args: {
   prompt: string | undefined;
   cliType: string;
@@ -726,8 +820,58 @@ export const buildInitialSessionTurnInputConfig = (args: {
   });
 };
 
+/**
+ * Omits `inputConfig.inputBlocks` on persisted user turns when the turn has a
+ * single plain-text block whose trimmed text equals `inputConfig.prompt.trim()`.
+ * The prompt and `items` already preserve that text, and `queuedInputEvidence`
+ * reconstructs the identical `inputBlocks` from `prompt`, keeping E2EE digests exact.
+ */
+export const compactRedundantUserTurnInputBlocks = (
+  inputConfig: SessionTurnInputConfig | undefined,
+  inputBlocks: readonly SessionInputBlock[]
+): SessionTurnInputConfig | undefined => {
+  if (!inputConfig?.inputBlocks || inputConfig.inputBlocks.length === 0) {
+    return inputConfig;
+  }
+  if (typeof inputConfig.prompt !== 'string') {
+    return inputConfig;
+  }
+  const normalized = normalizeSessionInputBlocks(inputBlocks, '');
+  if (normalized.length !== 1) return inputConfig;
+  const [onlyBlock] = normalized;
+  if (!onlyBlock || onlyBlock.type !== 'text' || onlyBlock.spans?.length) {
+    return inputConfig;
+  }
+  const configNormalized = normalizeSessionInputBlocks(inputConfig.inputBlocks, '');
+  if (configNormalized.length !== 1) return inputConfig;
+  const [onlyConfigBlock] = configNormalized;
+  if (
+    !onlyConfigBlock ||
+    onlyConfigBlock.type !== 'text' ||
+    onlyConfigBlock.spans?.length ||
+    onlyConfigBlock.text !== onlyBlock.text
+  ) {
+    return inputConfig;
+  }
+  if (inputConfig.prompt.trim() !== onlyConfigBlock.text) {
+    return inputConfig;
+  }
+  const { inputBlocks: _omitted, ...compacted } = inputConfig;
+  return compacted;
+};
+
+export const buildHumanMessageAuthor = (
+  userId: string,
+  userName?: string
+): PendingUserHistoryEntry['author'] => {
+  const name = userName?.replace(/\s+/g, ' ').trim().slice(0, 256);
+  return name ? { v: 1, kind: 'human', userId, name } : { v: 1, kind: 'human', userId };
+};
+
 export const buildPendingUserHistoryEntry = (args: {
   userId: string | undefined;
+  /** The sender's own display name; omit when the sender is not the local user. */
+  userName?: string;
   inputBlocks: readonly SessionInputBlock[];
   timestamp: string;
   inputConfig?: SessionTurnInputConfig;
@@ -746,11 +890,11 @@ export const buildPendingUserHistoryEntry = (args: {
   return {
     userId,
     role: 'user',
-    author: { v: 1, kind: 'human', userId },
+    author: buildHumanMessageAuthor(userId, args.userName),
     items,
     timestamp: args.timestamp,
     status: args.status ?? 'pending',
-    inputConfig: args.inputConfig,
+    inputConfig: compactRedundantUserTurnInputBlocks(args.inputConfig, args.inputBlocks),
     read: false,
     fileDiff: [],
     finished: true,

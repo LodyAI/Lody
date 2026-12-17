@@ -30,8 +30,13 @@ import type { SessionDispatchWatcher } from '@/session/session-dispatch-watcher'
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import type { SessionUserResolver } from '@/session/session-user-resolver';
 import type { Logger } from '@/utils/logger';
+import { TURN_BUDGETS } from '@/session/turn-budgets';
 
-import { getLodyOperationStorePath, LodyOperationStore } from './operation-store';
+import {
+  getLodyOperationStorePath,
+  LodyOperationStore,
+  LodyOperationStoreError,
+} from './operation-store';
 
 const WORKER_BOOT_ID = randomUUID();
 
@@ -49,6 +54,7 @@ export type LodyOperationCoordinatorOptions = {
   userResolver?: Pick<SessionUserResolver, 'resolve'>;
   logger: Logger;
   storeFactory?: () => LodyOperationStore;
+  onAvailabilityChange?: (message: string | undefined) => void;
   storePath?: string;
   now?: () => number;
   operationStoreWatchFactory?: (
@@ -57,7 +63,11 @@ export type LodyOperationCoordinatorOptions = {
   ) => Pick<FSWatcher, 'close'>;
   workerBootId?: string;
   /** Confirm authoritative input absence before replay; cloud requires remote catch-up. */
-  confirmTargetReadable?: (docId: string, reason: string) => Promise<void>;
+  confirmTargetReadable?: (
+    docId: string,
+    reason: string,
+    targetMachineId?: MachineId
+  ) => Promise<void>;
   materializeTarget: (
     operation: StoredLodyOperation,
     item: Extract<LodyOperationItemResult, { status: 'active' }>,
@@ -69,11 +79,14 @@ export type LodyOperationCoordinatorOptions = {
 export class LodyOperationCoordinator {
   private readonly storeFactory: () => LodyOperationStore;
   private readonly now: () => number;
-  private readonly operationAbortControllers = new Map<string, AbortController>();
   private metaWatch: RepoWatchHandle | null = null;
   private store: LodyOperationStore | null = null;
   private storeWatch: Pick<FSWatcher, 'close'> | null = null;
   private started = false;
+  private startupComplete = false;
+  private startupFailure: unknown;
+  private startupRetry?: ReturnType<typeof setTimeout>;
+  private startupRetryDelay = 30_000;
   private nativeEpoch: object | undefined;
   private nativeRuntime?: ManagedRuntime.ManagedRuntime<CoordinatorScope, unknown>;
   private nativeReady?: Promise<CoordinatorScope['Service']>;
@@ -102,13 +115,26 @@ export class LodyOperationCoordinator {
   start(): void {
     if (this.started) return;
     if (!this.stoppedComplete) throw new Error('Coordinator shutdown is not complete');
+    try {
+      this.startAttempt();
+    } catch (cause) {
+      this.degradeStartup(cause);
+    }
+  }
+
+  private startAttempt(): void {
+    this.startupComplete = false;
     this.shutdown = undefined;
     this.shutdownFailure = undefined;
     this.shutdownRecovery = undefined;
     this.quiesceReceipt = undefined;
     this.quiesceFailure = undefined;
 
+    if (this.startupRetry) clearTimeout(this.startupRetry);
+    this.startupRetry = undefined;
     this.stoppedComplete = false;
+    this.store = this.storeFactory();
+    this.store.inbox.activate(this.options.workspaceId, this.workerBootId);
     this.started = true;
     this.metaWatch = this.options.workspaceDocument.repo.watch(
       (event) => {
@@ -127,8 +153,6 @@ export class LodyOperationCoordinator {
     // observe its own file churn and wake itself in a loop that starves the
     // event loop (multiple workspace coordinators watching the shared
     // machine-level store amplify it).
-    this.store = this.storeFactory();
-    this.store.inbox.activate(this.options.workspaceId, this.workerBootId);
     this.inbox = operationInboxLegacy({
       workspaceId: this.options.workspaceId,
       owner: this.workerBootId,
@@ -138,7 +162,9 @@ export class LodyOperationCoordinator {
         const store = this.storeFactory();
         return { sql: store.inbox, close: () => store.close() };
       },
-      quiesce: () => this.options.executionService.quiesceInboxExecutions?.(),
+      quiesce: () => {
+        if (this.startupComplete) this.options.executionService.quiesceInboxExecutions?.();
+      },
       ready: (batch) => {
         if (!this.started) return false;
         const sessionId = batch.sessionId as SessionId;
@@ -162,6 +188,9 @@ export class LodyOperationCoordinator {
         return pending;
       },
       report: (cause) => this.options.logger.warn(`[inbox] ${String(cause)}`),
+      onDepthLimited: () => {
+        void this.wake('depth-limited');
+      },
     });
     this.options.executionService.setOperationInbox?.(
       this.inbox,
@@ -192,7 +221,6 @@ export class LodyOperationCoordinator {
             (effect) => {
               if (this.started && this.nativeEpoch === epoch) Effect.runSync(effect);
             },
-            this.operationAbortControllers,
             this.nativeRawWork,
             this.materializationClaimToken
           )
@@ -227,15 +255,101 @@ export class LodyOperationCoordinator {
         })
         .catch((cause) => this.options.logger.warn(String(cause)));
     });
+    this.startupComplete = true;
+    this.startupFailure = undefined;
+    this.startupRetryDelay = 30_000;
+    this.reportAvailability(undefined);
     void this.wake('startup');
   }
 
+  private degradeStartup(cause: unknown): void {
+    this.options.executionService.setOperationInbox?.(undefined);
+    const retryDelay = this.startupRetryDelay;
+    try {
+      void this.stop().catch((failure) =>
+        this.options.logger.error(`[inbox] Startup cleanup failed: ${String(failure)}`)
+      );
+    } catch (failure) {
+      this.options.logger.error(`[inbox] Startup cleanup failed: ${String(failure)}`);
+    }
+    this.startupRetryDelay = retryDelay;
+    this.startupFailure = cause;
+    this.options.logger.error(`[inbox] Startup degraded: ${String(cause)}`);
+    const reason =
+      cause instanceof Error && /^INBOX_[A-Z_]+$/.test(cause.message)
+        ? cause.message
+        : cause instanceof Error &&
+            'code' in cause &&
+            typeof cause.code === 'string' &&
+            /^[A-Z_]+$/.test(cause.code)
+          ? cause.code
+          : 'storage unavailable';
+    this.reportAvailability(
+      `Task orchestration database cannot open (${reason}). Agent tasks and automatic continuation are temporarily unavailable; ordinary chat is unaffected.`
+    );
+    if (reason !== 'INBOX_SCHEMA_UNSUPPORTED' && reason !== 'INBOX_PROTOCOL_REQUIRED') {
+      this.startupRetry = setTimeout(() => {
+        this.startupRetry = undefined;
+        const failure = this.startupFailure;
+        void Promise.resolve()
+          .then(() => (this.shutdownFailure ? this.recoverStopResources() : this.shutdown))
+          .then(() => {
+            if (this.startupFailure !== failure) return;
+            try {
+              this.start();
+            } catch (retryCause) {
+              this.degradeStartup(retryCause);
+            }
+          })
+          .catch((retryCause) => {
+            if (this.startupFailure === failure) this.degradeStartup(retryCause);
+          });
+      }, this.startupRetryDelay);
+      this.startupRetry.unref();
+      this.startupRetryDelay = Math.min(this.startupRetryDelay * 2, 600_000);
+    }
+  }
+
+  private reportAvailability(message: string | undefined): void {
+    try {
+      this.options.onAvailabilityChange?.(message);
+    } catch (cause) {
+      this.options.logger.warn(`[inbox] Could not report availability: ${String(cause)}`);
+    }
+  }
+
+  assertInboxAvailable(): void {
+    if (!this.started)
+      throw new LodyOperationStoreError(
+        'INBOX_UNAVAILABLE',
+        'INBOX_UNAVAILABLE: Agent tasks and automatic continuation are temporarily unavailable; ordinary chat is unaffected.',
+        true
+      );
+  }
+
   hasPendingWorkForRequester(sessionId: SessionId): boolean {
-    return this.store?.hasPendingWorkForRequester(this.options.workspaceId, sessionId) ?? true;
+    return (
+      this.started &&
+      (this.store?.hasPendingWorkForRequester(this.options.workspaceId, sessionId) ?? false)
+    );
+  }
+
+  hasTurnWorkForRequester(sessionId: SessionId): boolean {
+    // A degraded Inbox runs no turn work; reporting it busy would hold every scheduled
+    // message until the database recovers, or forever for an incompatible schema.
+    // Before startup settles, absence stays conservative.
+    if (this.startupFailure !== undefined) return false;
+    return this.store?.hasTurnWorkForRequester(this.options.workspaceId, sessionId) ?? true;
   }
 
   stop(): Promise<void> {
+    if (this.startupRetry) clearTimeout(this.startupRetry);
+    this.startupRetry = undefined;
+    this.startupRetryDelay = 30_000;
+    this.startupFailure = undefined;
+    this.reportAvailability(undefined);
     if (this.shutdown) return this.shutdown;
+    if (this.stoppedComplete) return Promise.resolve();
     this.started = false;
     this.metaWatch?.unsubscribe();
     this.metaWatch = null;
@@ -245,8 +359,6 @@ export class LodyOperationCoordinator {
     void this.quiesceReceipt.catch((cause) => {
       this.quiesceFailure = cause;
     });
-    for (const controller of this.operationAbortControllers.values()) controller.abort();
-    this.operationAbortControllers.clear();
     this.shutdown = this.finishStop().catch((cause) => {
       this.shutdownFailure = cause;
       throw cause;
@@ -259,18 +371,18 @@ export class LodyOperationCoordinator {
     // Keep the native runtime/connection alive for the final release and settlement receipts.
     await withTimeout(
       (async () => {
-        await this.idle();
-        await this.options.executionService.drainInboxExecutions?.();
+        await this.runCoreDrain((core) => core.stopDrain);
+        if (this.startupComplete) await this.options.executionService.drainInboxExecutions?.();
         await Promise.allSettled([...this.inboxExecutions, ...this.nativeRawWork]);
       })(),
-      15_000,
+      TURN_BUDGETS.cliShutdownMs,
       'Coordinator resources did not drain'
     );
     await this.inbox?.close();
     if (this.nativeCloseFailed) {
       if (this.nativeCore) await Effect.runPromise(this.nativeCore.recoverSubscriptions());
-    } else {
-      this.nativeClose ??= Effect.runPromiseExit(this.nativeRuntime!.disposeEffect)
+    } else if (this.nativeRuntime) {
+      this.nativeClose ??= Effect.runPromiseExit(this.nativeRuntime.disposeEffect)
         .then((exit) => {
           if (Exit.isFailure(exit))
             throw new Error('Coordinator Scope release failed', { cause: exit.cause });
@@ -284,10 +396,22 @@ export class LodyOperationCoordinator {
     this.options.executionService.setOperationInbox?.(undefined);
     this.store?.close();
     this.store = null;
+    this.inbox = undefined;
+    this.nativeRuntime = undefined;
+    this.nativeReady = undefined;
+    this.nativeCore = undefined;
+    this.nativeClose = undefined;
+    this.nativeCloseFailed = false;
     this.stoppedComplete = true;
   }
   recoverStop(): Promise<void> {
-    if (this.stoppedComplete) return Promise.resolve();
+    if (this.startupRetry) clearTimeout(this.startupRetry);
+    this.startupRetry = undefined;
+    this.startupFailure = undefined;
+    return this.recoverStopResources();
+  }
+  private recoverStopResources(): Promise<void> {
+    if (this.stoppedComplete) return this.stop();
     if (!this.shutdownFailure) return this.stop();
     if (this.shutdownRecovery) return this.shutdownRecovery;
     const recovery = (async () => {
@@ -312,7 +436,16 @@ export class LodyOperationCoordinator {
   }
 
   wake(reason: string): Promise<void> {
-    if (!this.started) return Promise.resolve();
+    if (!this.started)
+      return this.startupFailure
+        ? Promise.reject(
+            new LodyOperationStoreError(
+              'INBOX_UNAVAILABLE',
+              'INBOX_UNAVAILABLE: Task orchestration is temporarily unavailable.',
+              true
+            )
+          )
+        : Promise.resolve();
     const epoch = this.nativeEpoch;
     const runtime = this.nativeRuntime!;
     return this.nativeReady!.then(({ activity }) => {
@@ -321,25 +454,39 @@ export class LodyOperationCoordinator {
     }).catch((cause) => this.options.logger.warn(String(cause)));
   }
   async idle(): Promise<void> {
-    if (!this.nativeReady) return;
-    if (this.nativeClose) return;
-    const { activity } = await this.nativeReady;
-    await this.nativeRuntime!.runPromise(activity.drain);
+    if (!this.started && this.shutdown) return this.shutdown;
+    await this.runCoreDrain((core) => core.drain);
+  }
+  private async runCoreDrain(
+    select: (core: CoordinatorWorkflow) => Effect.Effect<void, unknown>
+  ): Promise<void> {
+    if (!this.nativeReady || this.nativeClose || !this.nativeRuntime) return;
+    const { core } = await this.nativeReady;
+    await this.nativeRuntime.runPromise(select(core));
   }
   private operationKey(operation: StoredLodyOperation): string {
     return `${operation.requesterSessionId}\0${operation.operationId}`;
   }
 
   private abortTerminalCoordinators(): void {
-    if (!this.started || this.operationAbortControllers.size === 0) return;
+    if (!this.started || !this.nativeRuntime || !this.nativeReady) return;
     try {
       const active = this.store!.listActive(this.options.workspaceId, this.options.machineId);
       const keys = new Set(active.map((operation) => this.operationKey(operation)));
-      for (const [key, controller] of this.operationAbortControllers)
-        if (!keys.has(key)) {
-          controller.abort();
-          this.operationAbortControllers.delete(key);
-        }
+      const epoch = this.nativeEpoch;
+      const runtime = this.nativeRuntime;
+      void this.nativeReady
+        .then(({ core }) => {
+          if (!this.started || this.nativeEpoch !== epoch) return Promise.resolve();
+          return runtime.runPromise(core.cancelInactiveOperations(keys));
+        })
+        .catch((error) => {
+          this.options.logger.debug(
+            `[orchestration] Could not refresh coordinator cancellation state: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+        });
     } catch (error) {
       this.options.logger.debug(
         `[orchestration] Could not refresh coordinator cancellation state: ${
@@ -363,7 +510,13 @@ export class LodyOperationCoordinator {
       (await isSessionCollaborationStopped(this.options.workspaceDocument.repo, sessionId))
     )
       return;
-    const cliType = batch.config.cliType ?? meta.cliType;
+    // Result continuations are system input, not the delegating Automation or initial standalone turn.
+    const {
+      _lodyAutomation: _origin,
+      _lodyStandaloneCreate: _standalone,
+      ...config
+    } = batch.config;
+    const cliType = config.cliType ?? meta.cliType;
     if (!cliType) return;
     const requester = await this.resolveRequesterIdentity(batch.userId);
     if (!this.started) return;
@@ -378,10 +531,12 @@ export class LodyOperationCoordinator {
         userName: requester.name,
         userEmail: requester.email,
         acpSessionConfig: {
-          ...batch.config,
+          ...config,
           cliType,
-          agentType: batch.config.agentType ?? meta.agentType,
-          prompt: 'Review the completed results according to the current conversation request.',
+          agentType: config.agentType ?? meta.agentType,
+          // State only that results follow. Any instruction here, including telling the
+          // agent to review or not to review, steers every batch (orchestration/AGENTS.md).
+          prompt: 'The results returned by delegated work follow.',
           inputBlocks: undefined,
           resume: meta.acpSessionId ?? undefined,
           chainDepth: batch.chainDepth,

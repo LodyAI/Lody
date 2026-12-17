@@ -7,8 +7,16 @@ This package contains shared React UI for browser-shaped, Electron, and responsi
 mobile surfaces. Background for the rules below:
 [.agents/docs/components-package.md](../../.agents/docs/components-package.md).
 
+Migration rationale: [Tailwind to StyleX](../../.agents/notes/implemented/architecture/2026-10-22-tailwind-to-stylex-migration.md).
+
 ## General rules
 
+Internal extension UI and discovery require Developer mode and the Internal extensions Beta opt-in; this gate neither authorizes daemon execution nor erases persisted resources.
+
+- Native shells do not emit `$pageview` or `$pageleave`; browser page tracking remains enabled. Mention file-fetch failures stay visible to consumers but are not analytics events. Authenticated account readiness is represented by `app/active`, not a second `onboarding/account_ready` event.
+- Text is unselectable by default on every host. A reading surface marks its container
+  `data-text-selectable`, not a `select-text` utility, which skips descendants; see
+  [text selection](../../.agents/docs/components-package.md#text-selection).
 - Regenerate TanStack routes after changing route files.
 - Use `pnpm --filter @lody/components dev` to generate and format the route tree
   with Oxfmt before CI compares it with the committed file.
@@ -20,23 +28,36 @@ mobile surfaces. Background for the rules below:
   (a StyleX or Tailwind visual class there loses to, or fights, its own). Legacy
   primitive rules: [src/ui/AGENTS.md](src/ui/AGENTS.md).
 - New or rewritten product styling is StyleX, not Tailwind. Colour, shadow, radius and
-  space come from `@lody/ui/tokens/colors.stylex` / `scales.stylex`; styles live in the
-  component's `stylex.create`, and what an area shares lives in its `surface.ts`
-  (e.g. `components/settings/surface.ts`). Copy that follows `--ui-font-size` keeps `em`.
-  Materials are `@lody/ui`'s: cards lift, controls stand up, every value holder is
-  the one recessed well, and a list of records is one card with ruled rows.
+  space come from `src/style/` (the app theme's tokens) or `@lody/ui/tokens/*.stylex`;
+  styles live in the component's `stylex.create`, and what an area shares lives in its
+  `surface.ts` (e.g. `components/settings/surface.ts`). Copy that follows
+  `--ui-font-size` keeps `em`. Materials are `@lody/ui`'s: cards lift, controls stand up,
+  every value holder is the one recessed well, and a list of records is one card with
+  ruled rows.
 - `PlatformContext` intentionally has no default. Cloud-shaped component tests use
   `tests/test-platform.tsx`'s `TestCloudPlatformProvider`; plain-module tests install
   and remove the exact platform port they need.
 - Shared UI accesses optional hosted operations only through descriptors in
   `src/lib/cloud-api-operations.ts` and `@lody/platform/react`. Never import generated
   backend declarations or call a hosted database directly.
+- Protected RPC requires actual host capabilities and live operation admission;
+  its presence never permits ordinary RPC, unsupported controls or execution.
+  Control-page readers close their captured account/reader, including cold opens,
+  and retain incomplete owners until actual close before reusing that binding.
+  Electron counts unlabeled readers per window and workspace, so the control page
+  and RuntimeProvider each release one settled acquisition exactly once.
+- Encrypted visible indexes add other members' machines only from the host's verified
+  sharing view (`useEncryptedSharedMachines`), never server machine tables. Keep them out
+  of Convex-authorized probes; automatic writers and machine-RPC surfaces use
+  `withoutEncryptedSharedMachines`. [Decision](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#member-visibility-a4).
+- Session read grants never expand execution indexes. Both modes default to
+  private; E2EE hides only the interface, retaining content keys.
 - A descriptor marked `public` can run before authentication and must expose only an
   intentionally public or narrowly token-scoped DTO.
 - Renderer and worker builds that cannot use native top-level await must use
   `vite-top-level-await-fixed.ts`. Do not bypass its audited-version assertion.
-- Keep accidental weight out of the test module graph: Vitest re-evaluates a
-  file's whole import graph per test file. Do not re-export a heavy leaf from
+- Keep accidental weight out of the test module graph: Vitest 5.0.2 reuses safe
+  graphs and disk transforms; module-mocked and long-lived owners stay isolated. Do not re-export a heavy leaf from
   `src/ui/index.ts`, deep-import `date-fns/locale/<tag>` rather than the barrel,
   and keep the icon-asset `new URL` glob alone in
   `src/components/icons/file-icons/asset-url.ts` so the test alias can replace
@@ -55,7 +76,7 @@ mobile surfaces. Background for the rules below:
   `window.__LODY_STARTUP_THEME__.persist` (type here, like `LodyLiveActivityBridge`;
   the shell implements it from its own storage). The renderer's own first frame
   needs no help: `lib/boot-shell-script.ts` applies the class before parse.
-- Never `@source`-scan a third-party component library in `src/tailwind/index.css`:
+- Never `@source`-scan a third-party component library in `src/style/index.css`:
   it emits that library's utilities globally. Konsta's `last-child-hairline-b-none`
   (unanchored `:last-child … ::after`) made every portal open/close restyle the whole
   app. Keep `#root` off `<body>`'s tail (`lib/body-tail-sentinel.ts`, mounted by
@@ -79,11 +100,8 @@ mobile surfaces. Background for the rules below:
   14.6:1), `text-foreground-strong` (headings, bold), the selected sidebar row and the
   active tab go above it. Unselected sidebar text uses `text-sidebar-row-foreground`. Never hard-code
   white text on theme surfaces. Hover changes a row's fill, never its text color.
-- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
-  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon or sticky positioning; labels scroll
-  with their rows. Project, repo and conversation rows
-  are 1em. A machine is identified by its Offline pill and hover card
-  (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
+- Before changing sidebar group labels or project, repo and conversation row typography,
+  read [sidebar rules](src/components/AGENTS.md#sidebar-and-session-rows).
 - `@lody/ui` colours come from the VS Code theme: `theme-provider.tsx` puts
   `lib/vscode-theme/lody-ui-palette.stylex.ts` on the root in the resolved mode. Override
   its tokens there with `createTheme`, never with Tailwind classes on package parts.
@@ -98,7 +116,10 @@ mobile surfaces. Background for the rules below:
 
 ## Rules shared by callers
 
-Before changing crash recovery, diagnostics, localStorage cache keys, file preview,
+- Original local files carry machine/path metadata directly; generated bytes use host preparation. Local reads authorize the payload path without registry lookup or inheritance.
+- On-demand Code Collab (`acquireFileIndex: false` + `codeCollabOnDemandQueries`) skips `:fi:` Flock sync, bootstraps roots via `listDir('.')`, isolates multi-root failures with `Promise.allSettled`, keeps one provider across Flock updates, and falls back on legacy daemons.
+
+Before changing crash recovery, diagnostics, machine access, localStorage cache keys, file preview,
 Code Collab, file/diff caches, or Electron IPC typing, read the corresponding section
 of [src/lib/AGENTS.md](src/lib/AGENTS.md). These contracts bind all UI, hooks, and
 provider callers, not only files under `lib/`. Recovery must preserve auth/preferences
@@ -112,6 +133,6 @@ at cache-clear level; local file routes must never silently fall back to cloud.
   [src/ui/AGENTS.md](src/ui/AGENTS.md).
 - Hooks: [src/hooks/AGENTS.md](src/hooks/AGENTS.md). Workspace runtime, transports, and
   presence: [src/providers/AGENTS.md](src/providers/AGENTS.md).
-- Sessions, mobile, chat, mentions, onboarding, settings, and Codex reset
-  forecast each own an `AGENTS.md` under `src/components/`. Commands and shortcuts:
+- Sessions, mobile, chat, mentions, onboarding, and settings each own an
+  `AGENTS.md` under `src/components/`. Commands and shortcuts:
   [src/lib/commands/AGENTS.md](src/lib/commands/AGENTS.md).

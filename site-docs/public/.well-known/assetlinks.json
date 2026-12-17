@@ -1,1 +1,13 @@
-[]
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "ai.lody.android",
+      "sha256_cert_fingerprints": [
+        "D3:96:54:3A:90:E4:E2:32:FD:1B:25:5F:CB:7C:06:5B:5C:A4:40:04:33:8A:06:22:C1:70:B7:10:FA:85:C9:E1",
+        "CC:D6:64:51:7B:C8:18:79:96:1B:85:85:13:FF:FB:4E:96:EE:AE:58:A7:98:2B:D9:C7:05:E4:1B:AC:B5:B1:31"
+      ]
+    }
+  }
+]

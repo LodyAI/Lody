@@ -1,4 +1,12 @@
-import { resolveActiveAssistantTurnId, type SessionHistory } from '@lody/shared';
+import {
+  isAgentSwitchedEntry,
+  isMissingHistoryUserTurn,
+  isSessionHistoryPendingForDispatch,
+  resolveActiveAssistantTurnId,
+  type AgentConfigId,
+  type SessionHistory,
+  type SessionMeta,
+} from '@lody/shared';
 import { isEmptyAssistantIndexRow } from './index-row';
 import {
   conversationTailStart,
@@ -13,13 +21,18 @@ import {
  * surfaces ask at token rate. None of these hydrate a turn.
  */
 
+/** First position worth scanning: everything below a paged view's `loadedFrom` is a sentinel. */
+export const loadedStart = (view: { readonly loadedFrom?: number }): number => view.loadedFrom ?? 0;
+
 /** Index of the last row satisfying `predicate`, scanning from the tail; -1 when none. */
 export function findLastIndex(
-  view: Pick<ConversationView, 'turnCount' | 'index'>,
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>,
   predicate: (row: TurnIndexRow, index: number) => boolean,
   options: { limit?: number } = {}
 ): number {
-  const stop = options.limit === undefined ? 0 : Math.max(0, view.turnCount - options.limit);
+  const floor = loadedStart(view);
+  const stop =
+    options.limit === undefined ? floor : Math.max(floor, view.turnCount - options.limit);
   for (let i = view.turnCount - 1; i >= stop; i -= 1) {
     const row = view.index(i);
     if (row && !isUnloadedTurnId(row.id) && predicate(row, i)) return i;
@@ -47,11 +60,11 @@ export function resolveActiveAssistantTurnIdFromIndex(
  * the last rendered assistant turn that finished, skipping empty entries.
  */
 export function resolveLastAssistantTurnIds(
-  view: Pick<ConversationView, 'turnCount' | 'index' | 'indexOf'>
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'indexOf' | 'loadedFrom'>
 ): { lastAssistantMessageId: string | null; lastCompletedAssistantMessageId: string | null } {
   let lastAssistantMessageId: string | null = null;
   let lastCompletedAssistantMessageId: string | null = null;
-  for (let i = view.turnCount - 1; i >= 0; i -= 1) {
+  for (let i = view.turnCount - 1; i >= loadedStart(view); i -= 1) {
     const row = view.index(i);
     if (
       !row ||
@@ -71,9 +84,11 @@ export function resolveLastAssistantTurnIds(
   return { lastAssistantMessageId, lastCompletedAssistantMessageId };
 }
 
-export function countUserTurns(view: Pick<ConversationView, 'turnCount' | 'index'>): number {
+export function countUserTurns(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>
+): number {
   let count = 0;
-  for (let i = 0; i < view.turnCount; i += 1) {
+  for (let i = loadedStart(view); i < view.turnCount; i += 1) {
     const row = view.index(i);
     if (row && !isUnloadedTurnId(row.id) && row.role === 'user') count += 1;
   }
@@ -119,11 +134,20 @@ export function collectHydratedRange(
   return turns;
 }
 
+type ConversationConfigSource = { id: string; role: unknown; inputConfig?: unknown };
+
 /** Last result per view, so an unchanged conversation reuses its array. */
-const previousConfigSources = new WeakMap<
-  object,
-  { id: string; role: unknown; inputConfig?: unknown }[]
->();
+const previousConfigSources = new WeakMap<object, ConversationConfigSource[]>();
+const hydratedConfigSources = new WeakMap<SessionHistory, ConversationConfigSource>();
+
+/** Reuse source identity without keeping the hydrated turn and its items alive. */
+function configSourceFromTurn(turn: SessionHistory): ConversationConfigSource {
+  const previous = hydratedConfigSources.get(turn);
+  if (previous) return previous;
+  const source = { id: turn.id, role: turn.role, inputConfig: turn.inputConfig };
+  hydratedConfigSources.set(turn, source);
+  return source;
+}
 
 /**
  * Source rows for `resolveSessionConversationConfig` and the source fence: the
@@ -131,11 +155,11 @@ const previousConfigSources = new WeakMap<
  * index row carrying its shallow config, newest last as the resolver expects.
  */
 export function collectConversationConfigSources(
-  view: Pick<ConversationView, 'turnCount' | 'index' | 'turn'>,
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'turn' | 'loadedFrom'>,
   tailFrom: number
-): { id: string; role: unknown; inputConfig?: unknown }[] {
-  const sources: { id: string; role: unknown; inputConfig?: unknown }[] = [];
-  for (let i = 0; i < tailFrom; i += 1) {
+): ConversationConfigSource[] {
+  const sources: ConversationConfigSource[] = [];
+  for (let i = loadedStart(view); i < tailFrom; i += 1) {
     const row = view.index(i);
     if (!row || row.role !== 'user') continue;
     // The index row already IS a source: same id and role, and an
@@ -146,9 +170,10 @@ export function collectConversationConfigSources(
     sources.push(row);
   }
   for (let i = tailFrom; i < view.turnCount; i += 1) {
-    const turn = view.turn(i) ?? view.index(i);
+    const hydrated = view.turn(i);
+    const turn = hydrated ?? view.index(i);
     if (turn && !isUnloadedTurnId(turn.id)) {
-      sources.push(turn as { id: string; role: unknown; inputConfig?: unknown });
+      sources.push(hydrated ? configSourceFromTurn(hydrated) : turn);
     }
   }
   // Callers memoize the resolved configuration on this array's identity, so an
@@ -163,4 +188,51 @@ export function collectConversationConfigSources(
   }
   previousConfigSources.set(view, sources);
   return sources;
+}
+
+/**
+ * Whether an `agent_switched` notice follows the latest completed assistant turn
+ * in the indexed conversation view, without forcing body hydration.
+ */
+export function isLatestAssistantForkBlockedByAgentSwitch(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'turn' | 'indexOf' | 'loadedFrom'>
+): boolean {
+  const { lastCompletedAssistantMessageId } = resolveLastAssistantTurnIds(view);
+  if (!lastCompletedAssistantMessageId) return false;
+  const idx = view.indexOf(lastCompletedAssistantMessageId);
+  const start = idx < 0 ? loadedStart(view) : idx + 1;
+  for (let i = start; i < view.turnCount; i += 1) {
+    const row = view.index(i);
+    if (!row || isUnloadedTurnId(row.id)) continue;
+    if (isAgentSwitchedEntry(view.turn(i) ?? row)) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the target `agentConfigId` from the latest in-flight user turn index row
+ * (pending/seen/processing, excluding missing-history tombstones) so queue removal
+ * during switch startup never temporarily falls back to the old session agent.
+ */
+export function resolveInFlightTurnAgentConfigId(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>,
+  missingHistoryMeta?: Pick<
+    SessionMeta,
+    'lastMissingHistoryUserMsgId' | 'missingHistoryUserMsgIds'
+  >
+): AgentConfigId | undefined {
+  const index = lastUserTurnIndex(view);
+  if (index < 0) return undefined;
+  const row = view.index(index);
+  if (!row || isUnloadedTurnId(row.id)) return undefined;
+  if (!isSessionHistoryPendingForDispatch({ role: row.role, status: row.status })) {
+    return undefined;
+  }
+  if (isMissingHistoryUserTurn(missingHistoryMeta, row.id)) {
+    return undefined;
+  }
+  const candidate = row.inputConfig?.agentConfigId;
+  return typeof candidate === 'string' && candidate.trim().length > 0
+    ? (candidate as AgentConfigId)
+    : undefined;
 }

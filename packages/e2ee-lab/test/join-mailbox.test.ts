@@ -1,38 +1,21 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
+import { Effect, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
-import { prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import { prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import type { LedgerView } from '@lody/e2ee-core';
 import { makeLabJoinMailbox, labJoinWire } from '../src/platform/join-mailbox';
-import { makeLabCredentials, labPossessionMessage } from '../src/platform/credentials';
-import { history, fixture } from './ledger-fixture';
+
+import { history, xwingPk } from './ledger-fixture';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
-const signer = (seed: number) => {
-  const key = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, seed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  return {
-    publicKey: ok(
-      Bytes.signingPublicKey(
-        new Uint8Array(createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32))
-      )
-    ),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-  };
-};
+const signer = (seed: number) => testDevice(seed);
 describe('public signed Lab join metadata, synthetic account labels only', () => {
   it('durably stores real signed requests, preserves first-label binding and same-ID signer across reopen, and does not grant membership', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lab-joins-')),
@@ -42,17 +25,16 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
       other = signer(125);
     try {
       const request = await Effect.runPromise(
-        prepareJoinRequest({
+        prepareMemberJoin({
           genesis: f.anchor,
           requestId: ok(Bytes.requestId(new Uint8Array(16).fill(126))),
           userId: ok(Bytes.userId(new Uint8Array(32).fill(127))),
-          encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(128))),
           expiresAt: null,
-          signer: outsider,
+          signer: outsider.ledgerSigner,
         })
       );
       const conflict = await Effect.runPromise(
-        prepareJoinRequest({ ...request, genesis: f.anchor, signer: other })
+        prepareMemberJoin({ ...request.request, genesis: f.anchor, signer: other.ledgerSigner })
       );
       for (const mode of ['create', 'open'] as const)
         await Effect.runPromise(
@@ -95,13 +77,17 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
                   )
                 )
               ).toBe(true);
-              const bad = { ...request, userId: ok(Bytes.userId(new Uint8Array(32).fill(254))) };
+              const bad = {
+                ...request,
+                request: {
+                  ...request.request,
+                  userId: ok(Bytes.userId(new Uint8Array(32).fill(254))),
+                },
+              };
               expect(Result.isFailure(yield* Effect.result(mailbox.put(identity, bad)))).toBe(true);
               expect(yield* mailbox.list(owner)).toEqual([labJoinWire(request)]);
               expect(
-                f.view
-                  .inspectState()
-                  .devices.has(Buffer.from(outsider.publicKey.toBytes()).toString('hex'))
+                deviceByTransportKey(f.view.inspectState(), outsider.publicKey) !== undefined
               ).toBe(false);
             })
           )
@@ -125,13 +111,12 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               genesis: f.anchor,
               ledger: () => Effect.succeed(f.view),
             });
-            const request = yield* prepareJoinRequest({
+            const request = yield* prepareMemberJoin({
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(130))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(131))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(132))),
               expiresAt: 1,
-              signer: outsider,
+              signer: outsider.ledgerSigner,
             });
             const identity = { account: 'synthetic', device: outsider.publicKey, genesis: null };
             const db = new Database(path, { fileMustExist: true });
@@ -189,13 +174,12 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               genesis: f.anchor,
               ledger: () => Effect.succeed(fake),
             });
-            const request = yield* prepareJoinRequest({
+            const request = yield* prepareMemberJoin({
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(134))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(135))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(136))),
               expiresAt: null,
-              signer: outsider,
+              signer: outsider.ledgerSigner,
             });
             const identity = { account: 'synthetic', device: outsider.publicKey, genesis: null };
             expect(Result.isFailure(yield* Effect.result(mailbox.put(identity, request)))).toBe(
@@ -256,13 +240,12 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
             const url = http.url.replace('/key-mailbox', '/joins');
             const nonce = yield* Effect.promise(() => fetch(url));
             expect(nonce.status).toBe(401);
-            const request = yield* prepareJoinRequest({
+            const request = yield* prepareMemberJoin({
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(140))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(141))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(142))),
               expiresAt: null,
-              signer: outsider,
+              signer: outsider.ledgerSigner,
             });
             const post = (value: unknown, route = url) =>
               Effect.promise(() =>
@@ -273,13 +256,15 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
                 })
               );
             expect(
-              (yield* post({ ...labJoinWire(request), encryptionPublicKey: 'aa'.repeat(32) }))
-                .status
+              (yield* post({
+                ...labJoinWire(request),
+                encryptionPublicKey: Buffer.from(xwingPk(0xaa).toBytes()).toString('hex'),
+              })).status
             ).toBe(400);
-            const wrongSigner = yield* prepareJoinRequest({
-              ...request,
+            const wrongSigner = yield* prepareMemberJoin({
+              ...request.request,
               genesis: f.anchor,
-              signer: other,
+              signer: other.ledgerSigner,
             });
             expect((yield* post(labJoinWire(wrongSigner))).status).toBe(403);
             expect(
@@ -333,9 +318,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
             expect(yield* applicant.submitJoin(request)).toEqual(request);
             expect(yield* owner.listJoins()).toEqual([request]);
             expect(
-              f.view
-                .inspectState()
-                .devices.has(Buffer.from(outsider.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(f.view.inspectState(), outsider.publicKey) !== undefined
             ).toBe(false);
             expect((yield* Effect.promise(() => applicant.fetch(url))).status).toBe(403);
             const response = yield* Effect.promise(() => owner.fetch(url));
@@ -350,143 +333,4 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  it.each(['join', 'credential'] as const)(
-    'aborts admission and waits an abort-ignoring borrowed native read phase before the real Riverrun owner closes (%s)',
-    async (kind) => {
-      const f = await fixture(),
-        outsider = signer(143);
-      let release!: () => void,
-        rawSettled = false,
-        closedEarly = false,
-        disposed = false;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const metadataPath = join(f.dir, 'joins.sqlite');
-      const nativeClose = Database.prototype.close;
-      let sqliteClosedEarly = false,
-        sqliteClosed = false;
-      let nativeLease: Promise<LedgerView> | undefined;
-      // Observe actual native close/open state; never replace native SQLite behavior
-      // with a successful mock or assert a mock call count. Finally restores it.
-      Database.prototype.close = function () {
-        if (this.name !== metadataPath) return nativeClose.call(this);
-        sqliteClosedEarly = !rawSettled;
-        const result = nativeClose.call(this);
-        sqliteClosed = !this.open;
-        return result;
-      };
-      try {
-        await Effect.runPromise(
-          Effect.scoped(
-            Effect.gen(function* () {
-              const child = Scope.makeUnsafe(),
-                entered = yield* Deferred.make<void>(),
-                aborted = yield* Deferred.make<void>();
-              yield* Scope.addFinalizer(
-                child,
-                Effect.promise(async () => {
-                  closedEarly = !rawSettled;
-                  disposed = true;
-                  await f.close();
-                })
-              );
-              const readLedger = (signal: AbortSignal) =>
-                Effect.gen(function* () {
-                  signal.addEventListener('abort', () => Deferred.doneUnsafe(aborted, Exit.void), {
-                    once: true,
-                  });
-                  yield* Deferred.succeed(entered, undefined);
-                  // Explicit uncancellable lease phase, followed by an actual released SDK
-                  // read. It deliberately ignores abort; no claim it started SDK I/O before gate.
-                  return yield* Effect.promise(
-                    () =>
-                      (nativeLease = (async () => {
-                        try {
-                          await gate;
-                          const result = await f.sdk.read({ offset: '0' });
-                          if (!result.ok) throw new Error('native read owner already closed');
-                          return f.view;
-                        } finally {
-                          rawSettled = true;
-                        }
-                      })())
-                  );
-                });
-              let submit: () => Effect.Effect<unknown, unknown>;
-              if (kind === 'join') {
-                const mailbox = yield* makeLabJoinMailbox({
-                  path: metadataPath,
-                  mode: 'create',
-                  genesis: f.anchor,
-                  ledger: readLedger,
-                }).pipe(Effect.provideService(Scope.Scope, child));
-                const request = yield* prepareJoinRequest({
-                  genesis: f.anchor,
-                  requestId: ok(Bytes.requestId(new Uint8Array(16).fill(144))),
-                  userId: ok(Bytes.userId(new Uint8Array(32).fill(145))),
-                  encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(146))),
-                  expiresAt: null,
-                  signer: outsider,
-                });
-                const identity = {
-                  account: 'synthetic',
-                  device: outsider.publicKey,
-                  genesis: null,
-                };
-                submit = () => mailbox.put(identity, request);
-              } else {
-                const credentials = yield* makeLabCredentials({
-                  path: metadataPath,
-                  mode: 'create',
-                  now: () => 0,
-                  ledger: (_anchor, signal) => readLedger(signal),
-                }).pipe(Effect.provideService(Scope.Scope, child));
-                const account = 'synthetic-owner',
-                  nonce = yield* credentials.issueChallenge(account, f.owner.publicKey);
-                const proof = yield* f.owner.sign(
-                  ok(labPossessionMessage(account, f.owner.publicKey, nonce))
-                );
-                const credential = yield* credentials.completeChallenge({
-                  account,
-                  nonce,
-                  device: f.owner.publicKey,
-                  signature: proof,
-                  genesis: null,
-                });
-                submit = () => credentials.bind(credential.token, f.anchor);
-              }
-              const worker = yield* submit().pipe(Effect.forkChild);
-              yield* Effect.addFinalizer(() =>
-                Effect.gen(function* () {
-                  release();
-                  yield* Scope.close(child, Exit.void);
-                })
-              );
-              yield* Deferred.await(entered);
-              const closing = yield* Effect.forkChild(Scope.close(child, Exit.void), {
-                startImmediately: true,
-              });
-              yield* Deferred.await(aborted);
-              expect(Result.isFailure(yield* Effect.result(submit()))).toBe(true);
-              release();
-              yield* Fiber.join(closing);
-              // Actual earlier owner's recorded close order, not a timeout/mock call count.
-              expect(closedEarly).toBe(false);
-              expect(sqliteClosedEarly).toBe(false);
-              expect(sqliteClosed).toBe(true);
-              expect(rawSettled).toBe(true);
-              expect(disposed).toBe(true);
-              expect(Exit.isFailure(yield* Fiber.await(worker))).toBe(true);
-            })
-          )
-        );
-      } finally {
-        release();
-        await nativeLease?.catch(() => undefined);
-        Database.prototype.close = nativeClose;
-        if (!disposed) await f.close();
-      }
-    }
-  );
 });

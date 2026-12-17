@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import { currentSupportedLanguages, languageCodeToName, setAppLanguage } from '@/i18n';
+import { normalizeSupportedLanguage } from '@lody/shared/language';
+import { Menu } from '@lody/ui/menu';
 import { Moon, Sun, PanelLeft, Languages } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -40,9 +43,8 @@ import {
 } from './share-attachments';
 import { SessionShareErrorBoundary } from './session-share-error-boundary';
 import { Button } from '@lody/ui/button';
-import { TabPillStrip, TAB_PILL_ACTIVE_CLASS } from '@/components/shared/tab-pill-strip';
+import { TabPillStrip, tabPillStyles } from '@/components/shared/tab-pill-strip';
 import { Drawer } from '@lody/ui/drawer';
-import { cn } from '@/lib/utils';
 import { shareSurface } from './surface';
 import { clamp } from '@/lib/clamp';
 import { useTheme } from '@/theme-provider';
@@ -53,6 +55,7 @@ import {
   resolveShareAppOrigin,
   type ShareViewer,
 } from './session-share-identity';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 /** Wide enough for the tree to sit beside the transcript rather than over it. */
 const WIDE = '@media (min-width: 640px)';
@@ -77,6 +80,19 @@ const styles = stylex.create({
   },
   tabStrip: { minWidth: 0, overflowX: 'auto' },
   tabItem: { flexShrink: 0, maxWidth: '224px' },
+  soloTab: {
+    display: 'flex',
+    height: 'calc(var(--spacing) * 8)',
+    minWidth: 'calc(var(--spacing) * 0)',
+    alignItems: 'center',
+    borderRadius: 'var(--radius-md)',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    paddingInline: 'calc(var(--spacing) * 3)',
+    fontSize: '0.9em',
+    fontWeight: 'var(--font-weight-medium)',
+  },
   paneNote: {
     margin: 0,
     padding: space[8],
@@ -240,28 +256,42 @@ const styles = stylex.create({
 
 function ShareLanguageToggle() {
   const { t, i18n } = useTranslation();
-  const nextLanguage = (i18n.resolvedLanguage ?? i18n.language) === 'zh_CN' ? 'en' : 'zh_CN';
+  const currentLanguage =
+    normalizeSupportedLanguage(i18n.resolvedLanguage ?? i18n.language) ?? 'en';
+  const currentName = languageCodeToName[currentLanguage] ?? currentLanguage;
   const label = t('sharing.switchLanguage', 'Switch language: {{language}}', {
-    language: nextLanguage === 'en' ? 'English' : '中文',
+    language: currentName,
   });
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      icon
-      aria-label={label}
-      title={label}
-      onClick={() => {
-        void i18n.changeLanguage(nextLanguage);
-        try {
-          window.localStorage.setItem('lody-language', JSON.stringify(nextLanguage));
-        } catch {
-          // Restricted storage must not prevent changing this page's language.
+    <Menu.Root>
+      <Menu.Trigger
+        render={
+          <Button type="button" variant="ghost" icon aria-label={label} title={label}>
+            <Languages {...stylex.props(styles.glyph)} aria-hidden="true" />
+          </Button>
         }
-      }}
-    >
-      <Languages {...stylex.props(styles.glyph)} aria-hidden="true" />
-    </Button>
+      />
+      <Menu.Content align="end" minWidth={160}>
+        <Menu.RadioGroup
+          value={currentLanguage}
+          onValueChange={(next) => {
+            if (!next || next === currentLanguage) return;
+            void setAppLanguage(next);
+            try {
+              window.localStorage.setItem('lody-language', JSON.stringify(next));
+            } catch {
+              // Restricted storage must not prevent changing this page's language.
+            }
+          }}
+        >
+          {currentSupportedLanguages.map((lang) => (
+            <Menu.RadioItem key={lang} value={lang} indicator="check" indicatorSide="end">
+              {languageCodeToName[lang]}
+            </Menu.RadioItem>
+          ))}
+        </Menu.RadioGroup>
+      </Menu.Content>
+    </Menu.Root>
   );
 }
 
@@ -367,7 +397,7 @@ function ShareConversationPane({
               )
             : undefined,
       });
-      await navigator.clipboard.writeText(markdown);
+      await copyTextToClipboard(markdown);
       toast.success(describeCopiedConversation(stats, t));
     } catch {
       toast.error(
@@ -393,14 +423,8 @@ function ShareConversationPane({
             itemClassName={stylex.props(styles.tabItem).className}
           />
         ) : (
-          // A solo conversation is the strip's own active pill, so it keeps the
-          // strip's classes (still Tailwind in `tab-pill-strip.tsx`) to match it.
-          <span
-            className={cn(
-              'flex h-8 min-w-0 items-center rounded-md border border-transparent px-3 text-[0.9em] font-medium',
-              TAB_PILL_ACTIVE_CLASS
-            )}
-          >
+          // A solo conversation uses the strip's active surface and local spacing.
+          <span {...stylex.props(styles.soloTab, tabPillStyles.active)}>
             <span {...stylex.props(shareSurface.buttonLabel)}>{title}</span>
           </span>
         )}
@@ -564,7 +588,6 @@ export function SessionShareSurface(props: {
         return (
           <div key={node.id} {...stylex.props(styles.treeRow)}>
             <SessionRowLeadingSlot
-              menuLabel=""
               openedByTree={buildSessionRowOpenedByTreeSlot(node, t, () =>
                 setCollapsed((previous) => {
                   const next = new Set(previous);

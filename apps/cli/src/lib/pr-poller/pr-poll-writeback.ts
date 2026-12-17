@@ -1,11 +1,20 @@
 import {
-  parseGitHubPullRequestUrl,
+  isPullRequestExplicitlyLinked,
+  isPullRequestUnlinked,
+  parsePullRequestUrl,
+  planPullRequestLifecycle,
+  readPullRequestLifecycle,
+  remoteReposEqual,
+  resolveSessionPullRequests,
+  type GitHostInstanceDescriptor,
   type PrStatus,
+  type RemoteRepoRef,
   type SessionMeta,
   type SessionPullRequestMeta,
+  type SessionPullRequestSource,
   type SessionPullRequestStateMeta,
 } from '@lody/shared';
-import type { PrObservation } from './github-graphql-client';
+import type { PrObservation } from './pr-poll-provider';
 
 /**
  * Current-PR selection + write-back planning (spec
@@ -25,6 +34,28 @@ import type { PrObservation } from './github-graphql-client';
 
 const isTerminal = (status: PrStatus): boolean => status === 'merged' || status === 'closed';
 
+function matchesRepoScope(
+  url: string,
+  remoteRepo?: RemoteRepoRef,
+  repoFullName?: string,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
+): boolean {
+  if (!remoteRepo && !repoFullName) return true;
+  const parsed = parsePullRequestUrl(url, knownInstances);
+  if (!parsed) return false;
+  if (remoteRepo) {
+    return remoteReposEqual(
+      {
+        provider: parsed.provider,
+        baseUrl: parsed.baseUrl,
+        repoPath: parsed.repoFullName,
+      },
+      remoteRepo
+    );
+  }
+  return parsed.repoFullName.toLowerCase() === repoFullName!.toLowerCase();
+}
+
 /**
  * Deterministic current-PR selection over associated entries (fresh meta
  * order) and this round's observations. Stable ranking:
@@ -39,8 +70,9 @@ export function selectCurrentPullRequestUrl(args: {
   associated: readonly SessionPullRequestMeta[];
   observations: ReadonlyMap<string, PrObservation>;
   runtimeBranch: string | null;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
 }): string | null {
-  const { associated, observations, runtimeBranch } = args;
+  const { associated, observations, runtimeBranch, knownInstances = [] } = args;
   let best: { url: string; rank: [number, number, number, number, number] } | null = null;
   for (let index = 0; index < associated.length; index += 1) {
     const pr = associated[index];
@@ -53,7 +85,8 @@ export function selectCurrentPullRequestUrl(args: {
       observation && runtimeBranch && observation.headRefName === runtimeBranch ? 1 : 0;
     const open = isTerminal(status) ? 0 : 1;
     const updatedAtMs = observation ? Date.parse(observation.updatedAt) || 0 : -1;
-    const prNumber = observation?.number ?? parseGitHubPullRequestUrl(pr.url)?.prNumber ?? -1;
+    const prNumber =
+      observation?.number ?? parsePullRequestUrl(pr.url, knownInstances)?.number ?? -1;
     const rank: [number, number, number, number, number] = [
       branchMatch,
       open,
@@ -100,7 +133,10 @@ export type PrAssociationPlan = {
  * could outrank it and trigger a pointless association.
  */
 export function planAssociation(args: {
-  meta: Pick<SessionMeta, 'pullRequests'> | undefined;
+  meta: SessionPullRequestSource | undefined;
+  repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
   /** All of this round's observations (associated and discovered). */
   observations: readonly PrObservation[];
   /** Exact-branch discovery candidates — the only PRs eligible for a NEW association. */
@@ -109,11 +145,15 @@ export function planAssociation(args: {
   /** Omit locally; hosted confirmation is independent of session metadata. */
   confirmedAssociationUrls?: ReadonlySet<string>;
 }): PrAssociationPlan | null {
-  const associatedUrls = new Set((args.meta?.pullRequests ?? []).map((pr) => pr.url));
-  const candidates: SessionPullRequestMeta[] = (args.meta?.pullRequests ?? []).map((pr) => ({
-    url: pr.url,
-    status: pr.status,
-  }));
+  const associatedUrls = new Set(resolveSessionPullRequests(args.meta).map((pr) => pr.url));
+  const candidates: SessionPullRequestMeta[] = resolveSessionPullRequests(args.meta)
+    .filter((pr) =>
+      matchesRepoScope(pr.url, args.remoteRepo, args.repoFullName, args.knownInstances)
+    )
+    .map((pr) => ({
+      url: pr.url,
+      status: pr.status,
+    }));
   const observations = new Map<string, PrObservation>();
   for (const pr of [...args.observations, ...args.discovered]) {
     if (!observations.has(pr.url)) {
@@ -122,6 +162,8 @@ export function planAssociation(args: {
   }
   const eligible = new Map<string, PrObservation>();
   for (const pr of args.discovered) {
+    // An unlinked PR stays unlinked: branch discovery never adds it back.
+    if (isPullRequestUnlinked(args.meta, pr.url)) continue;
     if (
       (associatedUrls.has(pr.url) &&
         (args.confirmedAssociationUrls ?? associatedUrls).has(pr.url)) ||
@@ -139,6 +181,7 @@ export function planAssociation(args: {
     associated: candidates,
     observations,
     runtimeBranch: args.runtimeBranch,
+    knownInstances: args.knownInstances,
   });
   const winner = currentUrl === null ? undefined : eligible.get(currentUrl);
   if (!winner) {
@@ -148,6 +191,7 @@ export function planAssociation(args: {
 }
 
 export type PrMetaWritePlan = {
+  lifecycle: NonNullable<ReturnType<typeof planPullRequestLifecycle>>[];
   /** New pullRequests array, or null when unchanged. */
   pullRequests: SessionPullRequestMeta[] | null;
   /** New pullRequestState record, or null when unchanged. */
@@ -163,10 +207,16 @@ export type PrMetaWritePlan = {
 };
 
 export function planPullRequestMetaWrite(args: {
-  meta: Pick<SessionMeta, 'pullRequests' | 'pullRequestState'> | undefined;
+  meta: (SessionPullRequestSource & Pick<SessionMeta, 'pullRequestState'>) | undefined;
+  repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
   /** This round's observations; applied only to already-associated URLs. */
   observations: readonly PrObservation[];
-  /** Authenticated exact-branch observations eligible for publication. */
+  /**
+   * Authenticated observations eligible for publication: exact-branch
+   * discoveries and provider-confirmed explicit links.
+   */
   newlyAssociated?: readonly PrObservation[];
   runtimeBranch: string | null;
   /** Epoch seconds — stamped as `t` only when a state signal actually changed. */
@@ -180,12 +230,22 @@ export function planPullRequestMetaWrite(args: {
   //    lifecycle to associated entries.
   const changedStatusUrls: string[] = [];
   const observationByUrl = new Map<string, PrObservation>();
-  for (const observation of args.observations) {
+  for (const observation of [...args.observations, ...(args.newlyAssociated ?? [])]) {
+    const stored = readPullRequestLifecycle(meta, observation.url);
+    // An older provider result cannot undo a webhook received while the query ran.
+    if (
+      stored &&
+      !planPullRequestLifecycle(observation, meta) &&
+      (stored.u !== Date.parse(observation.updatedAt) || stored.s !== observation.status)
+    )
+      continue;
+    const earlier = observationByUrl.get(observation.url);
+    if (earlier && Date.parse(earlier.updatedAt) > Date.parse(observation.updatedAt)) continue;
     observationByUrl.set(observation.url, observation);
   }
   const seenUrls = new Set<string>();
   const nextPrs: SessionPullRequestMeta[] = [];
-  for (const pr of originalPrs) {
+  for (const pr of resolveSessionPullRequests(meta)) {
     if (seenUrls.has(pr.url)) {
       continue;
     }
@@ -199,29 +259,52 @@ export function planPullRequestMetaWrite(args: {
   }
 
   // 2. Append authenticated discoveries; webhook association may still be pending.
+  const appendedUrls: string[] = [];
   for (const pr of args.newlyAssociated ?? []) {
     if (seenUrls.has(pr.url)) {
       continue;
     }
     seenUrls.add(pr.url);
-    observationByUrl.set(pr.url, pr);
-    nextPrs.push({ url: pr.url, status: pr.status });
+    appendedUrls.push(pr.url);
+    nextPrs.push({
+      url: pr.url,
+      status:
+        observationByUrl.get(pr.url)?.status ??
+        readPullRequestLifecycle(meta, pr.url)?.s ??
+        pr.status,
+    });
     changedStatusUrls.push(pr.url);
   }
 
   // 3. Move the selected current PR to the last position (stable otherwise).
-  const currentUrl = selectCurrentPullRequestUrl({
-    associated: nextPrs,
-    observations: observationByUrl,
-    runtimeBranch: args.runtimeBranch,
-  });
+  const hasScope = Boolean(args.remoteRepo || args.repoFullName);
+  const inScope = (url: string) =>
+    matchesRepoScope(url, args.remoteRepo, args.repoFullName, args.knownInstances);
+  const scopedPrs = nextPrs.filter((pr) => inScope(pr.url));
+  const appendedInScope = appendedUrls.filter(inScope);
+  const previousCurrent = scopedPrs.at(-1);
+  const newlyLinked = appendedInScope.filter((url) => isPullRequestExplicitlyLinked(meta, url));
+  const currentUrl =
+    newlyLinked.at(-1) ??
+    (appendedInScope.length === 0 &&
+    previousCurrent &&
+    !isTerminal(previousCurrent.status) &&
+    isPullRequestExplicitlyLinked(meta, previousCurrent.url)
+      ? previousCurrent.url
+      : selectCurrentPullRequestUrl({
+          associated: scopedPrs,
+          observations: observationByUrl,
+          runtimeBranch: args.runtimeBranch,
+          knownInstances: args.knownInstances,
+        }));
   if (currentUrl !== null) {
     const index = nextPrs.findIndex((pr) => pr.url === currentUrl);
-    if (index >= 0 && index !== nextPrs.length - 1) {
+    const lastIndex = hasScope
+      ? nextPrs.reduce((last, pr, position) => (inScope(pr.url) ? position : last), -1)
+      : nextPrs.length - 1;
+    if (index >= 0 && index !== lastIndex) {
       const [current] = nextPrs.splice(index, 1);
-      if (current) {
-        nextPrs.push(current);
-      }
+      if (current) nextPrs.splice(lastIndex, 0, current);
     }
   }
 
@@ -270,10 +353,16 @@ export function planPullRequestMetaWrite(args: {
     }
   }
 
-  if (!pullRequests && !pullRequestState) {
+  const lifecycle = [...observationByUrl.values()].flatMap((observation) => {
+    if (!associatedUrls.has(observation.url)) return [];
+    const write = planPullRequestLifecycle(observation, meta);
+    return write ? [write] : [];
+  });
+  if (!pullRequests && !pullRequestState && lifecycle.length === 0) {
     return null;
   }
   return {
+    lifecycle,
     pullRequests,
     pullRequestState,
     changedStatusUrls,
@@ -281,6 +370,28 @@ export function planPullRequestMetaWrite(args: {
     removedStateUrls,
     prunedStateUrls,
   };
+}
+
+/**
+ * Local effect of an unlink: drop unlinked URLs from the association list and
+ * their live state, without any provider query. Null when nothing is unlinked.
+ */
+export function planUnlinkedRemoval(
+  meta: (SessionPullRequestSource & Pick<SessionMeta, 'pullRequestState'>) | undefined
+): Pick<PrMetaWritePlan, 'pullRequests' | 'pullRequestState'> | null {
+  const original = meta?.pullRequests ?? [];
+  const removed = original.filter((pr) => isPullRequestUnlinked(meta, pr.url));
+  if (removed.length === 0) return null;
+  const pullRequests = resolveSessionPullRequests(meta).map((pr) => ({
+    url: pr.url,
+    status: pr.status,
+  }));
+  const state = meta?.pullRequestState ?? {};
+  const removedUrls = new Set(removed.map((pr) => pr.url));
+  const pullRequestState = Object.keys(state).some((url) => removedUrls.has(url))
+    ? Object.fromEntries(Object.entries(state).filter(([url]) => !removedUrls.has(url)))
+    : null;
+  return { pullRequests, pullRequestState };
 }
 
 /**
@@ -316,11 +427,12 @@ function pullRequestsChanged(
  * poll). Returns null when all signals are absent. Never emits legacy `r`.
  */
 function buildStateEntry(
-  observation: Pick<PrObservation, 'ciState' | 'mergeState'>,
+  observation: Pick<PrObservation, 'ciState' | 'mergeState' | 'queuedForMerge'>,
   existing: SessionPullRequestStateMeta | undefined,
   nowSec: number
 ): SessionPullRequestStateMeta | null {
-  const { ciState, mergeState } = observation;
+  const { ciState } = observation;
+  const mergeState = observation.queuedForMerge ? 'q' : observation.mergeState;
   if (ciState === null && mergeState === null) {
     return null;
   }

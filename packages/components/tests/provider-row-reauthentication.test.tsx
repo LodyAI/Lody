@@ -1,17 +1,31 @@
-import { getRateLimitEntryKey } from '@lody/shared';
 // @vitest-environment jsdom
+import { getRateLimitEntryKey } from '@lody/shared';
 
-import { act, useState } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentConfigId, AgentConfigMeta, MachineId, MachineViewMeta } from '@lody/shared';
+import type {
+  AcpCapabilityCacheEntry,
+  AgentConfigId,
+  AgentConfigMeta,
+  ClientToServer,
+  MachineAcpBinaryProgressMessage,
+  MachineId,
+  MachineViewMeta,
+  WorkspaceId,
+} from '@lody/shared';
 
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { ProviderRow } from '../src/components/settings/provider-row';
-import { initI18n } from '../src/i18n';
 import {
-  createCodexResetForecastStore,
-  setCodexResetForecastStoreForTests,
-} from '../src/lib/codex-reset-forecast-store';
+  useRefreshMachineAcpCapabilities,
+  type AcpModelOptionsRefreshProgress,
+} from '../src/hooks/use-refresh-machine-acp-capabilities';
+import { initI18n } from '../src/i18n';
+import { Toast } from '@lody/ui';
+import { toastManager } from '../src/lib/toast';
 
 const machineId = 'machine-test' as MachineId;
 const machine: MachineViewMeta = {
@@ -49,7 +63,6 @@ describe('ProviderRow reauthentication', () => {
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
-    setCodexResetForecastStoreForTests(null);
   });
 
   const renderConfig = async (config: AgentConfigMeta) => {
@@ -59,6 +72,18 @@ describe('ProviderRow reauthentication', () => {
       );
     });
   };
+
+  it.each([
+    ['custom-api', 'Custom API'],
+    ['isolated', 'Isolated account'],
+    ['isolated-shared', 'Isolated account · Shared host assets'],
+    ['gateway', undefined],
+    [undefined, 'Machine default'],
+  ] as const)('names the account of a published Agent (%s)', async (accountKind, label) => {
+    await renderConfig({ ...makeConfig({ cliType: 'builtin', agentType: 'codex' }), accountKind });
+    if (label) expect(container.textContent).toContain(label);
+    else expect(container.textContent).not.toContain('Machine default');
+  });
 
   it('shows quota only for a Provider that declares the capability, including custom ACP', async () => {
     const config = makeConfig({ cliType: 'custom', agentType: 'example' });
@@ -78,7 +103,7 @@ describe('ProviderRow reauthentication', () => {
             config={config}
             machine={{ ...quotaMachine }}
             onEdit={() => {}}
-            onRefresh={() => {}}
+            onRefresh={async () => ({ success: true })}
           />
         );
       });
@@ -98,120 +123,299 @@ describe('ProviderRow reauthentication', () => {
     expect(container.textContent).toContain('70%');
   });
 
-  // Asserts on rendered text rather than a mocked panel: the row must not grow a
-  // sign-in affordance again, whichever component would provide it.
-  const hasSignInAction = () =>
-    Array.from(container.querySelectorAll('button')).some((button) =>
-      button.textContent?.includes('Sign in')
-    );
-
-  // Signing in again lives in the provider detail dialog, so no list row shows it.
   it.each([
-    { cliType: 'builtin', agentType: 'claude' },
-    { cliType: 'builtin', agentType: 'codex' },
-    { cliType: 'builtin', agentType: 'kimi' },
-    { cliType: 'registry', agentType: 'auggie' },
-  ] as const)('does not offer Sign in again for the $agentType provider row', async (overrides) => {
-    await renderConfig(makeConfig(overrides));
-
-    expect(hasSignInAction()).toBe(false);
-  });
-
-  it('still opens the provider detail when the row is clicked', async () => {
-    const config = makeConfig({ cliType: 'builtin', agentType: 'claude' });
-    function DetailHarness() {
-      const [selected, setSelected] = useState<AgentConfigMeta | null>(null);
-      return selected ? (
-        <p>Opened detail for {selected.name}</p>
-      ) : (
-        <ProviderRow config={config} machine={machine} onEdit={setSelected} />
-      );
+    ['codex', 'OPENAI_API_KEY'],
+    ['claude', 'ANTHROPIC_BASE_URL'],
+    ['grok', 'XAI_API_KEY'],
+  ])(
+    'shows only the owning %s quota with tool env, and hides account overrides',
+    async (agentType, accountKey) => {
+      const config = {
+        ...makeConfig({ cliType: 'builtin', agentType }),
+        env: { OP_TOKEN: 'synthetic' },
+      };
+      const quotaMachine: MachineViewMeta = {
+        ...machine,
+        acpCapabilities: {
+          [config.id]: {
+            cliType: 'builtin',
+            agentType,
+            modes: [],
+            models: [],
+            fetchedAt: 1,
+            rateLimits: { version: 1 },
+          },
+        },
+        raceLimits: Object.fromEntries(
+          [
+            [config.id, 30],
+            ['another-provider', 90],
+          ].map(([id, usedPercent]) => [
+            getRateLimitEntryKey(agentType, agentType, id as AgentConfigId),
+            {
+              limitId: agentType,
+              scope: { providerId: agentType },
+              windows: [{ usedPercent, windowDurationSeconds: 18000, resetsAtEpochSeconds: null }],
+            },
+          ])
+        ),
+      };
+      const render = async (env: Record<string, string>) =>
+        act(async () => {
+          root.render(
+            <ProviderRow config={{ ...config, env }} machine={quotaMachine} onEdit={() => {}} />
+          );
+        });
+      await render(config.env);
+      expect(container.textContent).toContain('70%');
+      expect(container.textContent).not.toContain('10%');
+      await render({ ...config.env, [accountKey]: 'synthetic' });
+      expect(container.textContent).not.toContain('70%');
+      await render(config.env);
+      expect(container.textContent).toContain('70%');
     }
-    await act(async () => {
-      root.render(<DetailHarness />);
-    });
+  );
 
-    const row = container.querySelector<HTMLButtonElement>('button[aria-label="Edit Config"]');
-    await act(async () => {
-      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-
-    expect(container.textContent).toContain('Opened detail for claude');
-  });
-
-  it('loads the forecast only after its direct action is selected', async () => {
-    const store = createCodexResetForecastStore({
-      fetchStatus: async () => ({
-        status: { watch: null, scheduledReset: null, latestReset: null },
-        etag: null,
-        maxAgeMs: 60_000,
-      }),
-    });
-    setCodexResetForecastStoreForTests(store);
+  it('does not render a reset forecast or quota details action for Codex providers', async () => {
     await renderConfig(makeConfig({ cliType: 'builtin', agentType: 'codex' }));
-    expect(store.getState().status).toBe('idle');
-    expect(container.textContent).toContain('Reset forecast');
+    expect(container.textContent).not.toContain('Reset forecast');
     expect(container.textContent).not.toContain('Quota details');
-    const forecast = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Reset forecast'
-    );
-    expect(forecast).toBeDefined();
-    await act(async () => forecast?.click());
-    expect(store.getState().status).toBe('ready');
-    expect(document.body.textContent).toContain('No reset forecast right now.');
   });
 });
 
-describe('ProviderRow meta line', () => {
+describe('ProviderRow model option refresh', () => {
   let container: HTMLDivElement;
   let root: Root;
-  const now = new Date('2026-09-26T08:00:00.000Z');
 
-  beforeEach(() => {
+  beforeEach(async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(now);
+    await initI18n('en');
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     act(() => root.unmount());
     container.remove();
     vi.useRealTimers();
-    await initI18n('en');
   });
 
-  const renderCustom = async () => {
-    const config = { ...makeConfig({ cliType: 'custom', agentType: 'e2e' }), name: 'E2E Agent' };
+  async function refreshModels() {
+    const button = container.querySelector<HTMLButtonElement>(
+      '[data-testid="agent-provider-refresh"]'
+    );
+    expect(button).not.toBeNull();
+    await act(async () => button?.click());
+  }
+
+  it.each([
+    ['builtin', 'sign-in', 'select'],
+    ['builtin', 'empty', 'select'],
+    ['builtin', 'timeout', 'select'],
+    ['custom', 'timeout', 'select'],
+    ['registry', 'timeout', 'models'],
+    ['builtin', 'timeout', 'empty select'],
+    ['builtin', 'timeout', 'none'],
+  ] as const)(
+    'explains a %s refresh failure (%s) and dates only a usable previous catalog (%s)',
+    async (cliType, failure, catalog) => {
+      vi.setSystemTime(new Date('2026-09-01T16:00:00Z'));
+      const agentType = cliType === 'builtin' ? 'codex' : 'example';
+      const config = makeConfig({ cliType, agentType });
+      const cached: AcpCapabilityCacheEntry = {
+        cliType,
+        agentType,
+        modes: [],
+        models: catalog === 'select' ? [] : [{ modelId: 'prior', name: 'Prior' }],
+        configOptions:
+          catalog === 'models'
+            ? undefined
+            : [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  type: 'select',
+                  category: 'model',
+                  currentValue: 'prior',
+                  options: catalog === 'empty select' ? [] : [{ value: 'prior', name: 'Prior' }],
+                },
+              ],
+        fetchedAt: Date.now() - 8 * 60_000,
+      };
+      await act(async () => {
+        root.render(
+          <>
+            <ProviderRow
+              config={config}
+              machine={
+                catalog === 'none'
+                  ? machine
+                  : { ...machine, acpCapabilities: { [config.id]: cached } }
+              }
+              onEdit={vi.fn()}
+              onRefresh={async () => {
+                if (failure === 'timeout') throw new Error('Refresh timed out, please try again');
+                if (failure === 'sign-in') return { success: false, authRequired: true };
+                return {
+                  success: true,
+                  capability: {
+                    ...cached,
+                    configOptions: cached.configOptions?.map((option) => ({
+                      ...option,
+                      options: [],
+                    })),
+                  },
+                };
+              }}
+            />
+            <Toast.Provider manager={toastManager} timeout={0} />
+          </>
+        );
+      });
+      await refreshModels();
+      const message = document.body.textContent;
+      expect(message).not.toContain(`Refreshed ${agentType}`);
+      expect(message).toContain(`Failed to refresh ${agentType}`);
+      expect(message).toContain(
+        {
+          'sign-in': 'Sign in to this provider on the selected machine',
+          empty: 'no usable models',
+          timeout: 'Refresh timed out, please try again',
+        }[failure]
+      );
+      if (catalog === 'none' || catalog === 'empty select') {
+        expect(message).not.toContain('Previous model list');
+      } else {
+        expect(message).toContain('Previous model list cached 8m ago.');
+      }
+    }
+  );
+
+  it('names each model while the refresh reads its options, then clears', async () => {
+    let reportProgress!: (progress: {
+      modelId: string;
+      modelName: string;
+      index: number;
+      total: number;
+    }) => void;
+    let finish!: () => void;
+    const onRefresh = vi.fn(
+      (_config: AgentConfigMeta, options?: { onModelOptionsProgress?: typeof reportProgress }) =>
+        new Promise<{ success: boolean }>((resolve) => {
+          reportProgress = (progress) => options?.onModelOptionsProgress?.(progress);
+          finish = () => resolve({ success: true });
+        })
+    );
     await act(async () => {
       root.render(
-        <ProviderRow
-          config={config}
-          machine={machine}
-          onEdit={vi.fn()}
-          usage={{ conversations: 1, lastUsedAt: now.getTime() - 2 * 60_000 }}
-        />
+        <>
+          <ProviderRow
+            config={makeConfig({ cliType: 'builtin', agentType: 'dimcode' })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
       );
     });
-  };
+    await refreshModels();
 
-  // The kind is a fact of the meta line, in the reader's language, not an
-  // English pill beside the name; the time reads as a sentence of that language.
-  it('names a custom provider and when it was used in Chinese', async () => {
-    await initI18n('zh_CN');
-    await renderCustom();
+    await act(async () =>
+      reportProgress({
+        modelId: 'deepseek-flash',
+        modelName: 'DeepSeek Flash',
+        index: 2,
+        total: 40,
+      })
+    );
+    const statusText = () =>
+      [...container.querySelectorAll('[role="status"]')].map((node) => node.textContent).join('');
+    expect(statusText()).toContain('Reading options for DeepSeek Flash (2/40)');
 
-    expect(container.textContent).toContain('自定义 · 1 个对话 · 2 分钟前用过');
-    expect(container.textContent).not.toContain('Custom');
-    expect(container.textContent).not.toContain('2m');
+    await act(async () => finish());
+    expect(statusText()).not.toContain('Reading options');
+    expect(document.body.textContent).toContain('Refreshed dimcode');
   });
 
-  it('keeps the compact units in English', async () => {
-    await initI18n('en');
-    await renderCustom();
+  it('omits readModelOptions by default and opts in only when explicitly requested', async () => {
+    type RefreshMessage = Extract<ClientToServer, { type: 'machine/acp-capabilities-refresh' }>;
+    const sent: RefreshMessage[] = [];
+    const requestMachineAcpCapabilitiesRefresh = vi.fn(
+      async (
+        message: RefreshMessage,
+        options?: { onProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+      ) => {
+        sent.push(message);
+        options?.onProgress?.({
+          type: 'machine/acp-binary-progress',
+          machineId,
+          agentType: 'devin',
+          status: 'reading-model-options',
+          configId: message.configId,
+          modelId: 'fusion-1',
+          modelName: 'Fusion 1',
+          modelIndex: 1,
+          modelCount: 169,
+        });
+        return {
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: message.configId,
+          cliType: 'builtin' as const,
+          agentType: 'devin',
+          success: false,
+          authRequired: true,
+        };
+      }
+    );
 
-    expect(container.textContent).toContain('Custom · 1 conversation · Used 2m ago');
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-test' as WorkspaceId);
+    store.set(runtimeAtom, {
+      workspaceId: 'ws-test' as WorkspaceId,
+      requestMachineAcpCapabilitiesRefresh,
+    } as unknown as WorkspaceRuntime);
+
+    let refresh!: ReturnType<typeof useRefreshMachineAcpCapabilities>;
+    function Harness() {
+      refresh = useRefreshMachineAcpCapabilities();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+
+    const configId = 'config-devin' as AgentConfigId;
+    await act(async () => {
+      await refresh({ machineId, configId });
+    });
+    expect(sent[0]).toMatchObject({
+      type: 'machine/acp-capabilities-refresh',
+      machineId,
+      configId,
+      force: true,
+    });
+    expect(sent[0]?.readModelOptions).toBeUndefined();
+
+    const observedProgress: AcpModelOptionsRefreshProgress[] = [];
+    await act(async () => {
+      await refresh({
+        machineId,
+        configId,
+        readModelOptions: true,
+        onModelOptionsProgress: (progress) => observedProgress.push(progress),
+      });
+    });
+    expect(sent[1]?.readModelOptions).toBe(true);
+    expect(observedProgress).toEqual([
+      { modelId: 'fusion-1', modelName: 'Fusion 1', index: 1, total: 169 },
+    ]);
   });
 });

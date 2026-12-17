@@ -16,6 +16,7 @@ export class McpCatalogEditingPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Add MCP server|添加 MCP 服务器)$/u,
     });
+    await editor.getByRole('tab', { name: /^(Custom|自定义)$/u }).click();
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.initialServerName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.initialDescription);
     await editor.getByLabel(/^(Command|命令)$/u).fill(this.fixture.command);
@@ -24,7 +25,7 @@ export class McpCatalogEditingPage {
     await expect(enabledByDefault).toHaveAttribute('aria-checked', 'false');
     await enabledByDefault.click();
     await expect(enabledByDefault).toHaveAttribute('aria-checked', 'true');
-    await editor.getByRole('button', { name: /^(Save|保存)$/u }).click();
+    await editor.getByRole('button', { name: /^(Save configuration|保存配置)$/u }).click();
     await expect(settings.getByText(this.fixture.initialServerName, { exact: true })).toBeVisible({
       timeout: 30_000,
     });
@@ -49,7 +50,7 @@ export class McpCatalogEditingPage {
     });
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.editedServerName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.editedDescription);
-    await editor.getByRole('button', { name: /^(Save|保存)$/u }).click();
+    await editor.getByRole('button', { name: /^(Save configuration|保存配置)$/u }).click();
     await expect(settings.getByText(this.fixture.initialServerName, { exact: true })).toBeHidden({
       timeout: 30_000,
     });
@@ -110,9 +111,7 @@ export class McpCatalogEditingPage {
   }
 
   private emptyCatalogMessage(settings: Locator): Locator {
-    return settings.getByText(
-      /^(No MCP servers are configured for this workspace\.|此工作区还没有配置 MCP 服务器。)$/u
-    );
+    return settings.getByText(/^(No MCP servers yet|还没有 MCP 服务器)$/u);
   }
 
   private async openMcpSettings(): Promise<Locator> {

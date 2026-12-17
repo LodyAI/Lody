@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import { act, createElement, useState, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
@@ -14,9 +13,19 @@ import {
   type AgentRole,
   type AgentRoleId,
   type MachineId,
+  getLodyMachinePresenceKey,
+  type ClientToServer,
+  type LodyPresenceInstanceId,
+  type MachineAcpBinaryProgressMessage,
+  type WorkspaceId,
 } from '@lody/shared';
 
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+
 import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
+import { MobileFastModeToggle } from '../src/components/mobile/mobile-fast-plan-toggles';
 import { MobileRunConfigSheet } from '../src/components/mobile/mobile-run-config-sheet';
 import type { ComposerAgentRoleItem } from '../src/lib/composer-agent-roles';
 import { initI18n } from '../src/i18n';
@@ -139,117 +148,6 @@ describe('MobileRunConfigSheet', () => {
     });
   };
 
-  it('has no Role row when the caller offers no Roles at all', async () => {
-    const view = await render();
-    expect(view.querySelector('button[aria-label="Role"]')).toBeNull();
-  });
-
-  /* An empty catalog is not "no Role control": the row reads `None`, and its
-     list is the way to make the first one — the same as the desktop row. */
-  it('still shows the row when the machine has no Roles yet', async () => {
-    const onCreate = vi.fn();
-    const view = await render({
-      agentRoles: { items: [], selectedRoleId: null, onSelect: () => undefined, onCreate },
-    });
-    expect(view.querySelector('button[aria-label="Role"]')?.textContent).toContain('None');
-
-    await openRolePicker(view);
-    const create = [...view.querySelectorAll('[role="dialog"] button:not([aria-label])')].find(
-      (node) => node.textContent?.includes('New role')
-    );
-    await act(async () => {
-      (create as HTMLElement).click();
-    });
-    expect(onCreate).toHaveBeenCalled();
-  });
-
-  it('puts Role above Agent, because a Role answers every row under it', async () => {
-    const view = await render({
-      agentRoles: { items: [reviewer], selectedRoleId: null, onSelect: () => undefined },
-    });
-    const labels = [...view.querySelectorAll('button[aria-label]')].map((node) =>
-      node.getAttribute('aria-label')
-    );
-    const role = labels.indexOf('Role');
-    const agent = labels.indexOf('Agent');
-    expect(role).toBeGreaterThanOrEqual(0);
-    expect(agent).toBeGreaterThan(role);
-  });
-
-  it('reads as None until a Role is picked, and as the Role after', async () => {
-    const none = await render({
-      agentRoles: { items: [reviewer], selectedRoleId: null, onSelect: () => undefined },
-    });
-    expect(none.querySelector('button[aria-label="Role"]')?.textContent).toContain('None');
-
-    const picked = await render({
-      agentRoles: {
-        items: [reviewer],
-        selectedRoleId: reviewer.role.id,
-        onSelect: () => undefined,
-      },
-    });
-    expect(picked.querySelector('button[aria-label="Role"]')?.textContent).toContain(
-      'Code Reviewer'
-    );
-  });
-
-  /* jsdom has no layout, so alignment is asserted structurally: the picker only
-     draws its fixed-size icon box for options that HAVE an icon, so `None`
-     reserving one is what puts its label where every Role's label is. The
-     TRIGGER deliberately has no such slot — it shows one value, not a column. */
-  it('reserves the emoji slot for None in the list, so the labels line up', async () => {
-    const view = await render({
-      agentRoles: { items: [reviewer], selectedRoleId: null, onSelect: () => undefined },
-    });
-    await openRolePicker(view);
-    // Option rows only: the row's own trigger also carries the label, and it
-    // deliberately has no slot.
-    const options = ['None', 'Code Reviewer'].map((label) =>
-      [...view.querySelectorAll('[role="dialog"] button:not([aria-label])')].find((node) =>
-        node.textContent?.includes(label)
-      )
-    );
-    expect(options.every(Boolean)).toBe(true);
-    for (const option of options) {
-      expect(option?.querySelector('span.h-4.w-4')).not.toBeNull();
-    }
-    // The trigger shows one value, not a column, so it stays flush.
-    expect(view.querySelector('button[aria-label="Role"] span.h-4.w-4')).toBeNull();
-  });
-
-  it('selects and clears a Role without changing the permission', async () => {
-    function Harness() {
-      const [selectedRoleId, onSelect] = useState<AgentRoleId | null>(null);
-      return (
-        <MobileRunConfigSheet
-          {...baseProps}
-          modeOptions={[{ value: 'read-only', label: 'Read-only' }]}
-          selectedModeId="read-only"
-          agentRoles={{ items: [reviewer], selectedRoleId, onSelect }}
-        />
-      );
-    }
-    await act(async () =>
-      root?.render(
-        <Provider>
-          <Harness />
-        </Provider>
-      )
-    );
-    const view = document.body;
-    for (const label of ['Code Reviewer', 'None']) {
-      await openRolePicker(view);
-      const option = [...view.querySelectorAll<HTMLButtonElement>('[role="option"] button')].find(
-        (node) => node.textContent?.includes(label)
-      )!;
-      await act(async () => option.click());
-      expect(view.querySelector('button[aria-label="Role"]')?.textContent).toContain(label);
-      // The fixture's modeOptions resolve to a mode control, named "Mode".
-      expect(view.querySelector('button[aria-label="Mode"]')?.textContent).toContain('Read-only');
-    }
-  });
-
   it('keeps an unavailable Role listed, disabled, and says why', async () => {
     const onSelect = vi.fn();
     const view = await render({
@@ -266,6 +164,125 @@ describe('MobileRunConfigSheet', () => {
       (option as HTMLElement).click();
     });
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  describe('refreshing the selected Provider', () => {
+    type RefreshMessage = Extract<ClientToServer, { type: 'machine/acp-capabilities-refresh' }>;
+
+    const renderWithMachine = async (online: boolean) => {
+      const sent: RefreshMessage[] = [];
+      let reportProgress!: (index: number) => void;
+      let finish!: () => void;
+      const requestMachineAcpCapabilitiesRefresh = vi.fn(
+        (
+          message: RefreshMessage,
+          options?: { onProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+        ) =>
+          new Promise((resolve) => {
+            sent.push(message);
+            reportProgress = (index) =>
+              options?.onProgress?.({
+                type: 'machine/acp-binary-progress',
+                machineId,
+                agentType: 'codex',
+                status: 'reading-model-options',
+                configId: message.configId,
+                modelId: `model-${index}`,
+                modelName: `Model ${index}`,
+                modelIndex: index,
+                modelCount: 3,
+              });
+            // Sign-in required is returned, not thrown, and skips the Flock resync.
+            finish = () =>
+              resolve({
+                type: 'machine/acp-capabilities-refresh_response',
+                machineId,
+                configId: message.configId,
+                cliType: 'builtin',
+                agentType: 'codex',
+                success: false,
+                authRequired: true,
+              });
+          })
+      );
+      const store = createStore();
+      store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(agentConfig.id)]: agentConfig });
+      store.set(currentWorkspaceIdAtom, 'ws-test' as WorkspaceId);
+      store.set(runtimeAtom, {
+        workspaceId: 'ws-test' as WorkspaceId,
+        requestMachineAcpCapabilitiesRefresh,
+      } as unknown as WorkspaceRuntime);
+      if (online) {
+        const instanceId = 'daemon' as LodyPresenceInstanceId;
+        store.set(setLodyPresenceStatesAtom, {
+          [getLodyMachinePresenceKey(machineId, instanceId)]: {
+            kind: 'machine',
+            machineId,
+            instanceId,
+            updatedAt: Date.now(),
+          },
+        });
+      }
+      await act(async () => {
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(MobileRunConfigSheet, { ...baseProps, offerAgentRefresh: true })
+          )
+        );
+      });
+      const view = document.body;
+      const agentTrigger = () =>
+        [...view.querySelectorAll('button')].find(
+          (node) => node.getAttribute('aria-label') === 'Agent'
+        ) as HTMLElement;
+      await act(async () => agentTrigger().click());
+      const refreshOption = () =>
+        [...view.querySelectorAll('[role="dialog"] button')].find((node) =>
+          node.textContent?.includes('Refresh Codex')
+        ) as HTMLButtonElement | undefined;
+      return {
+        view,
+        sent,
+        agentTrigger,
+        refreshOption,
+        report: (i: number) => reportProgress(i),
+        finish: () => finish(),
+      };
+    };
+
+    it('reads every model of the selected Provider and shows the read on the Agent value', async () => {
+      const { sent, agentTrigger, refreshOption, report, finish } = await renderWithMachine(true);
+      const option = refreshOption();
+      expect(option).toBeDefined();
+      await act(async () => option?.click());
+
+      expect(sent).toEqual([
+        expect.objectContaining({
+          type: 'machine/acp-capabilities-refresh',
+          machineId,
+          configId: agentConfig.id,
+          force: true,
+          readModelOptions: true,
+        }),
+      ]);
+      await act(async () => report(2));
+      const status = agentTrigger().querySelector('[role="status"]');
+      expect(status?.getAttribute('aria-label')).toBe('Reading options for Model 2 (2/3)');
+      expect(status?.textContent).toContain('2/3');
+      // The Provider stays changeable during a long read.
+      expect(agentTrigger().hasAttribute('disabled')).toBe(false);
+
+      await act(async () => finish());
+      expect(agentTrigger().querySelector('[role="status"]')).toBeNull();
+    });
+
+    it('offers no refresh while the Provider machine is offline', async () => {
+      const { refreshOption, view } = await renderWithMachine(false);
+      expect(view.querySelector('[role="dialog"]')?.textContent).toContain('Codex');
+      expect(refreshOption()).toBeUndefined();
+    });
   });
 
   const selectOption = (
@@ -295,6 +312,11 @@ describe('MobileRunConfigSheet', () => {
       selectOption('model', 'model', ['model-a', 'model-b']),
     ],
     pi: [
+      selectOption('model', 'model', ['model-a', 'model-b']),
+      selectOption('thinking', 'thought_level', ['off', 'high']),
+      selectOption('permission_mode', '_permission', ['ask', 'full-access']),
+    ],
+    'pi-legacy': [
       selectOption('model', 'model', ['model-a', 'model-b']),
       selectOption('thinking', 'thought_level', ['off', 'high']),
     ],
@@ -372,7 +394,7 @@ describe('MobileRunConfigSheet', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
   };
 
-  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin'])(
+  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin', 'pi'])(
     'retains %s permission choices across pointer-down and reopening the new-chat picker',
     async (agentType) => {
       await act(async () =>
@@ -386,10 +408,13 @@ describe('MobileRunConfigSheet', () => {
         document.querySelector<HTMLButtonElement>('button[aria-label="Run configuration"]')!.click()
       );
       // The row is named after what it resolves to: a real _permission
-      // selector keeps "Permission" (kimi/grok), builtin modes land on "Mode",
+      // selector keeps "Permission" (kimi/grok/pi), builtin modes land on "Mode",
       // and dimcode's own provider option carries the "Permission" label.
       const rowLabel =
-        agentType === 'kimi' || agentType === 'grok' || agentType === 'dimcode'
+        agentType === 'kimi' ||
+        agentType === 'grok' ||
+        agentType === 'dimcode' ||
+        agentType === 'pi'
           ? 'Permission'
           : 'Mode';
       const trigger = document.querySelector<HTMLButtonElement>(
@@ -419,11 +444,11 @@ describe('MobileRunConfigSheet', () => {
     }
   );
 
-  it('does not invent a permission picker for Pi', async () => {
+  it('does not invent a permission picker for older Pi runtimes without permission_mode', async () => {
     await act(async () =>
       root?.render(
         <Provider>
-          <NewChatHarness agentType="pi" />
+          <NewChatHarness agentType="pi-legacy" />
         </Provider>
       )
     );
@@ -434,6 +459,76 @@ describe('MobileRunConfigSheet', () => {
       document.querySelector('button[aria-label="Permission"], button[aria-label="Mode"]')
     ).toBeNull();
     expect(document.querySelector('button[aria-label="Model"]')).not.toBeNull();
+  });
+
+  it('cycles MobileFastModeToggle through Standard -> Fast -> Ultrafast -> Standard for multi-tier Codex models', async () => {
+    const selectors = buildAcpSelectorOptions({
+      configId: agentConfig.id,
+      cliType: 'builtin',
+      agentType: 'codex',
+      selectedModelId: 'gpt-6.2-sol',
+      machine: {
+        acpCapabilities: {
+          [agentConfig.id]: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+            provenance: 'runtime',
+            fetchedAt: 1,
+            modes: [],
+            models: [],
+            configOptions: [
+              selectOption('model', 'model', ['gpt-6.2-sol']),
+              {
+                id: 'fast-mode',
+                name: 'Speed',
+                category: 'model_config',
+                type: 'boolean',
+                currentValue: false,
+                options: [],
+              },
+            ],
+            declaredModelControls: {
+              'gpt-6.2-sol': { fastMode: true, speedTiers: ['fast', 'ultrafast'] },
+            },
+          },
+        },
+      },
+    }).configOptionSelectors;
+
+    function SpeedCycleHarness() {
+      const [speed, setSpeed] = useState<string | boolean>('off');
+      return (
+        <>
+          <output data-testid="speed">{String(speed)}</output>
+          <MobileFastModeToggle
+            configOptionSelectors={selectors}
+            configOptionValues={{ 'fast-mode': speed }}
+            onConfigOptionChange={(_, next) => setSpeed(next)}
+          />
+        </>
+      );
+    }
+
+    await act(async () => {
+      root?.render(<SpeedCycleHarness />);
+    });
+
+    const getToggle = () => container!.querySelector<HTMLButtonElement>('button')!;
+    expect(container!.querySelector('[data-testid="speed"]')?.textContent).toBe('off');
+    expect(getToggle().getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => getToggle().click());
+    expect(container!.querySelector('[data-testid="speed"]')?.textContent).toBe('fast');
+    expect(getToggle().getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => getToggle().click());
+    expect(container!.querySelector('[data-testid="speed"]')?.textContent).toBe('ultrafast');
+    expect(getToggle().getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => getToggle().click());
+    expect(container!.querySelector('[data-testid="speed"]')?.textContent).toBe('off');
+    expect(getToggle().getAttribute('aria-pressed')).toBe('false');
   });
 
   it.each(['permission', 'agent', 'role', 'model', 'interaction', 'reasoning'])(

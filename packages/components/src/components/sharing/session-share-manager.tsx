@@ -12,7 +12,15 @@ import * as stylex from '@stylexjs/stylex';
 import { SHARE_LIMITS } from '@lody/shared/session-sharing';
 import type { useSessionShareManagement } from '@/hooks/use-session-share-management';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  control,
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text,
+} from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Input } from '@lody/ui/input';
@@ -21,6 +29,7 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { AlertDialog } from '@/ui/dialog';
 import { shareSurface } from './surface';
 import { ShareCard } from './share-card';
+import { SessionSharePlaintextConfirmation } from './session-share-plaintext-confirmation';
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 
@@ -109,7 +118,7 @@ const styles = stylex.create({
     cursor: 'not-allowed',
     backgroundColor: { default: 'transparent', ':hover': 'transparent' },
   },
-  optionLabelDisabled: { opacity: 0.45 },
+  optionLabelDisabled: { opacity: control.disabledOpacity },
   /**
    * The answers stick to the bottom of the dialog's scroll body. The panel is
    * what separates them from the content scrolling under, so the row takes the
@@ -149,7 +158,7 @@ export type SessionShareManagerProps = ReturnType<typeof useSessionShareManageme
 };
 
 /** Which panel the dialog shows. One screen at a time, one primary action each. */
-type ShareStep = 'loading' | 'setup' | 'publishing' | 'published' | 'confirm';
+type ShareStep = 'loading' | 'setup' | 'publishing' | 'published' | 'confirm' | 'confirm-plaintext';
 
 /**
  * Animates the dialog's height between steps so the panel grows into the next
@@ -264,6 +273,7 @@ export function SessionShareManager(props: SessionShareManagerProps) {
   const canPublish = entry === null || !!entry?.canManage || entry?.status === 'revoked';
   const publishing = phase === 'capturing' || phase === 'uploading' || phase === 'publishing';
   const step: ShareStep = (() => {
+    if (props.plaintextConfirmation) return 'confirm-plaintext';
     if (embedded && confirming) return 'confirm';
     if (entry === undefined) return 'loading';
     if (publishing) return 'publishing';
@@ -294,6 +304,8 @@ export function SessionShareManager(props: SessionShareManagerProps) {
   const retrying = !!props.error && hasPending;
 
   const body = (() => {
+    if (step === 'confirm-plaintext')
+      return <SessionSharePlaintextConfirmation management={props} />;
     if (step === 'confirm')
       return (
         <div {...stylex.props(styles.body, embedded && styles.bodyEmbedded)}>
@@ -499,6 +511,7 @@ export function SessionShareManager(props: SessionShareManagerProps) {
   })();
 
   const footer = (() => {
+    if (step === 'confirm-plaintext') return null;
     if (step === 'confirm')
       return (
         <>

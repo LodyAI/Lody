@@ -52,7 +52,10 @@ type LocalReconnectLoopOptions = {
   reconnect: (context: {
     force: boolean;
     triggerReason?: LocalReconnectTriggerReason;
+    verifyLive?: boolean;
   }) => Promise<void>;
+  /** Override the next wait from current room deadlines; update() may shorten a pending wait. */
+  getRetryDelayMs?: (defaultDelayMs: number) => number;
   onStateChange: () => void;
   onError?: (error: unknown) => void;
   computeDelayMs?: (attempt: number) => number;
@@ -68,7 +71,7 @@ type LocalReconnectLoopOptions = {
 export type LocalReconnectLoop = {
   isActive: () => boolean;
   update: () => void;
-  trigger: (reason?: LocalReconnectTriggerReason) => void;
+  trigger: (reason?: LocalReconnectTriggerReason, options?: { verifyLive?: boolean }) => void;
   stop: () => void;
   /** Permanently stop retries and join the current reconciliation before its repo closes. */
   close: () => Promise<void>;
@@ -88,6 +91,7 @@ type PendingWait = {
 export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): LocalReconnectLoop {
   const runFork = Effect.runForkWith(options.services ?? Context.empty());
   let pendingWait: PendingWait | null = null;
+  let pendingRetryAtMs = Infinity;
   let backoffResetWait: PendingWait | null = null;
   let retryAttempt = 0;
   let inFlight = false;
@@ -95,11 +99,18 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
   let closing: Promise<void> | null = null;
   let pendingForcedRun = false;
   let pendingTriggerReason: LocalReconnectTriggerReason | undefined;
+  let pendingVerifyLive = false;
 
   const computeDelayMs = options.computeDelayMs ?? computeLocalReconnectDelayMs;
 
-  const recordPendingTrigger = (reason?: LocalReconnectTriggerReason) => {
+  const recordPendingTrigger = (
+    reason?: LocalReconnectTriggerReason,
+    triggerOptions?: { verifyLive?: boolean }
+  ) => {
     pendingForcedRun = true;
+    if (triggerOptions?.verifyLive) {
+      pendingVerifyLive = true;
+    }
     if (!reason) {
       return;
     }
@@ -115,6 +126,7 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
   const clearPendingTrigger = () => {
     pendingForcedRun = false;
     pendingTriggerReason = undefined;
+    pendingVerifyLive = false;
   };
 
   const cancelPendingWait = () => {
@@ -189,11 +201,14 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
     }
 
     cancelBackoffResetWait();
-    if (pendingWait || inFlight) {
-      return;
+    if (inFlight) return;
+    const defaultDelayMs = retryAttempt === 0 ? 0 : computeDelayMs(retryAttempt - 1);
+    const delayMs = options.getRetryDelayMs?.(defaultDelayMs) ?? defaultDelayMs;
+    if (pendingWait) {
+      if (!options.getRetryDelayMs || Date.now() + delayMs >= pendingRetryAtMs) return;
+      cancelPendingWait();
     }
-
-    const delayMs = retryAttempt === 0 ? 0 : computeDelayMs(retryAttempt - 1);
+    pendingRetryAtMs = Date.now() + delayMs;
     const current: PendingWait = { fiber: null, settled: false };
     pendingWait = current;
     const fiber = runFork(
@@ -236,6 +251,7 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
     }
 
     const triggerReason = force ? pendingTriggerReason : undefined;
+    const verifyLive = force && pendingVerifyLive;
     if (force) {
       clearPendingTrigger();
     }
@@ -246,7 +262,11 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
     inFlightDone = done;
     options.onStateChange();
     try {
-      await options.reconnect(triggerReason === undefined ? { force } : { force, triggerReason });
+      await options.reconnect({
+        force,
+        ...(triggerReason !== undefined ? { triggerReason } : {}),
+        ...(verifyLive ? { verifyLive: true } : {}),
+      });
     } catch (error) {
       options.onError?.(error);
     } finally {
@@ -278,9 +298,9 @@ export function createLocalReconnectLoop(options: LocalReconnectLoopOptions): Lo
   return {
     isActive,
     update,
-    trigger: (reason) => {
+    trigger: (reason, triggerOptions) => {
       if (closing) return;
-      recordPendingTrigger(reason);
+      recordPendingTrigger(reason, triggerOptions);
       cancelPendingWait();
       cancelBackoffResetWait();
       // A forced edge gets an immediate attempt, but it is still part of the

@@ -1,3 +1,8 @@
+import {
+  normalizeWorkspaceProject,
+  type WorkspaceProject,
+  type ProjectId,
+} from './workspace-project';
 import { normalizeAgentRole, serializeAgentRoleRow, type AgentRole } from './agent-role';
 import type { AgentRoleId, McpServerId, WorkspaceId } from './ids';
 import {
@@ -7,6 +12,13 @@ import {
   type ProjectMcpDefault,
   type WorkspaceMcpServerMeta,
 } from './workspace-mcp';
+import { assertPublicMcpServer, publicMcpServer } from './mcp-authentication';
+import { comparePinSections, normalizePinSection, type PinSection } from './pinned-sections';
+import {
+  normalizeMemberGitIdentityPreference,
+  serializeMemberGitIdentityRow,
+  type MemberGitIdentityPreference,
+} from './git-commit-identity';
 
 export const WORKSPACE_FLOCK_DOC_STREAM_SEGMENT = 'wf';
 const WORKSPACE_FLOCK_DOC_NAME = 'workspace';
@@ -16,11 +28,17 @@ export const getWorkspaceFlockDocId = (workspaceId: WorkspaceId): string =>
 
 export type WorkspaceFlockMcpServerKey = ['mcpServer', McpServerId];
 export type WorkspaceFlockAgentRoleKey = ['agentRole', AgentRoleId];
+export type WorkspaceFlockProjectKey = ['project', ProjectId];
 export type WorkspaceFlockProjectMcpDefaultKey = ['projectMcpDefault', string];
+export type WorkspaceFlockPinSectionKey = ['pinSection', string];
+export type WorkspaceFlockGitIdentityKey = ['gitId', string];
 export type WorkspaceFlockKey =
+  | WorkspaceFlockPinSectionKey
+  | WorkspaceFlockProjectKey
   | WorkspaceFlockMcpServerKey
   | WorkspaceFlockAgentRoleKey
-  | WorkspaceFlockProjectMcpDefaultKey;
+  | WorkspaceFlockProjectMcpDefaultKey
+  | WorkspaceFlockGitIdentityKey;
 
 /**
  * Every family stored in the one workspace document.
@@ -34,19 +52,27 @@ export type WorkspaceFlockKey =
 export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'mcpServer',
   'agentRole',
+  'project',
   'projectMcpDefault',
+  'pinSection',
+  'gitId',
 ] as const;
 
 export const workspaceFlockKeys = {
+  project: (id: ProjectId): WorkspaceFlockProjectKey => ['project', id],
   projectMcpDefault: (projectKey: string): WorkspaceFlockProjectMcpDefaultKey => [
     'projectMcpDefault',
     projectKey,
   ],
   mcpServer: (id: McpServerId): WorkspaceFlockMcpServerKey => ['mcpServer', id],
   agentRole: (id: AgentRoleId): WorkspaceFlockAgentRoleKey => ['agentRole', id],
+  pinSection: (id: string): WorkspaceFlockPinSectionKey => ['pinSection', id],
+  gitId: (userId: string): WorkspaceFlockGitIdentityKey => ['gitId', userId],
 } as const;
 
 export type ParsedWorkspaceFlockKey =
+  | { kind: 'pinSection'; key: WorkspaceFlockPinSectionKey; sectionId: string }
+  | { kind: 'project'; key: WorkspaceFlockProjectKey; projectId: ProjectId }
   | { kind: 'projectMcpDefault'; key: WorkspaceFlockProjectMcpDefaultKey; projectKey: string }
   | {
       kind: 'mcpServer';
@@ -57,6 +83,11 @@ export type ParsedWorkspaceFlockKey =
       kind: 'agentRole';
       key: WorkspaceFlockAgentRoleKey;
       agentRoleId: AgentRoleId;
+    }
+  | {
+      kind: 'gitId';
+      key: WorkspaceFlockGitIdentityKey;
+      userId: string;
     };
 
 export const parseWorkspaceFlockKey = (
@@ -68,6 +99,13 @@ export const parseWorkspaceFlockKey = (
   const id = key[1].trim();
   if (!id) {
     return undefined;
+  }
+  if (key[0] === 'pinSection') {
+    return { kind: 'pinSection', key: workspaceFlockKeys.pinSection(id), sectionId: id };
+  }
+  if (key[0] === 'project') {
+    const projectId = id as ProjectId;
+    return { kind: 'project', key: workspaceFlockKeys.project(projectId), projectId };
   }
   if (key[0] === 'projectMcpDefault' && isProjectMcpKey(id)) {
     return {
@@ -84,6 +122,9 @@ export const parseWorkspaceFlockKey = (
     const agentRoleId = id as AgentRoleId;
     return { kind: 'agentRole', key: workspaceFlockKeys.agentRole(agentRoleId), agentRoleId };
   }
+  if (key[0] === 'gitId') {
+    return { kind: 'gitId', key: workspaceFlockKeys.gitId(id), userId: id };
+  }
   return undefined;
 };
 
@@ -95,14 +136,23 @@ export type WorkspaceFlockAgentRoleRow = {
   key: WorkspaceFlockAgentRoleKey;
   value: AgentRole;
 };
+export type WorkspaceFlockProjectRow = { key: WorkspaceFlockProjectKey; value: WorkspaceProject };
 export type WorkspaceFlockProjectMcpDefaultRow = {
   key: WorkspaceFlockProjectMcpDefaultKey;
   value: ProjectMcpDefault;
 };
+export type WorkspaceFlockPinSectionRow = { key: WorkspaceFlockPinSectionKey; value: PinSection };
+export type WorkspaceFlockGitIdentityRow = {
+  key: WorkspaceFlockGitIdentityKey;
+  value: MemberGitIdentityPreference;
+};
 export type WorkspaceFlockRow =
+  | WorkspaceFlockPinSectionRow
+  | WorkspaceFlockProjectRow
   | WorkspaceFlockMcpServerRow
   | WorkspaceFlockAgentRoleRow
-  | WorkspaceFlockProjectMcpDefaultRow;
+  | WorkspaceFlockProjectMcpDefaultRow
+  | WorkspaceFlockGitIdentityRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
 
@@ -132,6 +182,14 @@ export const parseWorkspaceFlockRow = (
   if (!parsedKey) {
     return undefined;
   }
+  if (parsedKey.kind === 'pinSection') {
+    const section = normalizePinSection(value);
+    return section?.id === parsedKey.sectionId ? { key: parsedKey.key, value: section } : undefined;
+  }
+  if (parsedKey.kind === 'project') {
+    const project = normalizeWorkspaceProject(value);
+    return project?.id === parsedKey.projectId ? { key: parsedKey.key, value: project } : undefined;
+  }
   if (parsedKey.kind === 'projectMcpDefault') {
     const preference = normalizeProjectMcpDefault(value);
     return preference ? { key: parsedKey.key, value: preference } : undefined;
@@ -140,7 +198,11 @@ export const parseWorkspaceFlockRow = (
     if (!isWorkspaceMcpServerMeta(value) || value.id !== parsedKey.mcpServerId) {
       return undefined;
     }
-    return { key: parsedKey.key, value };
+    return { key: parsedKey.key, value: publicMcpServer(value) };
+  }
+  if (parsedKey.kind === 'gitId') {
+    const preference = normalizeMemberGitIdentityPreference(value);
+    return preference ? { key: parsedKey.key, value: preference } : undefined;
   }
   // Normalized rather than merely validated: an option key an older client
   // should never have written must not survive into a Session config just
@@ -157,6 +219,9 @@ const isMcpServerRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMcpServerR
 
 const isAgentRoleRow = (row: WorkspaceFlockRow): row is WorkspaceFlockAgentRoleRow =>
   row.key[0] === 'agentRole';
+
+const isGitIdentityRow = (row: WorkspaceFlockRow): row is WorkspaceFlockGitIdentityRow =>
+  row.key[0] === 'gitId';
 
 export const readWorkspaceFlockRowsFromFlock = (
   flock: WorkspaceFlockReadableFlock
@@ -209,7 +274,10 @@ const workspaceFlockRowsEqual = (
 export const writeWorkspaceMcpServerToFlock = (
   flock: WorkspaceFlockWritableFlock,
   entry: WorkspaceMcpServerMeta
-): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.mcpServer(entry.id), entry);
+): boolean => {
+  assertPublicMcpServer(entry);
+  return writeWorkspaceFlockRow(flock, workspaceFlockKeys.mcpServer(entry.id), entry);
+};
 
 export const deleteWorkspaceMcpServerFromFlock = (
   flock: WorkspaceFlockWritableFlock,
@@ -240,7 +308,14 @@ const writeWorkspaceFlockRow = (
   if (workspaceFlockRowsEqual(previous, row)) {
     return false;
   }
-  flock.set(row.key, isAgentRoleRow(row) ? serializeAgentRoleRow(row.value) : row.value);
+  flock.set(
+    row.key,
+    isAgentRoleRow(row)
+      ? serializeAgentRoleRow(row.value)
+      : isGitIdentityRow(row)
+        ? serializeMemberGitIdentityRow(row.value)
+        : row.value
+  );
   flock.commit();
   return true;
 };
@@ -305,6 +380,20 @@ const readSingleRow = (
   return rows;
 };
 
+export const listWorkspaceProjects = (rows: WorkspaceFlockRowMap): WorkspaceProject[] =>
+  Object.values(rows)
+    .filter((row): row is WorkspaceFlockProjectRow => row.key[0] === 'project')
+    .map((row) => row.value)
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+export const writeWorkspaceProjectToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  project: WorkspaceProject
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.project(project.id), project);
+export const deleteWorkspaceProjectFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  id: ProjectId
+): boolean => deleteWorkspaceFlockRow(flock, workspaceFlockKeys.project(id));
+
 export const getProjectMcpDefaults = (
   rows: WorkspaceFlockRowMap
 ): Record<string, ProjectMcpDefault> => {
@@ -318,3 +407,64 @@ export const getProjectMcpDefaults = (
 const isProjectMcpDefaultRow = (
   row: WorkspaceFlockRow
 ): row is WorkspaceFlockProjectMcpDefaultRow => row.key[0] === 'projectMcpDefault';
+
+const isPinSectionRow = (row: WorkspaceFlockRow): row is WorkspaceFlockPinSectionRow =>
+  row.key[0] === 'pinSection';
+
+/** User pin sections in display order. */
+export const listWorkspacePinSections = (rows: WorkspaceFlockRowMap): PinSection[] =>
+  Object.values(rows)
+    .filter(isPinSectionRow)
+    .map((row) => row.value)
+    .sort(comparePinSections);
+
+export const getWorkspaceMemberGitIdentities = (
+  rows: WorkspaceFlockRowMap
+): Record<string, MemberGitIdentityPreference> => {
+  const preferences: Record<string, MemberGitIdentityPreference> = {};
+  for (const row of Object.values(rows)) {
+    if (isGitIdentityRow(row)) {
+      preferences[row.key[1]] = row.value;
+    }
+  }
+  return preferences;
+};
+
+export const getWorkspaceMemberGitIdentity = (
+  rows: WorkspaceFlockRowMap,
+  userId: string
+): MemberGitIdentityPreference | undefined => {
+  const normalizedUserId = userId.trim();
+  if (!normalizedUserId) return undefined;
+  const row = rows[serializeWorkspaceFlockKey(workspaceFlockKeys.gitId(normalizedUserId))];
+  return row && isGitIdentityRow(row) ? row.value : undefined;
+};
+
+export const readWorkspaceMemberGitIdentityFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  userId: string
+): MemberGitIdentityPreference | undefined => {
+  const normalizedUserId = userId.trim();
+  if (!normalizedUserId) return undefined;
+  const key = workspaceFlockKeys.gitId(normalizedUserId);
+  return getWorkspaceMemberGitIdentity(readSingleRow(flock, key), normalizedUserId);
+};
+
+export const writeWorkspaceMemberGitIdentityToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  userId: string,
+  preference: MemberGitIdentityPreference
+): boolean => {
+  const normalizedUserId = userId.trim();
+  if (!normalizedUserId) return false;
+  return writeWorkspaceFlockRow(flock, workspaceFlockKeys.gitId(normalizedUserId), preference);
+};
+
+export const deleteWorkspaceMemberGitIdentityFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  userId: string
+): boolean => {
+  const normalizedUserId = userId.trim();
+  if (!normalizedUserId) return false;
+  return deleteWorkspaceFlockRow(flock, workspaceFlockKeys.gitId(normalizedUserId));
+};

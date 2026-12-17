@@ -1,4 +1,6 @@
 import { isSessionGoalActive, resolveLatestSessionGoalFromHistory } from '../goal';
+import { enrichAgentMessageAuthorModel, readMessageAuthor } from '../message-author';
+import { isAgentSwitchedEntry } from '../session-agent-switch';
 import type { PermissionOutcome } from '../message';
 import type {
   OpenAssistantTurnInput,
@@ -36,7 +38,15 @@ export function applyOpenAssistantTurn(draft: Draft, input: OpenAssistantTurnInp
   applyResumeAssistant(draft);
   if (draft.userTurnId === undefined && input.userTurnId !== undefined)
     draft.userTurnId = input.userTurnId;
-  if (draft.author === undefined && input.author !== undefined) draft.author = input.author;
+  if (draft.author === undefined && input.author !== undefined) {
+    draft.author = input.author;
+  } else if (input.modelInfo !== undefined) {
+    const existingAuthor = readMessageAuthor(draft.author);
+    if (existingAuthor?.kind === 'agent') {
+      const upgraded = enrichAgentMessageAuthorModel(existingAuthor, input.modelInfo);
+      if (upgraded !== existingAuthor) draft.author = upgraded;
+    }
+  }
   if (input.modelInfo !== undefined) draft.modelInfo = input.modelInfo;
 }
 
@@ -130,6 +140,7 @@ export type EditableTailTurn = {
   readonly inputConfig?: unknown;
   readonly finished?: unknown;
   readonly acpTurnId?: unknown;
+  readonly items?: unknown;
 };
 
 export type EditableTail<T extends EditableTailTurn = EditableTailTurn> = {
@@ -169,6 +180,7 @@ export function resolveEditableTail<T extends EditableTailTurn>(
     const entry = turns[index];
     if (!entry) continue;
     if (entry.role === 'user') return null;
+    if (isAgentSwitchedEntry(entry)) return null;
     if (entry.role !== 'assistant') continue;
     if (entry.finished !== true || typeof entry.acpTurnId !== 'string' || !entry.acpTurnId) {
       return null;

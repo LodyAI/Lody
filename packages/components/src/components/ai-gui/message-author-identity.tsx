@@ -4,7 +4,16 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { getAgentRoleEmoji, type AgentMessageAuthor, type SessionId } from '@lody/shared';
+import {
+  formatAgentAuthorModelDisplayName,
+  formatExternalMessageAuthorName,
+  getAgentRoleEmoji,
+  type AgentMessageAuthor,
+  type ExternalMessageAuthor,
+  type SessionId,
+} from '@lody/shared';
+import { MessageSquare } from 'lucide-react';
+import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { Popover } from '@/ui/armed-overlays';
 import { AgentIcon, AGENT_BRAND_ICONS } from '@/components/icons/agent-icon';
 import { useSessionLinkNavigator } from './session-link-context';
@@ -34,12 +43,18 @@ const styles = stylex.create({
 /** Snapshot-only leaf: no Session, Provider or Role catalog subscriptions. */
 export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
   author,
+  onNavigateSession,
 }: {
   author: AgentMessageAuthor;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
   const { t } = useTranslation();
-  const navigate = useSessionLinkNavigator();
+  const contextNavigate = useSessionLinkNavigator();
+  const navigate = onNavigateSession ?? contextNavigate;
   const name = author.role?.name ?? author.name;
+  const modelDisplayName = author.model
+    ? formatAgentAuthorModelDisplayName(author.model)
+    : undefined;
   const BrandIcon = author.brandId ? AGENT_BRAND_ICONS[author.brandId] : undefined;
   const unknownIcon = <span>{Array.from(author.name)[0] ?? '?'}</span>;
   const icon = author.role ? (
@@ -76,8 +91,8 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
         <div {...stylex.props(styles.details)}>
           <strong {...stylex.props(styles.title)}>{name}</strong>
           {author.role ? <span {...stylex.props(styles.muted)}>{author.name}</span> : null}
-          {author.model ? (
-            <span>
+          {author.model && modelDisplayName ? (
+            <span title={modelDisplayName !== author.model.id ? author.model.id : undefined}>
               {t(
                 author.model.source === 'runtime'
                   ? 'sessions.messageAuthor.model'
@@ -85,7 +100,7 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
                 author.model.source === 'runtime'
                   ? 'Model: {{model}}'
                   : 'Configured model: {{model}}',
-                { model: author.model.name ?? author.model.id }
+                { model: modelDisplayName }
               )}
             </span>
           ) : null}
@@ -124,6 +139,78 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
             >
               {t('sessions.messageAuthor.source', 'Open source conversation')}
             </Button>
+          ) : null}
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  );
+});
+
+type ExternalAuthorTranslator = (
+  key: 'sessions.messageAuthor.fromExternal',
+  defaultValue: 'From {{source}}',
+  options: { source: string }
+) => string;
+
+export function formatExternalAuthorOrigin(
+  t: ExternalAuthorTranslator,
+  author: Pick<ExternalMessageAuthor, 'source' | 'label' | 'artifact'>
+): {
+  sourceName: string;
+  originLabel: string;
+  sourceWithArtifact: string;
+  originWithArtifact: string;
+} {
+  const sourceName = formatExternalMessageAuthorName(author);
+  const originLabel = t('sessions.messageAuthor.fromExternal', 'From {{source}}', {
+    source: sourceName,
+  });
+  return {
+    sourceName,
+    originLabel,
+    sourceWithArtifact: author.artifact ? `${sourceName} · ${author.artifact}` : sourceName,
+    originWithArtifact: author.artifact ? `${originLabel} · ${author.artifact}` : originLabel,
+  };
+}
+
+/** External-host inputs show their own origin/artifact popover and never fetch or expose human profiles. */
+export const ExternalMessageAuthorIdentity = memo(function ExternalMessageAuthorIdentity({
+  author,
+}: {
+  author: ExternalMessageAuthor;
+}) {
+  const { t } = useTranslation();
+  const { sourceName, originLabel } = formatExternalAuthorOrigin(t, author);
+
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        render={
+          <Button
+            variant="ghost"
+            size="small"
+            icon
+            aria-label={t(
+              'sessions.messageAuthor.externalDetails',
+              'View external source: {{source}}',
+              { source: sourceName }
+            )}
+          >
+            <span {...stylex.props(styles.icon)} aria-hidden="true">
+              <MessageSquare className={stylex.props(styles.glyph).className} strokeWidth={1.75} />
+            </span>
+          </Button>
+        }
+      />
+      <Popover.Content>
+        <div {...stylex.props(styles.details)}>
+          <strong {...stylex.props(styles.title)}>{originLabel}</strong>
+          {author.artifact ? (
+            <span {...stylex.props(styles.muted)}>
+              {t('sessions.messageAuthor.externalArtifact', 'Artifact: {{artifact}}', {
+                artifact: author.artifact,
+              })}
+            </span>
           ) : null}
         </div>
       </Popover.Content>

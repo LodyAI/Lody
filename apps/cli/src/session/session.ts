@@ -1,10 +1,22 @@
+import { providerBindingFingerprint, type ProviderBinding } from './automation-observations';
+import { CommandTimedOut } from '@lody/shared/node/process';
+import { TURN_BUDGETS } from './turn-budgets';
 import { nativeSessionCredentials, type SessionCredentials } from './session-credentials';
 import { memoryEnvironment } from '@/lib/memory-providers';
 import EventEmitter from 'eventemitter3';
 import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
-import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
+import {
+  ACPSessionId,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentType,
+  getServerNow,
+  MachineId,
+  SessionId,
+} from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -16,10 +28,16 @@ import {
 import { JsonLinesParser } from '../utils/json-lines-parser';
 import path from 'path';
 import { Logger } from '@/utils/logger';
-import { ndJsonStream } from '@agentclientprotocol/sdk';
+import { ndJsonStream } from '@/agent/drivers/protocol-driver';
 import * as fs from 'fs';
+import {
+  prepareProfileSpawn,
+  toProfileExecution,
+  type PreparedProfileLaunch,
+} from '@/agent/managed-profile';
 import type { AcpStartupTimeoutOptions, AgentClient } from '@/agent/agent-client';
-import { createAcpClient } from '@/agent/acp-runner';
+import type { SessionMcpMount } from '@/agent/session-mcp-resolver';
+import { createAcpClient, prepareAcpProcessEnvironmentLegacy } from '@/agent/acp-runner';
 import { withAcpSessionStartSlot } from '@/agent/acp-session-start-gate';
 import {
   AcpStartupProcessError,
@@ -39,6 +57,7 @@ import {
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from '@/agent/acp-analytics';
+import { resolveElectronRunAsNodeEnv } from '@/electron-bootstrap-env';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { getCachedLoginShellEnvSyncLegacy, getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { mergeLoginShellEnv, withDefaultAcpPathEntries } from '@/agent/setting';
@@ -60,15 +79,7 @@ import {
   normalizeAcpSessionCapabilities,
   type AcpCapabilitiesResult,
 } from '@/agent/acp-capability-normalization';
-
-/** One run of `Session.terminate`, shared by the calls that arrive while it runs. */
-type SessionTermination = {
-  force: boolean;
-  /** Settles when a forced call joins, ending the graceful waits early. */
-  readonly escalated: Promise<void>;
-  readonly escalate: () => void;
-  done: Promise<void>;
-};
+import { SessionTerminationLegacyController } from './session-termination';
 
 type SessionEvents = {
   output: (event: SessionOutputEvent) => void;
@@ -128,20 +139,24 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
 
   readonly sessionId: SessionId;
   private readonly config: SessionConfig;
+  /** In-memory identity of the mounted workspace MCP servers; never persisted or logged. */
+  private mcpMount: SessionMcpMount | undefined;
   private readonly logger: Logger;
   private fixedWorkdir?: string;
   private status: SessionStatus['status'] = 'created';
   private readonly startedAtMs = getServerNow();
   private activeProcess: SessionProcessHandle | null = null;
   private agentProcess: SessionProcessHandle | null = null;
-  private termination: SessionTermination | null = null;
+  private capturedActiveProcessForTermination: SessionProcessHandle | null = null;
+  private capturedAgentProcessForTermination: SessionProcessHandle | null = null;
+  private readonly terminationController: SessionTerminationLegacyController;
   private readonly sandbox: SessionSandbox;
-  private personalIdentityEnabled = false;
   private gitIdentity: { id: string; name: string; email: string };
   public agentClient: AgentClient | null = null;
   public acpSessionId: ACPSessionId | null = null;
   private acpCapabilities: AcpCapabilitiesResult | null = null;
   private acpCapabilitySourceVersion: string | null = null;
+  private releaseExternalMcpServers?: () => Promise<void>;
   public terminalManager: TerminalManager;
 
   constructor(
@@ -175,6 +190,114 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         );
       },
     });
+    this.terminationController = new SessionTerminationLegacyController({
+      sessionId: this.sessionId,
+      onStartStopping: (force) => {
+        this.logger.debug(`[${this.sessionId}] Terminating session${force ? ' (force)' : ''}`);
+        this.status = 'stopping';
+        this.capturedActiveProcessForTermination = this.activeProcess;
+        this.capturedAgentProcessForTermination = this.agentProcess;
+      },
+      onEscalateForce: async () => {
+        this.logger.debug(`[${this.sessionId}] Escalating in-flight termination to force`);
+        await Promise.allSettled([
+          this.activeProcess?.terminate(true),
+          this.agentProcess?.terminate(true),
+          this.sandbox.terminate(true),
+        ]);
+      },
+      disposeTerminals: async () => {
+        const acpSessionId = this.acpSessionId;
+        const disposeAll = this.terminalManager.disposeAll?.bind(this.terminalManager);
+        if (!acpSessionId || !disposeAll) return;
+        try {
+          await disposeAll(acpSessionId);
+        } catch (error) {
+          this.logger.debug(
+            `[${
+              this.sessionId
+            }] Failed to dispose ACP terminals during terminate: ${formatErrorMessage(error)}`
+          );
+        }
+      },
+      closeAcpSession: async () => {
+        const acpSessionId = this.acpSessionId;
+        if (!acpSessionId || !this.agentClient?.isCreated()) return;
+        try {
+          await this.agentClient.closeSession(acpSessionId);
+        } catch (error) {
+          this.logger.debug(
+            `[${this.sessionId}] Failed to close ACP session during terminate: ${formatErrorMessage(
+              error
+            )}`
+          );
+        }
+      },
+      terminateActiveProcess: async (force) => {
+        this.capturedActiveProcessForTermination =
+          this.activeProcess ?? this.capturedActiveProcessForTermination;
+        await this.capturedActiveProcessForTermination?.terminate(force);
+      },
+      terminateAgentProcess: async (force) => {
+        this.capturedAgentProcessForTermination =
+          this.agentProcess ?? this.capturedAgentProcessForTermination;
+        await this.capturedAgentProcessForTermination?.terminate(force);
+      },
+      terminateSandbox: async (force) => {
+        await this.sandbox.terminate(force);
+      },
+      onPhysicalTerminationFailed: (failures) => {
+        for (const failure of failures) {
+          this.logger.error(
+            `[${this.sessionId}] Session process termination failed: ${formatErrorMessage(failure)}`
+          );
+        }
+        // Keep the sandbox registry, process handles and credentials for explicit recovery.
+        this.status = 'failed';
+      },
+      cleanupSandbox: async () => {
+        if (this.sandboxCleanupFailed && this.sandbox.recoverCleanup) {
+          await this.sandbox.recoverCleanup();
+        } else {
+          await this.sandbox.cleanup();
+        }
+        this.sandboxCleanupFailed = false;
+      },
+      onSandboxCleanupFailed: () => {
+        this.sandboxCleanupFailed = true;
+        this.status = 'failed';
+      },
+      shutdownAgentRuntime: async () => {
+        if (this.agentClient?.shutdownRuntime) {
+          await this.agentClient.shutdownRuntime();
+        }
+      },
+      releaseCredentials: async () => {
+        await this.credentials.release();
+      },
+      cleanupExternalMcp: async () => {
+        await this.cleanupExternalMcpServers();
+      },
+      onFinalized: (hasPostCleanupFailures) => {
+        const activeProcess = this.capturedActiveProcessForTermination;
+        const agentProcess = this.capturedAgentProcessForTermination;
+        this.capturedActiveProcessForTermination = null;
+        this.capturedAgentProcessForTermination = null;
+        this.activeProcess = null;
+        this.agentProcess = null;
+        this.agentClient = null;
+        this.acpSessionId = null;
+        this.acpCapabilities = null;
+
+        this.status = hasPostCleanupFailures ? 'failed' : 'terminated';
+
+        const event: SessionExitEvent = {
+          sessionId: this.sessionId,
+          exitCode: agentProcess?.child.exitCode ?? activeProcess?.child.exitCode ?? 0,
+        };
+        this.emit('terminated', event);
+      },
+    });
   }
 
   getWorkdir(): string {
@@ -205,31 +328,51 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     return this.getWorkdir();
   }
 
+  peekHostWorkdir(): string | null {
+    const candidate = this.fixedWorkdir ?? getDefaultSessionWorkdir(this.sessionId);
+    return fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : null;
+  }
+
   getParentSessionId(): SessionId | undefined {
     return this.config.parentSessionId;
+  }
+
+  getExecutionScope(): Pick<SessionConfig, 'project' | 'projectRun' | 'parentSessionId'> {
+    return {
+      project: this.config.project,
+      projectRun: this.config.projectRun,
+      parentSessionId: this.config.parentSessionId,
+    };
+  }
+
+  /** Whether this Session still owns a live ACP agent process not yet stopping. */
+  hasLiveAgentProcess(): boolean {
+    return (
+      this.agentProcess !== null &&
+      !this.terminationController.isTerminatingSync() &&
+      this.status !== 'stopping' &&
+      this.status !== 'terminated' &&
+      this.status !== 'failed'
+    );
   }
 
   async applyExecutionPlaneLimits(limits: SessionSandboxLimits): Promise<void> {
     await this.sandbox.applyLimits(limits);
   }
 
-  watchInboxRecoveryResources(
-    persist: (identity: import('./session-sandbox').SessionRecoveryResources) => void
-  ): Promise<() => void> {
-    if (!this.sandbox.watchRecoveryResources)
-      return Promise.reject(new Error('Complete Session resource ownership is unavailable'));
-    return this.sandbox.watchRecoveryResources(persist);
-  }
-  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
-    let accounting: SessionMonitorRuntimeInfo['accounting'];
+  async readResourceAccounting(): Promise<SessionMonitorRuntimeInfo['accounting']> {
     try {
-      accounting = await this.sandbox.readResourceAccounting();
+      return await this.sandbox.readResourceAccounting();
     } catch (error) {
-      accounting = {
+      return {
         kind: 'unavailable',
         reason: formatErrorMessage(error),
       };
     }
+  }
+
+  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
+    const accounting = await this.readResourceAccounting();
     return {
       sessionId: this.sessionId,
       parentSessionId: this.config.parentSessionId ?? null,
@@ -253,141 +396,13 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
   /**
    * Terminate every process this Session started and release its sandbox.
    *
-   * Concurrent calls share one termination, so `terminated` is emitted once; a
-   * forced call during a graceful one escalates it at once. A call after a
-   * termination finished starts a new one: the Session may have started
-   * processes since, and a failed attempt deserves a retry rather than its
-   * stale rejection. Each process tree gets a bounded SIGTERM grace (none when
-   * forced) and a bounded wait after SIGKILL. A tree that survives both still
-   * retains process handles, sandbox and credentials, and rejects with an
-   * AggregateError containing the original failures. Callers must not reuse
-   * that agent; independent recovery retries physical termination first.
+   * Delegated to the Effect v4 `SessionTerminationCoordinator`: concurrent calls
+   * coalesce onto one run so `terminated` emits once, forced calls escalate an
+   * in-flight graceful stop immediately, and failed attempts reset cleanly so a
+   * later call can retry physical cleanup on surviving process trees.
    */
   terminate(force: boolean = false): Promise<void> {
-    const current = this.termination;
-    if (current) {
-      if (force && !current.force) this.escalateTermination(current);
-      return current.done;
-    }
-    let escalate = (): void => {};
-    const escalated = new Promise<void>((resolve) => {
-      escalate = resolve;
-    });
-    const termination: SessionTermination = { force, escalated, escalate, done: Promise.resolve() };
-    this.termination = termination;
-    termination.done = this.terminateOnce(termination).finally(() => {
-      if (this.termination === termination) this.termination = null;
-    });
-    return termination.done;
-  }
-
-  /** Force an in-flight graceful termination: SIGKILL everything now. */
-  private escalateTermination(termination: SessionTermination): void {
-    this.logger.debug(`[${this.sessionId}] Escalating in-flight termination to force`);
-    termination.force = true;
-    termination.escalate();
-    // The in-flight termination's own forced calls below report any survivor.
-    void Promise.allSettled([
-      this.activeProcess?.terminate(true),
-      this.agentProcess?.terminate(true),
-      this.sandbox.terminate(true),
-    ]);
-  }
-
-  private async terminateOnce(termination: SessionTermination): Promise<void> {
-    this.logger.debug(
-      `[${this.sessionId}] Terminating session${termination.force ? ' (force)' : ''}`
-    );
-    this.status = 'stopping';
-
-    const acpSessionId = this.acpSessionId;
-    const disposeAll = this.terminalManager.disposeAll?.bind(this.terminalManager);
-    const terminalsDisposed =
-      acpSessionId && disposeAll
-        ? disposeAll(acpSessionId).catch((error: unknown) => {
-            this.logger.debug(
-              `[${
-                this.sessionId
-              }] Failed to dispose ACP terminals during terminate: ${formatErrorMessage(error)}`
-            );
-          })
-        : Promise.resolve();
-    // A graceful stop lets terminal commands wind down before the agent. A
-    // forced one does not wait on them: the sandbox SIGKILLs them below.
-    if (!termination.force) {
-      await Promise.race([terminalsDisposed, termination.escalated]);
-    }
-
-    if (!termination.force && acpSessionId && this.agentClient?.isCreated()) {
-      try {
-        await Promise.race([this.agentClient.closeSession(acpSessionId), termination.escalated]);
-      } catch (error) {
-        this.logger.debug(
-          `[${this.sessionId}] Failed to close ACP session during terminate: ${formatErrorMessage(
-            error
-          )}`
-        );
-      }
-    }
-
-    // Capture references before any async work, since onExit handlers may null them out
-    const activeProcess = this.activeProcess;
-    const agentProcess = this.agentProcess;
-
-    // The sandbox as a whole also reaches terminal commands and groups whose
-    // leader already exited. It tracks the per-process trees too, so ending
-    // them one after the other would double every bounded wait on a survivor.
-    const failures: unknown[] = [];
-    for (const outcome of await Promise.allSettled([
-      activeProcess?.terminate(termination.force),
-      agentProcess?.terminate(termination.force),
-      this.sandbox.terminate(termination.force),
-    ])) {
-      if (outcome.status === 'rejected') failures.push(outcome.reason);
-    }
-    await terminalsDisposed;
-    for (const failure of failures) {
-      this.logger.error(
-        `[${this.sessionId}] Session process termination failed: ${formatErrorMessage(failure)}`
-      );
-    }
-
-    if (failures.length > 0) {
-      this.status = 'failed';
-      // Keep the sandbox registry, process handles and credentials for explicit recovery.
-      // An exited waiter is not a release receipt, and closing its Scope cannot retry cleanup.
-      throw new AggregateError(failures, `Session ${this.sessionId} resources were not released`);
-    }
-
-    try {
-      if (this.sandboxCleanupFailed && this.sandbox.recoverCleanup)
-        await this.sandbox.recoverCleanup();
-      else await this.sandbox.cleanup();
-      this.sandboxCleanupFailed = false;
-    } catch (error) {
-      this.sandboxCleanupFailed = true;
-      this.status = 'failed';
-      throw new Error(`Session ${this.sessionId} sandbox cleanup is unresolved`, { cause: error });
-    }
-
-    await this.credentials.release();
-    this.activeProcess = null;
-    this.agentProcess = null;
-    this.agentClient = null;
-    this.acpSessionId = null;
-    this.acpCapabilities = null;
-
-    this.status = failures.length > 0 ? 'failed' : 'terminated';
-
-    const event: SessionExitEvent = {
-      sessionId: this.sessionId,
-      exitCode: agentProcess?.child.exitCode ?? activeProcess?.child.exitCode ?? 0,
-    };
-    this.emit('terminated', event);
-
-    if (failures.length > 0) {
-      throw failures[0];
-    }
+    return this.terminationController.terminate(force);
   }
 
   /**
@@ -398,40 +413,99 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     userName: string,
     userEmail: string,
     userId: string | undefined,
-    options: { preferMachineIdentity: boolean; personalIdentityEnabled?: boolean }
+    options: {
+      preferMachineIdentity: boolean;
+      preference?: import('@lody/shared').MemberGitIdentityPreference;
+      accountProfile?: import('@lody/shared').GitIdentityAccountProfile;
+      machine?: import('./git-identity').MachineGitIdentity;
+    }
   ): void {
     const configEnv = this.config.env ?? {};
-    if (options.personalIdentityEnabled !== undefined) {
-      this.personalIdentityEnabled = options.personalIdentityEnabled;
-    }
-    // Set git identity using Git's recognized environment variables directly.
-    // The env is per agent process, so a shared machine never mixes requesters.
-    const { name, email } = resolveSessionGitIdentity(
-      { name: userName, email: userEmail },
-      {
-        preferMachineIdentity: options.preferMachineIdentity,
-        personalIdentityEnabled: options.personalIdentityEnabled ?? this.personalIdentityEnabled,
+    const requested = options.accountProfile ?? { name: userName, email: userEmail };
+    let workdir: string | undefined;
+    if (!options.machine) {
+      try {
+        workdir = this.getWorkdir();
+      } catch {
+        workdir = undefined;
       }
-    );
-    configEnv.GIT_AUTHOR_NAME = name;
-    configEnv.GIT_COMMITTER_NAME = name;
-    configEnv.GIT_AUTHOR_EMAIL = email;
-    configEnv.GIT_COMMITTER_EMAIL = email;
+    }
+    // Only an explicit decision is exported: GIT_AUTHOR_*/GIT_COMMITTER_* beat every Git
+    // config scope. An owner's own Git setup is left to Git unless they opt into overriding
+    // it. The env is per agent process, so a shared machine never mixes requesters.
+    const identity = resolveSessionGitIdentity(requested, {
+      preferMachineIdentity: options.preferMachineIdentity,
+      preference: options.preference,
+      workdir,
+      machine: options.machine,
+    });
+    for (const [key, value] of [
+      ['GIT_AUTHOR_NAME', identity.name],
+      ['GIT_COMMITTER_NAME', identity.name],
+      ['GIT_AUTHOR_EMAIL', identity.email],
+      ['GIT_COMMITTER_EMAIL', identity.email],
+    ] as const) {
+      if (identity.inject) configEnv[key] = value;
+      else delete configEnv[key];
+    }
     this.config.env = configEnv;
     this.gitIdentity = {
       id: userId ?? this.gitIdentity.id,
-      name,
-      email,
+      name: requested.name?.trim() || identity.name,
+      email: requested.email?.trim() || identity.email,
     };
-    this.logger.debug(`[${this.sessionId}] Git identity updated: ${name} <${email}>`);
+    this.logger.debug(
+      `[${this.sessionId}] Git identity updated: ${identity.name} <${identity.email}> (source=${identity.source}, ${identity.inject ? 'exported' : 'native Git config'})`
+    );
   }
 
+  /** The requester profile this Session resolved, for a fork by the same requester. */
   getGitIdentityForUser(userId: string): { id: string; name: string; email: string } | null {
     return this.gitIdentity.id === userId ? { ...this.gitIdentity } : null;
   }
 
   getGitHubCredentials(): SessionCredentials {
     return this.credentials;
+  }
+
+  getProviderBinding(): ProviderBinding | undefined {
+    const config = this.config;
+    if (!config.agentConfigId) return undefined;
+    return {
+      bindingId: config.agentConfigId,
+      fingerprint: providerBindingFingerprint({
+        id: config.agentConfigId,
+        cliType: config.agentCliType,
+        agentType: config.agentType,
+        env: config.env,
+        customAcp: config.customAcp,
+        runtimeOverrides: config.runtimeOverrides,
+        codexAuth: config.codexAuth,
+        accountProfile: config.accountProfile,
+        profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
+        magpieGatewayUrl: config.magpieGatewayUrl,
+      }),
+    };
+  }
+
+  getAgentIdentity(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  } {
+    return {
+      ...(this.config.agentConfigId ? { agentConfigId: this.config.agentConfigId } : {}),
+      cliType: this.config.agentCliType,
+      agentType: this.config.agentType,
+    };
+  }
+
+  getMcpServerIds(): Readonly<SessionConfig['mcpServerIds']> {
+    return [...this.config.mcpServerIds];
+  }
+
+  getMcpMount(): SessionMcpMount | undefined {
+    return this.mcpMount;
   }
 
   getMemoryBinding(): SessionConfig['memory'] {
@@ -481,7 +555,11 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       PS1: '',
       PROMPT_COMMAND: '',
       LODY_SESSION_ID: this.sessionId,
+      LODY_AGENT_SESSION_ID: this.sessionId,
       LODY_WORKSPACE_SESSION_ID: workspaceSessionId,
+      LODY_AGENT_ROLE_ID: this.config.agentRoleId || undefined,
+      LODY_PARENT_SESSION_ID: this.config.parentSessionId || undefined,
+      LODY_OPENED_BY_SESSION_ID: this.config.openedBySessionId || undefined,
     };
 
     // Same ENOENT trap as the ACP runner: overlay the login-shell env so a
@@ -522,8 +600,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       withDefaultAcpPathEntries(agentEnv, this.config.agentType)
     );
     const policy = this.credentials.mode === 'managed' ? this.credentials.lease : undefined;
+    const isNonOwner = Boolean(policy && (!policy.active || !policy.allowLocalAuth));
     if (policy) {
-      if (!policy.active || !policy.allowLocalAuth) {
+      if (isNonOwner) {
         clearGitHubTokenEnv(finalEnv);
         applyNonOwnerShellEnv(finalEnv, policy.stateFilePath);
       } else if (policy.stateFilePath) {
@@ -540,10 +619,24 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           finalEnv[key] = configEnv[key];
       }
     }
+    /** Owner sessions only: skip RYUGI_HOSTS_CONFIG when local owner auth is disabled. */
+    if (!isNonOwner) {
+      applyRyugiHostsConfigEnv(finalEnv, {
+        onError: (error) =>
+          this.logger.debug(
+            `[${this.sessionId}] Skipping Ryugi hosts config injection: ${formatErrorMessage(error)}`
+          ),
+      });
+    }
+    /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; agents are normal Node processes and must not inherit it. agent-client.ts/pi-extensions.ts read process.env directly, so this stays last. */
+    delete finalEnv.ELECTRON_RUN_AS_NODE;
     return finalEnv;
   }
 
   async createAgent(callbacks: CreateAgentConfig): Promise<string> {
+    this.releaseExternalMcpServers = callbacks.releaseExternalMcpServers;
+    const releaseMcp = callbacks.releaseExternalMcpServers;
+    let established = false;
     this.acpCapabilitySourceVersion = callbacks.capabilitySourceVersion ?? null;
     const loginShellEnv = await getLoginShellEnvLegacy();
     callbacks.abortSignal?.throwIfAborted();
@@ -596,45 +689,68 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       );
       captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
-      let releaseProfile:
-        | import('../agent/codex-profile-process-usage').CodexProfileProcessUsage
-        | undefined;
-      let closeBroker: (() => Promise<void>) | undefined;
-      const releaseResources = async () => {
-        await closeBroker?.();
-        await releaseProfile?.();
-      };
+      let preparedLaunch: PreparedProfileLaunch | undefined;
       try {
         callbacks.abortSignal?.throwIfAborted();
-        const profile = this.config.codexProfile;
-        if (profile?.profile.mode === 'chatgpt')
-          releaseProfile = await registerCodexProfileProcess(profile);
-        const prepared = profile
-          ? await codexProfileSpawnEnvironment({ profile }, env)
-          : { env, close: undefined };
-        closeBroker = prepared.close;
-        Object.assign(prepared.env, memoryEnvironment(this.config.memory));
-        if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+        const managedProfile = this.config.managedProfile;
+        let spawnEnv = env;
+        let spawnArgs = callbacks.args ?? [];
+        if (managedProfile) {
+          preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
+            mode: 'acp',
+            logger: this.logger,
+          });
+          spawnEnv = preparedLaunch.env;
+          spawnArgs = [...preparedLaunch.prependArgs, ...spawnArgs];
+        }
+        Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
+        const startupEnv = await prepareAcpProcessEnvironmentLegacy(
+          { command: callbacks.command, args: spawnArgs, env: callbacks.env },
+          spawnEnv,
+          { logger: this.logger, signal: callbacks.abortSignal, cwd: this.getWorkdir() }
+        );
+        callbacks.abortSignal?.throwIfAborted();
         const executable = resolveDeepSeekHarnessSpawn({
           command: callbacks.command,
-          args: callbacks.args ?? [],
-          env: prepared.env,
+          args: spawnArgs,
+          env: startupEnv,
           workdir: this.getWorkdir(),
         });
-        agentProcessHandle = await this.sandbox.spawn(executable.command, executable.args, {
-          cwd: this.getWorkdir(),
-          env: prepared.env,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const isSorbetConnector =
+          this.config.agentCliType === 'builtin' &&
+          this.config.agentType === 'sorbet' &&
+          executable.args.some((arg) => arg.endsWith('stdio-cli.js'));
+        const spawn = () =>
+          this.sandbox.spawn(executable.command, executable.args, {
+            cwd: this.getWorkdir(),
+            ...(isSorbetConnector ? { singleProcessOnly: true } : {}),
+            env: resolveElectronRunAsNodeEnv(
+              executable.command,
+              callbacks.withManagedProvider
+                ? {
+                    ...callbacks.env,
+                    ...Object.fromEntries(
+                      Object.entries(startupEnv).filter(([key]) =>
+                        ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
+                      )
+                    ),
+                  }
+                : startupEnv
+            ),
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        agentProcessHandle = await (callbacks.withManagedProvider
+          ? callbacks.withManagedProvider(spawn)
+          : spawn());
+        preparedLaunch?.recordSpawnedPid(agentProcessHandle.child.pid);
         agentProcessHandle.onExit(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
         agentProcessHandle.onError(() => {
-          void releaseResources().catch(() => {});
+          void preparedLaunch?.release();
         });
       } catch (error) {
-        await releaseProfile?.abandonBeforeSpawn();
-        await releaseResources();
+        await preparedLaunch?.release();
         captureAcpSpawnFailed({ ...spawnAnalyticsProps, reason: classifyCliSpawnReason(error) });
         throw error;
       }
@@ -651,7 +767,46 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         this.logger.debug(
           `[${this.sessionId}] ACP agent process exited with code ${code} signal ${signal}`
         );
-        this.agentProcess = null;
+        const wasActiveProcess = this.agentProcess === agentProcessHandle;
+        if (wasActiveProcess) {
+          this.agentProcess = null;
+          callbacks.onNativeWorkChanged?.(null);
+        }
+        if (established) {
+          if (
+            wasActiveProcess &&
+            this.status !== 'stopping' &&
+            this.status !== 'terminated' &&
+            this.agentClient?.handleUnexpectedProcessExit
+          ) {
+            const client = this.agentClient;
+            const notifyExit = () => {
+              if (this.status === 'stopping' || this.status === 'terminated') return;
+              client.handleUnexpectedProcessExit(code, signal);
+            };
+            const stdout = agentProcess.stdout;
+            if (stdout && !stdout.readableEnded && !stdout.destroyed) {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallbackTimer);
+                stdout.off('end', finish);
+                stdout.off('close', finish);
+                setImmediate(notifyExit);
+              };
+              const fallbackTimer = setTimeout(finish, 100);
+              fallbackTimer.unref?.();
+              stdout.once('end', finish);
+              stdout.once('close', finish);
+            } else {
+              setImmediate(notifyExit);
+            }
+          }
+          void this.cleanupExternalMcpServers(releaseMcp).catch(() => {
+            this.logger.error(`[${this.sessionId}] MCP connection cleanup failed.`);
+          });
+        }
         void agentProcessHandle
           .inspectExit(code, signal)
           .then((violation) => {
@@ -676,7 +831,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       let stderrTail = '';
       agentProcess.stderr?.setEncoding('utf8');
       agentProcess.stderr?.on('data', (chunk: string) => {
-        if (chunk) {
+        if (chunk && !callbacks.withManagedProvider) {
           stderrTail = appendStderrTail(stderrTail, chunk);
           lastStderrTail = stderrTail;
           const preview = truncateLogText(chunk, {
@@ -709,6 +864,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       const stream = ndJsonStream(input, output);
       this.logger.debug(`[${this.sessionId}] ndJsonStream created, calling createAcpClient`);
       let client: AgentClient;
+      let usageState: 'starting' | 'active' | 'failed' = 'starting';
+      const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
       let acpSessionId: ACPSessionId;
       let acpCapabilities: AcpCapabilitiesResult;
       try {
@@ -716,6 +873,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           stream,
           workdir: this.getWorkdir(),
           resolveWorktreeProject: callbacks.resolveWorktreeProject,
+          resolveAdditionalDirectories: callbacks.resolveAdditionalDirectories,
           logger: this.logger,
           terminalManager: this.terminalManager,
           agentConfig: {
@@ -733,14 +891,30 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           onStartupStage: callbacks.onStartupStage,
           onUpdateMessage: callbacks.onUpdateMessage,
           onRequestPermission: callbacks.onRequestPermission,
-          onUsageUpdate: callbacks.onUsageUpdate,
+          onUsageUpdate: (usage, accountingId) => {
+            if (usageState === 'starting') pendingUsage.push([usage, accountingId]);
+            else if (usageState === 'active' && usage.sessionId === acpSessionId)
+              callbacks.onUsageUpdate(usage, accountingId);
+          },
           onContextWindowUsageUpdate: callbacks.onContextWindowUsageUpdate,
           onRateLimitUpdate: callbacks.onRateLimitUpdate,
+          onPromptSuggestion: callbacks.onPromptSuggestion,
           onThreadGoalUpdated: callbacks.onThreadGoalUpdated,
           onThreadGoalCleared: callbacks.onThreadGoalCleared,
           onSessionTitleUpdate: callbacks.onSessionTitleUpdate,
+          onNativeWorkChanged: (work) => {
+            if (
+              usageState === 'active' &&
+              this.agentProcess === agentProcessHandle &&
+              this.agentClient === client
+            )
+              callbacks.onNativeWorkChanged?.(work);
+          },
           onAgentWarning: callbacks.onAgentWarning,
           loadExternalMcpServers: callbacks.loadExternalMcpServers,
+          onExternalMcpServersMounted: (mount) => {
+            this.mcpMount = mount;
+          },
           onImageGenerationBegin: callbacks.onImageGenerationBegin,
           onImageGenerationEnd: callbacks.onImageGenerationEnd,
           onWriteTextFile: callbacks.onWriteTextFile,
@@ -761,17 +935,23 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           agent: { cliType: this.config.agentCliType, agentType: this.config.agentType },
         });
       } catch (error) {
+        usageState = 'failed';
+        pendingUsage.length = 0;
+        const startupError = startupMonitor.resolveError(error);
         // The agent process died before startup completed (the startup monitor
         // surfaces async ENOENT/EACCES/early-exit here). Protocol-level failures
         // are captured inside AgentClient.startSession; only spawn-level monitor
         // errors are reported here to avoid double-counting.
         if (
-          error instanceof AcpStartupProcessExitError ||
-          error instanceof AcpStartupProcessError
+          startupError instanceof AcpStartupProcessExitError ||
+          startupError instanceof AcpStartupProcessError
         ) {
-          captureAcpSpawnFailed({ ...spawnAnalyticsProps, reason: classifyCliSpawnReason(error) });
+          captureAcpSpawnFailed({
+            ...spawnAnalyticsProps,
+            reason: classifyCliSpawnReason(startupError),
+          });
         }
-        throw error;
+        throw startupError;
       } finally {
         startupMonitor.dispose();
         externalAbort?.dispose();
@@ -782,6 +962,13 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       this.acpSessionId = acpSessionId;
       this.agentClient = client;
       this.acpCapabilities = acpCapabilities;
+      usageState = 'active';
+      if (this.agentProcess === agentProcessHandle)
+        callbacks.onNativeWorkChanged?.(client.getNativeWork());
+      for (const [usage, accountingId] of pendingUsage) {
+        if (usage.sessionId === acpSessionId) callbacks.onUsageUpdate(usage, accountingId);
+      }
+      pendingUsage.length = 0;
       this.logger.debug(`[${this.sessionId}] ACP agent process started, returning acpSessionId`);
       return acpSessionId;
     };
@@ -808,7 +995,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         }
       );
     try {
-      return await runCodexRefreshStartupWithRetry({
+      const result = await runCodexRefreshStartupWithRetry({
         attempt: () => startAttempt(false),
         retryAttempt: callbacks.revalidateManagedCodexProfile
           ? () => startAttempt(true)
@@ -820,10 +1007,27 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             `[${this.sessionId}] Retrying Codex session startup after refresh contention`
           ),
       });
+      established = true;
+      if (!this.agentProcess) await this.cleanupExternalMcpServers(releaseMcp);
+      return result;
     } catch (error) {
       await cleanupFailedAttempt();
+      await this.cleanupExternalMcpServers(releaseMcp);
       throw error;
     }
+  }
+
+  private async cleanupExternalMcpServers(release = this.releaseExternalMcpServers): Promise<void> {
+    await release?.();
+    if (this.releaseExternalMcpServers === release) this.releaseExternalMcpServers = undefined;
+  }
+
+  async validateMcpRequester(userId: string): Promise<void> {
+    if (!this.config.mcpServerIds?.length || userId === this.config.requesterUserId) return;
+    await this.terminate(true);
+    throw new Error(
+      'The MCP user changed. Start a new turn to use this user’s local authorization.'
+    );
   }
 
   getAcpCapabilities(): AcpCapabilitiesResult | null {
@@ -901,8 +1105,47 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             );
           });
 
+          let timedOut = false;
+          const observation =
+            !isAI &&
+            command === 'git' &&
+            ([
+              'status',
+              'diff',
+              'rev-parse',
+              'rev-list',
+              'merge-base',
+              'ls-files',
+              'log',
+              'show',
+            ].includes(args[0] ?? '') ||
+              (args[0] === 'branch' && args[1] === '--show-current'));
+          const timeout = observation
+            ? setTimeout(() => {
+                timedOut = true;
+                this.logger.warn(
+                  `[${this.sessionId}] Git observation timed out after ${TURN_BUDGETS.gitObservationMs}ms`
+                );
+                void processHandle.terminate(true).then(
+                  () => {
+                    cleanup();
+                    reject(
+                      new CommandTimedOut({
+                        command: 'git',
+                        message: `Git observation timed out after ${TURN_BUDGETS.gitObservationMs}ms`,
+                      })
+                    );
+                  },
+                  (error: unknown) => {
+                    cleanup();
+                    reject(error);
+                  }
+                );
+              }, TURN_BUDGETS.gitObservationMs)
+            : undefined;
           const cleanup = () => {
-            this.activeProcess = null;
+            clearTimeout(timeout);
+            if (this.activeProcess === processHandle) this.activeProcess = null;
             if (parser) {
               parser.end();
               parser.removeListener('data', this.handleParserData);
@@ -911,6 +1154,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           };
 
           processHandle.onClose((code: number | null, signal: NodeJS.Signals | null) => {
+            if (timedOut) return;
             cleanup();
             void processHandle
               .inspectExit(code, signal)
@@ -964,6 +1208,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           });
 
           processHandle.onError((error) => {
+            if (timedOut) return;
             cleanup();
             reject(error);
           });
@@ -1005,7 +1250,3 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     this.emit('output', output);
   }
 }
-import {
-  registerCodexProfileProcess,
-  codexProfileSpawnEnvironment,
-} from '../agent/codex-profile-runtime';

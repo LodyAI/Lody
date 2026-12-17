@@ -1,8 +1,9 @@
+import { sessionDocSchema } from '@lody/shared/session-doc-schemas';
+import { createSessionMirror } from '@lody/shared/session-mirror';
 import { withHistoryPort } from './history-port-fixture';
 import { describe, expect, it } from 'vitest';
 import { Loro } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
-import { createSessionMirror, sessionDocSchema } from '@lody/shared';
 
 import type {
   LodyOperationItemResult,
@@ -12,6 +13,7 @@ import type {
   SessionId,
   StoredLodyOperation,
 } from '@lody/shared';
+import { findProgressMessageId } from '@lody/shared/session-data';
 import {
   buildOperationProgressContent,
   mergeOperationProgressContent,
@@ -364,9 +366,16 @@ it.each(['failed', 'cancelled'] as const)(
   }
 );
 
-it.each(['succeeded', 'failed', 'cancelled'] as const)(
-  'persists created/running/%s through the real Loro history validator and snapshot reload',
-  async (terminalStatus) => {
+it.each(
+  (['session_create_many', 'session_chat', 'session_chat_many'] as const).flatMap((kind) =>
+    (['succeeded', 'failed', 'cancelled'] as const).map((terminalStatus) => ({
+      kind,
+      terminalStatus,
+    }))
+  )
+)(
+  'persists $kind created/running/$terminalStatus through the real Loro history validator and snapshot reload',
+  async ({ kind, terminalStatus }) => {
     const doc = new Loro();
     const mirror = new Mirror({
       doc,
@@ -383,7 +392,10 @@ it.each(['succeeded', 'failed', 'cancelled'] as const)(
       },
     });
     const target = { sessionId: 'child-1' as SessionId, userTurnId: 'child-turn-1' };
-    const operation = baseOperation([{ status: 'active', target, inputDurable: true }]);
+    const operation: StoredLodyOperation = {
+      ...baseOperation([{ status: 'active', target, inputDurable: true }]),
+      kind,
+    };
     const now = () => Date.parse('2026-01-01T00:00:01.000Z');
     try {
       for (const status of ['created', 'running', terminalStatus] as const) {
@@ -399,7 +411,16 @@ it.each(['succeeded', 'failed', 'cancelled'] as const)(
               : status === 'cancelled'
                 ? { status, target }
                 : { status: 'active', target, inputDurable: true };
-        const updated = { ...operation, items: [item] };
+        const updated: StoredLodyOperation = {
+          ...operation,
+          items: [item],
+          ...(status === 'succeeded'
+            ? {
+                state: 'finished' as const,
+                completion: { type: 'result' as const, value: { items: [item] } },
+              }
+            : {}),
+        };
         await upsertOperationProgressHistory(
           sessionDoc,
           updated,
@@ -415,19 +436,28 @@ it.each(['succeeded', 'failed', 'cancelled'] as const)(
           strict: false,
         });
         try {
-          expect(revived.getState().history).toHaveLength(1);
-          expect(revived.getState().history[0]).toMatchObject({
+          const revivedHistory = revived.getState().history;
+          expect(revivedHistory).toHaveLength(1);
+          expect(revivedHistory[0]).toMatchObject({
             id: getOperationProgressTurnId(operation.requesterSessionId, operation.operationId),
             role: 'system',
             items: [
               {
                 type: 'operation_progress',
                 operationId: operation.operationId,
-                operationKind: 'session_create_many',
+                operationKind: kind,
                 items: [{ target, status }],
               },
             ],
           });
+          if (status === 'succeeded') {
+            const linked = findProgressMessageId(revivedHistory, updated);
+            expect(linked).toBe(
+              kind === 'session_create_many'
+                ? getOperationProgressTurnId(operation.requesterSessionId, operation.operationId)
+                : undefined
+            );
+          }
         } finally {
           revived.dispose();
         }

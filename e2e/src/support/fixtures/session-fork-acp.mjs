@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { Readable, Writable } from 'node:stream';
-import * as acp from '@agentclientprotocol/sdk';
+import * as acp from '@agentclientprotocol/sdk/unstable';
 
 const eventLogPath = process.argv[2];
 const sessions = new Set();
@@ -16,8 +16,8 @@ function record(event, details = {}) {
 
 const agent = acp
   .agent({ name: 'lody-session-fork-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {
       sessionCapabilities: { fork: {} },
       _meta: { lody: { forkAtTurn: { version: 1 } } },

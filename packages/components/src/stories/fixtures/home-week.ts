@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import { createElement, type ReactNode } from 'react';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import type { AgentConfigCliType } from '@lody/shared';
@@ -9,6 +10,10 @@ import {
   type HomeWeekRow,
 } from '@/lib/home-week';
 import { buildHomeNow, type HomeNowModel, type HomeNowPr, type HomeNowRow } from '@/lib/home-now';
+
+const fixtureStyles = stylex.create({
+  agentIcon: { width: 'calc(var(--spacing) * 4)', height: 'calc(var(--spacing) * 4)' },
+});
 
 /** A fixed Friday, so the week in Storybook never drifts with the real calendar. */
 export const HOME_WEEK_NOW = new Date(2026, 9, 16, 10, 0, 0);
@@ -102,7 +107,7 @@ export function homeWeekAgentIcon(agent: { cliType: string; agentType: string })
   return createElement(AgentIcon, {
     cliType: agent.cliType as AgentConfigCliType,
     agentType: agent.agentType,
-    className: 'size-4',
+    ...stylex.props(fixtureStyles.agentIcon),
   });
 }
 
@@ -113,20 +118,18 @@ export function homeWeekUsageFixture(kind: 'steady' | 'nearReset' = 'steady'): H
   const nowSeconds = HOME_WEEK_NOW.getTime() / 1000;
   return {
     name: null,
-    windows: [
-      {
-        usedPercent: kind === 'nearReset' ? 91 : 38,
-        remainingPercent: kind === 'nearReset' ? 9 : 62,
-        windowDurationSeconds: 5 * HOUR_SECONDS,
-        resetsAtEpochSeconds: nowSeconds + (kind === 'nearReset' ? 0.4 : 2.5) * HOUR_SECONDS,
-      },
-      {
-        usedPercent: kind === 'nearReset' ? 72 : 21,
-        remainingPercent: kind === 'nearReset' ? 28 : 79,
-        windowDurationSeconds: 7 * 24 * HOUR_SECONDS,
-        resetsAtEpochSeconds: nowSeconds + (kind === 'nearReset' ? 20 : 98) * HOUR_SECONDS,
-      },
-    ],
+    window: {
+      usedPercent: kind === 'nearReset' ? 91 : 38,
+      remainingPercent: kind === 'nearReset' ? 9 : 62,
+      windowDurationSeconds: 5 * HOUR_SECONDS,
+      resetsAtEpochSeconds: nowSeconds + (kind === 'nearReset' ? 0.4 : 2.5) * HOUR_SECONDS,
+    },
+    otherWindow: {
+      usedPercent: kind === 'nearReset' ? 72 : 21,
+      remainingPercent: kind === 'nearReset' ? 28 : 79,
+      windowDurationSeconds: 7 * 24 * HOUR_SECONDS,
+      resetsAtEpochSeconds: nowSeconds + (kind === 'nearReset' ? 20 : 98) * HOUR_SECONDS,
+    },
   };
 }
 
@@ -163,8 +166,17 @@ const pr = (number: number, status: HomeNowPr['status'], ci: HomeNowPr['ci'], re
 });
 
 /** A synthetic afternoon: agents running, two asking for the person, a failed check, drafts. */
-export function homeNowFixture(kind: 'busy' | 'quiet' = 'busy'): HomeNowModel {
+export function homeNowFixture(
+  kind: 'busy' | 'quiet' | 'starting' | 'idle' = 'busy'
+): HomeNowModel {
   if (kind === 'quiet') return buildHomeNow({ rows: [] }, HOME_WEEK_NOW.getTime());
+  if (kind === 'starting') {
+    // The first agent of the afternoon: the board's quiet card gives way to the lists.
+    return buildHomeNow(
+      { rows: [nowRow('s-first', 'Refactor presence sync', 1, { working: true })] },
+      HOME_WEEK_NOW.getTime()
+    );
+  }
   const rows: HomeNowRow[] = [
     // Needs you: waiting on a reply.
     nowRow('s-auth', 'Fix token refresh on wake', 2, { waiting: true }),
@@ -211,5 +223,15 @@ export function homeNowFixture(kind: 'busy' | 'quiet' = 'busy'): HomeNowModel {
     nowRow('s-recent-3', 'Read the README', 2100),
     nowRow('s-recent-4', 'Run the test suite', 2400),
   ];
-  return buildHomeNow({ rows }, HOME_WEEK_NOW.getTime());
+  return buildHomeNow(
+    {
+      rows:
+        kind === 'idle'
+          ? rows.map((session) =>
+              session.working ? { ...session, working: false, unread: true } : session
+            )
+          : rows,
+    },
+    HOME_WEEK_NOW.getTime()
+  );
 }

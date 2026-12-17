@@ -1,3 +1,8 @@
+import {
+  hasDistinctPromptName,
+  PromptShortcutsList,
+} from '../src/components/settings/prompt-shortcuts-setting';
+import { projectShortcutIndex } from '@lody/shared/prompt-shortcuts';
 // @vitest-environment jsdom
 
 import { act } from 'react';
@@ -12,7 +17,6 @@ const shortcut = (overrides: Partial<PromptShortcut> = {}): PromptShortcut => ({
   id: 'shortcut-1',
   workspaceId: 'workspace-1',
   ownerUserId: 'user-1',
-  visibility: 'private',
   name: 'Review PR',
   slug: 'review-pr',
   prompt: 'Review the current diff.',
@@ -47,16 +51,19 @@ describe('PromptShortcutForm command field', () => {
     vi.restoreAllMocks();
   });
 
-  const renderForm = async (initial: PromptShortcut, isNew = false) => {
+  const renderForm = async (
+    initial: PromptShortcut,
+    isNew = false,
+    onSave: (value: PromptShortcut) => Promise<void> = vi.fn(async () => {})
+  ) => {
     await act(async () => {
       root?.render(
         <PromptShortcutForm
           initial={initial}
           options={{ projects: [], machines: [], providers: [] }}
-          canShare={false}
           saving={false}
           isNew={isNew}
-          onSave={vi.fn(async () => {})}
+          onSave={onSave}
           onCancel={vi.fn()}
         />
       );
@@ -81,6 +88,161 @@ describe('PromptShortcutForm command field', () => {
     Array.from(document.body.querySelectorAll('div')).some((el) =>
       el.textContent?.includes(RULE_TEXT)
     );
+
+  it('shows owned encrypted prompts as read-only and exposes no guest mutation actions', async () => {
+    await act(async () =>
+      root?.render(
+        <PromptShortcutsList
+          entries={[projectShortcutIndex(shortcut(), 'body')]}
+          currentUserId="user-1"
+          loading={false}
+          busy={false}
+          canCreate={false}
+          onCreate={() => {
+            throw new Error('guest create');
+          }}
+          onOpen={() => {}}
+          onDelete={() => {
+            throw new Error('guest delete');
+          }}
+        />
+      )
+    );
+    expect(container?.textContent).toContain('Read-only');
+    expect(container?.querySelector('[aria-label="Edit"]')).toBeNull();
+    expect(container?.querySelector('[aria-label="Delete Prompt"]')).toBeNull();
+    const create = [...container!.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('New Prompt')
+    );
+    expect(create?.disabled).toBe(true);
+    expect(container?.querySelector('[aria-label="View"]')).not.toBeNull();
+  });
+
+  it('sorts rows by slug, leads with /command, and elides matching names while keeping distinct ones', async () => {
+    const entries = [
+      projectShortcutIndex(shortcut({ id: '1', name: '主动完成任务', slug: 'gogogo' }), 'b1'),
+      projectShortcutIndex(shortcut({ id: '2', name: 'Fact Check', slug: 'fact-check' }), 'b2'),
+      projectShortcutIndex(
+        shortcut({
+          id: '3',
+          name: 'Excalidraw 仙人',
+          slug: 'excalidraw',
+          description: '画成一张真正的 Excalidraw 示意图',
+        }),
+        'b3'
+      ),
+      projectShortcutIndex(shortcut({ id: '4', name: 'any-ui', slug: 'any-ui' }), 'b4'),
+      projectShortcutIndex(shortcut({ id: '5', name: 'CTFer', slug: 'ctfer' }), 'b5'),
+      projectShortcutIndex(
+        shortcut({ id: '6', name: 'Team standup summary', slug: 'standup' }),
+        'b6'
+      ),
+    ];
+
+    expect(hasDistinctPromptName('any-ui', 'any-ui')).toBe(false);
+    expect(hasDistinctPromptName('Fact Check', 'fact-check')).toBe(false);
+    expect(hasDistinctPromptName('CTFer', 'ctfer')).toBe(false);
+    expect(hasDistinctPromptName('Excalidraw 仙人', 'excalidraw')).toBe(true);
+    expect(hasDistinctPromptName('主动完成任务', 'gogogo')).toBe(true);
+
+    await act(async () =>
+      root?.render(
+        <PromptShortcutsList
+          entries={entries}
+          currentUserId="user-1"
+          loading={false}
+          busy={false}
+          canCreate
+          onCreate={vi.fn()}
+          onOpen={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      )
+    );
+
+    const rowButtons = [...container!.querySelectorAll('button[aria-label="Edit"]')];
+    const rowTexts = rowButtons.map((button) => button.textContent ?? '');
+    expect(rowTexts).toHaveLength(6);
+    expect(rowTexts[0]).toContain('/any-ui');
+    expect(rowTexts[0]).not.toContain('any-uiReview');
+    expect(rowTexts[1]).toContain('/ctfer');
+    expect(rowTexts[1]).not.toContain('CTFer');
+    expect(rowTexts[2]).toContain('/excalidraw');
+    expect(rowTexts[2]).toContain('Excalidraw 仙人');
+    expect(rowTexts[2]).toContain('画成一张真正的 Excalidraw 示意图');
+    expect(rowTexts[2]?.indexOf('/excalidraw')).toBeLessThan(
+      rowTexts[2]!.indexOf('Excalidraw 仙人')
+    );
+    expect(rowTexts[2]?.indexOf('Excalidraw 仙人')).toBeLessThan(
+      rowTexts[2]!.indexOf('画成一张真正的 Excalidraw 示意图')
+    );
+    expect(rowTexts[3]).toContain('/fact-check');
+    expect(rowTexts[3]).not.toContain('Fact Check');
+    expect(rowTexts[4]).toContain('/gogogo');
+    expect(rowTexts[4]).toContain('主动完成任务');
+    expect(rowTexts[5]).toContain('/standup');
+    expect(rowTexts[5]).toContain('Team standup summary');
+  });
+
+  it('renders an out-of-scope badge when a dependency mismatches scope and omits scope container when unscoped', async () => {
+    const unscoped = projectShortcutIndex(
+      shortcut({ id: '1', name: 'Review PR', slug: 'review-pr', scope: {} }),
+      'b1'
+    );
+    const conflicting = projectShortcutIndex(
+      shortcut({
+        id: '2',
+        name: 'Check repo',
+        slug: 'check-repo',
+        scope: { project: { kind: 'github', repository: 'lody-dev/lody' } },
+        mentions: [
+          {
+            start: 0,
+            end: 8,
+            label: '@main.ts',
+            target: {
+              kind: 'file',
+              project: { kind: 'github', repository: 'lody-dev/site' },
+              path: 'main.ts',
+            },
+          },
+        ],
+      }),
+      'b2'
+    );
+
+    await act(async () =>
+      root?.render(
+        <PromptShortcutsList
+          entries={[unscoped, conflicting]}
+          options={{
+            projects: [
+              { value: { kind: 'github', repository: 'lody-dev/lody' }, label: 'lody-dev/lody' },
+            ],
+            machines: [],
+            providers: [],
+          }}
+          currentUserId="user-1"
+          loading={false}
+          busy={false}
+          canCreate
+          onCreate={vi.fn()}
+          onOpen={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      )
+    );
+
+    const rowButtons = [...container!.querySelectorAll('button[aria-label="Edit"]')];
+    expect(rowButtons[0]?.textContent).toContain('/check-repo');
+    expect(rowButtons[0]?.querySelector('[aria-label="Applies to"]')?.textContent).toContain(
+      'lody-dev/lody'
+    );
+    expect(rowButtons[0]?.textContent).toContain('A reference is outside this scope');
+    expect(rowButtons[1]?.textContent).toContain('/review-pr');
+    expect(rowButtons[1]?.querySelector('[aria-label="Applies to"]')).toBeNull();
+    expect(rowButtons[1]?.textContent).not.toContain('A reference is outside this scope');
+  });
 
   it('keeps a mid-token dash while typing a command', async () => {
     await renderForm(shortcut());
@@ -124,5 +286,30 @@ describe('PromptShortcutForm command field', () => {
     await type(nameInput, 'My Command');
     expect(input.value).toBe('my-command');
     expect(warningVisible()).toBe(false);
+  });
+
+  it('keeps an unnamed Prompt unsaved and says so beside the name', async () => {
+    const saved: PromptShortcut[] = [];
+    await renderForm(shortcut({ name: '', slug: 'draft' }), true, async (value) => {
+      saved.push(value);
+    });
+    const form = document.body.querySelector('form');
+    if (!form) throw new Error('shortcut form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const nameInput = document.body.querySelector<HTMLInputElement>('#shortcut-name');
+    expect(saved).toEqual([]);
+    expect(nameInput?.getAttribute('aria-invalid')).toBe('true');
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe(
+      'Give this Prompt a name.'
+    );
+
+    await type(nameInput!, 'Draft');
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(saved.map((value) => value.name)).toEqual(['Draft']);
   });
 });

@@ -1,17 +1,35 @@
+import * as stylex from '@stylexjs/stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
-import { memo } from 'react';
+import { lazy, memo, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Spinner } from '@lody/ui/spinner';
 import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { isPdfFilePath } from '@/lib/pdf-file-preview';
 import { getOfficePreviewKind } from '@/lib/session-file-office-source';
-import { getVideoMimeTypeForPath } from '@/lib/video-file-preview';
-import { SessionFileVideoPreview } from './session-file-video-preview';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
+import { SessionFileMediaPreview } from './session-file-media-preview';
 import { SessionFileImagePreview } from './session-file-image-preview';
 import { SessionFileOfficePreview } from './session-file-office-preview';
-import { SessionFilePdfPreview } from './session-file-pdf-preview';
-import { SessionFileNoticeCard } from './session-file-error-state';
+import { BinaryFileNotice } from './session-file-error-state';
 import { DocumentSelectionSurface } from './document-selection-surface';
 import type { DocumentSelection } from '@/lib/document-selection';
+
+// Keep PDF.js and its viewer CSS out of the eager file-viewer chunk.
+const LazySessionFilePdfPreview = lazy(() =>
+  import('./session-file-pdf-preview').then((module) => ({
+    default: module.SessionFilePdfPreview,
+  }))
+);
+
+const styles = stylex.create({
+  loading: {
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});
 
 interface SessionFileBinaryPreviewProps {
   readonly path: string;
@@ -23,7 +41,7 @@ interface SessionFileBinaryPreviewProps {
 }
 
 /**
- * Renders a binary Code Collab file. Images, videos, PDFs, and modern Office files open inline;
+ * Renders a binary Code Collab file. Images, audio, videos, PDFs, and modern Office files open inline;
  * everything else offers local system actions when available. Render-only:
  * binary bytes and resource URLs come from the file-content snapshot.
  */
@@ -59,12 +77,14 @@ function BinaryPreviewContent({
   const { t } = useTranslation();
   const officeKind = getOfficePreviewKind(path);
 
-  if (getVideoMimeTypeForPath(path) && (url || bytes !== undefined)) {
+  const mimeType = getMediaMimeTypeForPath(path);
+  const source = url ?? bytes;
+  if (mimeType && source !== undefined) {
     return (
-      <SessionFileVideoPreview
+      <SessionFileMediaPreview
+        mimeType={mimeType}
         path={path}
-        bytes={bytes}
-        url={url}
+        source={source}
         active={active}
         fileActions={fileActions}
       />
@@ -73,12 +93,21 @@ function BinaryPreviewContent({
 
   if (isPdfFilePath(path) && (url || bytes !== undefined)) {
     return (
-      <SessionFilePdfPreview
-        key={url ?? `${path}:${bytes?.byteLength ?? 0}`}
-        bytes={bytes}
-        url={url}
-        fileActions={fileActions}
-      />
+      <Suspense
+        fallback={
+          <div {...stylex.props(styles.loading)} role="status">
+            <Spinner label={null} />
+            <span>{t('sessions.fileViewer.pdf.loading', 'Loading PDF…')}</span>
+          </div>
+        }
+      >
+        <LazySessionFilePdfPreview
+          key={url ?? `${path}:${bytes?.byteLength ?? 0}`}
+          bytes={bytes}
+          url={url}
+          fileActions={fileActions}
+        />
+      </Suspense>
     );
   }
 
@@ -100,16 +129,5 @@ function BinaryPreviewContent({
     );
   }
 
-  return (
-    <SessionFileNoticeCard
-      presentation={{
-        title: t('sessions.fileDiff.binary.title', 'Binary file'),
-        description: t(
-          'sessions.fileViewer.binary.message',
-          'This binary file cannot be previewed.'
-        ),
-      }}
-      fileActions={fileActions}
-    />
-  );
+  return <BinaryFileNotice fileActions={fileActions} />;
 }

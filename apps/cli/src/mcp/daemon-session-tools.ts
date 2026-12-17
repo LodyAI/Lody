@@ -38,13 +38,24 @@ export async function executeDaemonSessionTool(
     context.workspaceId !== daemon.workspaceId
   )
     throw new Error('Session tool scope mismatch');
-  // Only the exact Turn driving this Session may invoke its tools. The local
-  // platform has one user; on a shared cloud machine a collaborator may drive it.
+  // Only the Turn driving this Session may invoke its tools: the registered Turn,
+  // or the last uncancelled one while the same Agent keeps working after it
+  // (background-task wake-up, ScheduleWakeup, cron). The local platform has one
+  // user; on a shared cloud machine a collaborator may drive it.
   const invocation = daemon.readInvocation(context.sessionId);
   if (getSessionCommandEnvironment()) {
     if (!invocation.active || invocation.requesterUserId !== daemon.userId)
       throw new Error('Session tool requires an active local user Turn');
   } else if (!invocation.active) throw new Error('Session tool requires an active Turn');
+  const frozenRequesterUserId = invocation.requesterUserId?.trim();
+  if (!frozenRequesterUserId) throw new Error('Session tool requires an authenticated Turn user');
+  const frozenContext: McpSessionContext = {
+    ...context,
+    frozenInvocation: {
+      requesterUserId: frozenRequesterUserId,
+      sourceTurnId: invocation.sourceTurnId,
+    },
+  };
   const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(context.sessionId));
   if (
     !row?.meta ||
@@ -54,6 +65,6 @@ export async function executeDaemonSessionTool(
     throw new Error('Requester Session does not belong to this machine');
   const handler = getHandlers().get(name);
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);
-  const result = await runWithMcpSessionContext(context, () => handler(args));
+  const result = await runWithMcpSessionContext(frozenContext, () => handler(args));
   return SessionToolResultSchema.parse({ type: 'session/tool-result', ...result });
 }

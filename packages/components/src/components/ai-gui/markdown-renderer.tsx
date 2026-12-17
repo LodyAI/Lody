@@ -4,7 +4,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationTextToken } from './conversation-font-size-classes';
 import {
   type ComponentPropsWithoutRef,
@@ -25,8 +25,10 @@ import {
   Suspense,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { SessionId } from '@lody/shared';
-import { useAtomValue } from 'jotai';
+import { buildTodayLink, type SessionId } from '@lody/shared';
+import { useAtomValue, useStore } from 'jotai';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import { parseAppSessionUrl } from '@/lib/session-app-url';
 import type { StreamdownProps } from '@lobehub/streamdown';
 import Markdown, {
   defaultUrlTransform,
@@ -40,13 +42,24 @@ import rehypeSanitize from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import remarkMath from 'remark-math';
-import { Check, Copy, MessagesSquare } from 'lucide-react';
+import {
+  CalendarClock,
+  Check,
+  Copy,
+  MessagesSquare,
+  NotebookPen,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import { toast } from '@/lib/toast';
+import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
+import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
 import {
   isMarkdownAgentFileHref,
+  getMarkdownAgentFileCopyPath,
   parseMarkdownAgentFileHref,
 } from '@/lib/markdown-agent-file-link';
 import { matchWholeFilePath, splitTextIntoFilePathSegments } from '@/lib/linkify-file-paths';
@@ -54,10 +67,32 @@ import {
   normalizeTexMathDelimiters,
   remarkSingleDollarTextMath,
 } from '@/lib/markdown-single-dollar-math';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import { usePrLinkInterceptor } from './pr-link-context';
-import { parseSessionLinkHref, useSessionLinkNavigator } from './session-link-context';
-import { parseSessionLink, type SessionLink } from '@lody/shared/session-link';
+import {
+  parseAppActionLinkHref,
+  parseSessionLinkHref,
+  useAppActionLinkNavigator,
+  useSessionLinkNavigator,
+  useTodayLinkNavigator,
+} from './session-link-context';
+import {
+  buildAppActionLink,
+  parseSessionLink,
+  parseTodayLink,
+  type AppActionLink,
+  type SessionLink,
+  type TodayLink,
+} from '@lody/shared/session-link';
 import {
   SEARCH_HIGHLIGHT_ACTIVE_MARK_CLASS_NAME,
   SEARCH_HIGHLIGHT_MARK_CLASS_NAME,
@@ -67,6 +102,9 @@ import {
 import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
+import { GenuiSurface } from './genui/genui-surface';
+import { GENUI_CATALOG } from './genui/genui-catalog';
+import { remarkGenuiInline } from './genui/remark-genui-inline';
 import { MarkdownDiffBlock } from './markdown-diff-block';
 import { MarkdownMermaidBlock } from './markdown-mermaid-block';
 import {
@@ -88,6 +126,16 @@ import { resolveMarkdownImagePath } from '@/lib/session-file-open-target';
 import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { rehypeHeadingAnchors } from './markdown-heading-anchors';
 import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
+import { PrRemoteImage, PrRemoteImageContext } from './pr-remote-image';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
+import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
+import { MessageSelectionContext } from './message-selection';
+
+/** Tracks whether a Markdown image sits inside an interactive link (e.g. a badge). */
+const MarkdownInsideLinkContext = createContext(false);
 
 /**
  * Conversation surfaces provide this capability at their boundary. Rendering
@@ -95,7 +143,7 @@ import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
  * file-actions menu.
  */
 export const AgentFileLinkContextMenuItemsContext = createContext<
-  ((href: string) => readonly MarkdownAgentFileLinkMenuItem[]) | undefined
+  ((href: string, copyPath?: string) => readonly MarkdownAgentFileLinkMenuItem[]) | undefined
 >(undefined);
 
 type MarkdownCodeProps = ComponentPropsWithoutRef<'code'> & {
@@ -175,21 +223,22 @@ const markdownStyles = stylex.create({
     display: { default: 'block', ':is(li > p)': 'inline' },
     paddingInline: {
       default: conversation.railInset,
-      ':is(li > p, table *, [data-streamdown] *, [data-tool-detail-sheet] *)': 0,
+      ':is(li > p, blockquote *, table *, [data-streamdown] *, [data-tool-detail-sheet] *)': 0,
     },
   },
+  flushProse: { paddingInline: 0 },
   compactParagraph: { marginBottom: { default: space[1], ':last-child': 0 } },
   list: {
     marginBlock: { default: space[2], ':is(li > ul, li > ol)': space[1] },
-    paddingLeft: { default: 0, ':is(.contains-task-list)': space[3] },
-    listStyleType: { default: 'none', ':is(.contains-task-list)': 'disc' },
+    paddingLeft: 0,
+    listStyleType: 'none',
   },
   listItem: {
     position: 'relative',
     marginTop: { default: 0, ':not(:first-child)': conversation.listItemGap },
     marginBottom: 0,
     paddingBlock: 0,
-    paddingLeft: { default: space[6], ':is(.task-list-item)': 0 },
+    paddingLeft: space[6],
     '::before': {
       position: 'absolute',
       content: "''",
@@ -217,11 +266,21 @@ const markdownStyles = stylex.create({
   },
   compactListItem: { marginTop: { default: 0, ':not(:first-child)': `calc(${space[1]} / 2)` } },
   taskItem: { '::before': { content: 'none' } },
+  taskCheckbox: {
+    position: 'absolute',
+    left: conversation.railInset,
+    top: '0.5lh',
+    transform: 'translateY(-50%)',
+    margin: 0,
+  },
   quote: {
     marginTop: conversation.paragraphGap,
     marginBottom: { default: conversation.paragraphGap, ':last-child': 0 },
-    borderLeft: `2px solid ${colors.separator}`,
-    paddingLeft: space[3],
+    marginInline: { default: conversation.railInset, ':is(blockquote *)': 0 },
+    borderInlineStartWidth: 2,
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: colors.gray3,
+    paddingInlineStart: space[3],
     color: colors.secondaryLabel,
   },
   strong: { color: conversation.strong, fontWeight: 600 },
@@ -235,7 +294,7 @@ const markdownStyles = stylex.create({
     marginBottom: space[2],
     paddingInline: {
       default: conversation.railInset,
-      ':is(table *, [data-streamdown] *, [data-tool-detail-sheet] *)': 0,
+      ':is(blockquote *, table *, [data-streamdown] *, [data-tool-detail-sheet] *)': 0,
     },
     fontWeight: 600,
     color: conversation.strong,
@@ -278,12 +337,165 @@ const markdownStyles = stylex.create({
     fontFamily: 'var(--font-mono)',
     fontSize: 'var(--markdown-code-font-size)',
     lineHeight: 'var(--markdown-code-line-height)',
-    color: conversation.reading,
+    color: 'inherit',
+  },
+  /** The chip a session link wears inside prose. Its own colour lives in the
+   *  `markdown-reference-chip` rule, which is a descendant of the renderer. */
+  sessionChip: {
+    marginInline: '0.1em',
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'center',
+    gap: '0.35em',
+    borderRadius: themeRadius.md,
+    paddingInline: '0.4em',
+    verticalAlign: '-0.12em',
+    fontSize: '0.92em',
+    lineHeight: '1.55',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  sessionChipInteractive: { cursor: 'pointer' },
+  githubReference: {
+    marginInline: '0.1em',
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'baseline',
+    borderRadius: 'var(--radius-md)',
+    paddingInline: '0.4em',
+    verticalAlign: 'baseline',
+    fontSize: '1em',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: 'var(--default-transition-duration)',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  /** The file link inside prose: a button that reads as the link it stands for. */
+  agentFileLink: {
+    margin: 0,
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'baseline',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.sm,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    padding: 0,
+    verticalAlign: 'baseline',
+    fontFamily: 'inherit',
+    lineHeight: 'inherit',
+    textDecorationLine: {
+      default: 'none',
+      '@media (hover: hover)': { ':hover': 'underline' },
+    },
+    textUnderlineOffset: '2px',
+    // The Tailwind ring painted nothing and erased the app's own focus ring
+    // with it, so the link stays as blind as it was.
+    boxShadow: { default: 'none', ':focus-visible': 'none' },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  fileLinkInk: {
+    color: { default: 'hsl(200 72% 34%)', ':is(.dark, .dark *)': 'hsl(200 69% 70%)' },
+  },
+  fileLinkInTable: {
+    display: { default: 'inline-flex', ':is(th *, td *)': 'inline' },
+    textAlign: { default: null, ':is(th *, td *)': 'start' },
+  },
+  fileGlyphInTable: {
+    marginRight: { default: null, ':is(th *, td *)': 'calc(var(--spacing) * 1)' },
+    display: { default: null, ':is(th *, td *)': 'inline-block' },
+    verticalAlign: { default: null, ':is(th *, td *)': '-0.33em' },
+  },
+  fileTextInTable: {
+    overflow: { default: 'hidden', ':is(th *, td *)': 'visible' },
+    textOverflow: { default: 'ellipsis', ':is(th *, td *)': 'clip' },
+    whiteSpace: { default: 'nowrap', ':is(th *, td *)': 'inherit' },
+    lineBreak: { default: null, ':is(th *, td *)': 'anywhere' },
+  },
+  fileActionInTable: {
+    marginLeft: { default: null, ':is(th *, td *)': 'calc(var(--spacing) * 1)' },
+    display: { default: null, ':is(th *, td *)': 'inline-block' },
+    verticalAlign: { default: null, ':is(th *, td *)': '-0.1em' },
+  },
+  referenceLeading: { lineHeight: '1.55' },
+  emGlyph: {
+    width: '1.38em',
+    height: '1.38em',
+    flexShrink: 0,
+    alignSelf: 'center',
+  },
+  emActionGlyph: {
+    width: '0.85em',
+    height: '0.85em',
+    flexShrink: 0,
+    alignSelf: 'center',
+  },
+  emText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  emLinkGlyph: {
+    width: '0.95em',
+    height: '0.95em',
+    flexShrink: 0,
+    alignSelf: 'center',
+  },
+  menuGlyph: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+  },
+  image: {
+    marginBlock: themeSpace[2],
+    maxHeight: '32rem',
+    maxWidth: '100%',
+    borderRadius: themeRadius.md,
+    objectFit: 'contain',
+  },
+  imageTrigger: {
+    display: 'inline-block',
+    marginBlock: themeSpace[2],
+    maxWidth: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    verticalAlign: 'middle',
+    borderRadius: themeRadius.md,
+    cursor: 'zoom-in',
+  },
+  imageTriggerInSelection: { cursor: 'default' },
+  imageInsideTrigger: {
+    display: 'block',
+    marginBlock: 0,
+  },
+  imageFallback: {
+    marginBlock: themeSpace[2],
+    display: 'block',
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    color: themeColors.mutedForeground,
   },
 });
 
-const MarkdownListKindContext = createContext<'unordered' | 'ordered' | 'task'>('unordered');
+export interface MarkdownPartStyles {
+  fileLink?: stylex.StyleXStyles;
+  fileLinkText?: stylex.StyleXStyles;
+  referenceChip?: stylex.StyleXStyles;
+}
+
+const MarkdownListKindContext = createContext<'unordered' | 'ordered'>('unordered');
+const MarkdownTaskItemContext = createContext(false);
 const MarkdownCompactContext = createContext(false);
+
+function hasClassNameToken(className: string | undefined, token: string): boolean {
+  return className?.split(/\s+/).includes(token) ?? false;
+}
 
 function MarkdownListItem({
   node: _node,
@@ -292,40 +504,102 @@ function MarkdownListItem({
 }: ComponentPropsWithoutRef<'li'> & ExtraProps) {
   const kind = useContext(MarkdownListKindContext);
   const compact = useContext(MarkdownCompactContext);
+  const isTaskItem = hasClassNameToken(className, 'task-list-item');
   return (
-    <li
-      {...props}
-      {...withClassName(
-        stylex.props(
-          markdownStyles.listItem,
-          compact && markdownStyles.compactListItem,
-          kind === 'ordered' && markdownStyles.orderedItem,
-          kind === 'task' && markdownStyles.taskItem
-        ),
-        className
-      )}
-    />
+    <MarkdownTaskItemContext.Provider value={isTaskItem}>
+      <li
+        {...props}
+        {...withClassName(
+          stylex.props(
+            markdownStyles.listItem,
+            compact && markdownStyles.compactListItem,
+            !isTaskItem && kind === 'ordered' && markdownStyles.orderedItem,
+            isTaskItem && markdownStyles.taskItem
+          ),
+          className
+        )}
+      />
+    </MarkdownTaskItemContext.Provider>
   );
 }
 
-const MARKDOWN_BASE_CLASSNAME =
-  'markdown-renderer ' +
-  // Color marks a link; the underline appears on hover only (a standing one
-  // made dense CJK prose read as crowded).
-  '[&_a]:no-underline [&_a]:underline-offset-2 [&_a]:decoration-current/60 [&_a:hover]:underline ' +
-  '[&_.katex-display]:!my-5 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-1 ' +
-  '[&_[data-streamdown="mermaid-block"]]:!my-5 ' +
-  '[&_[data-streamdown="mermaid"]]:overflow-hidden ' +
-  '[&_table]:!my-0 [&_table]:border-collapse ' +
-  // Lines are foreground tints (the theme border melts into the canvas). No
-  // column or row is assumed to be a label: cells share one color and weight;
-  // only the header row, which Markdown always has, gets a faint band.
-  '[&_thead]:bg-muted/80 ' +
-  '[&_th]:border-b [&_th]:border-foreground/[0.14] [&_th]:bg-foreground/[0.035] [&_th]:px-2.5 [&_th]:py-1.5 [&_th]:text-left [&_th]:font-normal [&_th]:align-top ' +
-  '[&_td]:border-b [&_td]:border-foreground/[0.08] [&_td]:px-2.5 [&_td]:py-1.5 [&_td]:align-top ' +
-  '[&_:is(th,td)+:is(th,td)]:border-l [&_:is(th,td)+:is(th,td)]:border-l-foreground/[0.08] ' +
-  '[&_tbody_tr:last-child_td]:border-b-0 ' +
-  '[&_table_code]:!bg-foreground/[0.08] [&_table_code]:!ring-0 dark:[&_table_code]:!bg-foreground/[0.14]';
+function MarkdownInput({
+  node: _node,
+  className,
+  type,
+  ...props
+}: ComponentPropsWithoutRef<'input'> & ExtraProps) {
+  const isTaskItem = useContext(MarkdownTaskItemContext);
+  if (isTaskItem && type === 'checkbox') {
+    return (
+      <input
+        {...props}
+        type={type}
+        {...withClassName(stylex.props(markdownStyles.taskCheckbox), className)}
+      />
+    );
+  }
+  return <input {...props} type={type} className={className} />;
+}
+
+const markdownDescendants = stylex.create({
+  content: {
+    ':is(*) a': {
+      textDecorationLine: 'none',
+      textUnderlineOffset: '2px',
+      textDecorationColor: 'color-mix(in oklab, currentColor 60%, transparent)',
+    },
+    ':is(*) a:hover': { textDecorationLine: 'underline' },
+    ':is(*) .katex-display': {
+      marginBlock: 'calc(var(--spacing) * 5) !important',
+      overflowX: 'auto',
+      overflowY: 'hidden',
+      paddingBlock: 'calc(var(--spacing) * 1)',
+    },
+    ':is(*) [data-streamdown="mermaid-block"]': {
+      marginBlock: 'calc(var(--spacing) * 5) !important',
+    },
+    ':is(*) [data-streamdown="mermaid"]': { overflow: 'hidden' },
+    ':is(*) table': {
+      marginBlock: 'calc(var(--spacing) * 0) !important',
+      borderCollapse: 'collapse',
+    },
+    ':is(*) thead': { backgroundColor: 'color-mix(in oklab, hsl(var(--muted)) 80%, transparent)' },
+    ':is(*) th': {
+      borderBottomWidth: '1px',
+      borderBottomStyle: 'solid',
+      borderColor: 'color-mix(in oklab, hsl(var(--foreground)) 14%, transparent)',
+      backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 3.5%, transparent)',
+      paddingInline: 'calc(var(--spacing) * 2.5)',
+      paddingBlock: 'calc(var(--spacing) * 1.5)',
+      textAlign: 'left',
+      fontWeight: 'var(--font-weight-normal)',
+      verticalAlign: 'top',
+    },
+    ':is(*) td': {
+      borderBottomWidth: '1px',
+      borderBottomStyle: 'solid',
+      borderColor: 'color-mix(in oklab, hsl(var(--foreground)) 8%, transparent)',
+      paddingInline: 'calc(var(--spacing) * 2.5)',
+      paddingBlock: 'calc(var(--spacing) * 1.5)',
+      verticalAlign: 'top',
+    },
+    ':is(*) :is(th,td)+:is(th,td)': {
+      borderLeftWidth: '1px',
+      borderLeftStyle: 'solid',
+      borderLeftColor: 'color-mix(in oklab, hsl(var(--foreground)) 8%, transparent)',
+    },
+    ':is(*) tbody tr:last-child td': { borderBottomWidth: 0 },
+    ':is(*) table code': {
+      backgroundColor: {
+        default: 'color-mix(in oklab, hsl(var(--foreground)) 8%, transparent) !important',
+        ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+          'color-mix(in oklab, hsl(var(--foreground)) 14%, transparent) !important',
+      },
+      boxShadow: 'none !important',
+    },
+  },
+});
 
 type MarkdownFontSizeStyle = CSSProperties & {
   '--markdown-body-font-size': string;
@@ -378,8 +652,8 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
 
 /**
  * Renders an `<a>` for markdown output, with an escape hatch: if the href
- * matches the currently-active session's Pull Request URL, clicking the link
- * opens the in-app PR tab instead of navigating away. Falls back to the
+ * names a conversation in the current workspace or a GitHub pull request,
+ * clicking opens the in-app destination. Falls back to the
  * default new-tab external link when no interceptor matches.
  */
 function MarkdownExternalLink({
@@ -390,18 +664,33 @@ function MarkdownExternalLink({
   ...rest
 }: MarkdownExternalLinkProps) {
   const prHandler = usePrLinkInterceptor(href);
+  const navigateSession = useSessionLinkNavigator();
+  const readonly = useContext(SessionReadonlyContext);
+  const store = useStore();
   const handleClick = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>) => {
       onClick?.(event);
       if (event.defaultPrevented) return;
-      if (!prHandler) return;
       // Respect modifier-click / non-primary clicks — let the browser do its thing.
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       if (event.button !== 0) return;
+      const session = href && navigateSession && !readonly ? parseAppSessionUrl(href) : null;
+      const workspaceId = store.get(currentWorkspaceIdAtom);
+      if (
+        navigateSession &&
+        session &&
+        workspaceId &&
+        session.workspaceSlug === store.get(currentWorkspaceSlugAtom)
+      ) {
+        event.preventDefault();
+        navigateSession({ sessionId: session.sessionId as SessionId, workspaceId });
+        return;
+      }
+      if (readonly || !prHandler) return;
       event.preventDefault();
       prHandler();
     },
-    [onClick, prHandler]
+    [href, navigateSession, onClick, prHandler, readonly, store]
   );
   return (
     <a {...rest} href={href} target="_blank" rel={ensureLinkRel(rel)} onClick={handleClick}>
@@ -410,36 +699,44 @@ function MarkdownExternalLink({
   );
 }
 
-const SESSION_LINK_CHIP_CLASS_NAME =
-  'markdown-reference-chip mx-[0.1em] inline-flex max-w-full items-center gap-[0.35em] rounded-md px-[0.4em] align-[-0.12em] text-[0.92em] leading-[1.55] transition-colors';
+const SESSION_LINK_CHIP_CLASS_NAME = 'markdown-reference-chip';
 
 /**
  * A session resource link as a conversation chip, using in-app navigation
  * instead of sending the URI to the OS. Without navigation (read-only surfaces) the
  * chip still names the conversation but does nothing.
  */
-function MarkdownSessionLink({
-  target,
-  children,
-  inert,
+function MarkdownResourceChip({
+  icon: Icon,
+  title,
+  dataAttr,
+  xstyle,
+  onClick,
 }: {
-  target: SessionLink;
-  children: ReactNode;
-  inert: boolean;
+  icon: ComponentType<ComponentPropsWithoutRef<'svg'>>;
+  title: string;
+  dataAttr: Record<string, string>;
+  xstyle?: stylex.StyleXStyles;
+  onClick: (() => void) | null;
 }) {
-  const navigate = useSessionLinkNavigator();
-  const sessionId = target.sessionId;
-  // Composer mentions label the link `@Title`; the glyph already says "session".
-  const title = markdownLinkText(children).trim().replace(/^@/u, '') || sessionId;
   const body = (
     <>
-      <MessagesSquare className="h-[0.95em] w-[0.95em] shrink-0 self-center" aria-hidden="true" />
-      <span className="min-w-0 truncate">{title}</span>
+      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
+      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
     </>
   );
-  if (!navigate || inert) {
+  const inlineStyle = xstyle ? stylex.props(xstyle).style : undefined;
+  if (!onClick) {
     return (
-      <span data-session-link={sessionId} title={title} className={SESSION_LINK_CHIP_CLASS_NAME}>
+      <span
+        {...dataAttr}
+        style={inlineStyle}
+        title={title}
+        className={cn(
+          SESSION_LINK_CHIP_CLASS_NAME,
+          stylex.props(markdownStyles.sessionChip, xstyle).className
+        )}
+      >
         {body}
       </span>
     );
@@ -447,19 +744,102 @@ function MarkdownSessionLink({
   return (
     <button
       type="button"
-      data-session-link={sessionId}
+      {...dataAttr}
+      style={inlineStyle}
       title={title}
-      className={cn(SESSION_LINK_CHIP_CLASS_NAME, 'cursor-pointer')}
-      onClick={() =>
-        navigate({
-          ...target,
-          sessionId: sessionId as SessionId,
-          tabSessionId: target.tabSessionId as SessionId | undefined,
-        })
-      }
+      className={cn(
+        SESSION_LINK_CHIP_CLASS_NAME,
+        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
+          .className
+      )}
+      onClick={onClick}
     >
       {body}
     </button>
+  );
+}
+
+function MarkdownSessionLink({
+  target,
+  children,
+  inert,
+  xstyle,
+}: {
+  target: SessionLink;
+  xstyle?: stylex.StyleXStyles;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const navigate = useSessionLinkNavigator();
+  const sessionId = target.sessionId;
+  // Composer mentions label the link `@Title`; the glyph already says "session".
+  const title = markdownLinkText(children).trim().replace(/^@/u, '') || sessionId;
+  return (
+    <MarkdownResourceChip
+      icon={MessagesSquare}
+      title={title}
+      dataAttr={{ 'data-session-link': sessionId }}
+      xstyle={xstyle}
+      onClick={
+        !navigate || inert
+          ? null
+          : () =>
+              navigate({
+                ...target,
+                sessionId: sessionId as SessionId,
+                tabSessionId: target.tabSessionId as SessionId | undefined,
+              })
+      }
+    />
+  );
+}
+
+function MarkdownActionLink({
+  target,
+  children,
+  inert,
+}: {
+  target: AppActionLink;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const navigate = useAppActionLinkNavigator();
+  const canonicalHref = buildAppActionLink(target);
+  const title = markdownLinkText(children).trim() || canonicalHref;
+  return (
+    <MarkdownResourceChip
+      icon={target.kind === 'schedules' ? CalendarClock : SlidersHorizontal}
+      title={title}
+      dataAttr={{ 'data-action-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
+  );
+}
+
+function MarkdownTodayLink({
+  target,
+  children,
+  inert,
+}: {
+  target: TodayLink;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const navigate = useTodayLinkNavigator();
+  const canonicalHref = buildTodayLink(
+    target.workspaceId,
+    target.userId,
+    target.date,
+    target.focus
+  );
+  const title = markdownLinkText(children).trim() || target.date;
+  return (
+    <MarkdownResourceChip
+      icon={NotebookPen}
+      title={title}
+      dataAttr={{ 'data-today-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
   );
 }
 
@@ -828,7 +1208,10 @@ const remarkLinkifyFilePaths = () => {
 
       if (child.type === 'inlineCode' && typeof child.value === 'string') {
         const path = matchWholeFilePath(child.value);
-        return path ? { nodes: [createTextLinkNode(path, path)] } : undefined;
+        if (!path) return undefined;
+        const link = createTextLinkNode(path, path);
+        link.data = { hProperties: { 'data-file-path-inline-code': child.value } };
+        return { nodes: [link] };
       }
 
       return undefined;
@@ -877,6 +1260,7 @@ const MARKDOWN_REMARK_PLUGINS = [
   remarkLinkifyFilePaths,
   remarkMarkUnclosedFences,
   [remarkMath, { singleDollarTextMath: false }],
+  remarkGenuiInline,
 ] satisfies StreamdownProps['remarkPlugins'];
 const INLINE_MATH_REMARK_PLUGINS = [
   ...MARKDOWN_REMARK_PLUGINS,
@@ -910,9 +1294,8 @@ const STREAMING_HANDOFF_DELAY_MS = 1000;
 // left to the Markdown parser.
 const STREAMING_REMEND_OPTIONS = { htmlTags: false };
 
-// The engine is loaded only for a turn that is streaming. Its bundle carries
-// lookbehind regex literals, a parse error in Safari < 16.4, so a failed load
-// falls back to rendering the stream statically instead of breaking the turn.
+// Lookbehind regex literals in the streaming engine fail to parse in Safari < 16.4.
+// Keep the static renderer available if that chunk cannot load.
 const StreamingMarkdown = lazy<ComponentType<StreamdownProps>>(() =>
   import('@lobehub/streamdown').then(
     ({ Streamdown }) => ({ default: Streamdown }),
@@ -941,7 +1324,10 @@ const StreamingMarkdown = lazy<ComponentType<StreamdownProps>>(() =>
 const MERMAID_FENCE_PATTERN = /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/mu;
 
 const markdownUrlTransform: UrlTransform = (value) =>
-  isMarkdownAgentFileHref(value) || parseSessionLinkHref(value)
+  isMarkdownAgentFileHref(value) ||
+  parseSessionLinkHref(value) ||
+  parseTodayLink(value) !== null ||
+  parseAppActionLinkHref(value) !== null
     ? value
     : defaultUrlTransform(value);
 
@@ -971,30 +1357,55 @@ function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & Extra
     return <MarkdownMermaidBlock code={block.code} />;
   }
   if (block.language === 'diff') return <MarkdownDiffBlock {...block} />;
+  if (block.language === 'genui') {
+    const offset = node?.position?.start.offset;
+    return (
+      <GenuiSurface
+        code={block.code}
+        streaming={block.isIncomplete}
+        surfaceId={offset === undefined ? undefined : `genui@${offset}`}
+        fallback={<MarkdownFencedCodeBlock {...block} />}
+      />
+    );
+  }
   return <MarkdownFencedCodeBlock {...block} />;
 }
 
 const AgentFileLink = ({
   href,
+  copyPath = getMarkdownAgentFileCopyPath(href),
   children,
   onFilePathClick,
   copyAgentFileLabel,
   openAgentFileLabel,
   getContextMenuItems,
   fileCard = false,
+  partStyles,
 }: {
+  partStyles?: MarkdownPartStyles;
   href: string;
+  copyPath?: string;
   fileCard?: boolean;
   children: ReactNode;
   onFilePathClick?: (href: string) => void;
   copyAgentFileLabel: string;
   openAgentFileLabel: string;
-  getContextMenuItems?: (href: string) => readonly MarkdownAgentFileLinkMenuItem[];
+  getContextMenuItems?: (
+    href: string,
+    copyPath?: string
+  ) => readonly MarkdownAgentFileLinkMenuItem[];
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const [didCopy, setDidCopy] = useState(false);
+  useEffect(() => {
+    if (!didCopy) return undefined;
+    const timeout = window.setTimeout(() => setDidCopy(false), 1200);
+    return () => window.clearTimeout(timeout);
+  }, [didCopy]);
   const hasOpenAction = Boolean(onFilePathClick);
   const iconPath = parseMarkdownAgentFileHref(href)?.filePath ?? href;
-  const contextMenuItems = getContextMenuItems?.(href) ?? [];
+  const contextMenuItems = getContextMenuItems?.(href, copyPath) ?? [];
+  const { t } = useTranslation();
 
   const handleClick = useCallback(async () => {
     if (onFilePathClick) {
@@ -1002,12 +1413,12 @@ const AgentFileLink = ({
       return;
     }
 
-    const ok = await writeTextToClipboard(fileCard ? decodeURIComponent(href) : href);
+    const ok = await writeTextToClipboard(copyPath);
     if (!ok) return;
 
     setDidCopy(true);
-    window.setTimeout(() => setDidCopy(false), 1200);
-  }, [fileCard, href, onFilePathClick]);
+    toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
+  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1028,32 +1439,33 @@ const AgentFileLink = ({
       }}
       title={href}
       aria-label={`${hasOpenAction ? openAgentFileLabel : copyAgentFileLabel}: ${href}`}
-      className={cn(
-        'm-0 inline-flex max-w-full items-baseline gap-1 rounded-sm border-0 bg-transparent p-0 align-baseline font-[inherit] leading-[inherit] text-markdown-link no-underline shadow-none transition-colors',
-        'hover:underline underline-offset-2 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
-        // In a table cell the chip flows as inline text so the cell decides
-        // whether the path wraps (see `markdown-table.tsx`); a truncated path
-        // there would dictate the column's minimum width.
-        '[:is(th,td)_&]:inline [:is(th,td)_&]:text-start'
+      {...stylex.props(
+        markdownStyles.agentFileLink,
+        markdownStyles.fileLinkInk,
+        markdownStyles.fileLinkInTable,
+        partStyles?.fileLink
       )}
     >
       <MonochromeFileIcon
         filePath={iconPath}
-        className="h-[1.38em] w-[1.38em] shrink-0 self-center [:is(th,td)_&]:mr-1 [:is(th,td)_&]:inline-block [:is(th,td)_&]:align-[-0.33em]"
+        {...stylex.props(markdownStyles.emGlyph, markdownStyles.fileGlyphInTable)}
       />
       <span
-        className={cn(
-          'min-w-0 truncate',
-          '[:is(th,td)_&]:overflow-visible [:is(th,td)_&]:text-clip [:is(th,td)_&]:[white-space:inherit] [:is(th,td)_&]:[line-break:anywhere]'
+        {...stylex.props(
+          markdownStyles.emText,
+          markdownStyles.fileTextInTable,
+          partStyles?.fileLinkText
         )}
       >
         {children}
       </span>
       {!hasOpenAction ? (
         didCopy ? (
-          <Check className="h-[0.85em] w-[0.85em] shrink-0 self-center [:is(th,td)_&]:ml-1 [:is(th,td)_&]:inline-block [:is(th,td)_&]:align-[-0.1em]" />
+          <Check
+            {...stylex.props(markdownStyles.emActionGlyph, markdownStyles.fileActionInTable)}
+          />
         ) : (
-          <Copy className="h-[0.85em] w-[0.85em] shrink-0 self-center [:is(th,td)_&]:ml-1 [:is(th,td)_&]:inline-block [:is(th,td)_&]:align-[-0.1em]" />
+          <Copy {...stylex.props(markdownStyles.emActionGlyph, markdownStyles.fileActionInTable)} />
         )
       ) : null}
     </button>
@@ -1064,22 +1476,24 @@ const AgentFileLink = ({
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger>{link}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-[190px]">
+      <ContextMenu.Content minWidth={190}>
         {contextMenuItems.map((item) => {
           const ItemIcon = item.icon;
           if (item.kind === 'submenu') {
             return (
               <ContextMenu.Submenu key={item.id}>
-                <ContextMenu.SubmenuTrigger icon={<ItemIcon className="h-3.5 w-3.5" />}>
+                <ContextMenu.SubmenuTrigger
+                  icon={<ItemIcon {...stylex.props(markdownStyles.menuGlyph)} />}
+                >
                   {item.label}
                 </ContextMenu.SubmenuTrigger>
-                <ContextMenu.SubmenuContent className="min-w-[190px]">
+                <ContextMenu.SubmenuContent minWidth={190}>
                   {item.items.map((child) => {
                     const ChildIcon = child.icon;
                     return (
                       <ContextMenu.Item
                         key={child.id}
-                        icon={<ChildIcon className="h-3.5 w-3.5" />}
+                        icon={<ChildIcon {...stylex.props(markdownStyles.menuGlyph)} />}
                         onClick={child.run}
                       >
                         {child.label}
@@ -1093,7 +1507,7 @@ const AgentFileLink = ({
           return (
             <ContextMenu.Item
               key={item.id}
-              icon={<ItemIcon className="h-3.5 w-3.5" />}
+              icon={<ItemIcon {...stylex.props(markdownStyles.menuGlyph)} />}
               onClick={item.run}
             >
               {item.label}
@@ -1136,6 +1550,42 @@ function MarkdownFileImageLink({
   return <MarkdownFileImage src={href} alt={text && text !== href ? text : undefined} />;
 }
 
+/** Keep candidate provenance in the AST, and decide presentation against live index state. */
+function AgentFileLinkCandidate({
+  href,
+  children,
+  fileCard,
+  inlineCode,
+  sourcePath,
+  ...props
+}: {
+  href: string;
+  children: ReactNode;
+  fileCard: boolean;
+  inlineCode?: string;
+  sourcePath?: string;
+} & Omit<ComponentPropsWithoutRef<typeof AgentFileLink>, 'fileCard' | 'href' | 'children'>) {
+  const { matched: liveMatched, valid } = useAgentFileLinkMatch(href);
+  const matched = useSelectionStableValue(liveMatched);
+  if (!matched) {
+    if (inlineCode !== undefined)
+      return <code {...stylex.props(markdownStyles.inlineCode)}>{inlineCode}</code>;
+    return <>{fileCard ? (sourcePath ?? href) : children}</>;
+  }
+  const link = (
+    <AgentFileLink
+      {...props}
+      onFilePathClick={valid ? props.onFilePathClick : undefined}
+      href={href}
+      copyPath={sourcePath ?? getMarkdownAgentFileCopyPath(href)}
+      fileCard={fileCard}
+    >
+      <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
+    </AgentFileLink>
+  );
+  return fileCard ? link : <MarkdownFileImageLink href={href} label={children} fallback={link} />;
+}
+
 function isWorkspaceResourceHref(href: string): boolean {
   try {
     return (
@@ -1155,20 +1605,31 @@ const createMarkdownComponents = ({
   readonly,
   headingAnchors,
   compact,
+  flush,
+  partStyles,
 }: {
+  partStyles?: MarkdownPartStyles;
   copyAgentFileLabel: string;
   openAgentFileLabel: string;
   onAgentFileLinkClick?: (href: string) => void;
-  getAgentFileLinkContextMenuItems?: (href: string) => readonly MarkdownAgentFileLinkMenuItem[];
+  getAgentFileLinkContextMenuItems?: (
+    href: string,
+    copyPath?: string
+  ) => readonly MarkdownAgentFileLinkMenuItem[];
   readonly: boolean;
   headingAnchors: boolean;
   compact: boolean;
+  flush: boolean;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
     <p
       {...props}
       {...withClassName(
-        stylex.props(markdownStyles.paragraph, compact && markdownStyles.compactParagraph),
+        stylex.props(
+          markdownStyles.paragraph,
+          compact && markdownStyles.compactParagraph,
+          flush && markdownStyles.flushProse
+        ),
         className
       )}
     >
@@ -1176,18 +1637,21 @@ const createMarkdownComponents = ({
     </p>
   ),
   ul: ({ node: _node, className, ...props }) => (
-    <MarkdownListKindContext.Provider
-      value={className?.split(' ').includes('contains-task-list') ? 'task' : 'unordered'}
-    >
-      <ul {...props} {...withClassName(stylex.props(markdownStyles.list), className)} />
+    <MarkdownListKindContext.Provider value="unordered">
+      <MarkdownTaskItemContext.Provider value={false}>
+        <ul {...props} {...withClassName(stylex.props(markdownStyles.list), className)} />
+      </MarkdownTaskItemContext.Provider>
     </MarkdownListKindContext.Provider>
   ),
   ol: ({ node: _node, className, ...props }) => (
     <MarkdownListKindContext.Provider value="ordered">
-      <ol {...props} {...withClassName(stylex.props(markdownStyles.list), className)} />
+      <MarkdownTaskItemContext.Provider value={false}>
+        <ol {...props} {...withClassName(stylex.props(markdownStyles.list), className)} />
+      </MarkdownTaskItemContext.Provider>
     </MarkdownListKindContext.Provider>
   ),
   li: MarkdownListItem,
+  input: MarkdownInput,
   blockquote: ({ node: _node, className, ...props }) => (
     <blockquote {...props} {...withClassName(stylex.props(markdownStyles.quote), className)} />
   ),
@@ -1204,7 +1668,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.heading,
           markdownStyles.h1,
-          compact && markdownStyles.compactHeading
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
         ),
         className
       )}
@@ -1217,7 +1682,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.heading,
           markdownStyles.h2,
-          compact && markdownStyles.compactHeading
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
         ),
         className
       )}
@@ -1227,7 +1693,11 @@ const createMarkdownComponents = ({
     <h3
       {...props}
       {...withClassName(
-        stylex.props(markdownStyles.heading, compact && markdownStyles.compactHeading),
+        stylex.props(
+          markdownStyles.heading,
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
+        ),
         className
       )}
     />
@@ -1239,7 +1709,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.heading,
           markdownStyles.h4,
-          compact && markdownStyles.compactHeading
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
         ),
         className
       )}
@@ -1252,7 +1723,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.heading,
           markdownStyles.smallHeading,
-          compact && markdownStyles.compactHeading
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
         ),
         className
       )}
@@ -1266,7 +1738,8 @@ const createMarkdownComponents = ({
           markdownStyles.heading,
           markdownStyles.smallHeading,
           markdownStyles.muted,
-          compact && markdownStyles.compactHeading
+          compact && markdownStyles.compactHeading,
+          flush && markdownStyles.flushProse
         ),
         className
       )}
@@ -1282,22 +1755,43 @@ const createMarkdownComponents = ({
     );
   },
   table: (props) => <MarkdownTable {...props} />,
-  a: (props: MarkdownLinkProps) => {
+  a: function MarkdownLink(props: MarkdownLinkProps) {
+    const fileIndex = useContext(AgentFileLinkIndexContext);
     const { children, href, node: _node, rel, ...rest } = props;
     if (!href) return <span>{children}</span>;
     if (headingAnchors && href.startsWith('#')) {
       return (
         <a {...rest} href={href}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </a>
       );
     }
     const linkedSession = parseSessionLink(href);
     if (linkedSession) {
       return (
-        <MarkdownSessionLink target={linkedSession} inert={readonly}>
-          {children}
+        <MarkdownSessionLink
+          target={linkedSession}
+          inert={readonly}
+          xstyle={partStyles?.referenceChip}
+        >
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownSessionLink>
+      );
+    }
+    const linkedToday = parseTodayLink(href);
+    if (linkedToday) {
+      return (
+        <MarkdownTodayLink target={linkedToday} inert={readonly}>
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
+        </MarkdownTodayLink>
+      );
+    }
+    const linkedAction = parseAppActionLinkHref(href);
+    if (linkedAction) {
+      return (
+        <MarkdownActionLink target={linkedAction} inert={readonly}>
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
+        </MarkdownActionLink>
       );
     }
     // Workspace resource links are display-only in a publication, not a second
@@ -1306,24 +1800,27 @@ const createMarkdownComponents = ({
       return <span>{children}</span>;
     }
 
-    if (isMarkdownAgentFileHref(href)) {
+    if (
+      (fileIndex !== null && !href.startsWith('//') && isAbsoluteFilePath(href)) ||
+      isMarkdownAgentFileHref(href)
+    ) {
       const fileCard = _node?.properties?.['data-codex-file-citation'] === true;
-      const link = (
-        <AgentFileLink
+      const inlineCode = _node?.properties?.['data-file-path-inline-code'];
+      const sourcePath = _node?.properties?.['data-file-path-source'];
+      return (
+        <AgentFileLinkCandidate
           href={href}
           fileCard={fileCard}
+          partStyles={partStyles}
+          inlineCode={typeof inlineCode === 'string' ? inlineCode : undefined}
+          sourcePath={typeof sourcePath === 'string' ? sourcePath : undefined}
           onFilePathClick={onAgentFileLinkClick}
           copyAgentFileLabel={copyAgentFileLabel}
           openAgentFileLabel={openAgentFileLabel}
           getContextMenuItems={getAgentFileLinkContextMenuItems}
         >
           {children}
-        </AgentFileLink>
-      );
-      return fileCard ? (
-        link
-      ) : (
-        <MarkdownFileImageLink href={href} label={children} fallback={link} />
+        </AgentFileLinkCandidate>
       );
     }
 
@@ -1336,9 +1833,15 @@ const createMarkdownComponents = ({
           href={href}
           rel={rel}
           {...rest}
+          style={{ ...stylex.props(partStyles?.referenceChip).style, ...rest.style }}
           className={cn(
             rest.className,
-            'markdown-reference-chip mx-[0.1em] inline-flex max-w-full items-baseline rounded-md px-[0.4em] align-baseline text-[1em] leading-[1.55] transition-colors'
+            'markdown-reference-chip',
+            stylex.props(
+              markdownStyles.githubReference,
+              markdownStyles.referenceLeading,
+              partStyles?.referenceChip
+            ).className
           )}
         >
           <GitHubReferenceChip reference={githubReference} />
@@ -1348,7 +1851,7 @@ const createMarkdownComponents = ({
 
     return (
       <MarkdownExternalLink href={href} rel={rel} {...rest}>
-        {children}
+        <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
       </MarkdownExternalLink>
     );
   },
@@ -1357,11 +1860,31 @@ const createMarkdownComponents = ({
   // <source> is suppressed since it's only meaningful inside a real browser <picture>.
   source: () => null,
   picture: (props: MarkdownPictureProps) => <>{props.children}</>,
+  ...({
+    'genui-inline': ({ node: hastNode }: { node?: { properties?: Record<string, unknown> } }) => {
+      const tag = hastNode?.properties?.['dataGenuiTag'];
+      const raw = hastNode?.properties?.['dataGenuiProps'];
+      const renderer = typeof tag === 'string' ? GENUI_CATALOG[tag] : undefined;
+      let props: Record<string, unknown> | undefined;
+      try {
+        const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+        if (typeof parsed === 'object' && parsed !== null) {
+          props = parsed as Record<string, unknown>;
+        }
+      } catch {
+        props = undefined;
+      }
+      if (!renderer || !props) return null;
+      return <>{renderer(props)}</>;
+    },
+  } as Components),
 });
 
 function ConversationMarkdownImage(props: MarkdownImageProps) {
   const readonly = useContext(SessionReadonlyContext);
   const resources = useContext(MarkdownFileResourcesContext);
+  const prRemoteImage = useContext(PrRemoteImageContext);
+  const insideLink = useContext(MarkdownInsideLinkContext);
   // No workspace URI fetch is mounted for an anonymous publication.
   // Typed share images are handled separately through the manifest attachment reader.
   if (readonly) {
@@ -1369,16 +1892,17 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
       typeof props.src === 'string' &&
       /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/.test(props.src);
     return inline ? (
-      <img
+      <SizedMarkdownImage
         src={props.src}
         alt={props.alt ?? ''}
-        className="my-2 max-h-[32rem] max-w-full rounded-md object-contain"
+        insideLink={insideLink}
+        allowExport={false}
       />
     ) : (
       <span
         role="img"
         aria-label={props.alt || 'Image'}
-        className="my-2 block text-sm text-muted-foreground"
+        {...stylex.props(markdownStyles.imageFallback)}
       >
         {props.alt || 'Image'}
       </span>
@@ -1389,9 +1913,19 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
     typeof props.src === 'string' &&
     resolveMarkdownImagePath(resources.documentPath, props.src) !== null
   ) {
-    return <MarkdownFileImage src={props.src} alt={props.alt} />;
+    return <MarkdownFileImage src={props.src} alt={props.alt} insideLink={insideLink} />;
   }
-  return <SizedMarkdownImage {...props} />;
+  if (prRemoteImage && typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true) {
+    const src = typeof props.src === 'string' ? props.src : '';
+    const httpsSrc = src.startsWith('//') ? `https:${src}` : src;
+    if (/^https:\/\//i.test(httpsSrc)) {
+      // A recycled row must not carry one-image consent to a different URL.
+      return <PrRemoteImage key={httpsSrc} src={httpsSrc} alt={props.alt} />;
+    }
+    // A local/inline image cannot smuggle an external request through srcset.
+    return <SizedMarkdownImage {...props} srcSet={undefined} insideLink={insideLink} />;
+  }
+  return <SizedMarkdownImage {...props} insideLink={insideLink} />;
 }
 
 type ImageOutcome = { width: number; height: number } | 'failed';
@@ -1415,24 +1949,56 @@ function rememberImageOutcome(src: string, outcome: ImageOutcome): void {
   }
 }
 
-function SizedMarkdownImage(props: MarkdownImageProps) {
-  const { node: _node, src, alt, onLoad, onError, ...rest } = props;
-  const key = typeof src === 'string' ? src : undefined;
+function SizedMarkdownImage(
+  props: MarkdownImageProps & {
+    readonly insideLink?: boolean;
+    readonly allowExport?: boolean;
+  }
+) {
+  const {
+    node: _node,
+    src,
+    alt,
+    onLoad,
+    onError,
+    insideLink = false,
+    allowExport = true,
+    ...rest
+  } = props;
+  const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const key = typeof src === 'string' && src.length > 0 ? src : undefined;
   const [outcome, setOutcome] = useState(() =>
     key === undefined ? undefined : imageOutcomes.get(key)
   );
+  const [viewerOpen, setViewerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewerOpen(false);
+    setOutcome(key === undefined ? undefined : imageOutcomes.get(key));
+  }, [key]);
+
+  const fileName = useMemo(() => resolveImageFileNameFromSrc(key), [key]);
+  const viewerImages = useMemo(() => (key ? [{ key, src: key, fileName }] : []), [key, fileName]);
+  const handleCloseViewer = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src: key,
+    fileName,
+    allowExport,
+    disabled: !key || outcome === 'failed' || inMessageSelection,
+  });
+
   if (outcome === 'failed') {
     return (
-      <span
-        role="img"
-        aria-label={alt || 'Image'}
-        className="my-2 block text-sm text-muted-foreground"
-      >
+      <span role="img" aria-label={alt || 'Image'} {...stylex.props(markdownStyles.imageFallback)}>
         {alt || 'Image'}
       </span>
     );
   }
-  return (
+
+  const canZoom = !insideLink && key !== undefined;
+  const imageElement = (
     <img
       {...rest}
       src={src}
@@ -1440,7 +2006,10 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
       // With `height: auto`, these reserve the image's aspect ratio before it loads.
       width={outcome?.width ?? rest.width}
       height={outcome?.height ?? rest.height}
-      className={cn('my-2 max-h-[32rem] max-w-full rounded-md object-contain', rest.className)}
+      className={cn(
+        stylex.props(markdownStyles.image, canZoom && markdownStyles.imageInsideTrigger).className,
+        rest.className
+      )}
       onLoad={(event) => {
         const image = event.currentTarget;
         if (key !== undefined && image.naturalWidth > 0) {
@@ -1455,7 +2024,43 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
         }
         onError?.(event);
       }}
+      onContextMenu={canZoom ? undefined : handleContextMenu}
     />
+  );
+
+  if (!canZoom) {
+    return imageElement;
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+        {...stylex.props(
+          markdownStyles.imageTrigger,
+          inMessageSelection && markdownStyles.imageTriggerInSelection
+        )}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
+      >
+        {imageElement}
+      </button>
+      <ZoomableImageViewer
+        open={viewerOpen}
+        onClose={handleCloseViewer}
+        images={viewerImages}
+        index={0}
+        portalAnchorRef={triggerRef}
+        allowExport={allowExport}
+      />
+    </>
   );
 }
 
@@ -1487,7 +2092,12 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   searchBlockId,
   headingAnchors = false,
   compact = false,
+  flush = false,
+  partStyles,
+  muted = false,
+  allowImages = true,
 }: {
+  partStyles?: MarkdownPartStyles;
   text: string;
   size?: MarkdownRendererSize;
   className?: string;
@@ -1501,6 +2111,12 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   headingAnchors?: boolean;
   /** Tool prose shares the control role without scaling nested code a second time. */
   compact?: boolean;
+  /** Align comment prose with its own text edge rather than the conversation rail. */
+  flush?: boolean;
+  /** Use secondary text color without changing prose typography. */
+  muted?: boolean;
+  /** Keep images as alt text on surfaces that do not load message attachments. */
+  allowImages?: boolean;
 }) {
   ({ text, size, allowHtml, isStreaming, searchBlockId } = useSelectionStableValue({
     text,
@@ -1549,27 +2165,33 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     canvasLabel,
   });
 
-  const currentComponents = useMemo(
-    () =>
-      createMarkdownComponents({
-        copyAgentFileLabel,
-        openAgentFileLabel,
-        onAgentFileLinkClick,
-        getAgentFileLinkContextMenuItems,
-        readonly: readonly !== null,
-        headingAnchors,
-        compact,
-      }),
-    [
+  const currentComponents = useMemo(() => {
+    const components = createMarkdownComponents({
       copyAgentFileLabel,
-      getAgentFileLinkContextMenuItems,
-      onAgentFileLinkClick,
       openAgentFileLabel,
-      readonly,
+      onAgentFileLinkClick,
+      getAgentFileLinkContextMenuItems,
+      readonly: readonly !== null,
       headingAnchors,
       compact,
-    ]
-  );
+      flush,
+      partStyles,
+    });
+    return allowImages
+      ? components
+      : { ...components, img: ({ alt }: MarkdownImageProps) => <span>{alt}</span> };
+  }, [
+    allowImages,
+    copyAgentFileLabel,
+    getAgentFileLinkContextMenuItems,
+    onAgentFileLinkClick,
+    openAgentFileLabel,
+    readonly,
+    headingAnchors,
+    compact,
+    flush,
+    partStyles,
+  ]);
 
   const components = useSelectionStableValue(currentComponents);
   const remarkPlugins = inlineMathEnabled ? INLINE_MATH_REMARK_PLUGINS : MARKDOWN_REMARK_PLUGINS;
@@ -1759,9 +2381,14 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       <div
         ref={containerRef}
         data-search-block-id={searchBlockId}
+        data-text-selectable
         {...withClassName(
-          stylex.props(markdownStyles.root, compact && markdownStyles.muted),
-          cn(MARKDOWN_BASE_CLASSNAME, className)
+          stylex.props(
+            markdownStyles.root,
+            markdownDescendants.content,
+            (compact || muted) && markdownStyles.muted
+          ),
+          cn('markdown-renderer', className)
         )}
         style={markdownFontSizeStyle(normalizedSize, compact)}
         onClick={handleContainerClick}

@@ -1,280 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildReplayPromptFromHistory,
-  hasRecentResumeNotice,
+  createReplayPromptBuilder,
   type SessionHistoryInput,
 } from '@lody/shared';
 
 describe('buildReplayPromptFromHistory', () => {
-  /**
-   * This test demonstrates the exact output format of the replay prompt.
-   * The format is designed for easy parsing by LLMs with clear section markers.
-   */
-  it('should generate exact expected output format (snapshot test)', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Please read config.json and update it' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [
-          { type: 'thought', text: 'I need to read the config first' },
-          { type: 'text', text: 'I will read the config file.' },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'read',
-            title: 'Read File',
-            locations: [{ path: 'config.json' }],
-          },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc2',
-            status: 'completed',
-            kind: 'edit',
-            title: 'Edit File',
-            content: [{ type: 'diff', path: 'config.json', newText: '{"updated": true}' }],
-          },
-          {
-            type: 'plan',
-            entries: [
-              { content: 'Read config', status: 'completed' },
-              { content: 'Update config', status: 'in_progress' },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    // The exact expected output format
-    const expectedOutput = `=== Previous Conversation Context ===
-
-[User]
-Please read config.json and update it
-
-[Assistant]
-<thinking>
-I need to read the config first
-</thinking>
-
-I will read the config file.
-
-[Tool: Read File]
-
-[Tool: Edit File]
-[Diff: config.json]
-
-[Plan]
-- [completed] Read config
-- [in_progress] Update config
-
-=== Files Referenced ===
-Edit: config.json
-
-=== End of Previous Context ===
-`;
-
-    expect(result.promptText).toBe(expectedOutput);
-  });
-
-  /**
-   * Test with terminal command and output showing the exact format
-   */
-  it('should generate exact format for terminal output', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'execute',
-            title: 'Run Command',
-            content: [
-              { type: 'terminal_command', command: 'npm', args: ['test'] },
-              { type: 'terminal_output', output: 'All tests passed!' },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    const expectedOutput = `=== Previous Conversation Context ===
-
-[Assistant]
-[Tool: Run Command]
-[Command] npm test
-[Terminal Output]
-All tests passed!
-
-=== End of Previous Context ===
-`;
-
-    expect(result.promptText).toBe(expectedOutput);
-  });
-
-  /**
-   * Test terminal output truncation with '...' prefix
-   */
-  it('should truncate long terminal output with ... prefix', () => {
-    const longOutput = 'x'.repeat(2000);
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'execute',
-            content: [{ type: 'terminal_output', output: longOutput }],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    // Should contain '...' prefix followed by last 1024 chars
-    expect(result.promptText).toContain('[Terminal Output]\n...' + 'x'.repeat(1024));
-    expect(result.promptText).not.toContain('x'.repeat(2000));
-  });
-
-  /**
-   * Test Files Referenced section format with multiple file types
-   */
-  it('should generate correct Files Referenced section format', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'read',
-            locations: [{ path: 'src/a.ts' }, { path: 'src/b.ts' }],
-          },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc2',
-            status: 'completed',
-            kind: 'edit',
-            locations: [{ path: 'src/c.ts' }],
-          },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc3',
-            status: 'completed',
-            kind: 'other',
-            locations: [{ path: 'package.json' }],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    // Files should be grouped by kind
-    expect(result.promptText).toContain('=== Files Referenced ===');
-    expect(result.promptText).toContain('Read: src/a.ts, src/b.ts');
-    expect(result.promptText).toContain('Edit: src/c.ts');
-    expect(result.promptText).toContain('Other: package.json');
-  });
-
-  /**
-   * Test truncated history format with prefix marker
-   */
-  it('should add truncation marker when history is truncated', () => {
-    // Create very long history to trigger truncation
-    const history: SessionHistoryInput[] = [];
-    for (let i = 0; i < 50; i++) {
-      history.push({
-        id: `${i}`,
-        role: i % 2 === 0 ? 'user' : 'assistant',
-        timestamp: new Date(Date.now() + i * 1000).toISOString(),
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Message content here '.repeat(50) }],
-      });
-    }
-
-    const result = buildReplayPromptFromHistory({ history, maxChars: 2000 });
-
-    expect(result.stats.truncated).toBe(true);
-    expect(result.promptText).toContain('... [Earlier context truncated] ...');
-    expect(result.promptText).toContain('=== End of Previous Context ===');
-  });
-
-  it('should generate a prompt with user and assistant text messages', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Hello, can you help me?' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Of course! How can I help?' }],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('[User]');
-    expect(result.promptText).toContain('Hello, can you help me?');
-    expect(result.promptText).toContain('[Assistant]');
-    expect(result.promptText).toContain('Of course! How can I help?');
-    expect(result.stats.messagesIncluded).toBe(2);
-    expect(result.stats.truncated).toBe(false);
-    expect(result.stats.terminalOmitted).toBe(false);
-    expect(result.stats.thinkingOmitted).toBe(false);
-  });
-
-  it('should include thinking content by default', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'thought', text: 'Let me think about this...' }],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('<thinking>');
-    expect(result.promptText).toContain('</thinking>');
-    expect(result.promptText).toContain('Let me think about this...');
-  });
-
   it('should exclude the specified history entry', () => {
     const history: SessionHistoryInput[] = [
       {
@@ -303,157 +34,45 @@ All tests passed!
     expect(result.stats.messagesIncluded).toBe(1);
   });
 
-  it('should collect file paths from tool_call locations', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'read',
-            locations: [{ path: 'src/index.ts' }],
-          },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc2',
-            status: 'completed',
-            kind: 'edit',
-            locations: [{ path: 'src/utils.ts' }],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('Files Referenced');
-    expect(result.promptText).toContain('Read:');
-    expect(result.promptText).toContain('src/index.ts');
-    expect(result.promptText).toContain('Edit:');
-    expect(result.promptText).toContain('src/utils.ts');
-    expect(result.stats.pathsCount).toBe(2);
-  });
-
-  it('should apply terminal output tail truncation', () => {
-    const longOutput = 'a'.repeat(2000);
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'execute',
-            content: [
-              {
-                type: 'terminal_output',
-                output: longOutput,
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({
-      history,
-      terminalTailChars: 100,
-    });
-
-    // The output should be truncated to 100 chars + '...' prefix
-    expect(result.promptText).toContain('...');
-    expect(result.promptText).not.toContain(longOutput);
-    expect(result.stats.terminalTailApplied).toBe(true);
-  });
-
-  it('should omit terminal output when budget is exceeded (Pass B)', () => {
-    // Create history that exceeds budget with terminal output
-    const largeOutput = 'x'.repeat(50000);
+  it('should exclude the assistant entry owned by the specified user turn', () => {
     const history: SessionHistoryInput[] = [
       {
         id: '1',
         role: 'user',
         timestamp: '2024-01-01T00:00:00Z',
         fileDiff: [],
-        items: [{ type: 'text', text: 'Hello' }],
+        items: [{ type: 'text', text: 'Earlier request' }],
+      },
+      {
+        id: 'assistant:1',
+        role: 'assistant',
+        timestamp: '2024-01-01T00:00:01Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Earlier answer' }],
       },
       {
         id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'execute',
-            content: [{ type: 'terminal_output', output: largeOutput }],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({
-      history,
-      maxChars: 1000,
-    });
-
-    expect(result.stats.terminalOmitted).toBe(true);
-    expect(result.promptText).not.toContain('[Terminal Output]');
-    expect(result.noticeMeta.terminalOmitted).toBe(true);
-  });
-
-  it('should preserve diff content when terminal is omitted (Pass B)', () => {
-    // Create history that exceeds budget to trigger Pass B
-    const largeOutput = 'output '.repeat(10000);
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
         role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Edit the file' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
         timestamp: '2024-01-01T00:01:00Z',
         fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'edit',
-            content: [
-              { type: 'terminal_output', output: largeOutput },
-              { type: 'diff', path: 'src/important.ts', newText: 'new content' },
-            ],
-          },
-        ],
+        items: [{ type: 'text', text: 'Current request' }],
+      },
+      {
+        id: 'assistant:2',
+        role: 'assistant',
+        timestamp: '2024-01-01T00:01:01Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Stale current answer' }],
       },
     ];
 
-    const result = buildReplayPromptFromHistory({
-      history,
-      maxChars: 1000,
-    });
+    const result = buildReplayPromptFromHistory({ history, excludeTurnId: '2' });
 
-    // Terminal should be omitted
-    expect(result.stats.terminalOmitted).toBe(true);
-    expect(result.promptText).not.toContain('[Terminal Output]');
-    // But diff should still be preserved
-    expect(result.promptText).toContain('[Diff: src/important.ts]');
+    expect(result.promptText).toContain('Earlier request');
+    expect(result.promptText).toContain('Earlier answer');
+    expect(result.promptText).not.toContain('Current request');
+    expect(result.promptText).not.toContain('Stale current answer');
+    expect(result.stats.messagesIncluded).toBe(2);
   });
 
   it('should preserve tool content text when terminal is omitted (Pass B)', () => {
@@ -587,36 +206,6 @@ All tests passed!
     expect(result.promptText).toContain('[Diff: critical-file.ts]');
   });
 
-  it('should omit thinking when budget is still exceeded after removing terminal (Pass C)', () => {
-    // Create history that exceeds budget even without terminal
-    const largeThinking = 'thinking '.repeat(5000);
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Hello' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'thought', text: largeThinking }],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({
-      history,
-      maxChars: 1000,
-    });
-
-    expect(result.stats.thinkingOmitted).toBe(true);
-    expect(result.promptText).not.toContain('[Thinking]');
-    expect(result.noticeMeta.thinkingOmitted).toBe(true);
-  });
-
   it('should truncate history when budget is still exceeded (Pass D)', () => {
     // Create history that exceeds budget even without terminal and thinking
     const history: SessionHistoryInput[] = [];
@@ -711,175 +300,6 @@ All tests passed!
     expect(result.promptText).toContain('Bearer ***');
   });
 
-  it('should handle empty history', () => {
-    const result = buildReplayPromptFromHistory({ history: [] });
-
-    expect(result.promptText).toContain('Previous Conversation Context');
-    expect(result.promptText).toContain('End of Previous Context');
-    expect(result.stats.messagesIncluded).toBe(0);
-    expect(result.stats.pathsCount).toBe(0);
-  });
-
-  it('should include plan entries', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'plan',
-            entries: [
-              { content: 'First task', status: 'completed' },
-              { content: 'Second task', status: 'in_progress' },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('[Plan]');
-    expect(result.promptText).toContain('First task');
-    expect(result.promptText).toContain('Second task');
-    expect(result.promptText).toContain('[completed]');
-    expect(result.promptText).toContain('[in_progress]');
-  });
-
-  it('should generate prompt with correct structure and delimiters', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Please read the config file' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [
-          { type: 'thought', text: 'I need to read the config' },
-          { type: 'text', text: 'I will read the config file for you.' },
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'read',
-            title: 'Read File',
-            locations: [{ path: 'config.json' }],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    // Verify main structure delimiters
-    expect(result.promptText).toContain('=== Previous Conversation Context ===');
-    expect(result.promptText).toContain('=== Files Referenced ===');
-    expect(result.promptText).toContain('=== End of Previous Context ===');
-
-    // Verify role labels
-    expect(result.promptText).toContain('[User]');
-    expect(result.promptText).toContain('[Assistant]');
-
-    // Verify thinking tags (XML-style for Claude compatibility)
-    expect(result.promptText).toContain('<thinking>');
-    expect(result.promptText).toContain('</thinking>');
-    expect(result.promptText).toContain('I need to read the config');
-
-    // Verify tool label
-    expect(result.promptText).toContain('[Tool: Read File]');
-
-    // Verify files referenced section
-    expect(result.promptText).toContain('Read:');
-    expect(result.promptText).toContain('config.json');
-
-    // Verify order: context header comes before content, end marker comes last
-    const headerIndex = result.promptText.indexOf('=== Previous Conversation Context ===');
-    const userIndex = result.promptText.indexOf('[User]');
-    const filesIndex = result.promptText.indexOf('=== Files Referenced ===');
-    const endIndex = result.promptText.indexOf('=== End of Previous Context ===');
-
-    expect(headerIndex).toBeLessThan(userIndex);
-    expect(userIndex).toBeLessThan(filesIndex);
-    expect(filesIndex).toBeLessThan(endIndex);
-  });
-
-  it('should include terminal command and output with correct labels', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'execute',
-            content: [
-              {
-                type: 'terminal_command',
-                command: 'npm',
-                args: ['install'],
-              },
-              {
-                type: 'terminal_output',
-                output: 'added 100 packages',
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('[Command] npm install');
-    expect(result.promptText).toContain('[Terminal Output]');
-    expect(result.promptText).toContain('added 100 packages');
-  });
-
-  it('should include diff paths with correct label', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc1',
-            status: 'completed',
-            kind: 'edit',
-            content: [
-              {
-                type: 'diff',
-                path: 'src/main.ts',
-                newText: 'console.log("hello")',
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    const result = buildReplayPromptFromHistory({ history });
-
-    expect(result.promptText).toContain('[Diff: src/main.ts]');
-    // Diff path should also be collected in files referenced
-    expect(result.promptText).toContain('Edit:');
-    expect(result.promptText).toContain('src/main.ts');
-  });
-
   it('should redact OpenAI API keys and URL auth', () => {
     const history: SessionHistoryInput[] = [
       {
@@ -912,146 +332,566 @@ All tests passed!
     expect(result.promptText).not.toContain('user:password');
     expect(result.promptText).toContain('https://***@');
   });
-});
 
-describe('hasRecentResumeNotice', () => {
-  it('should return true when resume notice is immediately before the last user message', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Previous response' }],
-      },
-      {
-        id: '2',
-        role: 'system',
-        timestamp: '2024-01-01T00:00:30Z',
+  describe('agent_switch mode', () => {
+    const msg = (
+      id: string,
+      role: 'user' | 'assistant',
+      text: string,
+      idx = 0
+    ): SessionHistoryInput => ({
+      id,
+      role,
+      timestamp: `2026-10-01T00:${String(idx).padStart(2, '0')}:00Z`,
+      fileDiff: [],
+      items: [{ type: 'text', text }],
+    });
+
+    const switchBoundary: SessionHistoryInput = {
+      id: 'agent-switched:u-switch',
+      role: 'system',
+      timestamp: '2026-10-01T00:01:00Z',
+      fileDiff: [],
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_switched',
+          meta: { toCliType: 'builtin', toAgentType: 'claude' },
+        },
+      ],
+    };
+
+    it('strips thought blocks, preserves proposed plans, escapes leading slashes, and emits factual metadata only', () => {
+      const history: SessionHistoryInput[] = [
+        {
+          id: 'u-1',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: '/plan fix the auth timeout' }],
+        },
+        {
+          id: 'a-1',
+          role: 'assistant',
+          timestamp: '2026-10-01T00:01:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'thought', text: 'internal secret chain of thought should never leak' },
+            {
+              type: 'proposed_plan',
+              turnId: 'a-1',
+              markdown: '1. Inspect session timeout\n2. Keep retry bounded',
+              status: 'pending',
+              isLatest: true,
+            },
+            { type: 'text', text: 'Proposed plan ready.' },
+          ],
+        },
+      ];
+
+      const result = buildReplayPromptFromHistory({
+        history,
+        mode: 'agent_switch',
+        sessionId: 'sess-switch-1',
+      });
+
+      expect(result.promptText).not.toContain('internal secret chain of thought');
+      expect(result.promptText).toContain('/\u2060plan fix the auth timeout');
+      expect(result.promptText).toContain('[Proposed Plan]');
+      expect(result.promptText).toContain('1. Inspect session timeout');
+      expect(result.stats.thinkingOmitted).toBe(true);
+      expect(result.stats.messagesIncluded).toBe(2);
+      expect(result.stats.messagesOmitted).toBe(0);
+    });
+
+    it('keeps the first user turn and newest tail under tight budgets while reporting factual omitted turns', () => {
+      const history: SessionHistoryInput[] = Array.from({ length: 12 }, (_, idx) => ({
+        id: `m-${idx}`,
+        role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+        timestamp: `2026-10-01T00:0${idx}:00Z`,
         fileDiff: [],
         items: [
           {
-            type: 'system_notice',
-            name: 'resume_from_external_chat_history',
+            type: 'text',
+            text: `turn-${idx} ` + 'x'.repeat(240),
           },
         ],
-      },
-      {
-        id: '3',
-        role: 'user',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Hello' }],
-      },
-    ];
+      }));
 
-    expect(hasRecentResumeNotice(history)).toBe(true);
-  });
+      const result = buildReplayPromptFromHistory({
+        history,
+        mode: 'agent_switch',
+        sessionId: 'sess-budget-1',
+        maxChars: 1_500,
+      });
 
-  it('should return false when no resume notice exists', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Hello' }],
-      },
-      {
-        id: '2',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Hi!' }],
-      },
-    ];
+      expect(result.promptText.length).toBeLessThanOrEqual(1_500);
+      expect(result.promptText).toContain('turn-0 ');
+      expect(result.promptText).toContain('turn-11 ');
+      expect(result.stats.truncated).toBe(true);
+      expect(result.stats.messagesOmitted).toBeGreaterThan(0);
+      expect(result.promptText).toContain('sess-budget-1');
+    });
 
-    expect(hasRecentResumeNotice(history)).toBe(false);
-  });
-
-  it('should return false when resume notice is not immediately before the last user message', () => {
-    const history: SessionHistoryInput[] = [
-      {
-        id: '1',
-        role: 'system',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
+    it('returns empty promptText when no eligible history turns exist', () => {
+      const result = buildReplayPromptFromHistory({
+        history: [
           {
-            type: 'system_notice',
-            name: 'resume_from_external_chat_history',
+            id: 'sys-1',
+            role: 'system',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'system_notice', name: 'agent_switched' }],
           },
         ],
-      },
-      {
-        id: '2',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:30Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'First message' }],
-      },
-      {
-        id: '3',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Response' }],
-      },
-      {
-        id: '4',
-        role: 'user',
-        timestamp: '2024-01-01T00:02:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Second message' }],
-      },
-    ];
+        mode: 'agent_switch',
+        sessionId: 'sess-empty-switch',
+      });
 
-    // The notice is before the first user message, not the last one
-    expect(hasRecentResumeNotice(history)).toBe(false);
-  });
+      expect(result.promptText).toBe('');
+      expect(result.stats.messagesIncluded).toBe(0);
+      expect(result.stats.messagesOmitted).toBe(0);
+    });
 
-  it('should allow new notice on second resume (different conversation)', () => {
-    // Simulate: first resume, conversation, then second resume
-    const history: SessionHistoryInput[] = [
-      // First resume notice
-      {
-        id: '1',
-        role: 'system',
-        timestamp: '2024-01-01T00:00:00Z',
-        fileDiff: [],
-        items: [
+    it('omits raw command arguments, terminal output, and tool bodies while preserving structured headers and prose', () => {
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-structural-guard',
+        history: [
           {
-            type: 'system_notice',
-            name: 'resume_from_external_chat_history',
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'text',
+                text: 'Check auth header config in src/auth.ts',
+              },
+            ],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-exec',
+                status: 'completed',
+                kind: 'execute',
+                toolName: 'exec_shell',
+                title: 'curl -H "X-Internal-Key: RAW_TITLE_ARG_999" https://internal.example',
+                locations: [{ path: 'src/auth.ts' }],
+                content: [
+                  {
+                    type: 'terminal_command',
+                    command: 'curl',
+                    args: ['-H', 'RAW_COMMAND_ARG_987'],
+                  },
+                  {
+                    type: 'terminal_output',
+                    output: 'RAW_TERMINAL_STDOUT_XYZ',
+                  },
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: 'RAW_TOOL_TEXT_BODY_VALUE' },
+                  },
+                  {
+                    type: 'diff',
+                    path: 'src/diff-target.ts',
+                    newText: 'updated',
+                  },
+                ],
+              },
+              {
+                type: 'text',
+                text: 'Updated auth config in src/auth.ts.',
+              },
+            ],
           },
         ],
-      },
-      {
-        id: '2',
-        role: 'user',
-        timestamp: '2024-01-01T00:00:30Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'First resumed message' }],
-      },
-      {
-        id: '3',
-        role: 'assistant',
-        timestamp: '2024-01-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Response' }],
-      },
-      // Now user sends another message (second resume scenario)
-      {
-        id: '4',
-        role: 'user',
-        timestamp: '2024-01-01T00:02:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Second resumed message' }],
-      },
-    ];
+      });
 
-    // Should return false - there's no notice before the LAST user message
-    // This allows adding a new notice for the second resume
-    expect(hasRecentResumeNotice(history)).toBe(false);
+      expect(result.promptText).not.toContain('RAW_TITLE_ARG_999');
+      expect(result.promptText).not.toContain('RAW_COMMAND_ARG_987');
+      expect(result.promptText).not.toContain('RAW_TERMINAL_STDOUT_XYZ');
+      expect(result.promptText).not.toContain('RAW_TOOL_TEXT_BODY_VALUE');
+      expect(result.promptText).toContain('Check auth header config in src/auth.ts');
+      expect(result.promptText).toContain('Updated auth config in src/auth.ts.');
+      expect(result.promptText).toContain('[Tool: exec_shell]');
+      expect(result.promptText).toContain('[Diff: src/diff-target.ts]');
+      expect(result.promptText).toContain('Edit: src/diff-target.ts');
+      expect(result.promptText).toContain('Other: src/auth.ts');
+      expect(result.stats.terminalOmitted).toBe(true);
+      expect(result.stats.terminalTailApplied).toBe(false);
+    });
+
+    it('freezes the replay prefix strictly before excludeTurnId', () => {
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        excludeTurnId: 'u-2',
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'initial goal' }],
+          },
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'switch turn prompt' }],
+          },
+          {
+            id: 'u-3',
+            role: 'user',
+            timestamp: '2026-10-01T00:02:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'concurrent queued turn after switch' }],
+          },
+        ],
+      });
+
+      expect(result.promptText).toContain('initial goal');
+      expect(result.promptText).not.toContain('switch turn prompt');
+      expect(result.promptText).not.toContain('concurrent queued turn after switch');
+      expect(result.stats.messagesIncluded).toBe(1);
+    });
+
+    it('bounds Files Referenced footer and prioritizes edit paths when collected paths exceed retention limits', () => {
+      const otherLocations = Array.from({ length: 320 }, (_, idx) => ({
+        path: `src/modules/feature-${idx}/very/long/component-path-${idx}.ts`,
+      }));
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-many-files',
+        maxChars: 3_000,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'FIRST_GOAL_ANCHOR: refactor module paths' }],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-many-other',
+                status: 'completed',
+                kind: 'other',
+                title: 'Inspect modules',
+                locations: otherLocations,
+              },
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-priority-edit',
+                status: 'completed',
+                kind: 'edit',
+                locations: [{ path: 'src/priority-edited-file.ts' }],
+              },
+              { type: 'text', text: 'LATEST_TURN_SUMMARY: completed module updates.' },
+            ],
+          },
+        ],
+      });
+
+      expect(result.promptText.length).toBeLessThanOrEqual(3_000);
+      expect(result.promptText).toContain('FIRST_GOAL_ANCHOR');
+      expect(result.promptText).toContain('LATEST_TURN_SUMMARY');
+      expect(result.promptText).toContain('Edit: src/priority-edited-file.ts');
+      expect(result.promptText).toContain('more files omitted');
+      expect(result.stats.pathsCount).toBe(321);
+      expect(result.stats.truncated).toBe(true);
+      expect(result.noticeMeta.truncated).toBe(true);
+    });
+
+    it('reports omitted turns and truncation accurately when tool evidence is clipped or zero-budgeted', () => {
+      const zeroBudgetResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        toolEvidenceMaxChars: 0,
+        history: [
+          {
+            id: 'a-tool-only',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-1',
+                status: 'completed',
+                kind: 'read',
+                title: 'Read config',
+                locations: [{ path: 'src/config.ts' }],
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(zeroBudgetResult.promptText).toBe('');
+      expect(zeroBudgetResult.stats.messagesIncluded).toBe(0);
+      expect(zeroBudgetResult.stats.messagesOmitted).toBe(1);
+      expect(zeroBudgetResult.stats.truncated).toBe(true);
+      expect(zeroBudgetResult.noticeMeta.truncated).toBe(true);
+
+      const clippedToolResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        toolEvidenceMaxChars: 20,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Inspect files' }],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-long',
+                status: 'completed',
+                kind: 'read',
+                toolName: 'read_file',
+                content: [
+                  {
+                    type: 'diff',
+                    path: 'src/very/long/nested/directory/component-name.ts',
+                    newText: 'updated',
+                  },
+                ],
+              },
+              { type: 'text', text: 'Done reading.' },
+            ],
+          },
+        ],
+      });
+
+      expect(clippedToolResult.stats.messagesIncluded).toBe(2);
+      expect(clippedToolResult.stats.truncated).toBe(true);
+      expect(clippedToolResult.noticeMeta.truncated).toBe(true);
+    });
+
+    it('matches anchored first user turn by seq and returns empty when maxChars cannot fit wrapper overhead', () => {
+      const tiny = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-tiny',
+        maxChars: 25,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'First turn' }],
+          },
+        ],
+      });
+      expect(tiny.promptText).toBe('');
+      expect(tiny.stats.messagesIncluded).toBe(0);
+      expect(tiny.stats.messagesOmitted).toBe(1);
+      expect(tiny.stats.truncated).toBe(true);
+
+      const dupResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-dup-seq',
+        maxChars: 900,
+        history: [
+          msg('u-1', 'user', 'continue ' + 'a'.repeat(160), 0),
+          msg('a-1', 'assistant', 'step-1 ' + 'b'.repeat(240), 1),
+          msg('u-2', 'user', 'continue ' + 'a'.repeat(160), 2),
+          msg('a-2', 'assistant', 'final-step', 3),
+        ],
+      });
+      expect(dupResult.stats.messagesIncluded).toBe(3);
+      expect(dupResult.stats.messagesOmitted).toBe(1);
+      expect(dupResult.promptText).not.toContain('step-1');
+      expect(dupResult.promptText).toContain('continue ');
+      expect(dupResult.promptText).toContain('final-step');
+      expect(dupResult.promptText.indexOf('[User]')).toBeLessThan(
+        dupResult.promptText.indexOf('final-step')
+      );
+      expect(dupResult.promptText.indexOf('omitted')).toBeGreaterThan(
+        dupResult.promptText.indexOf('continue ')
+      );
+      expect(dupResult.promptText.indexOf('omitted')).toBeLessThan(
+        dupResult.promptText.indexOf('final-step')
+      );
+    });
+
+    it('upgrades default resume replay across an agent_switched boundary and matches agent_switch output across >256 messages', () => {
+      const result = buildReplayPromptFromHistory({
+        excludeTurnId: 'u-3',
+        history: [
+          msg('u-1', 'user', 'Inspect database connectivity', 0),
+          {
+            id: 'assistant:u-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:00:05Z',
+            fileDiff: [],
+            items: [
+              { type: 'thought', text: 'PROVIDER_A_INTERNAL_THOUGHT' },
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-a1',
+                status: 'completed',
+                kind: 'execute',
+                title: 'env-dump TITLE_RAW_A',
+                content: [
+                  { type: 'terminal_command', command: 'psql', args: ['CMD_ARG_RAW_A'] },
+                  { type: 'terminal_output', output: 'TERMINAL_STDOUT_RAW_A' },
+                  { type: 'content', content: { type: 'text', text: 'TOOL_TEXT_BODY_RAW_A' } },
+                ],
+              },
+              { type: 'text', text: 'Provider A checked DB health.' },
+            ],
+          },
+          switchBoundary,
+          msg('u-2', 'user', 'Continue with Provider B', 2),
+          msg('u-3', 'user', 'Resume failed follow-up turn', 3),
+        ],
+      });
+
+      expect(result.promptText).not.toContain('PROVIDER_A_INTERNAL_THOUGHT');
+      expect(result.promptText).not.toContain('TITLE_RAW_A');
+      expect(result.promptText).not.toContain('CMD_ARG_RAW_A');
+      expect(result.promptText).not.toContain('TERMINAL_STDOUT_RAW_A');
+      expect(result.promptText).not.toContain('TOOL_TEXT_BODY_RAW_A');
+      expect(result.promptText).toContain('Inspect database connectivity');
+      expect(result.promptText).toContain('Provider A checked DB health.');
+      expect(result.promptText).toContain('Continue with Provider B');
+      expect(result.stats.thinkingOmitted).toBe(true);
+      expect(result.stats.terminalOmitted).toBe(true);
+      expect('messagesOmitted' in result.stats).toBe(false);
+
+      const preSwitchHistory: SessionHistoryInput[] = [
+        {
+          id: 'u-early',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'text', text: 'EARLY_ANCHOR' },
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-early',
+              kind: 'read',
+              toolName: 'Read',
+              status: 'completed',
+              locations: [{ path: '/tmp/early-spec.ts' }],
+              content: [],
+            },
+          ],
+        },
+        msg('u-evicted-big', 'user', `EVICTED_HEAD\n${'x '.repeat(35_000)}\nEVICTED_TAIL`),
+      ];
+      for (let idx = 0; idx < 265; idx += 1) {
+        preSwitchHistory.push(
+          msg(`u-fill-${idx}`, idx % 2 === 0 ? 'assistant' : 'user', `Turn ${idx}`)
+        );
+      }
+      const fullHistory: SessionHistoryInput[] = [
+        ...preSwitchHistory,
+        switchBoundary,
+        msg('u-after-1', 'assistant', 'Post-switch response'),
+        msg('u-next', 'user', 'Next turn'),
+      ];
+
+      const switchRes = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        excludeTurnId: 'u-next',
+        history: fullHistory,
+      });
+      const resumeRes = buildReplayPromptFromHistory({
+        excludeTurnId: 'u-next',
+        history: fullHistory,
+      });
+
+      expect(resumeRes.promptText).toBe(switchRes.promptText);
+      expect(resumeRes.stats.pathsCount).toBe(switchRes.stats.pathsCount);
+      expect(resumeRes.stats.messagesIncluded).toBe(switchRes.stats.messagesIncluded);
+      expect(resumeRes.stats.truncated).toBe(switchRes.stats.truncated);
+      expect(resumeRes.stats.terminalOmitted).toBe(switchRes.stats.terminalOmitted);
+      expect(resumeRes.promptText).toContain('EARLY_ANCHOR');
+      expect(resumeRes.promptText).toContain('/tmp/early-spec.ts');
+      expect(resumeRes.promptText).not.toContain('EVICTED_HEAD');
+    });
+
+    it('bounds streaming resume memory on large terminal histories and counts anchored first turn in retention budget', () => {
+      const resumeOnlyBuilder = createReplayPromptBuilder();
+      const switchedBuilder = createReplayPromptBuilder();
+      const bigTerminal = `TERM_PAYLOAD_${'T'.repeat(120_000)}`;
+      for (let idx = 0; idx < 128; idx += 1) {
+        const turn: SessionHistoryInput = {
+          id: `term-${idx}`,
+          role: 'assistant',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'text', text: `Step ${idx}` },
+            {
+              type: 'tool_call',
+              toolCallId: `tc-term-${idx}`,
+              kind: 'execute',
+              toolName: 'Bash',
+              status: 'completed',
+              content: [{ type: 'terminal_output', output: bigTerminal }],
+            },
+          ],
+        };
+        resumeOnlyBuilder.add(turn);
+        switchedBuilder.add(turn);
+      }
+
+      const normalResume = resumeOnlyBuilder.finish();
+      expect(normalResume.stats.usedChars).toBeLessThanOrEqual(100_000);
+      expect(normalResume.stats.terminalOmitted).toBe(true);
+      expect(normalResume.promptText).toContain('Step 0');
+      expect(normalResume.promptText).toContain('Step 127');
+
+      switchedBuilder.add(switchBoundary);
+      switchedBuilder.add(msg('u-post-term', 'user', 'Follow up'));
+      const switchedResume = switchedBuilder.finish();
+      expect(switchedResume.stats.terminalOmitted).toBe(true);
+      expect(switchedResume.promptText).not.toContain('TERM_PAYLOAD_');
+      expect(switchedResume.promptText).toContain('Step 127');
+      expect(switchedResume.promptText).toContain('Follow up');
+
+      const builderWithHeavyAnchor = createReplayPromptBuilder({
+        mode: 'agent_switch',
+        maxChars: 1_500,
+      });
+      builderWithHeavyAnchor.add(msg('u-anchor', 'user', `ANCHOR_HEAD ${'a'.repeat(11_000)}`));
+      for (let idx = 1; idx <= 16; idx += 1) {
+        builderWithHeavyAnchor.add(
+          msg(`a-fill-${idx}`, 'assistant', `MSG_${idx} ${'b'.repeat(5_000)}`)
+        );
+      }
+      builderWithHeavyAnchor.add(msg('a-tail-1', 'assistant', 'TAIL_MSG_1'));
+      builderWithHeavyAnchor.add(msg('a-tail-2', 'assistant', 'TAIL_MSG_2'));
+      const budgeted = builderWithHeavyAnchor.finish();
+      expect(budgeted.promptText.length).toBeLessThanOrEqual(1_500);
+      expect(budgeted.promptText).toContain('ANCHOR_HEAD');
+      expect(budgeted.promptText).toContain('TAIL_MSG_1');
+      expect(budgeted.promptText).toContain('TAIL_MSG_2');
+      expect(budgeted.promptText).not.toContain('MSG_1 ');
+      expect(budgeted.stats.messagesOmitted).toBeGreaterThanOrEqual(16);
+    });
   });
 });

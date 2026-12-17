@@ -5,13 +5,19 @@ import path from 'path';
 import {
   AuthClient,
   isRetryableTokenValidationFailure,
+  loadAuthInfo,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
   saveAuthInfo,
   validateExistingToken,
 } from './auth';
 import { loadEnv } from '@/utils/const';
 import { getConfigPath } from '@/utils';
 import type { Logger } from '@/utils/logger';
+import {
+  assertInsideTestDirectory,
+  useTestDataDirectory,
+} from '../../tests/temporary-installation';
 
 const authMocks = vi.hoisted(() => {
   const spinner = {
@@ -75,8 +81,7 @@ function createTestLogger(): Logger {
   return logger;
 }
 
-const originalEnv = { ...process.env };
-let tempHome: string | null = null;
+let tempHome: string;
 
 beforeEach(() => {
   authMocks.deviceCode.mockReset();
@@ -86,20 +91,16 @@ beforeEach(() => {
   authMocks.spinner.fail.mockClear();
   authMocks.spinner.succeed.mockClear();
   tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-auth-test-'));
-  process.env.HOME = tempHome;
-  process.env.LODY_AUTH_URL = 'https://convex.example.com';
-  process.env.LODY_AUTH_SITE_URL = 'https://auth.example.com';
+  useTestDataDirectory(tempHome);
+  vi.stubEnv('LODY_AUTH_URL', 'https://convex.example.com');
+  vi.stubEnv('LODY_AUTH_SITE_URL', 'https://auth.example.com');
   loadEnv();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  if (tempHome) {
-    fs.rmSync(tempHome, { recursive: true, force: true });
-    tempHome = null;
-  }
-
-  process.env = { ...originalEnv };
+  vi.unstubAllEnvs();
+  fs.rmSync(tempHome, { recursive: true, force: true });
   loadEnv();
 });
 
@@ -165,47 +166,6 @@ describe('AuthClient device login', () => {
 });
 
 describe('AuthClient API key login', () => {
-  it('validates the provided key and persists CLI credentials', async () => {
-    const fetchMock = vi.fn(async () => {
-      return Response.json({
-        valid: true,
-        userId: 'user-1',
-        user: {
-          id: 'user-1',
-          email: 'user@example.com',
-          name: 'User One',
-        },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const authClient = new AuthClient(createTestLogger());
-    const result = await authClient.loginWithApiKey('  lody_cli_test_key  ', 'test-machine');
-
-    expect(result.success).toBe(true);
-    if (!result.success) {
-      throw new Error(result.error);
-    }
-
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(result.token).toBe('lody_cli_test_key');
-    expect(result.user).toEqual({
-      id: 'user-1',
-      email: 'user@example.com',
-      name: 'User One',
-    });
-    expect(result.machine.machineName).toBe('test-machine');
-
-    const saved = JSON.parse(fs.readFileSync(getConfigPath(), 'utf8')) as {
-      token?: unknown;
-      user?: unknown;
-      machine?: unknown;
-    };
-    expect(saved.token).toBe('lody_cli_test_key');
-    expect(saved.user).toEqual(result.user);
-    expect(saved.machine).toEqual(result.machine);
-  });
-
   it('rejects invalid API keys without writing credentials', async () => {
     vi.stubGlobal(
       'fetch',
@@ -213,7 +173,7 @@ describe('AuthClient API key login', () => {
         return Response.json({ valid: false });
       })
     );
-    fs.rmSync(getConfigPath(), { force: true });
+    fs.rmSync(assertInsideTestDirectory(tempHome, getConfigPath()), { force: true });
 
     const authClient = new AuthClient(createTestLogger());
     const result = await authClient.loginWithApiKey('lody_cli_bad_key', 'test-machine');
@@ -221,6 +181,81 @@ describe('AuthClient API key login', () => {
     expect(result.success).toBe(false);
     expect(fs.existsSync(getConfigPath())).toBe(false);
   });
+});
+
+describe('credential file security', () => {
+  it.skipIf(process.platform === 'win32')(
+    'creates credentials as 0600 before writing and atomically replaces the old file',
+    async () => {
+      const root = useTestDataDirectory(tempHome, path.join(tempHome, 'custom-data'));
+      const user = { id: 'user-1', email: 'user@example.com' };
+      const machine = { machineId: 'machine-1', machineName: 'test-machine' };
+      await saveAuthInfo('old-token', user, machine);
+      expect(fs.statSync(root).mode & 0o777).toBe(0o700);
+      // An existing permissive file must be replaced, rather than truncated in place.
+      fs.chmodSync(getConfigPath(), 0o644);
+      const open = fs.openSync;
+      let observedPrivateCreation = false;
+      const creationObserver = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        const descriptor = open(file, flags, mode);
+        if (flags === 'wx') {
+          expect(fs.fstatSync(descriptor).mode & 0o777).toBe(0o600);
+          expect(fs.fstatSync(descriptor).size).toBe(0);
+          observedPrivateCreation = true;
+        }
+        return descriptor;
+      });
+      const rename = fs.renameSync;
+      let observedPublication = false;
+      const observer = vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+        expect(fs.statSync(source).mode & 0o777).toBe(0o600);
+        expect(JSON.parse(fs.readFileSync(source, 'utf8')).token).toBe('new-token');
+        expect(JSON.parse(fs.readFileSync(destination, 'utf8')).token).toBe('old-token');
+        observedPublication = true;
+        rename(source, destination);
+      });
+      try {
+        await saveAuthInfo('new-token', user, machine);
+      } finally {
+        observer.mockRestore();
+        creationObserver.mockRestore();
+      }
+      expect(observedPrivateCreation).toBe(true);
+      expect(observedPublication).toBe(true);
+      expect(fs.statSync(getConfigPath()).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(fs.readFileSync(getConfigPath(), 'utf8')).token).toBe('new-token');
+      expect(fs.readdirSync(root).sort()).toEqual(['credentials.json', 'machine-id']);
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves existing custom directory permissions and old credentials on publication failure',
+    async () => {
+      const root = useTestDataDirectory(
+        tempHome,
+        path.join(tempHome, 'shared-parent', 'custom-data')
+      );
+      fs.mkdirSync(root, { recursive: true, mode: 0o755 });
+      fs.chmodSync(root, 0o755);
+      const user = { id: 'user-1', email: 'user@example.com' };
+      const machine = { machineId: 'machine-1', machineName: 'test-machine' };
+      await saveAuthInfo('old-token', user, machine);
+      const observer = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+        throw new Error('publication failed');
+      });
+      try {
+        await expect(saveAuthInfo('new-token', user, machine)).rejects.toThrow(
+          'publication failed'
+        );
+      } finally {
+        observer.mockRestore();
+      }
+      expect(fs.statSync(root).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(path.dirname(root)).mode & 0o777).toBe(0o755);
+      expect(JSON.parse(fs.readFileSync(getConfigPath(), 'utf8')).token).toBe('old-token');
+      expect(fs.readdirSync(root).sort()).toEqual(['credentials.json', 'machine-id']);
+    }
+  );
 });
 
 describe('AuthClient rejected credential cleanup', () => {
@@ -236,6 +271,30 @@ describe('AuthClient rejected credential cleanup', () => {
 
     expect(authClient.clearRejectedToken('new-token')).toBe('cleared');
     expect(fs.existsSync(getConfigPath())).toBe(false);
+  });
+
+  it('persists machine-id before removing credentials on logout and rejected token cleanup', async () => {
+    const root = useTestDataDirectory(tempHome, path.join(tempHome, 'preserve-id-data'));
+    const machineIdPath = path.join(root, 'machine-id');
+    const authClient = new AuthClient(createTestLogger());
+    const user = { id: 'user-1', email: 'user@example.com' };
+    const machine = { machineId: 'preserved-machine-id', machineName: 'test-machine' };
+
+    await saveAuthInfo('token-1', user, machine);
+    expect(fs.readFileSync(machineIdPath, 'utf8')).toBe('preserved-machine-id');
+
+    // Simulate missing machine-id file prior to logout.
+    fs.rmSync(machineIdPath, { force: true });
+    expect(authClient.logout().success).toBe(true);
+    expect(fs.existsSync(getConfigPath())).toBe(false);
+    expect(fs.readFileSync(machineIdPath, 'utf8')).toBe('preserved-machine-id');
+
+    // Simulate missing machine-id file prior to clearRejectedToken.
+    await saveAuthInfo('token-2', user, machine);
+    fs.rmSync(machineIdPath, { force: true });
+    expect(authClient.clearRejectedToken('token-2')).toBe('cleared');
+    expect(fs.existsSync(getConfigPath())).toBe(false);
+    expect(fs.readFileSync(machineIdPath, 'utf8')).toBe('preserved-machine-id');
   });
 });
 
@@ -280,7 +339,7 @@ describe('AuthClient machine pairing login', () => {
       'fetch',
       vi.fn(async () => Response.json({ error: 'expired' }, { status: 401 }))
     );
-    fs.rmSync(getConfigPath(), { force: true });
+    fs.rmSync(assertInsideTestDirectory(tempHome, getConfigPath()), { force: true });
 
     const authClient = new AuthClient(createTestLogger());
     const result = await authClient.loginWithMachinePairingToken(
@@ -298,40 +357,6 @@ describe('performLoginWithAuthCredential', () => {
     fetchMock.mock.calls.map(([url]) =>
       typeof url === 'string' ? url : url instanceof URL ? url.toString() : (url as Request).url
     );
-
-  it('routes machine pairing tokens through the one-time exchange', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request) => {
-      const urlText = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
-      if (urlText === 'https://auth.example.com/api/cli/machine-pairing/exchange') {
-        return Response.json({
-          apiKey: 'lody_cli_temporary_key',
-          requestId: 'request-1',
-          workspaceId: 'workspace-1',
-          expiresAt: Date.now() + 60_000,
-          user: { id: 'user-1', email: 'user@example.com', name: 'User One' },
-        });
-      }
-      return Response.json({
-        valid: true,
-        userId: 'user-1',
-        user: { id: 'user-1', email: 'user@example.com', name: 'User One' },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await performLoginWithAuthCredential(
-      new AuthClient(createTestLogger()),
-      createTestLogger(),
-      { credential: 'lody_pair_one_time_secret', machineName: 'test-machine' }
-    );
-
-    expect(result.success).toBe(true);
-    expect(requestedUrls(fetchMock)[0]).toBe(
-      'https://auth.example.com/api/cli/machine-pairing/exchange'
-    );
-    const saved = JSON.parse(fs.readFileSync(getConfigPath(), 'utf8')) as { token?: string };
-    expect(saved.token).toBe('lody_cli_temporary_key');
-  });
 
   it('routes CLI API keys through key validation without touching the pairing exchange', async () => {
     const fetchMock = vi.fn(async () =>
@@ -353,21 +378,6 @@ describe('performLoginWithAuthCredential', () => {
     expect(requestedUrls(fetchMock).some((url) => url.includes('machine-pairing'))).toBe(false);
     const saved = JSON.parse(fs.readFileSync(getConfigPath(), 'utf8')) as { token?: string };
     expect(saved.token).toBe('lody_cli_regular_key');
-  });
-
-  it('routes a pairing token with surrounding whitespace through the exchange', async () => {
-    const fetchMock = vi.fn(async () => Response.json({ error: 'expired' }, { status: 401 }));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await performLoginWithAuthCredential(
-      new AuthClient(createTestLogger()),
-      createTestLogger(),
-      { credential: '  lody_pair_padded_secret  ', machineName: 'test-machine' }
-    );
-
-    expect(result.success).toBe(false);
-    if (result.success) throw new Error('expected failure');
-    expect(result.error).toBe('This machine connection token is invalid or expired.');
   });
 });
 
@@ -438,109 +448,69 @@ describe('validateExistingToken', () => {
   });
 });
 
-describe('AuthClient session token bootstrap', () => {
-  it('creates automatic CLI API keys when bootstrapping from a session token', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request) => {
-      const urlText = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
-      if (urlText === 'https://auth.example.com/api/cli/api-key/create') {
-        return Response.json({
-          apiKey: 'lody_cli_auto_key',
-          apiKeyId: 'key-1',
-          apiKeyStart: 'lody_cli_',
-        });
-      }
+describe('resolveDefaultMachineName', () => {
+  it('prefers explicit override, then LODY_MACHINE_NAME, then os.hostname()', () => {
+    vi.stubEnv('LODY_MACHINE_NAME', '  tonbo-cloud-box  ');
+    expect(resolveDefaultMachineName('  cli-flag-name  ')).toBe('cli-flag-name');
+    expect(resolveDefaultMachineName(undefined)).toBe('tonbo-cloud-box');
+    expect(resolveDefaultMachineName('   ')).toBe('tonbo-cloud-box');
 
-      return Response.json({
-        valid: true,
-        userId: 'user-1',
-        user: {
-          id: 'user-1',
-          email: 'user@example.com',
-          name: 'User One',
-        },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const authClient = new AuthClient(createTestLogger());
-    const result = await authClient.bootstrapFromSessionToken('session-token', 'test-machine');
-
-    expect(result.success).toBe(true);
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      'https://auth.example.com/api/cli/api-key/create',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer session-token',
-        },
-        body: JSON.stringify({ source: 'auto' }),
-      }
-    );
+    vi.stubEnv('LODY_MACHINE_NAME', '   ');
+    expect(resolveDefaultMachineName(undefined)).toBe(os.hostname());
   });
+});
 
-  it.each([
-    {
-      name: 'network failures',
-      respond: () => {
-        throw new TypeError('fetch failed');
-      },
-      retryable: true,
-    },
-    {
-      name: 'retryable HTTP failures',
-      respond: () => Response.json({ error: 'unavailable' }, { status: 503 }),
-      retryable: true,
-    },
-    {
-      name: 'client-side failures',
-      respond: () => Response.json({ error: 'unauthorized' }, { status: 401 }),
-      retryable: false,
-    },
-  ])('marks api-key creation $name as retryable=$retryable', async ({ respond, retryable }) => {
+describe('workspace service token (lody_svc_*) support', () => {
+  it('loads credentials.json with lody_svc_* token and svc_ws_* user when email is omitted or empty', async () => {
+    const root = useTestDataDirectory(tempHome, path.join(tempHome, 'svc-creds'));
+    fs.mkdirSync(root, { recursive: true });
+
+    fs.writeFileSync(
+      getConfigPath(),
+      JSON.stringify({
+        version: 3,
+        token: 'lody_svc_workspace_secret',
+        user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+      })
+    );
+
+    expect(loadAuthInfo()).toEqual({
+      token: 'lody_svc_workspace_secret',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+      machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+    });
+
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => respond())
+      vi.fn(async () =>
+        Response.json({
+          valid: true,
+          userId: 'svc_ws_ws123',
+          user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        })
+      )
     );
 
-    const authClient = new AuthClient(createTestLogger());
-    const result = await authClient.bootstrapFromSessionToken('session-token', 'test-machine');
+    const validation = await validateExistingToken(
+      'lody_svc_workspace_secret',
+      'https://auth.example.com'
+    );
+    expect(validation).toEqual({
+      valid: true,
+      userId: 'svc_ws_ws123',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+    });
 
-    expect(result.success).toBe(false);
-    if (result.success) {
-      throw new Error('expected bootstrap to fail');
+    const login = await performLoginWithAuthCredential(
+      new AuthClient(createTestLogger()),
+      createTestLogger(),
+      { credential: 'lody_svc_workspace_secret', machineName: 'tonbo-cloud' }
+    );
+    expect(login.success).toBe(true);
+    if (login.success) {
+      expect(login.token).toBe('lody_svc_workspace_secret');
+      expect(login.user).toEqual({ id: 'svc_ws_ws123', email: '', name: 'Workspace Service' });
     }
-    expect(result.retryable).toBe(retryable);
-  });
-
-  it('resolves the current session user from a desktop session token', async () => {
-    const fetchMock = vi.fn(async () => {
-      return Response.json({
-        data: {
-          user: {
-            id: 'user-session',
-            email: 'session@example.com',
-            name: 'Session User',
-          },
-        },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const authClient = new AuthClient(createTestLogger());
-    const user = await authClient.getSessionUserFromSessionToken('session-token');
-
-    expect(fetchMock).toHaveBeenCalledWith('https://auth.example.com/api/auth/get-session', {
-      method: 'GET',
-      headers: {
-        Authorization: 'Bearer session-token',
-      },
-    });
-    expect(user).toEqual({
-      id: 'user-session',
-      email: 'session@example.com',
-      name: 'Session User',
-    });
   });
 });

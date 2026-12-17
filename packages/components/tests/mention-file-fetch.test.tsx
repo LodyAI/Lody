@@ -1,24 +1,40 @@
 // @vitest-environment jsdom
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { GitHubAuthError } from '@lody/shared';
 
-const state = vi.hoisted(() => ({ fetch: vi.fn(), client: { capture: vi.fn() } }));
+const state = vi.hoisted(() => ({
+  fetch: vi.fn(),
+  client: { capture: vi.fn() },
+  control: vi.fn(),
+}));
 vi.mock('@lody/shared', async (original) => ({
   ...(await original<object>()),
   githubFetchFilePaths: (...args: unknown[]) => state.fetch(...args),
 }));
-vi.mock('@posthog/react', () => ({ usePostHog: () => state.client }));
-vi.mock('../src/atoms', async () => ({
-  currentWorkspaceIdAtom: (await import('jotai')).atom('ws'),
-}));
+vi.mock('@/lib/posthog-context', () => ({ usePostHog: () => state.client }));
+vi.mock('../src/atoms', async () => {
+  const { atom } = await import('jotai');
+  return {
+    currentWorkspaceIdAtom: atom('ws'),
+    userAtom: atom({ id: 'user-1' }),
+    runtimeAtom: atom({
+      requestLocalProjectControl: (request: unknown) => state.control(request),
+    }),
+  };
+});
 vi.mock('../src/lib/github-token', () => ({
   withGitHubTokenRetry: (_ws: string, _repo: string, run: (token: string) => unknown) =>
     run('token'),
 }));
 import { useRepoFilePaths } from '../src/components/mentions/file-at-mention';
-import { normalizeGithubFetchErrorCode } from '../src/components/mentions/mention-analytics';
+import {
+  useMentionProjectFiles,
+  type MentionProjectSource,
+} from '../src/components/mentions/mention-project-file-source';
+import { unsupportedLocalProjectControlResponse } from '../src/lib/local-project-rpc-file-provider';
+
 import { clearRepoFilePathsMemoryCache } from '../src/lib/repo-file-paths-cache';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -38,9 +54,10 @@ afterEach(async () => {
   root = createRoot(container);
   clearRepoFilePathsMemoryCache();
   state.fetch.mockReset();
+  state.control.mockReset();
   state.client = { capture: vi.fn() };
 });
-it('shows failure in both consumers, counts once after an observer unmounts, and ignores client churn', async () => {
+it('keeps shared failures visible and retryable without analytics, including after unmount', async () => {
   let reject!: (error: unknown) => void;
   state.fetch.mockReturnValue(
     new Promise((_, r) => {
@@ -60,9 +77,7 @@ it('shows failure in both consumers, counts once after an observer unmounts, and
     reject(new GitHubAuthError());
   });
   expect(container.textContent).toBe('error:error:');
-  expect(state.client.capture.mock.calls.map(([name, props]) => [name, props.error_code])).toEqual([
-    ['mention/file/fetch_error', 'auth_failed'],
-  ]);
+  expect(state.client.capture.mock.calls).toEqual([]);
   state.client = { capture: vi.fn() };
   await act(async () =>
     root.render(
@@ -86,10 +101,18 @@ it('shows failure in both consumers, counts once after an observer unmounts, and
   await act(async () => {
     reject(new Error('GitHub API error: 429'));
   });
-  expect(state.client.capture.mock.calls.map(([name, props]) => [name, props.error_code])).toEqual([
-    ['mention/file/fetch_error', 'rate_limited'],
-  ]);
+  expect(state.client.capture.mock.calls).toEqual([]);
   expect(container.textContent).toBe('');
+
+  state.fetch.mockResolvedValueOnce({
+    defaultBranch: 'main',
+    headSha: 'b',
+    paths: ['recovered.ts'],
+    truncated: false,
+  });
+  await act(async () => root.render(<Probe key="recovered" />));
+  expect(container.textContent).toBe('ready:recovered.ts');
+  expect(state.client.capture.mock.calls).toEqual([]);
 });
 it('does not retain another repository paths when the next repository fails', async () => {
   state.fetch.mockResolvedValueOnce({
@@ -104,10 +127,183 @@ it('does not retain another repository paths when the next repository fails', as
   await act(async () => root.render(<Probe repo="org/other" />));
   expect(container.textContent).toBe('error:');
 });
-it('classifies actual typed auth failures and HTTP rate limits without relying on token wording', () => {
-  expect(normalizeGithubFetchErrorCode(new GitHubAuthError())).toBe('auth_failed');
-  expect(normalizeGithubFetchErrorCode(new Error('GitHub API error: 429'))).toBe('rate_limited');
-  expect(normalizeGithubFetchErrorCode(new Error('GitHub API error: 403 denied'))).toBe(
-    'forbidden'
+
+const remoteProject = {
+  kind: 'local',
+  machineId: 'machine-remote',
+  workspaceId: 'ws',
+  localProjectId: 'lp-1',
+} as MentionProjectSource;
+
+let searchRemote: ((term: string) => void) | undefined;
+function MentionFilesProbe(props: {
+  source: MentionProjectSource;
+  active: boolean;
+  text?: string;
+}) {
+  const { fileData, searchRemoteFiles } = useMentionProjectFiles(props.source, {
+    active: props.active,
+    hydrationText: props.text ?? '',
+  });
+  searchRemote = searchRemoteFiles;
+  return (
+    <span>
+      {fileData.status}:{fileData.entry?.paths.join(',')}
+    </span>
   );
+}
+
+function controlRequests(): Array<{ type: string; query?: string }> {
+  return state.control.mock.calls.map(([request]) => request as { type: string; query?: string });
+}
+
+it('fetches nothing for a selected repository until the file source is asked for', async () => {
+  state.fetch.mockResolvedValue({
+    defaultBranch: 'main',
+    headSha: 'a',
+    paths: ['src/app.ts'],
+    truncated: false,
+  });
+  const github = { kind: 'github', repoFullName: 'org/lazy' } as MentionProjectSource;
+
+  await act(async () => root.render(<MentionFilesProbe source={github} active={false} />));
+  expect(state.fetch).not.toHaveBeenCalled();
+  expect(container.textContent).toBe('loading:');
+
+  await act(async () => root.render(<MentionFilesProbe source={github} active />));
+  expect(state.fetch).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toBe('ready:src/app.ts');
+});
+
+it('searches a remote project on its machine instead of listing every file', async () => {
+  state.control.mockImplementation(async (request: { type: string; query: string }) => ({
+    ok: true,
+    type: 'local-project/search-files',
+    result: {
+      paths: request.query === 'src/old.ts' ? ['src/old.ts'] : ['src/button.tsx'],
+      truncated: false,
+    },
+  }));
+
+  await act(async () =>
+    root.render(<MentionFilesProbe source={remoteProject} active text="see @src/old.ts" />)
+  );
+  expect(controlRequests()).toEqual([
+    expect.objectContaining({ type: 'local-project/search-files', query: 'src/old.ts' }),
+  ]);
+  expect(container.textContent).toBe('ready:src/old.ts');
+
+  await act(async () => searchRemote?.('btn'));
+  await act(async () => searchRemote?.('btn'));
+  expect(controlRequests().map((request) => request.query)).toEqual(['src/old.ts', 'btn']);
+  expect(controlRequests().some((request) => request.type === 'local-project/list-files')).toBe(
+    false
+  );
+  expect(container.textContent).toBe('ready:src/button.tsx,src/old.ts');
+});
+
+it('opens the remote Files category with the host shallowest paths, loading until they arrive', async () => {
+  let resolve!: (value: unknown) => void;
+  state.control.mockReturnValue(
+    new Promise((r) => {
+      resolve = r;
+    })
+  );
+  const project = { ...remoteProject, localProjectId: 'lp-empty' } as MentionProjectSource;
+
+  await act(async () => root.render(<MentionFilesProbe source={project} active />));
+  expect(container.textContent).toBe('loading:');
+
+  await act(async () => searchRemote?.(''));
+  expect(controlRequests()).toEqual([
+    expect.objectContaining({ type: 'local-project/search-files', query: '' }),
+  ]);
+  expect(container.textContent).toBe('loading:');
+
+  await act(async () => {
+    resolve({
+      ok: true,
+      type: 'local-project/search-files',
+      result: { paths: ['README.md', 'package.json'], truncated: false },
+    });
+  });
+  expect(container.textContent).toBe('ready:package.json,README.md');
+});
+
+it('falls back to the full list when the remote daemon predates host search', async () => {
+  state.control.mockImplementation(async (request: { type: string }) =>
+    request.type === 'local-project/search-files'
+      ? unsupportedLocalProjectControlResponse('local-project/search-files')
+      : {
+          ok: true,
+          type: 'local-project/list-files',
+          result: { paths: ['legacy.ts'], truncated: false },
+        }
+  );
+  const legacyProject = { ...remoteProject, localProjectId: 'lp-legacy' } as MentionProjectSource;
+
+  await act(async () => root.render(<MentionFilesProbe source={legacyProject} active />));
+  await act(async () => searchRemote?.('leg'));
+  await act(async () => {});
+
+  expect(controlRequests().map((request) => request.type)).toEqual([
+    'local-project/search-files',
+    'local-project/list-files',
+  ]);
+  expect(searchRemote).toBeUndefined();
+  expect(container.textContent).toBe('ready:legacy.ts');
+});
+
+it('uses provider on-demand search and single-RPC checkPaths hydration without calling listFiles, retrying after transient checkPaths failure', async () => {
+  const listFiles = vi.fn(async () => {
+    throw new Error('listFiles must not be called when provider supports on-demand search');
+  });
+  const searchFiles = vi.fn(async (query: string) => [
+    { path: query ? `src/${query}.ts` : 'README.md', kind: 'text' as const },
+  ]);
+  let checkAttempts = 0;
+  const checkPaths = vi.fn(async (paths: readonly string[]) => {
+    checkAttempts += 1;
+    if (checkAttempts === 1) return null;
+    return {
+      existing: paths.filter((p) => p === 'src/existing.ts'),
+      directories: [],
+    };
+  });
+  const providerSource: MentionProjectSource = {
+    kind: 'provider',
+    provider: {
+      supportsOnDemandQueries: true,
+      listFiles,
+      searchFiles,
+      checkPaths,
+      openFile: vi.fn(),
+    } as never,
+  };
+
+  // First checkPaths times out (returns null); hydration latch must clear so the next update retries.
+  await act(async () =>
+    root.render(
+      <MentionFilesProbe
+        source={providerSource}
+        active
+        text="check @src/existing.ts and @src/missing.ts"
+      />
+    )
+  );
+  expect(container.textContent).toBe('ready:');
+
+  await act(async () =>
+    root.render(
+      <MentionFilesProbe
+        source={providerSource}
+        active
+        text="check @src/existing.ts and @src/missing.ts!"
+      />
+    )
+  );
+  expect(container.textContent).toBe('ready:src/existing.ts');
+
+  await act(async () => searchRemote?.('widget'));
+  expect(container.textContent).toBe('ready:src/existing.ts,src/widget.ts');
 });

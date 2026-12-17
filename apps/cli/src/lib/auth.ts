@@ -1,18 +1,12 @@
 import * as fs from 'fs';
-import path from 'path';
+import { ensureLodyDataDir } from '@lody/shared/node/installation-profile';
 import { getConfigPath } from '@/utils';
 import chalk from 'chalk';
 import ora from 'ora';
 import os from 'os';
 import { z } from 'zod';
 import { Logger, getLogger } from '../utils/logger';
-import {
-  getOrCreateStableMachineIdAsync,
-  LODY_AUTH_SITE_URL,
-  LODY_AUTH_URL,
-  SITE_APP_BASE_PATH,
-  SITE_URL,
-} from '@/utils/const';
+import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, SITE_APP_BASE_PATH, SITE_URL } from '@/utils/const';
 import { MACHINE_PAIRING_TOKEN_PREFIX } from '@lody/shared';
 import { openBrowser } from '@/utils/open-browser';
 import { createAuthClient } from 'better-auth/client';
@@ -20,6 +14,13 @@ import { apiKeyClient } from '@better-auth/api-key/client';
 import { deviceAuthorizationClient } from 'better-auth/client/plugins';
 import { convexClient } from '@convex-dev/better-auth/client/plugins';
 import { deriveConvexSiteUrl, normalizeBaseUrl } from './convex-site-url';
+import {
+  CredentialsUserSchema,
+  MachineIdSchema,
+  readCredentialsFile,
+  writeCredentialsFile,
+} from './credentials-file';
+import { getOrCreateMachineId, persistMachineId } from './machine-identity';
 import { normalizeAppBasePath } from './site-app-base-path';
 
 export interface UserInfo {
@@ -64,31 +65,6 @@ export type LoginResult =
   | ({ success: true } & AuthInfo)
   | { success: false; error: string; retryable?: boolean };
 export type LogoutResult = { success: true; user?: UserInfo } | { success: false; error: string };
-
-const UserInfoSchema = z
-  .object({
-    id: z.string(),
-    email: z.string(),
-    name: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-const MachineInfoSchema = z
-  .object({
-    machineName: z.string(),
-    machineId: z.string(),
-  })
-  .passthrough();
-
-const AuthInfoSchema = z
-  .object({
-    version: z.literal(3),
-    token: z.string(),
-    user: UserInfoSchema,
-    machine: MachineInfoSchema,
-    createdAt: z.string().optional(),
-  })
-  .passthrough();
 
 const DEVICE_CLIENT_ID = 'lody-cli';
 const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
@@ -181,7 +157,7 @@ const CliApiKeyCreateResponseSchema = z
     apiKey: z.string(),
     apiKeyId: z.string().optional(),
     apiKeyStart: z.string().nullable().optional(),
-    user: UserInfoSchema.nullable().optional(),
+    user: CredentialsUserSchema.nullable().optional(),
   })
   .passthrough();
 
@@ -193,8 +169,8 @@ const MachinePairingExchangeResponseSchema = z
 
 const SessionUserSchema = z
   .object({
-    id: z.string(),
-    email: z.string(),
+    id: z.string().min(1),
+    email: z.string().nullable().optional(),
     name: z.string().nullable().optional(),
   })
   .passthrough();
@@ -227,7 +203,7 @@ function readSessionUserFromResponse(response: unknown): UserInfo | null {
 
   return {
     id: parsed.data.id,
-    email: parsed.data.email,
+    email: parsed.data.email ?? '',
     name: parsed.data.name,
   };
 }
@@ -384,7 +360,7 @@ export class AuthClient {
   }
 
   async bootstrapFromSessionToken(sessionToken: string, machineName: string): Promise<LoginResult> {
-    const machineId = await getOrCreateStableMachineIdAsync();
+    const machineId = getOrCreateMachineId();
     return await this.finalizeLoginFromSessionToken({
       sessionToken,
       machineName,
@@ -409,7 +385,7 @@ export class AuthClient {
       return { success: false, error: 'Invalid API key. Generate a new key and retry.' };
     }
 
-    const machineId = await getOrCreateStableMachineIdAsync();
+    const machineId = getOrCreateMachineId();
     const authInfo = {
       token: accessToken,
       user: validation.user,
@@ -433,7 +409,7 @@ export class AuthClient {
       return { success: false, error: 'Invalid or expired machine connection token.' };
     }
 
-    const machineId = await getOrCreateStableMachineIdAsync();
+    const machineId = getOrCreateMachineId();
     let response: Response;
     try {
       response = await fetch(`${this.siteUrl}/api/cli/machine-pairing/exchange`, {
@@ -488,7 +464,7 @@ export class AuthClient {
   }
 
   async login(machineName: string): Promise<LoginResult> {
-    const machineId = await getOrCreateStableMachineIdAsync();
+    const machineId = getOrCreateMachineId();
 
     this.logger.debug(`[device-auth] siteUrl=${this.siteUrl} serverUrl=${this.serverUrl}`);
     const deviceCodeRes = await this.betterAuthClient.device.code({ client_id: DEVICE_CLIENT_ID });
@@ -540,7 +516,6 @@ export class AuthClient {
       }
     })();
 
-    // Step 2: 显示验证信息
     this.logger.info('\n' + chalk.yellow('='.repeat(50)));
     this.logger.info(chalk.bold('Device Authorization'));
     this.logger.info(chalk.yellow('='.repeat(50)));
@@ -558,7 +533,6 @@ export class AuthClient {
     }
     this.logger.info(chalk.yellow('='.repeat(50)) + '\n');
 
-    // Step 3: 轮询检查授权状态
     const spinner = ora('Waiting for authorization...').start();
 
     let authorized = false;
@@ -651,7 +625,6 @@ export class AuthClient {
       return { success: false, error: 'Authorization timed out' };
     }
 
-    // Step 4: exchange Better Auth session token -> long-lived CLI API key
     const result = await this.finalizeLoginFromSessionToken({
       sessionToken,
       machineName,
@@ -667,14 +640,14 @@ export class AuthClient {
   }
 
   logout(): LogoutResult {
-    // 检查是否有认证信息
     const existingAuth = loadAuthInfo();
     if (!existingAuth) {
       this.logger.debug('No authentication found. You are not logged in.');
       return { success: true, user: undefined };
     }
 
-    // 获取配置文件路径
+    persistMachineId(MachineIdSchema.parse(existingAuth.machine.machineId));
+
     const configPath = getConfigPath();
     try {
       fs.unlinkSync(configPath);
@@ -690,6 +663,8 @@ export class AuthClient {
     if (!existingAuth || existingAuth.token.trim() !== rejectedToken.trim()) {
       return 'not_current';
     }
+
+    persistMachineId(MachineIdSchema.parse(existingAuth.machine.machineId));
 
     try {
       fs.unlinkSync(getConfigPath());
@@ -760,48 +735,46 @@ export async function saveAuthInfo(
   user: UserInfo,
   machine: { machineName: string; machineId: string }
 ): Promise<void> {
-  const configPath = getConfigPath();
-  const configDir = path.dirname(configPath);
+  const dataDir = ensureLodyDataDir();
+  const machineId = MachineIdSchema.parse(machine.machineId);
 
-  // 确保目录存在
-  fs.mkdirSync(configDir, { recursive: true });
-
-  // 保存认证信息
-  const authData = {
-    version: 3,
-    token,
-    user,
-    machine,
-    createdAt: new Date().toISOString(),
-  };
-
-  fs.writeFileSync(configPath, JSON.stringify(authData, null, 2));
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(configPath, 0o600);
-    } catch {
-      // best effort
-    }
-  }
+  writeCredentialsFile(
+    {
+      version: 3,
+      token,
+      user,
+      machine: {
+        machineName: machine.machineName,
+        machineId,
+      },
+      createdAt: new Date().toISOString(),
+    },
+    dataDir
+  );
+  persistMachineId(machineId, { dataDir });
 }
 
 /**
  * 读取认证信息
  */
 export function loadAuthInfo(): AuthInfo | null {
-  try {
-    const configPath = getConfigPath();
-    const data = fs.readFileSync(configPath, 'utf-8');
-    const parsed = AuthInfoSchema.safeParse(JSON.parse(data));
-    if (!parsed.success) {
-      getLogger('auth').debug('Invalid credentials.json; please run `lody logout` + `lody login`');
-      return null;
-    }
-    return parsed.data;
-  } catch {
-    getLogger('auth').debug('Failed to load auth info from disk');
+  const auth = readCredentialsFile();
+  if (!auth) {
+    getLogger('auth').debug('Failed to load valid auth info from disk');
     return null;
   }
+  return {
+    token: auth.token,
+    user: {
+      id: auth.user.id,
+      email: auth.user.email ?? '',
+      name: auth.user.name,
+    },
+    machine: {
+      machineName: auth.machine.machineName ?? resolveDefaultMachineName(),
+      machineId: auth.machine.machineId,
+    },
+  };
 }
 
 /**
@@ -872,7 +845,7 @@ export async function validateExistingToken(
       userId,
       user: {
         id: parsed.data.user.id,
-        email: parsed.data.user.email,
+        email: parsed.data.user.email ?? '',
         name: parsed.data.user.name,
       },
     };
@@ -896,6 +869,10 @@ export type PerformLoginResult =
     }
   | { success: false; error: string };
 
+export function resolveDefaultMachineName(machineName?: string): string {
+  return machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || os.hostname();
+}
+
 /**
  * Perform the complete login flow including machine name prompt.
  * This function is reusable by both login and start commands.
@@ -905,9 +882,7 @@ export async function performLogin(
   logger: Logger,
   options?: { machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options?.machineName?.trim();
-
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options?.machineName);
 
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
 
@@ -930,8 +905,7 @@ export async function performLoginWithApiKey(
   logger: Logger,
   options: { apiKey: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options.machineName?.trim();
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Using provided API key for non-interactive login.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
@@ -955,7 +929,7 @@ export async function performLoginWithMachinePairingToken(
   logger: Logger,
   options: { pairingToken: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineName = options.machineName?.trim() || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Connecting this machine to Lody.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));

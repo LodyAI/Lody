@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
@@ -24,7 +25,10 @@ const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
 const workspacePackageNames = new Set();
 const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
+  '@loro-dev/loro-repo-engine',
   '@napi-rs/keyring',
+  'esbuild',
+  'zod',
   'better-sqlite3',
   'loro-crdt',
   '@lydell/node-pty',
@@ -41,7 +45,9 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
-  ['@loro-dev/roost-node', '0.2.0'],
+  ['@sorbetai/acp', '0.1.0-alpha.44'],
+  ['@sorbetai/control', '0.1.0-alpha.44'],
+  ['@loro-dev/roost-node', '0.4.0'],
 ]);
 
 for (const block of dependencyBlocks) {
@@ -81,6 +87,18 @@ for (const filePath of jsFiles) {
 
   scanLiteralImports(filePath, source, violations);
   scanVariableImports(filePath, source, packageVariables, violations);
+  if (
+    path.relative(distDir, filePath).replaceAll('\\', '/').startsWith('chunks/') &&
+    /new URL\(\s*['"]\.\.\/package\.json['"]\s*,\s*import\.meta\.url\s*\)/.test(source)
+  ) {
+    violations.push({
+      filePath,
+      line: 1,
+      column: 1,
+      kind: 'nested chunk relative manifest read',
+      specifier: '../package.json (resolves to nonexistent dist/package.json)',
+    });
+  }
 }
 
 if (violations.length > 0) {
@@ -98,14 +116,15 @@ if (violations.length > 0) {
 }
 
 checkPublishedRuntimeDependencies();
+checkSorbetOAuthFlowRegistration();
 runDeepSeekAdapterBundleSmoke();
 runGrokAdapterBundleSmoke();
 runDevinAdapterBundleSmoke();
 runPublishedRuntimeSmoke();
+runPublishedInternalCommandSmoke();
 runWorkspaceWatchWorkerSmoke();
 runDiffWorkerSmoke();
 runTurnDiffStoreWorkerSmoke();
-
 console.log('Published CLI bundle import check passed.');
 
 function listJsFiles(rootDir) {
@@ -250,6 +269,29 @@ function checkPublishedRuntimeDependencies() {
     '\nMove these packages to dependencies, optionalDependencies, or peerDependencies.'
   );
   process.exit(1);
+}
+
+// pi-ai lazy-loads OAuth flows through a variable specifier bundlers cannot follow.
+// Hosts register literal-import loaders via pi-ai/lazy-oauth; without it the fallback
+// import resolves against the vendor chunk at runtime and fails MODULE_NOT_FOUND on
+// chunks/github-copilot.js and friends. Tree-shaken registration means no login works.
+function checkSorbetOAuthFlowRegistration() {
+  const chunksDir = path.join(distDir, 'chunks');
+  const chunkName = fs
+    .readdirSync(chunksDir)
+    .find((name) => /^vendor-@earendil-works-pi-ai-[^/]+\.js$/u.test(name));
+  if (!chunkName) {
+    console.error('Published CLI bundle is missing the @earendil-works/pi-ai vendor chunk.');
+    process.exit(1);
+  }
+  const source = fs.readFileSync(path.join(chunksDir, chunkName), 'utf8');
+  if (!source.includes('registerBundledOAuthFlowLoaders(')) {
+    console.error(
+      'Published CLI bundle dropped the pi-ai OAuth flow registration. ' +
+        'Keep the @earendil-works/pi-ai/lazy-oauth registration import evaluated by the CLI entry graph.'
+    );
+    process.exit(1);
+  }
 }
 
 function checkExactPublishedRuntimeDependencies(publishedDependencyBlocks) {
@@ -446,6 +488,51 @@ originalExit(0);
       }
     }
     process.exit(1);
+  }
+}
+
+function runPublishedInternalCommandSmoke() {
+  const dataDir = fs.mkdtempSync(path.join(tmpdir(), 'lc-'));
+  const env = { ...process.env, LODY_DATA_DIR: dataDir, LODY_LOG_MODE: 'none' };
+  delete env.LODY_MCP_HTTP_TOKEN;
+  const run = (args) =>
+    spawnSync(process.execPath, [path.join(distDir, 'index.js'), ...args], {
+      cwd: cliRoot,
+      env,
+      input: '',
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+  try {
+    // The normal help route loads every command; the internal route must expose
+    // the same helper surface without loading the user-command registry.
+    const normal = run(['help', '__internal']);
+    const internal = run(['__internal', '--help']);
+    if (
+      normal.status !== 0 ||
+      internal.status !== 0 ||
+      !normal.stdout.includes('lody-mcp-http-host') ||
+      !normal.stdout.includes('lody-mcp-server') ||
+      normal.stdout !== internal.stdout ||
+      normal.stderr !== internal.stderr
+    ) {
+      throw new Error('Published internal command help differs from the normal CLI route');
+    }
+
+    const missingToken = run(['__internal', 'lody-mcp-http-host']);
+    if (
+      missingToken.status !== 2 ||
+      !missingToken.stderr.includes('LODY_MCP_HTTP_TOKEN is required')
+    ) {
+      throw new Error('Published MCP HTTP host did not reject its missing token');
+    }
+
+    const stdio = run(['__internal', 'lody-mcp-server']);
+    if (stdio.status !== 0) {
+      throw new Error(`Published MCP stdio entry did not close on EOF: ${stdio.stderr}`);
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

@@ -1,21 +1,25 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { cn } from '@lody/views/lib/cn';
 import { LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Button } from '@lody/ui/button';
 import type {
   PendingScheduledTask,
+  LineChange,
+  MachineId,
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
-  SessionPullRequestMeta,
+  SessionPullRequestView,
 } from '@lody/shared';
-import { sanitizeGoalObjective } from '@lody/shared';
-import { INFO_BAR_ELEVATION_CLASS } from '@/components/chat/composer-surface';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
+import { hasWorkspaceChanges, sanitizeGoalObjective } from '@lody/shared';
+import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
-import { cn } from '@/lib/utils';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
-import { ActionChip } from './info-chip';
+import { ActionChip, PopoverActionChip } from './info-chip';
 import {
   ContextChip,
   GoalChip,
@@ -30,10 +34,22 @@ import {
 } from './session-info-chips';
 import type { SessionStatusStripState } from './session-status-strip';
 import {
+  hasRoostHistorySyncNotice,
+  RoostHistorySyncIndicator,
   SessionSyncingIndicator,
   type SessionSyncIndicatorVariant,
 } from './session-syncing-indicator';
+import type { RoostHistorySyncState } from '@lody/shared';
 import { SessionMachineInfo } from './session-machine-info';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
+import type { SessionPullRequestLinksProps } from './session-pr-links';
 
 export type InfoBarItemKey = 'status' | 'goal' | 'schedule' | 'scheduleSource' | 'context';
 
@@ -43,6 +59,8 @@ export type SessionInfoBarProps = {
   machine?: SessionMachineInfo | null;
   /** Mobile keeps the target as an icon; its full name remains in the card. */
   compactMachineInfo?: boolean;
+  /** Manual wake handler for a sleeping cloud machine target. */
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
   /** The schedule that started this session; the chip is the way back to it. */
   scheduleSource?: { title: string; onOpen: () => void } | null;
   /**
@@ -69,8 +87,14 @@ export type SessionInfoBarProps = {
    *  path; drives the context chip's leading glyph and its click-to-copy. Omit
    *  for remote/repo-only sessions with no local path. */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
+  /** Every PR of the described context, `pr` first; more than one turns the
+   *  PR marker into a history list. */
+  prHistory?: readonly SessionPullRequestView[];
+  onOpenHistoryPr?: (view: SessionPullRequestView) => void;
+  /** Linked pull requests; the PR marker opens this list when set. */
+  prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions shown inside the context stage. */
   contextActions?: readonly ContextChipAction[];
   /** Open the complete working-tree diff from the context diffstat. */
@@ -79,19 +103,24 @@ export type SessionInfoBarProps = {
    *  cluster action with its own popover; never staged. Pass it only when a
    *  relation exists, so an otherwise empty bar still hides. */
   relations?: ReactNode;
+  /** Repositories of a multi-repository conversation: a plain cluster action
+   *  with its own popover, placed before Related sessions; never staged. */
+  projectMembers?: ReactNode;
   /** Open the session Browser panel. Renders a
    *  plain action chip in the cluster zone (no stage form). */
   onOpenBrowser?: () => void;
   onOpenIosSimulator?: () => void;
+  onOpenAndroidEmulator?: () => void;
   /** Mobile team workspace: persistent effective privacy status. */
   privateAccessStatus?: { label: string; description: string; onAction?: () => void };
-  diffStat?: { add: number; del: number } | null;
+  diffStat?: LineChange | null;
   /** Desktop-only ambient doc catch-up state: a quiet spinner pinned to the
    *  bar's right edge. Not a cluster/stage item — it must never steal focus
    *  or relayout the canonical order. */
   syncing?: boolean;
   /** Overrides `syncing` with a specific conversation content-sync state. */
   syncStatus?: SessionSyncIndicatorVariant | null;
+  historySync?: RoostHistorySyncState;
   /** Mobile native shell only: lift the bar above the session drawer's
    *  transparent z-30 left-edge swipe-back strip, which otherwise covers the
    *  leftmost ~48px of the row and swallows taps on the first chip. Same
@@ -131,24 +160,125 @@ export type SessionInfoBarProps = {
  * The message queue intentionally stays OUT of the bar — pending sends need
  * persistent visibility and direct manipulation next to the composer.
  */
-/* The queue sheet is inset past the rounded corners of the surface it sits on
-   (the bar pill or the composer), so its square bottom meets a straight edge. */
-const QUEUE_SHEET_INSET_CLASS = 'mx-3';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 
 const styles = stylex.create({
-  machineOnly: {
-    display: 'flex',
-    alignItems: 'center',
-    minWidth: 0,
-    height: space[8],
-    paddingInline: space[1.5],
-    containerType: 'inline-size',
-  },
+  simulatorChoices: { display: 'flex', flexDirection: 'column', gap: space[1], padding: space[2] },
   compactPrivateLabel: {
     display: {
       default: 'inline',
       '@container (max-width: 420px)': 'none',
     },
+  },
+  /** The queue sheet is inset past the rounded corners of the surface it sits
+   *  on (the bar pill or the composer), so its square bottom meets a straight
+   *  edge. */
+  queueSheet: { marginInline: themeSpace[3] },
+  bar: {
+    width: '100%',
+    flexShrink: 0,
+    backgroundColor: themeColors.background,
+    paddingBottom: themeSpace[2],
+  },
+  /** The native session drawer's transparent edge-back strip is z-30 and spans
+   *  the body's left 48px. Elevating this band keeps the leading chip
+   *  tappable; message body above still owns edge-back swipes. */
+  barEdgeGuard: { position: 'relative', zIndex: 40 },
+  barSpacer: {
+    height: themeSpace[1],
+    width: '100%',
+    flexShrink: 0,
+  },
+  surface: {
+    containerType: 'inline-size',
+    display: 'flex',
+    height: themeSpace[8],
+    width: '100%',
+    minWidth: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderWidth: '0.5px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      [DARK]: 'color-mix(in oklab, hsl(var(--input-border) / 1) 45%, transparent)',
+    },
+    borderRadius: themeRadius.lg,
+    backgroundColor: {
+      default: 'hsl(var(--composer))',
+      [DARK]: 'color-mix(in oklab, hsl(var(--input) / 1) 70%, transparent)',
+    },
+    paddingInline: themeSpace[2],
+  },
+  /** The machine button carries its own 8px padding (chips carry 4px): trim
+   *  the leading inset so the first glyph sits where a chip's would. */
+  surfaceWithMachine: { paddingLeft: themeSpace[1] },
+  /** Keep the queue sheet's top seam free of upward shadow bleed. */
+  surfaceWithQueue: { clipPath: 'inset(0 -6px -6px -6px)' },
+  privateAccessButton: {
+    display: 'inline-flex',
+    height: themeSpace[6],
+    maxWidth: '11rem',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1],
+    color: {
+      default: 'oklch(55.5% 0.163 48.998)',
+      [DARK]: 'var(--color-amber-300, oklch(87.9% 0.169 91.605))',
+    },
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  previewActionInk: {
+    color: {
+      default: 'var(--color-emerald-600, oklch(59.6% 0.145 163.225))',
+      [DARK]: 'var(--color-emerald-400, oklch(76.5% 0.177 163.223))',
+    },
+  },
+  privateAccessGlyph: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  privateAccessLabel: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: themeFontWeight.medium,
+  },
+  divider: {
+    height: themeSpace[3.5],
+    width: '1px',
+    flexShrink: 0,
+    backgroundColor: 'hsl(var(--muted-foreground) / 0.25)',
+  },
+  stage: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    alignItems: 'center',
+  },
+  ambientSync: {
+    marginLeft: 'auto',
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+  },
+  ambientSyncLabel: {
+    display: { default: 'none', '@container (min-width: 560px)': 'inline' },
   },
 });
 
@@ -156,6 +286,7 @@ export function SessionInfoBar({
   status,
   machine,
   compactMachineInfo = false,
+  onWakeCloudMachine,
   goal,
   goalCommands,
   goalPendingCommand,
@@ -171,22 +302,30 @@ export function SessionInfoBar({
   workspaceLocation,
   pr,
   onOpenPr,
+  prHistory,
+  onOpenHistoryPr,
+  prLinks,
   contextActions,
   onOpenAllChanges,
   relations,
+  projectMembers,
   onOpenBrowser,
   onOpenIosSimulator,
+  onOpenAndroidEmulator,
   privateAccessStatus,
   diffStat,
   syncing = false,
   syncStatus,
+  historySync,
   protectFromEdgeBackZone = false,
   initialStage,
   queue,
 }: SessionInfoBarProps) {
   const { t } = useTranslation();
-  const hasDiff = diffStat != null && diffStat.add + diffStat.del > 0;
-  const hasContext = !!pr || !!projectName || !!branch || hasDiff || !!contextActions?.length;
+  const hasDiff = hasWorkspaceChanges(diffStat);
+  const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
+  const hasContext =
+    !!pr || hasPrLinks || !!projectName || !!branch || hasDiff || !!contextActions?.length;
   const goalObjective = goal ? sanitizeGoalObjective(goal.objective) : '';
   const hasGoal = !!goal && !!goalObjective;
   const scheduleSignature = useScheduledTaskSignature(scheduledTasks);
@@ -207,7 +346,6 @@ export function SessionInfoBar({
 
   const [stage, setStage] = useState<InfoBarItemKey | null>(initialStage ?? defaultKey);
 
-  // ── Recency-driven focus ─────────────────────────────────────────────
   // Each item has a change signature; when it changes after mount, that item
   // takes the stage. Purely last-event-wins, no priority tiers.
   const statusSignature = status
@@ -217,9 +355,10 @@ export function SessionInfoBar({
   const contextSignature = hasContext
     ? [
         pr?.url ?? '',
+        prLinks?.items.map((item) => item.url).join(',') ?? '',
         projectName ?? '',
         branch ?? '',
-        diffStat ? `${diffStat.add}:${diffStat.del}` : '',
+        diffStat ? `${diffStat.add}:${diffStat.del}:${diffStat.files ?? ''}` : '',
         contextActions?.map((action) => action.id).join(',') ?? '',
       ].join('|')
     : null;
@@ -265,21 +404,24 @@ export function SessionInfoBar({
   const hasMachine = !!machine?.name.trim();
   const hasSurfaceContent = !!(
     defaultKey ||
+    projectMembers ||
     relations ||
     onOpenBrowser ||
     onOpenIosSimulator ||
+    onOpenAndroidEmulator ||
     ambientSync ||
     privateAccessStatus
   );
   if (!hasSurfaceContent && !hasMachine) {
-    return queue ? (
-      <div className="w-full shrink-0 bg-background">
+    return queue || hasRoostHistorySyncNotice(historySync) ? (
+      <div {...stylex.props(styles.bar)}>
         <ConversationColumn>
-          <div className={QUEUE_SHEET_INSET_CLASS}>{queue}</div>
+          {historySync && <RoostHistorySyncIndicator state={historySync} />}
+          {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
         </ConversationColumn>
       </div>
     ) : (
-      <div aria-hidden="true" className="h-1 w-full shrink-0" />
+      <div aria-hidden="true" {...stylex.props(styles.barSpacer)} />
     );
   }
 
@@ -295,7 +437,14 @@ export function SessionInfoBar({
         : ({ mode: 'stage' } as const);
     switch (key) {
       case 'status':
-        return status ? <StatusChip key={key} state={status} {...itemMode} /> : null;
+        return status ? (
+          <StatusChip
+            key={key}
+            state={status}
+            onWakeCloudMachine={onWakeCloudMachine}
+            {...itemMode}
+          />
+        ) : null;
       case 'goal':
         return hasGoal && goal ? (
           <GoalChip
@@ -330,6 +479,9 @@ export function SessionInfoBar({
             workspaceLocation={workspaceLocation}
             pr={pr}
             onOpenPr={onOpenPr}
+            prHistory={prHistory}
+            onOpenHistoryPr={onOpenHistoryPr}
+            prLinks={prLinks}
             actions={contextActions}
             onOpenAllChanges={onOpenAllChanges}
             diffStat={diffStat}
@@ -348,59 +500,59 @@ export function SessionInfoBar({
     (key) => present[key] && key !== stagedKey
   );
   const clusterNonEmpty =
-    hasMachine || clusterKeys.length > 0 || !!relations || !!onOpenBrowser || !!onOpenIosSimulator;
+    hasMachine ||
+    clusterKeys.length > 0 ||
+    !!projectMembers ||
+    !!relations ||
+    !!onOpenBrowser ||
+    !!onOpenIosSimulator ||
+    !!onOpenAndroidEmulator;
 
-  const surfaceProps = hasSurfaceContent
-    ? {
-        className: cn(
-          '@container flex h-8 w-full min-w-0 select-none items-center gap-1.5 rounded-lg border-[0.5px] border-foreground/[0.10] bg-[hsl(var(--composer))] px-2 dark:border-input-border/45 dark:bg-input/70',
-          INFO_BAR_TEXT_CLASS,
-          // The machine button carries its own 8px padding (chips carry 4px):
-          // trim the leading inset so the first glyph sits where a chip's would.
-          hasMachine && 'pl-1',
-          INFO_BAR_ELEVATION_CLASS,
-          // Keep the queue sheet's top seam free of upward shadow bleed.
-          queue && '[clip-path:inset(0_-6px_-6px_-6px)]'
-        ),
-      }
-    : stylex.props(styles.machineOnly);
+  const surfaceStyleProps = stylex.props(
+    styles.surface,
+    composerSurfaceStyles.infoBarElevation,
+    hasMachine && styles.surfaceWithMachine,
+    Boolean(queue) && styles.surfaceWithQueue
+  );
+  const surfaceProps = {
+    ...surfaceStyleProps,
+    className: cn(surfaceStyleProps.className, INFO_BAR_TEXT_CLASS),
+  };
+
+  const barProps = stylex.props(styles.bar, protectFromEdgeBackZone && styles.barEdgeGuard);
+  const privateAccessButtonProps = stylex.props(styles.privateAccessButton);
+  const privateAccessLabelProps = stylex.props(styles.privateAccessLabel);
 
   return (
     // Light: same fill and lift as the session composer. Dark: recessed input.
-    <div
-      className={cn(
-        'w-full shrink-0 bg-background pb-2',
-        /* Gutter is on ConversationColumn (same as stream + composer).
-           The native session drawer's transparent edge-back strip is z-30 and
-           spans the body's left 48px. Elevating this band keeps the leading
-           chip tappable; message body above still owns edge-back swipes. */
-        protectFromEdgeBackZone && 'relative z-40'
-      )}
-    >
+    <div {...barProps}>
       {/* Same centered width as the composer content, so the bar and the
           input box share edges. */}
       <ConversationColumn>
-        {queue ? <div className={QUEUE_SHEET_INSET_CLASS}>{queue}</div> : null}
+        {historySync && <RoostHistorySyncIndicator state={historySync} />}
+        {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
         <div data-info-bar-surface="" {...surfaceProps}>
           {hasMachine && machine ? (
             <SessionMachineInfo
               key={machine.machineId}
               machine={machine}
               compact={compactMachineInfo}
+              onWake={onWakeCloudMachine}
             />
           ) : null}
           {privateAccessStatus ? (
             <button
               type="button"
-              className="inline-flex h-6 max-w-[11rem] shrink-0 items-center gap-1 rounded-md px-1 text-amber-700 transition-colors hover:bg-muted-foreground/10 dark:text-amber-300"
+              {...privateAccessButtonProps}
               title={privateAccessStatus.description}
               aria-label={privateAccessStatus.description}
               onClick={privateAccessStatus.onAction}
             >
-              <LockKeyhole className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <LockKeyhole {...stylex.props(styles.privateAccessGlyph)} aria-hidden="true" />
               <span
+                {...privateAccessLabelProps}
                 className={cn(
-                  'truncate font-medium',
+                  privateAccessLabelProps.className,
                   compactMachineInfo && stylex.props(styles.compactPrivateLabel).className
                 )}
               >
@@ -410,41 +562,76 @@ export function SessionInfoBar({
           ) : null}
           {privateAccessStatus &&
           (clusterKeys.length > 0 ||
+            projectMembers ||
             relations ||
             onOpenBrowser ||
             onOpenIosSimulator ||
+            onOpenAndroidEmulator ||
             stagedKey) ? (
-            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-muted-foreground/25" />
+            <span aria-hidden="true" {...stylex.props(styles.divider)} />
           ) : null}
           {clusterKeys.map((key) => renderItem(key, 'cluster'))}
-          {/* Relations and Browser are plain actions with no stage form. */}
+          {/* Repositories, Relations and Browser are plain actions with no stage form. */}
+          {projectMembers}
           {relations}
           {onOpenBrowser ? (
             <ActionChip
               icon={MonitorPlay}
               label={t('sessions.browser.openPreview', 'Open preview')}
-              textClassName="text-emerald-600 dark:text-emerald-400"
+              textClassName={stylex.props(styles.previewActionInk).className}
               onAction={onOpenBrowser}
             />
           ) : null}
-          {onOpenIosSimulator ? (
+          {onOpenIosSimulator && onOpenAndroidEmulator ? (
+            <PopoverActionChip
+              sizing="content"
+              icon={Smartphone}
+              label={`${t('sessions.detailTabs.iosSimulator', 'iOS Simulator')} / ${t('sessions.detailTabs.androidEmulator', 'Android Emulator')}`}
+              content={(close) => (
+                <div {...stylex.props(styles.simulatorChoices)}>
+                  <Button
+                    variant="ghost"
+                    onClick={() => {
+                      close();
+                      onOpenIosSimulator();
+                    }}
+                  >
+                    {t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    onClick={() => {
+                      close();
+                      onOpenAndroidEmulator();
+                    }}
+                  >
+                    {t('sessions.detailTabs.androidEmulator', 'Android Emulator')}
+                  </Button>
+                </div>
+              )}
+            />
+          ) : onOpenIosSimulator || onOpenAndroidEmulator ? (
             <ActionChip
               icon={Smartphone}
-              label={t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
-              textClassName="text-emerald-600 dark:text-emerald-400"
-              onAction={onOpenIosSimulator}
+              label={
+                onOpenIosSimulator
+                  ? t('sessions.detailTabs.iosSimulator', 'iOS Simulator')
+                  : t('sessions.detailTabs.androidEmulator', 'Android Emulator')
+              }
+              textClassName={stylex.props(styles.previewActionInk).className}
+              onAction={(onOpenIosSimulator ?? onOpenAndroidEmulator)!}
             />
           ) : null}
           {/* The divider is what marks the staged item as active (the stage
               icon has no highlight bg), so it must stay clearly visible —
               plain bg-border melts into the pill in light theme. */}
           {stagedKey && clusterNonEmpty ? (
-            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-muted-foreground/25" />
+            <span aria-hidden="true" {...stylex.props(styles.divider)} />
           ) : null}
           {/* key remounts the stage per item so any open popover state resets
               on hand-off. */}
           {stagedKey ? (
-            <div key={stagedKey} className="flex min-w-0 flex-1 items-center">
+            <div key={stagedKey} {...stylex.props(styles.stage)}>
               {renderItem(stagedKey, 'stage')}
             </div>
           ) : null}
@@ -455,10 +642,10 @@ export function SessionInfoBar({
               ml-auto keeps the spinner pinned right; with a stage present
               its flex-1 has already eaten the space (no-op). */}
           {ambientSync ? (
-            <span className="ml-auto inline-flex shrink-0 items-center">
+            <span {...stylex.props(styles.ambientSync)}>
               <SessionSyncingIndicator
                 variant={ambientSync}
-                labelClassName="hidden @[560px]:inline"
+                labelClassName={stylex.props(styles.ambientSyncLabel).className}
               />
             </span>
           ) : null}

@@ -1,3 +1,7 @@
+import {
+  cliNodeExecutableRequiresElectronRunAsNode,
+  getCliNodeExecutable,
+} from '@/lib/managed-daemon-release';
 import path from 'node:path';
 import {
   accessSync,
@@ -5,14 +9,16 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   symlinkSync,
   linkSync,
   copyFileSync,
   lstatSync,
+  unlinkSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { writeIfChanged } from './shell-file-utils';
+import { buildWindowsNodeCmdLauncher, writeIfChanged } from './shell-file-utils';
 import { githubCredentialRuntime } from './github-credential-runtime';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -62,11 +68,41 @@ const sleepSync = (ms: number): void => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
 
-const probeExecPathOnce = (realGit: string): string =>
-  execFileSync(realGit, ['--exec-path'], {
+const normalizeComparablePath = (value: string): string => {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+const toComparablePath = (value: string): string => {
+  try {
+    return normalizeComparablePath(realpathSync.native(value));
+  } catch {
+    return normalizeComparablePath(value);
+  }
+};
+
+const isWithinDirectory = (candidate: string, directory: string): boolean => {
+  const normalizedCandidate = toComparablePath(candidate);
+  const normalizedDirectory = toComparablePath(directory);
+  const relative = path.relative(normalizedDirectory, normalizedCandidate);
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+};
+
+const probeExecPathOnce = (realGit: string): string => {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'GIT_EXEC_PATH') delete env[key];
+  }
+  env.LODY_GIT_NATIVE = '1';
+  return execFileSync(realGit, ['--exec-path'], {
     encoding: 'utf8',
+    env,
     timeout: EXEC_PATH_PROBE_TIMEOUT_MS,
   }).trim();
+};
 
 const probeExecPath = (realGit: string, once: (realGit: string) => string): string => {
   let lastError: unknown;
@@ -89,7 +125,7 @@ const probeExecPath = (realGit: string, once: (realGit: string) => string): stri
  * spawn failure it could hit — while a mismatched marker remains an emergency
  * fallback when the probe itself fails.
  */
-const readTransportMarker = (markerPath: string): TransportMarker | null => {
+const readTransportMarker = (markerPath: string, directory: string): TransportMarker | null => {
   try {
     const parsed = JSON.parse(readFileSync(markerPath, 'utf8')) as Partial<TransportMarker>;
     if (parsed.version !== 1) return null;
@@ -103,6 +139,9 @@ const readTransportMarker = (markerPath: string): TransportMarker | null => {
       return null;
     }
     if (!existsSync(execPath) || !isExecutableFile(nativeGit)) return null;
+    if (isWithinDirectory(execPath, directory) || isWithinDirectory(nativeGit, directory)) {
+      return null;
+    }
     return { version: 1, realGit, statePath, execPath, nativeGit };
   } catch {
     return null;
@@ -117,28 +156,62 @@ export function ensureGitHubGitTransport(
   options: GitHubGitTransportOptions = {}
 ): void {
   const markerPath = path.join(directory, TRANSPORT_MARKER_NAME);
-  const marker = readTransportMarker(markerPath);
+  const marker = readTransportMarker(markerPath, directory);
   const current = marker?.realGit === realGit && marker.statePath === statePath ? marker : null;
   let execPath: string;
   let nativeGit: string;
   if (current) {
     ({ execPath, nativeGit } = current);
   } else {
+    let probeError: unknown;
+    let probeFailed = false;
+    let probedLayout: { execPath: string; nativeGit: string } | null = null;
     try {
-      execPath = probeExecPath(realGit, options.probeExecPathOnce ?? probeExecPathOnce);
-      const coreGit = path.join(execPath, process.platform === 'win32' ? 'git.exe' : 'git');
-      nativeGit = existsSync(coreGit) ? coreGit : realGit;
+      const probedExecPath = probeExecPath(realGit, options.probeExecPathOnce ?? probeExecPathOnce);
+      const coreGit = path.join(probedExecPath, process.platform === 'win32' ? 'git.exe' : 'git');
+      const probedNativeGit = existsSync(coreGit) ? coreGit : realGit;
+      if (
+        !isWithinDirectory(probedExecPath, directory) &&
+        !isWithinDirectory(probedNativeGit, directory)
+      ) {
+        probedLayout = { execPath: probedExecPath, nativeGit: probedNativeGit };
+      }
     } catch (error) {
-      // Without a recorded layout there is nothing to regenerate the adapters
-      // from. A machine that cannot spawn here cannot spawn the agent either.
-      if (!marker) throw error;
+      probeError = error;
+      probeFailed = true;
+    }
+    if (probedLayout) {
+      ({ execPath, nativeGit } = probedLayout);
+    } else if (marker) {
       // The layout recorded for a different realGit still names a working Git;
       // regenerating from it is better than failing session startup on a
       // transient spawn error (for example EAGAIN).
       options.logger?.warn(
-        `Git exec-path probe failed; reusing the recorded transport layout: ${formatErrorMessage(error)}`
+        probeFailed
+          ? `Git exec-path probe failed; reusing the recorded transport layout: ${formatErrorMessage(probeError)}`
+          : 'Git exec-path probe resolved inside the transport wrapper directory; reusing the recorded transport layout'
       );
       ({ execPath, nativeGit } = marker);
+    } else if (probeFailed) {
+      // Without a recorded layout there is nothing to regenerate the adapters
+      // from. A machine that cannot spawn here cannot spawn the agent either.
+      throw probeError;
+    } else if (path.isAbsolute(realGit) && !isWithinDirectory(realGit, directory)) {
+      const fallbackExecPath = path.dirname(realGit);
+      if (isWithinDirectory(fallbackExecPath, directory)) {
+        throw new Error(
+          `Git exec-path probe resolved inside the transport wrapper directory: ${directory}`
+        );
+      }
+      options.logger?.warn(
+        'Git exec-path probe resolved inside the transport wrapper directory; falling back to realGit'
+      );
+      execPath = fallbackExecPath;
+      nativeGit = realGit;
+    } else {
+      throw new Error(
+        `Git exec-path probe resolved inside the transport wrapper directory: ${directory}`
+      );
     }
   }
   writeIfChanged(path.join(directory, 'package.json'), '{"type":"commonjs"}\n');
@@ -263,6 +336,29 @@ main().catch(error => { diagnostic('git', 'failed', error); process.exitCode = 1
       continue;
     const target = path.join(directory, name);
     if (existsSync(target)) continue;
+    // existsSync follows links and also returns false on access errors. Only
+    // remove a cached link when stat confirms that its target is missing.
+    try {
+      if (lstatSync(target).isSymbolicLink()) {
+        try {
+          statSync(target);
+          continue;
+        } catch (error) {
+          if (
+            !(
+              error instanceof Error &&
+              'code' in error &&
+              (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+            )
+          ) {
+            throw error;
+          }
+        }
+        unlinkSync(target);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    }
     const original = path.join(execPath, name);
     try {
       symlinkSync(original, target);
@@ -283,6 +379,11 @@ main().catch(error => { diagnostic('git', 'failed', error); process.exitCode = 1
     String.raw`#!/usr/bin/env node
 const { spawn } = require('child_process');
 const path = require('path');
+// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native git,
+// hooks, and spawned editors never inherit it.
+for (const key of Object.keys(process.env)) {
+  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
+}
 const args = process.argv.slice(2);
 let command;
 for (let i = 0; i < args.length; i++) {
@@ -311,7 +412,9 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
   if (process.platform === 'win32') {
     writeIfChanged(
       path.join(directory, 'git.cmd'),
-      `@echo off\r\n"${process.execPath}" "%~dp0git" %*\r\n`
+      buildWindowsNodeCmdLauncher(getCliNodeExecutable(), 'git', {
+        electronRunAsNode: cliNodeExecutableRequiresElectronRunAsNode(),
+      })
     );
   }
   // Written last: a marker exists only for a fully materialized transport.

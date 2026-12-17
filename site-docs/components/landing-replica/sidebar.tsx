@@ -59,6 +59,66 @@ const SIDEBAR_COPY: Record<
     githubRepos: 'GitHub Worktrees',
     mergeable: '可合并',
   },
+  'zh-hant': {
+    home: '新對話',
+    search: '搜尋',
+    back: '上一頁',
+    forward: '下一頁',
+    localProjects: '本機專案',
+    chats: '對話',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: '可合併',
+  },
+  ja: {
+    home: '新しいチャット',
+    search: '検索',
+    back: '戻る',
+    forward: '進む',
+    localProjects: 'ローカルプロジェクト',
+    chats: 'チャット',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: 'マージ可能',
+  },
+  ko: {
+    home: '새 대화',
+    search: '검색',
+    back: '뒤로',
+    forward: '앞으로',
+    localProjects: '로컬 프로젝트',
+    chats: '대화',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: '병합 가능',
+  },
+  es: {
+    home: 'Nuevo chat',
+    search: 'Buscar',
+    back: 'Atrás',
+    forward: 'Adelante',
+    localProjects: 'Proyectos locales',
+    chats: 'Chats',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: 'Fusionable',
+  },
+  fr: {
+    home: 'Nouvelle discussion',
+    search: 'Rechercher',
+    back: 'Précédent',
+    forward: 'Suivant',
+    localProjects: 'Projets locaux',
+    chats: 'Discussions',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: 'Fusionnable',
+  },
+  ru: {
+    home: 'Новый чат',
+    search: 'Поиск',
+    back: 'Назад',
+    forward: 'Вперёд',
+    localProjects: 'Локальные проекты',
+    chats: 'Чаты',
+    githubRepos: 'GitHub Worktrees',
+    mergeable: 'Готов к слиянию',
+  },
 };
 
 // ---- PR status icon (sidebar-row-shared `SessionPrIcon`) ---------------------
@@ -233,7 +293,16 @@ function SessionListRowView({
     ) : hasPr || showMergeablePill ? (
       <span className="flex select-none items-center gap-1.5 text-[0.75em] tabular-nums text-sidebar-foreground-muted/80">
         {showMergeablePill ? <MergeablePill label={mergeableLabel} /> : null}
-        {hasPr ? <ReplicaPrIcon status={prStatus} ciState={row.prCiState} /> : null}
+        {hasPr ? (
+          // Same 20px reserve as the app's compact `SessionPrIcon`: the end slot
+          // centers a lone mark, so the pill must not be what widens that box.
+          <span
+            data-session-pr-icon-anchor=""
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center"
+          >
+            <ReplicaPrIcon status={prStatus} ciState={row.prCiState} />
+          </span>
+        ) : null}
       </span>
     ) : undefined;
 

@@ -1,12 +1,29 @@
+import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { closeDesktopE2eeAccount } from '../../services/e2ee-account-runtime'
 import { productWindows } from '../../window-state'
-import { getIpcContext, IpcMethod, IpcService } from 'electron-ipc-decorator'
+import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
   ElectronDevEmailPasswordSignInInputSchema,
   type ElectronDevEmailPasswordSignInInput
 } from '@lody/shared/electron-ipc'
 import { assertProductWindowSender } from '../assert-sender'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+import {
+  dropAllWorkspaceConversationSearch,
+  dropWorkspaceConversationSearch
+} from './native-workspace-meta-ipc'
+
+function organizationIdFromPayload(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const record = payload as { organizationId?: unknown; workspaceId?: unknown }
+  if (typeof record.organizationId === 'string' && record.organizationId) {
+    return record.organizationId
+  }
+  if (typeof record.workspaceId === 'string' && record.workspaceId) {
+    return record.workspaceId
+  }
+  return undefined
+}
 
 function assertAuthSender(): void {
   const { event } = getIpcContext()
@@ -18,7 +35,7 @@ const workspaceSelections = new WeakMap<
   { organizationId?: string; organizationSlug?: string }
 >()
 
-export class AuthIpc extends IpcService {
+export class AuthIpc extends ProductWindowIpcService {
   static override readonly groupName = 'auth'
 
   @IpcMethod()
@@ -47,6 +64,7 @@ export class AuthIpc extends IpcService {
     for (const window of productWindows) {
       if (window.webContents !== sender) window.destroy()
     }
+    await dropAllWorkspaceConversationSearch().catch(() => {})
     await closeDesktopE2eeAccount({ signOut: () => getIpcServiceDeps().authService.signOut() })
   }
 
@@ -173,7 +191,12 @@ export class AuthIpc extends IpcService {
     let accepted = false
     try {
       const result = await getIpcServiceDeps().authService.getActiveOrganization(payload, query)
-      accepted = Boolean(result.data && !result.error)
+      accepted =
+        typeof result === 'object' &&
+        result !== null &&
+        'data' in result &&
+        Boolean(result.data) &&
+        !('error' in result && result.error != null)
       return result
     } finally {
       if (!accepted && workspaceSelections.get(sender) === query) {
@@ -198,12 +221,22 @@ export class AuthIpc extends IpcService {
   @IpcMethod()
   async deleteOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationDelete(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationDelete(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 
   @IpcMethod()
   async leaveOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationLeave(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationLeave(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 }

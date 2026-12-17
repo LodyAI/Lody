@@ -1,12 +1,17 @@
+import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { existsSync } from 'node:fs';
 import { prepareMagpieRuntime } from './magpie-runtime';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
+import builtinAcpLaunchJson from '../../../../packages/shared/src/acp/builtin-acp-launch.json';
 
 import {
   type AgentConfigCliType,
+  COMPAT_REGISTRY_ACP_AGENTS,
   DEEPSEEK_HARNESS_BASE_URL_ENV,
   type BuiltinRuntimeOverrides,
   type CliType,
@@ -27,10 +32,12 @@ import { getAcpBinaryManager } from '@/agent/acp-binary-manager';
 import {
   BUILTIN_CLAUDE_CAPABILITY_SOURCE_VERSION,
   BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION,
+  formatBuiltinCodexCapabilitySourceVersion,
   BUILTIN_GROK_CAPABILITY_SOURCE_VERSION,
   BUILTIN_KIMI_CAPABILITY_SOURCE_VERSION,
   CLAUDE_ACP_ADAPTER_VERSION,
   CLAUDE_AGENT_SDK_VERSION,
+  ANTIGRAVITY_RUNTIME_VERSION,
   CODEX_ACP_ADAPTER_VERSION,
   getManagedAgentRuntimeManager,
   GROK_ACP_ADAPTER_VERSION,
@@ -45,6 +52,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { getManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
 import { getGhShimSessionBinRoot } from '@/lib/gh-shim-script';
+import { getLogger } from '@/utils/logger';
 import {
   DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION,
   resolveDeepSeekHarnessProcessLaunch,
@@ -128,7 +136,62 @@ export type ResolveBuiltinAuthenticationProcessLaunchInput = ResolveACPSettingIn
   signal?: AbortSignal;
 };
 
+type BuiltinLaunchSpec = {
+  agentType: string;
+  kind: string;
+  adapterFile: string | null;
+  runtimeName: string | null;
+  overrideKey: string | null;
+  exeEnvKey: string | null;
+  command?: string;
+  packageName?: string;
+  packageVersion?: string;
+  defaultArgs: readonly string[];
+  staticEnv: Readonly<Record<string, string>>;
+  authArgs: { login: readonly string[] | null; status: readonly string[] | null } | null;
+};
+
+type RawBuiltinLaunchEntry = (typeof builtinAcpLaunchJson.builtins)[number];
+
+function parseBuiltinStaticEnv(
+  raw: Readonly<Record<string, string | undefined>>,
+  agentType: string
+): Readonly<Record<string, string>> {
+  const staticEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    if (typeof value !== 'string') {
+      throw new Error(`Invalid staticEnv entry '${key}' for builtin '${agentType}'`);
+    }
+    staticEnv[key] = value;
+  }
+  return staticEnv;
+}
+
+function toBuiltinLaunchSpec(entry: RawBuiltinLaunchEntry): BuiltinLaunchSpec {
+  return {
+    ...entry,
+    staticEnv: parseBuiltinStaticEnv(entry.staticEnv, entry.agentType),
+  };
+}
+
+const builtinLaunchByType: Record<string, BuiltinLaunchSpec> = Object.fromEntries(
+  builtinAcpLaunchJson.builtins.map((entry): [string, BuiltinLaunchSpec] => {
+    const spec = toBuiltinLaunchSpec(entry);
+    return [spec.agentType, spec];
+  })
+);
+
+function getBuiltinLaunchSpec(agentType: string): BuiltinLaunchSpec {
+  const spec = builtinLaunchByType[agentType];
+  if (!spec) {
+    throw new Error(`Missing builtin ACP launch spec for '${agentType}'`);
+  }
+  return spec;
+}
+
 export const BuiltinACPSetting: Record<CliType, ACPSetting> = {
+  antigravity: { packageName: 'antigravity', version: ANTIGRAVITY_RUNTIME_VERSION, binName: 'agy' },
   devin: {
     packageName: 'acp-extension-devin',
     version: DEVIN_ACP_ADAPTER_VERSION,
@@ -158,12 +221,7 @@ export const BuiltinACPSetting: Record<CliType, ACPSetting> = {
     packageName: 'acp-extension-codex',
     version: CODEX_ACP_ADAPTER_VERSION,
     binName: 'acp-extension-codex',
-    args: [
-      '-c',
-      'shell_environment_policy.ignore_default_excludes=true',
-      '-c',
-      'features.goals=true',
-    ],
+    args: [...getBuiltinLaunchSpec('codex').defaultArgs],
   },
 };
 
@@ -176,6 +234,15 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
+export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
+const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
+// This identifies the delivered connector; ACP initialize identifies the running service.
+const sorbetLaunchSpec = getBuiltinLaunchSpec('sorbet');
+if (!sorbetLaunchSpec.packageName || !sorbetLaunchSpec.packageVersion) {
+  throw new Error("Missing packageName or packageVersion in builtin ACP launch spec for 'sorbet'");
+}
+const SORBET_ACP_PACKAGE_NAME = sorbetLaunchSpec.packageName;
+const SORBET_ACP_VERSION = sorbetLaunchSpec.packageVersion;
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
@@ -201,58 +268,8 @@ const DEFAULT_ACP_PATH_RELATIVE_DIRS = ['.local/bin', 'bin', '.claude/local'] as
 const KIMI_CODE_ACP_PATH_RELATIVE_DIR = '.kimi-code/bin';
 
 const registryAgentsById: Record<string, RegistryAcpAgent> = Object.fromEntries(
-  REGISTRY_ACP_AGENTS.map((agent) => [agent.id, agent])
+  [...REGISTRY_ACP_AGENTS, ...COMPAT_REGISTRY_ACP_AGENTS].map((agent) => [agent.id, agent])
 );
-// Keep existing providers and stored turns runnable until their owner chooses
-// migration. This compatibility entry is deliberately absent from the catalog.
-registryAgentsById['pi-acp'] = {
-  id: 'pi-acp',
-  name: 'Pi ACP (legacy)',
-  version: '0.0.33',
-  distribution: { npx: { package: 'pi-acp@0.0.33' } },
-};
-
-// Removed from discovery only: persisted registry providers retain their launch contract.
-for (const id of ['kimi', 'kimi-code']) {
-  registryAgentsById[id] = {
-    id,
-    name: id === 'kimi' ? 'Kimi CLI' : 'Kimi Code CLI',
-    version: 'local',
-    distribution: { local: { command: 'kimi', args: ['acp'], versionArgs: ['-V'] } },
-  };
-}
-registryAgentsById.dimcode = {
-  id: 'dimcode',
-  name: 'DimCode',
-  version: '0.5.12',
-  distribution: { npx: { package: 'dimcode@0.5.12', args: ['acp'] } },
-};
-registryAgentsById.devin = {
-  id: 'devin',
-  name: 'Devin',
-  version: '3000.11.3',
-  distribution: {
-    binary: Object.fromEntries(
-      (
-        [
-          ['darwin-aarch64', 'aarch64-apple-darwin'],
-          ['darwin-x86_64', 'x86_64-apple-darwin'],
-          ['linux-aarch64', 'aarch64-unknown-linux'],
-          ['linux-x86_64', 'x86_64-unknown-linux'],
-          ['windows-aarch64', 'aarch64-pc-windows'],
-          ['windows-x86_64', 'x86_64-pc-windows'],
-        ] as const
-      ).map(([platform, target]) => [
-        platform,
-        {
-          archive: `https://static.devin.ai/cli/3000.11.3/devin-3000.11.3-${target}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`,
-          cmd: platform.startsWith('windows-') ? './bin/devin.exe' : './bin/devin',
-          args: ['acp'],
-        },
-      ])
-    ),
-  },
-};
 
 export function resolveBuiltinACPSetting(agentType: string): ResolvedACPSetting {
   if (!isBuiltinAgentType(agentType)) {
@@ -265,13 +282,35 @@ export function resolveBuiltinACPSetting(agentType: string): ResolvedACPSetting 
   );
 }
 
+function resolveSorbetInstalledAcpVersion(): string {
+  return SORBET_ACP_VERSION;
+}
+
+function resolveSorbetStdioEntry(): string {
+  try {
+    const entry = fileURLToPath(new URL('./stdio-cli.js', import.meta.resolve('@sorbetai/acp')));
+    if (existsSync(entry)) return entry;
+  } catch {
+    // Report the installation failure below; never download a substitute runtime.
+  }
+  throw new Error(
+    `Bundled Lody Agent runtime is missing (${SORBET_ACP_PACKAGE_NAME}@${SORBET_ACP_VERSION}). Reinstall this Lody version to restore it.`
+  );
+}
+
 export function getAcpCapabilitySourceVersion(
   input: ResolveACPSettingInput,
-  managedRuntimeVersion?: string
+  managedRuntimeVersion?: string,
+  /** The delivered Sorbet connector version, not the live service identity. */
+  sorbetInstalledVersion?: string
 ): string {
   if (input.cliType === 'builtin' && input.magpieGatewayUrl) {
     const { magpieGatewayUrl: gateway, ...nativeInput } = input;
-    const base = getAcpCapabilitySourceVersion(nativeInput, managedRuntimeVersion);
+    const base = getAcpCapabilitySourceVersion(
+      nativeInput,
+      managedRuntimeVersion,
+      sorbetInstalledVersion
+    );
     const suffix = getBuiltinRuntimeOverrideSourceVersionSuffix(input.runtimeOverrides);
     const prefix = suffix && base.endsWith(suffix) ? base.slice(0, -suffix.length) : base;
     return `${prefix}+magpie-v1:${createHash('sha256').update(gateway).digest('hex').slice(0, 12)}${suffix}`;
@@ -288,9 +327,12 @@ export function getAcpCapabilitySourceVersion(
       const runtimeOverrideSuffix = getBuiltinRuntimeOverrideSourceVersionSuffix(
         input.runtimeOverrides
       );
+      if (input.agentType === 'antigravity') {
+        return `builtin-antigravity:${managedRuntimeVersion ?? ANTIGRAVITY_RUNTIME_VERSION}${runtimeOverrideSuffix}`;
+      }
       if (input.agentType === 'codex') {
         return managedRuntimeVersion
-          ? `builtin-codex-acp:${CODEX_ACP_ADAPTER_VERSION}+codex:${managedRuntimeVersion}`
+          ? formatBuiltinCodexCapabilitySourceVersion(managedRuntimeVersion)
           : `${BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION}${runtimeOverrideSuffix}`;
       }
       if (input.agentType === 'claude') {
@@ -320,8 +362,14 @@ export function getAcpCapabilitySourceVersion(
           ? `${DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION}+endpoint:${createHash('sha256').update(baseUrl).digest('hex').slice(0, 12)}`
           : DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION;
       }
+      if (input.agentType === 'sorbet') {
+        return `builtin-sorbet:${SORBET_ACP_PACKAGE_NAME}@${sorbetInstalledVersion ?? SORBET_ACP_VERSION}+auth-discovery:1`;
+      }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'minimax') {
+        return BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -348,6 +396,7 @@ export function getAcpCapabilitySourceVersion(
  * answering capability refreshes from the managed runtime's cached entry.
  */
 const MANAGED_BUILTIN_RUNTIME_OVERRIDE_PATH_KEYS = {
+  antigravity: 'antigravityPath',
   kimi: 'kimiPath',
   grok: 'grokPath',
   devin: 'devinPath',
@@ -370,6 +419,11 @@ const MANAGED_BUILTIN_RUNTIME_OVERRIDE_PATH_KEYS = {
 export async function resolveExpectedAcpCapabilitySourceVersion(
   input: ResolveACPSettingInput
 ): Promise<string | undefined> {
+  if (input.cliType === 'builtin' && input.agentType === 'sorbet') {
+    // The tag may move without changing the launch spec, and the build stamped into a
+    // cached entry is provenance only. Always probe on refresh.
+    return undefined;
+  }
   if (input.cliType !== 'builtin' || !isManagedBuiltinAgentType(input.agentType)) {
     return getAcpCapabilitySourceVersion(input);
   }
@@ -401,7 +455,7 @@ export async function resolveExpectedAcpCapabilitySourceVersion(
     // Mirror resolveManagedRuntimeForLaunch: discovering a newer runtime is the
     // launch path's job today, and answering from the cache must not be the
     // reason a managed runtime stops updating on an otherwise idle machine.
-    getManagedRuntimeUpdateCoordinator().enqueue(runtime.runtimeName);
+    scheduleManagedRuntimeUpdate(runtime.runtimeName);
   }
   return getAcpCapabilitySourceVersion(input, status.version);
 }
@@ -504,17 +558,86 @@ export function resolveACPSetting(input: ResolveACPSettingInput): ResolvedACPSet
   throw new Error(`Unsupported ACP cliType: ${input.cliType as string}`);
 }
 
-function expandHomePath(pathValue: string): string {
-  if (pathValue === '~') return homedir();
+export function expandHomePath(pathValue: string, homeDir = homedir()): string {
+  if (!homeDir) return pathValue;
+  if (pathValue === '~' || pathValue === '$HOME' || pathValue === '${HOME}') {
+    return homeDir;
+  }
   if (pathValue.startsWith('~/') || pathValue.startsWith('~\\')) {
-    return join(homedir(), pathValue.slice(2));
+    return join(homeDir, pathValue.slice(2));
+  }
+  if (pathValue.startsWith('$HOME/') || pathValue.startsWith('$HOME\\')) {
+    return join(homeDir, pathValue.slice('$HOME/'.length));
+  }
+  if (pathValue.startsWith('${HOME}/') || pathValue.startsWith('${HOME}\\')) {
+    return join(homeDir, pathValue.slice('${HOME}/'.length));
   }
   return pathValue;
+}
+
+const AGENT_HOME_PATH_ENV_KEYS = [
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_EXECUTABLE',
+  'CLAUDE_CODE_HOST_CREDS_FILE',
+  'CODEX_HOME',
+  'GROK_HOME',
+  'GROK_CONFIG',
+  'KIMI_CODE_HOME',
+  'PI_CODING_AGENT_DIR',
+  'MINIMAX_DATA_DIR',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+] as const;
+
+/**
+ * Expands leading `~`, `$HOME`, and `${HOME}` in filesystem-path environment
+ * variables configured in Lody's Agent Config UI. Unlike a terminal shell,
+ * JSON/UI environment maps do not undergo shell word expansion before `spawn()`,
+ * and downstream SDKs (such as `@anthropic-ai/claude-agent-sdk` reading
+ * `CLAUDE_CONFIG_DIR`) treat unexpanded `$HOME/...` or `~/.claude-...` as
+ * non-absolute paths.
+ */
+export function normalizeAgentProcessEnv(
+  env: NodeJS.ProcessEnv,
+  homeDir = env.HOME?.trim() || homedir()
+): NodeJS.ProcessEnv {
+  let out: NodeJS.ProcessEnv | undefined;
+  for (const key of AGENT_HOME_PATH_ENV_KEYS) {
+    const raw = env[key];
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (key === 'CLAUDE_CONFIG_DIR') {
+        out ??= { ...env };
+        delete out[key];
+      }
+      continue;
+    }
+    const expanded = expandHomePath(trimmed, homeDir);
+    const normalized = key === 'CLAUDE_CONFIG_DIR' ? resolve(expanded) : expanded;
+    if (normalized !== raw) {
+      out ??= { ...env };
+      out[key] = normalized;
+    }
+  }
+  return out ?? env;
 }
 
 function trimRuntimeOverride(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? resolve(expandHomePath(trimmed)) : undefined;
+}
+
+function scheduleManagedRuntimeUpdate(name: ManagedRuntimeName): void {
+  try {
+    getManagedRuntimeUpdateCoordinator().enqueue(name);
+  } catch (error) {
+    try {
+      getLogger('managed-runtime').warn(
+        `Skipping background update schedule for ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } catch {}
+  }
 }
 
 async function resolveManagedRuntimeForLaunch(
@@ -526,13 +649,13 @@ async function resolveManagedRuntimeForLaunch(
     signal: input.signal,
   });
   if (launch.updateAvailable) {
-    getManagedRuntimeUpdateCoordinator().enqueue(name);
+    scheduleManagedRuntimeUpdate(name);
   }
   return launch;
 }
 
-function resolveCliAdapterEntry(
-  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp'
+export function resolveCliAdapterEntry(
+  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp' | 'minimax-acp'
 ): [string] {
   const argvEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
   const candidates: string[] = [];
@@ -568,31 +691,79 @@ async function resolveBuiltinACPProcessLaunch(
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }
-  if (input.agentType === 'dimcode') {
+  if (input.agentType === 'sorbet') {
+    const sorbetSpec = getBuiltinLaunchSpec('sorbet');
     return {
-      command: 'dimcode',
-      args: ['acp', ...(input.extraArgs ?? [])],
+      command: getCliNodeExecutable(),
+      args: [resolveSorbetStdioEntry(), ...sorbetSpec.defaultArgs, ...(input.extraArgs ?? [])],
+      env: {
+        // Third-party state: the agent owns this store's format, atomicity and migration.
+        // Lody only passes the path, and only reaches it through the bounded credentials
+        // operations. Never parse, rewrite, export or preview it from Lody.
+        SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
+        ...sorbetSpec.staticEnv,
+      },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(
+        input,
+        undefined,
+        resolveSorbetInstalledAcpVersion()
+      ),
+    };
+  }
+  if (input.agentType === 'dimcode') {
+    const dimcodeSpec = getBuiltinLaunchSpec('dimcode');
+    return {
+      command: dimcodeSpec.command ?? 'dimcode',
+      args: [...dimcodeSpec.defaultArgs, ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
-      env: { DIMCODE_DISABLE_AUTOUPDATE: '1', DIMCODE_AUTOUPDATE: '0' },
+      env: { ...dimcodeSpec.staticEnv },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'minimax') {
+    return {
+      command: getCliNodeExecutable(),
+      args: [...resolveCliAdapterEntry('minimax-acp'), ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }
   if (input.agentType === 'bub') {
+    const bubSpec = getBuiltinLaunchSpec('bub');
     // Bub ships its own `bub acp` ACP server and is installed by the user
     // (`bub install bub-acp-server`). Lody neither downloads nor versions it;
     // when the command is missing the spawn fails and the UI points at the
     // install guide. `bub` is resolved from the same augmented PATH as other
     // user-installed local ACP agents.
     return {
-      command: 'bub',
-      args: ['acp', ...(input.extraArgs ?? [])],
+      command: bubSpec.command ?? 'bub',
+      args: [...bubSpec.defaultArgs, ...(input.extraArgs ?? [])],
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }
   if (!isManagedBuiltinAgentType(input.agentType)) {
     throw new Error(`Unsupported managed builtin ACP type: ${input.agentType}`);
   }
+  if (input.agentType === 'antigravity') {
+    const spec = getBuiltinLaunchSpec('antigravity');
+    const overridePath = trimRuntimeOverride(input.runtimeOverrides?.antigravityPath);
+    const runtime = overridePath
+      ? { command: overridePath, version: undefined }
+      : await resolveManagedRuntimeForLaunch('antigravity', input);
+    return {
+      command: runtime.command,
+      args: [
+        ...spec.defaultArgs,
+        ...(input.runtimeOverrides?.antigravitySkipPermissions === true
+          ? ['--dangerously-skip-permissions']
+          : []),
+        ...(input.extraArgs ?? []),
+      ],
+      env: { ...spec.staticEnv },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input, runtime.version),
+    };
+  }
   if (input.agentType === 'pi') {
+    const spec = getBuiltinLaunchSpec('pi');
     const extensions = input.runtimeOverrides?.piExtensions ?? [];
     if (extensions.length && !PI_EXTENSIONS_SUPPORTED) {
       throw new Error(
@@ -610,41 +781,37 @@ async function resolveBuiltinACPProcessLaunch(
     // shadows inherited values; the adapter's trim-falsy check treats it as
     // unset, so do not revert to a conditional undefined env.
     const piPath = trimRuntimeOverride(input.runtimeOverrides?.piPath);
+    const exeEnvKey = spec.exeEnvKey ?? 'LODY_PI_PATH';
     return {
-      command: process.execPath,
+      command: getCliNodeExecutable(),
       args: [
         runtime.command,
         ...extensions.flatMap((path) => ['-e', path]),
         ...(input.extraArgs ?? []),
       ],
-      env: { LODY_PI_PATH: piPath ?? '' },
+      env: { [exeEnvKey]: piPath ?? '' },
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input, runtime.version),
     };
   }
   if (input.agentType === 'kimi') {
+    const spec = getBuiltinLaunchSpec('kimi');
     const overridePath = trimRuntimeOverride(input.runtimeOverrides?.kimiPath);
     const runtime = overridePath
       ? { command: overridePath, version: undefined }
       : await resolveManagedRuntimeForLaunch('kimi-code', input);
     return {
-      command: overridePath ? runtime.command : process.execPath,
+      command: overridePath ? runtime.command : getCliNodeExecutable(),
       args: overridePath
-        ? ['acp', ...(input.extraArgs ?? [])]
-        : [runtime.command, 'acp', ...(input.extraArgs ?? [])],
-      env: {
-        KIMI_CODE_NO_AUTO_UPDATE: '1',
-      },
+        ? [...spec.defaultArgs, ...(input.extraArgs ?? [])]
+        : [runtime.command, ...spec.defaultArgs, ...(input.extraArgs ?? [])],
+      env: { ...spec.staticEnv },
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input, runtime.version),
     };
   }
   const agentType = input.agentType;
-  const nativeRuntime = {
-    codex: ['codex', 'CODEX_PATH'],
-    devin: ['devin', 'DEVIN_PATH'],
-    grok: ['grok-build', 'GROK_PATH'],
-    claude: ['claude-code', 'CLAUDE_CODE_EXECUTABLE'],
-  } as const;
-  const [runtimeName, executableEnv] = nativeRuntime[agentType];
+  const spec = getBuiltinLaunchSpec(agentType);
+  const runtimeName = spec.runtimeName as ManagedRuntimeName;
+  const executableEnv = spec.exeEnvKey!;
   const overridePath = trimRuntimeOverride(
     input.runtimeOverrides?.[MANAGED_BUILTIN_RUNTIME_OVERRIDE_PATH_KEYS[agentType]]
   );
@@ -652,15 +819,15 @@ async function resolveBuiltinACPProcessLaunch(
     ? { command: overridePath, version: undefined }
     : await resolveManagedRuntimeForLaunch(runtimeName, input);
   return {
-    command: process.execPath,
+    command: getCliNodeExecutable(),
     args: [
       ...resolveCliAdapterEntry(`${agentType}-acp`),
-      ...(BuiltinACPSetting[agentType].args ?? []),
+      ...spec.defaultArgs,
       ...(input.extraArgs ?? []),
     ],
     env: {
       [executableEnv]: runtime.command,
-      ...(agentType === 'grok' ? { GROK_DISABLE_AUTOUPDATER: '1' } : {}),
+      ...spec.staticEnv,
     },
     capabilitySourceVersion: getAcpCapabilitySourceVersion(input, runtime.version),
   };
@@ -682,13 +849,27 @@ export async function resolveBuiltinAuthenticationProcessLaunch(
 
   if (input.agentType === 'devin') {
     if (input.action === 'status') return null;
-    throw new Error('Devin authentication uses the ACP authentication flow.');
+    throw new Error(`${input.agentType} authentication uses the ACP authentication flow.`);
   }
   if (input.agentType === 'pi') {
     if (input.action === 'status') return null;
     throw new Error(
       'Configure Pi credentials through provider environment variables or Pi settings.'
     );
+  }
+
+  if (input.agentType === 'antigravity') {
+    if (input.action === 'status') return null;
+    const spec = getBuiltinLaunchSpec('antigravity');
+    const overridePath = trimRuntimeOverride(input.runtimeOverrides?.antigravityPath);
+    const runtime = overridePath
+      ? { command: overridePath }
+      : await resolveManagedRuntimeForLaunch('antigravity', input);
+    return {
+      command: runtime.command,
+      args: [...(spec.authArgs?.login ?? ['acp', '--login', '--disable-telemetry'])],
+      env: { ...spec.staticEnv },
+    };
   }
 
   if (input.agentType === 'kimi') {
@@ -702,32 +883,39 @@ export async function resolveBuiltinAuthenticationProcessLaunch(
   }
 
   if (input.agentType === 'codex') {
+    const spec = getBuiltinLaunchSpec('codex');
     const overridePath = trimRuntimeOverride(input.runtimeOverrides?.codexPath);
     const codexPath =
       overridePath ?? (await resolveManagedRuntimeForLaunch('codex', input)).command;
-    return {
-      command: codexPath,
-      args: input.action === 'login' ? ['login', '--device-auth'] : ['login', 'status'],
-    };
+    const args =
+      input.action === 'login'
+        ? [...(spec.authArgs?.login ?? ['login', '--device-auth'])]
+        : [...(spec.authArgs?.status ?? ['login', 'status'])];
+    return { command: codexPath, args };
   }
   if (input.agentType === 'grok') {
     if (input.action === 'status') return null;
+    const spec = getBuiltinLaunchSpec('grok');
     const overridePath = trimRuntimeOverride(input.runtimeOverrides?.grokPath);
     const grokPath =
       overridePath ?? (await resolveManagedRuntimeForLaunch('grok-build', input)).command;
     return {
       command: grokPath,
-      args: ['login', '--device-auth'],
-      env: { GROK_DISABLE_AUTOUPDATER: '1' },
+      args: [...(spec.authArgs?.login ?? ['login', '--device-auth'])],
+      env: { ...spec.staticEnv },
     };
   }
 
+  const claudeSpec = getBuiltinLaunchSpec('claude');
   const overridePath = trimRuntimeOverride(input.runtimeOverrides?.claudeCodeExecutable);
   const claudePath =
     overridePath ?? (await resolveManagedRuntimeForLaunch('claude-code', input)).command;
   return {
     command: claudePath,
-    args: input.action === 'login' ? ['auth', 'login', '--claudeai'] : ['auth', 'status', '--json'],
+    args:
+      input.action === 'login'
+        ? [...(claudeSpec.authArgs?.login ?? ['auth', 'login', '--claudeai'])]
+        : [...(claudeSpec.authArgs?.status ?? ['auth', 'status', '--json'])],
   };
 }
 
@@ -842,13 +1030,14 @@ export function withDefaultAcpPathEntries(
   env: NodeJS.ProcessEnv,
   agentType?: string
 ): NodeJS.ProcessEnv {
+  const normalizedEnv = normalizeAgentProcessEnv(env);
   const defaultEntries = getDefaultAcpPathEntries(homedir(), agentType);
   if (defaultEntries.length === 0) {
-    return env;
+    return normalizedEnv;
   }
 
-  const pathKey = getPathEnvKey(env);
-  const currentParts = (env[pathKey] ?? '').split(delimiter).filter(Boolean);
+  const pathKey = getPathEnvKey(normalizedEnv);
+  const currentParts = (normalizedEnv[pathKey] ?? '').split(delimiter).filter(Boolean);
   const defaultEntrySet = new Set(defaultEntries.map(normalizePathEntry));
   const currentWithoutDefaults = currentParts.filter(
     (entry) => !defaultEntrySet.has(normalizePathEntry(entry))
@@ -858,12 +1047,12 @@ export function withDefaultAcpPathEntries(
     getLeadingGhShimBinDir(currentParts)
   ).join(delimiter);
 
-  if (env[pathKey] === nextPath) {
-    return env;
+  if (normalizedEnv[pathKey] === nextPath) {
+    return normalizedEnv;
   }
 
   return {
-    ...env,
+    ...normalizedEnv,
     [pathKey]: nextPath,
   };
 }
@@ -891,7 +1080,7 @@ export function mergeLoginShellEnv(
   shellEnv: NodeJS.ProcessEnv | null | undefined
 ): NodeJS.ProcessEnv {
   if (!shellEnv || Object.keys(shellEnv).length === 0) {
-    return base;
+    return normalizeAgentProcessEnv(base);
   }
 
   const merged: NodeJS.ProcessEnv = { ...shellEnv, ...base };
@@ -916,5 +1105,5 @@ export function mergeLoginShellEnv(
     merged[pathKey] = withLeadingEntry(ordered, getLeadingGhShimBinDir(baseParts)).join(delimiter);
   }
 
-  return merged;
+  return normalizeAgentProcessEnv(merged);
 }

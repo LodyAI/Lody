@@ -1,10 +1,25 @@
 import { type ComponentProps, type ReactElement, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, Folder } from 'lucide-react';
+import * as stylex from '@stylexjs/stylex';
+import { tooltip as tooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
+import { Copy, Folder, PencilLine } from 'lucide-react';
 
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@/ui/armed-overlays';
+
+const styles = stylex.create({
+  descriptionTooltip: {
+    [tooltipTokens.text]: 'var(--text-xs)',
+    [tooltipTokens.leading]: 'var(--leading-snug)',
+    [tooltipTokens.maxWidth]: 'calc(var(--spacing) * 64)',
+  },
+  pendingStatus: {
+    fontSize: 'var(--text-xs)',
+    lineHeight: 'var(--text-xs--line-height)',
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
+});
 
 export type SessionForkDestination = 'shared' | 'new-worktree';
 
@@ -74,7 +89,11 @@ export function SessionForkOptionTooltip({
     <Tooltip.Provider>
       <Tooltip.Root>
         <Tooltip.Trigger delay={400} render={children} />
-        <Tooltip.Content side={side} sideOffset={8} className="max-w-64 text-xs leading-snug">
+        <Tooltip.Content
+          side={side}
+          sideOffset={8}
+          className={stylex.props(styles.descriptionTooltip).className}
+        >
           {description}
         </Tooltip.Content>
       </Tooltip.Root>
@@ -83,6 +102,7 @@ export function SessionForkOptionTooltip({
 }
 
 function DestinationRow({
+  testId,
   icon,
   label,
   description,
@@ -90,6 +110,7 @@ function DestinationRow({
   disabled,
   onSelect,
 }: {
+  testId?: string;
   icon: ComponentProps<typeof Menu.Item>['icon'];
   label: string;
   description: string;
@@ -99,10 +120,11 @@ function DestinationRow({
 }) {
   const row = (
     <Menu.Item
+      data-testid={testId}
       icon={icon}
       disabled={disabled}
       endContent={
-        status ? <span className="text-xs text-muted-foreground">{status}</span> : undefined
+        status ? <span {...stylex.props(styles.pendingStatus)}>{status}</span> : undefined
       }
       onClick={onSelect}
     >
@@ -120,9 +142,11 @@ export function SessionForkDestinationList({
   worktreeAvailability,
   onSelect,
   onCopyContext,
+  onEditInFork,
   nativeForkAvailable = true,
 }: {
   onCopyContext?: () => void;
+  onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
   onSelect: (destination: SessionForkDestination) => void;
@@ -135,6 +159,7 @@ export function SessionForkDestinationList({
         options.map((option) => (
           <DestinationRow
             key={option.id}
+            testId={`fork-destination-${option.id}`}
             icon={option.id === 'new-worktree' ? WorktreeIcon : Folder}
             label={option.label}
             description={option.description}
@@ -143,10 +168,24 @@ export function SessionForkDestinationList({
             onSelect={() => onSelect(option.id)}
           />
         ))}
+      {onEditInFork && (
+        <DestinationRow
+          testId="fork-edit-draft"
+          icon={PencilLine}
+          label={t('sessions.forkDestination.editDraft', 'Edit in a new tab')}
+          description={t(
+            'sessions.forkDestination.editDraftHint',
+            'Start after the previous reply with this text in a draft. The original conversation and files stay unchanged.'
+          )}
+          disabled={false}
+          onSelect={onEditInFork}
+        />
+      )}
       {onCopyContext && (
         <>
-          {nativeForkAvailable && <Menu.Separator />}
+          {(nativeForkAvailable || onEditInFork) && <Menu.Separator />}
           <DestinationRow
+            testId="fork-copy-context"
             icon={Copy}
             label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
             description={t(
@@ -171,12 +210,14 @@ export function SessionForkDestinationMenu({
   onSelect,
   tooltip,
   onCopyContext,
+  onEditInFork,
   nativeForkAvailable,
   side = 'top',
   align = 'start',
 }: {
   children: ReactElement;
   onCopyContext?: () => void;
+  onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -215,6 +256,7 @@ export function SessionForkDestinationMenu({
           worktreeAvailability={worktreeAvailability}
           nativeForkAvailable={nativeForkAvailable}
           onCopyContext={onCopyContext}
+          onEditInFork={onEditInFork}
           onSelect={onSelect}
         />
       </Menu.Content>

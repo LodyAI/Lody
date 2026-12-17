@@ -7,6 +7,8 @@ import type { EphemeralStore } from 'loro-crdt';
 import {
   LORO_STREAMS_BUCKET_ID,
   createLoroStreamUrl,
+  loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
   getLoroMetaStreamId,
   getLoroStreamsPresenceBaseUrl,
   pickLoroStreamsPresenceShardId,
@@ -19,9 +21,16 @@ export type EphemeralRoomAuthCallback = (context?: {
   reason: string;
 }) => Promise<string | undefined>;
 
+export type EphemeralRoomStoreEvent = {
+  readonly by: 'local' | 'import' | 'timeout';
+  readonly added: readonly string[];
+  readonly updated: readonly string[];
+  readonly removed: readonly string[];
+};
+
 export type EphemeralRoomStoreLike = {
   getAllStates(): Record<string, unknown>;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: (event?: EphemeralRoomStoreEvent) => void): () => void;
   destroy(): void;
 };
 
@@ -57,7 +66,11 @@ const EPHEMERAL_JOIN_WATCHDOG_BASE_MS = 20_000;
 const EPHEMERAL_JOIN_WATCHDOG_MAX_MS = 120_000;
 
 export type EphemeralRoomStartArgs = {
+  /** Workspace-authorized bucket; ordinary callers retain the default. */
+  bucketId?: string;
   baseUrl: string;
+  webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   auth: EphemeralRoomAuthCallback;
   /** Hosted shard topology (bare host suffix) injected at runtime; absent for unsharded gateways. */
   shardHostSuffix?: string;
@@ -65,6 +78,7 @@ export type EphemeralRoomStartArgs = {
 
 export type EphemeralRoomBaseOptions = {
   workspaceId: WorkspaceId;
+  authPoolKey?: string;
   /**
    * Presence subdomain shard for this tab. Defaults to a random shard so multiple
    * tabs spread across hosts and don't exhaust the browser's per-host connection
@@ -132,7 +146,7 @@ export abstract class EphemeralRoomTransport<
     this.lastStartArgs = args;
     const generation = (this.generation += 1);
     const durableStreamUrl = createLoroStreamUrl({
-      bucketId: LORO_STREAMS_BUCKET_ID,
+      bucketId: args.bucketId ?? LORO_STREAMS_BUCKET_ID,
       streamId: getLoroMetaStreamId(this.options.workspaceId),
       baseUrl: getLoroStreamsPresenceBaseUrl(
         args.baseUrl,
@@ -142,23 +156,38 @@ export abstract class EphemeralRoomTransport<
     });
     const store = this.createStore();
     const streamUrl = this.tagStreamUrl(durableStreamUrl);
-    const transport = this.createTransport({ streamUrl, auth: args.auth, store });
+    const transport = this.createTransport({
+      streamUrl,
+      auth: args.auth,
+      store,
+      ...loroStreamsWebSocketOptions(
+        args.webSocketEnabled === true,
+        args.baseUrl,
+        this.options.authPoolKey ?? this.options.workspaceId,
+        args.webSocketAuth
+      ),
+    });
     this.store = store;
     this.transport = transport;
     this.streamUrl = streamUrl;
-    this.detachStoreListener = store.subscribe(() => this.onStoreChange(store));
+    this.detachStoreListener = store.subscribe((event) => this.onStoreChange(store, event));
     this.setSyncState('connecting');
     this.onRoomStarted(store);
 
-    void transport
-      .join({
-        onStatusChange: (status) => {
-          if (generation !== this.generation) return;
-          this.setSyncState(EPHEMERAL_STATUS_TO_SYNC_STATE[status] ?? 'connecting');
-          if (status === 'joined') this.onJoined(store);
-        },
+    void Promise.resolve()
+      .then(async () => {
+        await args.auth({ reason: 'request' });
+        if (generation !== this.generation) return undefined;
+        return transport.join({
+          onStatusChange: (status) => {
+            if (generation !== this.generation) return;
+            this.setSyncState(EPHEMERAL_STATUS_TO_SYNC_STATE[status] ?? 'connecting');
+            if (status === 'joined') this.onJoined(store);
+          },
+        });
       })
       .then((result) => {
+        if (!result) return;
         if (generation !== this.generation) {
           if (result.ok) result.value.unsubscribe();
           return;
@@ -267,8 +296,10 @@ export abstract class EphemeralRoomTransport<
     streamUrl: string;
     auth: EphemeralRoomAuthCallback;
     store: TStore;
+    webSocket?: LoroStreamsWebSocketOptions;
   }): EphemeralRoomTransportLike {
     return new EphemeralStreamCrdt({
+      ...(args.webSocket ? { webSocket: args.webSocket } : {}),
       streamUrl: args.streamUrl,
       auth: args.auth,
       adaptor: EphemeralStoreAdaptor(args.store as unknown as EphemeralStore),
@@ -284,7 +315,7 @@ export abstract class EphemeralRoomTransport<
   /** Tag the durable meta stream URL with the room's ephemeral channel. */
   protected abstract tagStreamUrl(durableStreamUrl: string): string;
   /** React to a store mutation (deliver a fresh snapshot to consumers). */
-  protected abstract onStoreChange(store: TStore): void;
+  protected abstract onStoreChange(store: TStore, event?: EphemeralRoomStoreEvent): void;
   /** Extra setup once the store+transport are wired and sync state is 'connecting'. */
   protected onRoomStarted(_store: TStore): void {}
   /** Runs when the room reaches 'joined'; defaults to delivering a snapshot. */

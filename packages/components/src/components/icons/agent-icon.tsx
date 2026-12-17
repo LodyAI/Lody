@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
 import { Bot, SquareTerminal } from 'lucide-react';
+import * as stylex from '@stylexjs/stylex';
+import { cn } from '@lody/views/lib/cn';
 import {
   REGISTRY_ACP_AGENTS,
   getBuiltinAgentByAgentType,
@@ -17,10 +19,19 @@ import { MinimaxIcon } from './minimax-icon';
 import { OpenAIIcon } from './openai-icon';
 import { InlineSvg } from './inline-svg';
 import { REGISTRY_AGENT_ICON_SVGS } from './registry-agent-icons';
+import { ICON_GLYPH_BOX_CLASS, iconSurface } from './surface';
 import bubSvg from '@/assets/bub.svg?raw';
 import dimcodeSvg from '@/assets/dimcode.svg?raw';
+import mcodeLogoSvg from '@/assets/mcode-logo.svg?raw';
+import lodyAgentMarkSvg from '@/assets/lody-agent.svg?raw';
 
-const registryNameMap = new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+const lodyAgentSvg = lodyAgentMarkSvg.replaceAll('fill="#E2E8F0"', 'fill="currentColor"');
+
+let registryNameMap: Map<string, string> | undefined;
+const getRegistryNameMap = (): Map<string, string> => {
+  registryNameMap ??= new Map(REGISTRY_ACP_AGENTS.map((a) => [a.id, a.name] as const));
+  return registryNameMap;
+};
 
 export function getAgentDisplayName(
   cliType: AgentConfigCliType | null | undefined,
@@ -33,7 +44,8 @@ export function getAgentDisplayName(
   // Custom agentTypes are per-config uuid slugs; the config's `name` is the
   // real display name, which callers with access to the config should prefer.
   if (cliType === 'custom') return 'Custom Agent';
-  return registryNameMap.get(agentType) ?? agentType;
+  if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
+  return getRegistryNameMap().get(agentType) ?? agentType;
 }
 
 type BrandIconComponent = (props: { className?: string }) => ReactNode;
@@ -60,7 +72,6 @@ export const AGENT_BRAND_ICONS: Record<AgentBrandId, BrandIconComponent> = {
 
 export type AgentIconSlug =
   | { kind: 'builtin'; agentType: BuiltinAgentType }
-  | { kind: 'preset'; preset: 'deepseek-claude' | 'deepseek-reasonix' }
   | { kind: 'registry'; agentType: string };
 
 export function AgentIcon({
@@ -81,7 +92,10 @@ export function AgentIcon({
   env?: Record<string, string>;
   className?: string;
 }) {
-  const cls = className ?? 'h-4 w-4';
+  const cls = className ?? ICON_GLYPH_BOX_CLASS;
+  const fill = stylex.props(iconSurface.glyphFill);
+  /** The wrapper the raw registry markup is painted into. */
+  const inlineGlyphClass = cn(fill.className, cls);
   if (cliType === 'custom') {
     return <SquareTerminal className={cls} />;
   }
@@ -97,23 +111,32 @@ export function AgentIcon({
     if (agentType === 'claude') return <AnthropicIcon className={cls} />;
     if (agentType === 'codex') return <OpenAIIcon className={cls} />;
     if (agentType === 'deepseek') return <DeepSeekIcon className={cls} />;
-    if (agentType === 'bub' || agentType === 'dimcode') {
+    if (
+      agentType === 'bub' ||
+      agentType === 'dimcode' ||
+      agentType === 'minimax' ||
+      agentType === 'sorbet'
+    ) {
       return (
         <InlineSvg
-          raw={agentType === 'dimcode' ? dimcodeSvg : bubSvg}
-          className={`${cls} inline-flex items-center justify-center [&_svg]:h-full [&_svg]:w-full`}
+          fillParent
+          raw={
+            agentType === 'sorbet'
+              ? lodyAgentSvg
+              : agentType === 'dimcode'
+                ? dimcodeSvg
+                : agentType === 'minimax'
+                  ? mcodeLogoSvg
+                  : bubSvg
+          }
+          className={inlineGlyphClass}
         />
       );
     }
     if (agentType === 'grok') {
       const grokRaw = REGISTRY_AGENT_ICON_SVGS['grok-build'];
       if (grokRaw) {
-        return (
-          <InlineSvg
-            raw={grokRaw}
-            className={`${cls} inline-flex items-center justify-center [&_svg]:h-full [&_svg]:w-full`}
-          />
-        );
+        return <InlineSvg fillParent raw={grokRaw} className={inlineGlyphClass} />;
       }
     }
   }
@@ -121,14 +144,15 @@ export function AgentIcon({
     return <AnthropicIcon className={cls} />;
   }
   const raw =
-    REGISTRY_AGENT_ICON_SVGS[cliType === 'builtin' && agentType === 'pi' ? 'pi-acp' : agentType];
+    REGISTRY_AGENT_ICON_SVGS[
+      cliType === 'builtin' && agentType === 'antigravity'
+        ? 'antigravity-acp'
+        : cliType === 'builtin' && agentType === 'pi'
+          ? 'pi-acp'
+          : agentType
+    ];
   if (raw) {
-    return (
-      <InlineSvg
-        raw={raw}
-        className={`${cls} inline-flex items-center justify-center [&_svg]:h-full [&_svg]:w-full`}
-      />
-    );
+    return <InlineSvg fillParent raw={raw} className={inlineGlyphClass} />;
   }
   return fallback !== undefined ? fallback : <Bot className={cls} />;
 }

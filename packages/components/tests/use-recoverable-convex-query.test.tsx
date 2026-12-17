@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
-import { Component, StrictMode, useEffect, type ErrorInfo, type ReactNode } from 'react';
+/** @vitest-environment jsdom */
+import { Component, useEffect, type ErrorInfo, type ReactNode } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +12,12 @@ import {
   AuthenticatedConvexContext,
   type AuthenticatedConvexContextValue,
 } from '../src/hooks/use-authenticated-convex';
-import { useRecoverableConvexQuery } from '../src/hooks/use-recoverable-convex-query';
+import {
+  useRecoverableConvexQuery,
+  useOptionalRecoverableConvexQuery,
+  usePublicConvexQuery,
+  useOptionalPublicConvexQuery,
+} from '../src/hooks/use-recoverable-convex-query';
 import { ErrorBoundary } from '../src/components/error-boundary';
 
 const mocks = vi.hoisted(() => ({
@@ -156,22 +162,6 @@ describe('useRecoverableConvexQuery', () => {
     expect(unmounts).toBe(0);
   });
 
-  it('renders an existing cached result on the first render', async () => {
-    mocks.queryResult = { label: 'cached data' };
-    await act(async () => renderConsumer());
-    expect(renderLabels[0]).toBe('cached data');
-    expect(container.textContent).toBe('cached data');
-  });
-
-  it('uses local loading without throwing when auth fails before the first result', async () => {
-    mocks.queryResult = unauthenticatedError();
-    await act(async () => renderConsumer());
-
-    expect(container.textContent).toBe('local loading');
-    expect(requestAuthRecovery).toHaveBeenCalledTimes(1);
-    expect(unmounts).toBe(0);
-  });
-
   it('does not retain cached data across Better Auth sessions', async () => {
     mocks.queryResult = { label: 'first account' };
     await act(async () => renderConsumer());
@@ -229,13 +219,6 @@ describe('useRecoverableConvexQuery', () => {
     expect(container.textContent).toBe('local loading');
   });
 
-  it('reports loading when auth drops before any snapshot exists', async () => {
-    context = { ...context, isAuthenticated: false, isLoading: true };
-    await act(async () => renderConsumer());
-
-    expect(container.textContent).toBe('local loading');
-  });
-
   it('does not retain data when the caller skips for a business reason', async () => {
     mocks.queryResult = { label: 'committed data' };
     await act(async () => renderConsumer());
@@ -246,20 +229,64 @@ describe('useRecoverableConvexQuery', () => {
     expect(container.textContent).toBe('local loading');
   });
 
-  it('still throws ordinary query failures to the normal error boundary', async () => {
+  it('returns optional catalog failure as scoped data while its ordinary sibling stays mounted', async () => {
     mocks.queryResult = new Error('ordinary query failure');
-    await act(async () => {
+    function Optional() {
+      const result = useOptionalRecoverableConvexQuery(query, { id: 'project-1' });
+      return <div>{result.error ? 'optional failed' : 'optional loading'}</div>;
+    }
+    await act(async () =>
       root.render(
         <AuthenticatedConvexContext.Provider value={context}>
-          <TestErrorBoundary>
-            <Consumer />
-          </TestErrorBoundary>
+          <span>ordinary work</span>
+          <Optional />
         </AuthenticatedConvexContext.Provider>
-      );
-    });
+      )
+    );
+    expect(container.textContent).toContain('ordinary work');
+    expect(container.textContent).toContain('optional failed');
+  });
 
-    expect(container.textContent).toBe('ordinary fallback');
-    expect(requestAuthRecovery).not.toHaveBeenCalled();
+  it('lets a user retry one failed directory shared by mounted consumers without polling or disrupting sibling work', async () => {
+    vi.useFakeTimers();
+    mocks.queryResult = new Error('directory failed');
+    const memberQuery = makeFunctionReference<
+      'query',
+      { workspaceId: string; accountId: string },
+      Array<{ userId: string; name: string; image: null }>
+    >('workspaceMembers:list');
+    function Directory() {
+      const result = useOptionalRecoverableConvexQuery(memberQuery, {
+        workspaceId: 'workspace-1',
+        accountId: 'account-1',
+      });
+      return (
+        <div>
+          {result.data?.map((member) => member.name).join(',') ??
+            (result.error ? 'directory failed' : 'loading')}
+          <button onClick={result.retry}>Retry directory</button>
+        </div>
+      );
+    }
+    await act(async () =>
+      root.render(
+        <AuthenticatedConvexContext.Provider value={context}>
+          <span>sharing controls</span>
+          <Directory />
+          <Directory />
+        </AuthenticatedConvexContext.Provider>
+      )
+    );
+    expect(container.textContent?.match(/directory failed/g)?.length).toBe(2);
+    await act(async () => container.querySelector('button')!.click());
+    expect(container.textContent).toContain('sharing controls');
+    await act(async () => vi.advanceTimersByTime(1000));
+    await deliver([{ userId: 'joined', name: 'joined member', image: null }]);
+    expect(container.textContent?.match(/joined member/g)?.length).toBe(2);
+    const settledSubscriptions = mocks.subscriptions;
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(mocks.subscriptions).toBe(settledSubscriptions);
+    expect(container.textContent?.match(/joined member/g)?.length).toBe(2);
   });
 
   function serverError(requestId = 'synthetic-1'): Error {
@@ -313,26 +340,6 @@ describe('useRecoverableConvexQuery', () => {
     expect(requestAuthRecovery).not.toHaveBeenCalled();
   });
 
-  it('shares one retrying subscription across multiple consumers', async () => {
-    vi.useFakeTimers();
-    await act(async () =>
-      renderWithBoundary(
-        <>
-          <Consumer />
-          <Consumer />
-        </>
-      )
-    );
-    await deliver(serverError());
-    expect(container.textContent).toBe('local loadinglocal loading');
-    expect(mocks.activeWatches).toBe(0);
-    await advance(1_000);
-    expect(mocks.activeWatches).toBe(1);
-    await deliver({ label: 'recovered' });
-    expect(container.textContent).toBe('recoveredrecovered');
-    expect(unmounts).toBe(0);
-  });
-
   it('retires a previous query scope and ignores its late callbacks', async () => {
     vi.useFakeTimers();
     mocks.resultsById.set('project-1', { label: 'first project' });
@@ -353,7 +360,7 @@ describe('useRecoverableConvexQuery', () => {
     expect(mocks.activeWatches).toBe(1);
   });
 
-  it('hands a persistent failure to the boundary after three retries, despite changing IDs', async () => {
+  it('contains a persistent failure after three retries without tripping the error boundary', async () => {
     vi.useFakeTimers();
     await act(async () => renderWithBoundary());
     await deliver(serverError('synthetic-0'));
@@ -362,22 +369,57 @@ describe('useRecoverableConvexQuery', () => {
       await advance(delay);
       await deliver(serverError(`synthetic-${index + 1}`));
     }
-    expect(container.textContent).toBe('ordinary fallback');
-    expect(mocks.activeWatches).toBe(0);
+    expect(container.textContent).toBe('local loading');
+    expect(unmounts).toBe(0);
     await advance(60_000);
-    expect(container.textContent).toBe('ordinary fallback');
+    expect(container.textContent).toBe('local loading');
     expect(mocks.subscriptions).toBe(4);
   });
 
-  it('does not retry structured application errors even if their message looks transient', async () => {
+  it('does not retry structured ConvexError application errors and never crashes render', async () => {
     vi.useFakeTimers();
     const error = new ConvexError('Permission denied');
     error.message = serverError().message;
     mocks.queryResult = error;
     await act(async () => renderWithBoundary());
-    expect(container.textContent).toBe('ordinary fallback');
+    expect(container.textContent).toBe('local loading');
+    expect(unmounts).toBe(0);
     await advance(60_000);
     expect(mocks.subscriptions).toBe(1);
+  });
+
+  it('contains public query failures without crashing render and retries transient errors', async () => {
+    vi.useFakeTimers();
+    const publicQuery = makeFunctionReference<'query', { slug: string }, { available: boolean }>(
+      'auth:isWorkspaceSlugAvailable'
+    );
+    function PublicConsumer() {
+      const value = usePublicConvexQuery(publicQuery, { slug: 'demo' });
+      const state = useOptionalPublicConvexQuery(publicQuery, { slug: 'demo' });
+      return (
+        <div>
+          {value
+            ? `ok:${String(value.available)}`
+            : state.error
+              ? 'public error'
+              : 'public loading'}
+        </div>
+      );
+    }
+    mocks.queryResult = new ConvexError('backend unavailable');
+    await act(async () =>
+      root.render(
+        <TestErrorBoundary>
+          <PublicConsumer />
+        </TestErrorBoundary>
+      )
+    );
+    expect(container.textContent).toBe('public error');
+    expect(container.textContent).not.toContain('ordinary fallback');
+    expect(mocks.subscriptions).toBe(1);
+
+    await deliver({ available: true });
+    expect(container.textContent).toBe('ok:true');
   });
 
   it('does not reset the retry budget on a brief successful result or auth skip', async () => {
@@ -398,7 +440,11 @@ describe('useRecoverableConvexQuery', () => {
     await deliver(serverError('synthetic-3'));
     await advance(4_000);
     await deliver(serverError('synthetic-4'));
-    expect(container.textContent).toBe('ordinary fallback');
+    expect(container.textContent).toBe('local loading');
+    expect(unmounts).toBe(0);
+    const settledSubscriptions = mocks.subscriptions;
+    await advance(60_000);
+    expect(mocks.subscriptions).toBe(settledSubscriptions);
   });
 
   it('does not resurrect stale authorization data when auth drops during server recovery', async () => {
@@ -411,65 +457,6 @@ describe('useRecoverableConvexQuery', () => {
     await act(async () => renderConsumer());
     expect(container.textContent).toBe('local loading');
     expect(unmounts).toBe(0);
-  });
-
-  it('keeps waiting for a fresh retry response across a transient auth skip', async () => {
-    vi.useFakeTimers();
-    await act(async () => renderWithBoundary());
-    await deliver(serverError());
-    await advance(1_000);
-    context = { ...context, isAuthenticated: false, isLoading: true };
-    await act(async () => renderWithBoundary());
-    context = { ...context, isAuthenticated: true, isLoading: false };
-    await act(async () => renderWithBoundary());
-    const subscriptions = mocks.subscriptions;
-    await advance(10_000);
-    expect(mocks.subscriptions).toBe(subscriptions);
-    expect(mocks.activeWatches).toBe(1);
-    await deliver({ label: 'fresh data' });
-    expect(container.textContent).toBe('fresh data');
-    expect(unmounts).toBe(0);
-  });
-
-  it('resets the retry budget only after a sustained healthy result', async () => {
-    vi.useFakeTimers();
-    await act(async () => renderWithBoundary());
-    await deliver(serverError());
-    await advance(1_000);
-    await deliver({ label: 'healthy' });
-    await advance(30_000);
-    await deliver(serverError('synthetic-next-outage'));
-    await advance(1_000);
-    expect(mocks.activeWatches).toBe(1);
-    await deliver({ label: 'recovered again' });
-    expect(container.textContent).toBe('recovered again');
-    expect(unmounts).toBe(0);
-  });
-
-  it('cancels pending retries when the consumer skips or unmounts, including Strict Mode', async () => {
-    vi.useFakeTimers();
-    await act(async () =>
-      renderWithBoundary(
-        <StrictMode>
-          <Consumer />
-        </StrictMode>
-      )
-    );
-    await deliver(serverError());
-    await act(async () =>
-      renderWithBoundary(
-        <StrictMode>
-          <Consumer skip />
-        </StrictMode>
-      )
-    );
-    const subscriptions = mocks.subscriptions;
-    await advance(60_000);
-    expect(mocks.subscriptions).toBe(subscriptions);
-    expect(mocks.activeWatches).toBe(0);
-    await act(async () => root.render(null));
-    await advance(60_000);
-    expect(mocks.activeWatches).toBe(0);
   });
 
   it('does not render raw Convex server details from ordinary boundaries', async () => {

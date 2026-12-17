@@ -15,10 +15,26 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   and let the process boundary decide.
 - Remote restart/upgrade: attempt a bounded ACK; even on delivery failure, accepted
   work asks `start.ts` to exit with the lifecycle code for watchdog restart/upgrade. See [ACK contract](../../../../specs/machine-lifecycle-ack.md).
-- Upgrade handoff must use the verified entry from the installing npm's global root,
-  never the old watchdog's argv or a PATH-resolved `lody`. Success requires the
-  replacement's ready report to match the installed version; ordinary launches
-  still accept legacy readiness. See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
+- Managed updates keep the fixed SEA service entry and its Host lease alive while
+  replacing versioned children. Verify SHA-256-checked artifacts and prepare them before
+  stopping the old Worker. A clean root exit is not descendant termination proof;
+  require the authenticated drain receipt and process containment. POSIX npm runners
+  relay an authorized, drained remote update to the managed service and keep or reclaim
+  the Host lease until it reports ready (`lib/managed-daemon-migration.ts`); older and
+  Windows npm installations need explicit migration. Never install global npm packages remotely. Only the local `lody upgrade` runs a global package install ([README](../../README.md)).
+  The official installer reuses foreground authentication and initial readiness.
+  The installer stops an occupying Host only after owner consent.
+  Autostart registration targets the next login/boot, never another concurrent Host;
+  preserve foreign definitions and report unavailable registration independently.
+  Never persist pairing credentials in download URLs or service definitions.
+  See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
+  [Uninstall](../../../../specs/daemon-upgrade-installation.md#uninstallation) removes only installer-written files; purge and account removal need explicit consent.
+- An admitted encrypted `lody machine pair` runs its workspace as this profile's managed
+  daemon, never in the foreground. While any Host runs, it neither stops it nor records a
+  mode; it prints the explicit `--paired-workspace` switch. `daemon-service.json` lists
+  `account/workspace` references that flag-less starts, restarts, reinstalls and service-manager
+  launches reopen; `--paired-workspace` replaces and a successful `--auth` clears them. An
+  unreadable or over-long record fails the start; never guess a mode or drop a workspace.
 - `lody daemon start` resolves cloud authentication in the FOREGROUND process before spawning the
   detached runner (`daemon-auth-preflight.ts`): validate the cached credential, and on a
   missing/rejected one run the interactive device-authorization flow there. An unreachable backend
@@ -90,8 +106,15 @@ Metadata idle/Presence loss is not completion; sequence is local.
   Remote identity is not authorization: the PR reconciler uses authenticated GitHub reads,
   never a product-cloud registry. Absent/unreadable remotes leave creation local.
 - Dispatch point-of-no-rollback (`createSessionResult` / `sendSessionChatResult`):
-  `writeDispatchPointer` commits `latestUserMsgId` and enables execution. AWAIT
-  `confirmDispatchSyncedBestEffort` before transport teardown; it must NEVER throw.
+  `writeDispatchPointer` commits `latestUserMsgId` and enables execution. One-shot CLI
+  processes and cross-machine targets must AWAIT `confirmDispatchSyncedBestEffort` before
+  transport teardown so writes do not strand in a closing transport; it must NEVER throw.
+  When `resolveDaemonTarget` confirms the resident daemon's own replica, flush locally
+  (`repo.flush()`) instead because the daemon keeps syncing that replica in the background
+  and executes the turn in-process. Same-replica `acpCapability` hits are immediately
+  confirmed (`confirmed: true`), while misses and multi-writer `agentConfig`/`localProject`
+  misses run one `requireRemoteConfirmation` sync before rejecting
+  ([authority note](../../../../.agents/notes/implemented/architecture/2026-11-23-per-model-session-config-and-same-replica-flock-authority.md)).
   The durable pointer and SQLite Operation own delivery.
   Create/chat may unwind only before dispatch (`if (!dispatched)`). Never roll back
   a dispatched Session or introduce a hard-fail Streams acknowledgement.
@@ -100,8 +123,17 @@ Metadata idle/Presence loss is not completion; sequence is local.
   categories. Raw selectors override inherited scalars; reject legacy Plan/mode conflicts.
   `validateSessionCreateOptions({ dispatchConfig })` validates before acceptance;
   freeze each effective target config and use it for recovery, never mutable history.
+  Omitted MCP defaults use the daemon reader's one-second first-baseline wait; cold
+  fallback requires persisted remote workspace Flock history. Without it, validation
+  rejects retryably before Operation acceptance or Schedule create/edit persistence.
+  Explicit selections, including `[]`, bypass default resolution.
 - `--agent-role` uses shared `../lib/agent-role-create.ts`: clear manual target/run-config
   flags with a stderr warning; freeze Role id/revision/snapshot. Preserve work context/parent.
+- `CreateOptions` encodes `standalone`, `parentConversationId`, and
+  `useCurrentSessionAsParent` through the mutually exclusive `SessionCreatePlacement`
+  union. Delegated `createSessionResult` and `sendSessionChatResult` pass
+  `{ skipReadReceipt: true, alertUser: false }` so Agent-driven writes advance
+  `lastMessageAt` without overwriting `lastReadAt` or wiping prior human unread.
 - Local daemon IPC sends the real control request once; do not restore a health preflight. Native
   `LocalDaemonAvailabilityError` must be thrown outside the Effect runtime boundary so MCP can
   preserve `DAEMON_NOT_RUNNING` versus retryable `DAEMON_BUSY`: a connection refusal means not
@@ -115,5 +147,12 @@ Metadata idle/Presence loss is not completion; sequence is local.
 ## Agent config output
 
 - `agent-config-output.ts` owns the allowlisted inspection DTO; never spread a stored
-  config into output. Default show emits only `envKeys`; raw values require show-only
-  `--show-secrets`. Mutations emit receipts. Assignment errors never echo input.
+  config into output. Show emits only `envKeys`; stored values never leave the machine.
+  Changes go through `machine-agent-control.ts`, never the Machine Flock.
+  Mutations emit receipts. Assignment errors never echo input.
+
+## Command loading
+
+Keep root command summaries in `register.ts` aligned with the real commands. Registration
+must not import command implementations eagerly. Forward arguments unchanged to the selected
+implementation, which owns nested parsing and help.

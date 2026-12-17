@@ -42,9 +42,18 @@ API 路径固定。`magpie-lody` 是公开的用量归属标识，不是上游�
 `builtinPi`。部分成功的写入在失败后保留，重试跳过已绑定同一网关和运行时的
 Provider，不覆盖已有配置。
 
+## 无桌面 CLI 导入
+
+显式执行 `lody agent-config import-magpie` 即授权在运行命令的服务器上导入相同的
+固定 Provider 映射，无需桌面确认。命令不选择远程机器，也不接受环境变量中的远程
+机器默认值。`--gateway` 接受回环地址，`--link` 复用现有有界公开数据格式；可选的
+目标子集只能缩小链接提供的集合。写入前检查所有选中运行时所需的能力。已有
+Provider 和准备任务复用原 ID；重新执行命令可以显式重试失败任务。本地持久化与
+发布结果分别报告，进入准备队列不代表模型请求成功。桌面链接仍需原有确认流程。
+
 ## 运行时职责
 
-渲染器只生成已知环境变量映射，经现有 Machine Flock writer 持久化。托管运行时
+渲染器只生成已知环境变量映射，经本机[自己的 Agent 存储](machine-owned-agent-config.zh.md)持久化。托管运行时
 沿用后台准备队列；Bub 使用现有队列探测用户已安装的 `bub acp`（需 ACP 插件），不自动安装 Bub。DSH 沿用非托管创建路径。导入成功表示配置持久化，不表示模型
 请求已成功。Providers 展示托管准备进度和错误。工作区、机器或请求变化时停止
 剩余写入，不撤销已经持久化的配置。
@@ -56,8 +65,12 @@ Provider，不覆盖已有配置。
 目录变化不会热更新已运行的 Agent。
 
 - Claude 接收 Anthropic 端点、标识 token 和 `CLAUDE_MODEL_CONFIG` 模型目录。
-- Codex 在 Lody 自有、按网关隔离的 Codex home 中使用 Responses Provider 和生成的
-  原生模型目录，不复用 ChatGPT 账号绑定。
+- Codex 在 Lody 自有、按网关隔离的 Codex home 中使用 Responses Provider，其
+  `model_catalog_url` 指向 Magpie 提供的 Codex 形状目录
+  （`<gateway>/v1/codex/models`），能力投影由 Magpie 完成，不在本地重复生成，
+  也不复用 ChatGPT 账号绑定。
+  启动时，独立配置目录会链接原生 Codex 已安装的 `magpie-skills` 和
+  `magpie-setup`，已有的同名入口优先。绑定此 Provider 的技能选择器在执行机器上解析这两个入口。
 - Pi 在 Lody 自有隔离配置中使用生成的 `models.json` 和 OpenAI Chat Completions，
   不导入原生全局配置中的扩展和设置。
 - Kimi Code 在隔离 `KIMI_CODE_HOME/config.toml` 中生成 Provider 和模型目录。

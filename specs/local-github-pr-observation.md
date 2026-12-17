@@ -37,7 +37,7 @@ observation/publication nor confirms a skipped association. Before exhaustion, a
 rechecks access; no timer replays an old request. Six consecutive failures exhaust
 the shared workspace/repository budget. Further association calls return unconfirmed
 without network I/O, and one actionable error is logged. Success before exhaustion
-resets the budget. After exhaustion, fix access in Settings > GitHub and restart
+resets the budget. After exhaustion, fix access in Settings > Projects > GitHub connection and restart
 the machine's Lody background agent to recreate the client and retry; re-login alone
 does not establish repository linkage. The PR identity error explains this path.
 Tracking is bounded to 256 outstanding repository gates, including in-flight calls.
@@ -51,6 +51,28 @@ never invent a PR or erase a previously successful observation. Login and access
 changes take effect at a subsequent eligible polling attempt, respecting cooldowns
 and exhaustion. GitHub observation remains independent of this hosted linkage budget.
 
+## Association and lifecycle ownership
+
+The owning machine reconciler alone maintains associated PR membership and order.
+Hosted association establishes webhook linkage; it MUST NOT replace the session's
+association list. Renderers MUST NOT persist lists captured during detail reads.
+
+Lifecycle observations are independent per canonical repository-qualified PR URL
+and source. Machine reads and hosted webhooks MUST preserve each other's records.
+Readers resolve the greatest GitHub update revision, falling back to the legacy
+association status when no observation exists. For equal revisions, a machine
+live read wins a webhook tie; ambiguous webhook-only ties converge deterministically.
+GitHub's second-resolution timestamp cannot establish ordering within that second.
+Later provider revisions supersede either source, including reopening a closed PR.
+Receipt time MUST NOT make an older provider revision authoritative.
+
+An observation MUST NOT create an association or revive a deleted session.
+Unassociated observations remain invisible. Retention is bounded to source registers
+per observed PR for the session's lifetime, not a growing event history.
+Machine-offline hosted observations continue to update new clients' summaries.
+Old clients read the compatibility array and may wait for the machine to refresh it;
+all active clients must upgrade to remove legacy renderer list writers.
+
 The desktop reads the same metadata for local and hosted projects. Without hosted
 GitHub integration, PR links open GitHub in the browser; detailed checks, review
 and mutation APIs are not enabled by local summary access. In hosted PR views, an unconfirmed association must not block reading a public
@@ -63,9 +85,27 @@ mutation affordances require both loaded details and confirmed hosted identity. 
 event-driven; PR discovery and status use bounded background polling, not a new
 polling loop per view. Product-cloud requests remain forbidden in local mode.
 
+## Explicit links
+
+A Session can also hold pull requests that branch discovery cannot see, such as
+one its agent created from another directory, branch or fork. Link records are
+intent, kept per canonical PR URL: linked or unlinked, who wrote it, and when. A
+user can unlink a PR from the renderer; linking needs no user step. The machine writes
+records reported by the managed `gh` shim for the Session whose host-issued credential context made
+the request, never one named by the child process. A child Tab's PR belongs to its
+owner Session.
+
+A link becomes an association only after the provider returns that PR; the
+reconciler then appends it like a discovered PR. A PR the provider cannot read stays
+listed with a reason and never becomes an association. An unlinked URL is hidden by
+every reader and branch discovery never adds it back; a later link wins. PR identity
+is provider-neutral; only GitHub is supported, and other URLs are refused as not yet
+supported. Linking never changes the Session's working directory or branch state.
+
 ## Evidence
 
 - [Reconciler boundaries](../apps/cli/src/lib/pr-poller/AGENTS.md)
 - [Workspace Git observer](../apps/cli/src/session/workspace-git-service.ts)
 - [Decision](../.agents/notes/implemented/feature/2026-09-24-local-github-pr-observation.md)
-- [Hosted publication correction](../.agents/notes/proposed/bug-fix/2026-10-01-pr-observation-association.md)
+- [Hosted publication correction](../.agents/notes/implemented/bug-fix/2026-10-01-pr-observation-association.md)
+- [Explicit links decision](../.agents/notes/implemented/feature/2026-11-21-session-explicit-pr-links.md)

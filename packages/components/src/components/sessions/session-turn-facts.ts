@@ -14,6 +14,7 @@ import {
 } from '@/lib/codex-plan-decision';
 import type { ConversationView, DeriveTurnFact, TurnIndexRow } from '@/lib/conversation-view';
 import { jsonValueEqual } from '@/lib/json-value-equal';
+import { useDocumentVisible } from '@/hooks/use-document-visible';
 
 type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
 
@@ -105,33 +106,31 @@ export type SessionTurnFacts = {
   fileDiff: SessionHistory['fileDiff'];
 };
 
-export const deriveSessionTurnFacts: DeriveTurnFact<SessionTurnFacts> = (
-  turn,
-  _row,
-  _index,
-  previous
-) => {
-  const items = Array.isArray(turn.items) ? (turn.items as unknown as MessageContent[]) : [];
-  const scheduling = items.filter(isSchedulingToolCall);
-  const next: SessionTurnFacts = {
-    id: turn.id,
-    role: turn.role,
-    goal: resolveLatestSessionGoalFromHistory([turn]),
-    scheduling:
-      scheduling.length > 0
-        ? {
-            timestamp: turn.timestamp,
-            startedAt: turn.startedAt,
-            endedAt: turn.endedAt,
-            items: scheduling,
-          }
-        : null,
-    proposedPlan: findLatestCompletedCodexProposedPlan([turn] as never),
-    permissionRequests: scanPermissionRequests([turn]),
-    fileDiff: turn.fileDiff,
-  };
-  return previous && jsonValueEqual(previous, next) ? previous : next;
-};
+export const deriveSessionTurnFacts: DeriveTurnFact<SessionTurnFacts> = Object.assign(
+  (turn: SessionHistory, _row: TurnIndexRow, _index: number, previous?: SessionTurnFacts) => {
+    const items = Array.isArray(turn.items) ? (turn.items as unknown as MessageContent[]) : [];
+    const scheduling = items.filter(isSchedulingToolCall);
+    const next: SessionTurnFacts = {
+      id: turn.id,
+      role: turn.role,
+      goal: resolveLatestSessionGoalFromHistory([turn]),
+      scheduling:
+        scheduling.length > 0
+          ? {
+              timestamp: turn.timestamp,
+              startedAt: turn.startedAt,
+              endedAt: turn.endedAt,
+              items: scheduling,
+            }
+          : null,
+      proposedPlan: findLatestCompletedCodexProposedPlan([turn] as never),
+      permissionRequests: scanPermissionRequests([turn]),
+      fileDiff: turn.fileDiff,
+    };
+    return previous && jsonValueEqual(previous, next) ? previous : next;
+  },
+  { itemTypes: ['goal', 'tool_call', 'proposed_plan'] as const }
+);
 
 export type SessionTurnFactsResult = {
   /** Facts in conversation order; turns not yet derived are absent. */
@@ -148,10 +147,17 @@ const EMPTY_ORDERED: readonly SessionTurnFacts[] = [];
  * tail outward while the background pass runs.
  */
 export function useSessionTurnFacts(
-  view: ConversationView | null | undefined
+  view: ConversationView | null | undefined,
+  enabled = true
 ): SessionTurnFactsResult {
-  const rows = useConversationIndexRows(view, { includeSummary: false });
-  const { facts, complete, version } = useConversationDerivation(view, deriveSessionTurnFacts);
+  const documentVisible = useDocumentVisible();
+  const active = enabled && documentVisible;
+  const rows = useConversationIndexRows(view, { includeSummary: false, enabled: active });
+  const { facts, complete, version } = useConversationDerivation(
+    view,
+    deriveSessionTurnFacts,
+    active
+  );
   const previousOrderedRef = useRef<readonly SessionTurnFacts[]>(EMPTY_ORDERED);
   const ordered = useMemo(() => {
     if (facts.size === 0) {

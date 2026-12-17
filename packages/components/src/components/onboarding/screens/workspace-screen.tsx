@@ -1,3 +1,4 @@
+import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
@@ -103,6 +104,8 @@ const styles = stylex.create({
     paddingBlock: space[2],
   },
   workspaceList: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  /** The lock beside an encrypted workspace name: sits on the text baseline. */
+  encryptedMark: { display: 'inline-block', verticalAlign: '-2px' },
   /** An unpicked choice is the well a radio rests in. */
   unselectedMark: {
     flexShrink: 0,
@@ -218,13 +221,20 @@ export function WorkspaceScreenView({
   const hasWorkspaces = workspaces.length > 0;
   const repairingWorkspace = repairingWorkspaceName !== null;
 
-  // Validation only matters while the create form is open.
+  const [nameTouched, setNameTouched] = useState(false);
+  const [slugTouched, setSlugTouched] = useState(false);
+  useEffect(() => {
+    setNameTouched(false);
+    setSlugTouched(false);
+  }, [creating, repairingWorkspaceName]);
+
+  // Keep validation separate from when feedback is presented.
   const newNameError =
     creating && !repairingWorkspace && newName.trim().length === 0
       ? t('organization.workspaceNameRequired', 'Workspace name is required')
       : null;
   const slugErrorText = (() => {
-    if (!newSlugError) return null;
+    if (!newSlugError || (!slugTouched && newSlugError === 'required')) return null;
     if (newSlugError === 'required') {
       return t('organization.workspaceSlugError.required', 'Workspace handle is required');
     }
@@ -368,9 +378,12 @@ export function WorkspaceScreenView({
                   placeholder={t('organization.workspaceNamePlaceholder', 'My Workspace')}
                   autoFocus
                   disabled={writePending}
-                  aria-invalid={newNameError ? true : undefined}
+                  onBlur={() => setNameTouched(true)}
+                  aria-invalid={nameTouched && newNameError ? true : undefined}
                 />
-                {newNameError ? <UiField.Error render={<p />}>{newNameError}</UiField.Error> : null}
+                {nameTouched && newNameError ? (
+                  <UiField.Error render={<p />}>{newNameError}</UiField.Error>
+                ) : null}
               </div>
             )}
 
@@ -400,7 +413,8 @@ export function WorkspaceScreenView({
                 onChange={(event) => onNewSlugChange(event.target.value)}
                 placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
                 disabled={writePending}
-                aria-invalid={newSlugError ? true : undefined}
+                onBlur={() => setSlugTouched(true)}
+                aria-invalid={slugErrorText ? true : undefined}
               />
               {slugErrorText ? (
                 <UiField.Error render={<p />}>{slugErrorText}</UiField.Error>
@@ -544,7 +558,9 @@ export function WorkspaceScreenView({
                             {workspace.encrypted ? (
                               <>
                                 {' '}
-                                <EncryptedWorkspaceMark className="inline-block align-[-2px]" />
+                                <EncryptedWorkspaceMark
+                                  className={stylex.props(styles.encryptedMark).className}
+                                />
                               </>
                             ) : null}
                           </span>
@@ -664,6 +680,7 @@ function WorkspaceSlugAvailabilityProbe({
 }
 
 export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
+  const navigate = useNavigate();
   const { t } = useTranslation();
   const analytics = useOnboardingAnalytics();
   const platform = usePlatform();
@@ -981,7 +998,10 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
         });
         if (mode?.contentMode === 'e2ee') {
           commitWorkspaceContext(null);
-          window.location.assign(`/workspace/e2ee/${encodeURIComponent(mode.workspaceId)}`);
+          void navigate({
+            to: '/$workspaceName/chat',
+            params: { workspaceName: target.slug },
+          });
           return;
         }
         commitWorkspaceContext(target);
@@ -1014,6 +1034,7 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
       }
     );
   }, [
+    navigate,
     activeWorkspace,
     activeWorkspaceId,
     analytics,
@@ -1194,7 +1215,7 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
       <WorkspaceScreenView
         onOpenEncryptedCreation={
           encryptedCreationEnabled
-            ? () => window.location.assign('/workspace/create?allowExisting=true')
+            ? () => void navigate({ to: '/workspace/create', search: { allowExisting: true } })
             : undefined
         }
         workspaces={workspaces}

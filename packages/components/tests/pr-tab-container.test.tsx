@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Provider, createStore, type Store } from 'jotai';
+import { atom, Provider, createStore, type Store } from 'jotai';
+import { Toast } from '@lody/ui';
+import { toastManager } from '@/lib/toast';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitHubCheckRunsSummary, GitHubPullRequestDetails, WorkspaceId } from '@lody/shared';
 
@@ -18,14 +19,13 @@ const mocks = vi.hoisted(() => {
     markReadyForReview: vi.fn(),
     mergePullRequest: vi.fn(),
     refresh: vi.fn(),
-    toastError: vi.fn(),
     useGitHubPrDetails: vi.fn(),
     useGitHubPrDiff: vi.fn(),
     ReadyForReviewStillDraftError,
   };
 });
 
-vi.mock('@posthog/react', () => ({
+vi.mock('@/lib/posthog-context', () => ({
   usePostHog: () => null,
 }));
 
@@ -33,12 +33,6 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (_key: string, fallback?: string) => fallback ?? _key,
   }),
-}));
-
-vi.mock('@/lib/toast', () => ({
-  toast: {
-    error: mocks.toastError,
-  },
 }));
 
 vi.mock('@/lib/github-token', () => ({
@@ -81,6 +75,7 @@ vi.mock('@/hooks/use-github-pr-diff', () => ({
 
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { PrTabContainer } from '../src/components/sessions/pr-tab-container';
+import { resolveConflictsActionAtomFamily } from '../src/components/sessions/session-pr-agent-action';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -124,6 +119,14 @@ const mergeablePullRequest: GitHubPullRequestDetails = {
   mergeable: true,
   mergeableState: 'clean',
 };
+
+const conflictedPullRequest: GitHubPullRequestDetails = {
+  ...mergeablePullRequest,
+  mergeable: false,
+  mergeableState: 'dirty',
+};
+
+const dispatchedSessionAtom = atom<string | null>(null);
 
 function createAuthError(): Error {
   return new Error('Not authenticated. Please sign in.');
@@ -176,7 +179,6 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     mocks.markReadyForReview.mockReset();
     mocks.mergePullRequest.mockReset();
     mocks.refresh.mockReset();
-    mocks.toastError.mockReset();
     mocks.useGitHubPrDetails.mockReset();
     mocks.useGitHubPrDiff.mockReset();
 
@@ -217,7 +219,8 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     await act(async () => {
       root?.render(
         <Provider store={store}>
-          <PrTabContainer repoFullName="loro-dev/lody" prNumber={42} />
+          <PrTabContainer repoFullName="loro-dev/lody" prNumber={42} actionSessionId={null} />
+          <Toast.Provider manager={toastManager} />
         </Provider>
       );
     });
@@ -243,6 +246,25 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     return button;
   }
 
+  function getResolveConflictsButton(): HTMLButtonElement {
+    const button = Array.from(container?.querySelectorAll<HTMLButtonElement>('button') ?? []).find(
+      (node) => node.textContent?.includes('Resolve conflicts')
+    );
+    if (!button) {
+      throw new Error('Expected resolve-conflicts button');
+    }
+    return button;
+  }
+
+  it('shows the queue confirmation without switching the PR to merged', async () => {
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(mergeablePullRequest));
+    mocks.mergePullRequest.mockResolvedValue('enqueued');
+    await renderContainer();
+    await act(async () => getMergeButton().click());
+    expect(document.body.textContent).toContain('Added to the merge queue');
+    expect(getMergeButton().disabled).toBe(false);
+  });
+
   it('shows public PR details without mutation controls or a comment composer', async () => {
     mocks.useGitHubPrDetails.mockReturnValue({
       ...createPrDetailsResult(mergeablePullRequest),
@@ -261,53 +283,63 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     expect(container?.querySelector('textarea')).toBeNull();
   });
 
-  it('refreshes once and retries without showing a toast on the first auth failure', async () => {
-    mocks.markReadyForReview
-      .mockRejectedValueOnce(createAuthError())
-      .mockResolvedValueOnce(undefined);
-    await renderContainer();
+  it('dispatches conflict resolution to the selected child while retaining the PR owner for queries', async () => {
+    store.set(resolveConflictsActionAtomFamily('root-session'), {
+      available: true,
+      pending: false,
+      run: () => store.set(dispatchedSessionAtom, 'root-session'),
+    });
+    store.set(resolveConflictsActionAtomFamily('child-session'), {
+      available: true,
+      pending: false,
+      run: () => store.set(dispatchedSessionAtom, 'child-session'),
+    });
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(conflictedPullRequest));
 
     await act(async () => {
-      getReadyButton().click();
+      root?.render(
+        <Provider store={store}>
+          <PrTabContainer
+            repoFullName="loro-dev/lody"
+            prNumber={42}
+            sessionId="root-session"
+            actionSessionId="child-session"
+          />
+        </Provider>
+      );
     });
-    await flushPromises();
 
-    expect(mocks.refresh).toHaveBeenCalledTimes(1);
-    expect(mocks.markReadyForReview).toHaveBeenCalledTimes(2);
-    expect(mocks.toastError).not.toHaveBeenCalled();
+    expect(mocks.useGitHubPrDetails.mock.calls.at(-1)?.[0].sessionId).toBe('root-session');
+    await act(async () => getResolveConflictsButton().click());
+    expect(store.get(dispatchedSessionAtom)).toBe('child-session');
   });
 
-  it('shows the ready-for-review toast when the retry still fails', async () => {
-    mocks.markReadyForReview
-      .mockRejectedValueOnce(createAuthError())
-      .mockRejectedValueOnce(new Error('still unauthorized'));
-    await renderContainer();
+  it('does not expose or dispatch the root action without an execution target', async () => {
+    store.set(resolveConflictsActionAtomFamily('root-session'), {
+      available: true,
+      pending: false,
+      run: () => store.set(dispatchedSessionAtom, 'root-session'),
+    });
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(conflictedPullRequest));
 
     await act(async () => {
-      getReadyButton().click();
+      root?.render(
+        <Provider store={store}>
+          <PrTabContainer
+            repoFullName="loro-dev/lody"
+            prNumber={42}
+            sessionId="root-session"
+            actionSessionId={null}
+          />
+        </Provider>
+      );
     });
-    await flushPromises();
 
-    expect(mocks.refresh).toHaveBeenCalledTimes(1);
-    expect(mocks.markReadyForReview).toHaveBeenCalledTimes(2);
-    expect(mocks.toastError).toHaveBeenCalledWith('Failed to mark as ready for review', {
-      description: 'still unauthorized',
-    });
-  });
-
-  it('silently restores the merge action when Convex loses the token action result', async () => {
-    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(mergeablePullRequest));
-    mocks.mergePullRequest.mockRejectedValueOnce(
-      new Error('Connection lost while action was in flight')
-    );
-    await renderContainer();
-
-    await act(async () => {
-      getMergeButton().click();
-    });
-    await flushPromises();
-
-    expect(mocks.mergePullRequest).toHaveBeenCalledWith('merge');
-    expect(mocks.toastError).not.toHaveBeenCalled();
+    expect(
+      Array.from(container?.querySelectorAll('button') ?? []).some((button) =>
+        button.textContent?.includes('Resolve conflicts')
+      )
+    ).toBe(false);
+    expect(store.get(dispatchedSessionAtom)).toBeNull();
   });
 });

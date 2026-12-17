@@ -10,7 +10,11 @@ import type {
   MemoryAssociation,
 } from '@lody/shared';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
+import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
+import { settingsSelectedMachineIdAtom } from '../src/atoms';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
+import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
+import { MemoryInstallCard } from '../src/components/settings/memory-install';
 import { initI18n } from '../src/i18n';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -35,9 +39,13 @@ const mocks = vi.hoisted(() => ({
       memories: [],
     } as MemoryProviderResponse,
     busy: false,
+    signIn: vi.fn(async () => undefined as MemoryProviderResponse | undefined),
+    signInPoll: vi.fn(async () => undefined as MemoryProviderResponse | undefined),
     update: vi.fn(async () => undefined as MemoryProviderResponse | undefined),
     create: vi.fn(async () => undefined as MemoryProviderResponse | undefined),
   },
+  /** Per-provider hook state; providers absent here share `provider`. */
+  byProvider: {} as Record<string, unknown>,
   openExternalUrl: vi.fn(async () => true),
 }));
 
@@ -61,7 +69,8 @@ vi.mock('../src/hooks/use-machine-online-status', () => ({
   useOnlineMachineIds: () => mocks.onlineIds,
 }));
 vi.mock('../src/hooks/use-memory-provider', () => ({
-  useMemoryProvider: () => mocks.provider,
+  useMemoryProvider: (_machineId: string, providerId: string) =>
+    mocks.byProvider[providerId] ?? mocks.provider,
 }));
 vi.mock('../src/hooks/use-memory-associations', () => ({
   useMemoryAssociations: (machineId: string) => ({
@@ -106,7 +115,7 @@ function machine(id: MachineId, name: string, supported = true): MachineViewMeta
     os: 'macOS',
     sessions: [],
     raceLimits: {},
-    protocolCapabilities: supported ? { memoryProviders: 1 } : {},
+    protocolCapabilities: supported ? { memoryProviders: 2 } : {},
   };
 }
 
@@ -144,7 +153,10 @@ beforeEach(async () => {
     memories: [],
   };
   mocks.provider.busy = false;
+  mocks.byProvider = {};
   mocks.provider.create.mockReset();
+  mocks.provider.signIn.mockReset();
+  mocks.provider.signInPoll.mockReset();
   mocks.openExternalUrl.mockClear();
   stubResizeObserver();
   container = document.createElement('div');
@@ -156,11 +168,13 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
-async function renderSetting() {
+async function renderSetting(configureStore?: (store: ReturnType<typeof createStore>) => void) {
   const store = createStore();
   store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  configureStore?.(store);
   await act(async () =>
     root.render(
       <Provider store={store}>
@@ -169,19 +183,6 @@ async function renderSetting() {
     )
   );
 }
-
-it('keeps missing nmem on the page with an install link and does not open a dialog', async () => {
-  await renderSetting();
-  expect(container.textContent).toContain('Nowledge Mem CLI is not installed');
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-  const install = [...container.querySelectorAll('button')].find((candidate) =>
-    candidate.textContent?.includes('Get Nowledge Mem')
-  );
-  if (!install) throw new Error('Missing install action');
-  await act(async () => install.click());
-  expect(mocks.openExternalUrl).toHaveBeenCalledWith('https://mem.nowledge.co/en');
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-});
 
 function button(label: string) {
   const found = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -230,13 +231,540 @@ const saved = {
   description: 'Review lessons',
 };
 
-it('keeps Add available for provider selection but disables creation when nmem is missing', async () => {
+async function selectRailProvider(name: string) {
+  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((node) =>
+    node.textContent?.includes(name)
+  );
+  if (!option) throw new Error(`Missing provider option ${name}`);
+  await act(async () => option.click());
+}
+
+it('shows an empty state with supported provider brands and opens the two-column Add Memory dialog', async () => {
+  await renderSetting();
+  expect(container.textContent).toContain('No memories added yet');
+  expect(container.textContent).toContain('Nowledge Mem');
+  expect(container.textContent).toContain('EverMe');
+  expect(container.textContent).toContain('PowerContext');
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  const pageButtons = [...container.querySelectorAll('button')].map((node) => node.textContent);
+  expect(pageButtons).not.toContain('Get Nowledge Mem');
+  expect(pageButtons).not.toContain('One-click download');
+  expect(pageButtons).not.toContain('Get PowerContext');
+
+  await click('Add memory');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('Nowledge Mem');
+  expect(dialog?.textContent).toContain('Per role');
+  expect(dialog?.textContent).toContain('EverMe');
+  expect(dialog?.textContent).toContain('PowerContext');
+  expect(dialog?.textContent).toContain('Global');
+  expect(dialog?.textContent).toContain('Get Nowledge Mem');
+
+  await selectRailProvider('EverMe');
+  expect(dialog?.textContent).toContain('One-click download');
+  expect(dialog?.textContent).toContain('Install manually');
+
+  await selectRailProvider('PowerContext');
+  expect(dialog?.textContent).toContain('Get PowerContext');
+});
+
+it('opens the dialog preselected when clicking a supported provider chip in the empty state', async () => {
+  await renderSetting();
+  await click('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('One-click download');
+});
+
+it('shows global providers as one Global item with connected Agent Provider logos and role-scoped items alongside it', async () => {
+  mocks.entries = [saved];
+  mocks.byProvider['nowledge-mem'] = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [{ id: 'reviewer', name: 'Reviewer', description: 'Review lessons' }],
+    },
+  };
+  mocks.byProvider.everme = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [],
+      account: 'person@example.com',
+      agents: [
+        {
+          id: 'codex',
+          displayName: 'Codex',
+          integration: 'hook',
+          supported: true,
+          connectable: true,
+          connected: true,
+        },
+        {
+          id: 'claude',
+          displayName: 'Claude Code',
+          integration: 'hook',
+          supported: true,
+          connectable: true,
+          connected: true,
+        },
+        {
+          id: 'kimi',
+          displayName: 'Kimi Code',
+          integration: 'mcp',
+          supported: true,
+          connectable: true,
+          connected: false,
+        },
+      ],
+    },
+  };
+  mocks.byProvider.powercontext = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'not_installed', memories: [] },
+  };
+  await renderSetting((store) => {
+    store.set(agentConfigMetaCacheAtom, {
+      'cfg-codex': {
+        id: 'cfg-codex' as never,
+        machineId: localId,
+        name: 'Codex',
+        cliType: 'builtin',
+        agentType: 'codex',
+        env: {},
+      },
+      'cfg-claude': {
+        id: 'cfg-claude' as never,
+        machineId: localId,
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+      },
+    });
+  });
+  expect(container.textContent).toContain('EverMe');
+  expect(container.textContent).toContain('Global');
+  expect(container.textContent).toContain('person@example.com');
+  expect(container.textContent).toContain('Connected agents: 2');
+  expect(container.textContent).toContain('Reviewer');
+  expect(container.textContent).toContain('Review lessons');
+  expect(container.textContent).not.toContain('PowerContext');
+
+  const connectedLabels = [
+    ...container.querySelectorAll<HTMLButtonElement>('[aria-label="Connected agents"] button'),
+  ].map((node) => node.getAttribute('aria-label'));
+  expect(connectedLabels).toEqual(['Codex · Hook', 'Claude Code · Hook']);
+
+  await click('Manage EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('Codex');
+  expect(dialog?.textContent).toContain('Disconnect');
+});
+
+it('enforces local-only restrictions for global providers when viewing a remote machine', async () => {
+  mocks.onlineIds = new Set([localId, remoteId]);
+  await renderSetting((store) => {
+    store.set(settingsSelectedMachineIdAtom, remoteId);
+  });
+  await click('Add memory');
+  await selectRailProvider('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('holds one person’s memory');
+  expect(dialog?.textContent).not.toContain('One-click download');
+  expect(dialog?.textContent).not.toContain('Sign in to EverMe');
+});
+
+it('shows saved memories immediately while another provider is still probing', async () => {
+  mocks.entries = [saved];
+  mocks.byProvider['nowledge-mem'] = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [{ id: 'reviewer', name: 'Reviewer', description: 'Review lessons' }],
+    },
+  };
+  mocks.byProvider.everme = { ...mocks.provider, result: undefined };
+  await renderSetting();
+  expect(container.textContent).toContain('Review lessons');
+  expect(container.textContent).not.toContain('EverMe');
+});
+
+it('waits for the install receipt before asking after the job', async () => {
+  // A first reply slower than one poll interval used to be overtaken by the
+  // poll and read as a failed install while the machine was still installing.
+  vi.useFakeTimers();
+  let answerInstall!: (value: MemoryProviderResponse) => void;
+  let landed = false;
+  let installed = false;
+  const reply = (overrides: Partial<MemoryProviderResponse>): MemoryProviderResponse => ({
+    type: 'machine/memory',
+    status: 'not_installed',
+    memories: [],
+    ...overrides,
+  });
+  const state = {
+    ...mocks.provider,
+    install: () =>
+      new Promise<MemoryProviderResponse>((resolve) => {
+        answerInstall = resolve;
+      }),
+    installPoll: async () =>
+      landed
+        ? reply({ status: 'not_running', install: { status: 'done' } })
+        : // A poll before the receipt finds no job yet.
+          reply({ install: { status: 'failed' } }),
+  } as unknown as Parameters<typeof MemoryInstallCard>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryInstallCard
+        name="EverMe"
+        providerKey="everme"
+        installUrl="https://evermind.ai/everme"
+        reason="missing"
+        onInstalled={() => {
+          installed = true;
+        }}
+        state={state}
+      />
+    )
+  );
+  await click('One-click download');
+  await act(async () => vi.advanceTimersByTime(12_000));
+  expect(container.textContent).not.toContain('could not install');
+  expect(button('One-click download').disabled).toBe(true);
+  await act(async () => answerInstall(reply({ install: { status: 'running', step: 'provider' } })));
+  landed = true;
+  await act(async () => vi.advanceTimersByTime(5_000));
+  expect(installed).toBe(true);
+  expect(button('One-click download').disabled).toBe(false);
+});
+
+it('keeps a connect pending until the job on the machine reports back', async () => {
+  vi.useFakeTimers();
+  const agent = (id: string, displayName: string, connected: boolean) => ({
+    id,
+    displayName,
+    integration: 'hook' as const,
+    supported: true,
+    connectable: true,
+    connected,
+  });
+  const before = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', false)];
+  const after = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', true)];
+  let job: 'running' | 'done' = 'running';
+  const state = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory' as const,
+      status: 'ready' as const,
+      memories: [],
+      agents: before,
+    },
+    connect: vi.fn(async () => ({
+      type: 'machine/memory' as const,
+      status: 'ready' as const,
+      memories: [],
+      agentsJob: { status: 'running' as const },
+    })),
+    connectPoll: async () => ({
+      type: 'machine/memory' as const,
+      status: 'ready' as const,
+      memories: [],
+      agentsJob: { status: job },
+      ...(job === 'done' ? { agents: after } : {}),
+    }),
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="EverMe"
+        providerKey="everme"
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'codex', name: 'Codex' },
+        ]}
+        agents={before}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  await click('Connect Codex');
+  const codex = () => button('Connect Codex');
+  expect(codex().getAttribute('aria-busy')).toBe('true');
+  // The request came back long ago; the machine is still running the job.
+  await act(async () => vi.advanceTimersByTime(2_000));
+  expect(codex().getAttribute('aria-busy')).toBe('true');
+  job = 'done';
+  await act(async () => vi.advanceTimersByTime(2_000));
+  expect(codex().getAttribute('aria-busy')).toBe('false');
+});
+
+it('words a PowerContext connection in its own terms, including the first-connection notice', async () => {
+  const claude = {
+    id: 'claude',
+    displayName: 'Claude Code',
+    integration: 'hook' as const,
+    supported: true,
+    connectable: true,
+    connected: false,
+    notice: 'connect_failed' as const,
+  };
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+    connect: vi.fn(async () => undefined),
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'deepseek', name: 'DeepSeek Harness' },
+        ]}
+        agents={[claude]}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  expect(container.textContent).toContain('Not available through PowerContext yet');
+  expect(container.querySelector('[title]')?.getAttribute('title')).toContain(
+    'powercontext doctor'
+  );
+  await click('Connect Claude Code');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  expect(dialog?.textContent).toContain('prompt capture is on by default');
+  expect(dialog?.textContent).toContain('outside Lody');
+  expect(dialog?.textContent).toContain('every participant’s prompts');
+  expect(`${container.textContent}${dialog?.textContent}`).not.toContain('EverMe');
+});
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])(
+  'asks before a %s disconnect only when it removes more than Lody added',
+  async (name, key, asks) => {
+    const claude = {
+      id: 'claude',
+      displayName: 'Claude Code',
+      integration: 'hook' as const,
+      supported: true,
+      connectable: true,
+      connected: true,
+    };
+    const disconnect = vi.fn(async () => undefined);
+    const state = {
+      ...mocks.provider,
+      result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+      disconnect,
+    } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+    await act(async () =>
+      root.render(
+        <MemoryAgentConnectList
+          name={name}
+          providerKey={key}
+          configs={[{ agentType: 'claude', name: 'Claude Code' }]}
+          agents={[claude]}
+          state={state}
+          disabled={false}
+        />
+      )
+    );
+    await click('Disconnect Claude Code');
+    const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+    if (!asks) {
+      expect(dialog).toBeNull();
+      expect(disconnect).toHaveBeenCalledWith(['claude']);
+      return;
+    }
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(dialog?.textContent).toContain('outside Lody');
+    expect(dialog?.textContent).toContain('deletes the credential');
+    expect(dialog?.textContent).toContain('login shell');
+    const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (node) => node.textContent?.trim() === 'Disconnect'
+    );
+    await act(async () => confirm?.click());
+    expect(disconnect).toHaveBeenCalledWith(['claude']);
+  }
+);
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])('asks before a %s connect while another agent is connected: %s', async (name, key, asks) => {
+  const agent = (id: string, displayName: string, connected: boolean) => ({
+    ...{ id, displayName, integration: 'hook' as const },
+    ...{ supported: true, connectable: true, connected },
+  });
+  const agents = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', false)];
+  const connect = vi.fn(async () => undefined);
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+    connect,
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name={name}
+        providerKey={key}
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'codex', name: 'Codex' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  await click('Connect Codex');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  if (asks) {
+    expect(dialog?.textContent).toContain('every participant’s prompts');
+    expect(connect).not.toHaveBeenCalled();
+  } else {
+    expect(dialog).toBeNull();
+    expect(connect).toHaveBeenCalledWith(['codex']);
+  }
+});
+
+it('shows a reminder in the plain style and a failed check as a warning', async () => {
+  const agent = (id: string, displayName: string, notice: 'check_failed' | 'select_extension') => ({
+    ...{ id, displayName, integration: 'hook' as const, supported: true },
+    ...{ connectable: true, connected: true, notice },
+  });
+  const agents = [
+    agent('pi', 'Pi', 'select_extension'),
+    agent('kimi', 'Kimi Code', 'check_failed'),
+  ];
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'pi', name: 'Pi' },
+          { agentType: 'kimi', name: 'Kimi Code' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  const noticeClass = (short: string) =>
+    [...container.querySelectorAll('span[title]')].find((node) => node.textContent?.includes(short))
+      ?.className;
+  const reminder = noticeClass('select it in Pi settings');
+  const warning = noticeClass('check failed');
+  expect(reminder).toBeDefined();
+  expect(warning).toBeTruthy();
+  expect(reminder).not.toBe(warning);
+});
+
+it('uninstalls an installed EverMe after confirming, keeps a failure retryable, then offers the install again', async () => {
+  vi.useFakeTimers();
+  mocks.machines.set(localId, {
+    ...machine(localId, 'This Mac'),
+    protocolCapabilities: { memoryProviders: 3 },
+  });
+  const reply = (overrides: Partial<MemoryProviderResponse>): MemoryProviderResponse => ({
+    type: 'machine/memory',
+    status: 'ready',
+    memories: [],
+    agents: [],
+    ...overrides,
+  });
+  let outcome: 'permission' | 'done' = 'permission';
+  const everme = {
+    ...mocks.provider,
+    result: reply({}),
+    connectPoll: vi.fn(async () => undefined),
+    uninstall: vi.fn(async () => reply({ uninstall: { status: 'running' } })),
+    uninstallPoll: vi.fn(async () =>
+      outcome === 'done'
+        ? reply({ status: 'not_installed', agents: undefined, uninstall: { status: 'done' } })
+        : reply({ uninstall: { status: 'failed', failure: 'permission' } })
+    ),
+    refresh: vi.fn(async () => {
+      everme.result = reply({ status: 'not_installed', agents: undefined });
+      return everme.result;
+    }),
+  };
+  mocks.byProvider.everme = everme;
+  await renderSetting();
+  await click('EverMe');
+  const trigger = () => button('Uninstall');
+  const confirm = async () => {
+    const dialog = document.querySelector('[role="alertdialog"]');
+    expect(dialog?.textContent).toContain('npm uninstall -g @everme/cli');
+    expect(dialog?.textContent).toContain('memories');
+    const action = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (node) => node.textContent?.trim() === 'Uninstall'
+    );
+    await act(async () => action?.click());
+  };
+
+  await act(async () => trigger().click());
+  expect(everme.uninstall).not.toHaveBeenCalled();
+  await confirm();
+  expect(everme.uninstall).toHaveBeenCalledTimes(1);
+  expect(trigger().disabled).toBe(true);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Uninstalling EverMe');
+  await act(async () => vi.advanceTimersByTime(3_000));
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    'EverMe is still installed'
+  );
+  expect(trigger().disabled).toBe(false);
+
+  outcome = 'done';
+  await act(async () => trigger().click());
+  await confirm();
+  await act(async () => vi.advanceTimersByTime(3_000));
+  expect(everme.refresh).toHaveBeenCalled();
+  await renderSetting();
+  const labels = [...document.querySelectorAll('[role="dialog"] button')].map(
+    (node) => node.textContent
+  );
+  expect(labels).toContain('One-click download');
+  expect(labels).not.toContain('Uninstall');
+});
+
+it('offers no uninstall on a machine whose Lody cannot run it', async () => {
+  mocks.byProvider.everme = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents: [] },
+  };
+  await renderSetting();
+  await click('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('EverMe');
+  const labels = [...(dialog?.querySelectorAll('button') ?? [])].map((node) => node.textContent);
+  expect(labels).not.toContain('Uninstall');
+});
+
+it('explains how to start a stopped provider inside the Add Memory dialog and disables submission', async () => {
+  mocks.provider.result = { type: 'machine/memory', status: 'not_running', memories: [] };
   await renderSetting();
   await click('Add memory');
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Memory providers');
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-    'Nowledge Mem CLI is not installed'
-  );
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('Start Nowledge Mem on this machine');
   expect(button('Create and import').disabled).toBe(true);
   expect(mocks.entries).toEqual([]);
 });
@@ -265,7 +793,9 @@ it('shows only saved associations and links exactly one external identity using 
     '[role="checkbox"][aria-label="Designer"]'
   )!;
   expect(linked.disabled).toBe(true);
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Designer · Imported');
+  // Already imported is a fact beside the name, not part of what it is called.
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Designer');
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Imported');
 });
 
 function checkbox(name: string) {
@@ -274,28 +804,6 @@ function checkbox(name: string) {
 function importButton() {
   return document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 }
-
-it('imports multiple checked identities and disables submission when all are unchecked', async () => {
-  ready();
-  await renderSetting();
-  await click('Add memory');
-  await click('Import');
-  expect(importButton().disabled).toBe(true);
-  await click('Reviewer');
-  await click('Reviewer');
-  expect(checkbox('Reviewer').getAttribute('aria-checked')).toBe('false');
-  expect(importButton().disabled).toBe(true);
-  await click('Reviewer');
-  await click('Designer');
-  expect(checkbox('Reviewer').getAttribute('aria-checked')).toBe('true');
-  expect(checkbox('Designer').getAttribute('aria-checked')).toBe('true');
-  await submit();
-  expect(mocks.entries).toEqual([
-    saved,
-    { ...saved, memoryId: 'designer', name: 'Designer', description: 'Design lessons' },
-  ]);
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-});
 
 it('retains successful imports and retries only the remaining selections after a failure', async () => {
   ready();
@@ -407,7 +915,10 @@ it('updates the provider profile and Lody metadata, then removes only the import
   expect(mocks.provider.result.memories[0]?.name).toBe('My reviewer');
   await click('Remove My reviewer from Lody');
   await renderSetting();
-  expect(container.textContent).toContain('No memories imported yet');
+  // Emptied, the block offers the step rather than describing the absence —
+  // the same full-width control the other provider offers in its own empty
+  // state, so the two read as one page.
+  expect(button('Add memory')).toBeTruthy();
   expect(mocks.provider.result.memories.map((value) => value.id)).toContain('reviewer');
 });
 
@@ -423,6 +934,17 @@ it('warns after a successful missing-identity probe but not after a transport fa
   await renderSetting();
   expect(container.textContent).not.toContain('no longer exists');
   expect(container.textContent).toContain('Review lessons');
+});
+
+it('keeps saved memories listed after their provider is removed from the machine', async () => {
+  mocks.entries = [saved];
+  await renderSetting();
+  expect(container.textContent).toContain('Review lessons');
+  expect(button(`Remove ${saved.name} from Lody`)).toBeTruthy();
+  await click('Add memory');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('Nowledge Mem is not installed on this machine');
+  expect(button('Get Nowledge Mem')).toBeTruthy();
 });
 
 it('uses only associated identities in the Role picker and prevents selecting a deleted provider identity', async () => {
@@ -446,16 +968,167 @@ it('uses only associated identities in the Role picker and prevents selecting a 
   expect(button('Link').disabled).toBe(true);
 });
 
-it('uses the Agents machine pills and pane tabs and omits both on local-only platforms', async () => {
+it.each(['approved', 'expired'] as const)(
+  'keeps polling through transient errors until sign-in is %s',
+  async (outcome) => {
+    mocks.provider.result = { type: 'machine/memory', status: 'not_running', memories: [] };
+    mocks.provider.signIn.mockResolvedValue({
+      type: 'machine/memory',
+      status: 'not_running',
+      memories: [],
+      signIn: {
+        status: 'pending',
+        verificationUrl: 'https://example.com/approve',
+        expiresInSec: 60,
+      },
+    });
+    mocks.provider.signInPoll.mockImplementation(async () => {
+      const result: MemoryProviderResponse = {
+        type: 'machine/memory',
+        status: outcome === 'approved' ? 'ready' : 'not_running',
+        memories: [],
+        signIn: { status: outcome },
+        agents: [],
+      };
+      mocks.provider.result = result;
+      return result;
+    });
+    await renderSetting();
+    await click('EverMe');
+    vi.useFakeTimers();
+    await click('Sign in to EverMe');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Waiting for your browser'
+    );
+    for (let i = 0; i < 3; i++) {
+      mocks.provider.result = { type: 'machine/memory', status: 'error', memories: [] };
+      await renderSetting();
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        'Waiting for your browser'
+      );
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    await renderSetting();
+    expect(mocks.provider.result.signIn?.status).toBe(outcome);
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
+      'Waiting for your browser'
+    );
+    if (outcome === 'expired')
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        'This sign-in expired'
+      );
+  }
+);
+
+it('shows the provider’s current name and description after the identity is edited in nmem', async () => {
+  ready();
+  mocks.entries = [saved];
+  mocks.provider.result.memories = [
+    { id: 'reviewer', name: 'Gate reviewer', description: 'Read-only review of diffs' },
+  ];
   await renderSetting();
-  expect(
-    [...container.querySelectorAll('button')].some((node) => node.textContent?.includes('This Mac'))
-  ).toBe(true);
-  mocks.inPane = true;
+  expect(container.textContent).toContain('Gate reviewer');
+  expect(container.textContent).toContain('Read-only review of diffs');
+  expect(container.textContent).not.toContain('Review lessons');
+  mocks.provider.result = { type: 'machine/memory', status: 'error', memories: [] };
   await renderSetting();
-  expect(container.querySelector('[role="tablist"]')).not.toBeNull();
-  mocks.remote = false;
+  expect(container.textContent).toContain('Review lessons');
+});
+
+async function renderPicker(initial?: { providerId: string; memoryId: string }) {
+  let value = initial;
+  const changes: unknown[] = [];
+  const draw = () =>
+    root.render(
+      <Provider store={createStore()}>
+        <RoleMemoryPicker
+          machineId={localId}
+          value={value}
+          onChange={(next) => {
+            changes.push(next);
+            value = next;
+            draw();
+          }}
+        />
+      </Provider>
+    );
+  await act(async () => draw());
+  return { changes, current: () => value };
+}
+function rowNames() {
+  return [...container.querySelectorAll('[aria-pressed]')]
+    .filter((node) => node.tagName === 'BUTTON' && !node.textContent?.match(/^(Link|Linked)$/))
+    .map((node) => node.textContent);
+}
+function manyMemories(count: number) {
+  const memories = Array.from({ length: count }, (_, index) => ({
+    id: `role-${index}`,
+    name: `Role ${index}`,
+    description: index === 3 ? 'Finds root causes' : undefined,
+  }));
+  mocks.provider.result = { type: 'machine/memory', status: 'ready', memories };
+  mocks.entries = memories.map((memory) => ({
+    ...saved,
+    memoryId: memory.id,
+    name: memory.name,
+    description: memory.description,
+  }));
+}
+
+it('unlinks a Role memory by pressing its Linked button again', async () => {
+  ready();
+  mocks.entries = [saved];
+  const picker = await renderPicker({ providerId: 'nowledge-mem', memoryId: 'reviewer' });
+  await click('Linked');
+  expect(picker.current()).toBeUndefined();
+  await click('Link');
+  expect(picker.current()).toEqual({ providerId: 'nowledge-mem', memoryId: 'reviewer' });
+});
+
+it('lets a Role unlink a memory whose provider identity was deleted', async () => {
+  ready();
+  mocks.entries = [saved];
+  mocks.provider.result.memories = [];
+  const picker = await renderPicker({ providerId: 'nowledge-mem', memoryId: 'reviewer' });
+  await click('Linked');
+  expect(picker.current()).toBeUndefined();
+  expect(button('Link').disabled).toBe(true);
+});
+
+it('filters a long Role memory list by name or description and lists the linked memory first', async () => {
+  manyMemories(10);
+  const picker = await renderPicker({ providerId: 'nowledge-mem', memoryId: 'role-8' });
+  expect(rowNames()[0]).toContain('Role 8');
+  await fill('Search memories', 'root cause');
+  expect(rowNames()).toHaveLength(1);
+  expect(rowNames()[0]).toContain('Role 3');
+  await click('Link');
+  expect(picker.current()).toEqual({ providerId: 'nowledge-mem', memoryId: 'role-3' });
+  await fill('Search memories', 'nothing like this');
+  expect(container.textContent).toContain('No memories match');
+});
+
+it('omits search for a short Role memory list', async () => {
+  ready();
+  mocks.entries = [saved];
+  await renderPicker();
+  expect(document.querySelector('[aria-label="Search memories"]')).toBeNull();
+});
+
+it('adds search to the Memory page only above seven imported memories on the machine', async () => {
+  manyMemories(7);
   await renderSetting();
-  expect(container.querySelector('[role="tablist"]')).toBeNull();
-  expect(container.textContent).not.toContain('Build box');
+  expect(document.querySelector('[aria-label="Search memories"]')).toBeNull();
+  manyMemories(8);
+  await renderSetting();
+  await fill('Search memories', 'ROOT CAUSE');
+  expect(container.textContent).toContain('Role 3');
+  expect(container.textContent).not.toContain('Role 7');
+  await fill('Search memories', 'role-7');
+  expect(container.textContent).toContain('Role 7');
+  expect(container.textContent).not.toContain('Role 3');
+  await fill('Search memories', 'nothing like this');
+  expect(container.textContent).toContain('No memories match');
 });

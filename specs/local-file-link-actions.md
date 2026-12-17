@@ -26,8 +26,9 @@ the session working directory is unavailable; relative paths use the original
 owner-session workspace root from local metadata. Session lifecycle is not a
 filesystem read permission gate for the desktop user.
 These files remain readonly. Relative paths require the original workspace; they
-must never be resolved against a substitute directory. Remote preview authorization
-remains restricted to its existing allowed roots.
+must never be resolved against a substitute directory. Remote preview requires a
+resolved session workspace, serves external regular files as readonly, and blocks
+global credential, key, and security-sensitive paths.
 
 For a binary file without an inline viewer, the preview explains that it cannot
 render the file in the shared rounded notice card, with full-width stacked actions
@@ -49,9 +50,14 @@ MP4/M4V, MOV, and OGV when the browser can decode the file. Playback is inline o
 mobile and starts only after a user action. Hiding or closing the viewer stops
 playback and releases its source; returning does not automatically resume it.
 Backgrounding the app pauses playback. Read/decode failures show a localized
-notice with the file actions available on that surface. File authorization and
-provider transfer limits remain unchanged, including the 5 MiB remote binary
-limit. This does not promise transcoding or playback of every codec in a container.
+notice with the file actions available on that surface. Playback depends on browser codec support.
+
+Remote session binary previews allow 2 MiB on free workspaces. Paid workspaces
+may receive up to 5 MiB in one response. When the machine supports chunked
+downloads, opening a larger raster image, recording, video, PDF or modern Office
+document can fetch authorized ranges up to 100 MiB within the viewer's own limit.
+Playback starts only on user action after the complete file arrives. Hidden
+viewers stop requesting ranges. Text budgets and same-machine reads are unchanged.
 
 Session PDFs open in a paged viewer at fit-width zoom. The toolbar supports direct
 page entry, previous/next page, a toggleable thumbnail sidebar, quarter-turn
@@ -98,9 +104,8 @@ Native mobile offers Share file in the binary notice and file menu. It exports
 the complete authorized preview bytes into an isolated app-cache file and opens
 the system share sheet, preserving the filename extension. Copy file path remains
 available. Repeated exports are suppressed while one is pending; dismissal is not
-an error, and cache cleanup is best-effort after handoff or failure. Existing
-remote preview limits still apply (5 MiB binary); oversized or unavailable content
-is not shared. This does not introduce a large-file transfer protocol.
+an error, and cache cleanup is best-effort after handoff or failure. The remote
+transfer limits above apply. Incomplete or unavailable content is never shared.
 
 Failures identify the action and give a next step for unresolved paths, missing
 files, access denial, unavailable desktop IPC, or editor startup failures. A local

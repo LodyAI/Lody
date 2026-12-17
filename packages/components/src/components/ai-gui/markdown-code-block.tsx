@@ -16,8 +16,8 @@ import { conversationFontSizeAtom } from '@/atoms/settings';
 import * as stylex from '@stylexjs/stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { useMarkdownCodeTokens, type MarkdownCodeToken } from './markdown-code-highlight';
 
 export type MarkdownCodeBlockProps = {
@@ -187,6 +187,7 @@ export function CodeBlockContainer({
 }
 
 export function CodeBlockCopyButton({ code }: { code: string }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timeoutRef = useRef(0);
@@ -248,7 +249,7 @@ const MarkdownCodeBody = memo(function MarkdownCodeBody({
     <CodeBlockBody data-language={language}>
       {lines.map((line, lineIndex) => (
         // Lines only append while a fence streams, so position is stable.
-        <span key={lineIndex} {...stylex.props(typography.line)}>
+        <span key={lineIndex} data-markdown-code-line="" {...stylex.props(typography.line)}>
           {line.length === 0 || (line.length === 1 && line[0]?.content === '')
             ? '\n'
             : line.map((token, tokenIndex) => (

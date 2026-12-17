@@ -6,7 +6,7 @@ PR: https://github.com/LodyAI/Lody/pull/499
 
 English | [中文](2026-09-07-ci-affected-tests.zh.md)
 
-Later: [CI test groups and pnpm store cache](2026-09-26-ci-test-groups-and-pnpm-store-cache.md) splits `Tests` into runner-level groups behind the same required check.
+Later: [CI test groups and pnpm store cache](2026-09-26-ci-test-groups-and-pnpm-store-cache.md) splits `Tests` into runner-level groups behind the same required check. [Vitest related tests](2026-11-17-ci-vitest-related-tests.md) revisits alternative 5 and narrows pull-request Vitest suites to files.
 
 ## Abstract
 
@@ -279,7 +279,7 @@ export function writeGithubOutput(scope, stream) {}
   runTypecheck: boolean,
   runCheckQuick: boolean,
   prepareAcpAdapters: boolean, // true whenever runTests || runTypecheck; YAML always prepares if those steps run
-  runScriptTests: boolean,     // true on full; false on affected (scripts/ is always-full)
+  runScriptTests: boolean,     // true on full or when affected reaches @lody/plugin-sdk or its dependents
   testPackages: string[],      // packages with a "test" script, minus excluded
   typecheckPackages: string[], // packages with a "typecheck" script, minus excluded
   seedPackages: string[],
@@ -549,11 +549,11 @@ if mode == full OR scope invalid:
   exec exactly: pnpm test:ci
   (env GIT_CONFIG_* already set by the workflow)
 
-if runTests == false:          # YAML should not even invoke the runner in this case
+if runTests == false AND runScriptTests == false:
   print skip reason; exit 0    # defensive only
 
 # affected
-if runScriptTests:  # only full, so this branch is unused; keep the flag for clarity
+if runScriptTests:             # full, or @lody/plugin-sdk / dependent affected scope
   pnpm test:scripts
 
 nonElectron = testPackages.filter(p => p !== '@lody/electron')

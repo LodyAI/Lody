@@ -4,10 +4,17 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Effect, Exit, Scope } from 'effect';
+import type { SessionEntry } from '@lody/shared/session-data';
+import type { NotificationPresentation } from '@lody/shared/notifications';
 import type { SessionActivePresenceControllerLegacy } from '../src/lib/loro/session-active-presence-legacy';
 
 import {
   getMachineRoomId,
+  getWorkspaceFlockDocId,
+  workspaceFlockKeys,
+  type WorkspaceProject,
+  type ProjectId,
+  type ProjectMemberId,
   getSessionRoomId,
   machineFlockKeys,
   SessionStatusFactory,
@@ -44,10 +51,17 @@ const createSilentLogger = (): Logger => ({
 });
 
 type MessageHandlerInternals = {
+  buildNotificationPresentation: (
+    sessionId: SessionId,
+    origins: readonly string[],
+    assistantTurnId?: string
+  ) => Promise<NotificationPresentation | undefined>;
   cleanup: () => Promise<void>;
   codeCollabV2DiffStore: { close: () => Promise<void> };
+  diffBlobStoreReader: { close: () => Promise<void> };
   sessionActivePresence: SessionActivePresenceControllerLegacy;
-  handleSessionArchived: (sessionId: SessionId) => Promise<void>;
+  setupSessionLifecycleWatchers: () => void;
+  handleSessionArchiveChanged: (sessionId: SessionId) => Promise<void>;
   readWorktreeOwnerState: (sessionId: SessionId) => Promise<WorktreeOwnerState>;
   handleSessionDeleted: (sessionId: SessionId) => Promise<void>;
   discardLegacySessionCommands: () => Promise<void>;
@@ -72,6 +86,9 @@ type MessageHandlerInternals = {
 };
 
 function createHarness(options?: {
+  workspaceProjects?: WorkspaceProject[];
+  catalogReady?: () => Promise<boolean>;
+  history?: SessionEntry[];
   sessionId?: SessionId;
   childSessionIds?: SessionId[];
   closeSessionTerminals?: (sessionId: SessionId) => void;
@@ -114,6 +131,8 @@ function createHarness(options?: {
     if (rowIndex >= 0) machineFlockRows.splice(rowIndex, 1);
   });
   const sessionDoc = withHistoryPort({
+    getHistory: () => options?.history ?? [],
+    getMetaState: async () => ({ title: 'Fix sign-in', repoFullName: 'team/lody' }),
     updateHistory: vi.fn(async (updater: (history: unknown[]) => unknown[]) => {
       updater([]);
     }),
@@ -121,7 +140,9 @@ function createHarness(options?: {
     setLastMessageAt: vi.fn(async () => {}),
   });
   const repo = {
-    watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+    watch: vi.fn((..._args: Parameters<LoroDocumentManager['repo']['watch']>) => ({
+      unsubscribe: vi.fn(),
+    })),
     getDocMeta: vi.fn(async (roomId: string) => {
       const localSessionMeta = sessionMetas.get(roomId);
       if (localSessionMeta) {
@@ -158,12 +179,16 @@ function createHarness(options?: {
           : []
       ),
     })),
-    openFlockDoc: vi.fn(async () => ({
+    openFlockDoc: vi.fn(async (docId: string) => ({
       flock: {
         scan: (query?: { prefix?: readonly unknown[] }) =>
-          machineFlockRows.filter((row) =>
-            (query?.prefix ?? []).every((part, index) => row.key[index] === part)
-          ),
+          (docId === getWorkspaceFlockDocId('workspace-1' as WorkspaceId)
+            ? (options?.workspaceProjects ?? []).map((project) => ({
+                key: workspaceFlockKeys.project(project.id),
+                value: project,
+              }))
+            : machineFlockRows
+          ).filter((row) => (query?.prefix ?? []).every((part, index) => row.key[index] === part)),
         set: flockSet,
         delete: flockDelete,
         commit: flockCommit,
@@ -180,12 +205,14 @@ function createHarness(options?: {
   };
   const presenceEntries = new Map<SessionId, unknown>();
   const workspaceDocument = {
+    catalogBaselineReady: options?.catalogReady ?? (async () => true),
     publishSessionPresence: (id: SessionId, _machine: unknown, status: unknown) => {
       presenceEntries.set(id, status);
     },
     clearSessionPresence: (id: SessionId) => {
       presenceEntries.delete(id);
     },
+    releaseArchivedPluginSession: vi.fn(),
     sessions: new Map<SessionId, unknown>(),
     repo,
     getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
@@ -199,9 +226,11 @@ function createHarness(options?: {
       () => childSessionIds
     ),
     hasSession: vi.fn((id: SessionId) => activeSessionIds.has(id)),
+    isWorktreeSessionBusy: vi.fn((id: SessionId) => activeSessionIds.has(id)),
     terminateSession: vi.fn(async (id: SessionId) => {
       activeSessionIds.delete(id);
     }),
+    isArchiveInFlight: () => false,
     archiveSession: vi.fn(async () => {}),
     cleanUp: vi.fn(async () => {}),
     setSessionError: vi.fn(async () => {}),
@@ -230,6 +259,8 @@ function createHarness(options?: {
   };
 
   return {
+    workspaceDocument,
+    sessionDoc,
     handler: internal,
     presenceEntries,
     sessionId,
@@ -247,6 +278,69 @@ function createHarness(options?: {
 }
 
 describe('MessageHandler terminal cleanup', () => {
+  it('keeps newly discovered imported history archived until an explicit restore', async () => {
+    const { repo, handler, sessionManager, sessionId } = createHarness();
+    let nativeArchived = true;
+    let transition: Promise<void> | undefined;
+    Object.assign(sessionManager, {
+      observeArchiveChange: (_id: SessionId, run: () => Promise<void>) => (transition = run()),
+      syncNativeSessionArchive: async (_id: SessionId, archived: boolean) => {
+        nativeArchived = archived;
+      },
+    });
+    const meta = { isArchived: false, createdAt: '2026-01-01', machineId: 'machine-1' };
+    repo.getDocMeta.mockResolvedValue({ meta });
+    handler.setupSessionLifecycleWatchers();
+    const watch = repo.watch.mock.calls.find(([, filter]) =>
+      filter?.metadataFields?.includes('isArchived')
+    )?.[0];
+    if (!watch) throw new Error('Archive subscription missing');
+    const event = {
+      kind: 'doc-metadata' as const,
+      by: 'live' as const,
+      docId: getSessionRoomId(sessionId),
+    };
+    watch({ ...event, patch: meta });
+    await transition;
+    expect(nativeArchived).toBe(true);
+    watch({ ...event, patch: { isArchived: false } });
+    await transition;
+    expect(nativeArchived).toBe(false);
+  });
+
+  it('reads the completed assistant entry even after a newer reply exists', async () => {
+    const history: SessionEntry[] = ['completed', 'newer'].map((id) => ({
+      id,
+      role: 'assistant',
+      timestamp: '2026-10-23T00:00:00.000Z',
+      items: [{ type: 'text', text: `${id} reply` }],
+    }));
+    const { handler, sessionId, sessionDoc } = createHarness({ history });
+    expect(
+      await handler.buildNotificationPresentation(sessionId, ['input'], 'completed')
+    ).toMatchObject({
+      conversationTitle: 'Fix sign-in',
+      projectName: 'lody',
+      replyPreview: 'completed reply',
+    });
+    expect(
+      (await handler.buildNotificationPresentation(sessionId, ['input'], 'missing'))?.replyPreview
+    ).toBeUndefined();
+    expect(
+      (await handler.buildNotificationPresentation(sessionId, ['input']))?.replyPreview
+    ).toBeUndefined();
+    const readTurn = sessionDoc.sessionData.history.readTurn;
+    sessionDoc.sessionData.history.readTurn = (id) => {
+      if (id === 'completed') throw new Error('Reply unavailable');
+      return readTurn(id);
+    };
+    expect(
+      await handler.buildNotificationPresentation(sessionId, ['input'], 'completed')
+    ).toMatchObject({
+      conversationTitle: 'Fix sign-in',
+      projectName: 'lody',
+    });
+  });
   let isolatedDataRoot: string;
   let previousDataDir: string | undefined;
   let previousLocksDir: string | undefined;
@@ -273,12 +367,46 @@ describe('MessageHandler terminal cleanup', () => {
     await Effect.runPromise(
       Scope.provide(handler.sessionActivePresence.native.hold(sessionId), lease)
     );
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
     expect(presenceEntries.get(sessionId)).toEqual({ type: 'running' });
     expect(handler.sessionActivePresence.has(sessionId)).toBe(true);
     await Effect.runPromise(Scope.close(lease, Exit.void));
     expect(presenceEntries.has(sessionId)).toBe(false);
     await handler.sessionActivePresence.close();
+  });
+
+  it('closes independent shutdown resources before reporting a read-only diff worker failure', async () => {
+    const { handler, sessionManager } = createHarness();
+    const failure = new Error('Synthetic read worker close failed.');
+    vi.spyOn(handler.diffBlobStoreReader, 'close').mockRejectedValue(failure);
+    let writerClosed = false,
+      tunnelsClosed = false,
+      documentsClosed = false;
+    const closeWriter = handler.codeCollabV2DiffStore.close.bind(handler.codeCollabV2DiffStore);
+    vi.spyOn(handler.codeCollabV2DiffStore, 'close').mockImplementation(async () => {
+      await closeWriter();
+      writerClosed = true;
+    });
+    handler.previewService.closeAllActiveTunnelsForCleanup = async () => {
+      tunnelsClosed = true;
+    };
+    sessionManager.cleanUp.mockImplementation(
+      async (options?: { keepWorkspaceDocumentOpen?: boolean }) => {
+        if (!options?.keepWorkspaceDocumentOpen) documentsClosed = true;
+      }
+    );
+    try {
+      await handler.cleanup();
+      throw new Error('Expected cleanup to report failure.');
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toContain(failure);
+    }
+    expect({ writerClosed, tunnelsClosed, documentsClosed }).toEqual({
+      writerClosed: true,
+      tunnelsClosed: true,
+      documentsClosed: true,
+    });
   });
 
   it('waits for the native Turn lease before closing evidence stores and documents on shutdown', async () => {
@@ -337,13 +465,58 @@ describe('MessageHandler terminal cleanup', () => {
   });
 
   it('releases the runtime when a session becomes archived, even without an active session', async () => {
-    const { handler, sessionId, closeSessionTerminals, sessionManager } = createHarness();
+    const { handler, sessionId, closeSessionTerminals, sessionManager, workspaceDocument } =
+      createHarness();
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
 
     expect(closeSessionTerminals).toHaveBeenCalledWith(sessionId);
     expect(sessionManager.terminateSession).not.toHaveBeenCalled();
-    expect(sessionManager.archiveSession).toHaveBeenCalledWith(sessionId);
+    expect(sessionManager.archiveSession).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ releaseFailure: undefined })
+    );
+    expect(workspaceDocument.getOrCreateSessionDoc).not.toHaveBeenCalled();
+    expect(handler.store.has(sessionId)).toBe(false);
+  });
+
+  it('finalizes ACP state when archiving a session that holds buffered store state', async () => {
+    const { handler, sessionId, sessionDoc, workspaceDocument } = createHarness();
+    handler.store.get(sessionId).logger = createSilentLogger();
+
+    await handler.handleSessionArchiveChanged(sessionId);
+
+    expect(workspaceDocument.getOrCreateSessionDoc).toHaveBeenCalledWith(sessionId);
+    expect(sessionDoc.updateHistory).toHaveBeenCalled();
+    expect(handler.store.get(sessionId).logger).toBeNull();
+  });
+
+  it('releases archived runtime even when plugin receipt cleanup fails', async () => {
+    const id = 'session-1' as SessionId;
+    const { handler, workspaceDocument, isSessionActive, getSessionMeta } = createHarness({
+      activeSessionIds: [id],
+      sessionMetas: [
+        {
+          id,
+          machineId: 'machine-1',
+          userId: 'user-1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          cliType: 'codex',
+          agentType: 'codex',
+          status: SessionStatusFactory.running(),
+          isArchived: true,
+        } as SessionMeta,
+      ],
+    });
+    workspaceDocument.releaseArchivedPluginSession.mockImplementation(() => {
+      throw Error('receipt unavailable');
+    });
+    await handler.handleSessionArchiveChanged(id);
+    expect(isSessionActive(id)).toBe(false);
+    expect(getSessionMeta(id)).toMatchObject({
+      isArchived: true,
+      status: SessionStatusFactory.idle(),
+    });
   });
 
   it('releases only contained runtimes and keeps independently opened worktree owners active', async () => {
@@ -404,7 +577,7 @@ describe('MessageHandler terminal cleanup', () => {
     // This test reads GC eligibility directly and must never scan the host data directory.
     handler.worktreeGc = { schedule: async () => ({ removed: [] }) };
 
-    await handler.handleSessionArchived(root.id);
+    await handler.handleSessionArchiveChanged(root.id);
 
     expect(isSessionActive(root.id)).toBe(false);
     expect(isSessionActive(child.id)).toBe(false);
@@ -442,10 +615,13 @@ describe('MessageHandler terminal cleanup', () => {
       new Error('process group 4321 was still running 5000ms after SIGKILL')
     );
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
 
     expect(getSessionMeta(sessionId)).toMatchObject({ status: SessionStatusFactory.idle() });
-    expect(sessionManager.archiveSession).toHaveBeenCalledWith(sessionId);
+    expect(sessionManager.archiveSession).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ releaseFailure: expect.stringContaining('SIGKILL') })
+    );
   });
 
   it('removes the worktree of an archived local-project session and keeps its branch', async () => {
@@ -485,7 +661,7 @@ describe('MessageHandler terminal cleanup', () => {
       const renamed = `${worktree.branch}-renamed`;
       runGit(worktree.hostPath, ['branch', '-m', renamed]);
 
-      await handler.handleSessionArchived(sessionId);
+      await handler.handleSessionArchiveChanged(sessionId);
       await handler.worktreeGc.schedule();
 
       expect(fs.existsSync(worktree.hostPath)).toBe(false);
@@ -521,7 +697,7 @@ describe('MessageHandler terminal cleanup', () => {
       ],
     });
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
     await handler.handleSessionDeleted(sessionId);
 
     expect(closeSessionTerminals).not.toHaveBeenCalled();
@@ -641,77 +817,206 @@ describe('MessageHandler terminal cleanup', () => {
     expect(handler.store.has(sessionId)).toBe(false);
   });
 
-  it('archives root and child sessions before removing their local project', async () => {
-    const localProjectId = 'local-project-remove' as LocalProjectId;
-    const rootSessionId = 'session-project-root' as SessionId;
-    const childSessionId = 'session-project-child' as SessionId;
-    const project = { kind: 'local', localProjectId } as const;
-    const sessionMetas = [
-      {
-        id: rootSessionId,
-        machineId: 'machine-1',
-        createdAt: '2026-01-01T00:00:00.000Z',
-        userId: 'user-1',
-        cliType: 'codex',
-        agentType: 'codex',
-        status: SessionStatusFactory.running(),
-        project,
-      },
-      {
-        id: childSessionId,
-        machineId: 'machine-1',
-        createdAt: '2026-01-01T00:00:00.000Z',
-        userId: 'user-1',
-        cliType: 'codex',
-        agentType: 'codex',
-        status: SessionStatusFactory.running(),
-        project,
-        parentSessionId: rootSessionId,
-      },
-    ] as SessionMeta[];
-    const localProjectKey = machineFlockKeys.localProject(localProjectId);
-    const { handler, events, machineFlockRows, getSessionMeta, isSessionActive } = createHarness({
-      sessionId: rootSessionId,
-      childSessionIds: [childSessionId],
-      sessionMetas,
-      activeSessionIds: [rootSessionId, childSessionId],
-      includeLegacySessionDeleteRequest: false,
-      machineFlockRows: [
-        {
-          key: localProjectKey,
-          value: {
-            id: localProjectId,
-            name: 'Project',
-            rootPath: '/repo',
-            createdAtMs: 1,
+  it.each(['local', 'github', 'session'] as const)(
+    'retains a registration and running sessions referenced by %s',
+    async (kind) => {
+      const localProjectId = 'retained-project' as LocalProjectId;
+      const sessionId = 'retained-session' as SessionId;
+      const localSource = { kind: 'local' as const, machineId: 'machine-1', localProjectId };
+      const group = {
+        v: 1,
+        id: '00000000-0000-4000-8000-000000000001' as ProjectId,
+        name: 'Group',
+        ownerUserId: 'user-1',
+        createdAtMs: 1,
+        revision: 1,
+        members: [
+          {
+            id: 'member-1' as ProjectMemberId,
+            source:
+              kind === 'github'
+                ? { kind: 'github', repoFullName: 'team/repo', preferLocal: true }
+                : localSource,
+            placement: { kind: 'root', dir: 'repo' },
           },
-        },
+        ],
+      } as WorkspaceProject;
+      const session = {
+        id: sessionId,
+        machineId: 'machine-1',
+        createdAt: '2026-01-01T00:00:00Z',
+        status: SessionStatusFactory.running(),
+        project: { kind: 'local', localProjectId },
+        ...(kind === 'session'
+          ? {
+              projectRun: {
+                id: group.id,
+                name: group.name,
+                root: '/group',
+                members: {
+                  member: {
+                    o: 0,
+                    src: { kind: 'github', repoFullName: 'team/repo', preferLocal: true },
+                    repositoryCheckout: localSource,
+                    placement: { kind: 'root', dir: 'repo' },
+                    path: '/repo',
+                    base: 'main',
+                  },
+                },
+              },
+            }
+          : {}),
+      } as SessionMeta;
+      const key = machineFlockKeys.localProject(localProjectId);
+      const { handler, machineFlockRows, getSessionMeta, isSessionActive } = createHarness({
+        sessionId,
+        sessionMetas: [session],
+        activeSessionIds: [sessionId],
+        workspaceProjects: kind === 'session' ? [] : [group],
+        machineFlockRows: [
+          {
+            key,
+            value: {
+              id: localProjectId,
+              name: 'Repo',
+              rootPath: '/repo',
+              createdAtMs: 1,
+              githubRepoFullName: 'team/repo',
+              standaloneVisible: true,
+            },
+          },
+        ],
+      });
+      await handler.deleteLocalProjectResources(localProjectId, { v: 1, requestedAt: 2 });
+      expect(
+        machineFlockRows.find((row) => JSON.stringify(row.key) === JSON.stringify(key))?.value
+      ).toMatchObject({
+        id: localProjectId,
+        standaloneVisible: false,
+        githubRepoFullName: 'team/repo',
+      });
+      expect(getSessionMeta(sessionId)?.isArchived).not.toBe(true);
+      expect(isSessionActive(sessionId)).toBe(true);
+    }
+  );
+
+  it('does not delete or archive when the project catalog cannot be read', async () => {
+    const localProjectId = 'catalog-unavailable' as LocalProjectId;
+    const key = machineFlockKeys.localProject(localProjectId);
+    const { handler, machineFlockRows } = createHarness({
+      catalogReady: async () => false,
+      machineFlockRows: [
+        { key, value: { id: localProjectId, name: 'Repo', rootPath: '/repo', createdAtMs: 1 } },
       ],
     });
-    await handler.deleteLocalProjectResources(localProjectId, { v: 1, requestedAt: 2 });
-
-    expect(getSessionMeta(rootSessionId)).toMatchObject({
-      isArchived: true,
-      status: SessionStatusFactory.idle(),
-    });
-    expect(getSessionMeta(childSessionId)).toMatchObject({
-      isArchived: true,
-      status: SessionStatusFactory.idle(),
-    });
-    expect(isSessionActive(rootSessionId)).toBe(false);
-    expect(isSessionActive(childSessionId)).toBe(false);
-
-    const projectDeleteEvent = `flock-delete:${JSON.stringify(localProjectKey)}`;
-    const projectDeleteIndex = events.indexOf(projectDeleteEvent);
-    expect(projectDeleteIndex).toBeGreaterThan(-1);
-    expect(events.indexOf(`meta:${getSessionRoomId(rootSessionId)}:archived`)).toBeLessThan(
-      projectDeleteIndex
-    );
-    expect(events.indexOf(`meta:${getSessionRoomId(childSessionId)}:archived`)).toBeLessThan(
-      projectDeleteIndex
-    );
-    expect(machineFlockRows).not.toContainEqual(expect.objectContaining({ key: localProjectKey }));
+    await expect(
+      handler.deleteLocalProjectResources(localProjectId, { v: 1, requestedAt: 2 })
+    ).rejects.toThrow('Project catalog is not ready');
+    expect(
+      machineFlockRows.find((row) => JSON.stringify(row.key) === JSON.stringify(key))?.value
+    ).toMatchObject({ id: localProjectId });
   });
+
+  it.each(['none', 'other-machine', 'managed-clone'] as const)(
+    'archives unreferenced local-project sessions with %s catalog entries',
+    async (references) => {
+      const localProjectId = 'local-project-remove' as LocalProjectId;
+      const rootSessionId = 'session-project-root' as SessionId;
+      const childSessionId = 'session-project-child' as SessionId;
+      const project = { kind: 'local', localProjectId } as const;
+      const sessionMetas = [
+        {
+          id: rootSessionId,
+          machineId: 'machine-1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          userId: 'user-1',
+          cliType: 'codex',
+          agentType: 'codex',
+          status: SessionStatusFactory.running(),
+          project,
+        },
+        {
+          id: childSessionId,
+          machineId: 'machine-1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          userId: 'user-1',
+          cliType: 'codex',
+          agentType: 'codex',
+          status: SessionStatusFactory.running(),
+          project,
+          parentSessionId: rootSessionId,
+        },
+      ] as SessionMeta[];
+      const localProjectKey = machineFlockKeys.localProject(localProjectId);
+      const { handler, events, machineFlockRows, getSessionMeta, isSessionActive } = createHarness({
+        workspaceProjects:
+          references === 'none'
+            ? []
+            : [
+                {
+                  v: 1,
+                  id: '00000000-0000-4000-8000-000000000002' as ProjectId,
+                  name: 'Other project',
+                  ownerUserId: 'user-1',
+                  createdAtMs: 1,
+                  revision: 1,
+                  members: [
+                    {
+                      id: 'repo' as ProjectMemberId,
+                      source:
+                        references === 'other-machine'
+                          ? { kind: 'local', machineId: 'other-machine', localProjectId }
+                          : { kind: 'github', repoFullName: 'team/repo' },
+                      placement: { kind: 'root', dir: 'repo' },
+                    },
+                  ],
+                } as WorkspaceProject,
+              ],
+        sessionId: rootSessionId,
+        childSessionIds: [childSessionId],
+        sessionMetas,
+        activeSessionIds: [rootSessionId, childSessionId],
+        includeLegacySessionDeleteRequest: false,
+        machineFlockRows: [
+          {
+            key: localProjectKey,
+            value: {
+              id: localProjectId,
+              name: 'Project',
+              githubRepoFullName: 'team/repo',
+              rootPath: '/repo',
+              createdAtMs: 1,
+            },
+          },
+        ],
+      });
+      await handler.deleteLocalProjectResources(localProjectId, { v: 1, requestedAt: 2 });
+
+      expect(getSessionMeta(rootSessionId)).toMatchObject({
+        isArchived: true,
+        status: SessionStatusFactory.idle(),
+      });
+      expect(getSessionMeta(childSessionId)).toMatchObject({
+        isArchived: true,
+        status: SessionStatusFactory.idle(),
+      });
+      expect(isSessionActive(rootSessionId)).toBe(false);
+      expect(isSessionActive(childSessionId)).toBe(false);
+
+      const projectDeleteEvent = `flock-delete:${JSON.stringify(localProjectKey)}`;
+      const projectDeleteIndex = events.indexOf(projectDeleteEvent);
+      expect(projectDeleteIndex).toBeGreaterThan(-1);
+      expect(events.indexOf(`meta:${getSessionRoomId(rootSessionId)}:archived`)).toBeLessThan(
+        projectDeleteIndex
+      );
+      expect(events.indexOf(`meta:${getSessionRoomId(childSessionId)}:archived`)).toBeLessThan(
+        projectDeleteIndex
+      );
+      expect(machineFlockRows).not.toContainEqual(
+        expect.objectContaining({ key: localProjectKey })
+      );
+    }
+  );
 
   it('stops an archived active child session whose parent is already archived', async () => {
     const localProjectId = 'local-project-orphan-child' as LocalProjectId;

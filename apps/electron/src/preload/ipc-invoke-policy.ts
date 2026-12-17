@@ -8,11 +8,15 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'localProjects',
   'loro',
   'machineRpc',
+  'nativeWorkspaceMeta',
   'notifications',
   'publicBrowser',
   'sessionControl',
+  'storageGuard',
+  'syncLogs',
   'terminal',
-  'updater'
+  'updater',
+  'workspaceBundle'
 ] as const
 
 const INVOKE_SERVICE_GROUP_VALUES = new Set<string>(IPC_INVOKE_SERVICE_GROUPS)
@@ -23,13 +27,110 @@ export function isIpcInvokeChannel(channel: string): boolean {
   const group = match?.[1]
   if (group === 'e2ee')
     return new Set([
+      'account',
+      'createMemberInvitation',
+      'pendingMemberJoin',
+      'prepareMemberJoin',
+      'memberJoinRequests',
+      'approveMemberJoin',
+      'memberKeyDeliveries',
+      'retryMemberKeyDelivery',
+      'rejectMemberJoin',
+      'revokeMemberInvitation',
+      'claimMemberJoin',
+      'personalPairingOffer',
+      'pendingPersonalJoin',
+      'preparePersonalJoin',
+      'inspectPersonalJoin',
+      'approvePersonalJoin',
+      'claimPersonalJoin',
+      'cancelPersonalJoin',
+      'requestAccountPairing',
+      'accountPairingRequest',
+      'cancelAccountPairing',
+      'accountPairingCode',
+      'inspectAccountPairing',
+      'approveAccountPairing',
+      'declineAccountPairing',
+
+      'prepareLocalAgent',
+      'admitLocalAgent',
+      'beginRemoteMachinePairing',
+      'inspectRemoteMachinePairing',
+      'approveRemoteMachinePairing',
+      'cancelRemoteMachinePairing',
+      'seal',
+      'openContent',
+      'prepareFeatureRpc',
+      'acceptFeatureRpcResponse',
+      'signForkClaimResolution',
+      'prepareDispatch',
+      'signScheduleDeclaration',
+      'signPermissionResponse',
+      'irohReady',
+      'irohPath',
+      'irohCall',
+      'inspectCachedState',
+      'readMachineSharing',
+      'updateMachineSharing',
+      'acceptDispatchResponse',
+      'contentStreamsToken',
+      'removeMember',
+      'setMemberRole',
+      'transferOwnership',
+      'refresh',
       'prepareCreation',
       'recordCreated',
       'open',
       'close',
       'status',
+      'upgradeHalt',
+      'readIdentity',
+      'resetIdentity',
+      'resetLocalAgent',
       'ingestLedgerRecords',
-      'ledgerView'
+      'ledgerView',
+      'managementState',
+      'updateKeys',
+      'revokeDevice',
+      'revokeDeviceAndRotate',
+      'createRecoveryVault',
+      'saveRecoveryVaultFile',
+      'setRecoveryPassword',
+      'removeRecoveryPassword',
+      'inspectRecoveryFile',
+      'recoveryReplacementPlan',
+      'beginRecoveryReplacement',
+      'replaceRecoveryVault',
+      'continueRecoveryReplacement',
+      'abandonRecoveryReplacement',
+      'recentAccountSecurityEvents',
+      'setupWorkspaceRecovery',
+      'setupRecoveryForWorkspaces',
+      'restoreFromRecoveryFile',
+      'recoveryPasskeyAvailable',
+      'addRecoveryPasskey',
+      'recoveryPasskeyDefaultLabel',
+      'listRecoveryPasskeys',
+      'removeRecoveryPasskey'
     ]).has(match![2]!)
   return group !== undefined && INVOKE_SERVICE_GROUP_VALUES.has(group)
+}
+
+// Mirrors `E2EE_CLIENT_LOSS_PROBE` in `@lody/shared/electron-ipc` (pinned by the
+// IPC registration test); this policy stays dependency-free for its Node loaders.
+export const CLIENT_LOSS_PROBE_POLICY = {
+  argument: '--lody-e2ee-client-loss-probe',
+  channels: ['e2ee.inspectClientLoss', 'e2ee.clientLossEffects']
+} as const
+
+/** E2E-only probe channels: admitted only when main passed its registration argument. */
+export function isClientLossProbeChannel(
+  channel: string,
+  argv: readonly string[] = process.argv
+): boolean {
+  return (
+    (CLIENT_LOSS_PROBE_POLICY.channels as readonly string[]).includes(channel) &&
+    argv.includes(CLIENT_LOSS_PROBE_POLICY.argument)
+  )
 }

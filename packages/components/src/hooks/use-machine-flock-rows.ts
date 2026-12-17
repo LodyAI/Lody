@@ -9,6 +9,8 @@ import {
   type AgentConfigId,
   type MachineFlockEvent,
   type MachineFlockRowFamily,
+  type MachineFlockRow,
+  type MachineFlockRowId,
   type MachineFlockRowMap,
   type MachineId,
   type ReadMachineFlockRowsOptions,
@@ -18,6 +20,7 @@ import {
   machineFlockRowsByWorkspaceAtom,
   setMachineFlockRowsForMachineAtom,
 } from '@/atoms/machine-flock';
+import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { deferredPostHog } from '@/lib/deferred-posthog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
@@ -88,17 +91,28 @@ type UseMachineFlockRowsOptions = {
   readLocal?: boolean;
   families?: readonly MachineFlockRowFamily[];
   remoteSyncDelayMs?: number;
+  /** Incrementing this forces a fresh local open/read after a failure. */
+  retryKey?: number;
 };
 
 export type MachineFlockRowsByMachineIdsState = {
   rowsByMachineId: ReadonlyMap<MachineId, MachineFlockRowMap>;
   remoteSyncedMachineIds: ReadonlySet<MachineId>;
+  localLoadedMachineIds: ReadonlySet<MachineId>;
+  localFailedMachineIds: ReadonlySet<MachineId>;
 };
 
 type MachineFlockRemoteSyncRecord = {
   runtime: WorkspaceRuntime;
   store: MachineFlockRowsStore;
   workKey: string;
+};
+
+type MachineFlockLocalLoadRecord = {
+  runtime: WorkspaceRuntime;
+  store: MachineFlockRowsStore;
+  workKey: string;
+  status: 'loaded' | 'failed';
 };
 
 type MachineFlockRowsTask = {
@@ -124,7 +138,6 @@ type SharedMachineFlockRoom = {
   firstSyncedWithRemote: Promise<void>;
   firstSyncSettled: boolean;
   freshCatchupPromise: Promise<void> | null;
-  hasHadPresenceAwareLease: boolean;
   presenceAwareRefCount: number;
   presenceCatchupRequired: boolean;
   scopeByOwner: WeakMap<object, object>;
@@ -166,6 +179,16 @@ function hasMaterializedMachineFlockVersion(
     version !== null &&
     entry.versionsByFamily.get(familiesKey) === version
   );
+}
+
+function hasMaterializedMachineFlockFamily(
+  store: MachineFlockRowsStore,
+  runtime: WorkspaceRuntime,
+  cacheKey: string,
+  familiesKey: string
+): boolean {
+  const entry = MACHINE_FLOCK_MATERIALIZED_VERSIONS.get(store)?.get(cacheKey);
+  return entry?.runtime === runtime && entry.versionsByFamily.has(familiesKey);
 }
 
 function markMaterializedMachineFlockVersion(
@@ -211,9 +234,17 @@ const SHARED_MACHINE_FLOCK_ROOMS = new WeakMap<
   WorkspaceRuntime,
   Map<MachineId, SharedMachineFlockRoom>
 >();
+const SHARED_MACHINE_FLOCK_ROOMS_BY_REPO = new WeakMap<
+  object,
+  Map<MachineId, SharedMachineFlockRoom>
+>();
 const SHARED_MACHINE_FLOCK_EVENTS = new WeakMap<
   WorkspaceRuntime,
   Map<MachineId, SharedMachineFlockEvents>
+>();
+const APPLIED_ACP_CAPABILITY_OVERRIDES = new WeakMap<
+  object,
+  Map<MachineId, Map<MachineFlockRowId, MachineFlockRow>>
 >();
 const EMPTY_MACHINE_IDS = new Set<MachineId>();
 let machineFlockRowsPerfMeasureSeq = 0;
@@ -391,6 +422,30 @@ function normalizeMachineFlockRowFamilies(
   return Array.from(new Set(families ?? [])).sort();
 }
 
+function isMachineFlockRoomBindingJoined(
+  subscription: MachineFlockRoomSubscription | null
+): boolean {
+  if (!subscription) return false;
+  const partial = subscription as Partial<MachineFlockRoomSubscription>;
+  if (typeof partial.transportIds !== 'function' || typeof partial.subscription !== 'function') {
+    return false;
+  }
+  return readinessBinding(subscription).status === 'joined';
+}
+
+export function hasActiveJoinedMachineFlockRoom(
+  runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'> | null | undefined,
+  machineId: MachineId | string | null | undefined
+): boolean {
+  const normalizedMachineId = normalizeMachineId(machineId);
+  if (!runtime || !normalizedMachineId) return false;
+  const roomsByMachineId =
+    SHARED_MACHINE_FLOCK_ROOMS.get(runtime as WorkspaceRuntime) ??
+    SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.get(runtime.repo);
+  const room = roomsByMachineId?.get(normalizedMachineId);
+  return Boolean(room && room.refCount > 0 && isMachineFlockRoomBindingJoined(room.subscription));
+}
+
 function acquireMachineFlockRoom(
   runtime: WorkspaceRuntime,
   machineId: MachineId,
@@ -402,12 +457,14 @@ function acquireMachineFlockRoom(
 ): MachineFlockRoomLease {
   let roomsByMachineId = SHARED_MACHINE_FLOCK_ROOMS.get(runtime);
   if (!roomsByMachineId) {
-    roomsByMachineId = new Map();
+    roomsByMachineId = SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.get(runtime.repo) ?? new Map();
     SHARED_MACHINE_FLOCK_ROOMS.set(runtime, roomsByMachineId);
+  }
+  if (runtime.repo && !SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.has(runtime.repo)) {
+    SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.set(runtime.repo, roomsByMachineId);
   }
 
   let room = roomsByMachineId.get(machineId);
-  const reusedRoom = room !== undefined;
   if (!room) {
     const subscriptionPromise = joinRoom();
     room = {
@@ -419,7 +476,6 @@ function acquireMachineFlockRoom(
       }),
       firstSyncSettled: false,
       freshCatchupPromise: null,
-      hasHadPresenceAwareLease: false,
       presenceAwareRefCount: 0,
       presenceCatchupRequired: false,
       scopeByOwner: new WeakMap(),
@@ -457,11 +513,12 @@ function acquireMachineFlockRoom(
     previousScope !== undefined && previousScope !== scope && room.firstSyncSettled;
   room.scopeByOwner.set(owner, scope);
   if (presenceAware) {
-    if (!room.hasHadPresenceAwareLease) {
-      room.hasHadPresenceAwareLease = true;
-      needsFreshCatchup ||= reusedRoom && room.firstSyncSettled;
-    }
-    needsFreshCatchup ||= room.presenceCatchupRequired && room.firstSyncSettled;
+    const unjoinedSettledRoom =
+      room.presenceAwareRefCount === 0 &&
+      room.firstSyncSettled &&
+      !isMachineFlockRoomBindingJoined(room.subscription);
+    needsFreshCatchup ||=
+      (room.presenceCatchupRequired && room.firstSyncSettled) || unjoinedSettledRoom;
     room.presenceAwareRefCount += 1;
     room.presenceCatchupRequired = false;
   }
@@ -566,7 +623,7 @@ function acquireMachineFlockEvents(
 async function syncMachineFlockRowsOnce(
   cacheKey: string,
   handle: MachineFlockDocHandle,
-  options: { force?: boolean } = {}
+  options: { force?: boolean; engineOwned?: boolean } = {}
 ): Promise<MachineFlockRowsSyncResult> {
   const entry = getMachineFlockRowsSyncEntry(cacheKey);
   if (!options.force && entry.syncPromise) {
@@ -580,7 +637,10 @@ async function syncMachineFlockRowsOnce(
     // perfectly good local sync. Ask the cloud leg — the one that means
     // "reached a remote" — and treat a zero-transport (offline) report as
     // unconfirmed.
+    recordStreamsHttpFallback('forced-sync');
     const report = await handle.syncOnce();
+    if (options.engineOwned && report.ok && report.outcome === 'no-route')
+      return { syncedRemote: true };
     const cloud = report.transports.find((transport) => transport.transportId === 'cloud');
     return {
       syncedRemote: cloud ? cloud.ok : report.transports.length > 0 && report.ok,
@@ -605,10 +665,10 @@ async function openMachineFlockDoc(
   runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'>,
   machineId: MachineId
 ): Promise<MachineFlockDocHandle> {
-  let handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(runtime);
+  let handlesByMachineId = SHARED_MACHINE_FLOCK_HANDLES.get(runtime.repo);
   if (!handlesByMachineId) {
     handlesByMachineId = new Map();
-    SHARED_MACHINE_FLOCK_HANDLES.set(runtime, handlesByMachineId);
+    SHARED_MACHINE_FLOCK_HANDLES.set(runtime.repo, handlesByMachineId);
   }
 
   let handlePromise = handlesByMachineId.get(machineId);
@@ -642,6 +702,141 @@ function readMachineFlockRowsSnapshot(
   );
 }
 
+function recordAppliedCapabilityOverride(
+  runtime: Pick<WorkspaceRuntime, 'repo'>,
+  machineId: MachineId,
+  rowKey: MachineFlockRowId,
+  row: MachineFlockRow
+): void {
+  let byMachine = APPLIED_ACP_CAPABILITY_OVERRIDES.get(runtime.repo);
+  if (!byMachine) {
+    byMachine = new Map();
+    APPLIED_ACP_CAPABILITY_OVERRIDES.set(runtime.repo, byMachine);
+  }
+  let byRowKey = byMachine.get(machineId);
+  if (!byRowKey) {
+    byRowKey = new Map();
+    byMachine.set(machineId, byRowKey);
+  }
+  const existing = byRowKey.get(rowKey);
+  const existingFetchedAt = (existing?.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
+  const incomingFetchedAt = (row.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
+  if (
+    existing &&
+    typeof existingFetchedAt === 'number' &&
+    typeof incomingFetchedAt === 'number' &&
+    existingFetchedAt > incomingFetchedAt
+  ) {
+    return;
+  }
+  byRowKey.set(rowKey, row);
+}
+
+function mergeAppliedCapabilityOverrides(
+  runtime: Pick<WorkspaceRuntime, 'repo'>,
+  machineId: MachineId,
+  readOptions: ReadMachineFlockRowsOptions | undefined,
+  rows: MachineFlockRowMap
+): MachineFlockRowMap {
+  if (readOptions?.families && !readOptions.families.includes('acpCapability')) {
+    return rows;
+  }
+  const overrides = APPLIED_ACP_CAPABILITY_OVERRIDES.get(runtime.repo)?.get(machineId);
+  if (!overrides || overrides.size === 0) return rows;
+  let result: MachineFlockRowMap | null = null;
+  for (const [rowKey, overrideRow] of overrides) {
+    const existing = rows[rowKey];
+    const existingFetchedAt = (existing?.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
+    const overrideFetchedAt = (overrideRow.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
+    if (
+      !existing ||
+      (typeof overrideFetchedAt === 'number' &&
+        typeof existingFetchedAt === 'number' &&
+        overrideFetchedAt > existingFetchedAt)
+    ) {
+      result ??= { ...rows };
+      result[rowKey] = overrideRow;
+    }
+  }
+  return result ?? rows;
+}
+
+/**
+ * Merge a freshly returned ACP capability into the in-memory Machine Flock cache overlay
+ * without touching `openFlockDoc` or performing any network I/O.
+ */
+export function applyRefreshedCapability(
+  runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'> | null | undefined,
+  machineId: MachineId | string | null | undefined,
+  refreshedCapability:
+    | {
+        configId: AgentConfigId;
+        value: AcpCapabilityCacheEntry;
+      }
+    | null
+    | undefined
+): void {
+  const normalizedMachineId = normalizeMachineId(machineId);
+  if (!runtime || !normalizedMachineId || !refreshedCapability) return;
+  const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, normalizedMachineId);
+  const key = machineFlockKeys.acpCapability(refreshedCapability.configId);
+  const rowKey = serializeMachineFlockKey(key);
+  const row = { key, value: refreshedCapability.value };
+  recordAppliedCapabilityOverride(runtime, normalizedMachineId, rowKey, row);
+  notifyMachineFlockRowsCache(cacheKey, {
+    rows: { [rowKey]: row },
+    mode: 'merge',
+  });
+}
+
+/**
+ * Wait for an active live Machine Flock room's first sync (or active catch-up) within `timeoutMs`.
+ * Returns true when the live room settled before the deadline; false when no live room exists,
+ * the room sync failed, or waiting timed out / was aborted.
+ */
+export async function waitForActiveMachineFlockRoomSync(
+  runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'> | null | undefined,
+  machineId: MachineId | string | null | undefined,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<boolean> {
+  const normalizedMachineId = normalizeMachineId(machineId);
+  if (!runtime || !normalizedMachineId) return false;
+  const signal = options.signal;
+  if (signal?.aborted) return false;
+  const roomsByMachineId =
+    SHARED_MACHINE_FLOCK_ROOMS.get(runtime as WorkspaceRuntime) ??
+    SHARED_MACHINE_FLOCK_ROOMS_BY_REPO.get(runtime.repo);
+  const room = roomsByMachineId?.get(normalizedMachineId);
+  if (!room || room.refCount <= 0) return false;
+  const target = room.freshCatchupPromise ?? room.firstSyncedWithRemote;
+  const timeoutMs = Math.max(1, options.timeoutMs ?? 10_000);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const outcome = await Promise.race([
+      target.then(
+        () => 'synced' as const,
+        () => 'failed' as const
+      ),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      }),
+      ...(signal
+        ? [
+            new Promise<'aborted'>((resolve) => {
+              onAbort = () => resolve('aborted');
+              signal.addEventListener('abort', onAbort, { once: true });
+            }),
+          ]
+        : []),
+    ]);
+    return outcome === 'synced';
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * Force a fresh remote sync of a single machine's flock doc and push the result
  * into any mounted `useMachineFlockRowsByMachineIds` consumers.
@@ -656,7 +851,10 @@ function readMachineFlockRowsSnapshot(
  * `requireRemoteSync` when the caller retries on a stale read.
  */
 export async function resyncMachineFlockRows(
-  runtime: Pick<WorkspaceRuntime, 'repo' | 'workspaceId'> | null | undefined,
+  runtime:
+    | Pick<WorkspaceRuntime, 'repo' | 'workspaceId' | 'engineOwnsMachineFlocks'>
+    | null
+    | undefined,
   machineId: MachineId | string | null | undefined,
   options: {
     requireRemoteSync?: boolean;
@@ -670,27 +868,25 @@ export async function resyncMachineFlockRows(
   if (!runtime || !normalizedMachineId) return;
   const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, normalizedMachineId);
   const handle = await openMachineFlockDoc(runtime, normalizedMachineId);
-  const syncResult = await syncMachineFlockRowsOnce(cacheKey, handle, { force: true });
+  const syncResult = await syncMachineFlockRowsOnce(cacheKey, handle, {
+    force: true,
+    engineOwned: runtime.engineOwnsMachineFlocks === true,
+  });
   const version = readMachineFlockVersion(handle.flock);
   notifyMachineFlockRowsCache(cacheKey, {
-    rows: (readOptions) => readMachineFlockRowsSnapshot(handle, readOptions, 'resync'),
+    rows: (readOptions) =>
+      mergeAppliedCapabilityOverrides(
+        runtime,
+        normalizedMachineId,
+        readOptions,
+        readMachineFlockRowsSnapshot(handle, readOptions, 'resync')
+      ),
     mode: 'merge',
     preserveExistingOnEmpty: true,
     syncedRemote: syncResult.syncedRemote,
     version,
   });
-  if (options.refreshedCapability) {
-    const key = machineFlockKeys.acpCapability(options.refreshedCapability.configId);
-    notifyMachineFlockRowsCache(cacheKey, {
-      rows: {
-        [serializeMachineFlockKey(key)]: {
-          key,
-          value: options.refreshedCapability.value,
-        },
-      },
-      mode: 'merge',
-    });
-  }
+  applyRefreshedCapability(runtime, normalizedMachineId, options.refreshedCapability);
   if (options.requireRemoteSync && !syncResult.syncedRemote) {
     throw new Error(`Failed to sync Machine Flock rows for ${normalizedMachineId}`);
   }
@@ -729,6 +925,7 @@ export function useMachineFlockRowsByMachineIdsState(
   const syncRemote = options.syncRemote ?? true;
   const readLocal = options.readLocal ?? true;
   const remoteSyncDelayMs = Math.max(0, options.remoteSyncDelayMs ?? 0);
+  const retryKey = options.retryKey ?? 0;
   const familiesKey = useMemo(
     () => normalizeMachineFlockRowFamilies(options.families).join('\0'),
     [options.families]
@@ -769,6 +966,9 @@ export function useMachineFlockRowsByMachineIdsState(
   const [remoteSyncState, setRemoteSyncState] = useState<
     ReadonlyMap<MachineId, MachineFlockRemoteSyncRecord>
   >(() => new Map());
+  const [localLoadState, setLocalLoadState] = useState<
+    ReadonlyMap<MachineId, MachineFlockLocalLoadRecord>
+  >(() => new Map());
   useEffect(() => {
     const activeTasks = activeTasksRef.current;
     const stopTask = (task: MachineFlockRowsTask): void => {
@@ -787,6 +987,14 @@ export function useMachineFlockRowsByMachineIdsState(
         return next;
       });
     };
+    const clearLocalLoad = (machineId: MachineId): void => {
+      setLocalLoadState((previous) => {
+        if (!previous.has(machineId)) return previous;
+        const next = new Map(previous);
+        next.delete(machineId);
+        return next;
+      });
+    };
 
     const desiredMachineIds = new Set(normalizedMachineIds);
     for (const [machineId, task] of activeTasks) {
@@ -794,6 +1002,7 @@ export function useMachineFlockRowsByMachineIdsState(
       stopTask(task);
       activeTasks.delete(machineId);
       clearRemoteSynced(machineId);
+      clearLocalLoad(machineId);
     }
 
     if (!runtime) return;
@@ -804,7 +1013,7 @@ export function useMachineFlockRowsByMachineIdsState(
       const presenceAware = normalizedRemoteMachineIds !== null;
       const workKey = `${familiesKey}\0${readLocal ? 'read-local' : 'skip-local'}\0${
         remoteEnabled ? 'remote' : 'local'
-      }\0${presenceAware ? 'presence-aware' : 'unscoped'}\0${remoteSyncDelayMs}`;
+      }\0${presenceAware ? 'presence-aware' : 'unscoped'}\0${remoteSyncDelayMs}\0${retryKey}`;
       const previousTask = activeTasks.get(machineId);
       if (
         previousTask?.runtime === runtime &&
@@ -825,6 +1034,7 @@ export function useMachineFlockRowsByMachineIdsState(
         stopTask(previousTask);
       }
       clearRemoteSynced(machineId);
+      clearLocalLoad(machineId);
 
       const task: MachineFlockRowsTask = {
         cancelled: false,
@@ -860,6 +1070,23 @@ export function useMachineFlockRowsByMachineIdsState(
           }
           const next = new Map(previous);
           next.set(machineId, { runtime, store: machineFlockRowsStore, workKey });
+          return next;
+        });
+      };
+      const markLocalLoad = (status: 'loaded' | 'failed'): void => {
+        if (!isCurrent()) return;
+        setLocalLoadState((previous) => {
+          const current = previous.get(machineId);
+          if (
+            current?.runtime === runtime &&
+            current.store === machineFlockRowsStore &&
+            current.workKey === workKey &&
+            current.status === status
+          ) {
+            return previous;
+          }
+          const next = new Map(previous);
+          next.set(machineId, { runtime, store: machineFlockRowsStore, workKey, status });
           return next;
         });
       };
@@ -919,7 +1146,12 @@ export function useMachineFlockRowsByMachineIdsState(
           )
         ) {
           publishSnapshot({
-            rows: readMachineFlockRowsSnapshot(handle, readOptions, 'local'),
+            rows: mergeAppliedCapabilityOverrides(
+              runtime,
+              machineId,
+              readOptions,
+              readMachineFlockRowsSnapshot(handle, readOptions, 'local')
+            ),
             mode: 'merge',
             preserveExistingOnEmpty: true,
           });
@@ -938,6 +1170,7 @@ export function useMachineFlockRowsByMachineIdsState(
               localVersion
             );
           }
+          markLocalLoad('loaded');
         }
 
         if (!remoteEnabled) return;
@@ -961,7 +1194,9 @@ export function useMachineFlockRowsByMachineIdsState(
               presenceAware,
               () => handle.joinRoom(),
               async () => {
-                const result = await syncMachineFlockRowsOnce(cacheKey, handle);
+                const result = await syncMachineFlockRowsOnce(cacheKey, handle, {
+                  engineOwned: runtime.engineOwnsMachineFlocks === true,
+                });
                 if (!result.syncedRemote) {
                   throw new Error(`Failed to sync Machine Flock rows for ${machineId}`);
                 }
@@ -984,7 +1219,12 @@ export function useMachineFlockRowsByMachineIdsState(
               )
             ) {
               publishSnapshot({
-                rows: readMachineFlockRowsSnapshot(handle, readOptions, 'remote'),
+                rows: mergeAppliedCapabilityOverrides(
+                  runtime,
+                  machineId,
+                  readOptions,
+                  readMachineFlockRowsSnapshot(handle, readOptions, 'remote')
+                ),
                 mode: 'merge',
                 preserveExistingOnEmpty: true,
               });
@@ -1035,6 +1275,7 @@ export function useMachineFlockRowsByMachineIdsState(
         // Keep the last known shared rows on transient open/read failures.
         // Explicit flock events and local writes are still allowed to delete rows.
         if (!isCurrent()) return;
+        markLocalLoad('failed');
         stopTask(task);
         activeTasks.delete(machineId);
         clearRemoteSynced(machineId);
@@ -1049,6 +1290,7 @@ export function useMachineFlockRowsByMachineIdsState(
     readOptions,
     remoteSyncDelayMs,
     remoteSyncOwner,
+    retryKey,
     runtime,
     setMachineFlockRowsForMachine,
     syncRemote,
@@ -1084,7 +1326,7 @@ export function useMachineFlockRowsByMachineIdsState(
       if (!remoteEnabled) continue;
       const workKey = `${familiesKey}\0${readLocal ? 'read-local' : 'skip-local'}\0remote\0${
         presenceAware ? 'presence-aware' : 'unscoped'
-      }\0${remoteSyncDelayMs}`;
+      }\0${remoteSyncDelayMs}\0${retryKey}`;
       const record = remoteSyncState.get(machineId);
       if (
         record?.runtime === runtime &&
@@ -1103,12 +1345,61 @@ export function useMachineFlockRowsByMachineIdsState(
     readLocal,
     remoteSyncDelayMs,
     remoteSyncState,
+    retryKey,
+    runtime,
+    syncRemote,
+  ]);
+  const { localLoadedMachineIds, localFailedMachineIds } = useMemo(() => {
+    if (!runtime || !readLocal) {
+      return { localLoadedMachineIds: EMPTY_MACHINE_IDS, localFailedMachineIds: EMPTY_MACHINE_IDS };
+    }
+    const loaded = new Set<MachineId>();
+    const failed = new Set<MachineId>();
+    const presenceAware = normalizedRemoteMachineIds !== null;
+    for (const machineId of normalizedMachineIds) {
+      const remoteEnabled = syncRemote && (normalizedRemoteMachineIds?.has(machineId) ?? true);
+      const workKey = `${familiesKey}\0read-local\0${
+        remoteEnabled ? 'remote' : 'local'
+      }\0${presenceAware ? 'presence-aware' : 'unscoped'}\0${remoteSyncDelayMs}\0${retryKey}`;
+      const record = localLoadState.get(machineId);
+      if (
+        record?.runtime === runtime &&
+        record.store === machineFlockRowsStore &&
+        record.workKey === workKey
+      ) {
+        if (record.status === 'loaded') loaded.add(machineId);
+        else failed.add(machineId);
+        continue;
+      }
+      const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, machineId);
+      if (hasMaterializedMachineFlockFamily(machineFlockRowsStore, runtime, cacheKey, familiesKey)) {
+        loaded.add(machineId);
+      }
+    }
+    return {
+      localLoadedMachineIds: loaded.size > 0 ? loaded : EMPTY_MACHINE_IDS,
+      localFailedMachineIds: failed.size > 0 ? failed : EMPTY_MACHINE_IDS,
+    };
+  }, [
+    familiesKey,
+    localLoadState,
+    machineFlockRowsStore,
+    normalizedMachineIds,
+    normalizedRemoteMachineIds,
+    readLocal,
+    remoteSyncDelayMs,
+    retryKey,
     runtime,
     syncRemote,
   ]);
 
   return useMemo(
-    () => ({ rowsByMachineId, remoteSyncedMachineIds }),
-    [remoteSyncedMachineIds, rowsByMachineId]
+    () => ({
+      rowsByMachineId,
+      remoteSyncedMachineIds,
+      localLoadedMachineIds,
+      localFailedMachineIds,
+    }),
+    [localFailedMachineIds, localLoadedMachineIds, remoteSyncedMachineIds, rowsByMachineId]
   );
 }

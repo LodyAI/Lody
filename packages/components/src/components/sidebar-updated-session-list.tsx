@@ -1,39 +1,90 @@
+import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
+import {
+  corner as uiCorner,
+  radius as uiRadius,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
+import { cn } from '@lody/views/lib/cn';
+import { NativePluginRow } from '../plugins/shell-surfaces';
 import { isElectronRenderer } from '@/lib/electron';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { SessionWindowMenuItem } from './session-window-menu-item';
 import {
   memo,
   useCallback,
+  useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type DragEvent,
+  type RefObject,
   type MouseEvent as ReactMouseEvent,
+  type ReactElement,
   type ReactNode,
 } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
+  clearSessionMentionDrag,
+  getInFlightSessionMentionDragId,
+  startSessionMentionDrag,
+  subscribeSessionMentionDrag,
+} from '@/lib/session-mention-drag';
+import { useDraggable } from '@dnd-kit/core';
+import {
+  DEFAULT_PIN_SECTION_KEY,
+  FOCUS_SECTION_DND_KEY,
+  pinnedChildRowDndId,
+  pinnedRowDndId,
+} from './pinned-rows-dnd';
+import {
+  beginPinnedDropSettle,
+  flyPinnedDropSettle,
+  getPinnedDropSettle,
+  getPinnedPointerTarget,
+  subscribePinnedPointerTarget,
+  recordPinnedDragOrigin,
+  subscribePinnedDropSettle,
+  takePinnedDragOrigin,
+} from '@/lib/pinned-drop-settle';
+import {
+  AlarmClock,
   Archive,
+  ArrowUpCircle,
+  CheckCircle2,
+  Folders,
   Folder,
+  FolderInput,
+  FolderPlus,
   GitBranch,
   GitPullRequest,
   Link2,
   LockKeyhole,
-  Mail,
+  MailOpen,
   MessageCircle,
   Pencil,
   Pin,
   PinOff,
+  Timer,
   Users,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 
-import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../style/theme-scale.stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
   GitHubOwnerIcon,
@@ -42,17 +93,22 @@ import {
   SessionMergeablePill,
   SessionRowAuthorAvatar,
   SessionRowLeadingSlot,
+  SessionRowMenuButton,
   SessionRowWorktreeIndicator,
+  SidebarRowActionButton,
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarListSkeleton,
   SidebarSectionHeader,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  buildFoldedChildrenActivityMap,
   summarizeSidebarGroupActivity,
-  withSessionSendStates,
   SidebarSessionTitleText,
   SessionRowOpenedByMenuItems,
+  SessionRowParentMenuItems,
   buildSessionRowOpenedByTreeSlot,
   SidebarBranchSegment,
+  type SidebarGroupActivity,
   type SidebarRowKind,
   type SessionRowOpenedByTreeSlot,
   SIDEBAR_ROW_LIST_CLASS,
@@ -71,12 +127,30 @@ import {
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
   pinnedFirstRootRank,
+  resolveSidebarRowOpenerRootId,
+  resolveSidebarRowParentId,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
+import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
+import {
+  buildSnoozePresets,
+  buildStatusViewTiers,
+  flattenStatusViewRows,
+  formatSnoozeCountdown,
+  parsePullRequestUrl,
+  STATUS_VIEW_TIERS,
+  statusViewTier,
+  type StatusViewLayout,
+  type StatusViewRow,
+  type StatusViewSession,
+  type StatusViewTier,
+} from '@lody/shared';
+import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from './sidebar-status-snooze-dialog';
+import { SidebarFocusDndContainer } from './sidebar-status-focus-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type {
   LocalProjectHistoryProvider,
-  PrStatus,
+  PrDisplayStatus,
   SessionHistoryBackendKind,
   SessionId,
   SessionPullRequestCiState,
@@ -85,9 +159,15 @@ import type {
 import type { SessionListPullRequestOpen, SessionListRowOwner } from '@/components/session-list';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  detachSessionParentWithToast,
+  useOpenParentConversationPicker,
+} from '@/components/sessions/parent-conversation-picker-dialog';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual, sidebarRowValueEqual } from '@/lib/sidebar-row-identity';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
 
@@ -104,11 +184,14 @@ export type SidebarUpdatedItem = {
    */
   openedBySessionId?: string | null;
   /**
-   * Sidebar row this one nests under — the opener's ROOT Session when the opener
-   * is a child Tab, otherwise the opener itself. It is also the root route for
-   * precise child-Tab navigation; it never replaces `openedBySessionId`.
-   * Nesting is still resolved WITHIN one rendered section, so a pinned opener
-   * and an unpinned opened Session (different sections) both stay top-level.
+   * Root route id for creation provenance (`openedBySessionId`), preserved even
+   * after `parentConversationId` detaches or reparents the conversation.
+   */
+  openerRootSessionId?: string | null;
+  /**
+   * Sidebar row this one nests under — respects explicit `parentConversationId`
+   * (`null` detaches as standalone, string attaches to that root), falling back
+   * to the opener's root Session when `parentConversationId` is omitted.
    */
   openedByRowSessionId?: string | null;
   /**
@@ -136,11 +219,23 @@ export type SidebarUpdatedItem = {
   historyBackend?: SessionHistoryBackendKind;
   latestMessageAt: Date | number | string;
   isPinned?: boolean;
+  /** Fractional index for manual ordering in Pinned and Status Focus. */
+  orderKey?: string | null;
+  /** Epoch ms until which the session is snoozed in Status Later. */
+  snoozedUntil?: number | null;
+  /** Epoch ms when the session was explicitly settled in Status Settled. */
+  settledAt?: number | null;
+  /** Epoch ms when the user explicitly restored an inactive session to Focus. */
+  focusRestoredAt?: number | null;
   isWorking?: boolean;
   hasUnreadMessages?: boolean;
   isOffline?: boolean;
   isWaitingPermission?: boolean;
-  prStatus?: PrStatus | null;
+  /** The latest turn ended in failure; the Status view files the row under Needs you. */
+  hasFailedTurn?: boolean;
+  /** Auto delivery stopped for this conversation's PR and needs the person. */
+  deliveryStalled?: boolean;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   prNumber?: number | null;
@@ -151,15 +246,40 @@ export type SidebarUpdatedItem = {
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   sharing?: SessionSharingState;
+  /**
+   * Set for a Project group conversation: `subtitle` is the group's name and
+   * the project line shows the group mark instead of a folder.
+   */
+  projectGroup?: boolean;
 };
 
 /**
  * The Updated organize mode renders ONE section ("Chats") — a flat
- * recency-sorted list. The bucket plumbing (collapse / show-all state maps,
- * toggle callbacks) survives from the earlier today/week/older design, now
- * keyed by the single 'all' bucket.
+ * recency-sorted list keyed 'all'. The Status organize mode renders one
+ * section per {@link StatusViewTier}, keyed by the group, skipping empty
+ * groups. Both share the collapse / reveal state maps.
  */
-export type SidebarUpdatedBucketKey = 'all';
+export type SidebarUpdatedBucketKey = 'all' | StatusViewTier;
+
+/**
+ * How the list splits its rows: one recency list, or the status groups.
+ * `manual` keeps the caller's order (pinned sections); `settled` is the
+ * Workspace organize mode's Settled section alone (it needs the layout's tiers).
+ */
+export type SidebarUpdatedGrouping = 'recency' | 'status' | 'manual' | 'settled';
+
+/** The shared layout's tiers the sidebar renders (`buildStatusViewLayout`). */
+export type SidebarStatusTiers = Pick<StatusViewLayout, 'focus' | 'later' | 'settled'>;
+
+/** Row menu entries for moving a pinned conversation between pin sections. */
+export type SidebarPinSectionMenu = {
+  /** Sections in display order; `null` is the default section. */
+  sections: readonly { id: string | null; name: string }[];
+  currentSectionId: string | null;
+  onMove: (itemId: string, sectionId: string | null) => void;
+  onCreate: (itemId: string) => void;
+  labels: { moveToSection: string; newSection: string };
+};
 
 export type SidebarUpdatedSessionListLabels = {
   /** Header of the single flat list section. */
@@ -183,6 +303,14 @@ export type SidebarUpdatedContextMenuLabels = {
   loadingSharing: string;
   copyBranch: string;
   goToOpenerSession: string;
+  snooze: string;
+  snoozeOneHour: string;
+  snoozeLaterToday: string;
+  snoozeTomorrowMorning: string;
+  snoozeNextWeek: string;
+  snoozeCustom: string;
+  settle: string;
+  moveToFocus: string;
 };
 
 /**
@@ -191,19 +319,7 @@ export type SidebarUpdatedContextMenuLabels = {
  * state), so the control stays reachable in every list state.
  */
 function HeaderActionRow({ action }: { action: ReactNode }) {
-  return <div className="flex h-7 shrink-0 items-center justify-end pr-2">{action}</div>;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
+  return <div {...stylex.props(updatedStyles.headerAction)}>{action}</div>;
 }
 
 function toDate(value: SidebarUpdatedItem['latestMessageAt']): Date | null {
@@ -218,9 +334,92 @@ function getSortKey(item: SidebarUpdatedItem): number {
 
 type SidebarUpdatedBucket = {
   key: SidebarUpdatedBucketKey;
-  label: string;
   items: SidebarUpdatedItem[];
 };
+
+/**
+ * The list's sections in render order. Shared by the renderer and the keyboard
+ * navigation model so both walk the same rows.
+ *
+ * - `status`: Focus, Later and Settled exactly as the shared layout (`tiers`)
+ *   orders and nests them. A list without a layout (a story, a standalone
+ *   list) classifies its own rows with the same shared function.
+ * - `recency`: one list sorted pinned-first then by latest activity. With the
+ *   layout's tiers, explicitly settled conversations leave it for one Settled
+ *   section at the end, in the layout's order.
+ * - `settled`: that Settled section alone (the Workspace organize mode).
+ */
+export function buildSidebarUpdatedBuckets(
+  items: SidebarUpdatedItem[],
+  grouping: SidebarUpdatedGrouping,
+  nowMs: number = Date.now(),
+  tiers?: SidebarStatusTiers
+): SidebarUpdatedBucket[] {
+  // A pin section keeps its header while empty: it is still a drop target.
+  if (grouping === 'manual') return [{ key: 'all', items: [...items] }];
+  if (!items.length) return [];
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const rowsOf = (rows: readonly StatusViewRow[]) =>
+    flattenStatusViewRows(rows).flatMap((row) => {
+      const item = byId.get(row.id);
+      return item ? [item] : [];
+    });
+  if (grouping === 'settled') {
+    const settled = tiers ? rowsOf(tiers.settled) : [];
+    return settled.length ? [{ key: 'settled', items: settled }] : [];
+  }
+  if (grouping === 'recency') {
+    if (!tiers) return [{ key: 'all', items: sortUpdatedItems(items) }];
+    const settled = rowsOf(tiers.settled);
+    const settledIds = new Set(settled.map((item) => item.id));
+    const rest = items.filter((item) => !settledIds.has(item.id));
+    return [
+      ...(rest.length ? [{ key: 'all' as const, items: sortUpdatedItems(rest) }] : []),
+      ...(settled.length ? [{ key: 'settled' as const, items: settled }] : []),
+    ];
+  }
+  const resolved = tiers ?? buildStatusViewTiers(items.map(toStatusViewSession), nowMs);
+  return STATUS_VIEW_TIERS.flatMap<SidebarUpdatedBucket>((key) => {
+    const rows = rowsOf(resolved[key]);
+    // Keep Focus mounted even when empty so Later/Settled rows can be dragged back into it.
+    if (!rows.length) return key === 'focus' ? [{ key, items: [] }] : [];
+    return [{ key, items: rows }];
+  });
+}
+
+/**
+ * One sidebar row as the shared Status view reads it. Pinned rows never reach
+ * the Status tiers, so pin fields are left out.
+ */
+export function toStatusViewSession(item: SidebarUpdatedItem): StatusViewSession {
+  return {
+    id: item.id,
+    title: item.title,
+    lastMessageAt: getSortKey(item),
+    activityAt: getSortKey(item),
+    lastReadAt: null,
+    isPinned: false,
+    pinSectionId: null,
+    orderKey: item.orderKey ?? null,
+    snoozedUntil: item.snoozedUntil ?? null,
+    settledAt: item.settledAt ?? null,
+    focusRestoredAt: item.focusRestoredAt ?? null,
+    openedById: SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(item),
+    isWorking: Boolean(item.isWorking),
+    isWaitingPermission: Boolean(item.isWaitingPermission),
+    canManage: true,
+    canPrefer: true,
+  };
+}
+
+/**
+ * Whether a section folds past {@link UPDATED_BUCKET_PREVIEW_MAX} rows behind
+ * "Show more". Focus and Later list in full when expanded; Settled and Updated
+ * recency lists fold past the preview cap.
+ */
+export function updatedBucketCanFold(key: SidebarUpdatedBucketKey): boolean {
+  return key === 'all' || key === 'settled';
+}
 
 export function sortUpdatedItems(items: SidebarUpdatedItem[]): SidebarUpdatedItem[] {
   return [...items].sort((a, b) => {
@@ -249,11 +448,11 @@ export function resolveUpdatedItemProjectLabel(item: SidebarUpdatedItem): string
 
 /**
  * When a bucket has more than this many rows, the row list collapses to the
- * latest N and reveals a "Show all (count)" toggle. Mirrors the per-group
- * preview pattern in SessionList, but with a higher threshold because Updated
- * mode is a flat firehose rather than a small per-repo group.
+ * latest N and reveals a "Show more" stepper. Mirrors the per-group preview
+ * pattern in SessionList, but with a higher threshold because Updated mode is
+ * a flat firehose rather than a small per-repo group.
  */
-export const SHOW_FULL_BUCKET_THRESHOLD = 20;
+export const UPDATED_BUCKET_PREVIEW_MAX = 20;
 
 /** Group ranking key: pinned first, then latest activity. */
 function updatedItemRootRank(item: SidebarUpdatedItem): number {
@@ -266,17 +465,16 @@ const EMPTY_TREE_NODES: OpenedBySessionTreeNode<SidebarUpdatedItem>[] = [];
 /** Tree accessors shared by the renderer and the keyboard navigation model. */
 export const SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS = {
   getId: (item: SidebarUpdatedItem) => item.id,
-  getOpenedBySessionId: (item: SidebarUpdatedItem) =>
-    item.openedByRowSessionId ?? item.openedBySessionId ?? null,
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
-/** TOP-LEVEL row count — what the "Show all" threshold is measured against. */
+/** TOP-LEVEL row count — what the preview threshold is measured against. */
 export function countUpdatedItemRoots(orderedItems: SidebarUpdatedItem[]): number {
   return countOpenedByTreeRoots(orderedItems, SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS);
 }
 
 export function updatedBucketOverflowsPreview(orderedItems: SidebarUpdatedItem[]): boolean {
-  return countUpdatedItemRoots(orderedItems) > SHOW_FULL_BUCKET_THRESHOLD;
+  return countUpdatedItemRoots(orderedItems) > UPDATED_BUCKET_PREVIEW_MAX;
 }
 
 /**
@@ -286,32 +484,36 @@ export function updatedBucketOverflowsPreview(orderedItems: SidebarUpdatedItem[]
  */
 export function getVisibleUpdatedItemTree(
   orderedItems: SidebarUpdatedItem[],
-  canToggleFullList: boolean,
-  showFull: boolean,
-  collapsedOpenedBySessionIds?: Record<string, boolean>
+  canRevealRows: boolean,
+  revealedRows: number,
+  collapsedOpenedBySessionIds?: Record<string, boolean>,
+  preserveOrder = false
 ): OpenedBySessionTreeNode<SidebarUpdatedItem>[] {
-  const capped = canToggleFullList && !showFull && updatedBucketOverflowsPreview(orderedItems);
+  const capped = canRevealRows && updatedBucketOverflowsPreview(orderedItems);
   return buildOpenedBySessionTree(orderedItems, {
     ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
     isCollapsed: (openerId) => collapsedOpenedBySessionIds?.[openerId] === true,
     // Updated mode IS the recency list: rank each opener by its freshest opened
     // Session so nesting can never bury a just-updated row under a stale opener.
-    rootRank: updatedItemRootRank,
-    ...(capped ? { maxRoots: SHOW_FULL_BUCKET_THRESHOLD } : {}),
+    // A manually ordered pin section keeps its roots where the user put them.
+    ...(preserveOrder ? {} : { rootRank: updatedItemRootRank }),
+    ...(capped ? { maxRoots: UPDATED_BUCKET_PREVIEW_MAX + revealedRows } : {}),
   });
 }
 
 export function getVisibleUpdatedItems(
   orderedItems: SidebarUpdatedItem[],
-  canToggleFullList: boolean,
-  showFull: boolean,
-  collapsedOpenedBySessionIds?: Record<string, boolean>
+  canRevealRows: boolean,
+  revealedRows: number,
+  collapsedOpenedBySessionIds?: Record<string, boolean>,
+  preserveOrder = false
 ): SidebarUpdatedItem[] {
   return getVisibleUpdatedItemTree(
     orderedItems,
-    canToggleFullList,
-    showFull,
-    collapsedOpenedBySessionIds
+    canRevealRows,
+    revealedRows,
+    collapsedOpenedBySessionIds,
+    preserveOrder
   ).map((node) => node.item);
 }
 
@@ -341,11 +543,29 @@ export type SidebarUpdatedSessionListProps = {
   onMarkItemUnread?: (id: string) => void;
   /** Rename an item through the shared Rename Chat dialog. */
   onRenameItem?: (id: string, nextTitle: string) => void | Promise<void>;
-  /**
-   * Toggle pin. Mirrors `SessionList.onTogglePinSession`: receives the next desired
-   * pin state.
-   */
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetItemParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
+  /** Toggle pin. Mirrors `SessionList.onTogglePinSession`: receives the next desired pin state. */
   onTogglePinItem?: (id: string, nextPinned: boolean) => void;
+  /** Snooze a session until `snoozedUntil` (epoch ms) into Status Later. */
+  onSnoozeItem?: (id: string, snoozedUntil: number) => void;
+  /** Mark a session settled into Status Settled. */
+  onSettleItem?: (id: string) => void;
+  /** Restore a snoozed or settled session back to Status Focus. */
+  onMoveItemToFocus?: (id: string) => void;
+  /** Reorder (or restore via drag) a session to `toIndex` inside Status Focus. */
+  onDropFocusSession?: (id: string, toIndex: number) => void;
+  /** Pin a Focus session when dragged and dropped onto a Pinned section. */
+  onDropFocusIntoPinSection?: (
+    sessionId: string,
+    pinSectionId: string | null,
+    toIndex: number
+  ) => void;
+  /** Whether Status-specific menu entries and countdown pills are shown. Defaults to `grouping === 'status'`. */
+  showStatusActions?: boolean;
   /** Copy a shareable session URL for the item. */
   onCopyItemUrl?: (id: string) => void;
   /** Open the share-with-team confirmation for a private session. */
@@ -367,12 +587,14 @@ export type SidebarUpdatedSessionListProps = {
   onToggleBucket?: (key: SidebarUpdatedBucketKey) => void;
   toggleBucketLabel?: string;
   /**
-   * Per-bucket "show all" state. When false (default) and the bucket exceeds
-   * {@link SHOW_FULL_BUCKET_THRESHOLD} items, only the latest N render and a
-   * "Show all" button appears.
+   * Per-bucket incremental reveal. When a bucket exceeds
+   * {@link UPDATED_BUCKET_PREVIEW_MAX} top-level rows, only the latest N
+   * render and a "Show more" button uncovers one more page per click; "Show
+   * less" returns to the preview.
    */
-  showFullBuckets?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
-  onToggleFullBucket?: (key: SidebarUpdatedBucketKey) => void;
+  revealedRowsByBucket?: Partial<Record<SidebarUpdatedBucketKey, number>>;
+  onShowMore?: (key: SidebarUpdatedBucketKey) => void;
+  onShowLess?: (key: SidebarUpdatedBucketKey) => void;
   /**
    * Always-visible action rendered at the right end of the FIRST bucket's
    * header row (desktop sidebar filter trigger). While loading or empty the
@@ -380,6 +602,7 @@ export type SidebarUpdatedSessionListProps = {
    * instead — it must stay reachable in every state.
    */
   headerAction?: ReactNode;
+  headerMenu?: ReactNode;
   /**
    * Updated organize mode mixes sessions from every project into one recency
    * list, so top-level rows show a second line: folder / GitHub owner mark +
@@ -395,6 +618,33 @@ export type SidebarUpdatedSessionListProps = {
    * for their branch/time line.
    */
   showBranchContext?: boolean;
+  /**
+   * 'recency' (default) renders one "Chats" section; 'status' renders the
+   * status groups, each with its own header.
+   */
+  grouping?: SidebarUpdatedGrouping;
+  /**
+   * The shared layout's Focus, Later and Settled rows. The `status` grouping
+   * renders them as laid out; `recency` and `settled` take the Settled section
+   * from them. Omitted, the list has no Settled section outside `status`.
+   */
+  statusTiers?: SidebarStatusTiers;
+  /** Pinned sections only: "Move to section" entries in each row's context menu. */
+  pinSectionMenu?: SidebarPinSectionMenu;
+  /** Pinned sections only: identifies this list's section for drag and tests. */
+  pinSectionId?: string | null;
+  /**
+   * Pinned sections only: accept a dragged conversation. `toIndex` counts this
+   * section's pinned rows without the dragged one.
+   */
+  onDropPinnedSession?: (sessionId: string, toIndex: number) => void;
+  /** Pinned sections only: wraps the section header (the section drag handle). */
+  renderHeader?: (header: ReactElement) => ReactNode;
+  /**
+   * Pinned sections only: a quiet line under the section's rows, rendered
+   * only while the section is expanded (e.g. "2 hidden in this view").
+   */
+  footer?: ReactNode;
 };
 
 const defaultLabels: SidebarUpdatedSessionListLabels = {
@@ -402,6 +652,25 @@ const defaultLabels: SidebarUpdatedSessionListLabels = {
   emptyTitle: 'Nothing yet',
   emptyDescription: 'Start a chat or open a worktree to see it here.',
 };
+
+/**
+ * Which segments an item's second line renders under the current context
+ * toggles. The row height and the first child's tree connector both size
+ * themselves from this, so the conditions live in one place. The returned
+ * flags ignore nesting: `UpdatedItemRow` drops them for nested children,
+ * while the connector asks about the opener, which is never nested.
+ */
+function updatedItemMetaLines(
+  item: SidebarUpdatedItem,
+  showProjectContext: boolean,
+  showBranchContext: boolean
+): { project: boolean; branch: boolean; meta: boolean } {
+  const branchName = typeof item.branchName === 'string' ? item.branchName.trim() : '';
+  const project = showProjectContext;
+  const branch =
+    showBranchContext && (item.kind === 'github' || item.isWorktree === true) && branchName !== '';
+  return { project, branch, meta: project || branch };
+}
 
 export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList({
   items,
@@ -416,7 +685,14 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   onArchiveItem,
   onMarkItemUnread,
   onRenameItem,
+  onSetItemParentConversation,
   onTogglePinItem,
+  onSnoozeItem,
+  onSettleItem,
+  onMoveItemToFocus,
+  onDropFocusSession,
+  onDropFocusIntoPinSection,
+  showStatusActions,
   onCopyItemUrl,
   onShareItemWithTeam,
   onOpenPullRequest,
@@ -424,11 +700,24 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   collapsedBuckets,
   onToggleBucket,
   toggleBucketLabel,
-  showFullBuckets,
-  onToggleFullBucket,
+  revealedRowsByBucket,
+  onShowMore,
+  onShowLess,
   headerAction,
+  headerMenu,
   showProjectContext = false,
+  grouping = 'recency',
+  statusTiers,
+  pinSectionMenu,
+  pinSectionId,
+  onDropPinnedSession,
+  renderHeader,
+  footer,
 }: SidebarUpdatedSessionListProps) {
+  const preserveOrder = grouping === 'manual';
+  const effectiveShowStatusActions = showStatusActions ?? grouping === 'status';
+  const isPinSection = pinSectionId !== undefined && pinSectionId !== FOCUS_SECTION_DND_KEY;
+  const pinDrag = usePinnedDropGap(items, onDropPinnedSession, pinSectionId ?? null);
   const { t } = useTranslation();
   const showBranchContext = useAtomValue(sidebarShowBranchNamesAtom);
   const merged: SidebarUpdatedSessionListLabels = useMemo(
@@ -440,6 +729,15 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
         t('sidebar.updated.empty.description', defaultLabels.emptyDescription),
     }),
     [labels, t]
+  );
+  const bucketLabels = useMemo<Record<SidebarUpdatedBucketKey, string>>(
+    () => ({
+      all: merged.heading,
+      focus: t('sidebar.status.focus', 'Focus'),
+      later: t('sidebar.status.later', 'Later'),
+      settled: t('sidebar.status.settled', 'Settled'),
+    }),
+    [merged.heading, t]
   );
 
   const archiveLabels = useMemo(
@@ -470,13 +768,27 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
       loadingSharing: t('sessions.sharing.loadingAction', 'Checking sharing…'),
       copyBranch: t('sessions.contextMenu.copyBranch', 'Copy Current Branch'),
       goToOpenerSession: t('sessions.contextMenu.goToOpenerSession', 'Go to Opener Session'),
+      snooze: t('sessions.contextMenu.snooze', 'Later'),
+      snoozeOneHour: t('sessions.contextMenu.snoozeOneHour', 'In 1 hour'),
+      snoozeLaterToday: t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours'),
+      snoozeTomorrowMorning: t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning'),
+      snoozeNextWeek: t('sessions.contextMenu.snoozeNextWeek', 'Next week'),
+      snoozeCustom: t('sessions.contextMenu.snoozeCustom', 'Custom time…'),
+      settle: t('sessions.contextMenu.settle', 'Settle'),
+      moveToFocus: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
     }),
     [t]
   );
 
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
+  const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
+    null
+  );
   const beginRename = useCallback((id: string, currentTitle: string) => {
     setRenameTarget({ sessionId: id as SessionId, initialTitle: currentTitle });
+  }, []);
+  const beginCustomSnooze = useCallback((id: string, title: string) => {
+    setCustomSnoozeTarget({ sessionId: id, title });
   }, []);
   // Same atom SessionList uses, so an opener folded in one organize mode stays
   // folded in the other. This component renders BOTH the Updated bucket and the
@@ -486,12 +798,13 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   const handleToggleOpenedBySessions = useSetAtom(toggleSidebarCollapsedOpenedBySessionAtom);
 
   const canToggleBucket = typeof onToggleBucket === 'function';
-  const canToggleFullBucket = typeof onToggleFullBucket === 'function';
+  const canToggleFullBucket = typeof onShowMore === 'function';
 
-  const buckets = useMemo<SidebarUpdatedBucket[]>(() => {
-    if (!items.length) return [];
-    return [{ key: 'all', label: merged.heading, items: sortUpdatedItems(items) }];
-  }, [items, merged.heading]);
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  const buckets = useMemo(
+    () => buildSidebarUpdatedBuckets(items, grouping, nowMs, statusTiers),
+    [items, grouping, nowMs, statusTiers]
+  );
 
   const sendStates = useAtomValue(sessionSendStatesAtom);
   // Updated mode is a flat firehose, so a bucket can hold the whole workspace
@@ -500,24 +813,34 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   const bucketTrees = useMemo(
     () =>
       buckets.map((bucket) => {
-        if (collapsedBuckets?.[bucket.key]) {
+        if (isSidebarBucketCollapsed(bucket.key, collapsedBuckets)) {
           return {
             overflows: updatedBucketOverflowsPreview(bucket.items),
             nodes: EMPTY_TREE_NODES,
-            // A folded bucket still says whether anything inside needs the user.
-            collapsedActivity: summarizeSidebarGroupActivity(
-              withSessionSendStates(bucket.items, (item) => item.id, sendStates)
-            ),
+            foldedChildrenActivityById: new Map<string, SidebarGroupActivity>(),
+            collapsedActivity:
+              bucket.key === 'all' || bucket.key === 'focus'
+                ? summarizeSidebarGroupActivity(bucket.items, sendStates, (item) => item.id)
+                : null,
           };
         }
+        const nodes = getVisibleUpdatedItemTree(
+          bucket.items,
+          canToggleFullBucket && updatedBucketCanFold(bucket.key),
+          revealedRowsByBucket?.[bucket.key] ?? 0,
+          collapsedOpenedBySessionIds,
+          // Status tiers arrive in the shared layout's order; only the recency list ranks.
+          preserveOrder || bucket.key !== 'all'
+        );
         return {
           collapsedActivity: null,
           overflows: updatedBucketOverflowsPreview(bucket.items),
-          nodes: getVisibleUpdatedItemTree(
-            bucket.items,
-            canToggleFullBucket,
-            Boolean(showFullBuckets?.[bucket.key]),
-            collapsedOpenedBySessionIds
+          nodes,
+          foldedChildrenActivityById: buildFoldedChildrenActivityMap(
+            nodes,
+            (entry) => entry,
+            sendStates,
+            (entry) => entry.id
           ),
         };
       }),
@@ -526,36 +849,32 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
       canToggleFullBucket,
       collapsedBuckets,
       collapsedOpenedBySessionIds,
+      preserveOrder,
       sendStates,
-      showFullBuckets,
+      revealedRowsByBucket,
     ]
   );
 
   if (isLoading && items.length === 0) {
     return (
-      <div className="flex flex-col">
+      <div {...stylex.props(updatedStyles.listStack)}>
         {headerAction ? <HeaderActionRow action={headerAction} /> : null}
         <SidebarListSkeleton
           className={className}
           showHeaderIcon={false}
-          sectionClassName="mb-4 last:mb-0"
+          sectionClassName={stylex.props(updatedStyles.skeletonSpacing).className}
         />
       </div>
     );
   }
 
-  if (!items.length) {
+  if (!items.length && !preserveOrder) {
     return (
-      <div className="flex flex-col">
+      <div {...stylex.props(updatedStyles.listStack)}>
         {headerAction ? <HeaderActionRow action={headerAction} /> : null}
-        <div
-          className={cn(
-            'mt-2 flex flex-col items-start gap-1 rounded-md border border-dashed border-sidebar-border/70 px-3 py-4',
-            className
-          )}
-        >
-          <div className="text-sm font-medium text-sidebar-foreground">{merged.emptyTitle}</div>
-          <div className="text-xs text-sidebar-foreground-muted">{merged.emptyDescription}</div>
+        <div className={cn(stylex.props(updatedStyles.emptyCard).className, className)}>
+          <div {...stylex.props(updatedStyles.emptyTitle)}>{merged.emptyTitle}</div>
+          <div {...stylex.props(updatedStyles.emptyDescription)}>{merged.emptyDescription}</div>
         </div>
       </div>
     );
@@ -563,15 +882,92 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 
   return (
     <Tooltip.Provider>
-      <div className={cn('flex flex-col', className)}>
+      <div
+        className={cn(stylex.props(updatedStyles.listStack).className, className)}
+        data-pin-section={
+          pinSectionId === undefined ? undefined : (pinSectionId ?? DEFAULT_PIN_SECTION_KEY)
+        }
+        onDragOver={pinDrag?.onDragOver}
+        onDragLeave={pinDrag?.onDragLeave}
+        onDrop={pinDrag?.onDrop}
+      >
         {buckets.map((bucket, bucketIndex) => {
           const bucketHeaderAction = bucketIndex === 0 ? headerAction : null;
-          const collapsed = Boolean(collapsedBuckets?.[bucket.key]);
+          const bucketHeaderMenu = bucketIndex === 0 ? headerMenu : null;
+          const collapsed = isSidebarBucketCollapsed(bucket.key, collapsedBuckets);
           const handleToggle = () => {
             if (!canToggleBucket) return;
             onToggleBucket?.(bucket.key);
           };
-          const showFull = Boolean(showFullBuckets?.[bucket.key]);
+          if (grouping === 'status' && bucket.key === 'focus' && onDropFocusSession && !isMobile) {
+            return (
+              <div
+                key={bucket.key}
+                className={cn(
+                  'group',
+                  stylex.props(bucketStyles.group, collapsed && bucketStyles.folded).className
+                )}
+              >
+                <SidebarFocusDndContainer
+                  items={bucket.items}
+                  enabled={!collapsed}
+                  onDropFocusSession={onDropFocusSession}
+                  onDropIntoPinSection={onDropFocusIntoPinSection}
+                >
+                  {(orderedFocusItems) => (
+                    <SidebarUpdatedSessionList
+                      // The space down to the next bucket's label is padding of the
+                      // drop section, not a margin outside it: a release just below
+                      // the last row still lands at the end of Focus.
+                      className={
+                        stylex.props(
+                          !collapsed && bucketIndex < buckets.length - 1 && bucketStyles.sectionGap
+                        ).className
+                      }
+                      items={orderedFocusItems}
+                      now={now}
+                      selectedItemId={selectedItemId}
+                      isMobile={isMobile}
+                      showPinnedIcon={showPinnedIcon}
+                      showProjectContext={showProjectContext}
+                      grouping="manual"
+                      showStatusActions
+                      pinSectionId={FOCUS_SECTION_DND_KEY}
+                      onDropPinnedSession={onDropFocusSession}
+                      labels={{
+                        heading: bucketLabels.focus,
+                        emptyTitle: merged.emptyTitle,
+                        emptyDescription: merged.emptyDescription,
+                      }}
+                      collapsedBuckets={collapsed ? { all: true } : undefined}
+                      onToggleBucket={canToggleBucket ? handleToggle : undefined}
+                      toggleBucketLabel={toggleBucketLabel}
+                      headerAction={bucketHeaderAction}
+                      onSelectItem={onSelectItem}
+                      onArchiveItem={onArchiveItem}
+                      onMarkItemUnread={onMarkItemUnread}
+                      onRenameItem={onRenameItem}
+                      onTogglePinItem={onTogglePinItem}
+                      onSnoozeItem={onSnoozeItem}
+                      onSettleItem={onSettleItem}
+                      onMoveItemToFocus={onMoveItemToFocus}
+                      onCopyItemUrl={onCopyItemUrl}
+                      onShareItemWithTeam={onShareItemWithTeam}
+                      onOpenPullRequest={onOpenPullRequest}
+                      getItemHref={getItemHref}
+                    />
+                  )}
+                </SidebarFocusDndContainer>
+              </div>
+            );
+          }
+          const revealedRows = revealedRowsByBucket?.[bucket.key] ?? 0;
+          // The Settled section other organize modes end with keeps the Status
+          // view's Settled actions, and names each row's project because it
+          // mixes every project.
+          const settledSection = bucket.key === 'settled' && grouping !== 'status';
+          const bucketStatusActions = effectiveShowStatusActions || settledSection;
+          const bucketProjectContext = showProjectContext || settledSection;
           const {
             overflows,
             nodes: visibleNodes,
@@ -581,109 +977,234 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             nodes: EMPTY_TREE_NODES,
             collapsedActivity: null,
           };
+          const showBucketCount =
+            (bucket.key === 'later' || bucket.key === 'settled') && bucket.items.length > 0;
+          const headerLabel = showBucketCount ? (
+            <span {...stylex.props(themeStyles.row)}>
+              <span>{bucketLabels[bucket.key]}</span>
+              <span {...stylex.props(themeStyles.hint)}>{bucket.items.length}</span>
+            </span>
+          ) : (
+            bucketLabels[bucket.key]
+          );
           // Only a bucket that actually contains an opened Session enables the
           // tree wrapper. Unrelated top-level rows keep their flat geometry.
           const showTreeGutter = hasOpenedByTreeNesting(visibleNodes);
-          const showToggleFullList = canToggleFullBucket && overflows && !collapsed;
-          const toggleFullListLabel = showFull
-            ? t('sessions.showLess', 'Show less')
-            : t('sessions.showAll', 'Show all ({{count}})', { count: bucket.items.length });
+          const bucketCanFold = canToggleFullBucket && updatedBucketCanFold(bucket.key);
+          const hasMoreRows =
+            bucketCanFold &&
+            countUpdatedItemRoots(bucket.items) > UPDATED_BUCKET_PREVIEW_MAX + revealedRows;
+          const showMoreRow = bucketCanFold && overflows && hasMoreRows && !collapsed;
+          const showLessRow = bucketCanFold && overflows && revealedRows > 0 && !collapsed;
+          const showMoreLabel = t('sessions.showMore', 'Show more');
+          const showLessLabel = t('sessions.showLess', 'Show less');
           return (
             <div
               key={bucket.key}
               className={cn(
-                'group flex flex-col gap-0.5',
-                collapsed ? 'mb-1 last:mb-0' : 'mb-4 last:mb-0'
+                'group',
+                stylex.props(updatedStyles.bucket, collapsed && updatedStyles.collapsedBucket)
+                  .className
               )}
             >
               {/* Same shared section header as Workspace mode, so section labels
                   read identically (13px medium) across organize modes. */}
-              <SidebarSectionHeader
-                label={bucket.label}
-                collapsed={collapsed}
-                activity={collapsedActivity}
-                action={bucketHeaderAction}
-                isMobile={isMobile}
-                toggleLabel={toggleBucketLabel}
-                onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
-              />
+              <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>
+                {(renderHeader ?? identityHeader)(
+                  <SidebarSectionHeader
+                    label={headerLabel}
+                    collapsed={collapsed}
+                    activity={collapsedActivity}
+                    menu={bucketHeaderMenu}
+                    action={bucketHeaderAction}
+                    isMobile={isMobile}
+                    toggleLabel={toggleBucketLabel}
+                    onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
+                  />
+                )}
+              </div>
               {!collapsed ? (
-                <div className={SIDEBAR_ROW_LIST_CLASS}>
-                  {visibleNodes.map((node, nodeIndex) => {
-                    const openedByTree = buildSessionRowOpenedByTreeSlot(node, t, () =>
-                      handleToggleOpenedBySessions(node.item.id)
-                    );
-                    const prevNode = visibleNodes[nodeIndex - 1];
-                    const treeSlot: SessionRowOpenedByTreeSlot | undefined =
-                      openedByTree?.kind === 'child' && (showProjectContext || showBranchContext)
-                        ? {
-                            ...openedByTree,
-                            isFirstChild: prevNode?.depth === 0,
-                            tallOpener: true,
-                          }
-                        : openedByTree;
-                    return (
-                      <SessionOpenedByTreeRow
-                        key={node.item.id}
-                        depth={node.depth}
-                        gutter={showTreeGutter}
-                      >
-                        <UpdatedItemRow
-                          item={node.item}
-                          now={now}
-                          selected={node.item.id === selectedItemId}
-                          isMobile={isMobile}
-                          showPinnedIcon={showPinnedIcon}
-                          showProjectContext={showProjectContext}
-                          showBranchContext={showBranchContext}
-                          href={getItemHref?.(node.item.id)}
-                          onSelect={onSelectItem}
-                          onArchive={onArchiveItem}
-                          onMarkUnread={onMarkItemUnread}
-                          onRename={onRenameItem}
-                          onTogglePin={onTogglePinItem}
-                          onCopyUrl={onCopyItemUrl}
-                          onShareWithTeam={onShareItemWithTeam}
-                          onOpenPullRequest={onOpenPullRequest}
-                          onBeginRename={beginRename}
-                          openedByTree={treeSlot}
-                          contextMenuLabels={contextMenuLabels}
-                          archiveTooltipLabel={archiveLabels.tooltip}
-                          archiveActionLabel={archiveLabels.action}
-                          archiveConfirmLabel={archiveLabels.confirm}
-                        />
-                      </SessionOpenedByTreeRow>
-                    );
-                  })}
-                  {showToggleFullList ? (
+                <div
+                  ref={pinDrag?.rowsRef}
+                  data-pin-rows={pinDrag ? '' : undefined}
+                  className={cn(
+                    SIDEBAR_ROW_LIST_CLASS,
+                    stylex.props(pinDrag && bucketStyles.positioned).className
+                  )}
+                  style={pinDrag?.rowsStyle}
+                >
+                  {(() => {
+                    const renderNode = (
+                      node: OpenedBySessionTreeNode<SidebarUpdatedItem>,
+                      nodeIndex: number
+                    ) => {
+                      const openedByTree = buildSessionRowOpenedByTreeSlot(node, t, () =>
+                        handleToggleOpenedBySessions(node.item.id)
+                      );
+                      const prevNode = visibleNodes[nodeIndex - 1];
+                      // The tall connector climbs the opener's meta line, so it must
+                      // follow the opener row's real height, not the list-level toggles.
+                      const openerShowsMetaLine =
+                        prevNode?.depth === 0 &&
+                        updatedItemMetaLines(prevNode.item, bucketProjectContext, showBranchContext)
+                          .meta;
+                      const treeSlot: SessionRowOpenedByTreeSlot | undefined =
+                        openedByTree?.kind === 'child' && openerShowsMetaLine
+                          ? {
+                              ...openedByTree,
+                              isFirstChild: true,
+                              tallOpener: true,
+                            }
+                          : openedByTree;
+                      const foldedChildrenActivity =
+                        bucketTrees[bucketIndex]?.foldedChildrenActivityById.get(node.id) ?? null;
+                      return (
+                        <SessionOpenedByTreeRow
+                          key={node.item.id}
+                          depth={node.depth}
+                          gutter={showTreeGutter}
+                        >
+                          <UpdatedItemRow
+                            item={node.item}
+                            now={now}
+                            selected={node.item.id === selectedItemId}
+                            isMobile={isMobile}
+                            showPinnedIcon={showPinnedIcon}
+                            showProjectContext={bucketProjectContext}
+                            showBranchContext={showBranchContext}
+                            href={getItemHref?.(node.item.id)}
+                            onSelect={onSelectItem}
+                            onArchive={onArchiveItem}
+                            onMarkUnread={onMarkItemUnread}
+                            onRename={onRenameItem}
+                            onSetParentConversation={onSetItemParentConversation}
+                            onTogglePin={onTogglePinItem}
+                            onSnooze={bucketStatusActions ? onSnoozeItem : undefined}
+                            onSettle={
+                              bucketStatusActions && (!isPinSection || node.item.isPinned)
+                                ? onSettleItem
+                                : undefined
+                            }
+                            onMoveToFocus={bucketStatusActions ? onMoveItemToFocus : undefined}
+                            onBeginCustomSnooze={
+                              bucketStatusActions ? beginCustomSnooze : undefined
+                            }
+                            showSnoozeCountdown={bucketStatusActions && !isPinSection}
+                            showStatusActions={bucketStatusActions}
+                            onCopyUrl={onCopyItemUrl}
+                            onShareWithTeam={onShareItemWithTeam}
+                            onOpenPullRequest={onOpenPullRequest}
+                            onBeginRename={beginRename}
+                            foldedChildrenActivity={foldedChildrenActivity}
+                            pinSectionMenu={node.item.isPinned ? pinSectionMenu : undefined}
+                            nativeDrag={!pinDrag}
+                            openedByTree={treeSlot}
+                            contextMenuLabels={contextMenuLabels}
+                            archiveTooltipLabel={archiveLabels.tooltip}
+                            archiveActionLabel={archiveLabels.action}
+                            archiveConfirmLabel={archiveLabels.confirm}
+                          />
+                        </SessionOpenedByTreeRow>
+                      );
+                    };
+                    const groups: {
+                      rootId: string;
+                      nodes: [number, (typeof visibleNodes)[number]][];
+                    }[] = [];
+                    visibleNodes.forEach((node, nodeIndex) => {
+                      const last = groups[groups.length - 1];
+                      if (node.depth === 0 || !last) {
+                        groups.push({ rootId: node.item.id, nodes: [[nodeIndex, node]] });
+                      } else {
+                        last.nodes.push([nodeIndex, node]);
+                      }
+                    });
+                    if (!pinDrag) {
+                      return groups.map((group) =>
+                        group.nodes.length > 1 ? (
+                          <div
+                            key={group.rootId}
+                            data-session-tree-group={group.rootId}
+                            className={slotClassName(showTreeGutter)}
+                          >
+                            {group.nodes.map(([nodeIndex, node]) => renderNode(node, nodeIndex))}
+                          </div>
+                        ) : (
+                          renderNode(group.nodes[0]![1], group.nodes[0]![0])
+                        )
+                      );
+                    }
+                    if (pinSectionId === FOCUS_SECTION_DND_KEY && visibleNodes.length === 0) {
+                      return (
+                        <div data-status-focus-empty="" {...stylex.props(themeStyles.row2)}>
+                          {t('sidebar.status.focusEmptyDrop', 'Drag a conversation here to focus')}
+                        </div>
+                      );
+                    }
+                    return groups.map((group) => {
+                      const [rootEntry, ...childEntries] = group.nodes;
+                      if (!rootEntry) return null;
+                      return (
+                        <DraggablePinnedRowSlot
+                          key={group.rootId}
+                          id={group.rootId}
+                          drag={pinDrag}
+                          gutter={showTreeGutter}
+                          parent={renderNode(rootEntry[1], rootEntry[0])}
+                        >
+                          {childEntries.map(([nodeIndex, node]) => (
+                            <DraggablePinnedChildRow
+                              key={node.item.id}
+                              id={node.item.id}
+                              drag={pinDrag}
+                            >
+                              {renderNode(node, nodeIndex)}
+                            </DraggablePinnedChildRow>
+                          ))}
+                        </DraggablePinnedRowSlot>
+                      );
+                    });
+                  })()}
+                  {showMoreRow ? (
                     <button
                       type="button"
                       data-sidebar-updated-show-more={bucket.key}
-                      className={cn(
-                        'flex select-none items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-sidebar-foreground-muted/80',
-                        'transition-colors',
-                        'hover:bg-sidebar-hover hover:text-sidebar-hover-foreground',
-                        'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring/40'
-                      )}
-                      aria-label={toggleFullListLabel}
-                      onClick={() => onToggleFullBucket?.(bucket.key)}
+                      {...stylex.props(updatedStyles.showMore)}
+                      aria-label={showMoreLabel}
+                      onClick={() => onShowMore?.(bucket.key)}
                     >
-                      <span
-                        className="flex h-4 w-4 items-center justify-center"
-                        aria-hidden="true"
-                      />
-                      <span>{toggleFullListLabel}</span>
+                      <span {...stylex.props(updatedStyles.showMoreIcon)} aria-hidden="true" />
+                      <span>{showMoreLabel}</span>
+                    </button>
+                  ) : null}
+                  {showLessRow ? (
+                    <button
+                      type="button"
+                      data-sidebar-updated-show-less={bucket.key}
+                      {...stylex.props(updatedStyles.showMore)}
+                      aria-label={showLessLabel}
+                      onClick={() => onShowLess?.(bucket.key)}
+                    >
+                      <span {...stylex.props(updatedStyles.showMoreIcon)} aria-hidden="true" />
+                      <span>{showLessLabel}</span>
                     </button>
                   ) : null}
                 </div>
               ) : null}
+              {!collapsed ? footer : null}
             </div>
           );
         })}
-        <RenameSessionDialogView
+        <RenameSessionDialog
           target={renameTarget}
           onClose={() => setRenameTarget(null)}
           onRename={(sessionId, nextTitle) => onRenameItem?.(sessionId, nextTitle)}
+        />
+        <CustomSnoozeDialog
+          target={customSnoozeTarget}
+          now={now}
+          onClose={() => setCustomSnoozeTarget(null)}
+          onConfirm={(sessionId, snoozedUntil) => onSnoozeItem?.(sessionId, snoozedUntil)}
         />
       </div>
     </Tooltip.Provider>
@@ -693,7 +1214,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 SidebarUpdatedSessionList.displayName = 'SidebarUpdatedSessionList';
 
 function UpdatedGitHubOwnerMark({ repoFullName }: { repoFullName: string | null }) {
-  return <GitHubOwnerIcon repoFullName={repoFullName} className="h-4 w-4 opacity-60" />;
+  return <GitHubOwnerIcon repoFullName={repoFullName} {...stylex.props(updatedStyles.ownerIcon)} />;
 }
 
 function UpdatedItemProjectLine({ item }: { item: SidebarUpdatedItem }) {
@@ -701,31 +1222,38 @@ function UpdatedItemProjectLine({ item }: { item: SidebarUpdatedItem }) {
   if (!label) return null;
   const repoFullName = item.repoFullName ?? (item.kind === 'github' ? label : null);
   const isGithub = item.kind === 'github';
-  const mark = isGithub ? (
+  const mark = item.projectGroup ? (
+    <Folders
+      {...stylex.props(updatedStyles.projectGroupGlyph)}
+      strokeWidth={1.75}
+      aria-hidden="true"
+    />
+  ) : isGithub ? (
     <UpdatedGitHubOwnerMark repoFullName={repoFullName} />
   ) : item.kind === 'local' ? (
-    <Folder className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+    <Folder {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
   ) : (
-    <MessageCircle className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+    <MessageCircle {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
   );
   return (
     <div
       data-sidebar-updated-project={item.kind}
       className={cn(
-        'flex min-w-0 items-center gap-1',
-        SIDEBAR_CAPTION_TEXT_CLASS,
-        stylex.props(sidebarSurface.meta).className
+        stylex.props(updatedStyles.projectLine, sidebarSurface.meta).className,
+        SIDEBAR_CAPTION_TEXT_CLASS
       )}
     >
       <span
         className={cn(
-          'flex shrink-0 items-center justify-center',
-          isGithub ? 'h-4 w-4 overflow-hidden rounded-[3px]' : 'h-3 w-3 opacity-80'
+          stylex.props(
+            updatedStyles.projectMark,
+            isGithub ? updatedStyles.githubMark : updatedStyles.smallMark
+          ).className
         )}
       >
         {mark}
       </span>
-      <span className="min-w-0 truncate">{label}</span>
+      <span {...stylex.props(updatedStyles.projectLabel)}>{label}</span>
     </div>
   );
 }
@@ -743,17 +1271,67 @@ type UpdatedItemRowProps = {
   onArchive?: (id: string) => void;
   onMarkUnread?: (id: string) => void;
   onRename?: (id: string, nextTitle: string) => void | Promise<void>;
+  onSetParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   onTogglePin?: (id: string, nextPinned: boolean) => void;
+  onSnooze?: (id: string, snoozedUntil: number) => void;
+  onSettle?: (id: string) => void;
+  onMoveToFocus?: (id: string) => void;
+  onBeginCustomSnooze?: (id: string, title: string) => void;
+  showSnoozeCountdown?: boolean;
+  /**
+   * Status view: Focus and Later rows replace the hover Archive button with a
+   * one-click Settle ("mark as completed") action; Settled rows keep Archive.
+   */
+  showStatusActions?: boolean;
   onCopyUrl?: (id: string) => void;
   onShareWithTeam?: (id: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   onBeginRename: (id: string, currentTitle: string) => void;
+  foldedChildrenActivity?: SidebarGroupActivity | null;
   openedByTree?: SessionRowOpenedByTreeSlot;
   contextMenuLabels: SidebarUpdatedContextMenuLabels;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  /** False in pin sections, whose rows are dragged by dnd-kit instead. */
+  nativeDrag?: boolean;
   archiveTooltipLabel: string;
   archiveActionLabel: string;
   archiveConfirmLabel: string;
 };
+
+/** Per-render objects an unchanged row receives; compared by content, not identity. */
+const UPDATED_ITEM_ROW_VALUE_KEYS: ReadonlySet<string> = new Set(['foldedChildrenActivity']);
+
+/**
+ * The list rebuilds each tree slot, with a fresh `onToggle` closure, on every
+ * render. That closure only toggles this row's own id, so an otherwise equal
+ * slot keeps the row's previous one.
+ */
+function sameOpenedByTreeSlot(
+  prev: SessionRowOpenedByTreeSlot | undefined,
+  next: SessionRowOpenedByTreeSlot | undefined
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  const { onToggle: _prevToggle, ...prevRest } = prev as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  const { onToggle: _nextToggle, ...nextRest } = next as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  return sidebarRowValueEqual(prevRest, nextRest);
+}
+
+function updatedItemRowPropsEqual(prev: UpdatedItemRowProps, next: UpdatedItemRowProps): boolean {
+  const { openedByTree: prevTree, ...prevRest } = prev;
+  const { openedByTree: nextTree, ...nextRest } = next;
+  return (
+    sameOpenedByTreeSlot(prevTree, nextTree) &&
+    sidebarRowPropsEqual(prevRest, nextRest, UPDATED_ITEM_ROW_VALUE_KEYS)
+  );
+}
 
 const UpdatedItemRow = memo(function UpdatedItemRow({
   item,
@@ -768,11 +1346,21 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onArchive,
   onMarkUnread,
   onRename,
+  onSetParentConversation,
   onTogglePin,
+  onSnooze,
+  onSettle,
+  onMoveToFocus,
+  onBeginCustomSnooze,
+  showSnoozeCountdown = false,
+  showStatusActions = false,
   onCopyUrl,
   onShareWithTeam,
   onOpenPullRequest,
   onBeginRename,
+  foldedChildrenActivity,
+  pinSectionMenu,
+  nativeDrag = true,
   openedByTree,
   contextMenuLabels,
   archiveTooltipLabel,
@@ -788,9 +1376,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     typeof item.prNumber === 'number' && Number.isFinite(item.prNumber)
       ? item.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
-  const prStatus: PrStatus = item.prStatus ?? 'open';
+  const prStatus: PrDisplayStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
   // Local-project sessions can carry one too: their repo identity lives on
   // `session.project`, not the legacy `repoFullName` field that `kind` derives from.
@@ -807,7 +1395,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // clear that field, and the poller stops observing terminal PRs). Gate the
   // pill on the PR still being live so it doesn't linger next to a merged PR.
   const isMergeable =
-    showPr && item.prReadiness === 'y' && prStatus !== 'merged' && prStatus !== 'closed';
+    showPr &&
+    item.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !selected;
   const branchName =
     typeof item.branchName === 'string' && item.branchName.trim() ? item.branchName.trim() : null;
@@ -832,11 +1424,31 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       }
     : undefined;
 
-  const canArchive = typeof onArchive === 'function';
+  const readOnly = item.sharing?.access === 'read';
+  const canArchive = !readOnly && typeof onArchive === 'function';
   const canMarkUnread = typeof onMarkUnread === 'function' && !item.hasUnreadMessages;
-  const showInlineArchive = canArchive && !isMobile;
-  const canRename = typeof onRename === 'function';
+  const canRename = !readOnly && typeof onRename === 'function';
+  const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
   const canTogglePin = typeof onTogglePin === 'function';
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  const statusGroup = statusViewTier({ ...item, activityAt: getSortKey(item) }, nowMs);
+  const snoozeCountdown =
+    showSnoozeCountdown && typeof item.snoozedUntil === 'number'
+      ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
+      : null;
+  const canSnooze = !readOnly && typeof onSnooze === 'function';
+  const canSettle =
+    !readOnly &&
+    typeof onSettle === 'function' &&
+    (Boolean(item.isPinned) || statusGroup !== 'settled');
+  // The Status view trades Archive's two-step destructive action for a
+  // one-click Settle on Focus/Later rows and pinned rows in custom pin
+  // sections; Settled rows and the default Pinned section keep Archive in
+  // the hover slot. Other organize modes always show Archive.
+  const showInlineSettle = canSettle && !isMobile && showStatusActions;
+  const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
+  const canMoveToFocus =
+    !readOnly && typeof onMoveToFocus === 'function' && statusGroup !== 'focus';
   const canCopyUrl = typeof onCopyUrl === 'function';
   // Copy URL stays available for private sessions (the link still works for
   // the owner); sharing is a separate menu item shown only while the
@@ -857,16 +1469,22 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // other actions in both organize modes — keeping it consistent rather than
   // inventing a new mobile entry point here.
   // Reverse leg of the opened-by relationship. Available even when the row is
-  // NOT nested (opener pinned into the other section, archived, or filtered
+  // NOT nested (opener archived or filtered
   // out), which is exactly when the tree cannot show the link.
+  const openParentPicker = useOpenParentConversationPicker();
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
-  const openerRootSessionId = normalizeSessionRowId(item.openedByRowSessionId) ?? openerSessionId;
+  const currentParentId = resolveSidebarRowParentId(item);
+  const openerRootSessionId = resolveSidebarRowOpenerRootId(item);
   const canGoToOpener = Boolean(openerSessionId && typeof onSelect === 'function');
   const openedByOpener = openedByTree?.kind === 'opener' ? openedByTree : null;
   const hasMenuActions =
     !isMobile &&
     (canRename ||
+      canSetParent ||
       canTogglePin ||
+      canSnooze ||
+      canSettle ||
+      canMoveToFocus ||
       canArchive ||
       canMarkUnread ||
       canCopyUrl ||
@@ -874,7 +1492,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       Boolean(branchName) ||
       canGoToOpener ||
       (showPr && Boolean(onOpenPullRequest)) ||
-      Boolean(openedByOpener));
+      Boolean(openedByOpener) ||
+      Boolean(pinSectionMenu));
   const handlePrOpen =
     onOpenPullRequest && prUrl
       ? () =>
@@ -887,10 +1506,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       : undefined;
 
   const isNestedChild = openedByTree?.kind === 'child';
-  const showProjectLine = showProjectContext && !isNestedChild;
-  // The branch rides on the same second line as the project segment; nested
-  // children skip it like the project context does.
-  const showBranchLine = showBranchContext && Boolean(branchName) && !isNestedChild;
+  // Nested children skip the meta line. `updatedItemMetaLines` owns the
+  // conditions so the first child's connector sizes from the opener's height.
+  const metaLines = updatedItemMetaLines(item, showProjectContext, showBranchContext);
+  const showProjectLine = metaLines.project && !isNestedChild;
+  const showBranchLine = metaLines.branch && !isNestedChild;
   const showMetaLine = showProjectLine || showBranchLine;
   const projectLabel = showProjectLine ? resolveUpdatedItemProjectLabel(item) : null;
   const titleNode = (
@@ -921,35 +1541,53 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       data-sidebar-updated-id={item.id}
       data-sidebar-updated-kind={item.kind}
       data-menu-open={rowMenuOpen ? '' : undefined}
-      // Drag a conversation onto a chat surface to mention it there.
-      draggable
-      onDragStart={(event) =>
-        startSessionMentionDrag(event, { sessionId: item.id, title: item.title })
+      // Drag a conversation onto a chat surface to mention it there. Pin
+      // sections drag with dnd-kit and mention through the pointer-drop bridge.
+      draggable={nativeDrag}
+      onDragStart={
+        nativeDrag
+          ? (event) => {
+              startSessionMentionDrag(event, { sessionId: item.id, title: item.title });
+              const groupEl = !isNestedChild
+                ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')
+                : null;
+              const previewEl = groupEl ?? event.currentTarget;
+              if (groupEl && event.dataTransfer?.setDragImage) {
+                const rect = groupEl.getBoundingClientRect();
+                event.dataTransfer.setDragImage(
+                  groupEl,
+                  event.clientX - rect.left,
+                  event.clientY - rect.top
+                );
+              }
+              // A drop into a pin section lands from where this row was released.
+              recordPinnedDragOrigin(item.id, previewEl, event);
+            }
+          : undefined
       }
       className={cn(
         // Named group ('row') so the archive hover-reveal scopes to the hovered row
         // only. The bucket wrapper above also uses an (unnamed) `group` for its
         // header chevron — without naming, hovering any row would match the bucket's
         // group-hover and reveal every row's archive button at once.
-        'group/row relative flex w-full items-start text-left',
+        'group/row',
         // Hover marks the row with its fill only; the title keeps its color.
         // Unselected titles sit below the reading column's brightness.
         stylex.props(
+          stylex.defaultMarker(),
+          updatedStyles.row,
+          onSelect ? updatedStyles.clickable : updatedStyles.staticRow,
           sidebarSurface.row,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
           showSelectedState
             ? sidebarSurface.selected
-            : onSelect && !isMobile && sidebarSurface.hover
+            : onSelect && !isMobile && sidebarSurface.hover,
+          !showSelectedState && onSelect && !isMobile && rowMenuOpen && updatedStyles.rowMenuOpen
         ).className,
-        'border border-transparent',
-        // StyleX has no attribute selector: an open row menu keeps the hover fill here.
-        !showSelectedState && onSelect && !isMobile && 'data-[menu-open]:bg-sidebar-hover',
         // Keyboard-only focus ring — see SessionList: plain :focus-within also
         // matches after mouse clicks via the overlay <a> and left a permanent
         // inset ring on the selected row.
-        useAnchor &&
-          'has-[a:focus-visible]:outline-hidden has-[a:focus-visible]:ring-1 has-[a:focus-visible]:ring-inset has-[a:focus-visible]:ring-sidebar-ring/40',
-        onSelect ? 'cursor-pointer' : 'cursor-default'
+        useAnchor && stylex.props(updatedStyles.anchorFocus).className
       )}
       onClick={
         useAnchor
@@ -975,7 +1613,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         <a
           href={href}
           aria-label={rowAriaLabel}
-          className="absolute inset-0 z-10 rounded-md focus:outline-hidden focus-visible:shadow-none"
+          {...stylex.props(updatedStyles.anchor)}
           // The overlay anchor covers the row, so it is what a drag starts on;
           // left draggable it would drag its link instead.
           draggable={false}
@@ -985,38 +1623,36 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
 
       <div
         className={cn(
-          'flex w-full min-w-0 items-start',
-          SIDEBAR_ROW_TEXT_CLASS,
-          isMobile ? 'gap-1.5' : 'gap-2'
+          stylex.props(updatedStyles.rowBody, isMobile && updatedStyles.mobileRowBody).className,
+          SIDEBAR_ROW_TEXT_CLASS
         )}
       >
-        <div className={cn('flex shrink-0 items-center', SIDEBAR_ROW_LINE_CLASS)}>
-          <SessionRowLeadingSlot
-            showMenuButton={hasMenuActions}
-            menuLabel={contextMenuLabels.moreActions}
-            openedByTree={openedByTree}
-            fadeClassName="group-hover/row:opacity-0 group-data-[menu-open]/row:opacity-0"
-            restPointerClassName="group-hover/row:pointer-events-none group-data-[menu-open]/row:pointer-events-none"
-            revealClassName="group-hover/row:opacity-100 group-hover/row:pointer-events-auto group-data-[menu-open]/row:opacity-100 group-data-[menu-open]/row:pointer-events-auto"
-          />
+        <div className={cn(stylex.props(updatedStyles.lineSlot).className, SIDEBAR_ROW_LINE_CLASS)}>
+          <SessionRowLeadingSlot openedByTree={openedByTree} />
         </div>
         {item.owner ? (
-          <span className={cn('flex shrink-0 items-center', SIDEBAR_ROW_LINE_CLASS)}>
+          <span
+            className={cn(stylex.props(updatedStyles.lineSlot).className, SIDEBAR_ROW_LINE_CLASS)}
+          >
             <SessionRowAuthorAvatar author={item.owner} />
           </span>
         ) : null}
         {showPinnedIcon && item.isPinned ? (
-          <span className={cn('flex shrink-0 items-center', SIDEBAR_ROW_LINE_CLASS)}>
-            <Pin
-              aria-hidden="true"
-              className="relative -top-px h-3 w-3 shrink-0 text-sidebar-foreground-muted/80"
-            />
+          <span
+            className={cn(stylex.props(updatedStyles.lineSlot).className, SIDEBAR_ROW_LINE_CLASS)}
+          >
+            <Pin aria-hidden="true" {...stylex.props(updatedStyles.pin)} />
           </span>
         ) : null}
-        <div className={cn('min-w-0 flex-1', showMetaLine && 'flex flex-col gap-1')}>
+        <div
+          className={
+            stylex.props(updatedStyles.titleColumn, showMetaLine && updatedStyles.titleWithMeta)
+              .className
+          }
+        >
           <div
             className={cn(
-              'flex min-w-0 items-center truncate',
+              stylex.props(updatedStyles.titleLine).className,
               SIDEBAR_ROW_LINE_CLASS,
               SIDEBAR_ROW_TEXT_CLASS
             )}
@@ -1033,51 +1669,104 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             {titleNode}
           </div>
           {showMetaLine ? (
-            <div data-sidebar-session-meta="" className="flex min-w-0 items-center gap-1.5">
+            <div
+              data-sidebar-session-meta=""
+              className={cn(
+                stylex.props(updatedStyles.metaLine, sidebarSurface.meta).className,
+                SIDEBAR_CAPTION_TEXT_CLASS
+              )}
+            >
               {showProjectLine ? <UpdatedItemProjectLine item={item} /> : null}
               {showBranchLine ? <SidebarBranchSegment branchName={branchName} /> : null}
             </div>
           ) : null}
         </div>
         {/* Keep PR at the right edge. Line totals stay in the hover card. */}
-        <div className={cn('flex shrink-0 items-center', SIDEBAR_ROW_LINE_CLASS)}>
+        <div className={cn(stylex.props(updatedStyles.lineSlot).className, SIDEBAR_ROW_LINE_CLASS)}>
+          <NativePluginRow kind="trailing" sessionId={item.id} active={showSelectedState} />
           <SidebarRowEndSlot
             sessionId={item.id}
+            selected={showSelectedState}
             isWaitingPermission={item.isWaitingPermission}
+            needsAttention={item.deliveryStalled}
             isWorking={item.isWorking}
+            hasFailedTurn={item.hasFailedTurn}
             hasUnreadMessages={item.hasUnreadMessages}
-            fadeClassName="group-hover/row:opacity-0 group-data-[menu-open]/row:opacity-0"
+            foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={showPr ? prStatus : null}
+            fadeClassName={stylex.props(updatedStyles.rowFade).className}
             restIcon={
+              snoozeCountdown ||
               showPr ||
               showMergeablePill ||
               isMobile ||
               (item.kind === 'local' && item.isWorktree) ? (
                 <span
                   className={cn(
-                    'flex select-none items-center gap-1.5 tabular-nums',
-                    SIDEBAR_CAPTION_TEXT_CLASS,
-                    stylex.props(sidebarSurface.faint).className,
-                    useAnchor && 'z-20'
+                    stylex.props(
+                      updatedStyles.restMetrics,
+                      sidebarSurface.faint,
+                      useAnchor && updatedStyles.anchoredMetrics
+                    ).className,
+                    SIDEBAR_CAPTION_TEXT_CLASS
                   )}
                 >
-                  {isMobile ? <span>{relativeTime}</span> : null}
+                  {isMobile && !snoozeCountdown ? <span>{relativeTime}</span> : null}
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   <SessionRowWorktreeIndicator
                     isWorktree={item.kind === 'local' && item.isWorktree}
+                    atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={item.prCiState}
+                      prUrl={item.prUrl}
+                    />
+                  ) : null}
+                  {/* The wake-up countdown sits at the far right in a neutral
+                      chip: it is recurring meta, not an alert, so it keeps the
+                      row's own ink instead of a status colour. */}
+                  {snoozeCountdown ? (
+                    <span
+                      data-snooze-countdown=""
+                      title={
+                        typeof item.snoozedUntil === 'number'
+                          ? new Date(item.snoozedUntil).toLocaleString()
+                          : undefined
+                      }
+                      {...stylex.props(previewStyles.row)}
+                    >
+                      <Timer {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
+                      <span>{snoozeCountdown}</span>
+                    </span>
                   ) : null}
                 </span>
               ) : undefined
             }
+            menu={
+              hasMenuActions ? (
+                <SessionRowMenuButton
+                  label={contextMenuLabels.moreActions}
+                  revealClassName={stylex.props(updatedStyles.rowReveal).className}
+                />
+              ) : undefined
+            }
             archive={
-              showInlineArchive ? (
+              showInlineSettle ? (
+                <SidebarRowActionButton
+                  label={contextMenuLabels.settle}
+                  icon={<CheckCircle2 {...stylex.props(themeStyles.glyph2)} aria-hidden="true" />}
+                  onConfirm={() => onSettle?.(item.id)}
+                  revealClassName={stylex.props(updatedStyles.rowReveal).className}
+                />
+              ) : showInlineArchive ? (
                 <SidebarRowArchiveButton
                   label={archiveTooltipLabel}
                   confirmLabel={archiveConfirmLabel}
                   onConfirm={() => onArchive?.(item.id)}
-                  revealClassName="group-hover/row:opacity-100 group-hover/row:pointer-events-auto group-data-[menu-open]/row:opacity-100 group-data-[menu-open]/row:pointer-events-auto"
+                  revealClassName={stylex.props(updatedStyles.rowReveal).className}
                 />
               ) : undefined
             }
@@ -1096,16 +1785,16 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     return (
       <SwipeActionRow
         enabled={isMobile}
-        className="rounded-md"
-        contentClassName="bg-sidebar"
+        rootXstyle={updatedStyles.swipeRoot}
+        contentXstyle={updatedStyles.swipeContent}
         actions={[
           {
             key: 'archive',
             label: archiveActionLabel,
             ariaLabel: archiveTooltipLabel,
-            icon: <Archive className="h-4 w-4" />,
+            icon: <Archive {...stylex.props(updatedStyles.glyph16)} />,
             hideLabel: item.kind === 'chat',
-            className: 'bg-sidebar-hover text-sidebar-hover-foreground',
+            xstyle: updatedStyles.archiveAction,
             onClick: () => onArchive?.(item.id),
           },
         ]}
@@ -1119,142 +1808,43 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   const menuRow = hasMenuActions ? (
     <ContextMenu.Root onOpenChange={setRowMenuOpen}>
       <ContextMenu.Trigger>{row}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-[180px]">
-        <SessionRowOpenedByMenuItems
-          opener={openedByOpener}
-          goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+      <ContextMenu.Content minWidth={180}>
+        <UpdatedItemRowMenuItems
+          item={item}
+          now={now}
+          openedByOpener={openedByOpener}
+          canTogglePin={canTogglePin}
+          pinSectionMenu={pinSectionMenu}
+          canSnooze={canSnooze}
+          canSettle={canSettle}
+          canMoveToFocus={canMoveToFocus}
+          canMarkUnread={canMarkUnread}
+          canRename={canRename}
+          canSetParent={canSetParent}
+          currentParentId={currentParentId}
+          canCopyUrl={canCopyUrl}
+          branchName={branchName}
+          shareMenuState={shareMenuState}
+          handlePrOpen={handlePrOpen}
+          canGoToOpener={canGoToOpener}
+          openerSessionId={openerSessionId}
+          openerRootSessionId={openerRootSessionId}
+          canArchive={canArchive}
+          contextMenuLabels={contextMenuLabels}
+          openParentPicker={openParentPicker}
+          onSelect={onSelect}
+          onTogglePin={onTogglePin}
+          onSnooze={onSnooze}
+          onBeginCustomSnooze={onBeginCustomSnooze}
+          onSettle={onSettle}
+          onMoveToFocus={onMoveToFocus}
+          onMarkUnread={onMarkUnread}
+          onBeginRename={onBeginRename}
+          onSetParentConversation={onSetParentConversation}
+          onCopyUrl={onCopyUrl}
+          onShareWithTeam={onShareWithTeam}
+          onArchive={onArchive}
         />
-        {canTogglePin ? (
-          <ContextMenu.Item
-            icon={item.isPinned ? PinOff : Pin}
-            onClick={() => {
-              onTogglePin?.(item.id, !item.isPinned);
-            }}
-          >
-            {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
-          </ContextMenu.Item>
-        ) : null}
-        {canMarkUnread ? (
-          <ContextMenu.Item
-            icon={Mail}
-            onClick={() => {
-              onMarkUnread?.(item.id);
-            }}
-          >
-            {contextMenuLabels.markUnread}
-          </ContextMenu.Item>
-        ) : null}
-        {canRename ? (
-          <ContextMenu.Item
-            icon={Pencil}
-            onClick={() => {
-              onBeginRename(item.id, item.title);
-            }}
-          >
-            {contextMenuLabels.rename}
-          </ContextMenu.Item>
-        ) : null}
-        {(openedByOpener || canTogglePin || canMarkUnread || canRename) &&
-        (canCopyUrl || branchName || shareMenuState) ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {canCopyUrl ? (
-          <ContextMenu.Item
-            icon={Link2}
-            onClick={() => {
-              onCopyUrl?.(item.id);
-            }}
-          >
-            {contextMenuLabels.copyUrl}
-          </ContextMenu.Item>
-        ) : null}
-        {branchName ? (
-          <ContextMenu.Item
-            icon={GitBranch}
-            onClick={() => {
-              void navigator.clipboard.writeText(branchName).catch(() => {});
-            }}
-          >
-            {contextMenuLabels.copyBranch}
-          </ContextMenu.Item>
-        ) : null}
-        {shareMenuState ? (
-          <ContextMenu.Item
-            disabled={shareMenuState !== 'share'}
-            icon={
-              shareMenuState === 'share' ? (
-                Users
-              ) : shareMenuState === 'loading' ? (
-                <Spinner size="small" label={null} />
-              ) : (
-                LockKeyhole
-              )
-            }
-            onClick={() => {
-              onShareWithTeam?.(item.id);
-            }}
-          >
-            {shareMenuState === 'share'
-              ? contextMenuLabels.shareWithTeam
-              : shareMenuState === 'unregistered'
-                ? contextMenuLabels.registerDeviceToShare
-                : shareMenuState === 'owner-only'
-                  ? contextMenuLabels.onlyOwnerCanShare
-                  : contextMenuLabels.loadingSharing}
-          </ContextMenu.Item>
-        ) : null}
-        {(openedByOpener ||
-          canTogglePin ||
-          canMarkUnread ||
-          canRename ||
-          canCopyUrl ||
-          branchName ||
-          shareMenuState) &&
-        (handlePrOpen || (canGoToOpener && openerSessionId) || isElectronRenderer()) ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {handlePrOpen ? (
-          <ContextMenu.Item
-            icon={GitPullRequest}
-            onClick={() => {
-              handlePrOpen();
-            }}
-          >
-            {contextMenuLabels.openPr}
-          </ContextMenu.Item>
-        ) : null}
-        <SessionRowOpenedByMenuItems
-          goToOpener={
-            canGoToOpener && openerSessionId
-              ? () => onSelect?.(openerRootSessionId ?? openerSessionId, openerSessionId)
-              : undefined
-          }
-          goToOpenerLabel={contextMenuLabels.goToOpenerSession}
-        />
-        <SessionWindowMenuItem sessionId={item.id} />
-        {(openedByOpener ||
-          canTogglePin ||
-          canMarkUnread ||
-          canRename ||
-          canCopyUrl ||
-          branchName ||
-          shareMenuState ||
-          handlePrOpen ||
-          (canGoToOpener && openerSessionId) ||
-          isElectronRenderer()) &&
-        canArchive ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {canArchive ? (
-          <ContextMenu.Item
-            icon={Archive}
-            onClick={() => {
-              onArchive?.(item.id);
-            }}
-          >
-            {contextMenuLabels.archive}
-          </ContextMenu.Item>
-        ) : null}
       </ContextMenu.Content>
     </ContextMenu.Root>
   ) : (
@@ -1263,6 +1853,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
 
   return (
     <SessionInfoHoverCard
+      menuOpen={rowMenuOpen}
+      extraContent={<NativePluginRow kind="hover" sessionId={item.id} active={showSelectedState} />}
       kind={item.kind}
       author={item.owner ?? undefined}
       title={item.title}
@@ -1288,6 +1880,927 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       {menuRow}
     </SessionInfoHoverCard>
   );
-});
+}, updatedItemRowPropsEqual);
 
 UpdatedItemRow.displayName = 'UpdatedItemRow';
+
+/**
+ * Isolated menu-items component inside `ContextMenu.Content`. Base UI's portal
+ * only mounts children when the menu opens, so `buildSnoozePresets(now)` and
+ * both submenu trees never evaluate during ordinary row renders.
+ */
+function UpdatedItemRowMenuItems({
+  item,
+  now,
+  openedByOpener,
+  canTogglePin,
+  pinSectionMenu,
+  canSnooze,
+  canSettle,
+  canMoveToFocus,
+  canMarkUnread,
+  canRename,
+  canSetParent,
+  currentParentId,
+  canCopyUrl,
+  branchName,
+  shareMenuState,
+  handlePrOpen,
+  canGoToOpener,
+  openerSessionId,
+  openerRootSessionId,
+  canArchive,
+  contextMenuLabels,
+  openParentPicker,
+  onSelect,
+  onTogglePin,
+  onSnooze,
+  onBeginCustomSnooze,
+  onSettle,
+  onMoveToFocus,
+  onMarkUnread,
+  onBeginRename,
+  onSetParentConversation,
+  onCopyUrl,
+  onShareWithTeam,
+  onArchive,
+}: {
+  item: SidebarUpdatedItem;
+  now: Date;
+  openedByOpener: Extract<SessionRowOpenedByTreeSlot, { kind: 'opener' }> | null;
+  canTogglePin: boolean;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  canSnooze: boolean;
+  canSettle: boolean;
+  canMoveToFocus: boolean;
+  canMarkUnread: boolean;
+  canRename: boolean;
+  canSetParent: boolean;
+  currentParentId: string | null;
+  canCopyUrl: boolean;
+  branchName: string | null;
+  shareMenuState: 'share' | 'loading' | 'unregistered' | 'owner-only' | null;
+  handlePrOpen?: () => void;
+  canGoToOpener: boolean;
+  openerSessionId: string | null;
+  openerRootSessionId: string | null;
+  canArchive: boolean;
+  contextMenuLabels: SidebarUpdatedContextMenuLabels;
+  openParentPicker: ReturnType<typeof useOpenParentConversationPicker>;
+  onSelect?: (id: string, tabSessionId?: string) => void;
+  onTogglePin?: (id: string, nextPinned: boolean) => void;
+  onSnooze?: (id: string, snoozedUntil: number) => void;
+  onBeginCustomSnooze?: (id: string, title: string) => void;
+  onSettle?: (id: string) => void;
+  onMoveToFocus?: (id: string) => void;
+  onMarkUnread?: (id: string) => void;
+  onBeginRename: (id: string, currentTitle: string) => void;
+  onSetParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
+  onCopyUrl?: (id: string) => void;
+  onShareWithTeam?: (id: string) => void;
+  onArchive?: (id: string) => void;
+}) {
+  return (
+    <>
+      <SessionRowOpenedByMenuItems
+        opener={openedByOpener}
+        goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+      />
+      {canTogglePin ? (
+        <ContextMenu.Item
+          icon={item.isPinned ? PinOff : Pin}
+          onClick={() => {
+            onTogglePin?.(item.id, !item.isPinned);
+          }}
+        >
+          {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
+        </ContextMenu.Item>
+      ) : null}
+      {pinSectionMenu ? (
+        <ContextMenu.Submenu>
+          <ContextMenu.SubmenuTrigger icon={FolderInput}>
+            {pinSectionMenu.labels.moveToSection}
+          </ContextMenu.SubmenuTrigger>
+          <ContextMenu.SubmenuContent xstyle={themeStyles.glyph3}>
+            {pinSectionMenu.sections.map((section) => (
+              <ContextMenu.Item
+                key={section.id ?? DEFAULT_PIN_SECTION_KEY}
+                disabled={section.id === pinSectionMenu.currentSectionId}
+                onClick={() => pinSectionMenu.onMove(item.id, section.id)}
+              >
+                {section.name}
+              </ContextMenu.Item>
+            ))}
+            <ContextMenu.Separator />
+            <ContextMenu.Item icon={FolderPlus} onClick={() => pinSectionMenu.onCreate(item.id)}>
+              {pinSectionMenu.labels.newSection}
+            </ContextMenu.Item>
+          </ContextMenu.SubmenuContent>
+        </ContextMenu.Submenu>
+      ) : null}
+      {canSnooze ? (
+        <ContextMenu.Submenu>
+          <ContextMenu.SubmenuTrigger icon={AlarmClock}>
+            {contextMenuLabels.snooze}
+          </ContextMenu.SubmenuTrigger>
+          <ContextMenu.SubmenuContent xstyle={themeStyles.glyph4}>
+            {buildSnoozePresets(now).map((preset) => {
+              const label =
+                preset.id === 'oneHour'
+                  ? contextMenuLabels.snoozeOneHour
+                  : preset.id === 'laterToday'
+                    ? contextMenuLabels.snoozeLaterToday
+                    : preset.id === 'tomorrowMorning'
+                      ? contextMenuLabels.snoozeTomorrowMorning
+                      : contextMenuLabels.snoozeNextWeek;
+              return (
+                <ContextMenu.Item
+                  key={preset.id}
+                  onClick={() => onSnooze?.(item.id, preset.timestamp)}
+                >
+                  <span {...stylex.props(themeStyles.row3)}>
+                    <span>{label}</span>
+                    <span {...stylex.props(themeStyles.hint2)}>{preset.countdown}</span>
+                  </span>
+                </ContextMenu.Item>
+              );
+            })}
+            <ContextMenu.Separator />
+            <ContextMenu.Item
+              icon={Timer}
+              onClick={() => onBeginCustomSnooze?.(item.id, item.title)}
+            >
+              {contextMenuLabels.snoozeCustom}
+            </ContextMenu.Item>
+          </ContextMenu.SubmenuContent>
+        </ContextMenu.Submenu>
+      ) : null}
+      {canSettle ? (
+        <ContextMenu.Item icon={CheckCircle2} onClick={() => onSettle?.(item.id)}>
+          {contextMenuLabels.settle}
+        </ContextMenu.Item>
+      ) : null}
+      {canMoveToFocus ? (
+        <ContextMenu.Item icon={ArrowUpCircle} onClick={() => onMoveToFocus?.(item.id)}>
+          {contextMenuLabels.moveToFocus}
+        </ContextMenu.Item>
+      ) : null}
+      {canMarkUnread ? (
+        <ContextMenu.Item
+          icon={MailOpen}
+          onClick={() => {
+            onMarkUnread?.(item.id);
+          }}
+        >
+          {contextMenuLabels.markUnread}
+        </ContextMenu.Item>
+      ) : null}
+      {canRename ? (
+        <ContextMenu.Item
+          icon={Pencil}
+          onClick={() => {
+            onBeginRename(item.id, item.title);
+          }}
+        >
+          {contextMenuLabels.rename}
+        </ContextMenu.Item>
+      ) : null}
+      {canSetParent ? (
+        <SessionRowParentMenuItems
+          hasParent={Boolean(currentParentId)}
+          onSetParent={() =>
+            openParentPicker({
+              sessionId: item.id as SessionId,
+              sessionTitle: item.title,
+              onSelectParent: onSetParentConversation
+                ? async (id, parentId) => {
+                    await onSetParentConversation(id, parentId);
+                  }
+                : undefined,
+            })
+          }
+          onDetachParent={() =>
+            detachSessionParentWithToast(
+              onSetParentConversation ? () => onSetParentConversation(item.id, null) : undefined
+            )
+          }
+        />
+      ) : null}
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent) &&
+      (canCopyUrl || branchName || shareMenuState) ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {canCopyUrl ? (
+        <ContextMenu.Item
+          icon={Link2}
+          onClick={() => {
+            onCopyUrl?.(item.id);
+          }}
+        >
+          {contextMenuLabels.copyUrl}
+        </ContextMenu.Item>
+      ) : null}
+      {branchName ? (
+        <ContextMenu.Item
+          icon={GitBranch}
+          onClick={() => {
+            void copyTextToClipboard(branchName).catch(() => {});
+          }}
+        >
+          {contextMenuLabels.copyBranch}
+        </ContextMenu.Item>
+      ) : null}
+      {shareMenuState ? (
+        <ContextMenu.Item
+          disabled={shareMenuState !== 'share'}
+          icon={
+            shareMenuState === 'share' ? (
+              Users
+            ) : shareMenuState === 'loading' ? (
+              <Spinner size="small" label={null} />
+            ) : (
+              LockKeyhole
+            )
+          }
+          onClick={() => {
+            onShareWithTeam?.(item.id);
+          }}
+        >
+          {shareMenuState === 'share'
+            ? contextMenuLabels.shareWithTeam
+            : shareMenuState === 'unregistered'
+              ? contextMenuLabels.registerDeviceToShare
+              : shareMenuState === 'owner-only'
+                ? contextMenuLabels.onlyOwnerCanShare
+                : contextMenuLabels.loadingSharing}
+        </ContextMenu.Item>
+      ) : null}
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent ||
+        canCopyUrl ||
+        branchName ||
+        shareMenuState) &&
+      (handlePrOpen || (canGoToOpener && openerSessionId) || isElectronRenderer()) ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {handlePrOpen ? (
+        <ContextMenu.Item
+          icon={GitPullRequest}
+          onClick={() => {
+            handlePrOpen();
+          }}
+        >
+          {contextMenuLabels.openPr}
+        </ContextMenu.Item>
+      ) : null}
+      <SessionRowOpenedByMenuItems
+        goToOpener={
+          canGoToOpener && openerSessionId
+            ? () => onSelect?.(openerRootSessionId ?? openerSessionId, openerSessionId)
+            : undefined
+        }
+        goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+      />
+      <SessionWindowMenuItem sessionId={item.id} />
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent ||
+        canCopyUrl ||
+        branchName ||
+        shareMenuState ||
+        handlePrOpen ||
+        (canGoToOpener && openerSessionId) ||
+        isElectronRenderer()) &&
+      canArchive ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {canArchive ? (
+        <ContextMenu.Item
+          icon={Archive}
+          onClick={() => {
+            onArchive?.(item.id);
+          }}
+        >
+          {contextMenuLabels.archive}
+        </ContextMenu.Item>
+      ) : null}
+    </>
+  );
+}
+
+const updatedStyles = stylex.create({
+  swipeRoot: { borderRadius: 'var(--radius-md)' },
+  swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
+  skeletonSpacing: { marginBottom: { default: themeSpace[4], ':last-child': 0 } },
+  anchorFocus: {
+    boxShadow: {
+      default: null,
+      ':has(a:focus-visible)':
+        'inset 0 0 0 1px color-mix(in oklab, hsl(var(--sidebar-ring) / 1) 40%, transparent)',
+    },
+  },
+  listStack: { display: 'flex', flexDirection: 'column' },
+  headerAction: {
+    display: 'flex',
+    height: themeSpace[7],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    paddingRight: themeSpace[2],
+  },
+  emptyCard: {
+    marginTop: themeSpace[2],
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'dashed',
+    borderColor: 'hsl(var(--sidebar-border) / 0.7)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[4],
+  },
+  emptyTitle: {
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.sidebarForeground,
+  },
+  emptyDescription: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.sidebarForegroundMuted,
+  },
+  bucket: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[0.5],
+    marginBottom: { default: themeSpace[4], ':last-child': 0 },
+  },
+  collapsedBucket: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
+  showMore: {
+    display: 'flex',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    padding: themeSpace[2],
+    textAlign: 'left',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      '@media (hover: hover)': { ':hover': themeColors.sidebarHoverForeground },
+    },
+    backgroundColor: {
+      default: null,
+      '@media (hover: hover)': { ':hover': themeColors.sidebarHover },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  showMoreIcon: {
+    display: 'flex',
+    width: themeSpace[4],
+    height: themeSpace[4],
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ownerIcon: { width: themeSpace[4], height: themeSpace[4], opacity: 0.6 },
+  glyph12: { width: themeSpace[3], height: themeSpace[3] },
+  projectGroupGlyph: {
+    width: 'calc(var(--spacing) * 3)',
+    height: 'calc(var(--spacing) * 3)',
+  },
+  glyph16: { width: themeSpace[4], height: themeSpace[4] },
+  projectLine: { display: 'flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1] },
+  projectMark: { display: 'flex', flexShrink: 0, alignItems: 'center', justifyContent: 'center' },
+  githubMark: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    overflow: 'hidden',
+    borderRadius: '3px',
+  },
+  smallMark: { width: themeSpace[3], height: themeSpace[3], opacity: 0.8 },
+  projectLabel: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  row: {
+    position: 'relative',
+    display: 'flex',
+    width: '100%',
+    alignItems: 'flex-start',
+    textAlign: 'left',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+  },
+  clickable: { cursor: 'pointer' },
+  staticRow: { cursor: 'default' },
+  rowMenuOpen: { backgroundColor: 'hsl(var(--sidebar-hover) / 1)' },
+  rowFade: {
+    opacity: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-updated-id]):hover')]: 0,
+      },
+      [stylex.when.ancestor(':is([data-sidebar-updated-id][data-menu-open])')]: 0,
+    },
+  },
+  rowReveal: {
+    opacity: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-updated-id]):hover')]: 1,
+      },
+      [stylex.when.ancestor(':is([data-sidebar-updated-id][data-menu-open])')]: 1,
+    },
+    pointerEvents: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-updated-id]):hover')]: 'auto',
+      },
+      [stylex.when.ancestor(':is([data-sidebar-updated-id][data-menu-open])')]: 'auto',
+    },
+  },
+  anchor: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 10,
+    borderRadius: themeRadius.md,
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  rowBody: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    alignItems: 'flex-start',
+    gap: themeSpace[2],
+  },
+  mobileRowBody: { gap: themeSpace[1.5] },
+  lineSlot: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  pin: {
+    position: 'relative',
+    top: '-1px',
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+  },
+  titleColumn: { minWidth: 0, flex: '1 1 0%' },
+  titleWithMeta: { display: 'flex', flexDirection: 'column', gap: themeSpace[1] },
+  titleLine: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  metaLine: { display: 'flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
+  restMetrics: {
+    display: 'flex',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontVariantNumeric: 'tabular-nums',
+  },
+  anchoredMetrics: { zIndex: 20 },
+  archiveAction: {
+    backgroundColor: themeColors.sidebarHover,
+    color: themeColors.sidebarHoverForeground,
+  },
+});
+
+const identityHeader = (header: ReactElement): ReactNode => header;
+
+/**
+ * Drop index for a pointer at `clientY` over a pin section's rows element:
+ * how many of its other rows rest above the pointer. Resting layout
+ * (`offsetTop`, which the gap's transforms do not move), so the gap cannot
+ * chase the pointer. Above the rows (the header) is the top; below, the end.
+ */
+export function pinnedDropIndexAt(
+  rows: HTMLElement | null,
+  clientY: number,
+  draggedId: string
+): number {
+  if (!rows) return 0;
+  const y = clientY - rows.getBoundingClientRect().top;
+  let index = 0;
+  for (const node of Array.from(rows.children)) {
+    if (!(node instanceof HTMLElement)) continue;
+    const id = node.getAttribute('data-pin-node');
+    if (!id || id === draggedId) continue;
+    if (node.offsetTop + node.offsetHeight / 2 < y) index += 1;
+  }
+  return index;
+}
+
+const escapeAttributeValue = (value: string) =>
+  typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, '\\$&');
+
+const PINNED_DROP_DEFAULT_GAP_PX = 29;
+const PINNED_DROP_TRANSITION = 'transform 160ms ease, opacity 120ms ease';
+const PINNED_DROP_ROWS_TRANSITION = 'padding-bottom 160ms ease, margin-bottom 160ms ease';
+
+type PinnedDropGap = {
+  rowsRef: RefObject<HTMLDivElement | null>;
+  rowsStyle: CSSProperties | undefined;
+  nodeStyle: (id: string) => CSSProperties | undefined;
+  childStyle: (id: string) => CSSProperties | undefined;
+  onDragOver: (event: DragEvent<HTMLDivElement>) => void;
+  onDragLeave: (event: DragEvent<HTMLDivElement>) => void;
+  onDrop: (event: DragEvent<HTMLDivElement>) => void;
+};
+
+const noopSubscribe = () => () => {};
+const readNoDrag = () => null;
+
+/**
+ * Pin-section drop target. While a conversation is dragged, the dragged row's
+ * slot closes and the rows at the drop position slide down to open a gap of
+ * its height. The drop index is read against the rows' resting layout
+ * (`offsetTop`, which transforms do not move), so the gap cannot chase the pointer.
+ * `null` for lists that accept no drop.
+ */
+function usePinnedDropGap(
+  items: readonly SidebarUpdatedItem[],
+  onDropPinnedSession: ((sessionId: string, toIndex: number) => void) | undefined,
+  sectionId: string | null
+): PinnedDropGap | null {
+  const enabled = typeof onDropPinnedSession === 'function';
+  const inFlight = useSyncExternalStore(
+    enabled ? subscribeSessionMentionDrag : noopSubscribe,
+    enabled ? getInFlightSessionMentionDragId : readNoDrag,
+    readNoDrag
+  );
+  const settle = useSyncExternalStore(
+    enabled ? subscribePinnedDropSettle : noopSubscribe,
+    enabled ? getPinnedDropSettle : readNoDrag,
+    readNoDrag
+  );
+  // Only this section's index: moving the pointer elsewhere re-renders nothing here.
+  const readPointerIndex = useCallback(() => {
+    const target = getPinnedPointerTarget();
+    return target && target.sectionId === sectionId ? target.index : null;
+  }, [sectionId]);
+  const pointerIndex = useSyncExternalStore(
+    enabled ? subscribePinnedPointerTarget : noopSubscribe,
+    enabled ? readPointerIndex : readNoDrag,
+    readNoDrag
+  );
+  const rowsRef = useRef<HTMLDivElement | null>(null);
+  const [nativeDropIndex, setDropIndex] = useState<number | null>(null);
+  // A pointer (dnd-kit) drag of a pinned row aims here, or a native drag does.
+  const dropIndex = nativeDropIndex ?? pointerIndex;
+  const [gap, setGap] = useState(PINNED_DROP_DEFAULT_GAP_PX);
+  // A released row still owns the layout until it lands in its slot.
+  const dragged = enabled
+    ? (inFlight ?? (settle?.phase === 'waiting' ? settle.sessionId : null))
+    : null;
+  const flyingId = enabled && settle?.phase === 'flying' ? settle.sessionId : null;
+  // Only a live drag animates. After the release, the rows' new layout equals
+  // what is already on screen, so it must snap: the landing has one motion.
+  const animate = Boolean(enabled && inFlight);
+
+  useEffect(() => {
+    if (!dragged) {
+      setDropIndex(null);
+      return;
+    }
+    const escaped = escapeAttributeValue(dragged);
+    const element =
+      document.querySelector<HTMLElement>(`[data-pin-node="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-pin-child-node="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-session-tree-group="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-sidebar-updated-id="${escaped}"]`);
+    // The list's 1px row gap travels with the slot.
+    if (element && element.offsetHeight > 0) setGap(element.offsetHeight + 1);
+  }, [dragged]);
+
+  const layout = useMemo(() => {
+    const rootOf = new Map<string, string>();
+    const rootIds: string[] = [];
+    if (sectionId === FOCUS_SECTION_DND_KEY) {
+      const nodes = buildOpenedBySessionTree(items, SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS);
+      let currentRootId: string | null = null;
+      for (const node of nodes) {
+        if (node.depth === 0 || !currentRootId) {
+          currentRootId = node.item.id;
+          rootIds.push(currentRootId);
+        }
+        rootOf.set(node.item.id, currentRootId);
+      }
+    } else {
+      for (const item of items) {
+        const parentRowId = SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(item);
+        rootOf.set(item.id, item.isPinned ? item.id : (parentRowId ?? item.id));
+        if (item.isPinned) rootIds.push(item.id);
+      }
+    }
+    const rootSet = new Set(rootIds);
+    const rowIndex = new Map(items.map((item, index) => [item.id, index]));
+    return { rootOf, rootIds, rootSet, rowIndex };
+  }, [items, sectionId]);
+  // Each root's position among the section's rows other than the dragged one.
+  const otherIndex = useMemo(
+    () =>
+      new Map(
+        layout.rootIds.filter((id) => id !== dragged).map((id, index) => [id, index] as const)
+      ),
+    [dragged, layout.rootIds]
+  );
+  // Events read the live drag: the first dragover can arrive before a re-render.
+  const liveDragged = useCallback(
+    () => (enabled ? getInFlightSessionMentionDragId() : null),
+    [enabled]
+  );
+  const sourceHere = Boolean(dragged && layout.rootSet.has(dragged));
+
+  // The write landed: the row now renders in this section at the dropped index.
+  // Measure its slot before paint and hand the landing to the flight.
+  useLayoutEffect(() => {
+    if (!enabled || settle?.phase !== 'waiting' || settle.toSectionId !== sectionId) return;
+    if (layout.rootIds.indexOf(settle.sessionId) !== settle.toIndex) return;
+    const node = Array.from(rowsRef.current?.children ?? []).find(
+      (child) => child.getAttribute('data-pin-node') === settle.sessionId
+    );
+    const row = node?.querySelector<HTMLElement>('[data-sidebar-updated-id]');
+    if (!(node instanceof HTMLElement) || !row) return;
+    const rect = node.getBoundingClientRect();
+    flyPinnedDropSettle(
+      { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      getComputedStyle(row).backgroundColor,
+      node.cloneNode(true) as HTMLElement,
+      getComputedStyle(row).borderRadius
+    );
+  }, [enabled, layout.rootIds, sectionId, settle]);
+
+  const resolveIndex = useCallback(
+    (event: DragEvent<HTMLDivElement>): number | null => {
+      const current = liveDragged();
+      if (!current) return null;
+      return pinnedDropIndexAt(rowsRef.current, event.clientY, current);
+    },
+    [liveDragged]
+  );
+
+  const onDragOver = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      const index = resolveIndex(event);
+      if (index === null) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      setDropIndex(index);
+    },
+    [resolveIndex]
+  );
+  const onDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+    // Chrome often reports no relatedTarget when the pointer moves onto a child,
+    // so only a pointer outside the section's box closes the gap.
+    const box = event.currentTarget.getBoundingClientRect();
+    const inside =
+      event.clientX >= box.left &&
+      event.clientX < box.right &&
+      event.clientY >= box.top &&
+      event.clientY < box.bottom;
+    if (inside) return;
+    setDropIndex(null);
+  }, []);
+  const onDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      const index = resolveIndex(event);
+      const current = liveDragged();
+      if (index === null || !current) {
+        setDropIndex(null);
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setDropIndex(index);
+      const origin = takePinnedDragOrigin(current);
+      beginPinnedDropSettle({
+        sessionId: current,
+        toSectionId: sectionId,
+        toIndex: index,
+        from: origin
+          ? {
+              left: event.clientX - origin.offsetX,
+              top: event.clientY - origin.offsetY,
+              width: origin.width,
+              height: origin.height,
+            }
+          : { left: event.clientX - 24, top: event.clientY - gap / 2, width: 0, height: gap },
+        ghost: origin?.ghost ?? null,
+        fromBackground: origin?.background ?? null,
+      });
+      // The drag ends here: when the move unmounts the source row, no dragend
+      // will arrive. The settle keeps the layout until the row lands.
+      clearSessionMentionDrag();
+      onDropPinnedSession?.(current, index);
+    },
+    [gap, liveDragged, onDropPinnedSession, resolveIndex, sectionId]
+  );
+
+  const nodeStyle = useCallback(
+    (id: string): CSSProperties | undefined => {
+      // Under its flying copy, the landed row waits invisible, without a fade.
+      if (flyingId && (layout.rootOf.get(id) ?? id) === flyingId) return { opacity: 0 };
+      if (!dragged) return undefined;
+      const root = layout.rootOf.get(id) ?? id;
+      if (root === dragged) {
+        return { opacity: 0, transition: animate ? PINNED_DROP_TRANSITION : undefined };
+      }
+      let shift = 0;
+      // Rows below the dragged one close its slot.
+      if (sourceHere && (layout.rowIndex.get(id) ?? 0) > (layout.rowIndex.get(dragged) ?? 0)) {
+        shift -= gap;
+      }
+      // Rows at and after the drop position open the gap.
+      const position = otherIndex.get(root) ?? -1;
+      if (dropIndex !== null && position >= dropIndex) shift += gap;
+      return {
+        transform: shift ? `translateY(${shift}px)` : undefined,
+        transition: animate ? PINNED_DROP_TRANSITION : undefined,
+      };
+    },
+    [animate, dragged, dropIndex, flyingId, gap, layout, otherIndex, sourceHere]
+  );
+
+  const childStyle = useCallback(
+    (id: string): CSSProperties | undefined => {
+      if (flyingId === id) return { opacity: 0 };
+      if (dragged === id) {
+        return { opacity: 0, transition: animate ? PINNED_DROP_TRANSITION : undefined };
+      }
+      return undefined;
+    },
+    [animate, dragged, flyingId]
+  );
+
+  if (!enabled) return null;
+  return {
+    rowsRef,
+    // A gap opened in another section needs room below its last row, and the
+    // section the row left gives its slot back, so the sidebar keeps its height.
+    rowsStyle: !dragged
+      ? undefined
+      : {
+          transition: animate ? PINNED_DROP_ROWS_TRANSITION : undefined,
+          ...(dropIndex !== null && !sourceHere ? { paddingBottom: gap } : {}),
+          ...(dropIndex === null && sourceHere ? { marginBottom: -gap } : {}),
+        },
+    nodeStyle,
+    childStyle,
+    onDragOver,
+    onDragLeave,
+    onDrop,
+  };
+}
+
+type PinnedRowSlotProps = {
+  id: string;
+  drag: PinnedDropGap;
+  gutter: boolean;
+  parent: ReactNode;
+  children?: ReactNode;
+};
+
+const slotClassName = (gutter: boolean) =>
+  // A nested trunk draws into the list's 1px gap; the slot keeps that pixel
+  // inside its own (paint-contained) box, as `SessionOpenedByTreeRow` does.
+  stylex.props(bucketStyles.slot, gutter && bucketStyles.gutter).className;
+
+/**
+ * One row slot of a pin section (a top-level row and the Sessions it opened).
+ * The parent's pointer listeners stay on the parent row so dragging the parent
+ * moves the whole slot, while each child row drags independently.
+ */
+function DraggablePinnedRowSlot({ id, drag, gutter, parent, children }: PinnedRowSlotProps) {
+  const { setNodeRef, listeners } = useDraggable({ id: pinnedRowDndId(id) });
+  return (
+    <div
+      ref={setNodeRef}
+      data-pin-node={id}
+      data-pin-sortable=""
+      className={slotClassName(gutter)}
+      style={drag.nodeStyle(id)}
+    >
+      <div {...listeners}>{parent}</div>
+      {children}
+    </div>
+  );
+}
+
+function DraggablePinnedChildRow({
+  id,
+  drag,
+  children,
+}: {
+  id: string;
+  drag: PinnedDropGap;
+  children: ReactNode;
+}) {
+  const { setNodeRef, listeners } = useDraggable({ id: pinnedChildRowDndId(id) });
+  return (
+    <div ref={setNodeRef} data-pin-child-node={id} style={drag.childStyle(id)} {...listeners}>
+      {children}
+    </div>
+  );
+}
+
+const themeStyles = stylex.create({
+  row: { display: 'inline-flex', alignItems: 'center', gap: themeSpace[1.5] },
+  hint: {
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontWeight: 400,
+    fontVariantNumeric: 'tabular-nums',
+    color: uiColors.secondaryLabel,
+  },
+  row2: {
+    display: 'flex',
+    minHeight: themeSpace[10],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: uiRadius.small,
+    cornerShape: uiCorner.shape,
+    boxShadow: uiShadow.card,
+    backgroundColor: uiColors.elevatedBackground,
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  glyph: { height: themeSpace[3], width: themeSpace[3], flexShrink: 0 },
+  glyph2: { height: themeSpace[3.5], width: themeSpace[3.5] },
+  glyph3: { minWidth: '180px' },
+  glyph4: { minWidth: '200px' },
+  row3: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[4],
+  },
+  hint2: {
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: uiColors.secondaryLabel,
+  },
+});
+
+const bucketStyles = stylex.create({
+  sectionGap: { paddingBottom: themeSpace[4] },
+  group: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+  folded: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
+  positioned: { position: 'relative' },
+  slot: { display: 'flex', minWidth: 0, flexDirection: 'column', gap: '1px' },
+  gutter: { position: 'relative', paddingBottom: '1px', marginBottom: '-1px' },
+});
+
+const previewStyles = stylex.create({
+  row: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: uiRadius.full,
+    cornerShape: uiCorner.round,
+    backgroundColor: 'hsl(var(--sidebar-foreground) / 0.1)',
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    fontSize: uiText.captionSize,
+    lineHeight: 1,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    color: themeColors.sidebarForegroundMuted,
+  },
+});

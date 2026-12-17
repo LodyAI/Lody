@@ -1,15 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { createSessionMirror } from '@lody/shared/session-mirror';
+import { describe, expect, it } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import { LoroDoc } from 'loro-crdt';
-import {
-  createPreviewVisualComment,
-  createPreviewVisualCommentDoc,
-  createSessionMirror,
-  type SessionHistory,
-  type MinimalVisualAnnotationAnchor,
-  type PreviewVisualCommentDocInput,
-} from '@lody/shared';
-import { createLoroSessionData } from '@lody/shared/session-data';
+import { type SessionMeta, type MinimalVisualAnnotationAnchor } from '@lody/shared';
+
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
 import { persistReconciledAgentRole } from '../src/lib/agent-role-schema-reconciliation';
 import {
@@ -45,6 +39,69 @@ const anchor: MinimalVisualAnnotationAnchor = {
 };
 
 describe('createDirectWorkspaceWriter', () => {
+  it('publishes the control version after enqueue, edit, reorder and removal', async () => {
+    const doc = new LoroDoc();
+    const mirror = createSessionMirror({
+      doc,
+      initialState: { session: { id: 'session-1' as never }, history: [] },
+    });
+    let meta: Partial<SessionMeta> = {};
+    const writer = createDirectWorkspaceWriter({
+      repo: {
+        upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+          meta = { ...meta, ...patch };
+        },
+      } as never,
+      acquireSessionStore: async () => ({ doc, setState: mirror.setState }) as never,
+      releaseSessionStoreRef: () => {},
+      acquirePreviewVisualCommentStore: async () => {
+        throw new Error('not used');
+      },
+      releasePreviewVisualCommentStoreRef: () => {},
+    });
+    const mutate = async (action: () => Promise<void>) => {
+      const receiver = doc.fork();
+      await action();
+      const receipt = meta.messageQueueUpdateVersion;
+      if (!receipt) throw new Error('Queue update is missing its causal receipt');
+      expect(receipt.updatedAt).toBe(meta.messageQueueUpdatedAt);
+      const observed = () =>
+        receipt.frontiers.every(
+          ({ peer, counter }) => (receiver.version().get(peer) ?? 0) > counter
+        );
+      expect(observed()).toBe(false);
+      receiver.import(doc.export({ mode: 'update', from: receiver.version() }));
+      expect(observed()).toBe(true);
+      expect(receiver.toJSON().mq).toEqual(doc.toJSON().mq);
+    };
+    try {
+      await mutate(() =>
+        writer.enqueueSessionMessage('session-1', {
+          task: 'one',
+          userTurnId: 'one',
+          timestamp: '2026-10-27T00:00:00.000Z',
+        })
+      );
+      await mutate(() =>
+        writer.enqueueSessionMessage('session-1', {
+          task: 'two',
+          userTurnId: 'two',
+          timestamp: '2026-10-27T00:00:00.000Z',
+        })
+      );
+      const [first, second] = mirror.getState().mq ?? [];
+      if (!first || !second) throw new Error('Missing queued messages');
+      await mutate(() => writer.updateSessionMessage('session-1', first.$cid, { task: 'edited' }));
+      await mutate(() => writer.reorderSessionMessages('session-1', [second.$cid, first.$cid]));
+      expect(mirror.getState().mq?.map((row) => row.task)).toEqual(['two', 'edited']);
+      await mutate(() => writer.removeSessionMessage('session-1', first.$cid));
+      await mutate(() => writer.removeSessionMessage('session-1', second.$cid));
+      expect(mirror.getState().mq).toEqual([]);
+    } finally {
+      mirror.dispose();
+    }
+  });
+
   it.each(['unchanged', 'edited', 'deleted', 'cancelled', 'other-owner', 'write-failure'] as const)(
     'reconciles the durable role without overwriting intervening changes: %s',
     async (scenario) => {
@@ -116,134 +173,6 @@ describe('createDirectWorkspaceWriter', () => {
       } else expect(flock.get(key)).toEqual(before);
     }
   );
-  it('routes renderer history writes through the real shared boundary', async () => {
-    const doc = new LoroDoc();
-    const mirror = createSessionMirror({
-      doc,
-      initialState: { session: { id: 'session-1' as never }, history: [] },
-    });
-    const writer = createDirectWorkspaceWriter({
-      repo: {} as never,
-      acquireSessionStore: async () =>
-        ({
-          ...mirror,
-          sessionData: createLoroSessionData({
-            sessionId: 'session-1' as never,
-            doc,
-            writer: mirror.historyWriter,
-          }),
-        }) as never,
-      releaseSessionStoreRef: () => {},
-      acquirePreviewVisualCommentStore: async () => {
-        throw new Error('not used');
-      },
-      releasePreviewVisualCommentStoreRef: () => {},
-    });
-    const entry: SessionHistory = {
-      id: 'turn',
-      role: 'user',
-      timestamp: 'synthetic',
-      items: [{ type: 'text', text: 'hello' }],
-      fileDiff: [],
-    };
-    const version = doc.version().toJSON();
-    await expect(
-      writer.appendSessionTurn('session-1', {
-        ...entry,
-        items: [{ type: 'text' }],
-      } as SessionHistory)
-    ).rejects.toThrow('Invalid history write');
-    expect(doc.version().toJSON()).toEqual(version);
-    await writer.appendSessionTurn('session-1', entry);
-    await writer.updateSessionHistory('session-1', 'turn', {
-      ...entry,
-      items: [{ type: 'text', text: 'updated' }],
-    });
-    expect(doc.toJSON().history[0].items).toEqual([{ type: 'text', text: 'updated' }]);
-    mirror.dispose();
-  });
-
-  it('puts a Flock row only when the key is absent in the same synchronous transaction', async () => {
-    const flock = new Flock('workspace-writer-test');
-    const writer = createDirectWorkspaceWriter({
-      repo: {
-        openFlockDoc: vi.fn(async () => ({ flock })),
-      } as never,
-      acquireSessionStore: vi.fn(async () => {
-        throw new Error('not used');
-      }),
-      releaseSessionStoreRef: vi.fn(),
-      acquirePreviewVisualCommentStore: vi.fn(async () => {
-        throw new Error('not used');
-      }),
-      releasePreviewVisualCommentStoreRef: vi.fn(),
-    });
-
-    const results = await Promise.all([
-      writer.flockRowPutIfAbsent('flock-1', ['localProject', 'project-1'], { name: 'first' }),
-      writer.flockRowPutIfAbsent('flock-1', ['localProject', 'project-1'], { name: 'second' }),
-    ]);
-    expect(results).toEqual([
-      { inserted: true, value: { name: 'first' } },
-      { inserted: false, value: { name: 'first' } },
-    ]);
-    expect(flock.get(['localProject', 'project-1'])).toEqual({ name: 'first' });
-  });
-
-  it('applies the shared preview-comment mutation to the renderer store', async () => {
-    const state = createPreviewVisualCommentDoc(
-      'session-1' as never
-    ) as PreviewVisualCommentDocInput;
-    const setState = vi.fn((updater: (draft: PreviewVisualCommentDocInput) => void) => {
-      updater(state);
-    });
-    const writer = createDirectWorkspaceWriter({
-      repo: {} as never,
-      acquireSessionStore: vi.fn(async () => {
-        throw new Error('not used');
-      }),
-      releaseSessionStoreRef: vi.fn(),
-      acquirePreviewVisualCommentStore: vi.fn(async () => ({ setState }) as never),
-      releasePreviewVisualCommentStoreRef: vi.fn(),
-    });
-    const comment = createPreviewVisualComment({
-      id: 'comment-1',
-      turnId: 'turn-1',
-      body: 'Persist me',
-      anchor,
-      authorId: 'user-1',
-      createdAt: 1_000,
-    });
-
-    await writer.mutatePreviewVisualComments('session-1' as never, { kind: 'create', comment });
-    expect(state.turns['turn-1']).toMatchObject({
-      comments: [expect.objectContaining({ id: 'comment-1', body: 'Persist me' })],
-    });
-  });
-
-  it('rejects when the underlying store write fails so send paths surface the error', async () => {
-    const writer = createDirectWorkspaceWriter({
-      repo: {} as never,
-      acquireSessionStore: vi.fn(async () => {
-        throw new Error('store unavailable');
-      }),
-      releaseSessionStoreRef: vi.fn(),
-      acquirePreviewVisualCommentStore: vi.fn(async () => {
-        throw new Error('not used');
-      }),
-      releasePreviewVisualCommentStoreRef: vi.fn(),
-    });
-
-    await expect(
-      writer.appendSessionTurn('session-1', {
-        id: 'turn-1',
-        role: 'user',
-        timestamp: '2026-01-01',
-        items: [{ type: 'text', text: 'hello' }],
-        fileDiff: [],
-      })
-    ).rejects.toThrow('store unavailable');
-  });
 });
 it('persists machine memory associations through the real Flock writer without touching provider identities', async () => {
   const { linkMemoryAssociation, editMemoryAssociation, unlinkMemoryAssociation } =
@@ -305,4 +234,331 @@ it('persists machine memory associations through the real Flock writer without t
   expect(await read('machine-b')).toEqual([{ ...entry, machineId: 'machine-b' }]);
   await expect(editMemoryAssociation(runtime, entry)).rejects.toThrow('no longer exists');
   expect(await read('machine-a')).toEqual([]);
+});
+
+it('signs respondSessionPermission with canonical prompt binding and fails closed when signer, machineId, or prompt is missing', async () => {
+  const recorded: Array<{ requestId: string; outcome: unknown; options?: { turnId?: string } }> =
+    [];
+  const signedInputs: Array<Record<string, unknown>> = [];
+  const assistantTurn = {
+    id: 'assistant-1',
+    role: 'assistant' as const,
+    timestamp: '2026-12-03T00:00:05.000Z',
+    items: [
+      {
+        $cid: 'cid-tool-1',
+        type: 'tool_call' as const,
+        toolCallId: 'tool-1',
+        title: 'Run shell command',
+        kind: 'execute',
+        rawInput: { command: 'ls -la', $cid: 'cid-raw' },
+        permissionRequest: {
+          $cid: 'cid-perm',
+          requestId: 'req-1',
+          toolCall: { toolCallId: 'tool-1' },
+          options: [
+            { $cid: 'cid-opt-1', optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { $cid: 'cid-opt-2', optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: { source: 'acp', $cid: 'cid-meta' },
+        },
+      },
+    ],
+  };
+  const expectedPrompt = {
+    toolCallId: 'tool-1',
+    title: 'Run shell command',
+    kind: 'execute',
+    rawInput: { command: 'ls -la' },
+    options: [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ],
+    _meta: { source: 'acp' },
+  };
+  const makeWriter = (opts: {
+    machineId?: string;
+    signPermissionResponse?: (input: Record<string, unknown>) => Promise<string>;
+    history?: Record<string, unknown>;
+  }) =>
+    createDirectWorkspaceWriter({
+      protectedContent: true,
+      signPermissionResponse: opts.signPermissionResponse as never,
+      repo: {
+        getDocMeta: async () =>
+          opts.machineId ? { meta: { machineId: opts.machineId } } : { meta: {} },
+      } as never,
+      acquireSessionStore: async () =>
+        ({
+          sessionData: {
+            history: opts.history ?? {
+              readTurn: async (turnId: string) =>
+                turnId === 'assistant-1'
+                  ? { state: 'ready', turn: assistantTurn }
+                  : { state: 'missing' },
+              count: async () => 1,
+              readRange: async () => [{ state: 'ready', turn: assistantTurn }],
+            },
+            commands: {
+              respondPermission: async (
+                requestId: string,
+                outcome: unknown,
+                respondOptions?: { turnId?: string }
+              ) => {
+                recorded.push({ requestId, outcome, options: respondOptions });
+                return true;
+              },
+            },
+          },
+        }) as never,
+      releaseSessionStoreRef: () => {},
+      acquirePreviewVisualCommentStore: async () => {
+        throw new Error('not used');
+      },
+      releasePreviewVisualCommentStoreRef: () => {},
+    });
+
+  await expect(
+    makeWriter({ machineId: 'machine-a' }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Encrypted permission response signing is unavailable');
+
+  await expect(
+    makeWriter({
+      signPermissionResponse: async () => 'signed-intent',
+    }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Session execution machine is unavailable');
+
+  let failClosedSignerCalls = 0;
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async () => {
+        failClosedSignerCalls += 1;
+        return 'should-not-sign';
+      },
+      history: {
+        readTurn: async () => ({ state: 'missing' }),
+        count: async () => 1,
+        readRange: async () => [
+          {
+            state: 'ready',
+            turn: { ...assistantTurn, id: 'user-spoof', role: 'user' },
+          },
+        ],
+      },
+    }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Permission request not found');
+  expect(failClosedSignerCalls).toBe(0);
+  expect(recorded).toHaveLength(0);
+
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async () => {
+        failClosedSignerCalls += 1;
+        return 'should-not-sign';
+      },
+      history: {
+        readTurn: async () => ({
+          state: 'ready',
+          turn: {
+            id: 'assistant-bad',
+            role: 'assistant',
+            timestamp: '2026-12-03T00:00:05.000Z',
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: '',
+                permissionRequest: { requestId: 'req-bad', options: [] },
+              },
+            ],
+          },
+        }),
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-bad',
+      { outcome: 'selected', optionId: 'allow_once' },
+      { turnId: 'assistant-bad' }
+    )
+  ).rejects.toThrow('Permission request not found');
+  expect(failClosedSignerCalls).toBe(0);
+
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-intent-token';
+    },
+  }).respondSessionPermission(
+    'session-1',
+    'req-1',
+    {
+      outcome: 'selected',
+      optionId: 'allow_once',
+      e2eeIntent: 'spoofed',
+    } as never,
+    { turnId: 'assistant-1' }
+  );
+
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+      prompt: expectedPrompt,
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'allow_once',
+        e2eeIntent: 'signed-intent-token',
+      },
+      options: { turnId: 'assistant-1' },
+    },
+  ]);
+
+  signedInputs.length = 0;
+  recorded.length = 0;
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-paged-token';
+    },
+    history: {
+      readLatestDirectoryPage: async () => ({
+        rows: [{ turnId: 'user-2', scalars: { role: 'user' } }],
+        hasMoreOlder: true,
+        cursor: 'page-1',
+      }),
+      readOlderDirectoryPage: async () => ({
+        rows: [{ turnId: 'assistant-1', scalars: { role: 'assistant' } }],
+        hasMoreOlder: false,
+        cursor: null,
+      }),
+      readTurns: async (ids: readonly string[]) =>
+        ids.map((id) =>
+          id === 'assistant-1' ? { state: 'ready', turn: assistantTurn } : { state: 'missing' }
+        ),
+    },
+  }).respondSessionPermission('session-1', 'req-1', {
+    outcome: 'selected',
+    optionId: 'reject_once',
+  });
+
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'reject_once' },
+      prompt: expectedPrompt,
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'reject_once',
+        e2eeIntent: 'signed-paged-token',
+      },
+      options: { turnId: 'assistant-1' },
+    },
+  ]);
+
+  signedInputs.length = 0;
+  recorded.length = 0;
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async (input) => {
+        signedInputs.push(input);
+        return 'should-not-sign';
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-1',
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        turnId: 'assistant-1',
+        prompt: {
+          ...expectedPrompt,
+          title: 'Read README.md',
+        },
+      }
+    )
+  ).rejects.toThrow('Permission prompt changed before response');
+  expect(signedInputs).toEqual([]);
+  expect(recorded).toEqual([]);
+
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async (input) => {
+        signedInputs.push(input);
+        return 'should-not-sign';
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-1',
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        turnId: 'assistant-1',
+        prompt: null,
+      }
+    )
+  ).rejects.toThrow('Permission prompt is invalid');
+  expect(signedInputs).toEqual([]);
+  expect(recorded).toEqual([]);
+
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-rendered-token';
+    },
+  }).respondSessionPermission(
+    'session-1',
+    'req-1',
+    { outcome: 'selected', optionId: 'allow_once' },
+    {
+      turnId: 'assistant-1',
+      prompt: expectedPrompt,
+    }
+  );
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+      prompt: expectedPrompt,
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'allow_once',
+        e2eeIntent: 'signed-rendered-token',
+      },
+      options: { turnId: 'assistant-1' },
+    },
+  ]);
 });

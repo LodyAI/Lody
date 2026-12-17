@@ -1,9 +1,10 @@
-import { useMemo, useState, type ReactNode, type Ref } from 'react';
+import { useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { conversationWideModeAtom } from '@/atoms/settings';
 import type { DropZone } from '@/hooks/use-drop-zone';
-import { cn } from '@/lib/utils';
 import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { getSessionChatInputAreaShellClassName } from '@/components/sessions/session-chat-input-area';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -16,7 +17,10 @@ import { FocusScope } from '@/ui/focus-scope';
 import { WINDOW_DRAG_EXEMPT_CLASS, WindowDragStrip } from '@/ui/window-drag-region';
 
 import { WORKSPACE_FOCUS_SCOPES } from '@/atoms';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeSpace } from '../../style/theme-scale.stylex';
 import { LandingStageContext, type LandingStage } from './landing-stage';
+import { useLandingCornerSlotPlacement } from './use-landing-corner-slot';
 
 /*
  * The stage above the docked composer: the heading, the ambient boards and the context switch
@@ -44,7 +48,7 @@ const stage = stylex.create({
     gap: '20px',
   },
   /* A plain heading in the interface font; named so it glides when the boards below change
-     height (`tailwind/index.css`). */
+     height (`style/index.css`). */
   heading: {
     margin: 0,
     fontSize: 'calc(var(--ui-font-size, 14px) * 36 / 14)',
@@ -53,12 +57,68 @@ const stage = stylex.create({
     letterSpacing: '-0.025em',
     color: colors.label,
   },
+  /* The page the landing sits on. */
+  screen: {
+    position: 'relative',
+    containerType: 'inline-size',
+    display: 'flex',
+    height: '100%',
+    width: '100%',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  /* The chrome that opens the sidebar, in the window's top-left corner. */
+  sidebarToggle: { position: 'absolute', top: themeSpace[3], zIndex: 20 },
+  /* The shell card's 4px rim plus 5px top inset centers the h-7 toggle at
+     23px, matching the macOS traffic lights. A 92px left inset leaves 20px
+     after the light cluster, which ends at x=76. */
+  sidebarToggleMac: { top: '5px', left: '92px' },
+  sidebarTogglePlain: { left: themeSpace[3] },
+  /* The Electron screen is not selectable; its text fields say so again. */
+  selectNone: {
+    userSelect: 'none',
+    ':is(*) :is(input,textarea,[contenteditable])': { userSelect: 'text' },
+  },
+  /* The scope the greeting and the composer share. */
+  scope: {
+    position: 'relative',
+    display: 'flex',
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+  },
+  /* The composer's column is a container, so the composer can size itself to it. */
+  composerColumn: { containerType: 'inline-size' },
+  hint: { paddingBottom: themeSpace[2] },
+  cornerSlot: {
+    position: 'absolute',
+    right: '16px',
+    bottom: '16px',
+    zIndex: 15,
+    // Below 1024px even the lifted position crowds the centered composer, so
+    // the slot yields entirely; wider panes are governed by
+    // `useLandingCornerSlotPlacement` against the real composer geometry.
+    display: {
+      default: 'block',
+      '@container (max-width: 1023.5px)': 'none',
+    },
+  },
+  cornerSlotHidden: { display: 'none' },
 });
 
 export type WebChatLandingScreenProps = {
   title: string;
   /** What sits under the greeting, in the composer's column (the last seven days). */
   ambient?: ReactNode;
+  /** Quiet corner card shown when the stage has collision-free space. */
+  cornerAccessory?: ReactNode;
   contextSwitch?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
@@ -68,6 +128,8 @@ export type WebChatLandingScreenProps = {
   dropActive?: boolean;
   dropKind?: ConversationDropKind;
   dropHandlers?: DropZone['handlers'];
+  /** The same drop surface for pointer drags (pinned sidebar rows). */
+  dropRef?: Ref<HTMLDivElement>;
   /** Scope root for keyboard navigation — wraps the title, context switch and composer
    *  so arrow/Esc nav covers the config controls but not the surrounding page chrome. */
   navRootRef?: Ref<HTMLDivElement>;
@@ -76,6 +138,7 @@ export type WebChatLandingScreenProps = {
 export function WebChatLandingScreen({
   title,
   ambient,
+  cornerAccessory,
   contextSwitch,
   composer,
   noMachineHint,
@@ -85,9 +148,11 @@ export function WebChatLandingScreen({
   dropActive = false,
   dropKind = 'session-mention',
   dropHandlers,
+  dropRef,
 }: WebChatLandingScreenProps) {
   const isElectron = isElectronRenderer();
   const isElectronFullscreen = useElectronFullscreen();
+  const wideComposer = useAtomValue(conversationWideModeAtom);
   // The stage and its group, for what in the group fits itself to the window (`landing-stage.ts`).
   const [stageElement, setStageElement] = useState<HTMLElement | null>(null);
   const [groupElement, setGroupElement] = useState<HTMLElement | null>(null);
@@ -96,30 +161,37 @@ export function WebChatLandingScreen({
     [stageElement, groupElement]
   );
 
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const cornerPlacement = useLandingCornerSlotPlacement(screenRef);
+  const screenStyle = stylex.props(stage.screen, isElectron && stage.selectNone);
+  const screenClassName = screenStyle.className;
+  const sidebarToggleProps = stylex.props(
+    stage.sidebarToggle,
+    isMacOSElectronRenderer() && !isElectronFullscreen
+      ? stage.sidebarToggleMac
+      : stage.sidebarTogglePlain
+  );
+  const cornerSlotProps = stylex.props(stage.cornerSlot, wideComposer && stage.cornerSlotHidden);
+
   return (
     <div
-      className={cn(
-        'relative flex h-full w-full flex-1 flex-col overflow-hidden',
-        'bg-background text-foreground',
-        isElectron &&
-          'select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text'
-      )}
+      ref={(node) => {
+        screenRef.current = node;
+        if (typeof dropRef === 'function') dropRef(node);
+        else if (dropRef) dropRef.current = node;
+      }}
+      className={screenClassName}
+      style={screenStyle.style}
       {...dropHandlers}
     >
       <WindowDragStrip />
       <ConversationDropOverlay active={dropActive} kind={dropKind} />
       {leftSidebarExpandSlot != null ? (
         <div
-          className={cn(
-            'absolute top-3 z-20',
-            WINDOW_DRAG_EXEMPT_CLASS,
-            // macOS Electron: `top-px` plus the shell card's 8px inset centers the h-7
-            // button at 23px, on the traffic-light centerline (`trafficLightPosition.y`
-            // 16 + 7px radius in apps/electron/src/main/window.ts); `left-[88px]` plus
-            // the card's 8px margin (the sidebar is hidden whenever this shows) leaves
-            // a 20px buffer after the light cluster (which ends at x=76).
-            isMacOSElectronRenderer() && !isElectronFullscreen ? 'top-px left-[88px]' : 'left-3'
-          )}
+          {...sidebarToggleProps}
+          className={[sidebarToggleProps.className, WINDOW_DRAG_EXEMPT_CLASS]
+            .filter(Boolean)
+            .join(' ')}
         >
           {leftSidebarExpandSlot}
         </div>
@@ -129,7 +201,7 @@ export function WebChatLandingScreen({
       <FocusScope
         id={WORKSPACE_FOCUS_SCOPES.chatLanding}
         ref={navRootRef}
-        className="relative flex min-h-0 flex-1 flex-col"
+        {...stylex.props(stage.scope)}
         onFocus={(event) => {
           if (event.target === event.currentTarget) {
             focusFirstChatLandingOption(event.currentTarget);
@@ -153,18 +225,36 @@ export function WebChatLandingScreen({
           <div aria-hidden="true" {...stylex.props(stage.below)} />
         </div>
 
-        {/* Docked composer. Reuse the session composer's shell class verbatim so the
-            landing inherits its exact bottom docking + iPad `--native-keyboard-height`
-            lift and can never drift from the session composer. Hints sit above the
-            composer so its bottom edge stays pinned to the shell when a hint toggles. */}
+        {/* The workspace root owns the native keyboard lift; the composer shell
+            supplies only safe-area spacing. Hints stay above the composer. */}
         <div className={getSessionChatInputAreaShellClassName()}>
-          <ConversationColumn className="@container">
-            {noMachineHint != null ? <div className="pb-2">{noMachineHint}</div> : null}
-            {agentConfigHint != null ? <div className="pb-2">{agentConfigHint}</div> : null}
+          <ConversationColumn className={stylex.props(stage.composerColumn).className}>
+            {noMachineHint != null ? (
+              <div {...stylex.props(stage.hint)}>{noMachineHint}</div>
+            ) : null}
+            {agentConfigHint != null ? (
+              <div {...stylex.props(stage.hint)}>{agentConfigHint}</div>
+            ) : null}
             {composer}
           </ConversationColumn>
         </div>
       </FocusScope>
+      {cornerAccessory != null ? (
+        <div
+          data-testid="chat-landing-corner-slot"
+          className={[cornerSlotProps.className, WINDOW_DRAG_EXEMPT_CLASS]
+            .filter(Boolean)
+            .join(' ')}
+          style={{
+            ...cornerSlotProps.style,
+            ...(cornerPlacement.mode === 'hidden'
+              ? { visibility: 'hidden' }
+              : { bottom: `${cornerPlacement.bottom}px` }),
+          }}
+        >
+          {cornerAccessory}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { SessionHistory } from '@lody/shared';
 import {
+  loadedStart,
   collectHydratedRange,
   acquireConversationDerivation,
   findLastIndex,
@@ -68,21 +69,52 @@ export function useTurnRange(
     let range: ReturnType<ConversationView['acquireRange']> | undefined;
     let disposed = false;
     let loadingOlder = false;
+    let structureWhileLoadingOlder = false;
+    let triggeredCursorPrepend = false;
     const loadOlder = async () => {
-      if (loadingOlder) return;
+      if (loadingOlder) {
+        structureWhileLoadingOlder = true;
+        return;
+      }
       loadingOlder = true;
+      let cursorRetries = 0;
       try {
         for (;;) {
-          if (disposed || !shouldLoadOlder(view, loadOlderAtStart, loadOlderAtPosition ?? from))
-            break;
+          structureWhileLoadingOlder = false;
+          const anchor = Math.max(0, Math.min(loadOlderAtPosition ?? from, view.turnCount));
+          if (disposed || !shouldLoadOlder(view, loadOlderAtStart, anchor)) break;
+          const hasSentinelHole =
+            isUnloadedTurnId(view.index(anchor)?.id ?? '') ||
+            isUnloadedTurnId(view.index(anchor - 1)?.id ?? '');
+          if (!hasSentinelHole && triggeredCursorPrepend) break;
           const before = view.structureVersion;
+          const beforeFirstId = view.index(0)?.id;
           const loaded = await view.loadOlder?.();
-          if (!loaded && view.structureVersion === before) break;
+          if (!hasSentinelHole) {
+            if (loaded && view.index(0)?.id !== beforeFirstId) {
+              triggeredCursorPrepend = true;
+              break;
+            }
+            if (!view.hasMoreOlder) break;
+            if (
+              (structureWhileLoadingOlder || view.structureVersion !== before || !loaded) &&
+              cursorRetries < 8
+            ) {
+              cursorRetries += 1;
+              continue;
+            }
+            break;
+          }
+          if (!loaded && view.structureVersion === before && !structureWhileLoadingOlder) break;
         }
       } catch (error) {
         console.error('Failed to load older conversation history', error);
       } finally {
         loadingOlder = false;
+      }
+      if (!disposed && structureWhileLoadingOlder && !triggeredCursorPrepend && view.hasMoreOlder) {
+        structureWhileLoadingOlder = false;
+        void loadOlder();
       }
     };
     const acquire = () => {
@@ -213,7 +245,7 @@ function indexRowsStore(view: ConversationView, includeSummary: boolean): IndexR
   let unsubscribe: (() => void) | undefined;
   const rebuild = () => {
     const next: TurnIndexRow[] = [];
-    for (let i = 0; i < view.turnCount; i += 1) {
+    for (let i = loadedStart(view); i < view.turnCount; i += 1) {
       const row = view.index(i);
       if (!row || isUnloadedTurnId(row.id)) continue;
       const position = positions.get(row.id);
@@ -284,22 +316,33 @@ function indexRowsStore(view: ConversationView, includeSummary: boolean): IndexR
  */
 export function useConversationIndexRows(
   view: ConversationView | null | undefined,
-  options: { includeSummary?: boolean } = {}
+  options: { includeSummary?: boolean; enabled?: boolean } = {}
 ): readonly TurnIndexRow[] {
   const includeSummary = options.includeSummary !== false;
+  const enabled = options.enabled !== false;
   const store = useMemo(
     () => (view ? indexRowsStore(view, includeSummary) : undefined),
     [view, includeSummary]
   );
+  const retained = useRef<{ store: IndexRowsStore; rows: readonly TurnIndexRow[] } | null>(null);
   const subscribe = useCallback(
-    (listener: () => void) => (store ? subscribeOnFrame(store.subscribe, listener) : () => {}),
-    [store]
+    (listener: () => void) =>
+      store && enabled ? subscribeOnFrame(store.subscribe, listener) : () => {},
+    [store, enabled]
   );
-  const read = useCallback(() => store?.read() ?? EMPTY_ROWS, [store]);
+  const read = useCallback(() => {
+    if (retained.current?.store !== store) retained.current = null;
+    if (!store) return EMPTY_ROWS;
+    if (!enabled) return retained.current?.store === store ? retained.current.rows : EMPTY_ROWS;
+    const rows = store.read();
+    retained.current = { store, rows };
+    return rows;
+  }, [store, enabled]);
   useEffect(() => {
+    if (!enabled) return;
     const directory = view?.acquireDirectory?.();
     return () => directory?.release();
-  }, [view]);
+  }, [view, enabled]);
   return useSyncExternalStore(subscribe, read, read);
 }
 
@@ -355,28 +398,34 @@ export function useConversationTail(
  */
 export function useConversationDerivation<F>(
   view: ConversationView | null | undefined,
-  derive: DeriveTurnFact<F>
+  derive: DeriveTurnFact<F>,
+  enabled = true
 ): { facts: ReadonlyMap<string, F>; complete: boolean; version: number } {
-  const [derivation, setDerivation] = useState<ConversationDerivation<F> | null>(null);
+  const [retained, setRetained] = useState<{
+    view: ConversationView;
+    table: ConversationDerivation<F>;
+  } | null>(null);
+  const derivation = retained && retained.view === view ? retained.table : null;
   useEffect(() => {
-    if (!view) {
-      setDerivation(null);
-      return undefined;
+    if (!view || !enabled) {
+      setRetained((previous) => (previous?.view === view ? previous : null));
+      return;
     }
     const lease = acquireConversationDerivation(view, derive);
     const next = lease.table;
-    setDerivation(next);
+    setRetained((previous) =>
+      previous?.view === view && previous.table === next ? previous : { view, table: next }
+    );
     return () => {
       lease.release();
-      setDerivation((current) => (current === next ? null : current));
     };
-  }, [view, derive]);
+  }, [view, derive, enabled]);
   const subscribe = useCallback(
     (onChange: () => void) =>
-      derivation
+      derivation && enabled
         ? subscribeOnFrame((listener) => derivation.subscribe(listener), onChange)
         : () => {},
-    [derivation]
+    [derivation, enabled]
   );
   const read = useCallback(() => derivation?.version ?? -1, [derivation]);
   const version = useSyncExternalStore(subscribe, read, read);

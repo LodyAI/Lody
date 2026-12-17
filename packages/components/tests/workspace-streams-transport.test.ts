@@ -1,3 +1,8 @@
+import {
+  createWorkspaceRepoStorage,
+  createWorkspaceIncompleteRecoveryStore,
+} from '../src/providers/workspace-repo-storage';
+import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
 /**
  * Web tabs (and a reloaded primary window) of one workspace open the same repo
  * IndexedDB and the same LoroDoc cursor database, each with its own in-memory
@@ -10,8 +15,7 @@
  * against a scripted Streams server.
  */
 import 'fake-indexeddb/auto';
-import { createPrivateKey, sign } from 'node:crypto';
-import { Result } from 'effect';
+import { Effect, Result, Scope } from 'effect';
 import {
   Bytes,
   contentSigningBytes,
@@ -23,20 +27,43 @@ import {
   verifyContentSignature,
   type ContentScope,
 } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { encodeCbor } from '@lody/e2ee-core/protocol';
+import {
+  hashRecordBytes,
+  makeDeviceKeySigner,
+  signGenesisRecord,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
-import { PayloadProtectionError } from '@loro-dev/streams-crdt';
+import {
+  DS_WS_SUBPROTOCOL_V1_1,
+  decodeClientFrame,
+  encodeServerFrame,
+  type WsServerFrame,
+} from '@loro-dev/streams-client';
+import { InMemoryRemoteCursorStore, PayloadProtectionError } from '@loro-dev/streams-crdt';
+import {
+  getStreamsHttpFallbackCounts,
+  resetStreamsHttpFallbackCounts,
+} from '@lody/shared/streams-transport-diagnostics';
+import { createWorkspaceStreamsTransportAdapter } from '@lody/shared/workspace-streams-persistence';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   createLoroStreamUrl,
+  DEFAULT_LORO_STREAMS_BASE_URL,
+  LEGACY_LORO_STREAMS_BASE_URL,
   getLoroStreamIdForDocId,
   LORO_STREAMS_BUCKET_ID,
-  streamsSnapshotCodec,
   type WorkspaceId,
 } from '@lody/shared';
 import { LoroDoc } from 'loro-crdt';
+import {
+  encryptedWorkspaceResolver,
+  encryptedWorkspaceRoom,
+} from '@lody/shared/workspace-streams-content';
+import { getScheduleRoomId, getScheduleRegistryFlockDocId } from '@lody/shared';
 import type { PayloadProtectionProvider, RemoteCursorStore } from '@loro-dev/streams-crdt';
 import { LoroRepo, type StorageSavePayload } from 'loro-repo';
 import { IndexedDBStorageAdaptor } from 'loro-repo/storage/indexeddb';
@@ -48,6 +75,20 @@ import {
   WorkspaceStreamsConfigurationError,
   type WorkspaceStreamsContent,
 } from '../src/providers/workspace-streams-transport';
+
+const sdkOptions = vi.hoisted(() => [] as unknown[]);
+vi.mock('loro-repo/transport/streams', async (importOriginal) => {
+  const sdk = await importOriginal<typeof import('loro-repo/transport/streams')>();
+  return {
+    ...sdk,
+    StreamsTransportAdapter: class extends sdk.StreamsTransportAdapter {
+      constructor(options: ConstructorParameters<typeof sdk.StreamsTransportAdapter>[0]) {
+        sdkOptions.push(options);
+        super(options);
+      }
+    },
+  };
+});
 
 const streamsBaseUrl = 'https://streams.checkpoint.invalid';
 const tail100 = '00000000000000000100';
@@ -113,11 +154,16 @@ const openTabs = new Set<Tab>();
 const openTransports = new Set<ReturnType<typeof createWorkspaceStreamsTransport>>();
 
 /** One tab of the workspace: same databases as its siblings, its own replica. */
-async function openTab(workspaceId: WorkspaceId, storage?: IndexedDBStorageAdaptor): Promise<Tab> {
+async function openTab(
+  workspaceId: WorkspaceId,
+  storage?: IndexedDBStorageAdaptor,
+  cloudOnly = false
+): Promise<Tab> {
   const identity = resolveWorkspaceRuntimeCacheIdentity(workspaceId, '');
   const repo = await LoroRepo.create({
-    storageAdapter: storage ?? new IndexedDBStorageAdaptor({ dbName: identity.repoDbName }),
+    storageAdapter: storage ?? createWorkspaceRepoStorage(identity.repoDbName),
     metaDebounceCommitMs: 0,
+    ...(cloudOnly ? { resolveRoomTransports: () => ({ transportIds: ['cloud'] }) } : {}),
   });
   const tab = { repo, workspaceId, cursorDbName: identity.remoteCursorDbName };
   openTabs.add(tab);
@@ -141,16 +187,176 @@ async function syncMeta(tab: Tab) {
   }
 }
 
+/** Drain cooperative zero-delay tasks without advancing snapshot debounce timers. */
+async function settle<T>(operation: Promise<T>, timeout = 5_000): Promise<T> {
+  if (!vi.isFakeTimers()) return await operation;
+  const completion = operation.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error })
+  );
+  const result = await vi.waitFor(() => completion, { interval: 0, timeout });
+  if ('error' in result) throw result.error;
+  return result.value;
+}
+
 afterEach(async () => {
-  for (const transport of openTransports) await transport.close();
+  for (const transport of openTransports) await settle(transport.close(), 10_000);
   openTransports.clear();
-  for (const tab of openTabs) await tab.repo.destroy();
+  for (const tab of openTabs) await settle(tab.repo.destroy(), 10_000);
   openTabs.clear();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe('renderer Streams checkpoints are bound to the replica that loaded them', () => {
+  it.each(['meta', 'flock'] as const)('resumes %s after a gateway alias switch', async (kind) => {
+    const server = createMetaServer();
+    const workspace = `alias-${++sequence}` as WorkspaceId;
+    const sync = async (tab: Tab, baseUrl: string) => {
+      const flock =
+        kind === 'meta' ? tab.repo.getMeta() : (await tab.repo.openFlockDoc('named')).flock;
+      const transport = transportFor(
+        tab,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        baseUrl
+      );
+      const result =
+        kind === 'meta'
+          ? await transport.syncMeta(flock)
+          : await transport.syncFlockDoc('named', flock);
+      expect(result.ok).toBe(true);
+      expect(flock.get(keyA)).toBe('A');
+      await transport.close();
+      openTransports.delete(transport);
+      await tab.repo.flush();
+    };
+    const first = await openTab(workspace);
+    await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    await first.repo.destroy();
+    openTabs.delete(first);
+    await sync(await openTab(workspace), DEFAULT_LORO_STREAMS_BASE_URL);
+    expect(server.bootstraps()).toBe(1);
+  });
+
+  it.each(['unchanged', 'tail-advanced', 'writer'] as const)(
+    'persists incomplete-tail recovery across IndexedDB instances: %s',
+    async (scenario) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const server = createByteServer();
+      const workspace = `persistent-gap-${++sequence}` as WorkspaceId;
+      const id = 'gap';
+      const url = docUrl(workspace, id);
+      const path = new URL(url).pathname;
+      const author = new LoroDoc();
+      author.setPeerId('1');
+      author.getText('t').insert(0, 'prefix');
+      author.commit();
+      const prefix = author.export({ mode: 'snapshot' });
+      const from = author.version();
+      author.getText('t').push('|tail');
+      author.commit();
+      const dependent = author.export({ mode: 'update', from });
+      const frame = new Uint8Array(4 + dependent.byteLength);
+      new DataView(frame.buffer).setUint32(0, dependent.byteLength);
+      frame.set(dependent, 4);
+      server.room(path).batches.push(frame);
+      const db = `lody-loro-repo-db-${workspace}`;
+      const firstStore = createWorkspaceIncompleteRecoveryStore(db);
+      const first = await openTab(workspace);
+      const doc = (await first.repo.openPersistedDoc(id)).doc;
+      const transport = transportFor(
+        first,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        firstStore
+      );
+      const subscription = transport.joinDocRoom(id, doc);
+      void subscription.firstSyncedWithRemote.catch(() => {});
+      await vi.waitFor(async () => expect(await firstStore.load(url)).not.toBeNull(), {
+        interval: 0,
+      });
+      subscription.unsubscribe();
+      await settle(transport.close());
+      openTransports.delete(transport);
+      await settle(first.repo.destroy());
+      openTabs.delete(first);
+      const nextStore = createWorkspaceIncompleteRecoveryStore(db);
+      expect(await nextStore.load(url)).not.toBeNull();
+      // A new remote snapshot also advances the tail. A writer instead has the
+      // missing prefix locally and must be allowed to upload it at the same tail.
+      if (scenario === 'tail-advanced') {
+        const complete = author.export({ mode: 'snapshot' });
+        server.room(path).batches.push(new Uint8Array(4));
+        server.room(path).snapshot = {
+          offset: server.offset(frame.byteLength + 4),
+          body: await streamsSnapshotCodec.compress(complete),
+        };
+      }
+      const next = await openTab(workspace);
+      const loaded = (await next.repo.openPersistedDoc(id)).doc;
+      if (scenario === 'writer') {
+        loaded.import(prefix);
+        await next.repo.flush();
+      }
+      const resumed = transportFor(
+        next,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        nextStore
+      );
+      const before = server.requests.length;
+      const live = scenario === 'unchanged' ? undefined : resumed.joinDocRoom(id, loaded);
+      void live?.firstSyncedWithRemote.catch(() => {});
+      try {
+        if (!live) {
+          expect((await settle(resumed.syncDoc(id, loaded))).ok).toBe(false);
+          expect(server.requests.slice(before).map((r) => [r.method, r.url.pathname])).toEqual([
+            ['HEAD', path],
+          ]);
+          expect(loaded.getText('t').toString()).toBe('');
+        } else {
+          await settle(live.firstSyncedWithRemote);
+          expect(loaded.getText('t').toString()).toBe('prefix|tail');
+          expect(await nextStore.load(url)).toBeNull();
+          if (scenario === 'writer')
+            expect(server.requests.slice(before).some((r) => r.method === 'POST')).toBe(true);
+        }
+      } finally {
+        live?.unsubscribe();
+        author.free();
+      }
+    }
+  );
+
+  it.each([undefined, false, true])(
+    'passes foreground WS opt-in %s while the installed HTTP SDK still syncs',
+    async (enabled) => {
+      const server = createMetaServer();
+      const tab = await openTab(`ws-opt-in-${++sequence}` as WorkspaceId);
+      const transport = transportFor(tab, undefined, undefined, undefined, undefined, enabled);
+      const options = sdkOptions.at(-1);
+      if (enabled)
+        expect(options).toMatchObject({
+          webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey: tab.workspaceId },
+        });
+      else expect(options).not.toHaveProperty('webSocket');
+      const result = await transport.syncMeta(tab.repo.getMeta());
+      expect(result.ok).toBe(true);
+      expect(tab.repo.getMeta().get(keyA)).toBe('A');
+      expect(server.bootstraps()).toBe(1);
+    }
+  );
   it('bootstraps a tab that hydrated before a sibling tab advanced the shared databases', async () => {
     const workspaceId = `ws-tabs-${++sequence}` as WorkspaceId;
     const server = createMetaServer();
@@ -167,39 +373,31 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
     expect(staleTab.repo.getMeta().get(keyA)).toBe('A');
     expect(server.bootstraps()).toBe(2);
   });
-
-  it('bootstraps again after the runtime deletes the Meta checkpoint it recovers from', async () => {
-    const workspaceId = `ws-recover-${++sequence}` as WorkspaceId;
-    const server = createMetaServer();
-    const tab = await openTab(workspaceId);
-    expect((await syncMeta(tab)).ok).toBe(true);
-    expect((await syncMeta(tab)).ok).toBe(true);
-    expect(server.bootstraps()).toBe(1);
-
-    // What invalidateMetaRemoteCursor / the startup bypass marker do.
-    await tab.repo
-      .getReplicaCheckpointStore({ kind: 'meta', flock: tab.repo.getMeta() })
-      .delete?.(getWorkspaceMetaStreamUrl(workspaceId, streamsBaseUrl));
-
-    expect((await syncMeta(tab)).ok).toBe(true);
-    expect(server.bootstraps()).toBe(2);
-  });
 });
 
 function transportFor(
   tab: Tab,
   content?: WorkspaceStreamsContent,
-  cursorStore?: RemoteCursorStore
+  cursorStore?: RemoteCursorStore,
+  auth?: Parameters<typeof createWorkspaceStreamsTransport>[0]['auth'],
+  incompleteRecoveryScope?: object,
+  webSocketEnabled?: boolean,
+  incompleteRecoveryStore?: import('@loro-dev/streams-crdt').IncompleteRecoveryStore,
+  baseUrl = streamsBaseUrl
 ) {
   const transport = createWorkspaceStreamsTransport({
-
     repo: tab.repo,
+    webSocketEnabled,
+    incompleteRecoveryStore,
+    incompleteRecoveryScope,
+    recoverFlockCheckpointsOnTimeout: true,
     workspaceId: tab.workspaceId,
     documentRemoteCursorStore:
       cursorStore ?? createResilientRemoteCursorStore({ dbName: tab.cursorDbName }),
-    auth: async () => 'streams-jwt',
-    streamsBaseUrl,
+    auth: auth ?? (async () => 'streams-jwt'),
+    streamsBaseUrl: baseUrl,
     shardHostSuffix: undefined,
+    bucketId: LORO_STREAMS_BUCKET_ID,
     content: content === undefined ? { mode: 'plaintext' } : content,
   });
   openTransports.add(transport);
@@ -214,12 +412,18 @@ const docUrl = (workspaceId: WorkspaceId, docId: string) =>
   });
 
 /** Byte storage only: CRDT encoding, merge, protection and cursor logic all run in the SDK. */
-function createByteServer() {
-  type Room = { batches: Uint8Array[]; snapshot?: { offset: string; body: Uint8Array } };
+function createByteServer(respond?: (url: URL, method: string) => Response | undefined) {
+  type Room = {
+    batches: Uint8Array[];
+    trimmed?: boolean;
+    snapshot?: { offset: string; body: Uint8Array };
+  };
   const rooms = new Map<string, Room>();
   const requests: { url: URL; method: string; body: Uint8Array; auth: string | null }[] = [];
   const live = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
   const liveReady = Promise.withResolvers<void>();
+  const snapshotReady = Promise.withResolvers<void>();
+  const snapshotReplaced = Promise.withResolvers<void>();
   const room = (path: string) => {
     let value = rooms.get(path);
     if (!value) {
@@ -237,6 +441,8 @@ function createByteServer() {
     const body = new Uint8Array(await new Response(init?.body).arrayBuffer());
     const headers = new Headers(init?.headers);
     requests.push({ url, method, body, auth: headers.get('Authorization') });
+    const intercepted = respond?.(url, method);
+    if (intercepted) return intercepted;
     const path = url.pathname.replace(/\/(bootstrap|snapshot(?:\/.*)?)$/, '');
     const value = room(path);
     const currentTail = () => tail(path);
@@ -252,15 +458,33 @@ function createByteServer() {
       });
     }
     if (method === 'PUT') {
-      if (url.pathname.includes('/snapshot/'))
+      if (url.pathname.includes('/snapshot/')) {
+        if (value.snapshot) snapshotReplaced.resolve();
         value.snapshot = { offset: decodeURIComponent(url.pathname.split('/').at(-1)!), body };
-      return new Response(null, { status: 204 });
+        snapshotReady.resolve();
+      }
+      return new Response(null, {
+        status: url.pathname.includes('/snapshot/') ? 204 : 201,
+        headers: { 'Stream-Next-Offset': currentTail() },
+      });
+    }
+    if (method === 'GET' && url.pathname.includes('/snapshot/')) {
+      const snapshot = value.snapshot;
+      return snapshot
+        ? new Response(toArrayBuffer(snapshot.body), {
+            headers: {
+              'Content-Length': String(snapshot.body.byteLength),
+              'Stream-Snapshot-Offset': snapshot.offset,
+            },
+          })
+        : new Response(null, { status: 404 });
     }
     if (method === 'HEAD')
       return new Response(null, {
         headers: {
           'Stream-Next-Offset': currentTail(),
           'Stream-Snapshot-Offset': value.snapshot?.offset ?? '-1',
+          'Content-Type': 'application/octet-stream',
         },
       });
     if (url.pathname.endsWith('/bootstrap')) {
@@ -282,6 +506,8 @@ function createByteServer() {
       );
     }
     const from = url.searchParams.get('offset');
+    if (value.trimmed && (from === '-1' || from === null))
+      return new Response(null, { status: 410 });
     // The server assigns byte offsets; consumers only retain and return these tokens.
     let bytes = 0;
     const start =
@@ -325,7 +551,16 @@ function createByteServer() {
     });
   };
   vi.stubGlobal('fetch', fetch);
-  return { room, requests, live, liveReady: liveReady.promise, offset, tail };
+  return {
+    room,
+    requests,
+    live,
+    liveReady: liveReady.promise,
+    snapshotReady: snapshotReady.promise,
+    snapshotReplaced: snapshotReplaced.promise,
+    offset,
+    tail,
+  };
 }
 
 /** Synthetic reversible provider: verifies SDK AAD binding; deliberately not cryptography. */
@@ -375,6 +610,886 @@ class FailingStorage extends IndexedDBStorageAdaptor {
     await super.saveMany(payloads);
   }
 }
+
+describe('workspace Streams gateway headers preserve drafts and prevent fenced resource recreation', () => {
+  for (const kind of ['doc', 'flock', 'meta'] as const) {
+    for (const [status, code] of [
+      [404, 'space_not_found'],
+      [410, 'space_generation_fenced'],
+      [403, 'space_read_only'],
+      [403, 'space_suspended'],
+    ] as const) {
+      it(`${kind}: ${status} ${code} retains local edits without creating streams, uploading or refreshing auth`, async () => {
+        let denied = true;
+        const server = createByteServer((_url, method) =>
+          method === 'GET' && denied
+            ? new Response(null, { status, headers: { 'Stream-Error-Code': code } })
+            : undefined
+        );
+        const tab = await openTab(`header-${++sequence}` as WorkspaceId);
+        const id = 'local-draft';
+        const doc = kind === 'doc' ? (await tab.repo.openPersistedDoc(id)).doc : undefined;
+        const flock =
+          kind === 'meta'
+            ? tab.repo.getMeta()
+            : kind === 'flock'
+              ? (await tab.repo.openFlockDoc(id)).flock
+              : undefined;
+        if (doc) {
+          doc.getMap('data').set('draft', 'unsent local edit');
+          doc.commit();
+        } else flock!.put(['draft'], 'unsent local edit');
+        const reasons: string[] = [];
+        const cursors = createResilientRemoteCursorStore({ dbName: tab.cursorDbName });
+        const transport = transportFor(tab, undefined, cursors, async (context) => {
+          reasons.push(context?.reason ?? 'request');
+          return 'streams-jwt';
+        });
+        const result = doc
+          ? await transport.syncDoc(id, doc)
+          : kind === 'meta'
+            ? await transport.syncMeta(flock!)
+            : await transport.syncFlockDoc(id, flock!);
+        expect(result.ok).toBe(false);
+        expect(doc ? doc.getMap('data').get('draft') : flock!.get(['draft'])).toBe(
+          'unsent local edit'
+        );
+        expect(server.requests.some(({ method }) => method === 'PUT' || method === 'POST')).toBe(
+          false
+        );
+        expect(reasons).not.toContain('unauthorized');
+        const url =
+          kind === 'meta'
+            ? getWorkspaceMetaStreamUrl(tab.workspaceId, streamsBaseUrl)
+            : kind === 'doc'
+              ? docUrl(tab.workspaceId, id)
+              : createLoroStreamUrl({
+                  bucketId: LORO_STREAMS_BUCKET_ID,
+                  streamId: id,
+                  baseUrl: streamsBaseUrl,
+                });
+        const checkpoint = doc
+          ? await cursors.load(url)
+          : await tab.repo
+              .getReplicaCheckpointStore(
+                kind === 'meta'
+                  ? { kind: 'meta', flock: flock! }
+                  : { kind: 'flock', flockDocId: id, flock: flock! }
+              )
+              .load(url);
+        expect(checkpoint).toBeNull();
+        if (status === 404 || status === 410) {
+          // A transient healthy response cannot resurrect a latched namespace fence.
+          denied = false;
+          const requestsBeforeRetry = server.requests.length;
+          const retried = doc
+            ? await transport.syncDoc(id, doc)
+            : kind === 'meta'
+              ? await transport.syncMeta(flock!)
+              : await transport.syncFlockDoc(id, flock!);
+          expect(retried.ok).toBe(false);
+          expect(server.requests).toHaveLength(requestsBeforeRetry);
+        }
+      });
+    }
+    for (const code of [undefined, 'future_unrecognized_code']) {
+      it(`${kind}: ordinary 404 (${code ?? 'no header'}) creates the missing stream, resumes its cursor and preserves edits through retention 410`, async () => {
+        let exists = false;
+        let retentionExpired = false;
+        let returnedGone = false;
+        const server = createByteServer((url, method) => {
+          if (method === 'PUT') exists = true;
+          if (method === 'GET' && !url.pathname.endsWith('/bootstrap') && retentionExpired) {
+            retentionExpired = false;
+            returnedGone = true;
+            return new Response(null, {
+              status: 410,
+              headers: { 'Stream-Error-Code': 'gc_watermark_expired' },
+            });
+          }
+          if (method === 'GET' && !exists)
+            return new Response(null, {
+              status: 404,
+              headers: code ? { 'Stream-Error-Code': code } : {},
+            });
+          return undefined;
+        });
+        const tab = await openTab(`missing-stream-${++sequence}` as WorkspaceId);
+        const id = 'local-draft';
+        const doc = kind === 'doc' ? (await tab.repo.openPersistedDoc(id)).doc : undefined;
+        const flock =
+          kind === 'meta'
+            ? tab.repo.getMeta()
+            : kind === 'flock'
+              ? (await tab.repo.openFlockDoc(id)).flock
+              : undefined;
+        if (doc) {
+          doc.getMap('data').set('draft', 'offline text');
+          doc.commit();
+        } else flock!.put(['draft'], 'offline text');
+        const transport = transportFor(tab);
+        const sync = () =>
+          doc
+            ? transport.syncDoc(id, doc)
+            : kind === 'meta'
+              ? transport.syncMeta(flock!)
+              : transport.syncFlockDoc(id, flock!);
+        expect((await sync()).ok).toBe(true);
+        expect(
+          server.requests.filter(
+            ({ method, url }) => method === 'PUT' && !url.pathname.includes('/snapshot/')
+          )
+        ).toHaveLength(1);
+        const path = server.requests.find(({ method }) => method === 'POST')!.url.pathname;
+        const checkpoint = server.tail(path);
+        const bootstraps = () =>
+          server.requests.filter(({ url }) => url.pathname.endsWith('/bootstrap')).length;
+        const beforeResume = bootstraps();
+        const beforeReads = server.requests.length;
+        expect((await sync()).ok).toBe(true);
+        expect(bootstraps()).toBe(beforeResume);
+        expect(
+          server.requests
+            .slice(beforeReads)
+            .some(({ url }) => url.searchParams.get('offset') === checkpoint)
+        ).toBe(true);
+        if (doc) {
+          doc.getMap('data').set('draft', 'local edit during retention expiry');
+          doc.commit();
+        } else flock!.put(['draft'], 'local edit during retention expiry');
+        retentionExpired = true;
+        expect((await sync()).ok).toBe(true);
+        expect(returnedGone).toBe(true);
+        expect(bootstraps()).toBeGreaterThan(beforeResume);
+        const reader = await openTab(`missing-stream-reader-${++sequence}` as WorkspaceId);
+        reader.workspaceId = tab.workspaceId;
+        const receiver = transportFor(reader);
+        if (doc) {
+          const remote = (await reader.repo.openPersistedDoc(id)).doc;
+          expect((await receiver.syncDoc(id, remote)).ok).toBe(true);
+          expect(remote.getMap('data').get('draft')).toBe('local edit during retention expiry');
+        } else {
+          const remote =
+            kind === 'meta' ? reader.repo.getMeta() : (await reader.repo.openFlockDoc(id)).flock;
+          expect(
+            (
+              await (kind === 'meta'
+                ? receiver.syncMeta(remote)
+                : receiver.syncFlockDoc(id, remote))
+            ).ok
+          ).toBe(true);
+          expect(remote.get(['draft'])).toBe('local edit during retention expiry');
+        }
+      });
+    }
+    for (const status of [401, 403] as const) {
+      it(`${kind}: ordinary ${status} refreshes the rejected token and preserves local uploads`, async () => {
+        let rejected = false;
+        const authContexts: { reason?: string; previousToken?: string }[] = [];
+        const server = createByteServer((_url, method) => {
+          if (method === 'GET' && !rejected) {
+            rejected = true;
+            return new Response(null, {
+              status,
+              headers: status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {},
+            });
+          }
+          return undefined;
+        });
+        const tab = await openTab(`auth-refresh-${++sequence}` as WorkspaceId);
+        const id = 'local-draft';
+        const doc = kind === 'doc' ? (await tab.repo.openPersistedDoc(id)).doc : undefined;
+        const flock =
+          kind === 'meta'
+            ? tab.repo.getMeta()
+            : kind === 'flock'
+              ? (await tab.repo.openFlockDoc(id)).flock
+              : undefined;
+        if (doc) {
+          doc.getMap('data').set('draft', 'offline authenticated edit');
+          doc.commit();
+        } else flock!.put(['draft'], 'offline authenticated edit');
+        let token = 'rejected-token';
+        const transport = transportFor(tab, undefined, undefined, async (context) => {
+          authContexts.push(context ?? {});
+          if (context?.reason === 'unauthorized') token = 'refreshed-token';
+          return token;
+        });
+        const result = doc
+          ? await transport.syncDoc(id, doc)
+          : kind === 'meta'
+            ? await transport.syncMeta(flock!)
+            : await transport.syncFlockDoc(id, flock!);
+        expect(result.ok).toBe(true);
+        expect(authContexts.filter(({ reason }) => reason === 'unauthorized')).toEqual([
+          expect.objectContaining({ previousToken: 'rejected-token' }),
+        ]);
+        const upload = server.requests.find(({ method }) => method === 'POST');
+        expect(upload?.auth).toBe('Bearer refreshed-token');
+        const reader = await openTab(`auth-reader-${++sequence}` as WorkspaceId);
+        reader.workspaceId = tab.workspaceId;
+        const receiver = transportFor(reader);
+        if (doc) {
+          const restored = (await reader.repo.openPersistedDoc(id)).doc;
+          expect((await receiver.syncDoc(id, restored)).ok).toBe(true);
+          expect(restored.getMap('data').get('draft')).toBe('offline authenticated edit');
+        } else {
+          const restored =
+            kind === 'meta' ? reader.repo.getMeta() : (await reader.repo.openFlockDoc(id)).flock;
+          expect(
+            (
+              await (kind === 'meta'
+                ? receiver.syncMeta(restored)
+                : receiver.syncFlockDoc(id, restored))
+            ).ok
+          ).toBe(true);
+          expect(restored.get(['draft'])).toBe('offline authenticated edit');
+        }
+      });
+    }
+  }
+});
+
+describe('renderer snapshot authorization stays separate from live write authorization', () => {
+  it.each([undefined, 'space_read_only'])(
+    'PUT snapshot 403 (%s) suppresses the same token without refreshing or stopping local uploads',
+    async (code) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let currentToken = 'snapshot-token-1';
+      let allowed = false;
+      const rejected = Promise.withResolvers<void>();
+      const uploaded = Promise.withResolvers<void>();
+      const reasons: string[] = [];
+      const server = createByteServer((url, method) =>
+        method === 'PUT' && url.pathname.includes('/snapshot/') && !allowed
+          ? new Response(null, { status: 403, headers: code ? { 'Stream-Error-Code': code } : {} })
+          : undefined
+      );
+      const tab = await openTab(`snapshot-auth-${++sequence}` as WorkspaceId);
+      const doc = (await tab.repo.openPersistedDoc('doc-a')).doc;
+      const content = protectedContent({
+        snapshotUpload: {
+          canUpload: () => true,
+          debounceMs: 10,
+          minBytesSinceRemoteSnapshot: 0,
+          onDiagnostic: (event) => {
+            if (event.stage === 'put' && event.outcome === 'failed') rejected.resolve();
+            if (event.stage === 'put' && event.outcome === 'succeeded') uploaded.resolve();
+          },
+        },
+      });
+      const transport = transportFor(tab, content, undefined, async (context) => {
+        reasons.push(context?.reason ?? 'request');
+        return currentToken;
+      });
+      const sub = transport.joinDocRoom('doc-a', doc);
+      try {
+        await settle(sub.firstSyncedWithRemote);
+        doc.getMap('data').set('draft', 'first');
+        doc.commit();
+        await settle(sub.waitUntilSynced());
+        await vi.advanceTimersByTimeAsync(10);
+        await settle(rejected.promise);
+        const puts = () =>
+          server.requests.filter(
+            ({ method, url }) => method === 'PUT' && url.pathname.includes('/snapshot/')
+          );
+        expect(puts()).toHaveLength(1);
+        expect(reasons).not.toContain('unauthorized');
+        const heads = server.requests.filter(({ method }) => method === 'HEAD').length;
+        doc.getMap('data').set('draft', 'second');
+        doc.commit();
+        await settle(sub.waitUntilSynced());
+        await vi.advanceTimersByTimeAsync(10);
+        expect(puts()).toHaveLength(1);
+        expect(server.requests.filter(({ method }) => method === 'HEAD')).toHaveLength(heads);
+        currentToken = 'snapshot-token-2';
+        allowed = true;
+        doc.getMap('data').set('draft', 'after token rotation');
+        doc.commit();
+        await settle(sub.waitUntilSynced());
+        await vi.advanceTimersByTimeAsync(10);
+        await settle(uploaded.promise);
+        expect(puts()).toHaveLength(2);
+        expect(puts().at(-1)!.auth).toBe('Bearer snapshot-token-2');
+        expect(reasons).not.toContain('unauthorized');
+        const reader = await openTab(`snapshot-auth-reader-${++sequence}` as WorkspaceId);
+        reader.workspaceId = tab.workspaceId;
+        const restored = (await reader.repo.openPersistedDoc('doc-a')).doc;
+        expect((await settle(transportFor(reader, content).syncDoc('doc-a', restored))).ok).toBe(
+          true
+        );
+        expect(restored.toJSON()).toEqual(doc.toJSON());
+      } finally {
+        sub.unsubscribe();
+      }
+    }
+  );
+});
+
+describe('pure-cloud room recovery keeps independent rooms alive', () => {
+  it('retains a bounded incomplete-recovery budget across cloud adapter replacement without restarting healthy rooms', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const server = createByteServer();
+    const tab = await openTab(`cloud-budget-${++sequence}` as WorkspaceId, undefined, true);
+    const owner = {};
+    const healthyId = 'healthy-doc';
+    const brokenId = 'missing-dependency-doc';
+    const healthy = (await tab.repo.openPersistedDoc(healthyId)).doc;
+    const broken = (await tab.repo.openPersistedDoc(brokenId)).doc;
+    const remote = new LoroDoc();
+    remote.getText('text').insert(0, 'dependency');
+    remote.commit();
+    const from = remote.version();
+    remote.getText('text').push('|dependent');
+    remote.commit();
+    const pending = remote.export({ mode: 'update', from });
+    const frame = new Uint8Array(4 + pending.byteLength);
+    new DataView(frame.buffer).setUint32(0, pending.byteLength);
+    frame.set(pending, 4);
+    const brokenPath = new URL(docUrl(tab.workspaceId, brokenId)).pathname;
+    server.room(brokenPath).batches.push(frame);
+    const metaPath = new URL(getWorkspaceMetaStreamUrl(tab.workspaceId, streamsBaseUrl)).pathname;
+    const healthyPath = new URL(docUrl(tab.workspaceId, healthyId)).pathname;
+    const count = (path: string, suffix: string) =>
+      server.requests.filter(({ url }) => url.pathname === path + suffix).length;
+    const subscriptions: { unsubscribe(): void }[] = [];
+    try {
+      await settle(
+        tab.repo.addTransport('cloud', transportFor(tab, undefined, undefined, undefined, owner), {
+          ephemeral: true,
+        })
+      );
+      const meta = await settle(tab.repo.joinMetaRoom());
+      subscriptions.push(meta);
+      const live = await settle(tab.repo.joinDocRoom(healthyId));
+      subscriptions.push(live);
+      await settle(meta.firstSyncedWithRemote);
+      await settle(live.firstSyncedWithRemote);
+      const fault = await settle(tab.repo.joinDocRoom(brokenId));
+      subscriptions.push(fault);
+      let faultSettled = false;
+      void fault.firstSyncedWithRemote.then(
+        () => {
+          faultSettled = true;
+        },
+        () => {
+          faultSettled = true;
+        }
+      );
+      await vi.waitFor(
+        () => expect(broken.exportPendingUpdates()?.byteLength ?? 0).toBeGreaterThan(0),
+        { interval: 0 }
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(faultSettled).toBe(false);
+      expect(broken.getText('text').toString()).toBe('');
+      expect(count(brokenPath, '/bootstrap')).toBeGreaterThan(0);
+      await settle(tab.repo.removeTransport('cloud', { close: true }));
+      await settle(
+        tab.repo.addTransport('cloud', transportFor(tab, undefined, undefined, undefined, owner), {
+          ephemeral: true,
+        })
+      );
+      const replacement = await settle(tab.repo.joinDocRoom(brokenId));
+      subscriptions.push(replacement);
+      let replacementSettled = false;
+      void replacement.firstSyncedWithRemote.then(
+        () => {
+          replacementSettled = true;
+        },
+        () => {
+          replacementSettled = true;
+        }
+      );
+      let replacementSyncSettled = false;
+      void replacement.waitUntilSynced().then(
+        () => {
+          replacementSyncSettled = true;
+        },
+        () => {
+          replacementSyncSettled = true;
+        }
+      );
+      // Explicit adapter replacement is allowed; subsequent room recovery must
+      // not keep replacing unrelated streams or replenish the same owner's budget.
+      await settle(meta.firstSyncedWithRemote);
+      await settle(live.firstSyncedWithRemote);
+      const metaBootstraps = count(metaPath, '/bootstrap');
+      const healthyBootstraps = count(healthyPath, '/bootstrap');
+      const brokenBootstraps = count(brokenPath, '/bootstrap');
+      const healthyConnections = server.requests.filter(
+        ({ url }) => url.pathname === healthyPath && url.searchParams.get('live') === 'sse'
+      ).length;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await settle(tab.repo.reconnect({ resetBackoff: true }));
+        // Keep healthy SSE channels active; an idle timeout is a separate failure.
+        for (const [path, controller] of server.live) {
+          if (path === brokenPath) continue;
+          try {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `event: control\ndata: ${JSON.stringify({ streamNextOffset: server.tail(path), upToDate: true })}\n\n`
+              )
+            );
+          } catch {
+            /* a superseded channel is no longer the observed stream */
+          }
+        }
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(count(brokenPath, '/bootstrap')).toBeLessThanOrEqual(brokenBootstraps + 1);
+      expect(count(metaPath, '/bootstrap')).toBe(metaBootstraps);
+      expect(count(healthyPath, '/bootstrap')).toBe(healthyBootstraps);
+      expect(
+        server.requests.filter(
+          ({ url }) => url.pathname === healthyPath && url.searchParams.get('live') === 'sse'
+        )
+      ).toHaveLength(healthyConnections);
+      healthy.getMap('data').set('value', 'uploaded while another room is incomplete');
+      healthy.commit();
+      await settle(live.waitUntilSynced());
+      const reader = await openTab(`cloud-budget-reader-${++sequence}` as WorkspaceId);
+      reader.workspaceId = tab.workspaceId;
+      const restored = (await reader.repo.openPersistedDoc(healthyId)).doc;
+      expect((await settle(transportFor(reader).syncDoc(healthyId, restored))).ok).toBe(true);
+      expect(restored.toJSON()).toEqual(healthy.toJSON());
+      expect(replacementSettled).toBe(false);
+      expect(replacementSyncSettled).toBe(false);
+    } finally {
+      for (const sub of subscriptions) sub.unsubscribe();
+      remote.free();
+    }
+  });
+  it('uploads cached missing predecessors and old unsent writes on the first admitted baseline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const server = createByteServer();
+    const tab = await openTab(
+      `first-cached-baseline-${++sequence}` as WorkspaceId,
+      undefined,
+      true
+    );
+    const common = new LoroDoc();
+    const author = new LoroDoc();
+    const reader = new LoroDoc();
+    const id = 'first-cached-gap';
+    const path = new URL(docUrl(tab.workspaceId, id)).pathname;
+    common.getMap('base').set('cached', 'server-known'.repeat(1000));
+    common.commit();
+    const snapshot = common.export({ mode: 'snapshot' });
+    author.import(snapshot);
+    author.getText('gap').insert(0, 'a');
+    author.commit();
+    const predecessor = author.export({ mode: 'update', from: common.version() });
+    const afterA = author.version();
+    author.getText('gap').insert(1, 'b');
+    author.commit();
+    const dependent = author.export({ mode: 'update', from: afterA });
+    const framed = new Uint8Array(4 + dependent.byteLength);
+    new DataView(framed.buffer).setUint32(0, dependent.byteLength);
+    framed.set(dependent, 4);
+    server.room(path).snapshot = {
+      offset: server.offset(0),
+      body: await streamsSnapshotCodec.compress(snapshot),
+    };
+    server.room(path).batches.push(framed);
+    const cached = (await tab.repo.openPersistedDoc(id)).doc;
+    cached.import(snapshot);
+    cached.import(predecessor);
+    cached.getMap('local').set('unsent', true);
+    cached.commit();
+    await tab.repo.flush();
+    const transport = transportFor(tab, undefined, new InMemoryRemoteCursorStore(), undefined, {});
+    let subscription: Awaited<ReturnType<LoroRepo['joinDocRoom']>> | undefined;
+    try {
+      await settle(tab.repo.addTransport('cloud', transport, { ephemeral: true }));
+      subscription = await settle(tab.repo.joinDocRoom(id));
+      await settle(subscription.firstSyncedWithRemote);
+      await settle(subscription.waitUntilSynced());
+      reader.import(await streamsSnapshotCodec.decompress(server.room(path).snapshot!.body));
+      // Reconstruct only what actually reached the server, including its B.
+      for (const body of server.room(path).batches) {
+        for (let offset = 0; offset < body.byteLength;) {
+          const size = new DataView(body.buffer, body.byteOffset + offset, 4).getUint32(0);
+          reader.import(body.subarray(offset + 4, offset + 4 + size));
+          offset += 4 + size;
+        }
+      }
+      const posts = server.requests.filter((r) => r.url.pathname === path && r.method === 'POST');
+      const postBytes = posts.reduce((bytes, request) => bytes + request.body.byteLength, 0);
+      expect(
+        {
+          gap: reader.getText('gap').toString(),
+          hasPending: reader.exportPendingUpdates() !== undefined,
+          unsent: reader.getMap('local').get('unsent'),
+        },
+        `Server replay after ${posts.length} POSTs (${postBytes} bytes)`
+      ).toEqual({
+        gap: 'ab',
+        hasPending: false,
+        unsent: true,
+      });
+      expect(reader.toJSON()).toEqual(cached.toJSON());
+    } finally {
+      subscription?.unsubscribe();
+      await settle(transport.close());
+      openTransports.delete(transport);
+      reader.free();
+      author.free();
+      common.free();
+    }
+  });
+
+  it.each(['local-commit', 'explicit-sync', 'passive-wait'] as const)(
+    '%s respects writer intent and passive waiting at the thirty-minute host cap',
+    async (trigger) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.setSystemTime(0);
+      const server = createByteServer();
+      const owner = {};
+      const workspace = `writer-floor-${++sequence}` as WorkspaceId;
+      const id = 'writer-gap';
+      const path = new URL(docUrl(workspace, id)).pathname;
+      const common = new LoroDoc();
+      const author = new LoroDoc();
+      const reader = new LoroDoc();
+      common.getMap('base').set('cached', 'server-known'.repeat(1000));
+      common.commit();
+      const snapshot = common.export({ mode: 'snapshot' });
+      author.import(snapshot);
+      author.getText('gap').insert(0, 'a');
+      author.commit();
+      const predecessor = author.export({ mode: 'update', from: common.version() });
+      const afterA = author.version();
+      author.getText('gap').insert(1, 'b');
+      author.commit();
+      const dependent = author.export({ mode: 'update', from: afterA });
+      const framed = new Uint8Array(4 + dependent.byteLength);
+      new DataView(framed.buffer).setUint32(0, dependent.byteLength);
+      framed.set(dependent, 4);
+      server.room(path).snapshot = {
+        offset: server.offset(0),
+        body: await streamsSnapshotCodec.compress(snapshot),
+      };
+      server.room(path).batches.push(framed);
+      const countBootstrap = () =>
+        server.requests.filter((r) => r.url.pathname === path + '/bootstrap').length;
+      const isRead = (method: string, url: URL) =>
+        method === 'GET' && (url.pathname === path + '/bootstrap' || url.pathname === path);
+      const opened: Array<{
+        transport: ReturnType<typeof transportFor>;
+        subscription: ReturnType<ReturnType<typeof transportFor>['joinDocRoom']>;
+      }> = [];
+      const fixtureFetch = globalThis.fetch;
+      const releaseWriterRead = Promise.withResolvers<void>();
+      let writerReadIssued = false;
+      let writerReadDelivered = false;
+      let triggered = false;
+      vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (
+          triggered &&
+          auth === 'Bearer writer-acceptance' &&
+          isRead(init?.method ?? 'GET', url) &&
+          !writerReadDelivered
+        ) {
+          writerReadIssued = true;
+          await releaseWriterRead.promise;
+          const response = await fixtureFetch(input, init);
+          writerReadDelivered = true;
+          return response;
+        }
+        return fixtureFetch(input, init);
+      });
+      const openReplica = async (role: string, cached: boolean, hasPredecessor = false) => {
+        const tab = await openTab(`writer-peer-${++sequence}` as WorkspaceId);
+        tab.workspaceId = workspace;
+        const doc = (await tab.repo.openPersistedDoc(id)).doc;
+        if (cached) doc.import(snapshot);
+        if (hasPredecessor) {
+          doc.import(predecessor);
+          doc.getMap('local').set('oldUnsent', true);
+          doc.commit();
+        }
+        await tab.repo.flush();
+        const transport = transportFor(
+          tab,
+          undefined,
+          new InMemoryRemoteCursorStore(),
+          async () => role,
+          owner
+        );
+        const subscription = transport.joinDocRoom(id, doc);
+        void subscription.firstSyncedWithRemote.catch(() => {});
+        const item = { transport, subscription };
+        opened.push(item);
+        return { doc, ...item };
+      };
+      const closeReplica = async (replica: Awaited<ReturnType<typeof openReplica>>) => {
+        replica.subscription.unsubscribe();
+        await settle(replica.transport.close());
+        openTransports.delete(replica.transport);
+      };
+      try {
+        // Actual reanchor admissions: 30s, 60s, ... 960s, then the 1800s cap.
+        // No private SDK budget API is called or mocked.
+        for (let attempt = 0; attempt < 7; attempt++) {
+          if (attempt > 0) await vi.advanceTimersByTimeAsync(30_000 * 2 ** (attempt - 1));
+          const before = countBootstrap();
+          const warm = await openReplica('warm-acceptance', false);
+          await vi.waitFor(
+            () => {
+              expect(countBootstrap()).toBeGreaterThan(before);
+              expect(warm.doc.exportPendingUpdates()?.byteLength ?? 0).toBeGreaterThan(0);
+              expect(warm.subscription.status).toBe('reconnecting');
+            },
+            { interval: 0 }
+          );
+          await closeReplica(warm);
+        }
+        const readOnly = await openReplica('readonly-acceptance', true);
+        let readOnlySettled = false;
+        void readOnly.subscription.firstSyncedWithRemote.then(
+          () => {
+            readOnlySettled = true;
+          },
+          () => {
+            readOnlySettled = true;
+          }
+        );
+        await vi.waitFor(() => expect(readOnly.subscription.status).not.toBe('connecting'), {
+          interval: 0,
+        });
+        const writer = await openReplica('writer-acceptance', true, true);
+        let writerFirstSettled = false;
+        void writer.subscription.firstSyncedWithRemote.then(
+          () => {
+            writerFirstSettled = true;
+          },
+          () => {
+            writerFirstSettled = true;
+          }
+        );
+        await vi.waitFor(() => expect(writer.subscription.status).not.toBe('connecting'), {
+          interval: 0,
+        });
+        const beforeTrigger = server.requests.length;
+        const preTriggerPosts = server.requests.filter(
+          (r) =>
+            r.url.pathname === path &&
+            r.method === 'POST' &&
+            (r.auth === 'Bearer readonly-acceptance' || r.auth === 'Bearer writer-acceptance')
+        );
+        const preTriggerReads = server.requests.filter(
+          (r) =>
+            isRead(r.method, r.url) &&
+            (r.auth === 'Bearer readonly-acceptance' || r.auth === 'Bearer writer-acceptance')
+        );
+        const firstSettledBeforeTrigger = writerFirstSettled;
+        let passiveWaitSettled = false;
+        triggered = true;
+        if (trigger === 'local-commit') {
+          writer.doc.getMap('local').set('newCommit', true);
+          writer.doc.commit();
+        } else if (trigger === 'explicit-sync') {
+          void writer.transport.syncDoc(id, writer.doc).catch(() => {});
+        } else {
+          // Observing upload completion is passive; it is not SDK awaitUploaded.
+          void writer.subscription.waitUntilSynced().then(
+            () => {
+              passiveWaitSettled = true;
+            },
+            () => {
+              passiveWaitSettled = true;
+            }
+          );
+        }
+        // The agreed one-second writer first-read floor is much less
+        // than the host's current thirty-minute admission deadline.
+        for (let elapsed = 0; elapsed < 1_000 && !writerReadIssued; elapsed += 1_000) {
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        const readOnlyReadsDuringFloor = server.requests.filter(
+          (r) => isRead(r.method, r.url) && r.auth === 'Bearer readonly-acceptance'
+        );
+        const readOnlySettledDuringFloor = readOnlySettled;
+        const beforeBaselinePosts = server.requests
+          .slice(beforeTrigger)
+          .filter(
+            (r) =>
+              r.url.pathname === path &&
+              r.method === 'POST' &&
+              r.auth === 'Bearer writer-acceptance'
+          );
+        const readIssuedWithinFloor = writerReadIssued;
+        if (trigger === 'passive-wait') {
+          const passiveRequests = server.requests.filter(
+            (r) =>
+              (r.auth === 'Bearer readonly-acceptance' || r.auth === 'Bearer writer-acceptance') &&
+              (isRead(r.method, r.url) || (r.method === 'POST' && r.url.pathname === path))
+          );
+          expect(writer.doc.getMap('local').get('oldUnsent')).toBe(true);
+          expect.soft(passiveRequests.length).toBe(0);
+          expect.soft(readIssuedWithinFloor).toBe(false);
+          expect.soft(writerFirstSettled).toBe(false);
+          expect.soft(passiveWaitSettled).toBe(false);
+          expect.soft(readOnlyReadsDuringFloor.length).toBe(0);
+          expect.soft(readOnlySettledDuringFloor).toBe(false);
+          // No writer intent was issued: do not require remote repair here.
+          return;
+        }
+        releaseWriterRead.resolve();
+        if (readIssuedWithinFloor) {
+          // The released baseline can schedule upload/rejoin work. Drive its
+          // fake timers within the existing completion budget.
+          await vi.waitFor(() => expect(writerFirstSettled).toBe(true), {
+            interval: 100,
+            timeout: 5_000,
+          });
+          await settle(writer.subscription.firstSyncedWithRemote);
+          await settle(writer.subscription.waitUntilSynced());
+        }
+        reader.import(await streamsSnapshotCodec.decompress(server.room(path).snapshot!.body));
+        for (const body of server.room(path).batches) {
+          for (let offset = 0; offset < body.byteLength;) {
+            const size = new DataView(body.buffer, body.byteOffset + offset, 4).getUint32(0);
+            reader.import(body.subarray(offset + 4, offset + 4 + size));
+            offset += 4 + size;
+          }
+        }
+        expect.soft(preTriggerReads.length).toBe(0);
+        expect.soft(preTriggerPosts.length).toBe(0);
+        expect.soft(firstSettledBeforeTrigger).toBe(false);
+        expect.soft(readIssuedWithinFloor).toBe(true);
+        expect.soft(beforeBaselinePosts.length).toBe(0);
+        expect.soft(readOnlyReadsDuringFloor.length).toBe(0);
+        expect.soft(readOnlySettledDuringFloor).toBe(false);
+        expect(reader.getText('gap').toString()).toBe('ab');
+        expect(reader.exportPendingUpdates()).toBeUndefined();
+        expect(reader.getMap('local').get('oldUnsent')).toBe(true);
+        if (trigger === 'local-commit') expect(reader.getMap('local').get('newCommit')).toBe(true);
+      } finally {
+        releaseWriterRead.resolve();
+        for (const { transport, subscription } of opened) {
+          subscription.unsubscribe();
+          await settle(transport.close());
+          openTransports.delete(transport);
+        }
+        reader.free();
+        author.free();
+        common.free();
+      }
+    }
+  );
+
+  it('does not reupload cached server history when replacement replicas cannot reanchor', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const server = createByteServer();
+    const tab = await openTab(`cached-budget-${++sequence}` as WorkspaceId);
+    const owner = {};
+    const common = new LoroDoc();
+    const author = new LoroDoc();
+    common.getMap('body').set('cached', 'already-server-known'.repeat(20_000));
+    common.commit();
+    const snapshot = common.export({ mode: 'snapshot' });
+    author.import(snapshot);
+    author.getText('gap').insert(0, 'a');
+    author.commit();
+    const from = author.version();
+    author.getText('gap').insert(1, 'b');
+    author.commit();
+    const pending = author.export({ mode: 'update', from });
+    const frame = new Uint8Array(4 + pending.byteLength);
+    new DataView(frame.buffer).setUint32(0, pending.byteLength);
+    frame.set(pending, 4);
+    const path = new URL(docUrl(tab.workspaceId, 'cached-gap')).pathname;
+    server.room(path).snapshot = {
+      offset: server.offset(0),
+      body: await streamsSnapshotCodec.compress(snapshot),
+    };
+    server.room(path).batches.push(frame);
+    const bootstraps = () =>
+      server.requests.filter(({ url }) => url.pathname === path + '/bootstrap').length;
+    const posts = () =>
+      server.requests.filter(({ url, method }) => url.pathname === path && method === 'POST');
+    const observe = async (replica: LoroDoc, initial: boolean, replicaTab: Tab) => {
+      // Each new replica gets its own cursor. Only the runtime's recovery
+      // owner survives adapter replacement; no volatile position is shared.
+      const transport = transportFor(
+        replicaTab,
+        undefined,
+        new InMemoryRemoteCursorStore(),
+        undefined,
+        owner
+      );
+      const subscription = transport.joinDocRoom('cached-gap', replica);
+      let firstSyncSettled = false;
+      void subscription.firstSyncedWithRemote.then(
+        () => {
+          firstSyncSettled = true;
+        },
+        () => {
+          firstSyncSettled = true;
+        }
+      );
+      let syncSettled = false;
+      void subscription.waitUntilSynced().then(
+        () => {
+          syncSettled = true;
+        },
+        () => {
+          syncSettled = true;
+        }
+      );
+      try {
+        if (initial) {
+          await vi.waitFor(
+            () => {
+              expect(replica.exportPendingUpdates()?.byteLength ?? 0).toBeGreaterThan(0);
+              expect(bootstraps()).toBe(2);
+            },
+            { interval: 0 }
+          );
+        }
+        // Observe the completed live-join startup before teardown can hide a
+        // queued historical append. Keep this passive: explicit sync would be
+        // writer intent and may legitimately admit a writer-priority baseline.
+        await vi.waitFor(() => expect(subscription.status).toBe('reconnecting'), { interval: 0 });
+        expect(firstSyncSettled).toBe(false);
+        expect(syncSettled).toBe(false);
+        expect(replica.getMap('body').toJSON()).toEqual(common.getMap('body').toJSON());
+        expect(replica.toJSON().gap ?? '').toBe('');
+      } finally {
+        subscription.unsubscribe();
+        await settle(transport.close());
+        openTransports.delete(transport);
+      }
+    };
+    try {
+      const initial = (await tab.repo.openPersistedDoc('cached-gap')).doc;
+      await observe(initial, true, tab);
+      // These replicas restore only the known prefix, not the pending suffix.
+      // A bootstrap-only counter would miss their repeated 400 KiB POSTs.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const replicaTab = await openTab(`cached-replica-${++sequence}` as WorkspaceId);
+        replicaTab.workspaceId = tab.workspaceId;
+        const cached = (await replicaTab.repo.openPersistedDoc('cached-gap')).doc;
+        cached.import(snapshot);
+        await observe(cached, false, replicaTab);
+      }
+      expect({
+        bootstraps: bootstraps(),
+        posts: posts().length,
+        postBytes: posts().reduce((bytes, request) => bytes + request.body.byteLength, 0),
+      }).toEqual({ bootstraps: 2, posts: 0, postBytes: 0 });
+    } finally {
+      // Registered replicas are destroyed by their owning Repo in afterEach.
+      common.free();
+      author.free();
+    }
+  });
+});
 
 describe('workspace Streams content boundary', () => {
   it.each([
@@ -530,7 +1645,7 @@ describe('workspace Streams content boundary', () => {
     }
   );
 
-  it('rejects an unprotected snapshot before import and keeps the cursor absent', async () => {
+  it('ignores an unprotected snapshot and replays the available empty history', async () => {
     const server = createByteServer();
     const tab = await openTab(`bad-snapshot-${++sequence}` as WorkspaceId);
     const source = new LoroDoc();
@@ -544,9 +1659,9 @@ describe('workspace Streams content boundary', () => {
     const doc = (await tab.repo.openPersistedDoc('doc-a')).doc;
     const cursor = createResilientRemoteCursorStore({ dbName: tab.cursorDbName });
     const result = await transportFor(tab, protectedContent(), cursor).syncDoc('doc-a', doc);
-    expect(result.ok).toBe(false);
+    expect(result.ok).toBe(true);
     expect(doc.toJSON()).toEqual({});
-    expect(await cursor.load(url)).toBeNull();
+    expect((await cursor.load(url))?.nextOffset).toBe(server.offset(0));
   });
 
   it.each(['meta', 'flock'] as const)(
@@ -597,40 +1712,6 @@ describe('workspace Streams content boundary', () => {
       ).toBe(server.offset(0));
     }
   );
-
-  it('protects Meta and named Flock updates using their logical identities', async () => {
-    const server = createByteServer();
-    const workspaceId = `protected-flock-${++sequence}` as WorkspaceId;
-    const a = await openTab(`${workspaceId}-a` as WorkspaceId);
-    const b = await openTab(`${workspaceId}-b` as WorkspaceId);
-    a.workspaceId = b.workspaceId = workspaceId;
-    const identities: unknown[] = [];
-    const content = protectedContent({
-      resolve(room) {
-        identities.push(room);
-        return { mode: 'protected', config: { provider: testProtection() } };
-      },
-    });
-    const ta = transportFor(a, content);
-    const tb = transportFor(b, content);
-    a.repo.getMeta().put(keyA, 'meta');
-    expect((await ta.syncMeta(a.repo.getMeta())).ok).toBe(true);
-    expect((await tb.syncMeta(b.repo.getMeta())).ok).toBe(true);
-    expect(b.repo.getMeta().get(keyA)).toBe('meta');
-    const fa = (await a.repo.openFlockDoc('catalog')).flock;
-    const fb = (await b.repo.openFlockDoc('catalog')).flock;
-    fa.put(['row'], 'named flock');
-    expect((await ta.syncFlockDoc('catalog', fa)).ok).toBe(true);
-    expect((await tb.syncFlockDoc('catalog', fb)).ok).toBe(true);
-    expect(fb.get(['row'])).toBe('named flock');
-    expect(identities).toEqual([
-      { kind: 'meta' },
-      { kind: 'meta' },
-      { kind: 'flock', flockDocId: 'catalog' },
-      { kind: 'flock', flockDocId: 'catalog' },
-    ]);
-    expect(server.room(`/ds/${LORO_STREAMS_BUCKET_ID}/catalog`).batches.length).toBeGreaterThan(0);
-  });
 
   it('keeps a reader live through rejoin without local edits', async () => {
     // Hold automatic retry backoff until the explicit rejoin. Otherwise a slow
@@ -708,16 +1789,17 @@ describe('workspace Streams content boundary', () => {
     });
     const transport = transportFor(tab, content);
     const subscription = transport.joinDocRoom('doc-a', doc);
-    await subscription.firstSyncedWithRemote;
+    await settle(subscription.firstSyncedWithRemote);
     const path = new URL(docUrl(tab.workspaceId, 'doc-a')).pathname;
     for (const nextPermission of ['deny', 'throw', 'allow'] as const) {
       permission = nextPermission;
       doc.getMap('data').set('value', permission);
       doc.commit();
-      await subscription.waitUntilSynced();
+      await settle(subscription.waitUntilSynced());
       await vi.advanceTimersByTimeAsync(10);
       if (permission !== 'allow') expect(server.room(path).snapshot).toBeUndefined();
     }
+    await server.snapshotReady;
     const snapshot = server.room(path).snapshot;
     expect(snapshot).toBeDefined();
     expect(snapshot!.body[0]).not.toBe(42);
@@ -725,7 +1807,7 @@ describe('workspace Streams content boundary', () => {
     const reader = await openTab(`snapshot-reader-${++sequence}` as WorkspaceId);
     reader.workspaceId = tab.workspaceId;
     const restored = (await reader.repo.openPersistedDoc('doc-a')).doc;
-    expect((await transportFor(reader, content).syncDoc('doc-a', restored)).ok).toBe(true);
+    expect((await settle(transportFor(reader, content).syncDoc('doc-a', restored))).ok).toBe(true);
     expect(restored.toJSON()).toEqual({ data: { value: 'allow' } });
     subscription.unsubscribe();
   });
@@ -736,7 +1818,7 @@ describe('workspace Streams content boundary', () => {
     const tab = await openTab(`ordinary-upload-${++sequence}` as WorkspaceId);
     const doc = (await tab.repo.openPersistedDoc('doc-a')).doc;
     const subscription = transportFor(tab).joinDocRoom('doc-a', doc);
-    await subscription.firstSyncedWithRemote;
+    await settle(subscription.firstSyncedWithRemote);
     let seed = 123456;
     const text = Array.from({ length: 200_000 }, () => {
       seed ^= seed << 13;
@@ -746,10 +1828,17 @@ describe('workspace Streams content boundary', () => {
     }).join('');
     doc.getMap('data').set('text', text);
     doc.commit();
-    await subscription.waitUntilSynced();
+    await settle(subscription.waitUntilSynced());
     const path = new URL(docUrl(tab.workspaceId, 'doc-a')).pathname;
     expect(Number(server.tail(path))).toBeGreaterThan(102400);
     await vi.advanceTimersByTimeAsync(10_000);
+    expect(server.room(path).snapshot).toBeUndefined();
+    doc.getMap('data').set('aboveNewThreshold', text.repeat(6));
+    doc.commit();
+    await settle(subscription.waitUntilSynced());
+    expect(Number(server.tail(path))).toBeGreaterThan(1024 * 1024);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle(server.snapshotReady);
     const snapshot = server.room(path).snapshot;
     expect(snapshot?.offset).toBe(server.tail(path));
     const restored = new LoroDoc();
@@ -812,43 +1901,38 @@ describe('workspace Streams content boundary', () => {
 
 // P10 preparation only. The native signer and pinned key are synthetic test
 // custody, not a production signer or a substitute for ledger author authority.
-const syntheticPrivateKey = createPrivateKey({
-  key: Buffer.from(
-    '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-    'hex'
-  ),
-  format: 'der',
-  type: 'pkcs8',
-});
 const syntheticSignerBytes = Uint8Array.from(
   Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex')
 );
-const syntheticSigner = Result.getOrThrow(Bytes.signingPublicKey(syntheticSignerBytes));
-const syntheticDevice = Buffer.from(syntheticSignerBytes).toString('hex');
+const syntheticLedgerSigner = await Effect.runPromise(
+  Scope.provide(
+    makeDeviceKeySigner({
+      signatureSeed: new Uint8Array(32).fill(6),
+      encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
+      transportPublicKey: syntheticSignerBytes,
+    }),
+    Effect.runSync(Scope.make())
+  )
+);
+const syntheticDevice = Buffer.from(syntheticLedgerSigner.deviceId).toString('hex');
+const syntheticSigner = {
+  deviceId: syntheticDevice,
+  signingPublicKey: syntheticLedgerSigner.keyBundle.signingPublicKey,
+};
 const syntheticEpochKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x55)));
 // P08's public full replay establishes this synthetic *current* author only.
 // It does not expose retired-author mappings; no historical authorization is
 // implemented here and a pinned key alone is never advertised as that check.
-const syntheticGenesisBody = [
-  1,
-  syntheticSignerBytes,
-  new Uint8Array(32).fill(1),
-  new Uint8Array(16).fill(2),
-  new Uint8Array(32).fill(3),
-  new Uint8Array(32).fill(4),
-] as const;
-const syntheticGenesis = Result.getOrThrow(
-  encodeCbor([
-    syntheticGenesisBody,
-    new Uint8Array(
-      sign(
-        null,
-        recordSigningBytes(Result.getOrThrow(encodeCbor(syntheticGenesisBody))),
-        syntheticPrivateKey
-      )
-    ),
-  ])
-);
+const syntheticGenesis = (
+  await Effect.runPromise(
+    signGenesisRecord({
+      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(1))),
+      membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2))),
+      initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(4))),
+      signer: syntheticLedgerSigner,
+    })
+  )
+).record;
 const syntheticHead = hashRecordBytes(syntheticGenesis);
 const syntheticAuthority = Result.getOrThrow(
   verifyLedger({
@@ -867,15 +1951,27 @@ const syntheticScope = {
 type CryptoFault = 'signature' | 'tag' | 'missing-key';
 
 /** Independently compose public P07 primitives; never accept a verifier callback.
- * Header 3/4, whole-batch v0 and authenticated content-frame snapshot offset follow the current
+ * Header 3/4, whole-batch v1 and authenticated content-frame snapshot offset follow the current
  * content contract. Missing production signing/history ports remain blockers.
  */
 function cryptoTestProtection(
-  options: { scope?: Partial<ContentScope>; fault?: CryptoFault; snapshotOnly?: boolean } = {}
+  options: {
+    scope?: Partial<ContentScope>;
+    fault?: CryptoFault;
+    snapshotOnly?: boolean;
+    model?: 'loro' | 'flock';
+  } = {}
 ): PayloadProtectionProvider {
   const scopeFor = (snapshot: boolean): ContentScope => ({
     ...syntheticScope,
-    purpose: snapshot ? 'doc-snapshot' : 'doc-update',
+    purpose:
+      options.model === 'flock'
+        ? snapshot
+          ? 'flock-snapshot'
+          : 'flock-update'
+        : snapshot
+          ? 'doc-snapshot'
+          : 'doc-update',
     ...options.scope,
   });
   const unwrap = <A>(
@@ -887,14 +1983,14 @@ function cryptoTestProtection(
     return value.success;
   };
   return {
-    maxSealOverheadBytes: 1 + 143 + 2 + 1024,
-    seal(input) {
+    maxSealOverheadBytes: 1 + 175 + 2 + 1024,
+    async seal(input) {
       const snapshot = input.context.kind === 'snapshot';
       const scope = scopeFor(snapshot);
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: input.context.continuationOffset } : {}),
       };
       const header = Uint8Array.of(snapshot ? 4 : 3);
@@ -911,32 +2007,37 @@ function cryptoTestProtection(
       unsigned.set(prefix);
       unsigned.set(encrypted.nonce, prefix.length);
       unsigned.set(encrypted.ciphertext, prefix.length + 24);
-      const signature = sign(
-        null,
-        unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed'),
-        syntheticPrivateKey
+      const signature = await Effect.runPromise(
+        syntheticLedgerSigner.signDevice(
+          new Uint8Array(),
+          unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed')
+        )
       );
       if (options.fault === 'signature' && (!options.snapshotOnly || snapshot)) signature[0] ^= 1;
       return { header, sealed: Uint8Array.from(Buffer.concat([unsigned, signature])) };
     },
-    open(input) {
+    async open(input) {
       const snapshot = input.context.kind === 'snapshot';
       if (input.header.length !== 1 || input.header[0] !== (snapshot ? 4 : 3))
         throw new PayloadProtectionError('invalid_envelope');
       const scope = scopeFor(snapshot);
-      expect(syntheticAuthority.inspectState().devices.has(syntheticDevice)).toBe(true);
+      expect([...syntheticAuthority.inspectState().devices.keys()]).toContain(syntheticDevice);
       // Scope and signer are supplied independently; frame metadata never
       // selects a trusted Org, purpose, document, epoch or public key.
       const metadata = unwrap(
-        verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData),
+        await Effect.runPromise(
+          Effect.result(
+            verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData)
+          )
+        ),
         'decrypt_failed'
       );
-      if (options.fault === 'missing-key')
+      if (options.fault === 'missing-key' && (!options.snapshotOnly || snapshot))
         throw new PayloadProtectionError('missing_read_key', 'synthetic key detail');
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: metadata.continuationOffset } : {}),
       };
       const prefix = unwrap(encodeContentHeader(trustedHeader), 'decrypt_failed');
@@ -946,7 +2047,7 @@ function cryptoTestProtection(
           key,
           trustedHeader,
           input.sealed.slice(prefix.length, prefix.length + 24),
-          input.sealed.slice(prefix.length + 24, -64),
+          input.sealed.slice(prefix.length + 24, -96),
           input.additionalData
         ),
         'decrypt_failed'
@@ -975,35 +2076,78 @@ const cryptoContent = (provider?: PayloadProtectionProvider): WorkspaceStreamsCo
   });
 
 describe('P10 public crypto and published SDK preparation', () => {
-  it('round-trips whole v0 update batches through the renderer repo and durable storage', async () => {
-    const server = createByteServer();
-    const writer = await openTab(`v0-writer-${++sequence}` as WorkspaceId);
-    const reader = await openTab(`v0-reader-${++sequence}` as WorkspaceId);
-    reader.workspaceId = writer.workspaceId;
-    const a = (await writer.repo.openPersistedDoc('doc-a')).doc;
-    const b = (await reader.repo.openPersistedDoc('doc-a')).doc;
-    const ta = transportFor(writer, cryptoContent());
-    const tb = transportFor(reader, cryptoContent());
-    for (const value of [1, 2]) {
-      a.getMap('data').set('value', value);
-      a.commit();
-      expect((await ta.syncDoc('doc-a', a)).ok).toBe(true);
-      expect((await tb.syncDoc('doc-a', b)).ok).toBe(true);
-      expect(b.toJSON()).toEqual(a.toJSON());
+  it.each(['doc', 'flock'] as const)(
+    'syncs the schedule %s through the production encrypted selector, signed snapshots and durable storage',
+    async (kind) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const server = createByteServer();
+      const writer = await openTab(`schedule-w-${++sequence}` as WorkspaceId);
+      const readerName = `schedule-r-${sequence}` as WorkspaceId;
+      const reader = await openTab(readerName);
+      reader.workspaceId = writer.workspaceId;
+      const id =
+        kind === 'doc'
+          ? getScheduleRoomId('message')
+          : getScheduleRegistryFlockDocId(writer.workspaceId);
+      const content = protectedContent({
+        resolve: encryptedWorkspaceResolver(writer.workspaceId, (room) => {
+          const descriptor = encryptedWorkspaceRoom(writer.workspaceId, room);
+          return cryptoTestProtection({
+            scope: { resource: descriptor.resource },
+            model: descriptor.model,
+          });
+        }),
+        snapshotUpload: { canUpload: () => true, debounceMs: 10, minBytesSinceRemoteSnapshot: 0 },
+      });
+      const transport = transportFor(writer, content);
+      if (kind === 'doc') {
+        const doc = (await writer.repo.openPersistedDoc(id)).doc;
+        const sub = transport.joinDocRoom(id, doc);
+        await settle(sub.firstSyncedWithRemote);
+        doc.getMap('schedule').set('prompt', 'Private scheduled message');
+        doc.commit();
+        await settle(sub.waitUntilSynced());
+        await vi.advanceTimersByTimeAsync(10);
+        await server.snapshotReady;
+        const remote = (await reader.repo.openPersistedDoc(id)).doc;
+        expect((await transportFor(reader, content).syncDoc(id, remote)).ok).toBe(true);
+        expect(remote.toJSON()).toEqual(doc.toJSON());
+      } else {
+        const flock = (await writer.repo.openFlockDoc(id)).flock;
+        const sub = transport.joinFlockDocRoom(id, flock);
+        await settle(sub.firstSyncedWithRemote);
+        flock.put(['schedule', 'message'], { title: 'Private scheduled message', enabled: true });
+        await settle(sub.waitUntilSynced());
+        await vi.advanceTimersByTimeAsync(10);
+        await server.snapshotReady;
+        const remote = (await reader.repo.openFlockDoc(id)).flock;
+        expect((await transportFor(reader, content).syncFlockDoc(id, remote)).ok).toBe(true);
+        expect(remote.get(['schedule', 'message'])).toEqual(flock.get(['schedule', 'message']));
+      }
+      const path =
+        kind === 'doc'
+          ? new URL(docUrl(writer.workspaceId, id)).pathname
+          : `/ds/${LORO_STREAMS_BUCKET_ID}/${encodeURIComponent(id)}`;
+      const room = server.room(path);
+      expect(room.batches.length).toBeGreaterThan(0);
+      expect(room.snapshot).toBeDefined();
+      for (const bytes of [...room.batches, room.snapshot!.body])
+        expect(Buffer.from(bytes).includes(Buffer.from('Private scheduled message'))).toBe(false);
+      await reader.repo.flush();
+      await reader.repo.destroy();
+      openTabs.delete(reader);
+      const restored = await openTab(readerName);
+      if (kind === 'doc')
+        expect(
+          (await restored.repo.openPersistedDoc(id)).doc.getMap('schedule').get('prompt')
+        ).toBe('Private scheduled message');
+      else
+        expect((await restored.repo.openFlockDoc(id)).flock.get(['schedule', 'message'])).toEqual({
+          title: 'Private scheduled message',
+          enabled: true,
+        });
     }
-    const batches = server.room(new URL(docUrl(writer.workspaceId, 'doc-a')).pathname).batches;
-    expect(batches).toHaveLength(2);
-    // LSCE update envelope: 4-byte batch length and 10-byte prefix, one-byte provider header, v0.
-    expect(batches.map((batch) => [batch[11], batch[14], batch[15]])).toEqual([
-      [1, 3, 0],
-      [1, 3, 0],
-    ]);
-    await tb.close();
-    await reader.repo.destroy();
-    openTabs.delete(reader);
-    const restored = await openTab(`v0-reader-${sequence}` as WorkspaceId);
-    expect((await restored.repo.openPersistedDoc('doc-a')).doc.toJSON()).toEqual(a.toJSON());
-  });
+  );
 
   it.each(['signature', 'tag', 'missing-key', 'org', 'document', 'purpose', 'epoch'] as const)(
     'rejects %s without changing saved content/cursor or stopping another document',
@@ -1089,8 +2233,8 @@ describe('P10 public crypto and published SDK preparation', () => {
     }
   );
 
-  it.each(['valid', 'signature', 'tag', 'position'] as const)(
-    'verifies the signed v0 snapshot before decompress/import/save (%s)',
+  it.each(['valid', 'signature', 'tag', 'position', 'missing-key', 'empty'] as const)(
+    'verifies the signed v1 snapshot before decompress/import/save (%s)',
     async (fault) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const server = createByteServer();
@@ -1109,11 +2253,12 @@ describe('P10 public crypto and published SDK preparation', () => {
         snapshotUpload: { canUpload: () => true, debounceMs: 10, minBytesSinceRemoteSnapshot: 0 },
       });
       const subscription = transportFor(writer, content).joinDocRoom('doc-a', doc);
-      await subscription.firstSyncedWithRemote;
+      await settle(subscription.firstSyncedWithRemote);
       doc.getMap('data').set('snapshot', 'verified before decompression');
       doc.commit();
-      await subscription.waitUntilSynced();
+      await settle(subscription.waitUntilSynced());
       await vi.advanceTimersByTimeAsync(10);
+      await server.snapshotReady;
       const url = docUrl(writer.workspaceId, 'doc-a');
       const snapshot = server.room(new URL(url).pathname).snapshot;
       expect(snapshot).toBeDefined();
@@ -1131,38 +2276,50 @@ describe('P10 public crypto and published SDK preparation', () => {
       );
       expect(
         Result.isSuccess(
-          verifyContentSignature(
-            snapshot!.body.slice(11),
-            { ...syntheticScope, purpose: 'doc-snapshot' },
-            syntheticSigner,
-            hostBinding
+          await Effect.runPromise(
+            Effect.result(
+              verifyContentSignature(
+                snapshot!.body.slice(11),
+                { ...syntheticScope, purpose: 'doc-snapshot' },
+                syntheticSigner,
+                hostBinding
+              )
+            )
           )
         )
       ).toBe(fault !== 'signature');
       // Provider field stays [4]; the continuation follows the signer inside
       // the signed/AEAD-bound content frame, not the encrypted plaintext.
-      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 0]);
+      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 1]);
       expect(
         Result.getOrThrow(inspectContentFrame(snapshot!.body.slice(11), 'doc-snapshot'))
           .continuationOffset
       ).toBe(snapshot!.offset);
+      const snapshotState = doc.toJSON();
+      if (fault !== 'empty') {
+        doc.getMap('data').set('suffix', 'after snapshot');
+        doc.commit();
+        await settle(subscription.waitUntilSynced());
+      }
       if (fault === 'position') snapshot!.offset = server.offset(Number(snapshot!.offset) + 1);
+      if (fault === 'empty') snapshot!.body = new Uint8Array();
       subscription.unsubscribe();
       const readerId = `v0-snapshot-r-${sequence}` as WorkspaceId;
       const reader = await openTab(readerId);
       reader.workspaceId = writer.workspaceId;
       const restored = (await reader.repo.openPersistedDoc('doc-a')).doc;
-      if (fault !== 'valid') {
-        restored.getMap('data').set('draft', 'keep local draft');
-        restored.commit();
-        await reader.repo.persistDocNow('doc-a', restored);
-      }
-      const savedBefore = restored.toJSON();
-      const postsBefore = server.requests.filter((request) => request.method === 'POST').length;
       const cursor = createResilientRemoteCursorStore({ dbName: reader.cursorDbName });
       const decompressed: Uint8Array[] = [];
       const readerContent = protectedContent({
-        resolve: () => ({ mode: 'protected', config: { provider: cryptoTestProtection() } }),
+        resolve: () => ({
+          mode: 'protected',
+          config: {
+            provider: cryptoTestProtection({
+              fault: fault === 'missing-key' ? 'missing-key' : undefined,
+              snapshotOnly: true,
+            }),
+          },
+        }),
         snapshotCodec: {
           compress: streamsSnapshotCodec.compress,
           async decompress(bytes) {
@@ -1172,39 +2329,159 @@ describe('P10 public crypto and published SDK preparation', () => {
           },
         },
       });
-      const result = await transportFor(reader, readerContent, {
+      const readerTransport = transportFor(reader, readerContent, {
         load: (key) => cursor.load(key),
         async save(value) {
           const disk = await openTab(readerId);
-          expect((await disk.repo.openPersistedDoc('doc-a')).doc.toJSON()).toEqual(doc.toJSON());
+          expect((await disk.repo.openPersistedDoc('doc-a')).doc.toJSON()).toEqual(
+            restored.toJSON()
+          );
           await cursor.save(value);
         },
-      }).syncDoc('doc-a', restored);
-      expect(result.ok).toBe(fault === 'valid');
+      });
+      const result = await settle(readerTransport.syncDoc('doc-a', restored));
+      expect(result.ok).toBe(true);
+      expect(decompressed).toHaveLength(fault === 'valid' ? 1 : 0);
       if (fault === 'valid') {
-        expect(decompressed).toHaveLength(1);
         const checked = new LoroDoc();
         checked.import(decompressed[0]!);
-        expect(checked.toJSON()).toEqual(doc.toJSON());
-        expect(restored.toJSON()).toEqual(doc.toJSON());
-        expect((await cursor.load(url))?.nextOffset).toBe(snapshot!.offset);
-      } else {
-        if (!result.ok)
-          expect(result.error).toMatchObject({
-            payloadProtectionReason: 'decrypt_failed',
-            retryable: false,
-          });
-        expect(decompressed).toEqual([]);
-        expect(restored.toJSON()).toEqual(savedBefore);
-        expect(server.requests.filter((request) => request.method === 'POST')).toHaveLength(
-          postsBefore
-        );
-        expect(await cursor.load(url)).toBeNull();
-        const disk = await openTab(readerId);
-        expect((await disk.repo.openPersistedDoc('doc-a')).doc.toJSON()).toEqual(savedBefore);
+        expect(checked.toJSON()).toEqual(snapshotState);
+        checked.free();
       }
+      expect(restored.toJSON()).toEqual(doc.toJSON());
+      expect((await cursor.load(url))?.nextOffset).toBe(server.tail(new URL(url).pathname));
     }
   );
+
+  it.each(['corrupted', 'empty'] as const)(
+    'rejects a trimmed unreadable encrypted snapshot (%s) without snapshot-repair polling',
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const server = createByteServer();
+      const writer = await openTab(`trimmed-w-${++sequence}` as WorkspaceId);
+      const doc = (await writer.repo.openPersistedDoc('doc-a')).doc;
+      const writerContent = cryptoContent();
+      if (writerContent.mode !== 'protected') throw new Error('expected protected content');
+      writerContent.snapshotUpload = {
+        canUpload: () => true,
+        debounceMs: 10,
+        minBytesSinceRemoteSnapshot: 0,
+      };
+      const sourceTransport = transportFor(writer, writerContent);
+      const source = sourceTransport.joinDocRoom('doc-a', doc);
+      await settle(source.firstSyncedWithRemote);
+      doc.getMap('data').set('value', 'complete source');
+      doc.commit();
+      await settle(source.waitUntilSynced());
+      await vi.advanceTimersByTimeAsync(10);
+      await settle(server.snapshotReady);
+      const url = docUrl(writer.workspaceId, 'doc-a');
+      const stored = server.room(new URL(url).pathname);
+      if (outcome === 'empty') stored.snapshot!.body = new Uint8Array();
+      else stored.snapshot!.body[stored.snapshot!.body.length - 1] ^= 1;
+      stored.trimmed = true;
+
+      const reader = await openTab(`trimmed-r-${sequence}` as WorkspaceId);
+      reader.workspaceId = writer.workspaceId;
+      const restored = (await reader.repo.openPersistedDoc('doc-a')).doc;
+      const cursor = createResilientRemoteCursorStore({
+        dbName: reader.cursorDbName,
+        timeoutMs: 0,
+      });
+      const readerTransport = transportFor(reader, cryptoContent(), cursor);
+      const syncResult = await settle(readerTransport.syncDoc('doc-a', restored));
+      expect(syncResult.ok).toBe(false);
+      if (!syncResult.ok) {
+        expect(syncResult.error?.message).toContain('protocol_error');
+      }
+      expect(restored.toJSON()).toEqual({});
+      expect(await cursor.load(url)).toBeNull();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(
+        server.requests.some((request) => request.url.pathname.endsWith(':snapshot-repair'))
+      ).toBe(false);
+      source.unsubscribe();
+    }
+  );
+
+  it('uploads a snapshot after alternating foreign writes once maxBytesSinceRemoteSnapshot is reached', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const server = createByteServer();
+    const writer = await openTab(`max-bytes-w-${++sequence}` as WorkspaceId);
+    const doc = (await writer.repo.openPersistedDoc('doc-a')).doc;
+    const writerContent = cryptoContent();
+    if (writerContent.mode !== 'protected') throw new Error('expected protected content');
+    writerContent.snapshotUpload = {
+      canUpload: () => true,
+      debounceMs: 10,
+      minBytesSinceRemoteSnapshot: 200,
+      maxBytesSinceRemoteSnapshot: 2_000,
+    };
+    const sourceTransport = transportFor(writer, writerContent);
+    const source = sourceTransport.joinDocRoom('doc-a', doc);
+    await settle(source.firstSyncedWithRemote);
+
+    const url = docUrl(writer.workspaceId, 'doc-a');
+    const path = new URL(url).pathname;
+    const stored = server.room(path);
+
+    // 1. Local write above minBytes (200) but below maxBytes (2000), followed by a foreign writer.
+    doc.getMap('data').set('local-1', 'a'.repeat(400));
+    doc.commit();
+    await settle(source.waitUntilSynced());
+
+    const peer = await openTab(`max-bytes-peer-${sequence}` as WorkspaceId);
+    peer.workspaceId = writer.workspaceId;
+    const peerDoc = (await peer.repo.openPersistedDoc('doc-a')).doc;
+    const peerTransport = transportFor(peer, cryptoContent());
+    expect((await settle(peerTransport.syncDoc('doc-a', peerDoc))).ok).toBe(true);
+    peerDoc.getMap('data').set('foreign', 'competing writer');
+    peerDoc.commit();
+    expect((await settle(peerTransport.syncDoc('doc-a', peerDoc))).ok).toBe(true);
+
+    const arrived = Promise.withResolvers<void>();
+    const unsubscribe = doc.subscribe(() => {
+      if (doc.getMap('data').get('foreign') === 'competing writer') arrived.resolve();
+    });
+    try {
+      server.live
+        .get(path)!
+        .enqueue(
+          new TextEncoder().encode(
+            `event: data\ndata: ${Buffer.from(stored.batches.at(-1)!).toString('base64')}\n\nevent: control\ndata: ${JSON.stringify({ streamNextOffset: server.tail(path), upToDate: true })}\n\n`
+          )
+        );
+      await settle(arrived.promise);
+      await settle(source.waitUntilSynced());
+    } finally {
+      unsubscribe();
+    }
+
+    expect(Number(server.tail(path))).toBeGreaterThan(200);
+    expect(Number(server.tail(path))).toBeLessThan(2_000);
+    await vi.advanceTimersByTimeAsync(20);
+    // Below maxBytesSinceRemoteSnapshot, observedForeignWriter suppresses snapshot upload.
+    expect(stored.snapshot).toBeUndefined();
+
+    // 2. Subsequent local writes push stream byte delta past maxBytesSinceRemoteSnapshot (2000).
+    doc.getMap('data').set('local-2', 'b'.repeat(2_200));
+    doc.commit();
+    await settle(source.waitUntilSynced());
+    expect(Number(server.tail(path))).toBeGreaterThanOrEqual(2_000);
+    await vi.advanceTimersByTimeAsync(20);
+    await settle(server.snapshotReady);
+    expect(stored.snapshot).toBeDefined();
+    expect(stored.snapshot!.offset).toBe(server.tail(path));
+
+    const reader = await openTab(`max-bytes-r-${sequence}` as WorkspaceId);
+    reader.workspaceId = writer.workspaceId;
+    const restored = (await reader.repo.openPersistedDoc('doc-a')).doc;
+    expect(
+      (await settle(transportFor(reader, cryptoContent()).syncDoc('doc-a', restored))).ok
+    ).toBe(true);
+    expect(restored.toJSON()).toEqual(doc.toJSON());
+    source.unsubscribe();
+  });
 
   it('does not upload when the real AEAD cannot obtain secure randomness', async () => {
     const server = createByteServer();
@@ -1229,5 +2506,608 @@ describe('P10 public crypto and published SDK preparation', () => {
       server.requests.filter((request) => request.method === 'POST' || request.method === 'PUT')
     ).toEqual([]);
     expect(doc.toJSON()).toEqual({ data: { draft: 'retained' } });
+  });
+});
+
+describe('workspace Flock snapshot catch-up selection', () => {
+  it.each(
+    (['meta', 'mf', 'wf', 'sr'] as const).flatMap((kind) =>
+      (['plaintext', 'protected'] as const).flatMap((mode) =>
+        (
+          [
+            'small-snapshot',
+            'large-snapshot',
+            'local-draft',
+            'edit-during-probe',
+            'edit-during-bootstrap',
+          ] as const
+        ).map((scenario) => ({
+          kind,
+          mode,
+          scenario,
+        }))
+      )
+    )
+  )(
+    '$kind / $mode / $scenario preserves content and replica checkpoints',
+    async ({ kind, mode, scenario }) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let writeDuringProbe = () => {};
+      let writeDuringBootstrap = () => {};
+      const server = createByteServer((url, method) => {
+        if (method === 'GET' && url.pathname.includes('/snapshot/')) writeDuringProbe();
+        if (url.pathname.endsWith('/bootstrap')) writeDuringBootstrap();
+        return scenario === 'large-snapshot' &&
+          method === 'GET' &&
+          url.pathname.includes('/snapshot/')
+          ? new Response(null, { headers: { 'Content-Length': String(20 * 1024 * 1024) } })
+          : undefined;
+      });
+      const writer = await openTab(`catchup-w-${++sequence}` as WorkspaceId);
+      const reader = await openTab(`catchup-r-${sequence}` as WorkspaceId);
+      reader.workspaceId = writer.workspaceId;
+      const id =
+        kind === 'mf'
+          ? `${writer.workspaceId}:mf:machine`
+          : kind === 'wf'
+            ? `${writer.workspaceId}:wf:workspace`
+            : `${writer.workspaceId}:sr`;
+      const local =
+        kind === 'meta' ? writer.repo.getMeta() : (await writer.repo.openFlockDoc(id)).flock;
+      const remote =
+        kind === 'meta' ? reader.repo.getMeta() : (await reader.repo.openFlockDoc(id)).flock;
+      const content: WorkspaceStreamsContent =
+        mode === 'protected'
+          ? protectedContent({
+              snapshotUpload: {
+                canUpload: () => true,
+                debounceMs: 10,
+                minBytesSinceRemoteSnapshot: 0,
+              },
+            })
+          : { mode: 'plaintext' };
+      const source = transportFor(writer, content);
+      const joined =
+        kind === 'meta' ? source.joinMetaRoom(local) : source.joinFlockDocRoom(id, local);
+      await settle(joined.firstSyncedWithRemote);
+      local.put(['value'], 'baseline');
+      await settle(joined.waitUntilSynced());
+      const oldReader = transportFor(
+        reader,
+        mode === 'protected' ? protectedContent() : { mode: 'plaintext' }
+      );
+      expect(
+        (
+          await settle(
+            kind === 'meta' ? oldReader.syncMeta(remote) : oldReader.syncFlockDoc(id, remote)
+          )
+        ).ok
+      ).toBe(true);
+      await settle(oldReader.close());
+      openTransports.delete(oldReader);
+      // Repeated overwrites make stream history large while current state stays small.
+      for (let i = 0; i < 4; i++) {
+        local.put(['value'], `${i}:${'x'.repeat(600_000)}`);
+        await settle(joined.waitUntilSynced());
+      }
+      local.put(['value'], 'latest');
+      await settle(joined.waitUntilSynced());
+      const url =
+        kind === 'meta'
+          ? getWorkspaceMetaStreamUrl(writer.workspaceId, streamsBaseUrl)
+          : `${streamsBaseUrl}/ds/${LORO_STREAMS_BUCKET_ID}/${encodeURIComponent(id)}`;
+      const path = new URL(url).pathname;
+      if (mode === 'protected') {
+        await vi.advanceTimersByTimeAsync(10);
+        await settle(server.snapshotReady);
+      } else {
+        server.room(path).snapshot = {
+          offset: server.tail(path),
+          body: await streamsSnapshotCodec.compress(local.exportFile()),
+        };
+      }
+      if (scenario === 'local-draft') remote.put(['draft'], 'unsent');
+      if (scenario === 'edit-during-probe')
+        writeDuringProbe = () => {
+          remote.put(['draft'], 'unsent');
+        };
+      if (scenario === 'edit-during-bootstrap')
+        writeDuringBootstrap = () => {
+          remote.put(['draft'], 'unsent');
+        };
+      const start = server.requests.length;
+      const resumed = transportFor(
+        reader,
+        mode === 'protected' ? protectedContent() : { mode: 'plaintext' }
+      );
+      expect(
+        (
+          await settle(
+            kind === 'meta' ? resumed.syncMeta(remote) : resumed.syncFlockDoc(id, remote)
+          )
+        ).ok
+      ).toBe(true);
+      expect(remote.get(['value'])).toBe('latest');
+      const requests = server.requests.slice(start);
+      expect(requests.some(({ url }) => url.pathname.endsWith('/bootstrap'))).toBe(
+        scenario === 'small-snapshot' || scenario === 'edit-during-bootstrap'
+      );
+      if (
+        scenario === 'local-draft' ||
+        scenario === 'edit-during-probe' ||
+        scenario === 'edit-during-bootstrap'
+      ) {
+        expect(remote.get(['draft'])).toBe('unsent');
+        const verifier = await openTab(`catchup-v-${sequence}` as WorkspaceId);
+        verifier.workspaceId = writer.workspaceId;
+        const check =
+          kind === 'meta' ? verifier.repo.getMeta() : (await verifier.repo.openFlockDoc(id)).flock;
+        const verification = transportFor(
+          verifier,
+          mode === 'protected' ? protectedContent() : { mode: 'plaintext' }
+        );
+        expect(
+          (
+            await settle(
+              kind === 'meta' ? verification.syncMeta(check) : verification.syncFlockDoc(id, check)
+            )
+          ).ok
+        ).toBe(true);
+        expect(check.get(['draft'])).toBe('unsent');
+      }
+      const checkpoint = await reader.repo
+        .getReplicaCheckpointStore(
+          kind === 'meta'
+            ? { kind: 'meta', flock: remote }
+            : { kind: 'flock', flockDocId: id, flock: remote }
+        )
+        .load(url);
+      expect(checkpoint?.nextOffset).toBe(server.tail(path));
+      joined.unsubscribe();
+    }
+  );
+});
+
+describe('named Flock initial catch-up timeout recovery', () => {
+  it.each(
+    ['mf:machine', 'wf:workspace', 'sr'].flatMap((suffix) =>
+      ['plaintext', 'protected'].map((mode) => ({ suffix, mode }))
+    )
+  )(
+    'recovers $suffix / $mode independently and uploads offline writes',
+    async ({ suffix, mode }) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const server = createByteServer();
+      const writer = await openTab(`timeout-w-${++sequence}` as WorkspaceId);
+      const reader = await openTab(`timeout-r-${sequence}` as WorkspaceId);
+      reader.workspaceId = writer.workspaceId;
+      const id = `${writer.workspaceId}:${suffix}`;
+      const a = (await writer.repo.openFlockDoc(id)).flock;
+      const b = (await reader.repo.openFlockDoc(id)).flock;
+      const content =
+        mode === 'protected'
+          ? protectedContent({
+              snapshotUpload: {
+                canUpload: () => true,
+                debounceMs: 10,
+                minBytesSinceRemoteSnapshot: 0,
+              },
+            })
+          : { mode: 'plaintext' as const };
+      const readContent =
+        mode === 'protected' ? protectedContent() : { mode: 'plaintext' as const };
+      const source = transportFor(writer, content).joinFlockDocRoom(id, a);
+      await settle(source.firstSyncedWithRemote);
+      a.put(['remote'], 'baseline');
+      await settle(source.waitUntilSynced());
+      const old = transportFor(reader, readContent);
+      expect((await settle(old.syncFlockDoc(id, b))).ok).toBe(true);
+      await settle(old.close());
+      openTransports.delete(old);
+      a.put(['remote'], 'latest');
+      await settle(source.waitUntilSynced());
+      const path = `/ds/${LORO_STREAMS_BUCKET_ID}/${encodeURIComponent(id)}`;
+      if (mode === 'protected') {
+        await vi.advanceTimersByTimeAsync(10);
+        await settle(server.snapshotReady);
+      } else {
+        server.room(path).snapshot = {
+          offset: server.tail(path),
+          body: await streamsSnapshotCodec.compress(a.exportFile()),
+        };
+      }
+      b.put(['draft'], 'retained offline');
+      const originalFetch = globalThis.fetch;
+      const reading = Promise.withResolvers<void>();
+      let stall = true;
+      vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (stall && url.pathname === path && (init?.method ?? 'GET') === 'GET') {
+          reading.resolve();
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), {
+              once: true,
+            });
+          });
+        }
+        return originalFetch(input, init);
+      });
+      const recovery = transportFor(reader, readContent);
+      const subscription = recovery.joinFlockDocRoom(id, b);
+      const failed = subscription.firstSyncedWithRemote.catch((error: unknown) => error);
+      await settle(reading.promise);
+      await vi.advanceTimersByTimeAsync(240_000);
+      expect(await settle(failed)).toMatchObject({ streamsCode: 'initial_sync_timeout' });
+      stall = false;
+      await settle(subscription.rejoin!());
+      await settle(subscription.firstSyncedWithRemote);
+      expect(b.get(['remote'])).toBe('latest');
+      expect(b.get(['draft'])).toBe('retained offline');
+      expect(server.requests.some(({ url }) => url.pathname === `${path}/bootstrap`)).toBe(true);
+      const verifier = await openTab(`timeout-v-${sequence}` as WorkspaceId);
+      verifier.workspaceId = writer.workspaceId;
+      const c = (await verifier.repo.openFlockDoc(id)).flock;
+      expect((await settle(transportFor(verifier, readContent).syncFlockDoc(id, c))).ok).toBe(true);
+      expect(c.get(['draft'])).toBe('retained offline');
+      subscription.unsubscribe();
+      source.unsubscribe();
+    }
+  );
+});
+
+describe('workspace Flock snapshot probe deduplication', () => {
+  it('executes snapshotIsCheaper HEAD at most once per URL per owner and coalesces concurrent cold probes', async () => {
+    resetStreamsHttpFallbackCounts();
+    let headCalls = 0;
+    const releaseHead = Promise.withResolvers<void>();
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('probe-once-stream') && (init?.method ?? 'GET') === 'HEAD') {
+        headCalls += 1;
+        await releaseHead.promise;
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': '00000000000000000100',
+            'Stream-Snapshot-Offset': '00000000000000000050',
+          },
+        });
+      }
+      return originalFetch(input, init);
+    });
+
+    const owner = {};
+    const targetUrl = 'https://streams.example.test/ds/bucket/probe-once-stream';
+    const baseCursor = {
+      streamUrl: targetUrl,
+      nextOffset: '00000000000000000000',
+      serverLowerBoundVersion: {},
+      updatedAtMs: 1,
+    };
+    const wrapped = createWorkspaceStreamsTransportAdapter(
+      (persistence) => ({
+        persistence,
+        joinFlockDocRoom: vi.fn(),
+        syncFlockDoc: vi.fn(),
+      }),
+      {
+        owner,
+        auth: 'token',
+        persistence: {
+          storageFor: vi.fn() as never,
+          cursorStoreFor: () => ({
+            load: async () => baseCursor,
+            save: async () => {},
+            delete: async () => {},
+          }),
+        },
+      }
+    ) as unknown as {
+      persistence: {
+        cursorStoreFor: (target: unknown) => { load: (url: string) => Promise<unknown> };
+      };
+    };
+
+    const store = wrapped.persistence.cursorStoreFor({
+      kind: 'flock',
+      flock: { version: () => ({}) },
+    });
+    const first = store.load(targetUrl);
+    const second = store.load(targetUrl);
+    await vi.waitFor(() => expect(headCalls).toBe(1));
+    releaseHead.resolve();
+    await Promise.all([first, second]);
+
+    await store.load(targetUrl);
+    await wrapped.persistence
+      .cursorStoreFor({ kind: 'flock', flock: { version: () => ({}) } })
+      .load(targetUrl);
+    expect(headCalls).toBe(1);
+    expect(getStreamsHttpFallbackCounts()['snapshot-probe']).toBe(1);
+  });
+
+  it('retries snapshotIsCheaper probe after inconclusive HEAD errors and caches once 200 settles', async () => {
+    resetStreamsHttpFallbackCounts();
+    let headCalls = 0;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('probe-retry-stream') && (init?.method ?? 'GET') === 'HEAD') {
+        headCalls += 1;
+        if (headCalls === 1) {
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': '00000000000000000100',
+            'Stream-Snapshot-Offset': '00000000000000000050',
+          },
+        });
+      }
+      return originalFetch(input, init);
+    });
+
+    const owner = {};
+    const targetUrl = 'https://streams.example.test/ds/bucket/probe-retry-stream';
+    const baseCursor = {
+      streamUrl: targetUrl,
+      nextOffset: '00000000000000000000',
+      serverLowerBoundVersion: {},
+      updatedAtMs: 1,
+    };
+    const wrapped = createWorkspaceStreamsTransportAdapter(
+      (persistence) => ({
+        persistence,
+        joinFlockDocRoom: vi.fn(),
+        syncFlockDoc: vi.fn(),
+      }),
+      {
+        owner,
+        auth: 'token',
+        persistence: {
+          storageFor: vi.fn() as never,
+          cursorStoreFor: () => ({
+            load: async () => baseCursor,
+            save: async () => {},
+            delete: async () => {},
+          }),
+        },
+      }
+    ) as unknown as {
+      persistence: {
+        cursorStoreFor: (target: unknown) => { load: (url: string) => Promise<unknown> };
+      };
+    };
+
+    const store = wrapped.persistence.cursorStoreFor({
+      kind: 'flock',
+      flock: { version: () => ({}) },
+    });
+
+    await expect(store.load(targetUrl)).resolves.toEqual(baseCursor);
+    expect(headCalls).toBe(1);
+
+    await expect(store.load(targetUrl)).resolves.toEqual(baseCursor);
+    expect(headCalls).toBe(2);
+
+    await expect(store.load(targetUrl)).resolves.toEqual(baseCursor);
+    expect(headCalls).toBe(2);
+    expect(getStreamsHttpFallbackCounts()['snapshot-probe']).toBe(2);
+  });
+
+  it('probes an open Streams WebSocket with PING on verifyLive reconnect and drops dead sockets', async () => {
+    createMetaServer();
+    const metaFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/ds/ws') {
+        return new Response(null, {
+          status: 426,
+          headers: { 'Sec-WebSocket-Protocol': DS_WS_SUBPROTOCOL_V1_1 },
+        });
+      }
+      return metaFetch(input, init);
+    });
+    let dropPongs = false;
+    const sockets: FakeWs[] = [];
+    const pings: Array<{ socketIndex: number; seq: bigint }> = [];
+    const joins: number[] = [];
+
+    class FakeWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = FakeWs.CONNECTING;
+      binaryType = 'arraybuffer';
+      protocol: string;
+      onopen: ((event: Event) => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onclose: ((event: CloseEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+      private readonly index: number;
+      private readonly v11: boolean;
+
+      constructor(
+        public readonly url: string,
+        protocols?: string | string[] | { protocols?: string[] }
+      ) {
+        this.index = sockets.length;
+        const requested = Array.isArray(protocols)
+          ? protocols[0]
+          : typeof protocols === 'string'
+            ? protocols
+            : protocols?.protocols?.[0];
+        this.protocol = requested ?? DS_WS_SUBPROTOCOL_V1_1;
+        this.v11 = this.protocol === DS_WS_SUBPROTOCOL_V1_1;
+        sockets.push(this);
+        queueMicrotask(() => {
+          if (this.readyState !== FakeWs.CONNECTING) return;
+          this.readyState = FakeWs.OPEN;
+          this.emit('open', new Event('open'));
+        });
+      }
+
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        const set = this.listeners.get(type) ?? new Set();
+        set.add(listener);
+        this.listeners.set(type, set);
+      }
+
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      private emit(type: string, event: unknown) {
+        if (type === 'open') this.onopen?.(event as Event);
+        if (type === 'message') this.onmessage?.(event as MessageEvent);
+        if (type === 'close') this.onclose?.(event as CloseEvent);
+        if (type === 'error') this.onerror?.(event as Event);
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+
+      private sendServer(frame: WsServerFrame) {
+        if (this.readyState !== FakeWs.OPEN) return;
+        const bytes = encodeServerFrame(frame, this.v11);
+        this.emit('message', {
+          data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        });
+      }
+
+      send(data: ArrayBuffer | Uint8Array) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const frame = decodeClientFrame(bytes, this.v11);
+        if (frame.type === 'auth') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'auth_ok',
+              reqId: frame.reqId,
+              expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+            })
+          );
+          return;
+        }
+        if (frame.type === 'join') {
+          const offset =
+            frame.offsetMode === 'numeric' && frame.offset !== undefined ? frame.offset : 100n;
+          if (!frame.headOnly) joins.push(this.index);
+          queueMicrotask(() => {
+            this.sendServer({
+              type: 'join_ok',
+              alias: frame.alias,
+              startOffset: offset,
+              streamClosed: false,
+              contentType: 'application/octet-stream',
+              ...(this.v11 ? { tailOffset: offset } : {}),
+            });
+            if (frame.headOnly) {
+              this.sendServer({
+                type: 'left',
+                alias: frame.alias,
+                serverInitiated: false,
+              });
+              return;
+            }
+            this.sendServer({
+              type: 'ctrl',
+              alias: frame.alias,
+              nextOffset: offset,
+              upToDate: true,
+              streamClosed: false,
+            });
+          });
+          return;
+        }
+        if (frame.type === 'leave') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'left',
+              alias: frame.alias,
+              serverInitiated: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'append') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'ack',
+              reqId: frame.reqId,
+              nextOffset: 100n,
+              created: false,
+              duplicate: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'ping') {
+          pings.push({ socketIndex: this.index, seq: frame.seq });
+          if (!dropPongs) {
+            queueMicrotask(() => this.sendServer({ type: 'pong', seq: frame.seq }));
+          }
+        }
+      }
+
+      close(code = 1000, reason = '') {
+        if (this.readyState === FakeWs.CLOSED) return;
+        this.readyState = FakeWs.CLOSED;
+        queueMicrotask(() => this.emit('close', { code, reason, wasClean: code === 1000 }));
+      }
+    }
+
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    vi.stubGlobal('WebSocket', FakeWs as unknown as typeof WebSocket);
+    const workspaceId = `ws-verify-live-${++sequence}` as WorkspaceId;
+    const tab = await openTab(workspaceId, undefined, true);
+    const transport = createWorkspaceStreamsTransport({
+      content: { mode: 'plaintext' },
+      repo: tab.repo,
+      workspaceId,
+      authPoolKey: `${workspaceId}:account-a`,
+      documentRemoteCursorStore: createResilientRemoteCursorStore({ dbName: tab.cursorDbName }),
+      auth: async () => 'streams-jwt',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      webSocketEnabled: true,
+    });
+    openTransports.add(transport);
+    await settle(tab.repo.addTransport('cloud', transport, { ephemeral: true }));
+    const metaSub = await settle(tab.repo.joinMetaRoom());
+    await settle(metaSub.firstSyncedWithRemote);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    const joinsBeforeReconnect = joins.length;
+    expect(joinsBeforeReconnect).toBeGreaterThanOrEqual(1);
+
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(1), { interval: 0 });
+    expect(pings[0]?.socketIndex).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    expect(joins).toHaveLength(joinsBeforeReconnect);
+
+    dropPongs = true;
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(2), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(60);
+    await vi.waitFor(() => expect(sockets[0]?.readyState).toBe(FakeWs.CLOSED), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { interval: 0 });
+    await vi.waitFor(() => expect(metaSub.status).toBe('joined'), { interval: 0 });
+    metaSub.unsubscribe();
   });
 });

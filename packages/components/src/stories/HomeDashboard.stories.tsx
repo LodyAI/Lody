@@ -1,9 +1,11 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 
 import { FOCUS_TUNING, tuneFocusMotion } from '@/components/chat/home/focus-motion';
 import { HomeDashboard } from '@/components/chat/home/home-dashboard';
 import { WebChatLandingScreen } from '@/components/chat/web-chat-landing-screen';
+import { getWebWorkspaceLayoutRootClassName } from '@/components/workspace-layout-utils';
 import {
   HOME_WEEK_NOW,
   HOME_WEEK_USAGE_SOURCES,
@@ -13,6 +15,16 @@ import {
   homeWeekFixture,
   homeWeekUsageFixture,
 } from './fixtures/home-week';
+const storyLayout = stylex.create({
+  frame: {
+    width: '720px',
+    'max-width': '100%',
+    'border-radius': 'var(--radius-2xl)',
+    'background-color': 'hsl(var(--background) / 1)',
+    padding: 'calc(var(--spacing) * 10)',
+    color: 'hsl(var(--foreground) / 1)',
+  },
+});
 
 const meta = {
   title: 'Chat/HomeDashboard',
@@ -24,7 +36,7 @@ const meta = {
       context.parameters.layout === 'fullscreen' ? (
         <Story />
       ) : (
-        <div className="w-[720px] max-w-full rounded-2xl bg-background p-10 text-foreground">
+        <div {...stylex.props(storyLayout.frame)}>
           <Story />
         </div>
       ),
@@ -46,14 +58,23 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** What the agents are doing: what needs you, the plan usage, what runs, what finished, what to pick back up. */
+/**
+ * What the agents are doing: what needs you, the plan usage, what runs, what finished, what to
+ * pick back up. The usage tile draws the plan's two segments side by side — the 5-hour one and the
+ * week — each with its own percent used and its own reset; the week's used to be dropped.
+ */
 export const Now: Story = {};
 
-/** The 5-hour window is nearly spent; the Codex reset the forecast knows about sits beside it. */
+export const NoAgentsRunning: Story = {
+  args: { now: homeNowFixture('idle') },
+};
+
+/**
+ * The 5-hour window is nearly spent, shown beside the weekly window with both reset times.
+ */
 export const NowNearReset: Story = {
   args: {
     usage: homeWeekUsageFixture('nearReset'),
-    forecast: { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' },
   },
 };
 
@@ -62,9 +83,14 @@ export const NowWithoutUsage: Story = {
   args: { usage: null },
 };
 
-/** Nothing running or waiting: every list at its title in its place, beside the usage. */
+/** Nothing running or waiting: one quiet card sits beside the usage. */
 export const AllQuiet: Story = {
   args: { now: homeNowFixture('quiet') },
+};
+
+/** The first agent of the afternoon: the quiet card gives way to the lists. */
+export const FirstAgent: Story = {
+  args: { now: homeNowFixture('starting') },
 };
 
 /** The last seven days, switched to from the line; both segments keep their summaries. */
@@ -96,11 +122,31 @@ function landingAt(height: string, storyArgs: Story['args'] = { defaultBoard: 'n
 /** The real landing stage: switching boards keeps the line in place; folding re-centres it. */
 export const Landing: Story = landingAt('100vh', {});
 
+/** The wide native shell applies the keyboard offset once at the workspace root. */
+export const LandingNativeKeyboard: Story = {
+  parameters: { layout: 'fullscreen' },
+  render: () => (
+    <div className={getWebWorkspaceLayoutRootClassName()}>
+      <WebChatLandingScreen title="New chat" composer={<textarea aria-label="Draft" />} />
+    </div>
+  ),
+};
+
+/** The landing with nothing going on: one quiet card sits beside the usage. */
+export const LandingQuiet: Story = landingAt('100vh', {
+  now: homeNowFixture('quiet'),
+});
+
+/** The landing with the first agent of the afternoon running: the lists take their places back. */
+export const LandingFirstAgent: Story = landingAt('100vh', { now: homeNowFixture('starting') });
+
 /**
  * A short window under load: the lists give way to the rows the stage has room for, lower lists
  * first, and both columns end on one line. "Show all" opens a whole list over its column.
  */
-export const LandingShortWindow: Story = landingAt('620px');
+export const LandingShortWindow: Story = landingAt('620px', {
+  usage: homeWeekUsageFixture('nearReset'),
+});
 
 type MotionArgs = typeof FOCUS_TUNING;
 

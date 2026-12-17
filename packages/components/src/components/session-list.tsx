@@ -1,9 +1,13 @@
+import { NativePluginRow } from '../plugins/shell-surfaces';
 import { isElectronRenderer } from '@/lib/electron';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { SessionWindowMenuItem } from './session-window-menu-item';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
+import { themeColors } from '../style/theme-colors.stylex';
+import { sidebar } from './sidebar.tokens.stylex';
+import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
   DndContext,
@@ -23,18 +27,22 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   Archive,
+  Trash2,
   ChevronDown,
   GitBranch,
   GitPullRequest,
   GripVertical,
   Link2,
   LockKeyhole,
-  Mail,
+  MailOpen,
   Pencil,
   Pin,
   PinOff,
   Plus,
   Users,
+  Folders,
+  MoreHorizontal,
+  SquarePen,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
@@ -49,21 +57,22 @@ import {
 } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
-import type {
-  LocalProjectHistoryProvider,
-  MachineId,
-  PrStatus,
-  SessionHistoryBackendKind,
-  SessionId,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type MachineId,
+  type PrDisplayStatus,
+  type PrStatus,
+  type SessionHistoryBackendKind,
+  type SessionId,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import {
   ONLY_CHATS_KEY,
   sidebarCollapsedOpenedBySessionsAtom,
-  sidebarShowFullListAtom,
+  sidebarRevealedRowsAtom,
   toggleSidebarCollapsedOpenedBySessionAtom,
 } from '@/atoms/focus-layer';
 import { sidebarShowBranchNamesAtom } from '@/atoms/sidebar-state';
@@ -73,9 +82,12 @@ import {
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
   pinnedFirstRootRank,
+  resolveSidebarRowOpenerRootId,
+  resolveSidebarRowParentId,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
+import { recordPinnedDragOrigin } from '@/lib/pinned-drop-settle';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
@@ -85,15 +97,22 @@ import {
   SessionPrIcon,
   SessionRowAuthorAvatar,
   SessionRowLeadingSlot,
+  SessionRowMenuButton,
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SessionMergeablePill,
   SessionOpenedByTreeRow,
   SessionRowOpenedByMenuItems,
+  SessionRowParentMenuItems,
   SidebarListSkeleton,
+  buildFoldedChildrenActivityMap,
   buildSessionRowOpenedByTreeSlot,
+  SIDEBAR_HOVER_ACTION_CLASS,
+  SIDEBAR_MENU_TRIGGER_OPEN_CLASS,
   SIDEBAR_ROW_LIST_CLASS,
   SIDEBAR_GROUP_LABEL_CLASS,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SIDEBAR_ROW_TEXT_CLASS,
   SIDEBAR_CAPTION_TEXT_CLASS,
   SidebarSessionMetaLine,
@@ -101,18 +120,471 @@ import {
   SidebarGroupActivityMark,
   SIDEBAR_UNSENT_TITLE_CLASS,
   summarizeSidebarGroupActivity,
+  type SidebarGroupActivity,
   useSessionUnsentNewConversation,
-  withSessionSendStates,
 } from '@/components/sidebar-row-shared';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  detachSessionParentWithToast,
+  useOpenParentConversationPicker,
+} from '@/components/sessions/parent-conversation-picker-dialog';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual } from '@/lib/sidebar-row-identity';
 
-export type { PrStatus };
+export type { PrDisplayStatus, PrStatus };
+
+/**
+ * The parts of a session row that were Tailwind. The row's own box, ink and
+ * fills come from `sidebarSurface`; these are the pieces around it.
+ */
+const GROUP_HOVER = ':is(:where(.group):hover *)';
+const rowStyles = stylex.create({
+  treeGroup: { display: 'flex', minWidth: 0, flexDirection: 'column', gap: '1px' },
+  treeGroupGutter: { position: 'relative', paddingBottom: '1px', marginBottom: '-1px' },
+  swipeRoot: { borderRadius: 'var(--radius-md)' },
+  swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
+  projectFolderDesktop: {
+    opacity: { default: 1, '@media (hover: hover)': { [GROUP_HOVER]: 0 } },
+  },
+  projectChevronDesktop: {
+    opacity: { default: 0, '@media (hover: hover)': { [GROUP_HOVER]: 1 } },
+  },
+  anchorFocus: {
+    boxShadow: {
+      default: null,
+      ':has(a:focus-visible)':
+        'inset 0 0 0 1px color-mix(in oklab, hsl(var(--sidebar-ring) / 1) 40%, transparent)',
+    },
+  },
+  groupLabelHover: {
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--sidebar-foreground-muted) / 1) 80%, transparent)',
+      ':hover': 'hsl(var(--sidebar-foreground) / 1)',
+    },
+  },
+  groupLabelInk: {
+    color: 'color-mix(in oklab, hsl(var(--sidebar-foreground-muted) / 1) 80%, transparent)',
+  },
+  // Project-group declarations keep element-local app variables, including scoped themes.
+  projectHeader: {
+    position: 'relative',
+    width: '100%',
+    borderRadius: 'var(--radius-md)',
+    paddingInline: 'calc(var(--spacing) * 2)',
+    paddingBlock: 'calc(var(--spacing) * 1)',
+    textAlign: 'left',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    display: 'flex',
+    minWidth: 0,
+    flex: '1',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 2)',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: 'var(--default-transition-duration)',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  projectHeaderPlain: {
+    backgroundColor: 'transparent',
+    color: 'hsl(var(--sidebar-row-foreground) / 1)',
+  },
+  projectHeaderInteractive: {
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--sidebar-hover) / 1)' },
+      ':is([data-menu-open])': 'hsl(var(--sidebar-hover) / 1)',
+    },
+    color: {
+      default: 'hsl(var(--sidebar-row-foreground) / 1)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--sidebar-hover-foreground) / 1)' },
+      ':is([data-menu-open])': 'hsl(var(--sidebar-hover-foreground) / 1)',
+    },
+  },
+  projectHeaderSelected: {
+    borderColor: 'color-mix(in oklab, hsl(var(--sidebar-ring) / 1) 30%, transparent)',
+    backgroundColor: {
+      default: 'hsl(var(--sidebar-selection) / 1)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--sidebar-selection) / 1)' },
+    },
+    color: 'hsl(var(--sidebar-selection-foreground) / 1)',
+  },
+  projectToggle: {
+    position: 'relative',
+    marginRight: 'calc(var(--spacing) * -1.5)',
+    display: 'flex',
+    height: 'calc(var(--spacing) * 5)',
+    width: 'calc(var(--spacing) * 5)',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  projectGlyph: {
+    position: 'absolute',
+    left: 0,
+    top: '50%',
+    height: 'calc(var(--spacing) * 4)',
+    width: 'calc(var(--spacing) * 4)',
+    translate: '0 calc(calc(1 / 2 * 100%) * -1)',
+    color: 'currentcolor',
+    transitionProperty: 'opacity',
+    transitionDuration: '100ms',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  projectChevron: { transitionProperty: 'opacity,translate,scale,rotate' },
+  projectChevronCollapsed: { rotate: 'calc(90deg * -1)' },
+  projectChevronOpen: { rotate: '0deg' },
+  projectGlyphVisible: { opacity: 1 },
+  projectLabel: {
+    minWidth: 0,
+    flex: '1',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'left',
+  },
+  projectControls: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 0.5)',
+  },
+  projectSmallGlyph: { height: 'calc(var(--spacing) * 3.5)', width: 'calc(var(--spacing) * 3.5)' },
+  projectHeaderWrap: { display: 'flex', alignItems: 'center' },
+  projectHeaderAction: { marginRight: 'calc(var(--spacing) * 2)', flexShrink: 0 },
+  projectDragHandle: { cursor: { default: 'grab', ':active': 'grabbing' }, touchAction: 'none' },
+  projectSortable: {
+    width: '100%',
+    marginBottom: { default: 'calc(var(--spacing) * 0.5)', ':last-child': 0 },
+  },
+  projectDragging: { zIndex: 10, opacity: 0.6 },
+  rowBox: { position: 'relative', width: '100%', textAlign: 'left' },
+  pointer: { cursor: 'pointer' },
+  defaultCursor: { cursor: 'default' },
+  muted: { color: themeColors.mutedForeground },
+  fullWidth: { width: '100%' },
+  dragging: { opacity: 0.6 },
+  spacer: { flex: '1 1 0%' },
+  groupSpacing: { marginBottom: { default: themeSpace[3], ':last-child': 0 } },
+  groupSpacingCollapsed: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
+  projectGroupSpacing: { marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
+  hidden: { opacity: 0 },
+  groupFade: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-session-list-group]):hover')]: 0,
+      },
+    },
+  },
+  groupGlyphReveal: {
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-session-list-group]):hover')]: 1,
+      },
+    },
+  },
+  groupControlReveal: {
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-session-list-group]):hover')]: 1,
+      },
+    },
+    pointerEvents: {
+      default: 'none',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-session-list-group]):hover')]: 'auto',
+      },
+    },
+  },
+  /** The relative time at the row's end. */
+  time: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: themeSpace[1],
+  },
+  timeValue: { userSelect: 'none', fontVariantNumeric: 'tabular-nums' },
+  /** The title's clip box: the marquee measures against it. */
+  titleClip: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+  },
+  title: {
+    display: 'block',
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: 400,
+  },
+  /** The leading slot's box, when the row is two lines. */
+  lineBox: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  /** The stretched link that covers the row. */
+  anchor: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 10,
+    borderRadius: themeRadius.md,
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  /** The row's body: the title, and under it the meta line. */
+  rowContent: { display: 'flex', minWidth: 0 },
+  rowContentTop: { alignItems: 'flex-start' },
+  rowContentCenter: { alignItems: 'center' },
+  rowContentMobile: { gap: themeSpace[1.5] },
+  rowContentDesktop: { gap: themeSpace[2] },
+  metaColumn: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+    gap: themeSpace[1],
+  },
+  /** Without a meta line the column is only a wrapper: it must not make a box. */
+  contents: { display: 'contents' },
+  /** The title's own row. */
+  titleRow: { display: 'flex', alignItems: 'center', gap: themeSpace[1] },
+  pin: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+  },
+  /** The row's end slot: the time and the leading slot's companions. */
+  endRow: { display: 'flex', alignItems: 'center', gap: themeSpace[1.5] },
+  /** The end slot that carries the row's own metrics. */
+  endRowMeta: {
+    display: 'flex',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontVariantNumeric: 'tabular-nums',
+    color: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+  },
+  /** The end slot escapes the stretched link so its own pointer events fire. */
+  endRowRaised: { position: 'relative', zIndex: 20 },
+  archiveIcon: { width: themeSpace[4], height: themeSpace[4] },
+  archiveAction: {
+    backgroundColor: themeColors.sidebarHover,
+    color: themeColors.sidebarHoverForeground,
+  },
+  /** A group: the label row and the conversations under it. */
+  groupStack: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+  groupStackTop: { marginTop: { default: themeSpace[1], ':first-child': 0 } },
+  groupRow: { display: 'flex', alignItems: 'center' },
+  groupRowLabel: { height: sidebar.sectionHeaderHeight },
+  groupRowSection: { height: themeSpace[7] },
+  groupHeader: {
+    position: 'relative',
+    display: 'flex',
+    width: '100%',
+    userSelect: 'none',
+    alignItems: 'center',
+    textAlign: 'left',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  groupHeaderLabel: { height: sidebar.sectionHeaderHeight, gap: themeSpace[1.5] },
+  groupHeaderSectionMobile: { height: themeSpace[7], gap: themeSpace[1] },
+  groupHeaderSectionDesktop: { height: themeSpace[7], gap: themeSpace[0.5] },
+  /** The active group: the pointer's cursor and the ring's edge. */
+  groupHeaderActive: {
+    cursor: 'pointer',
+    borderColor: 'hsl(var(--sidebar-ring) / 0.3)',
+  },
+  groupHeaderPointer: { cursor: 'pointer' },
+  groupHeaderDefault: { cursor: 'default' },
+  groupToggle: {
+    position: 'relative',
+    display: 'flex',
+    height: themeSpace[5],
+    width: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /** The group's own mark, left-anchored on the toggle's centre line. */
+  groupMark: {
+    position: 'absolute',
+    left: 0,
+    top: '50%',
+    translate: '0 -50%',
+    width: themeSpace[4],
+    height: themeSpace[4],
+    transitionProperty: 'opacity',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  /** The chevron on the toggle, with the same left anchor. */
+  groupChevron: {
+    position: 'absolute',
+    left: 0,
+    top: '50%',
+    translate: '0 -50%',
+    width: themeSpace[4],
+    height: themeSpace[4],
+    transitionProperty: 'opacity, translate, scale, rotate',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.out,
+  },
+  groupChevronCollapsed: { rotate: '-90deg' },
+  groupChevronOpen: { rotate: '0deg' },
+  /** The trailing chevron of a group that has no mark of its own. */
+  groupChevronTrailing: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    color: 'currentcolor',
+    transitionProperty: 'opacity, translate, scale, rotate',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.out,
+  },
+  groupName: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'left',
+  },
+  /** The group's new-session button, revealed on hover. */
+  groupNewButton: {
+    marginLeft: 'auto',
+    display: 'inline-flex',
+    height: themeSpace[6],
+    width: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    transitionProperty: 'opacity, background-color, color',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+    opacity: 0,
+    pointerEvents: 'none',
+    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      ':hover': themeColors.sidebarHoverForeground,
+    },
+    // The Tailwind `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`
+    // this button used to carry declared a full box-shadow in the utilities
+    // layer, which erased the app's global inset focus ring, and the app
+    // forces Tailwind's own ring transparent — so the button showed NO focus
+    // indicator of its own. Keep that: no resting shadow, and no focus
+    // shadow.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  /** The group's trailing slot. */
+  groupAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  /** The small square that stands in for the toggle list's chevron. */
+  toggleBox: {
+    display: 'flex',
+    height: themeSpace[4],
+    width: themeSpace[4],
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /** A row's own hairline edge: a transparent border that a focus ring can
+      replace without moving anything. */
+  rowBorder: {
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+  },
+  /** The row that shows the rest of a group. */
+  showMore: {
+    display: 'flex',
+    height: '26px',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+    textAlign: 'left',
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      ':hover': themeColors.sidebarHoverForeground,
+    },
+    // The Tailwind `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`
+    // this row used to carry declared a full box-shadow in the utilities
+    // layer, which erased the app's global inset focus ring, and the app
+    // forces Tailwind's own ring transparent — so the row showed NO focus
+    // indicator of its own. Keep that: no resting shadow, and no focus
+    // shadow.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  smallGlyph: { width: themeSpace[3.5], height: themeSpace[3.5] },
+  /** The drag handle's own box. */
+  dragHandle: {
+    display: 'inline-flex',
+    height: themeSpace[6],
+    width: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    transitionProperty: 'opacity, background-color, color',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+    opacity: 0,
+    pointerEvents: 'none',
+    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      ':hover': themeColors.sidebarHoverForeground,
+    },
+    cursor: { default: 'grab', ':active': 'grabbing' },
+    // The Tailwind `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`
+    // this handle used to carry declared a full box-shadow in the utilities
+    // layer, which erased the app's global inset focus ring, and the app
+    // forces Tailwind's own ring transparent — so the handle showed NO focus
+    // indicator of its own. Keep that: no resting shadow, and no focus
+    // shadow.
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  /** A list's own column: the header action sits above the rows. */
+  listStack: { display: 'flex', flexDirection: 'column' },
+  listHeader: {
+    display: 'flex',
+    height: themeSpace[7],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    paddingRight: themeSpace[2],
+  },
+});
 
 export type SessionListRowOwner = {
   name?: string | null;
@@ -133,12 +605,14 @@ export type SessionListRow = {
    */
   openedBySessionId?: string | null;
   /**
-   * Sidebar row this one nests under — the opener's ROOT Session when the
-   * opener is a child Tab (child Tabs have no sidebar row), otherwise the opener
-   * itself. This is the route half of child-Tab navigation as well as the
-   * nesting target; it never replaces the precise provenance id. Resolved by
-   * `buildSidebarOpenerRowResolver` in `sessions/session-list-rows.ts`.
-   * Falls back to `openedBySessionId` when the caller did not resolve it.
+   * Root route id for creation provenance (`openedBySessionId`), preserved even
+   * after `parentConversationId` detaches or reparents the conversation.
+   */
+  openerRootSessionId?: string | null;
+  /**
+   * Sidebar row this one nests under — respects explicit `parentConversationId`
+   * (`null` detaches as standalone, string attaches to that root), falling back
+   * to the opener's root Session when `parentConversationId` is omitted.
    */
   openedByRowSessionId?: string | null;
   /** Machine the session runs on; the sidebar resolves it to `machineName`. */
@@ -150,7 +624,7 @@ export type SessionListRow = {
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   latestMessageAt: Date | number | string;
@@ -160,17 +634,44 @@ export type SessionListRow = {
   hasUnreadMessages: boolean;
   isOffline: boolean;
   isWaitingPermission: boolean;
+  /** The latest turn ended in failure (`hasFailedLatestTurn`), child Tabs rolled in. */
+  hasFailedTurn?: boolean;
+  /** Auto delivery stopped for this conversation's PR and needs the person. */
+  deliveryStalled?: boolean;
   isPinned?: boolean;
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   owner?: SessionListRowOwner | null;
   sharing?: SessionSharingState;
+  /**
+   * The Project group a multi-repository Session belongs to, from its frozen
+   * `projectRun` snapshot. Such a row is grouped under the group, never under
+   * the repository its legacy `repoFullName` projection names.
+   */
+  projectGroup?: { id: string; name: string } | null;
 };
 
 export type SessionListRepoState = {
   repoFullName: string;
   collapsed: boolean;
 };
+
+/** A Project group shown even before it has a conversation, so one can be started. */
+export type SessionListProjectGroupState = {
+  projectId: string;
+  name: string;
+  collapsed: boolean;
+  /**
+   * Deleted: listed only for the conversations that still name it, under the
+   * name their snapshot recorded. It still folds like any group.
+   */
+  removed?: boolean;
+  /** The current user may delete it (the creator). */
+  canDelete?: boolean;
+};
+
+export const getProjectGroupSessionGroupKey = (projectId: string): string =>
+  `projectGroup:${projectId}`;
 
 export type SessionListRepoMove = {
   activeRepoFullName: string;
@@ -190,6 +691,8 @@ export type SessionListPullRequestOpen = {
 export type SessionListProps = {
   sessions: SessionListRow[];
   repos: SessionListRepoState[];
+  /** Project groups in display order; their rows are matched by `projectGroup.id`. */
+  projectGroups?: SessionListProjectGroupState[];
   isLoading?: boolean;
   chatsCollapsed?: boolean;
   selectedSessionId?: string | null;
@@ -202,9 +705,25 @@ export type SessionListProps = {
   onNavigateSessionTab?: (sessionId: string, tabSessionId: string) => void;
   onToggleRepoCollapsed?: (repoFullName: string) => void;
   onToggleChatsCollapsed?: () => void;
+  onToggleProjectGroupCollapsed?: (groupKey: string) => void;
+  onNewInProjectGroup?: (projectId: string) => void;
+  /** Opens the group's editor; the group row's ⋯ menu offers it. */
+  onOpenProjectGroupSettings?: (projectId: string) => void;
+  onDeleteProjectGroup?: (projectId: string) => void;
+  onArchiveProjectGroupChats?: (sessionIds: string[]) => void;
+  /** Reorders Project groups; receives every listed group id in its new order. */
+  onMoveProjectGroup?: (projectIds: string[]) => void;
+  /** A GitHub repository row's "Edit project…": the editor seeded with it. */
+  onEditRepoProject?: (repoFullName: string) => void;
+  onArchiveRepoChats?: (sessionIds: string[]) => void;
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   /**
@@ -234,13 +753,25 @@ export type SessionListProps = {
   headerAction?: ReactNode;
   /** Content rendered below the standalone header action when no groups remain. */
   emptyState?: ReactNode;
+  /**
+   * Header of the top-level section this list forms (GitHub Worktrees). The
+   * list renders it first in every state, inside its own root, so it pins while
+   * the groups scroll beneath it and leaves with the list's last row.
+   */
+  sectionHeader?: ReactNode;
 };
 
 export type SessionRowGroup = {
   key: string;
   label: string;
-  kind: 'repo' | 'chat';
+  kind: 'repo' | 'chat' | 'projectGroup';
   repoFullName: string | null;
+  /** Set for `projectGroup` groups. */
+  projectId?: string;
+  /** A deleted Project group still listing its conversations: nothing to edit or start. */
+  projectGroupRemoved?: boolean;
+  /** Set for a `projectGroup` the current user may delete. */
+  projectGroupDeletable?: boolean;
   collapsed: boolean;
   sessions: SessionListRow[];
 };
@@ -250,8 +781,7 @@ export const MAX_VISIBLE_SESSIONS = 5;
 /** Tree accessors shared by the renderer and the keyboard navigation model. */
 export const SESSION_ROW_OPENED_BY_TREE_ACCESSORS = {
   getId: (session: SessionListRow) => session.sessionId,
-  getOpenedBySessionId: (session: SessionListRow) =>
-    session.openedByRowSessionId ?? session.openedBySessionId ?? null,
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
 /**
@@ -267,28 +797,29 @@ const EMPTY_TREE_NODES: OpenedBySessionTreeNode<SessionListRow>[] = [];
 
 /**
  * Rows a group renders, in render order, with their "opened by" tree geometry.
- * The preview cap counts TOP-LEVEL rows only, so a collapsed preview never
- * splits an opener from the Sessions it opened.
+ * The cap counts TOP-LEVEL rows only, so a preview never splits an opener from
+ * the Sessions it opened. `revealedRows` is how many extra roots "Show more"
+ * has uncovered beyond {@link MAX_VISIBLE_SESSIONS}.
  */
 export function getVisibleSessionGroupTree(
   group: SessionRowGroup,
-  whetherShowFullList: boolean,
+  revealedRows: number,
   collapsedOpenedBySessionIds?: Record<string, boolean>
 ): OpenedBySessionTreeNode<SessionListRow>[] {
   return buildOpenedBySessionTree(group.sessions, {
     ...SESSION_ROW_OPENED_BY_TREE_ACCESSORS,
     isCollapsed: (openerId) => collapsedOpenedBySessionIds?.[openerId] === true,
     rootRank: sessionRowRootRank,
-    ...(whetherShowFullList ? {} : { maxRoots: MAX_VISIBLE_SESSIONS }),
+    maxRoots: MAX_VISIBLE_SESSIONS + revealedRows,
   });
 }
 
 export function getVisibleSessionGroupRows(
   group: SessionRowGroup,
-  whetherShowFullList: boolean,
+  revealedRows: number,
   collapsedOpenedBySessionIds?: Record<string, boolean>
 ): SessionListRow[] {
-  return getVisibleSessionGroupTree(group, whetherShowFullList, collapsedOpenedBySessionIds).map(
+  return getVisibleSessionGroupTree(group, revealedRows, collapsedOpenedBySessionIds).map(
     (node) => node.item
   );
 }
@@ -309,18 +840,6 @@ function normalizeRepoFullName(value: SessionListRow['repoFullName']): string | 
 function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : null;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: SessionListRow['latestMessageAt']): Date | null {
@@ -352,12 +871,23 @@ export function buildGroups(
   sessions: SessionListRow[],
   repos: SessionListRepoState[],
   chatsCollapsed: boolean,
-  chatsLabel: string = 'Chats'
+  chatsLabel: string = 'Chats',
+  projectGroups: readonly SessionListProjectGroupState[] = []
 ): SessionRowGroup[] {
   const sessionsByRepo = new Map<string, SessionListRow[]>();
   const onlyChats: SessionListRow[] = [];
+  const sessionsByProjectGroup = new Map<string, SessionListRow[]>();
+  const removedProjectGroupNames = new Map<string, string>();
 
   for (const session of sessions) {
+    if (session.projectGroup) {
+      const id = session.projectGroup.id;
+      const list = sessionsByProjectGroup.get(id);
+      if (list) list.push(session);
+      else sessionsByProjectGroup.set(id, [session]);
+      removedProjectGroupNames.set(id, session.projectGroup.name);
+      continue;
+    }
     const repoFullName = normalizeRepoFullName(session.repoFullName);
     if (!repoFullName) {
       onlyChats.push(session);
@@ -369,6 +899,38 @@ export function buildGroups(
   }
 
   const ordered: SessionRowGroup[] = [];
+
+  // Defined groups come first and stay listed while empty: the header is where
+  // a conversation in the group starts. A deleted group keeps its
+  // conversations under the name their snapshot recorded.
+  for (const group of projectGroups) {
+    removedProjectGroupNames.delete(group.projectId);
+    ordered.push({
+      key: getProjectGroupSessionGroupKey(group.projectId),
+      label: group.name,
+      kind: 'projectGroup',
+      repoFullName: null,
+      projectId: group.projectId,
+      ...(group.removed ? { projectGroupRemoved: true } : {}),
+      ...(group.canDelete ? { projectGroupDeletable: true } : {}),
+      collapsed: group.collapsed,
+      sessions: sortSessionRowsByLatestMessage(sessionsByProjectGroup.get(group.projectId) ?? []),
+    });
+  }
+  for (const [projectId, name] of [...removedProjectGroupNames].sort((a, b) =>
+    a[1].localeCompare(b[1])
+  )) {
+    ordered.push({
+      key: getProjectGroupSessionGroupKey(projectId),
+      label: name,
+      kind: 'projectGroup',
+      repoFullName: null,
+      projectId,
+      projectGroupRemoved: true,
+      collapsed: false,
+      sessions: sortSessionRowsByLatestMessage(sessionsByProjectGroup.get(projectId) ?? []),
+    });
+  }
 
   if (onlyChats.length) {
     ordered.push({
@@ -417,15 +979,15 @@ export function buildGroups(
   return ordered;
 }
 
-function reconcileShowFullListByGroups(
-  current: Record<string, boolean>,
+function reconcileRevealedRowsByGroups(
+  current: Record<string, number>,
   groups: SessionRowGroup[]
-): Record<string, boolean> {
-  let next: Record<string, boolean> | null = null;
+): Record<string, number> {
+  let next: Record<string, number> | null = null;
 
   for (const group of groups) {
-    const previousValue = current[group.key] ?? false;
-    const nextValue = group.collapsed ? false : previousValue;
+    const previousValue = current[group.key] ?? 0;
+    const nextValue = group.collapsed ? 0 : previousValue;
 
     if (current[group.key] !== nextValue) {
       next ??= { ...current };
@@ -454,8 +1016,8 @@ function SessionRowTime({
   const now = useStableNow();
   const relativeTime = formatCompactRelativeTime(latestMessageAt, now);
   return (
-    <span className={cn('inline-flex items-center justify-end gap-1', className)}>
-      <span className="select-none tabular-nums">{relativeTime}</span>
+    <span className={cn(stylex.props(rowStyles.time).className, className)}>
+      <span {...stylex.props(rowStyles.timeValue)}>{relativeTime}</span>
     </span>
   );
 }
@@ -499,21 +1061,41 @@ type SessionGroupSectionProps = {
   group: SessionRowGroup;
   selectedSessionId?: string | null;
   activeGroupKey?: string | null;
-  whetherShowFullList: boolean;
+  /** Extra top-level rows revealed beyond {@link MAX_VISIBLE_SESSIONS}. */
+  revealedRows: number;
   onSelectSession?: (sessionId: string) => void;
   onNavigateSessionTab?: (sessionId: string, tabSessionId: string) => void;
   onToggleRepoCollapsed?: (repoFullName: string) => void;
   onToggleChatsCollapsed?: () => void;
+  onToggleProjectGroupCollapsed?: (groupKey: string) => void;
+  onNewInProjectGroup?: (projectId: string) => void;
+  /** Opens the group's editor; the group row's ⋯ menu offers it. */
+  onOpenProjectGroupSettings?: (projectId: string) => void;
+  onDeleteProjectGroup?: (projectId: string) => void;
+  onArchiveProjectGroupChats?: (sessionIds: string[]) => void;
+  /** Reorders Project groups; receives every listed group id in its new order. */
+  onMoveProjectGroup?: (projectIds: string[]) => void;
+  /** A GitHub repository row's "Edit project…": the editor seeded with it. */
+  onEditRepoProject?: (repoFullName: string) => void;
+  onArchiveRepoChats?: (sessionIds: string[]) => void;
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
   onNavigateToNewSession?: (repoFullName?: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
-  onToggleFullList?: (groupKey: string) => void;
+  /** Reveals one more page of top-level rows in this group. */
+  onShowMore?: (groupKey: string) => void;
+  /** Collapses this group back to its preview rows. */
+  onShowLess?: (groupKey: string) => void;
   /** Opener session ids whose opened Sessions are hidden. */
   collapsedOpenedBySessionIds: Record<string, boolean>;
   onToggleOpenedBySessions?: (openerSessionId: string) => void;
@@ -556,6 +1138,7 @@ type SessionGroupRowProps = Pick<
   | 'onArchiveSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
+  | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
@@ -577,6 +1160,7 @@ type SessionGroupRowProps = Pick<
   followsOpener: boolean;
   moreActionsLabel: string;
   beginRename: (sessionId: string, currentTitle: string) => void;
+  foldedChildrenActivity?: SidebarGroupActivity | null;
 };
 
 function measureSidebarSessionTitle(row: HTMLElement, isMobile: boolean) {
@@ -614,6 +1198,14 @@ function setSidebarSessionTitleSwipeOffset(
   );
 }
 
+/** The tree `node` is rebuilt with its group; an unchanged one must not re-render the row. */
+const SESSION_GROUP_ROW_VALUE_KEYS: ReadonlySet<string> = new Set([
+  'node',
+  'foldedChildrenActivity',
+]);
+const sessionGroupRowPropsEqual = (prev: SessionGroupRowProps, next: SessionGroupRowProps) =>
+  sidebarRowPropsEqual(prev, next, SESSION_GROUP_ROW_VALUE_KEYS);
+
 /**
  * One session row of a group. Memoized on its own props so a selection change
  * re-renders only the previously and newly selected rows: a group can hold
@@ -630,11 +1222,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isMobile,
   moreActionsLabel,
   beginRename,
+  foldedChildrenActivity,
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -656,18 +1250,19 @@ const SessionGroupRow = memo(function SessionGroupRow({
   } | null>(null);
   const suppressTitleClickRef = useRef(false);
   const { t } = useTranslation();
+  const openParentPicker = useOpenParentConversationPicker();
   const isSelectable = typeof onSelectSession === 'function';
   const session = node.item;
   const openerSessionId = normalizeSessionRowId(session.openedBySessionId);
-  const openerRootSessionId =
-    normalizeSessionRowId(session.openedByRowSessionId) ?? openerSessionId;
+  const currentParentId = resolveSidebarRowParentId(session);
+  const openerRootSessionId = resolveSidebarRowOpenerRootId(session);
   const showSelectedState = isSelected && !isMobile;
   const prUrl = normalizePrUrl(session.prUrl);
   const prNumber =
     typeof session.prNumber === 'number' && Number.isFinite(session.prNumber)
       ? session.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus = session.prStatus ?? 'open';
   const hasPr = Boolean(prUrl);
@@ -677,9 +1272,16 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // can't clear that field, and the poller stops observing terminal
   // PRs). Gate the pill on the PR still being live.
   const isMergeable =
-    hasPr && session.prReadiness === 'y' && prStatus !== 'merged' && prStatus !== 'closed';
+    hasPr &&
+    session.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !isSelected;
-  const canArchive = typeof onArchiveSession === 'function';
+  const readOnly = session.sharing?.access === 'read';
+  const canArchive = !readOnly && typeof onArchiveSession === 'function';
+  const canRename = !readOnly && typeof onRenameSession === 'function';
+  const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
   const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
   const showInlineArchive = canArchive && !isMobile;
   const isChatSession = groupKind === 'chat';
@@ -718,10 +1320,14 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const useAnchor = typeof sessionHref === 'string' && sessionHref.length > 0;
   const isUnsent = useSessionUnsentNewConversation(session.sessionId);
   const renderTitle = (extraClassName?: string) => (
-    <span className="sidebar-session-title-clip min-w-0 flex-1" data-sidebar-title-clip>
+    <span
+      className={cn('sidebar-session-title-clip', stylex.props(rowStyles.titleClip).className)}
+      data-sidebar-title-clip
+    >
       <span
         className={cn(
-          'sidebar-session-title block max-w-full truncate font-normal',
+          'sidebar-session-title',
+          stylex.props(rowStyles.title).className,
           isUnsent && !showSelectedState && SIDEBAR_UNSENT_TITLE_CLASS,
           extraClassName
         )}
@@ -731,7 +1337,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
       </span>
     </span>
   );
-  const lineBoxClassName = cn('flex shrink-0 items-center', SIDEBAR_ROW_LINE_CLASS);
+  const lineBoxClassName = cn(stylex.props(rowStyles.lineBox).className, SIDEBAR_ROW_LINE_CLASS);
   const handleAnchorClick = useAnchor
     ? (event: ReactMouseEvent<HTMLAnchorElement>) => {
         if (openSessionOnModifiedClick(event, session.sessionId)) return;
@@ -750,7 +1356,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
     : undefined;
   // Mobile keeps swipe-to-archive as the only row gesture; the context
   // menu (and its ⋯ button) is desktop-only. Computed before the row so
-  // the leading slot can show the ⋯ affordance.
+  // the end slot can reveal the ⋯ affordance.
   const canGoToOpener = Boolean(openerSessionId && isSelectable);
   const baseOpenedByTreeSlot = buildSessionRowOpenedByTreeSlot(
     node,
@@ -775,9 +1381,10 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const openedByOpener = openedByTreeSlot?.kind === 'opener' ? openedByTreeSlot : null;
   const canToggleOpenedSessions = openedByOpener !== null;
   const hasStandardMenuActions = Boolean(
-    onRenameSession ||
+    canRename ||
+    canSetParent ||
     onTogglePinSession ||
-    onArchiveSession ||
+    canArchive ||
     canMarkUnread ||
     onCopySessionUrl ||
     shareMenuState ||
@@ -786,6 +1393,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
     (onOpenPullRequest && prUrl)
   );
   const hasMenuActions = !isMobile && (hasStandardMenuActions || canToggleOpenedSessions);
+  const [rowMenuOpen, setRowMenuOpen] = useState(false);
   const row = (
     <div
       key={session.sessionId}
@@ -799,36 +1407,51 @@ const SessionGroupRow = memo(function SessionGroupRow({
       data-sidebar-session-id={session.sessionId}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
-      onDragStart={(event) =>
-        titleSwipeRef.current?.started
-          ? event.preventDefault()
-          : startSessionMentionDrag(event, {
-              sessionId: session.sessionId,
-              title: session.title,
-            })
-      }
+      onDragStart={(event) => {
+        if (titleSwipeRef.current?.started) {
+          event.preventDefault();
+          return;
+        }
+        startSessionMentionDrag(event, {
+          sessionId: session.sessionId,
+          title: session.title,
+        });
+        const groupEl =
+          openedByTreeSlot?.kind !== 'child'
+            ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')
+            : null;
+        const previewEl = groupEl ?? event.currentTarget;
+        if (groupEl && event.dataTransfer?.setDragImage) {
+          const rect = groupEl.getBoundingClientRect();
+          event.dataTransfer.setDragImage(
+            groupEl,
+            event.clientX - rect.left,
+            event.clientY - rect.top
+          );
+        }
+        recordPinnedDragOrigin(session.sessionId, previewEl, event);
+      }}
       className={cn(
-        'group relative w-full text-left',
+        'group',
         // A desktop repo row is two lines (title, then branch and time); chats,
         // nested children and every mobile row stay one. The rest of the metadata (repo /
         // PR / line totals) stays in the desktop hover info card.
         // Hover marks the row with its fill only; the title keeps its color.
         stylex.props(
           sidebarSurface.row,
+          rowStyles.rowBox,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
           showSelectedState
             ? sidebarSurface.selected
-            : isSelectable && !isMobile && sidebarSurface.hover
+            : isSelectable && !isMobile && sidebarSurface.hover,
+          isSelectable ? rowStyles.pointer : rowStyles.defaultCursor
         ).className,
-        'border border-transparent',
+        stylex.props(rowStyles.rowBorder).className,
         // Keyboard-only focus ring. Plain :focus-within also matches
         // after a mouse click (the overlay <a> keeps focus), which
         // left a permanent inset ring on the selected row that read
         // as a misplaced border.
-        useAnchor &&
-          'has-[a:focus-visible]:outline-hidden has-[a:focus-visible]:ring-1 has-[a:focus-visible]:ring-inset has-[a:focus-visible]:ring-sidebar-ring/40',
-        !isSelectable && 'cursor-default',
-        isSelectable && 'cursor-pointer'
+        useAnchor && stylex.props(rowStyles.anchorFocus).className
       )}
       onMouseOver={(event) => {
         if (!event.currentTarget.hasAttribute('data-sidebar-title-measured')) {
@@ -1013,31 +1636,29 @@ const SessionGroupRow = memo(function SessionGroupRow({
           // The overlay anchor covers the row, so it is what a drag
           // starts on; left draggable it would drag its link instead.
           draggable={false}
-          className="absolute inset-0 z-10 rounded-md focus:outline-hidden focus-visible:shadow-none"
+          {...stylex.props(rowStyles.anchor)}
           onClick={handleAnchorClick}
         />
       ) : null}
       <div
-        className={cn(
-          'flex min-w-0',
-          showMetaLine ? 'items-start' : 'items-center',
-          isMobile ? 'gap-1.5' : 'gap-2'
+        {...stylex.props(
+          rowStyles.rowContent,
+          showMetaLine ? rowStyles.rowContentTop : rowStyles.rowContentCenter,
+          isMobile ? rowStyles.rowContentMobile : rowStyles.rowContentDesktop
         )}
       >
         {/* On a two-line row the leading and end slots sit in a box one title line
             tall, so they stay on the title line; otherwise the box disappears. */}
-        <div className={showMetaLine ? lineBoxClassName : 'contents'}>
-          <SessionRowLeadingSlot
-            showMenuButton={hasMenuActions}
-            menuLabel={moreActionsLabel}
-            openedByTree={openedByTreeSlot}
-          />
+        <div
+          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
+        >
+          <SessionRowLeadingSlot openedByTree={openedByTreeSlot} />
         </div>
-        <div className={showMetaLine ? 'flex min-w-0 flex-1 flex-col gap-1' : 'contents'}>
+        <div {...stylex.props(showMetaLine ? rowStyles.metaColumn : rowStyles.contents)}>
           <div
             className={cn(
               // Body role: conversation titles match prose in every organize mode.
-              'flex items-center gap-1',
+              stylex.props(rowStyles.titleRow).className,
               SIDEBAR_ROW_TEXT_CLASS,
               stylex.props(sidebarSurface.title, showSelectedState && sidebarSurface.titleSelected)
                 .className
@@ -1045,19 +1666,14 @@ const SessionGroupRow = memo(function SessionGroupRow({
             // Double-click to rename is scoped to the title only, so it can't
             // be triggered by double-clicking the Archive confirm button.
             onDoubleClick={(e) => {
-              if (typeof onRenameSession !== 'function') return;
+              if (!canRename) return;
               e.preventDefault();
               e.stopPropagation();
               beginRename(session.sessionId, session.title);
             }}
           >
             <SessionRowAuthorAvatar author={session.owner} />
-            {session.isPinned ? (
-              <Pin
-                aria-hidden="true"
-                className="h-3 w-3 shrink-0 text-sidebar-foreground-muted/80"
-              />
-            ) : null}
+            {session.isPinned ? <Pin aria-hidden="true" {...stylex.props(rowStyles.pin)} /> : null}
             {renderTitle()}
           </div>
           {showMetaLine ? (
@@ -1068,41 +1684,66 @@ const SessionGroupRow = memo(function SessionGroupRow({
           ) : null}
         </div>
         {/* Keep PR at the right edge. Line totals stay in the hover card. */}
-        <div className={showMetaLine ? lineBoxClassName : 'contents'}>
+        <div
+          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
+        >
+          <NativePluginRow
+            kind="trailing"
+            sessionId={session.sessionId}
+            active={showSelectedState}
+          />
           <SidebarRowEndSlot
             sessionId={session.sessionId}
+            selected={showSelectedState}
             isWaitingPermission={session.isWaitingPermission}
             isWorking={session.isWorking}
+            hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
+            foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={hasPr ? prStatus : null}
             restIcon={
               isChatSession ? (
-                <span className={cn('flex items-center gap-1.5', useAnchor && 'z-20')}>
+                <span
+                  className={cn(
+                    stylex.props(rowStyles.endRow).className,
+                    useAnchor && stylex.props(rowStyles.endRowRaised).className
+                  )}
+                >
                   <SessionRowTime
                     latestMessageAt={session.latestMessageAt}
-                    className={cn(SIDEBAR_CAPTION_TEXT_CLASS, 'text-muted-foreground')}
+                    className={cn(
+                      SIDEBAR_CAPTION_TEXT_CLASS,
+                      stylex.props(rowStyles.muted).className
+                    )}
                   />
                 </span>
               ) : hasPr || showMergeablePill || isMobile ? (
                 <span
                   className={cn(
                     SIDEBAR_CAPTION_TEXT_CLASS,
-                    'flex select-none items-center gap-1.5 tabular-nums text-sidebar-foreground-muted/80',
-                    useAnchor && 'z-20'
+                    stylex.props(rowStyles.endRowMeta).className,
+                    useAnchor && stylex.props(rowStyles.endRowRaised).className
                   )}
                 >
                   {isMobile ? (
                     <SessionRowTime
                       latestMessageAt={session.latestMessageAt}
-                      className="text-muted-foreground"
+                      className={stylex.props(rowStyles.muted).className}
                     />
                   ) : null}
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   {hasPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={session.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={session.prCiState}
+                      prUrl={session.prUrl}
+                    />
                   ) : null}
                 </span>
               ) : undefined
             }
+            menu={hasMenuActions ? <SessionRowMenuButton label={moreActionsLabel} /> : undefined}
             archive={
               showInlineArchive ? (
                 <SidebarRowArchiveButton
@@ -1120,9 +1761,9 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // Desktop repo rows get a hover info card wrapping the whole row/menu.
   const showInfoCard = !isMobile;
   const menuRow = hasMenuActions ? (
-    <ContextMenu.Root key={session.sessionId}>
+    <ContextMenu.Root key={session.sessionId} onOpenChange={setRowMenuOpen}>
       <ContextMenu.Trigger>{row}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-[180px]">
+      <ContextMenu.Content minWidth={180}>
         <SessionRowOpenedByMenuItems
           opener={openedByOpener}
           goToOpenerLabel={contextMenuLabels.goToOpenerSession}
@@ -1139,7 +1780,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
-            icon={Mail}
+            icon={MailOpen}
             onClick={() => {
               onMarkSessionUnread?.(session.sessionId);
             }}
@@ -1147,7 +1788,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {contextMenuLabels.markUnread}
           </ContextMenu.Item>
         ) : null}
-        {onRenameSession ? (
+        {canRename ? (
           <ContextMenu.Item
             icon={Pencil}
             onClick={() => {
@@ -1157,7 +1798,30 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {contextMenuLabels.rename}
           </ContextMenu.Item>
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || onRenameSession) &&
+        {canSetParent ? (
+          <SessionRowParentMenuItems
+            hasParent={Boolean(currentParentId)}
+            onSetParent={() =>
+              openParentPicker({
+                sessionId: session.sessionId as SessionId,
+                sessionTitle: session.title,
+                onSelectParent: onSetSessionParentConversation
+                  ? async (id, parentId) => {
+                      await onSetSessionParentConversation(id, parentId);
+                    }
+                  : undefined,
+              })
+            }
+            onDetachParent={() =>
+              detachSessionParentWithToast(
+                onSetSessionParentConversation
+                  ? () => onSetSessionParentConversation(session.sessionId, null)
+                  : undefined
+              )
+            }
+          />
+        ) : null}
+        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1175,7 +1839,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           <ContextMenu.Item
             icon={GitBranch}
             onClick={() => {
-              void navigator.clipboard.writeText(session.branchName).catch(() => {});
+              void copyTextToClipboard(session.branchName).catch(() => {});
             }}
           >
             {contextMenuLabels.copyBranch}
@@ -1209,7 +1873,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
         {(openedByOpener ||
           onTogglePinSession ||
           canMarkUnread ||
-          onRenameSession ||
+          canRename ||
+          canSetParent ||
           onCopySessionUrl ||
           session.branchName ||
           shareMenuState) &&
@@ -1251,17 +1916,18 @@ const SessionGroupRow = memo(function SessionGroupRow({
         {(openedByOpener ||
           onTogglePinSession ||
           canMarkUnread ||
-          onRenameSession ||
+          canRename ||
+          canSetParent ||
           onCopySessionUrl ||
           session.branchName ||
           shareMenuState ||
           (onOpenPullRequest && prUrl) ||
           (canGoToOpener && openerSessionId) ||
           isElectronRenderer()) &&
-        onArchiveSession ? (
+        canArchive ? (
           <ContextMenu.Separator />
         ) : null}
-        {onArchiveSession ? (
+        {canArchive ? (
           <ContextMenu.Item
             icon={Archive}
             onClick={() => {
@@ -1282,7 +1948,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // branch is copyable and the PR opens on click.
   const desktopRow = showInfoCard ? (
     <SessionInfoHoverCard
+      extraContent={
+        <NativePluginRow kind="hover" sessionId={session.sessionId} active={showSelectedState} />
+      }
       key={session.sessionId}
+      menuOpen={hasMenuActions && rowMenuOpen}
       kind={isChatSession ? 'chat' : 'github'}
       author={session.owner ?? undefined}
       title={session.title}
@@ -1324,16 +1994,16 @@ const SessionGroupRow = memo(function SessionGroupRow({
       <SwipeActionRow
         key={session.sessionId}
         enabled={isMobile}
-        className="rounded-md"
-        contentClassName="bg-sidebar"
+        rootXstyle={rowStyles.swipeRoot}
+        contentXstyle={rowStyles.swipeContent}
         actions={[
           {
             key: 'archive',
             label: archiveActionLabel,
             ariaLabel: archiveTooltipLabel,
-            icon: <Archive className="h-4 w-4" />,
+            icon: <Archive className={stylex.props(rowStyles.archiveIcon).className} />,
             hideLabel: groupKind === 'chat',
-            className: 'bg-sidebar-hover text-sidebar-hover-foreground',
+            xstyle: rowStyles.archiveAction,
             onClick: () => onArchiveSession?.(session.sessionId),
           },
         ]}
@@ -1348,27 +2018,221 @@ const SessionGroupRow = memo(function SessionGroupRow({
       {rowContent}
     </SessionOpenedByTreeRow>
   );
-});
+}, sessionGroupRowPropsEqual);
+
+/**
+ * A Project group's row, built like a local project's: the group mark turns
+ * into the fold chevron on hover, the row starts a conversation in the group,
+ * and the hover controls are the same ⋯ / new chat / drag handle in the same
+ * places. The ⋯ opens the row's own context menu.
+ */
+function ProjectGroupHeaderRow({
+  group,
+  selected,
+  isMobile,
+  activity,
+  dragHandle,
+  onToggle,
+  onNew,
+  onOpenSettings,
+  onArchiveChats,
+  onDelete,
+  headerAction,
+}: {
+  group: SessionRowGroup;
+  selected: boolean;
+  isMobile: boolean;
+  activity: SidebarGroupActivity | null;
+  dragHandle?: ReactNode;
+  onToggle?: () => void;
+  onNew?: () => void;
+  onOpenSettings?: () => void;
+  onArchiveChats?: (sessionIds: string[]) => void;
+  onDelete?: () => void;
+  headerAction?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const sessionIds = useMemo(() => group.sessions.map((row) => row.sessionId), [group.sessions]);
+  const showMenu =
+    !isMobile && (Boolean(onOpenSettings) || Boolean(onArchiveChats) || Boolean(onDelete));
+  const showNew = !isMobile && Boolean(onNew);
+  const activate = onNew ?? onToggle;
+
+  const row = (
+    <div
+      role={activate ? 'button' : undefined}
+      tabIndex={activate ? 0 : -1}
+      aria-label={group.label}
+      aria-current={selected ? 'page' : undefined}
+      data-id={`group:${group.key}`}
+      data-scope-item="row"
+      data-sidebar-group-key={group.key}
+      data-menu-open={menuOpen ? '' : undefined}
+      className={cn(
+        'group',
+        stylex.props(
+          rowStyles.projectHeader,
+          sidebarSurface.heading,
+          !selected && !isMobile
+            ? rowStyles.projectHeaderInteractive
+            : rowStyles.projectHeaderPlain,
+          selected && rowStyles.projectHeaderSelected,
+          activate ? rowStyles.pointer : rowStyles.defaultCursor
+        ).className,
+        SIDEBAR_ROW_TEXT_CLASS
+      )}
+      onClick={activate}
+      onKeyDown={(event) => {
+        if (!activate || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        activate();
+      }}
+    >
+      <button
+        type="button"
+        {...stylex.props(rowStyles.projectToggle)}
+        aria-label={t('common.toggle', 'Toggle')}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onToggle?.();
+        }}
+      >
+        <Folders
+          aria-hidden="true"
+          className={cn(
+            stylex.props(
+              rowStyles.projectGlyph,
+              isMobile ? rowStyles.hidden : rowStyles.projectFolderDesktop
+            ).className
+          )}
+        />
+        <ChevronDown
+          aria-hidden="true"
+          className={cn(
+            stylex.props(
+              rowStyles.projectGlyph,
+              rowStyles.projectChevron,
+              isMobile ? rowStyles.projectGlyphVisible : rowStyles.projectChevronDesktop,
+              group.collapsed ? rowStyles.projectChevronCollapsed : rowStyles.projectChevronOpen
+            ).className
+          )}
+        />
+      </button>
+      <span {...stylex.props(rowStyles.projectLabel)}>{group.label}</span>
+      {showMenu || showNew || dragHandle ? (
+        <div {...stylex.props(rowStyles.projectControls)}>
+          {showMenu ? (
+            <button
+              type="button"
+              className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
+              aria-label={t('sessions.moreActions', 'More actions')}
+              onClick={(event) => {
+                // Open the row's own right-click menu from a left click.
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = event.currentTarget.getBoundingClientRect();
+                event.currentTarget.dispatchEvent(
+                  new MouseEvent('contextmenu', {
+                    bubbles: true,
+                    cancelable: true,
+                    clientX: Math.round(rect.left),
+                    clientY: Math.round(rect.bottom),
+                  })
+                );
+              }}
+            >
+              <MoreHorizontal {...stylex.props(rowStyles.projectSmallGlyph)} />
+            </button>
+          ) : null}
+          {showNew ? (
+            <button
+              type="button"
+              className={SIDEBAR_HOVER_ACTION_CLASS}
+              aria-label={t('sidebar.projectGroups.newChat', 'New chat in this project group')}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onNew?.();
+              }}
+            >
+              <SquarePen {...stylex.props(rowStyles.projectSmallGlyph)} />
+            </button>
+          ) : null}
+          {dragHandle}
+        </div>
+      ) : null}
+      {activity ? <SidebarGroupActivityMark activity={activity} /> : null}
+    </div>
+  );
+
+  return (
+    <div className={cn('group', stylex.props(rowStyles.projectHeaderWrap).className)}>
+      {showMenu ? (
+        <ContextMenu.Root onOpenChange={setMenuOpen}>
+          <ContextMenu.Trigger render={row} />
+          <ContextMenu.Content minWidth={180}>
+            {onOpenSettings ? (
+              <ContextMenu.Item icon={Folders} onClick={onOpenSettings}>
+                {t('sidebar.projectGroups.settings', 'Edit project group')}
+              </ContextMenu.Item>
+            ) : null}
+            {onArchiveChats ? (
+              <ContextMenu.Item
+                icon={Archive}
+                disabled={sessionIds.length === 0}
+                onClick={() => onArchiveChats(sessionIds)}
+              >
+                {t('sidebar.localProjects.archiveChats', 'Archive chats')}
+              </ContextMenu.Item>
+            ) : null}
+            {/* The same action a folder row offers. */}
+            {onDelete ? (
+              <ContextMenu.Item icon={Trash2} onClick={onDelete}>
+                {t('sidebar.localProjects.remove', 'Remove project')}
+              </ContextMenu.Item>
+            ) : null}
+          </ContextMenu.Content>
+        </ContextMenu.Root>
+      ) : (
+        row
+      )}
+      {headerAction ? (
+        <div {...stylex.props(rowStyles.projectHeaderAction)}>{headerAction}</div>
+      ) : null}
+    </div>
+  );
+}
 
 const SessionGroupSection = memo(function SessionGroupSection({
   group,
   selectedSessionId,
   activeGroupKey,
-  whetherShowFullList,
+  revealedRows,
   onSelectSession,
   onNavigateSessionTab,
   onToggleRepoCollapsed,
   onToggleChatsCollapsed,
+  onToggleProjectGroupCollapsed,
+  onNewInProjectGroup,
+  onOpenProjectGroupSettings,
+  onDeleteProjectGroup,
+  onArchiveProjectGroupChats,
+  onEditRepoProject,
+  onArchiveRepoChats,
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
   onNavigateToNewSession,
   onOpenPullRequest,
-  onToggleFullList,
+  onShowMore,
+  onShowLess,
   collapsedOpenedBySessionIds,
   onToggleOpenedBySessions,
   getSessionHref,
@@ -1383,7 +2247,15 @@ const SessionGroupSection = memo(function SessionGroupSection({
 }: SessionGroupSectionProps) {
   const { t } = useTranslation();
   const moreActionsLabel = t('sessions.moreActions', 'More actions');
-  const showGroupHeaderIcon = group.kind === 'repo';
+  const isProjectGroup = group.kind === 'projectGroup';
+  // A repository row offers the menu a folder row does; touch has no hover menu.
+  const repoMenuEnabled =
+    group.kind === 'repo' &&
+    Boolean(group.repoFullName) &&
+    !isMobile &&
+    (Boolean(onEditRepoProject) || Boolean(onArchiveRepoChats));
+  const [repoMenuOpen, setRepoMenuOpen] = useState(false);
+  const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
   const beginRename = useCallback((sessionId: string, currentTitle: string) => {
     setRenameTarget({ sessionId: sessionId as SessionId, initialTitle: currentTitle });
@@ -1393,11 +2265,23 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const canToggle =
     group.kind === 'repo'
       ? typeof onToggleRepoCollapsed === 'function'
-      : typeof onToggleChatsCollapsed === 'function';
-  const canNavigate = typeof onNavigateToNewSession === 'function';
-  const canCreateNew = typeof onNew === 'function';
+      : isProjectGroup
+        ? typeof onToggleProjectGroupCollapsed === 'function'
+        : typeof onToggleChatsCollapsed === 'function';
+  // A project group starts its conversations from its own handler; the repo
+  // and chat navigation callbacks name a repository, which a group is not.
+  const canNavigate = isProjectGroup
+    ? typeof onNewInProjectGroup === 'function'
+    : typeof onNavigateToNewSession === 'function';
+  const canCreateNew = isProjectGroup
+    ? typeof onNewInProjectGroup === 'function'
+    : typeof onNew === 'function';
   const handleToggleGroup = () => {
     if (!canToggle) return;
+    if (isProjectGroup) {
+      onToggleProjectGroupCollapsed?.(group.key);
+      return;
+    }
     if (group.kind === 'repo' && group.repoFullName) {
       onToggleRepoCollapsed?.(group.repoFullName);
       return;
@@ -1405,230 +2289,371 @@ const SessionGroupSection = memo(function SessionGroupSection({
     if (group.kind === 'chat') onToggleChatsCollapsed?.();
   };
   const handleNavigate = () => {
+    if (isProjectGroup) {
+      if (group.projectId) onNewInProjectGroup?.(group.projectId);
+      return;
+    }
     onNavigateToNewSession?.(group.repoFullName ?? undefined);
   };
 
-  // whetherShowFullList keeps each group in a compact preview by default (latest N),
-  // and only reveals the full list after the user explicitly expands it. The cap
-  // counts TOP-LEVEL rows, so an opener never gets separated from the Sessions
-  // it opened.
-  //
   // `group` is a fresh object on every sidebar data change (live status, new
   // message), so without a memo these O(n) resolutions would re-run at
   // agent-activity frequency just to show five rows. A collapsed group renders
   // nothing, so it skips them entirely.
-  const { canToggleFullList, visibleNodes, showTreeGutter } = useMemo(() => {
+  const { canRevealRows, hasMoreRows, visibleNodes, showTreeGutter } = useMemo(() => {
     if (group.collapsed) {
-      return { canToggleFullList: false, visibleNodes: EMPTY_TREE_NODES, showTreeGutter: false };
+      return {
+        canRevealRows: false,
+        hasMoreRows: false,
+        visibleNodes: EMPTY_TREE_NODES,
+        showTreeGutter: false,
+      };
     }
-    const nodes = getVisibleSessionGroupTree(
-      group,
-      whetherShowFullList,
-      collapsedOpenedBySessionIds
-    );
+    const nodes = getVisibleSessionGroupTree(group, revealedRows, collapsedOpenedBySessionIds);
+    const rootCount = countOpenedByTreeRoots(group.sessions, SESSION_ROW_OPENED_BY_TREE_ACCESSORS);
     return {
-      canToggleFullList: sessionGroupOverflowsPreview(group),
+      canRevealRows: rootCount > MAX_VISIBLE_SESSIONS,
+      hasMoreRows: rootCount > MAX_VISIBLE_SESSIONS + revealedRows,
       visibleNodes: nodes,
       // Only a group that actually contains an MCP-opened Session enables the
       // tree wrapper. Within it, unrelated top-level rows keep flat geometry.
       showTreeGutter: hasOpenedByTreeNesting(nodes),
     };
-  }, [collapsedOpenedBySessionIds, group, whetherShowFullList]);
+  }, [collapsedOpenedBySessionIds, group, revealedRows]);
   // A folded group still says whether anything inside it needs the user.
   const sendStates = useAtomValue(sessionSendStatesAtom);
   const collapsedActivity = useMemo(
     () =>
       group.collapsed
-        ? summarizeSidebarGroupActivity(
-            withSessionSendStates(group.sessions, (row) => row.sessionId, sendStates)
-          )
+        ? summarizeSidebarGroupActivity(group.sessions, sendStates, (row) => row.sessionId)
         : null,
     [group.collapsed, group.sessions, sendStates]
   );
-  const toggleListLabel = whetherShowFullList
-    ? t('sessions.showLess', 'Show less')
-    : t('sessions.showAll', 'Show all ({{count}})', { count: group.sessions.length });
+  const foldedChildrenActivityById = useMemo(
+    () =>
+      buildFoldedChildrenActivityMap(
+        visibleNodes,
+        (row) => row,
+        sendStates,
+        (row) => row.sessionId
+      ),
+    [sendStates, visibleNodes]
+  );
+  const showMoreLabel = t('sessions.showMore', 'Show more');
+  const showLessLabel = t('sessions.showLess', 'Show less');
   const resolvedTrailingContent = trailingContent ?? (group.collapsed ? null : dragHandle);
   // A repo ("loro-dev/loro") is a second-level row like a project: 14px
   // regular in the sidebar row color with a 16px avatar and a hover fill.
   // "Chats" is a top-level group label like a machine or GitHub Worktrees:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
-  // and it scrolls with its conversations.
-  const isGroupLabel = group.kind !== 'repo';
+  // and it sticks over its conversations while they scroll.
+  const isGroupLabel = group.kind === 'chat';
   // A repo row takes its ink from `sidebarSurface.row`.
   const headerBaseColorClass = isGroupLabel ? SIDEBAR_GROUP_LABEL_COLOR_CLASS : undefined;
   const headerTypographyClass = isGroupLabel
     ? SIDEBAR_GROUP_LABEL_CLASS
-    : cn(SIDEBAR_ROW_TEXT_CLASS, 'font-medium');
+    : cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(sidebarSurface.heading).className);
 
   return (
     <div
-      className={cn(
-        'flex flex-col gap-0.5',
-        getSidebarGroupSpacingClass(group.collapsed),
-        // 16px above a top-level group (the repo groups before it end in 12px).
-        isGroupLabel && 'mt-1 first:mt-0'
-      )}
+      className={
+        stylex.props(
+          rowStyles.groupStack,
+          isProjectGroup
+            ? rowStyles.projectGroupSpacing
+            : group.collapsed
+              ? rowStyles.groupSpacingCollapsed
+              : rowStyles.groupSpacing,
+          isGroupLabel && rowStyles.groupStackTop
+        ).className
+      }
     >
-      <div className={cn('group flex items-center', isGroupLabel ? 'h-[26px]' : 'h-7')}>
-        <div
-          role={canNavigate || canToggle ? 'button' : undefined}
-          tabIndex={canNavigate || canToggle ? 0 : -1}
-          data-id={`group:${group.key}`}
-          data-scope-item="row"
-          data-sidebar-group-key={group.key}
-          className={cn(
-            'relative flex w-full select-none items-center text-left',
-            isGroupLabel ? 'h-[26px] gap-1.5' : cn('h-7', isMobile ? 'gap-1' : 'gap-0.5'),
-            'border border-transparent',
-            'min-w-0 flex-1 transition-colors',
-            headerTypographyClass,
-            stylex.props(
-              sidebarSurface.row,
-              showActiveGroupState
-                ? sidebarSurface.selected
-                : canNavigate && !isMobile && !isGroupLabel && sidebarSurface.hover
-            ).className,
-            showActiveGroupState
-              ? 'cursor-pointer border-sidebar-ring/30'
-              : canNavigate
-                ? cn(
-                    'cursor-pointer',
-                    headerBaseColorClass,
-                    !isMobile && isGroupLabel && 'hover:text-sidebar-foreground'
-                  )
-                : canToggle
-                  ? cn('cursor-pointer', headerBaseColorClass)
-                  : cn('cursor-default', headerBaseColorClass)
-          )}
-          onClick={canNavigate ? handleNavigate : handleToggleGroup}
-          onKeyDown={
-            canNavigate
-              ? (e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    handleNavigate();
-                  }
-                }
-              : canToggle
-                ? (e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      handleToggleGroup();
-                    }
-                  }
+      {isProjectGroup ? (
+        <div className={SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS}>
+          <ProjectGroupHeaderRow
+            group={group}
+            selected={showActiveGroupState}
+            isMobile={isMobile}
+            activity={collapsedActivity}
+            dragHandle={dragHandle}
+            onToggle={canToggle ? handleToggleGroup : undefined}
+            onNew={
+              !group.projectGroupRemoved && group.projectId && onNewInProjectGroup
+                ? () => onNewInProjectGroup(group.projectId!)
                 : undefined
-          }
+            }
+            onOpenSettings={
+              !group.projectGroupRemoved && group.projectId && onOpenProjectGroupSettings
+                ? () => onOpenProjectGroupSettings(group.projectId!)
+                : undefined
+            }
+            onArchiveChats={onArchiveProjectGroupChats}
+            onDelete={
+              group.projectGroupDeletable && group.projectId && onDeleteProjectGroup
+                ? () => onDeleteProjectGroup(group.projectId!)
+                : undefined
+            }
+            headerAction={headerAction}
+          />
+        </div>
+      ) : (
+        <div
+          data-session-list-group
+          className={cn(
+            'group',
+            stylex.props(
+              stylex.defaultMarker(),
+              rowStyles.groupRow,
+              isGroupLabel ? rowStyles.groupRowLabel : rowStyles.groupRowSection
+            ).className,
+            isGroupLabel
+              ? SIDEBAR_STICKY_SECTION_HEADER_CLASS
+              : SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS
+          )}
         >
-          {showGroupHeaderIcon ? (
+          {(() => {
+            const headerRow = (
+              <div
+                role={canNavigate || canToggle ? 'button' : undefined}
+                tabIndex={canNavigate || canToggle ? 0 : -1}
+                data-id={`group:${group.key}`}
+                data-scope-item="row"
+                data-sidebar-group-key={group.key}
+                data-menu-open={repoMenuOpen ? '' : undefined}
+                className={cn(
+                  stylex.props(
+                    rowStyles.groupHeader,
+                    isGroupLabel
+                      ? rowStyles.groupHeaderLabel
+                      : isMobile
+                        ? rowStyles.groupHeaderSectionMobile
+                        : rowStyles.groupHeaderSectionDesktop,
+                    showActiveGroupState
+                      ? rowStyles.groupHeaderActive
+                      : canNavigate || canToggle
+                        ? rowStyles.groupHeaderPointer
+                        : rowStyles.groupHeaderDefault,
+                    sidebarSurface.row,
+                    showActiveGroupState
+                      ? sidebarSurface.selected
+                      : canNavigate && !isMobile && !isGroupLabel && sidebarSurface.hover,
+                    !showActiveGroupState &&
+                      isGroupLabel &&
+                      (canNavigate && !isMobile
+                        ? rowStyles.groupLabelHover
+                        : rowStyles.groupLabelInk)
+                  ).className,
+                  headerTypographyClass,
+                  !showActiveGroupState && headerBaseColorClass
+                )}
+                onClick={canNavigate ? handleNavigate : handleToggleGroup}
+                onKeyDown={
+                  canNavigate
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleNavigate();
+                        }
+                      }
+                    : canToggle
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleToggleGroup();
+                          }
+                        }
+                      : undefined
+                }
+              >
+                {showGroupHeaderIcon ? (
+                  <button
+                    type="button"
+                    {...stylex.props(rowStyles.groupToggle)}
+                    onClick={
+                      canToggle
+                        ? (e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleToggleGroup();
+                          }
+                        : undefined
+                    }
+                  >
+                    <GitHubOwnerIcon
+                      repoFullName={group.repoFullName}
+                      className={
+                        stylex.props(
+                          rowStyles.groupMark,
+                          canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
+                        ).className
+                      }
+                    />
+                    {canToggle && (
+                      <ChevronDown
+                        {...stylex.props(
+                          rowStyles.groupChevron,
+                          group.collapsed
+                            ? rowStyles.groupChevronCollapsed
+                            : rowStyles.groupChevronOpen,
+                          !isMobile && rowStyles.groupGlyphReveal
+                        )}
+                      />
+                    )}
+                  </button>
+                ) : null}
+                <span {...stylex.props(rowStyles.groupName)}>{group.label}</span>
+                {!showGroupHeaderIcon && canToggle ? (
+                  <ChevronDown
+                    {...stylex.props(
+                      rowStyles.groupChevronTrailing,
+                      group.collapsed
+                        ? rowStyles.groupChevronCollapsed
+                        : rowStyles.groupChevronOpen,
+                      !group.collapsed && !isMobile && rowStyles.groupGlyphReveal
+                    )}
+                    aria-hidden="true"
+                  />
+                ) : null}
+                <span {...stylex.props(rowStyles.spacer)} aria-hidden="true" />
+                {repoMenuEnabled ? (
+                  <button
+                    type="button"
+                    className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
+                    aria-label={moreActionsLabel}
+                    onClick={(event) => {
+                      // Open the row's own right-click menu from a left click.
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      event.currentTarget.dispatchEvent(
+                        new MouseEvent('contextmenu', {
+                          bubbles: true,
+                          cancelable: true,
+                          clientX: Math.round(rect.left),
+                          clientY: Math.round(rect.bottom),
+                        })
+                      );
+                    }}
+                  >
+                    <MoreHorizontal {...stylex.props(rowStyles.smallGlyph)} />
+                  </button>
+                ) : null}
+                {collapsedActivity ? (
+                  <SidebarGroupActivityMark activity={collapsedActivity} />
+                ) : null}
+              </div>
+            );
+            if (!repoMenuEnabled || !group.repoFullName) return headerRow;
+            const repoFullName = group.repoFullName;
+            return (
+              <ContextMenu.Root onOpenChange={setRepoMenuOpen}>
+                <ContextMenu.Trigger render={headerRow} />
+                <ContextMenu.Content minWidth={180}>
+                  {onEditRepoProject ? (
+                    <ContextMenu.Item
+                      icon={Folders}
+                      onClick={() => onEditRepoProject(repoFullName)}
+                    >
+                      {t(
+                        'sidebar.localProjects.editProject',
+                        'Combine with other folders or repositories…'
+                      )}
+                    </ContextMenu.Item>
+                  ) : null}
+                  {onArchiveRepoChats ? (
+                    <ContextMenu.Item
+                      icon={Archive}
+                      disabled={group.sessions.length === 0}
+                      onClick={() => onArchiveRepoChats(group.sessions.map((row) => row.sessionId))}
+                    >
+                      {t('sidebar.localProjects.archiveChats', 'Archive chats')}
+                    </ContextMenu.Item>
+                  ) : null}
+                </ContextMenu.Content>
+              </ContextMenu.Root>
+            );
+          })()}
+
+          {resolvedTrailingContent}
+
+          {canCreateNew && (
             <button
               type="button"
-              className="relative flex h-5 w-5 shrink-0 items-center justify-center"
-              onClick={
-                canToggle
-                  ? (e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleToggleGroup();
-                    }
-                  : undefined
-              }
+              {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
+              aria-label="New session"
+              onClick={() => onNew?.(group.repoFullName ?? undefined)}
             >
-              <GitHubOwnerIcon
-                repoFullName={group.repoFullName}
-                className={cn(
-                  // Left-anchored (not centered in the 20px button) so its left edge
-                  // lines up with the session rows' leading status slot below.
-                  'absolute left-0 top-1/2 -translate-y-1/2 h-4 w-4 transition-opacity duration-100',
-                  // Mobile: chevron is always shown so the owner avatar must hide
-                  // permanently to avoid the two icons overlapping.
-                  canToggle && isMobile ? 'opacity-0' : cn(canToggle && 'group-hover:opacity-0')
-                )}
-              />
-              {canToggle && (
-                <ChevronDown
-                  className={cn(
-                    'absolute left-0 top-1/2 -translate-y-1/2 h-4 w-4',
-                    'transition-[opacity,translate,scale,rotate] duration-150 ease-out',
-                    isMobile ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                    group.collapsed ? '-rotate-90' : 'rotate-0'
-                  )}
-                />
-              )}
+              <Plus {...stylex.props(rowStyles.smallGlyph)} />
             </button>
-          ) : null}
-          <span className="min-w-0 truncate text-left">{group.label}</span>
-          {!showGroupHeaderIcon && canToggle ? (
-            <ChevronDown
-              className={cn(
-                'h-3.5 w-3.5 shrink-0 text-current',
-                'transition-[opacity,translate,scale,rotate] duration-150 ease-out',
-                group.collapsed || isMobile ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                // Chats is a top-level sidebar section, so its collapsed chevron
-                // stays visible without hover.
-                group.collapsed ? '-rotate-90' : 'rotate-0'
-              )}
-              aria-hidden="true"
-            />
-          ) : null}
-          <span className="flex-1" aria-hidden="true" />
-          {collapsedActivity ? <SidebarGroupActivityMark activity={collapsedActivity} /> : null}
+          )}
+
+          {headerAction ? <div {...stylex.props(rowStyles.groupAction)}>{headerAction}</div> : null}
         </div>
-
-        {resolvedTrailingContent}
-
-        {canCreateNew && (
-          <button
-            type="button"
-            className={cn(
-              'ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm',
-              'text-sidebar-foreground-muted/80 transition-[opacity,background-color,color] duration-100',
-              'opacity-0 pointer-events-none',
-              'group-hover:opacity-100 group-hover:pointer-events-auto',
-              'hover:bg-sidebar-hover hover:text-sidebar-hover-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring/40'
-            )}
-            aria-label="New session"
-            onClick={() => onNew?.(group.repoFullName ?? undefined)}
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        )}
-
-        {headerAction ? <div className="mr-2 shrink-0">{headerAction}</div> : null}
-      </div>
-
+      )}
       {!group.collapsed && (
         <div className={SIDEBAR_ROW_LIST_CLASS}>
-          {visibleNodes.map((node, nodeIndex) => (
-            <SessionGroupRow
-              key={node.item.sessionId}
-              node={node}
-              isSelected={node.item.sessionId === selectedSessionId}
-              groupKind={group.kind}
-              groupRepoFullName={group.repoFullName}
-              showTreeGutter={showTreeGutter}
-              followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
-              isMobile={isMobile}
-              moreActionsLabel={moreActionsLabel}
-              beginRename={beginRename}
-              onSelectSession={onSelectSession}
-              onNavigateSessionTab={onNavigateSessionTab}
-              onArchiveSession={onArchiveSession}
-              onMarkSessionUnread={onMarkSessionUnread}
-              onRenameSession={onRenameSession}
-              onTogglePinSession={onTogglePinSession}
-              onCopySessionUrl={onCopySessionUrl}
-              onShareSessionWithTeam={onShareSessionWithTeam}
-              onOpenPullRequest={onOpenPullRequest}
-              onToggleOpenedBySessions={onToggleOpenedBySessions}
-              getSessionHref={getSessionHref}
-              archiveTooltipLabel={archiveTooltipLabel}
-              archiveActionLabel={archiveActionLabel}
-              archiveConfirmLabel={archiveConfirmLabel}
-              contextMenuLabels={contextMenuLabels}
-            />
-          ))}
-          {canToggleFullList && (
+          {(() => {
+            const treeGroups: {
+              rootId: string;
+              nodes: [number, (typeof visibleNodes)[number]][];
+            }[] = [];
+            visibleNodes.forEach((node, nodeIndex) => {
+              const last = treeGroups[treeGroups.length - 1];
+              if (node.depth === 0 || !last) {
+                treeGroups.push({ rootId: node.item.sessionId, nodes: [[nodeIndex, node]] });
+              } else {
+                last.nodes.push([nodeIndex, node]);
+              }
+            });
+            const renderRow = (node: (typeof visibleNodes)[number], nodeIndex: number) => (
+              <SessionGroupRow
+                key={node.item.sessionId}
+                node={node}
+                isSelected={node.item.sessionId === selectedSessionId}
+                groupKind={group.kind}
+                groupRepoFullName={group.repoFullName}
+                showTreeGutter={showTreeGutter}
+                followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
+                isMobile={isMobile}
+                moreActionsLabel={moreActionsLabel}
+                beginRename={beginRename}
+                foldedChildrenActivity={foldedChildrenActivityById.get(node.id) ?? null}
+                onSelectSession={onSelectSession}
+                onNavigateSessionTab={onNavigateSessionTab}
+                onArchiveSession={onArchiveSession}
+                onMarkSessionUnread={onMarkSessionUnread}
+                onRenameSession={onRenameSession}
+                onSetSessionParentConversation={onSetSessionParentConversation}
+                onTogglePinSession={onTogglePinSession}
+                onCopySessionUrl={onCopySessionUrl}
+                onShareSessionWithTeam={onShareSessionWithTeam}
+                onOpenPullRequest={onOpenPullRequest}
+                onToggleOpenedBySessions={onToggleOpenedBySessions}
+                getSessionHref={getSessionHref}
+                archiveTooltipLabel={archiveTooltipLabel}
+                archiveActionLabel={archiveActionLabel}
+                archiveConfirmLabel={archiveConfirmLabel}
+                contextMenuLabels={contextMenuLabels}
+              />
+            );
+            return treeGroups.map((treeGroup) =>
+              treeGroup.nodes.length > 1 ? (
+                <div
+                  key={treeGroup.rootId}
+                  data-session-tree-group={treeGroup.rootId}
+                  {...stylex.props(
+                    rowStyles.treeGroup,
+                    showTreeGutter && rowStyles.treeGroupGutter
+                  )}
+                >
+                  {treeGroup.nodes.map(([nodeIndex, node]) => renderRow(node, nodeIndex))}
+                </div>
+              ) : (
+                renderRow(treeGroup.nodes[0]![1], treeGroup.nodes[0]![0])
+              )
+            );
+          })()}
+          {canRevealRows && hasMoreRows && (
             <button
               type="button"
               data-id={`show-more:${group.key}`}
@@ -1637,25 +2662,89 @@ const SessionGroupSection = memo(function SessionGroupSection({
               className={cn(
                 // Same height as a conversation row (3px padding + 1px borders + 18px line).
                 SIDEBAR_CAPTION_TEXT_CLASS,
-                'flex h-[26px] select-none items-center gap-2 rounded-md px-2 text-left text-sidebar-foreground-muted/80',
-                'transition-colors',
-                'hover:bg-sidebar-hover hover:text-sidebar-hover-foreground',
-                'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring/40'
+                stylex.props(rowStyles.showMore).className
               )}
-              aria-label={toggleListLabel}
-              onClick={() => onToggleFullList?.(group.key)}
+              aria-label={showMoreLabel}
+              onClick={() => onShowMore?.(group.key)}
             >
-              <span className="flex h-4 w-4 items-center justify-center" aria-hidden="true" />
-              <span>{toggleListLabel}</span>
+              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
+              <span>{showMoreLabel}</span>
+            </button>
+          )}
+          {canRevealRows && revealedRows > 0 && (
+            <button
+              type="button"
+              data-id={`show-less:${group.key}`}
+              data-scope-item="row"
+              data-sidebar-show-less={group.key}
+              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(rowStyles.showMore).className)}
+              aria-label={showLessLabel}
+              onClick={() => onShowLess?.(group.key)}
+            >
+              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
+              <span>{showLessLabel}</span>
             </button>
           )}
         </div>
       )}
-      <RenameSessionDialogView
+      <RenameSessionDialog
         target={renameTarget}
         onClose={() => setRenameTarget(null)}
         onRename={(sessionId, nextTitle) => onRenameSession?.(sessionId, nextTitle)}
       />
+    </div>
+  );
+}, sessionGroupPropsEqual);
+
+/**
+ * A Project group that can be dragged within its section. The handle sits
+ * among the row's hover controls, where a local project keeps its own.
+ */
+const SortableProjectGroupSection = memo(function SortableProjectGroupSection({
+  group,
+  canReorder,
+  ...props
+}: Omit<SessionGroupSectionProps, 'dragHandle' | 'trailingContent'> & {
+  canReorder: boolean;
+}) {
+  const { t } = useTranslation();
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: group.key, disabled: !canReorder });
+  const constrainedTransform = transform ? { ...transform, x: 0, scaleX: 1, scaleY: 1 } : null;
+  const dragHandle = canReorder ? (
+    <button
+      type="button"
+      ref={setActivatorNodeRef}
+      className={cn(
+        SIDEBAR_HOVER_ACTION_CLASS,
+        stylex.props(rowStyles.projectDragHandle).className
+      )}
+      aria-label={t('sidebar.projectGroups.reorder', 'Reorder project group')}
+      {...attributes}
+      {...listeners}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <GripVertical {...stylex.props(rowStyles.projectSmallGlyph)} />
+    </button>
+  ) : undefined;
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(constrainedTransform), transition }}
+      {...stylex.props(rowStyles.projectSortable, isDragging && rowStyles.projectDragging)}
+    >
+      <SessionGroupSection {...props} group={group} dragHandle={dragHandle} />
     </div>
   );
 }, sessionGroupPropsEqual);
@@ -1696,19 +2785,12 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
     <button
       type="button"
       ref={setActivatorNodeRef}
-      className={cn(
-        'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm',
-        'text-sidebar-foreground-muted/80 transition-[opacity,background-color,color] duration-100',
-        'opacity-0 pointer-events-none',
-        'group-hover:opacity-100 group-hover:pointer-events-auto',
-        'hover:bg-sidebar-hover hover:text-sidebar-hover-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring/40',
-        'cursor-grab active:cursor-grabbing'
-      )}
+      {...stylex.props(rowStyles.dragHandle, rowStyles.groupControlReveal)}
       aria-label="Reorder repo"
       {...attributes}
       {...listeners}
     >
-      <GripVertical className="h-3.5 w-3.5" />
+      <GripVertical {...stylex.props(rowStyles.smallGlyph)} />
     </button>
   ) : null;
   const trailingContent = dragHandle;
@@ -1719,10 +2801,10 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
       style={style}
       // The group spacing lives on this sortable wrapper: inside it the section
       // is always `:last-child`, so its own `last:mb-0` would erase the gap.
-      className={cn(
-        'w-full',
-        getSidebarGroupSpacingClass(group.collapsed),
-        isDragging && 'opacity-60'
+      {...stylex.props(
+        rowStyles.fullWidth,
+        group.collapsed ? rowStyles.groupSpacingCollapsed : rowStyles.groupSpacing,
+        isDragging && rowStyles.dragging
       )}
       data-repo-full-name={group.repoFullName}
     >
@@ -1742,11 +2824,20 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
  * groups separate by space alone. Collapsed headers stack more tightly.
  */
 export const getSidebarGroupSpacingClass = (collapsed: boolean | undefined) =>
-  collapsed ? 'mb-1 last:mb-0' : 'mb-3 last:mb-0';
+  stylex.props(collapsed ? rowStyles.groupSpacingCollapsed : rowStyles.groupSpacing).className;
 
 export const SessionList = memo(function SessionList({
   sessions,
   repos,
+  projectGroups,
+  onToggleProjectGroupCollapsed,
+  onNewInProjectGroup,
+  onOpenProjectGroupSettings,
+  onDeleteProjectGroup,
+  onArchiveProjectGroupChats,
+  onMoveProjectGroup,
+  onEditRepoProject,
+  onArchiveRepoChats,
   isLoading = false,
   chatsCollapsed = false,
   selectedSessionId,
@@ -1760,6 +2851,7 @@ export const SessionList = memo(function SessionList({
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -1770,6 +2862,7 @@ export const SessionList = memo(function SessionList({
   getSessionHref,
   headerAction,
   emptyState,
+  sectionHeader,
 }: SessionListProps) {
   const { t } = useTranslation();
   const archiveTooltipLabel = t('sessions.archive', 'Archive session');
@@ -1799,11 +2892,10 @@ export const SessionList = memo(function SessionList({
   const isMobile = useIsMobile();
   const chatsGroupLabel = t('sessions.chats', 'Chats');
   const groups = useMemo(
-    () => buildGroups(sessions, repos, chatsCollapsed, chatsGroupLabel),
-    [sessions, repos, chatsCollapsed, chatsGroupLabel]
+    () => buildGroups(sessions, repos, chatsCollapsed, chatsGroupLabel, projectGroups),
+    [sessions, repos, chatsCollapsed, chatsGroupLabel, projectGroups]
   );
-  const [whetherShowFullListByGroup, setWhetherShowFullListByGroup] =
-    useAtom(sidebarShowFullListAtom);
+  const [revealedRowsByGroup, setRevealedRowsByGroup] = useAtom(sidebarRevealedRowsAtom);
   const collapsedOpenedBySessionIds = useAtomValue(sidebarCollapsedOpenedBySessionsAtom);
   const handleToggleOpenedBySessions = useSetAtom(toggleSidebarCollapsedOpenedBySessionAtom);
   const handleSelect = onSelect ?? onSelectSession;
@@ -1812,6 +2904,17 @@ export const SessionList = memo(function SessionList({
     [groups]
   );
   const canReorderRepos = typeof onMoveRepo === 'function' && repoIds.length > 1;
+  // Only defined groups reorder; a deleted group's leftovers keep their place.
+  const projectGroupKeys = useMemo(
+    () =>
+      groups
+        .filter((group) => group.kind === 'projectGroup' && !group.projectGroupRemoved)
+        .map((group) => group.key),
+    [groups]
+  );
+  const canReorderProjectGroups =
+    typeof onMoveProjectGroup === 'function' && projectGroupKeys.length > 1;
+  const sortableIds = useMemo(() => [...repoIds, ...projectGroupKeys], [projectGroupKeys, repoIds]);
   const repoStateByFullName = useMemo(() => {
     const map = new Map<string, SessionListRepoState>();
     for (const repo of repos) {
@@ -1826,38 +2929,64 @@ export const SessionList = memo(function SessionList({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
-  const handleToggleFullList = useCallback(
+  const handleShowMore = useCallback(
     (groupKey: string) => {
-      setWhetherShowFullListByGroup((prev) => {
-        return { ...prev, [groupKey]: !prev[groupKey] };
+      setRevealedRowsByGroup((prev) => {
+        return { ...prev, [groupKey]: (prev[groupKey] ?? 0) + MAX_VISIBLE_SESSIONS };
       });
     },
-    [setWhetherShowFullListByGroup]
+    [setRevealedRowsByGroup]
+  );
+  const handleShowLess = useCallback(
+    (groupKey: string) => {
+      setRevealedRowsByGroup((prev) => {
+        return { ...prev, [groupKey]: 0 };
+      });
+    },
+    [setRevealedRowsByGroup]
   );
 
-  const resolvedShowFullListByGroup = useMemo(
-    () => reconcileShowFullListByGroups(whetherShowFullListByGroup, groups),
-    [whetherShowFullListByGroup, groups]
+  const resolvedRevealedRowsByGroup = useMemo(
+    () => reconcileRevealedRowsByGroups(revealedRowsByGroup, groups),
+    [revealedRowsByGroup, groups]
   );
 
   useLayoutEffect(() => {
-    setWhetherShowFullListByGroup((prev) => {
-      return reconcileShowFullListByGroups(prev, groups);
+    setRevealedRowsByGroup((prev) => {
+      return reconcileRevealedRowsByGroups(prev, groups);
     });
-  }, [groups, setWhetherShowFullListByGroup]);
+  }, [groups, setRevealedRowsByGroup]);
+
+  const pinnedSectionHeader = sectionHeader ? (
+    <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>{sectionHeader}</div>
+  ) : null;
 
   if (isLoading && sessions.length === 0) {
     return (
-      <div className="flex flex-col">
-        {headerAction ? (
-          <div className="flex h-7 shrink-0 items-center justify-end pr-2">{headerAction}</div>
-        ) : null}
+      <div {...stylex.props(rowStyles.listStack)}>
+        {pinnedSectionHeader}
+        {headerAction ? <div {...stylex.props(rowStyles.listHeader)}>{headerAction}</div> : null}
         <SidebarListSkeleton className={className} />
       </div>
     );
   }
 
   const handleDragEnd = (event: DragEndEvent) => {
+    const activeKey = String(event.active.id);
+    if (projectGroupKeys.includes(activeKey)) {
+      const overKey = event.over ? String(event.over.id) : null;
+      const fromIndex = projectGroupKeys.indexOf(activeKey);
+      const toIndex = overKey ? projectGroupKeys.indexOf(overKey) : -1;
+      if (!canReorderProjectGroups || toIndex < 0 || fromIndex === toIndex) return;
+      const keyToId = new Map(groups.map((group) => [group.key, group.projectId] as const));
+      onMoveProjectGroup?.(
+        arrayMove(projectGroupKeys, fromIndex, toIndex).flatMap((key) => {
+          const id = keyToId.get(key);
+          return id ? [id] : [];
+        })
+      );
+      return;
+    }
     if (!canReorderRepos) return;
     const overId = event.over?.id;
     if (!overId) return;
@@ -1881,12 +3010,11 @@ export const SessionList = memo(function SessionList({
 
   if (!groups.length) {
     // Keep the header action reachable even when every group filtered out.
-    if (headerAction || emptyState) {
+    if (pinnedSectionHeader || headerAction || emptyState) {
       return (
-        <div className="flex flex-col">
-          {headerAction ? (
-            <div className="flex h-7 shrink-0 items-center justify-end pr-2">{headerAction}</div>
-          ) : null}
+        <div {...stylex.props(rowStyles.listStack)}>
+          {pinnedSectionHeader}
+          {headerAction ? <div {...stylex.props(rowStyles.listHeader)}>{headerAction}</div> : null}
           {emptyState}
         </div>
       );
@@ -1897,10 +3025,11 @@ export const SessionList = memo(function SessionList({
   return (
     <Tooltip.Provider>
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-        <SortableContext items={repoIds} strategy={verticalListSortingStrategy}>
-          <div className={cn('flex flex-col', className)}>
+        <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
+          <div className={cn(stylex.props(rowStyles.listStack).className, className)}>
+            {pinnedSectionHeader}
             {groups.map((group, groupIndex) => {
-              const whetherShowFullList = resolvedShowFullListByGroup[group.key] ?? false;
+              const revealedRows = resolvedRevealedRowsByGroup[group.key] ?? 0;
               const groupHeaderAction = groupIndex === 0 ? headerAction : undefined;
               if (group.kind === 'repo' && group.repoFullName) {
                 return (
@@ -1911,21 +3040,25 @@ export const SessionList = memo(function SessionList({
                     headerAction={groupHeaderAction}
                     selectedSessionId={selectedSessionId}
                     activeGroupKey={activeGroupKey}
-                    whetherShowFullList={whetherShowFullList}
+                    revealedRows={revealedRows}
                     onSelectSession={handleSelect}
                     onNavigateSessionTab={onNavigateSessionTab}
                     onToggleRepoCollapsed={onToggleRepoCollapsed}
                     onToggleChatsCollapsed={onToggleChatsCollapsed}
+                    onEditRepoProject={onEditRepoProject}
+                    onArchiveRepoChats={onArchiveRepoChats}
                     onArchiveSession={onArchiveSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
+                    onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
                     onNew={onNew}
                     onNavigateToNewSession={onNavigateToNewSession}
                     onOpenPullRequest={onOpenPullRequest}
-                    onToggleFullList={handleToggleFullList}
+                    onShowMore={handleShowMore}
+                    onShowLess={handleShowLess}
                     collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                     onToggleOpenedBySessions={handleToggleOpenedBySessions}
                     getSessionHref={getSessionHref}
@@ -1938,14 +3071,24 @@ export const SessionList = memo(function SessionList({
                 );
               }
 
+              const GroupSection =
+                group.kind === 'projectGroup' && !group.projectGroupRemoved
+                  ? SortableProjectGroupSection
+                  : SessionGroupSection;
               return (
-                <SessionGroupSection
+                <GroupSection
                   key={group.key}
                   group={group}
+                  canReorder={canReorderProjectGroups}
+                  onToggleProjectGroupCollapsed={onToggleProjectGroupCollapsed}
+                  onNewInProjectGroup={onNewInProjectGroup}
+                  onOpenProjectGroupSettings={onOpenProjectGroupSettings}
+                  onDeleteProjectGroup={onDeleteProjectGroup}
+                  onArchiveProjectGroupChats={onArchiveProjectGroupChats}
                   headerAction={groupHeaderAction}
                   selectedSessionId={selectedSessionId}
                   activeGroupKey={activeGroupKey}
-                  whetherShowFullList={whetherShowFullList}
+                  revealedRows={revealedRows}
                   onSelectSession={handleSelect}
                   onNavigateSessionTab={onNavigateSessionTab}
                   onToggleRepoCollapsed={onToggleRepoCollapsed}
@@ -1953,13 +3096,15 @@ export const SessionList = memo(function SessionList({
                   onArchiveSession={onArchiveSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}
+                  onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}
                   onNew={onNew}
                   onNavigateToNewSession={onNavigateToNewSession}
                   onOpenPullRequest={onOpenPullRequest}
-                  onToggleFullList={handleToggleFullList}
+                  onShowMore={handleShowMore}
+                  onShowLess={handleShowLess}
                   collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                   onToggleOpenedBySessions={handleToggleOpenedBySessions}
                   getSessionHref={getSessionHref}

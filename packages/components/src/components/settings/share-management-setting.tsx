@@ -14,6 +14,8 @@ import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope'
 import { useAppCapability } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useSessionShareLinkActions } from '@/hooks/use-session-share-management';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { openExternalUrl } from '@/lib/native-browser';
 import { SessionShareDialog } from '@/components/sharing/session-share-dialog';
 import { UserAvatar } from '@/components/user-avatar';
@@ -204,10 +206,11 @@ function SharePublisherAvatar({
   workspaceId: WorkspaceId;
 }) {
   const { t } = useTranslation();
-  const user = useCloudQuery(
-    cloudOperations.auth.getUserById,
-    publisherUserId ? { userId: publisherUserId, workspaceId } : 'skip'
-  );
+  const user = useWorkspaceSenderProfile({
+    userId: publisherUserId,
+    workspaceId,
+    enabled: Boolean(publisherUserId),
+  });
   const displayName = user?.name?.trim() || user?.email?.trim();
   // No `showIcon`: a publisher we know by name should fall back to initials, not
   // to the anonymous glyph. The generic person icon reads as "nobody", which is
@@ -271,6 +274,7 @@ function ShareManagementList({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  useWorkspaceMembers();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
   const [cursors, setCursors] = useState<Array<string | null>>([null]);
@@ -480,7 +484,7 @@ function ShareManagementList({
             <AlertDialog.Title>
               {confirmation?.kind === 'reset'
                 ? t('sharing.static.reset', 'Reset link')
-                : t('sharing.static.revoke', 'Revoke')}
+                : t('sharing.static.revoke', 'Revoke share')}
             </AlertDialog.Title>
             <AlertDialog.Description>
               {t(
@@ -646,7 +650,7 @@ function ShareDetailDialog({
                 disabled={actions.busy}
                 onClick={() => onUpdate(entry)}
               >
-                {t('sharing.static.update', 'Update deployment')}
+                {t('sharing.static.update', 'Update share')}
               </Button>
             )}
             {entry.canManage && (
@@ -667,7 +671,7 @@ function ShareDetailDialog({
                 disabled={actions.busy}
                 onClick={() => onConfirm('revoke', entry)}
               >
-                {t('sharing.static.revoke', 'Revoke')}
+                {t('sharing.static.revoke', 'Revoke share')}
               </Button>
             )}
           </div>

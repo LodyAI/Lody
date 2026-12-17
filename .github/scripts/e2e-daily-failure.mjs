@@ -109,8 +109,8 @@ export async function prepareDailyFailureReport({
   }
   if (!/^[0-9a-f]{40}$/u.test(headSha)) throw new Error('headSha must be a full commit SHA');
   if (channel !== 'daily' && channel !== 'pr') throw new Error('channel must be daily or pr');
-  if (channel === 'pr' && suite !== 'smoke' && suite !== 'full' && suite !== 'unknown') {
-    throw new Error('PR suite must be smoke, full, or unknown');
+  if (channel === 'pr' && !['smoke', 'targeted', 'full', 'unknown'].includes(suite)) {
+    throw new Error('PR suite must be smoke, targeted, full, or unknown');
   }
 
   const workspace = resolve(workingDirectory);

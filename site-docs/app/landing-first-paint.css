@@ -54,8 +54,8 @@ body.flex-col {
   color: hsl(205 100% 96%);
   --site-content-max: 1200px;
   --site-content-width: min(var(--site-content-max), 92vw);
-  --lody-docs-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
-    sans-serif;
+  --lody-docs-font-sans:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --lody-docs-font-heading: var(--lody-docs-font-sans);
   --landing-ink: 205 100% 96%;
   --landing-ink-muted: 203 38% 78%;
@@ -335,6 +335,10 @@ html.light .underwater-hero__lead {
   gap: 0.4rem 0.55rem;
 }
 
+.underwater-hero__github-mobile {
+  display: none;
+}
+
 .underwater-hero__more {
   color: hsl(var(--landing-ink-muted));
   font-family: var(--lody-docs-font-sans);
@@ -547,6 +551,51 @@ html.light .underwater-hero__lead {
   background: hsl(var(--landing-border));
 }
 
+.site-nav__lang {
+  position: relative;
+}
+
+.site-nav__lang-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.site-nav__lang-trigger {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 2rem;
+  padding: 0 0.45rem;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: hsl(var(--landing-ink-muted));
+  font-family: var(--lody-docs-font-sans);
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.site-nav__lang-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  opacity: 0.82;
+}
+
+.site-nav__lang-chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  opacity: 0.7;
+}
+
+.site-nav__lang-menu {
+  display: none;
+}
+
 .site-nav__mobile {
   display: none;
 }
@@ -618,6 +667,28 @@ html.light .underwater-hero__lead {
   .underwater-hero__cta-wrap {
     margin-top: 0.2rem;
     gap: 0.5rem;
+    width: min(100%, 24rem);
+  }
+
+  .underwater-hero__cta {
+    width: 100%;
+    gap: 0.65rem;
+  }
+
+  .underwater-hero__cta > .underwater-btn {
+    width: 100%;
+  }
+
+  .underwater-hero__cta > .underwater-hero__github-desktop {
+    display: none;
+  }
+
+  .underwater-hero__github-mobile {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-height: 2.75rem;
+    margin-right: 0.65rem;
   }
 
   .underwater-hero__scroll-hint {

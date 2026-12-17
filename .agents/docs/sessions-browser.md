@@ -19,6 +19,15 @@ this page is the full text of the rules summarised there.
   Tunnel readiness uses a proxy response marker independent of HTML injection; injection
   overhead that exceeds the response limit leaves the original document intact.
 
+- Encrypted remote previews reuse the signed feature RPC for create, status/renewal
+  and revoke. Missing host support and a verified non-writer are refused before
+  signing; the receiving machine still checks current authority. No ordinary
+  preview-control proof is minted for this path. The Browser shows the tunnel
+  disclosure before creation and while viewing: page bytes pass through the tunnel
+  service as plaintext, even though preview controls and comments remain protected.
+  This entry does not depend on a local Agent. Public-browser navigation retains
+  its declared host capability and cannot fall back to a preview iframe.
+
 - Complete `.html` / `.htm` viewer text may switch between Monaco source and Managed Preview without
   a Machine RPC endpoint. Build a policy-owned `srcdoc` from the current complete viewer text,
   inject the shared annotation runtime, and run it in uncached static-document mode
@@ -32,13 +41,42 @@ this page is the full text of the rules summarised there.
   default to preview. Truncated documents never enter either HTML preview. The iframe is a
   permission boundary, not a promised
   renderer-process/thread boundary; do not claim arbitrary user JS cannot consume the app renderer.
-  Likewise, CSP governs the initial `srcdoc`, not an arbitrary later self-navigation. Require
-  credentialless iframe support before running scripts, and do not describe the
-  executable self-contained/no-network rule as a hard browser guarantee. Engines without
-  that support use `ReadOnlyHtmlPreview`: an empty sandbox, script-blocking CSP,
-  and a document stripped of navigation, scripts, nested documents, and SVG mutation.
-  This preserves inline CSS and embedded media but offers no script interaction or annotation.
-  The standalone mobile project browser uses the same readonly preview and eye toggle.
+  Likewise, CSP governs the initial `srcdoc`, not an arbitrary later self-navigation, and do
+  not describe the executable self-contained/no-network rule as a hard browser guarantee.
+  `getExecutableHtmlPreviewSupport()` decides whether scripts may run: `automatic` with
+  credentialless iframes (Chromium); `opt-in` on WebKit (every iOS browser), where a
+  self-navigation is an ordinary request and frame JS shares the app's main thread, so the
+  rendered view starts read-only and runs scripts only after the user presses "Run scripts"
+  for that exact document text (revoked when rendered mode ends or the text changes; the frame
+  cache refuses an executable static frame there without `scriptsOptedIn`); `unsupported`
+  (Gecko and any other engine) never runs them. The read-only fallback is `ReadOnlyHtmlPreview`: an empty sandbox,
+  script-blocking CSP, and a document stripped of navigation, scripts, nested documents, and
+  SVG mutation. It preserves inline CSS and embedded media but offers no script interaction
+  or annotation. Any executable static document goes through `useManagedPreviewFrame`
+  (frame policy from the frame cache, runtime handshake, navigation policy); never build a
+  second executable iframe. When page script replaces the document, the runtime's `pagehide`
+  unload signal (with a parent-initiated load as fallback) removes the frame at once and is
+  treated as a navigation request that leaves rendered mode. This narrows, but does not close,
+  the window in which a replacement page can run; the outgoing request has already been sent.
+
+- Desktop direct HTML preview is the one exception to the `srcdoc` path. It applies when the
+  file is on this desktop's machine and `useSessionFileActions().resolveHostPath` yields its
+  absolute path. Large HTML files keep a paged, read-only source view and open the complete
+  file from disk through the same preview protocol. Each entry into rendered mode first shows a consent dialog with its "Allow
+  JavaScript" checkbox checked by default; the user can uncheck it before confirming. Electron main (`machineRpc.openHtmlPreview`) serves
+  local regular files from a fresh `lody-html-preview://<random token>/` origin. Relative CSS,
+  scripts and images load, including from sibling, parent and hidden directories, and reload re-reads disk. Without consent the iframe sandbox is
+  empty and the response carries `script-src 'none'`. With consent the sandbox adds scripts,
+  same-origin and forms, never modals, popups or top navigation. The unique origin keeps that
+  cross-origin to the renderer. Main's `will-frame-navigate` guard keeps a preview frame on
+  `lody-html-preview:` URLs, and the default session refuses every permission a preview requests. The renderer CSP admits the scheme only in `frame-src`. Main
+  refuses non-regular files and other machines; a
+  null answer falls back to `srcdoc` for complete text or to the paged source for large files. This mode has no annotation or script toggle,
+  shows the saved file rather than unsaved editor text, and with scripts allowed the page can
+  read local files and reach the network. Remote and Web sessions keep the `srcdoc` path.
+  The standalone mobile project browser treats repository HTML as untrusted: it opens the
+  read-only preview with the eye toggle and runs scripts only behind an explicit "Run
+  scripts" opt-in (`StaticHtmlScriptPreview`, no annotation), on any engine that supports it.
   The session rendered frame exists only while
   its viewer tab and containing sidebar are visible. Key the file viewer by session + tab so switching
   session targets resets the HTML mode to that surface’s default.
@@ -78,14 +116,17 @@ this page is the full text of the rules summarised there.
   is needed, without a confirmation dialog; the CLI accepts only LOOPBACK targets.
   Enter on a typed loopback address and Share likewise authorize the exact target,
   without a second confirmation. No candidate is required for a user-started server.
-  The approver is the session initiator, the same person the CLI already requires.
+  The approver is any authenticated user with Session machine/project access (machine owner or authorized team member; encrypted workspaces still require a verified writer role).
+  Desktop `SessionDetail` keeps up to five recently-opened `SessionBrowserPanel` instances mounted in stable insertion order (avoiding DOM `insertBefore` iframe reloads) with `active={false}`, `inert`, and `visibility: hidden` across conversation and tab switches for a 10-minute background TTL, while explicit Browser tab close removes that session immediately; `managed-preview-frame-cache.ts` likewise parks frames across full unmount in an inert offscreen non-zero container with the same 10-minute background TTL.
   Consume the request after handling it so a later panel remount cannot replay stale user intent —
   but NOT while the candidate is still in flight. Session meta carries only the candidate status;
   its target lives in the session doc `preview` state, and the two planes sync independently, so a
   click landing between those writes must wait for the doc (bounded by the doc reaching `synced`)
   instead of consuming the request and leaving an empty panel.
   `SessionPreviewPreload` consumes the visible conversation's existing preview document.
-  An available candidate plus active endpoint triggers one non-renewing status request;
+  An available candidate plus active endpoint verifies liveness directly via the
+  proxy's `/__lody_preview_health` endpoint (without renewal), falling back to a
+  non-renewing status RPC only for older daemons without the health endpoint;
   only a matching live endpoint may load the candidate's exact path/query. Remote-preview
   capability and atomic iframe moves are required; local Electron routes are skipped.
   `managed-preview-frame-cache.ts` owns one speculative frame outside its opened-page LRU,
@@ -94,14 +135,17 @@ this page is the full text of the rules summarised there.
   Subsequent preparation cleanup cannot destroy the claimed page. Target/endpoint changes,
   unmount, and backgrounding dispose unclaimed work. Expiry does not retry, and no poller
   or control keepalive is added. Application scripts and traffic do run before the click;
-  their ordinary authenticated requests can extend tunnel idle time within this bounded
+  their ordinary requests can extend tunnel idle time within this bounded
   preparation lifetime. Unsupported engines retain on-demand loading. Browser still
-  performs its normal live status check when opened. Candidate navigation waits for
+  verifies live status when opened. Candidate navigation waits for
   that initial observation, avoiding a redundant create and empty viewer state that
   would otherwise discard a prepared frame before it could be adopted.
-  Remote connections are queried through Machine RPC rather than restored from persisted `active`
-  flags. A visible remote Browser renews only its current endpoint every minute; hidden panels,
-  background documents, local viewers, and observational queries do not renew remote access.
+  When a live Quick Tunnel URL is present in cache or the session doc, Browser verifies
+  liveness and performs foreground 1-minute keepalives directly against
+  `/__lody_preview_health(?renew=1)` over HTTPS without hitting Machine RPC; older daemons
+  or missing URLs fall back to Machine RPC (skipped while `machineOnline === 'offline'`).
+  Hidden panels, background documents, local viewers, and observational queries do not
+  renew remote access.
   Creation/revoke fences stale status responses. Navigation progress keeps existing
   content mounted, and a failed status RPC retains the current viewer URL; only
   an authoritative endpoint state invalidates it. The toolbar and expiry placeholder share
@@ -110,7 +154,11 @@ this page is the full text of the rules summarised there.
   when remote sharing expires. The endpoint owner, not the panel, enforces the one-hour deadline.
   An empty Browser must always say WHY it is empty — a bare globe reads as a broken panel. With no
   reported candidate the empty state names that (the agent never called `lody_report_preview_candidate`,
-  which is the common case, not a bug); with one, it points at the address bar.
+  which is the common case, not a bug); with one, an idle desktop panel points at the address bar. Mobile Browser clicks
+  request candidate navigation automatically. While that request waits for the initial
+  status read or candidate document, and while its endpoint is being opened, the mobile
+  panel shows “Establishing network connection” instead of address-entry instructions.
+  Explicitly reopening an existing Browser retains its current page.
   Annotation mode installs a full-viewport transparent interaction layer inside the managed page;
   it must remain the pointer target while hit-testing temporarily ignores it to inspect the page
   below. Do not revert to listener-only interception, which lets page pointer handlers activate.
@@ -126,3 +174,73 @@ this page is the full text of the rules summarised there.
   Preview comment create/resolve/unresolve/submitted writes MUST go through
   `runtime.writer.mutatePreviewVisualComments`; never call the preview comment store's `setState`
   from UI code. Preview comments are renderer-authored user data on every platform.
+  Preview shortcut passthrough splits by host window: detached Browser windows
+  (`SIDE_PANEL_REGISTRY.browser.detachedShortcutPassthrough`) receive web-page shortcuts
+  directly while OS window focus owns escape (plain `Escape` reaches the page natively and
+  `Cmd/Ctrl+W` still closes the window); docked sidebar previews opt in via a single
+  `focusCapture` target (`useManagedPreviewFocus` for Managed Preview iframes and native
+  `publicBrowser.focus` leases for `PublicBrowserSurface`), showing a reserved 2px focus frame
+  and toolbar `Esc` pill without layout shift, yielding Lody shortcuts while focused, and
+  exiting on `Escape`, outside clicks, annotation mode, or any blocking overlay detected by
+  `lib/blocking-overlay.ts`. Static HTML file previews omit `focusCapture` and do not capture
+  shortcuts or `Escape`.
+
+## Desktop public browser sessions & cookie import
+
+- **Shared persistent partition**: Desktop public-browser `WebContentsView` surfaces and their
+  OAuth popups share `PUBLIC_BROWSER_PARTITION` (`persist:lody-public-browser`, defined in
+  `apps/electron/src/main/services/public-browser-state.ts`). This partition is strictly separate
+  from `session.defaultSession` so untrusted website storage never mixes with Lody's auth or E2EE
+  state, and is cleared on `hard` desktop local reset (`local-reset-service.ts`).
+- **OAuth compatibility & popup parity**: The shared public-browser session strips `Electron/`
+  and `Lody*/` tokens from its User-Agent, permits only `clipboard-sanitized-write` and
+  `fullscreen`, and blocks downloads (`will-download`). `setWindowOpenHandler` allows auxiliary
+  OAuth/SSO popups (`disposition === 'new-window'` or explicit popup window features targeting
+  `about:blank` or a `public-web` URL) using the exact same `PUBLIC_BROWSER_WEB_PREFERENCES`
+  (sandbox, context isolation, no preload) and attaches `will-navigate` + `will-redirect`
+  engine-routing guards to the child window so popups cannot escape into loopback or non-HTTP(S).
+  Context-menu navigation routes through `goBack`/`goForward`/`reload` so `navigationSequence`
+  stays synchronized, and external links reuse `openExternalUrl` (`@/lib/native-browser`).
+- **On-demand per-domain cookie import (`browser-cookie-import-service.ts`)**:
+  - `listProfiles()` inspects only profile metadata (`Local State`, `profiles.ini`, cookie DB file
+    presence) and MUST NEVER touch macOS Keychain.
+  - `importCookiesForUrl()` runs strictly in Electron main and NEVER returns cookie plaintext over
+    IPC (only domain, imported/skipped counts, and browser/profile labels).
+  - Imports and per-site clears resolve scope through the complete Public Suffix List (`tldts`,
+    `allowIcannDomains: true`, `allowPrivateDomains: true`) so independent sites under public or
+    private suffixes (e.g. `a.blogspot.com` vs `b.blogspot.com`, `example.com.pk`) never cross
+    boundaries. When a host has no registrable domain (IPs, bare public suffixes like `co.uk`, or
+    unlisted internal/LAN hosts), scope falls back to exact-host-only (`matchSubdomains: false`).
+  - Partitioned and non-default container cookies cannot preserve their original isolation semantics
+    in Electron's flat cookie store and MUST be skipped (Chromium rows with non-empty
+    `top_frame_site_key` / CHIPS; Firefox rows with non-empty `originAttributes` such as
+    Multi-Account Containers, First-Party Isolation, State Partitioning, or Private Browsing).
+  - Firefox `cookies.sqlite` stores `expiry` in Unix milliseconds starting at SQLite
+    `PRAGMA user_version >= 16` (seconds in older schemas); convert to Unix seconds before expiry
+    filtering and `session.cookies.set`.
+  - Async post-import and post-clear reloads MUST be fenced (`captureReloadGuard`) on the original
+    `PublicBrowserRecord` instance, `navigationSequence`, and `committedUrl` captured before the
+    async work starts, so navigating away while an import/clear is in flight never reloads the new
+    page.
+  - Cookie databases are copied alongside `-wal` / `-shm` sidecars into a temporary directory
+    snapshot (cleaned in `finally`) and read via `better-sqlite3` (`readonly: true`) so running
+    browsers are never locked or mutated.
+  - macOS Chromium decryption (`v10` AES-128-CBC with Keychain Safe Storage PBKDF2-SHA1 key cached
+    in memory only, keyed by `service\0account`) verifies and strips the 32-byte `SHA-256(host_key)`
+    prefix added in Chrome 130+ (`meta.version >= 24`); hash mismatches return `null`.
+  - Electron `session.cookies.set` conversion omits `domain` on host-only cookies (preventing
+    Electron from widening them into `.host` domain cookies) and skips expired cookies; Chromium's
+    native `cookies.set` validation handles RFC 6265 prefix/SameSite rejection.
+  - Deliberate platform boundaries: never probe Safari's TCC-protected `Cookies.binarycookies`
+    (avoiding Full Disk Access prompts) and never attempt to bypass Windows Chromium `v20`
+    App-Bound Encryption (cross-platform Firefox remains supported and persistent sign-in inside
+    Lody covers all other sites).
+- **Native view overlay ordering & bounds**: `PublicBrowserSurface` passes `{ includeMenus: true }`
+  to `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
+  native `WebContentsView` instead of letting it paint over DOM overlays. Before hiding an active
+  healthy view for an overlay, `PublicBrowserSurface` requests a bounded renderer-only freeze-frame
+  JPEG via `publicBrowser.captureSnapshot`, paints it into the host backdrop before calling
+  `setVisible(false)`, and clears it once the view becomes visible again (never persisted or exposed
+  to agents/CLI). `normalizePublicBrowserBounds` scales renderer CSS pixel bounds by
+  `hostWindow.webContents.getZoomFactor()` and clamps edge overshoot to the host window content
+  area while still rejecting completely off-screen rects.

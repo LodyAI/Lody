@@ -107,6 +107,34 @@ export function runTurnDiffStoreWorker(): void {
         } satisfies TurnDiffWorkerResponse);
         return;
       }
+      if (request.kind === 'snapshot-descriptor') {
+        port.postMessage({
+          id: request.id,
+          kind: request.kind,
+          result: store.getSnapshotDescriptor(request.input),
+        } satisfies TurnDiffWorkerResponse);
+        return;
+      }
+      if (request.kind === 'snapshot-bytes') {
+        const result = store.getSnapshotBytes(request.input);
+        const transferList =
+          result.status === 'ready' &&
+          result.bytes.byteOffset === 0 &&
+          result.bytes.byteLength === result.bytes.buffer.byteLength &&
+          result.bytes.byteLength >= 8_192 &&
+          result.bytes.buffer instanceof ArrayBuffer
+            ? [result.bytes.buffer]
+            : undefined;
+        port.postMessage(
+          {
+            id: request.id,
+            kind: request.kind,
+            result,
+          } satisfies TurnDiffWorkerResponse,
+          transferList
+        );
+        return;
+      }
       if (request.kind === 'earliest-old') {
         port.postMessage({
           id: request.id,

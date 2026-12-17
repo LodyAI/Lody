@@ -1,10 +1,20 @@
+import { remoteRepoKey, type GitLabRepoRef } from '@lody/shared';
 import type { ChatLandingHintType } from './chat-landing-view';
 import type { SessionContextType } from './context-switch';
+import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
+import {
+  getLocalProjectVisibilityKey,
+  type LocalProjectVisibilityAccess,
+} from '@/lib/visible-local-project-index';
 
 type ChatLandingProjectRefLike =
   | {
       kind: 'github';
       repoFullName?: string | null;
+    }
+  | {
+      kind: 'gitlab';
+      remoteRepo?: GitLabRepoRef | null;
     }
   | {
       kind: 'local';
@@ -14,21 +24,53 @@ type ChatLandingProjectRefLike =
       kind?: string | null;
       repoFullName?: string | null;
       localProjectId?: string | null;
+      remoteRepo?: GitLabRepoRef | null;
     };
 
 export type ChatLandingProjectSession = {
   machineId: string;
   project?: ChatLandingProjectRefLike | null;
   repoFullName?: string | null;
+  /** Set when the session was started from a multi-member project. */
+  projectRun?: { id: string } | null;
   lastMessageAt?: number | null;
 };
 
 export type ChatLandingProjectRecency = {
   byRepo: ReadonlyMap<string, number>;
+  byGitLabRepo: ReadonlyMap<string, number>;
   byProject: ReadonlyMap<string, number>;
+  /** Multi-member projects by id, so they rank among recently used projects. */
+  byGroup: ReadonlyMap<string, number>;
 };
 
 export type SharingReviewActionTarget = 'machines' | 'projects' | null;
+
+/** Composer reminders concern only the resources selected for this conversation. */
+export function getChatLandingSharingReviewActionTarget({
+  currentUserId,
+  machineId,
+  localProjectIds,
+  machineAccessByMachineId,
+  localProjectAccessByKey,
+}: {
+  currentUserId: string | null;
+  machineId: string | null;
+  localProjectIds: readonly string[];
+  machineAccessByMachineId: ReadonlyMap<string, MachineVisibilityAccess>;
+  localProjectAccessByKey: ReadonlyMap<string, LocalProjectVisibilityAccess>;
+}): SharingReviewActionTarget {
+  if (!currentUserId || !machineId) return null;
+  const machine = machineAccessByMachineId.get(machineId);
+  if (machine?.ownerUserId !== currentUserId) return null;
+  if (!machine.sharedWithTeam) return 'machines';
+  return localProjectIds.some((id) => {
+    const project = localProjectAccessByKey.get(getLocalProjectVisibilityKey(machineId, id));
+    return project?.ownerUserId === currentUserId && !project.sharedWithTeam;
+  })
+    ? 'projects'
+    : null;
+}
 
 export function getSharingReviewActionTarget({
   privateMachineCount,
@@ -304,16 +346,27 @@ function compareNullableTimestampDesc(left: number | undefined, right: number | 
   return 0;
 }
 
+function getSessionGitLabRepoKey(session: ChatLandingProjectSession): string | null {
+  if (session.project?.kind !== 'gitlab' || !session.project.remoteRepo) {
+    return null;
+  }
+  return remoteRepoKey(session.project.remoteRepo);
+}
+
 export function getChatLandingProjectRecency(
   sessions: Iterable<ChatLandingProjectSession>
 ): ChatLandingProjectRecency {
   const byRepo = new Map<string, number>();
+  const byGitLabRepo = new Map<string, number>();
   const byProject = new Map<string, number>();
+  const byGroup = new Map<string, number>();
   for (const session of sessions) {
     recordLatestTimestamp(byRepo, getSessionGitHubRepoFullName(session), session.lastMessageAt);
+    recordLatestTimestamp(byGitLabRepo, getSessionGitLabRepoKey(session), session.lastMessageAt);
     recordLatestTimestamp(byProject, getSessionLocalProjectKey(session), session.lastMessageAt);
+    recordLatestTimestamp(byGroup, session.projectRun?.id ?? null, session.lastMessageAt);
   }
-  return { byRepo, byProject };
+  return { byRepo, byGitLabRepo, byProject, byGroup };
 }
 
 export function compareChatLandingRepositoryByRecency(
@@ -486,6 +539,30 @@ export function isChatLandingMachineReachable({
   return machines.has(machineId) && isMachineOnline(machineId);
 }
 
+export type ChatLandingSelectedMachineState = 'none' | 'available' | 'unknown' | 'offline';
+
+/**
+ * Only 'offline' may stop a send. 'unknown' means presence cannot answer, so the
+ * chat proceeds and fails against the machine's own deadline if it really is down.
+ */
+export function getChatLandingSelectedMachineState({
+  machineId,
+  localMachineId,
+  machines,
+  isMachineOnline,
+  onlineStatus,
+}: Omit<ChatLandingMachineReachableArgs, 'machineId'> & {
+  machineId: string | null;
+  onlineStatus: 'online' | 'offline' | 'unknown';
+}): ChatLandingSelectedMachineState {
+  if (!machineId) return 'none';
+  if (isChatLandingMachineReachable({ machineId, localMachineId, machines, isMachineOnline })) {
+    return 'available';
+  }
+  if (!machines.has(machineId)) return 'none';
+  return onlineStatus === 'offline' ? 'offline' : 'unknown';
+}
+
 export function getChatLandingHasAnyOnlineMachine({
   localMachineId,
   machines,
@@ -596,10 +673,12 @@ export function getChatLandingVisibleComposerStatus<TMessage>({
 }
 
 export type ChatLandingPreSelectionIntent = {
-  context: 'local' | 'github' | 'chat' | undefined;
+  context: 'local' | 'github' | 'chat' | 'group' | undefined;
   machine: string | undefined;
   project: string | undefined;
   repo: string | undefined;
+  /** Project group id; only meaningful with `context: 'group'`. */
+  group?: string | undefined;
 };
 
 /** Identity of one URL-named selection (pre-selection intent or mirrored state). */
@@ -608,27 +687,43 @@ export function buildChatLandingPreSelectionKey({
   machine,
   project,
   repo,
+  group,
 }: ChatLandingPreSelectionIntent): string {
-  return `${context}|${machine}|${project}|${repo}`;
+  // A group id is appended only when present, so existing keys keep their shape.
+  const base = `${context}|${machine}|${project}|${repo}`;
+  return group ? `${base}|${group}` : base;
 }
 
 /** Search-parameter contract of the `/$workspaceName/chat` route. */
 export type ChatLandingSearch = {
-  context?: 'local' | 'github' | 'chat';
+  /** Installation advice survives the desktop settings route-to-modal handoff. */
+  github_install_error?: string;
+  context?: 'local' | 'github' | 'chat' | 'group';
   machine?: string;
   project?: string;
   repo?: string;
+  /** Project group id, with `context: 'group'`. */
+  group?: string;
+  pinSection?: string;
 };
 
 export function parseChatLandingSearch(search: Record<string, unknown>): ChatLandingSearch {
   return {
+    github_install_error:
+      typeof search.github_install_error === 'string' ? search.github_install_error : undefined,
     context:
-      search.context === 'local' || search.context === 'github' || search.context === 'chat'
+      search.context === 'local' ||
+      search.context === 'github' ||
+      search.context === 'chat' ||
+      search.context === 'group'
         ? search.context
         : undefined,
     machine: typeof search.machine === 'string' ? search.machine : undefined,
     project: typeof search.project === 'string' ? search.project : undefined,
     repo: typeof search.repo === 'string' ? search.repo : undefined,
+    group: typeof search.group === 'string' ? search.group : undefined,
+    pinSection:
+      typeof search.pinSection === 'string' && search.pinSection ? search.pinSection : undefined,
   };
 }
 
@@ -669,10 +764,12 @@ export function getSelectedLocalProjectKey(
 }
 
 export type ChatLandingEffectiveSelection = {
-  contextType: 'local' | 'github' | 'chat';
+  contextType: 'local' | 'github' | 'chat' | 'group';
   machineId: string | null;
   localProjectId: string | null;
   repoFullName: string | null;
+  /** Selected Project group, with `contextType: 'group'`. */
+  projectGroupId?: string | null;
 };
 
 /**
@@ -685,9 +782,13 @@ export function getChatLandingSelectionSearch({
   machineId,
   localProjectId,
   repoFullName,
+  projectGroupId,
 }: ChatLandingEffectiveSelection): ChatLandingSearch {
   if (contextType === 'chat') {
     return { context: 'chat' };
+  }
+  if (contextType === 'group' && projectGroupId) {
+    return { context: 'group', group: projectGroupId };
   }
   if (contextType === 'local' && machineId && localProjectId) {
     return { context: 'local', machine: machineId, project: localProjectId };
@@ -730,4 +831,19 @@ export function getChatLandingSelectionSyncDecision({
   if (!urlNamesSelection || !intentApplied) return 'skip';
   if (!armed) return 'arm';
   return selectionKey === urlKey ? 'skip' : 'sync';
+}
+
+export function compareUnifiedProjectOptions(
+  left: { label: string; value: string; lastUsedAt?: number },
+  right: { label: string; value: string; lastUsedAt?: number }
+): number {
+  if (left.lastUsedAt !== undefined && right.lastUsedAt !== undefined) {
+    if (left.lastUsedAt !== right.lastUsedAt) return right.lastUsedAt - left.lastUsedAt;
+  } else if (left.lastUsedAt !== undefined) {
+    return -1;
+  } else if (right.lastUsedAt !== undefined) {
+    return 1;
+  }
+  const labelComparison = left.label.localeCompare(right.label);
+  return labelComparison !== 0 ? labelComparison : left.value.localeCompare(right.value);
 }

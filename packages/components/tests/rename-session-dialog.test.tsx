@@ -1,11 +1,9 @@
 // @vitest-environment jsdom
-
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
 
-import { SessionList } from '../src/components/session-list';
 import { RenameSessionDialogView } from '../src/components/sessions/rename-session-dialog';
 import { initI18n } from '../src/i18n';
 
@@ -164,49 +162,66 @@ describe('RenameSessionDialogView', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('opens the shared Rename Chat dialog from a sidebar session title', async () => {
-    const onRenameSession = vi.fn();
+  it('fills generated AI title into draft only, lets user edit and save, and keeps draft on failure', async () => {
+    const onRename = vi.fn();
+    const onClose = vi.fn();
+    let resolveGenerate!: (title: string) => void;
+    const onGenerate = vi
+      .fn<(sessionId: SessionId) => Promise<string>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveGenerate = resolve;
+          })
+      )
+      .mockRejectedValueOnce(new Error('Provider timeout'));
 
     await act(async () => {
       root?.render(
-        <SessionList
-          sessions={[
-            {
-              sessionId: 'sidebar-session',
-              title: 'Sidebar title',
-              repoFullName: null,
-              branchName: '',
-              latestMessageAt: 0,
-              addedLines: 0,
-              deletedLines: 0,
-              isWorking: false,
-              hasUnreadMessages: false,
-              isOffline: false,
-              isWaitingPermission: false,
-            },
-          ]}
-          repos={[]}
-          onRenameSession={onRenameSession}
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Old topic',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
         />
       );
     });
 
-    const title = Array.from(
-      container?.querySelectorAll<HTMLElement>('[data-sidebar-session-id] span') ?? []
-    ).find((element) => element.textContent === 'Sidebar title');
-    expect(title).toBeInstanceOf(HTMLElement);
+    const aiButton = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="rename-session-generate-title"]'
+    );
+    const textarea = document.body.querySelector<HTMLTextAreaElement>('textarea');
+    expect(aiButton).toBeInstanceOf(HTMLButtonElement);
+    expect(aiButton?.disabled).toBe(false);
 
     await act(async () => {
-      title?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      aiButton?.click();
+    });
+    expect(onGenerate).toHaveBeenCalledWith('rename-session');
+    expect(aiButton?.disabled).toBe(true);
+    expect(textarea?.disabled).toBe(true);
+
+    await act(async () => {
+      resolveGenerate('New recent topic');
     });
 
-    const textarea = document.body.querySelector<HTMLTextAreaElement>('textarea');
-    expect(textarea?.value).toBe('Sidebar title');
-    expect(document.activeElement).toBe(textarea);
+    expect(textarea?.value).toBe('New recent topic');
+    expect(textarea?.disabled).toBe(false);
+    expect(onRename).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      aiButton?.click();
+    });
+    expect(textarea?.value).toBe('New recent topic');
+    expect(onRename).not.toHaveBeenCalled();
 
     await act(async () => {
       if (!textarea) return;
-      setTextareaValue(textarea, 'Renamed from sidebar');
+      setTextareaValue(textarea, 'New recent topic (edited)');
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', {
           key: 'Enter',
@@ -216,63 +231,103 @@ describe('RenameSessionDialogView', () => {
       );
     });
 
-    expect(onRenameSession).toHaveBeenCalledWith('sidebar-session', 'Renamed from sidebar');
+    expect(onRename).toHaveBeenCalledWith('rename-session', 'New recent topic (edited)');
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('grows the title field once the dialog panel has been laid out', async () => {
-    // `observeResizeOnAnimationFrame` defers to a frame; run it inline so the
-    // assertions do not depend on the scheduler.
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      callback(0);
-      return 1;
-    });
-    vi.stubGlobal('cancelAnimationFrame', () => {});
-    vi.stubGlobal('ResizeObserver', MockResizeObserver);
-    resizeObserverInstances.length = 0;
-
-    // jsdom applies no Tailwind, so the line height is the function's own
-    // fallback and the padding/border come from the UA stylesheet. Assertions
-    // are relative to the one-line height so they do not encode either.
-    const LINE_HEIGHT = 20;
-    const CHAR_WIDTH = 8;
-    const title = 'A generated session title long enough to wrap onto a second line';
+  it('keeps manual rename usable when AI title generation is unavailable and fences late replies after reopen', async () => {
+    const onRename = vi.fn();
+    const onClose = vi.fn();
+    let resolveGenerate!: (title: string) => void;
+    const onGenerate = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveGenerate = resolve;
+        })
+    );
 
     await act(async () => {
       root?.render(
         <RenameSessionDialogView
-          target={{ sessionId: 'grow-session' as SessionId, initialTitle: title }}
-          onClose={vi.fn()}
-          onRename={vi.fn()}
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Offline chat',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'unavailable', reason: 'Machine is offline.' }}
         />
       );
     });
 
+    const aiButton = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="rename-session-generate-title"]'
+    );
     const textarea = document.body.querySelector<HTMLTextAreaElement>('textarea');
-    expect(textarea).toBeInstanceOf(HTMLTextAreaElement);
-    const field = textarea as HTMLTextAreaElement;
-    // The mount measurement ran before the portalled panel had a width, so the
-    // field sits at its one-line height holding a value that wraps.
-    const oneLineHeight = Number.parseFloat(field.style.height);
-    expect(oneLineHeight).toBeGreaterThan(0);
-
-    const layout = attachLayout(field, LINE_HEIGHT, CHAR_WIDTH);
-    const observed = resizeObserverInstances.find((instance) => instance.targets.has(field));
-    expect(observed).toBeDefined();
+    expect(aiButton?.disabled).toBe(true);
+    expect(aiButton?.title).toBe('Machine is offline.');
 
     await act(async () => {
-      layout.setWidth(CHAR_WIDTH * 40);
-      observed?.callback([], observed as unknown as ResizeObserver);
+      if (!textarea) return;
+      setTextareaValue(textarea, 'Manual offline rename');
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+        })
+      );
     });
-
-    expect(field.style.height).toBe(`${oneLineHeight + LINE_HEIGHT}px`);
-    expect(field.style.overflowY).toBe('hidden');
+    expect(onRename).toHaveBeenCalledWith('rename-session', 'Manual offline rename');
+    expect(onClose).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      setTextareaValue(field, title.repeat(4));
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'rename-session' as SessionId,
+            initialTitle: 'Online chat',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
+        />
+      );
     });
 
-    // Past four lines the field stops growing and scrolls instead.
-    expect(field.style.height).toBe(`${oneLineHeight + LINE_HEIGHT * 3}px`);
-    expect(field.style.overflowY).toBe('auto');
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="rename-session-generate-title"]')
+        ?.click();
+    });
+
+    const cancelButton = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel'
+    );
+    await act(async () => {
+      cancelButton?.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      root?.render(
+        <RenameSessionDialogView
+          target={{
+            sessionId: 'other-session' as SessionId,
+            initialTitle: 'Second session draft',
+          }}
+          onClose={onClose}
+          onRename={onRename}
+          aiTitleAction={{ status: 'available', onGenerate }}
+        />
+      );
+    });
+    await act(async () => {
+      resolveGenerate('Late title from cancelled request');
+    });
+
+    expect(document.body.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe(
+      'Second session draft'
+    );
   });
 });

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { InboxSqlite } from './inbox/sqlite';
 import type { InboxBatch, InboxScope } from './inbox/model';
 import { cancelManuallyStoppedTargets } from './inbox/rules';
+import { reboundOutputPreview, truncateUtf8HeadTail } from './output-preview';
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -18,6 +19,7 @@ import { OrchestrationConnection } from './platform/database';
 
 import { discoveryCursor, DiscoveryPageShape } from '@/lib/discovery-query';
 import {
+  describeLodyChainBudget,
   LODY_OPERATION_COMMAND_MAX_BYTES,
   LODY_OPERATION_COMPLETION_MAX_BYTES,
   LodyOperationIdSchema,
@@ -196,54 +198,26 @@ const normalizeCanonicalValue = (value: unknown): unknown => {
   return value;
 };
 
-const truncateUtf8 = (value: string, maxBytes: number) => {
-  const originalBytes = Buffer.byteLength(value, 'utf8');
-  if (originalBytes <= maxBytes) return { value, omittedBytes: 0 };
-  const marker = maxBytes >= 5 ? '\n…\n' : '';
-  const chars = Array.from(value);
-  const render = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    return `${chars.slice(0, headCount).join('')}${marker}${chars
-      .slice(chars.length - tailCount)
-      .join('')}`;
-  };
-  let low = 0;
-  let high = chars.length;
-  let keptCharacters = 0;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(render(middle), 'utf8') <= maxBytes) {
-      keptCharacters = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  const headCount = Math.ceil(keptCharacters / 2);
-  const tailCount = keptCharacters - headCount;
-  const kept = `${chars.slice(0, headCount).join('')}${chars.slice(chars.length - tailCount).join('')}`;
-  return {
-    value: render(keptCharacters),
-    omittedBytes: originalBytes - Buffer.byteLength(kept, 'utf8'),
-  };
-};
-
 const boundCompletionFreeText = (
   completion: LodyOperationCompletion,
   maxBytesPerText: number
 ): LodyOperationCompletion => {
   let omittedBytes = 0;
   const boundError = (error: LodyError): LodyError => {
-    const bounded = truncateUtf8(error.message, maxBytesPerText);
-    omittedBytes += bounded.omittedBytes;
-    return { ...error, message: bounded.value };
+    const bounded = truncateUtf8HeadTail(error.message, maxBytesPerText);
+    omittedBytes += bounded.omittedBytes ?? 0;
+    if (error.detail === undefined) return { ...error, message: bounded.text };
+    const boundedDetail = truncateUtf8HeadTail(error.detail, maxBytesPerText);
+    omittedBytes += boundedDetail.omittedBytes ?? 0;
+    return { ...error, message: bounded.text, detail: boundedDetail.text };
   };
   const boundResult = (result: { items: LodyOperationItemResult[] }) => ({
     items: result.items.map((item): LodyOperationItemResult => {
-      const boundedLabel = item.label ? truncateUtf8(item.label, maxBytesPerText) : undefined;
-      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes;
-      const label = boundedLabel?.value;
+      const boundedLabel = item.label
+        ? truncateUtf8HeadTail(item.label, maxBytesPerText)
+        : undefined;
+      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes ?? 0;
+      const label = boundedLabel?.text;
       if (item.status === 'failed') {
         return {
           ...item,
@@ -251,15 +225,25 @@ const boundCompletionFreeText = (
           error: boundError(item.error),
         };
       }
-      if (item.status === 'succeeded' && item.output) {
-        const boundedOutput = truncateUtf8(item.output.text, maxBytesPerText);
-        omittedBytes += boundedOutput.omittedBytes;
-        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOutput.omittedBytes;
+      if (item.status === 'succeeded' && !item.standalone && item.output) {
+        const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
+          sessionId: item.target.sessionId,
+          turnId: item.assistantTurnId,
+        });
+        if (rebounded) {
+          omittedBytes +=
+            Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
+          return { ...item, ...(label !== undefined ? { label } : {}), output: rebounded };
+        }
+        const boundedOutput = truncateUtf8HeadTail(item.output.text, maxBytesPerText);
+        const boundedOmitted = boundedOutput.omittedBytes ?? 0;
+        omittedBytes += boundedOmitted;
+        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOmitted;
         return {
           ...item,
           ...(label !== undefined ? { label } : {}),
           output: {
-            text: boundedOutput.value,
+            text: boundedOutput.text,
             ...(outputOmittedBytes > 0
               ? { truncated: true as const, omittedBytes: outputOmittedBytes }
               : {}),
@@ -324,6 +308,11 @@ export type AcceptOperationInput = Omit<
 
 export type AcceptOperationOptions = {
   materializationClaimToken?: string;
+  /**
+   * Request identity for retry matching when the stored command embeds text read at
+   * acceptance (quoted messages). Defaults to the canonical command itself.
+   */
+  fingerprintCommand?: unknown;
 };
 
 export class LodyOperationStore {
@@ -386,7 +375,12 @@ export class LodyOperationStore {
   ): { created: boolean; operation: StoredLodyOperation; claimedItemIndexes: number[] } {
     LodyOperationIdSchema.parse(input.operationId);
     const canonical = canonicalizeLodyCommand(input.canonicalCommand);
-    const fingerprint = fingerprintLodyCommand(input.kind, canonical);
+    const fingerprint = fingerprintLodyCommand(
+      input.kind,
+      options.fingerprintCommand === undefined
+        ? canonical
+        : canonicalizeLodyCommand(options.fingerprintCommand)
+    );
     const frozenConfig = FrozenConfigSchema.parse(input.frozenContinuationConfig);
     const items = z.array(OperationItemSchema).parse(input.items);
     const targetAttachments = input.targetInputAttachments
@@ -647,8 +641,13 @@ export class LodyOperationStore {
       LIMIT 1`
         )
         .get(workspaceId, requesterSessionId) ||
-      this.inbox.hasRunnableWork(workspaceId, requesterSessionId)
+      this.hasTurnWorkForRequester(workspaceId, requesterSessionId)
     );
+  }
+
+  /** Inbox work that occupies the requester's own Turns; running delegated Operations do not. */
+  hasTurnWorkForRequester(workspaceId: WorkspaceId, requesterSessionId: SessionId): boolean {
+    return this.inbox.hasRunnableWork(workspaceId, requesterSessionId);
   }
 
   // Absence of a settlement is the durable obligation, including for Operations
@@ -658,7 +657,7 @@ export class LodyOperationStore {
       .prepare(
         `SELECT operations.* FROM operations
       WHERE workspace_id = ? AND owner_machine_id = ? AND state = 'finished'
-        AND kind IN ('session_create', 'session_create_many')
+        AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many')
         AND NOT EXISTS (SELECT 1 FROM operation_progress_settlements p
           WHERE p.requester_session_id = operations.requester_session_id
             AND p.operation_id = operations.operation_id)
@@ -676,7 +675,7 @@ export class LodyOperationStore {
         (requester_session_id, operation_id)
         SELECT requester_session_id, operation_id FROM operations
         WHERE requester_session_id = ? AND operation_id = ? AND state = 'finished'
-          AND kind IN ('session_create', 'session_create_many')`
+          AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many')`
         )
         .run(requesterSessionId, operationId);
     }).immediate();
@@ -688,16 +687,50 @@ export class LodyOperationStore {
     items: LodyOperationItemResult[]
   ): StoredLodyOperation {
     z.array(OperationItemSchema).parse(items);
-    const result = this.db
-      .prepare(
-        `UPDATE operations SET items_json = ?
-         WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-      )
-      .run(JSON.stringify(items), requesterSessionId, operationId);
-    if (result.changes === 0) {
+    return this.transaction(() => {
+      const current = this.get(requesterSessionId, operationId);
+      if (current.state !== 'active') return current;
+      const merged = items.map((item, index) => {
+        const existing = current.items[index];
+        // Never regress an already-terminal item written by concurrent reconciliation
+        // (e.g. a fast tracked sibling in a mixed batch finishing during MCP create).
+        if (item.status === 'active' && existing && existing.status !== 'active') {
+          return existing;
+        }
+        if (
+          item.status === 'active' &&
+          !item.inputDurable &&
+          existing?.status === 'active' &&
+          existing.inputDurable
+        ) {
+          return { ...item, inputDurable: true };
+        }
+        return item;
+      });
+      this.db
+        .prepare(
+          `UPDATE operations SET items_json = ?
+           WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+        )
+        .run(JSON.stringify(merged), requesterSessionId, operationId);
       return this.get(requesterSessionId, operationId);
-    }
-    return this.get(requesterSessionId, operationId);
+    }).immediate();
+  }
+
+  releaseItemMaterializationClaim(
+    requesterSessionId: SessionId,
+    operationId: string,
+    itemIndex: number,
+    claimToken: string
+  ): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM operation_item_materializations
+           WHERE requester_session_id = ? AND operation_id = ? AND item_index = ? AND claim_token = ?`
+        )
+        .run(requesterSessionId, operationId, itemIndex, claimToken);
+    }).immediate();
   }
 
   claimItemMaterialization(
@@ -822,13 +855,29 @@ export class LodyOperationStore {
 
       if (!durableCompletion) throw new Error('Finished Operation is missing its completion.');
       if (current.state === 'active') {
-        this.db
-          .prepare(
-            `UPDATE operations
-             SET state = 'finished', completion_json = ?, finished_at = ?
-             WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-          )
-          .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        if (terminal.type === 'result') {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', items_json = ?, completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(
+              JSON.stringify(terminal.value.items),
+              JSON.stringify(terminal),
+              finishedAt,
+              requesterSessionId,
+              operationId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        }
       }
       this.inbox.indexCompletion({
         ...current,
@@ -876,6 +925,7 @@ export class LodyOperationStore {
   }
 
   snapshot(operation: StoredLodyOperation): LodyOperationSnapshot {
+    const chainBudget = describeLodyChainBudget(operation.initiatorChainDepth);
     if (operation.state === 'finished') {
       if (!operation.completion || !operation.finishedAt) {
         throw new Error('Finished Operation is missing completion fields.');
@@ -888,6 +938,7 @@ export class LodyOperationStore {
         deadlineAt: operation.deadlineAt,
         finishedAt: operation.finishedAt,
         completion: operation.completion,
+        ...(chainBudget ? { chainBudget } : {}),
       };
     }
     const totalItems = operation.items.length;
@@ -900,6 +951,7 @@ export class LodyOperationStore {
       deadlineAt: operation.deadlineAt,
       ...(totalItems > 1 ? { progress: { totalItems, terminalItems } } : {}),
       items: operation.items,
+      ...(chainBudget ? { chainBudget } : {}),
     };
   }
 
@@ -1081,7 +1133,9 @@ export class LodyOperationStore {
       }
     }
     if (Buffer.byteLength(JSON.stringify(best), 'utf8') > LODY_OPERATION_COMPLETION_MAX_BYTES) {
-      throw new Error('Operation completion structural envelope exceeds the 64 KiB bound.');
+      throw new Error(
+        `Operation completion structural envelope exceeds the ${Math.round(LODY_OPERATION_COMPLETION_MAX_BYTES / 1024)} KiB bound.`
+      );
     }
     return best;
   }
@@ -1101,7 +1155,7 @@ export class LodyOperationStore {
         .prepare(
           `DELETE FROM operations
            WHERE state = 'finished'
-             AND (kind NOT IN ('session_create', 'session_create_many') OR EXISTS (
+             AND (kind NOT IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many') OR EXISTS (
                SELECT 1 FROM operation_progress_settlements p
                WHERE p.requester_session_id = operations.requester_session_id
                  AND p.operation_id = operations.operation_id
@@ -1136,6 +1190,15 @@ export class LodyOperationStore {
         ).map((r) => r.name)
       );
       const hasInbox = tables.has('inbox_sessions');
+      const storedVersion = tables.has('orchestration_meta')
+        ? (
+            this.db
+              .prepare("SELECT value FROM orchestration_meta WHERE key='schema_version'")
+              .get() as { value: string } | undefined
+          )?.value
+        : undefined;
+      const needsV2InboxCleanup =
+        storedVersion !== '2' || tables.has('deliveries') || tables.has('delivery_execution_state');
       let sequence = 0;
       if (tables.has('sqlite_sequence')) {
         sequence =
@@ -1173,6 +1236,11 @@ export class LodyOperationStore {
 
       CREATE INDEX IF NOT EXISTS operations_active_owner
       ON operations (workspace_id, owner_machine_id, state, deadline_at);
+
+      CREATE INDEX IF NOT EXISTS operations_progress_owner
+      ON operations (workspace_id, owner_machine_id, created_at, requester_session_id, operation_id)
+      WHERE state = 'finished'
+        AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many');
 
       CREATE TABLE IF NOT EXISTS operation_retired_ids (
         requester_session_id TEXT NOT NULL,
@@ -1240,9 +1308,11 @@ export class LodyOperationStore {
       );
     `);
       if (hasInbox) {
-        // Passive upgrade copies with no batch are legacy backlog, not new work.
-        this.db.exec(`DELETE FROM inbox_results WHERE automatic_eligible=0
-            AND NOT EXISTS(SELECT 1 FROM inbox_members m WHERE m.sequence=inbox_results.sequence);`);
+        if (needsV2InboxCleanup) {
+          // Passive upgrade copies with no batch are legacy backlog, not new work.
+          this.db.exec(`DELETE FROM inbox_results WHERE automatic_eligible=0
+              AND NOT EXISTS(SELECT 1 FROM inbox_members m WHERE m.sequence=inbox_results.sequence);`);
+        }
         sequence = Math.max(
           sequence,
           (
@@ -1251,6 +1321,25 @@ export class LodyOperationStore {
               .get() as { value: number }
           ).value
         );
+      }
+      const chatProgressBackfilled = this.db
+        .prepare(
+          "SELECT value FROM orchestration_meta WHERE key='chat_progress_settlements_backfilled'"
+        )
+        .get() as { value: string } | undefined;
+      if (chatProgressBackfilled?.value !== '1') {
+        this.db.exec(`
+          INSERT OR IGNORE INTO operation_progress_settlements
+            (requester_session_id, operation_id)
+          SELECT requester_session_id, operation_id FROM operations
+          WHERE state = 'finished'
+            AND kind IN ('session_chat', 'session_chat_many');
+        `);
+        this.db
+          .prepare(
+            "INSERT INTO orchestration_meta VALUES('chat_progress_settlements_backfilled','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+          )
+          .run();
       }
       this.db
         .prepare(
@@ -1269,6 +1358,7 @@ export class LodyOperationStore {
     const requiredObjects = new Set([
       'table:operations',
       'index:operations_active_owner',
+      'index:operations_progress_owner',
       'table:operation_retired_ids',
       'trigger:operations_retire_id',
       'trigger:operations_reject_retired_id',
@@ -1300,8 +1390,14 @@ export class LodyOperationStore {
       .prepare("SELECT value FROM orchestration_meta WHERE key='schema_version'")
       .get() as { value: string } | undefined;
     if (version && Number(version.value) > 2) throw new Error('INBOX_SCHEMA_UNSUPPORTED');
+    const chatProgressBackfilled = this.db
+      .prepare(
+        "SELECT value FROM orchestration_meta WHERE key='chat_progress_settlements_backfilled'"
+      )
+      .get() as { value: string } | undefined;
     return (
       version?.value !== '2' ||
+      chatProgressBackfilled?.value !== '1' ||
       existingObjects.some(
         ({ name }) => name === 'deliveries' || name === 'delivery_execution_state'
       )

@@ -1,6 +1,9 @@
 import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { openExternalUrl } from '@/lib/native-browser';
-import { cn } from '@/lib/utils';
+import { withClassName } from '@/lib/stylex';
+import { sharedSurface } from './surface';
 
 /**
  * Pre-checkout consent line shown on every surface that starts a paid
@@ -11,21 +14,23 @@ import { cn } from '@/lib/utils';
  */
 export function SubscribeConsentNotice({ className }: { className?: string }) {
   const { t, i18n } = useTranslation();
-  const termsUrl = i18n.language?.startsWith('zh')
-    ? 'https://lody.ai/zh/terms'
-    : 'https://lody.ai/terms';
+  const termsUrl = getSiteLocalizedUrl(
+    '/terms',
+    i18n.resolvedLanguage ?? i18n.language,
+    'https://lody.ai'
+  );
   // Split the localized sentence around the {{terms}} slot (via a sentinel
   // that never occurs naturally) so the Terms link renders inline.
   const sentinel = String.fromCharCode(0);
   const parts = t('billing.subscribeConsentNotice', { terms: sentinel }).split(sentinel);
 
   return (
-    <p className={cn('text-xs leading-relaxed text-muted-foreground', className)}>
+    <p {...withClassName(stylex.props(sharedSurface.consentNotice), className)}>
       {parts[0] ?? ''}
       <button
         type="button"
         onClick={() => void openExternalUrl(termsUrl)}
-        className="underline underline-offset-2 hover:text-foreground"
+        {...stylex.props(sharedSurface.consentLink)}
       >
         {t('billing.subscribeConsentTerms')}
       </button>

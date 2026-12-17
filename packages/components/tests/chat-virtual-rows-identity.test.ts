@@ -1,14 +1,12 @@
-// @vitest-environment jsdom
-
 import { describe, expect, it } from 'vitest';
 import type { MessageContent, SessionHistoryParsed, SessionId } from '@lody/shared';
+import { getMessageItemPrefix } from '../src/lib/session-chat-search';
+import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
-  areAssistantChatVirtualRowsEqual,
-  buildChatVirtualRows,
-  resolveAssistantMessageActions,
-  type AssistantMessageAction,
-  type ChatStreamItem,
-} from '../src/components/ai-gui/view';
+  collectStickyWorkGroups,
+  resolveActiveStickyWorkGroup,
+  resolveStickyCollapseTargetScreenY,
+} from '../src/components/ai-gui/sticky-work-group';
 
 // Guards the per-turn row cache behind view.tsx `buildChatVirtualRows`: rows for
 // unchanged turns must be reference-stable across rebuilds, or the shallow-compare
@@ -81,306 +79,392 @@ const makeConversation = () => {
   return { finishedTurn, streamingTurn, items: [finishedTurn, streamingTurn] };
 };
 
-describe('buildChatVirtualRows per-turn row identity', () => {
-  it('skips empty presentation without changing absolute turn positions', () => {
-    const message = wrap(makeMessage('first-user', 'user', [text('hello')]));
-    const rows = build([{ type: 'empty', sessionId }, message]);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      type: 'standard',
-      key: 'first-user',
-      messageIndex: message.type === 'message' ? message.turnIndex : -1,
-    });
-  });
-
-  it('keeps actions on their plan reply when a newer assistant reply exists', () => {
-    const actions: AssistantMessageAction[] = [
-      { id: 'implement-plan', label: 'Implement plan', onClick: () => undefined },
-    ];
-
-    expect(resolveAssistantMessageActions('plan-reply', 'plan-reply', actions)).toBe(actions);
-    expect(
-      resolveAssistantMessageActions('new-plain-reply', 'plan-reply', actions)
-    ).toBeUndefined();
-  });
-
-  it('returns reference-identical rows when inputs are unchanged', () => {
-    const { items } = makeConversation();
-    const first = build(items);
-    const second = build(items);
-    expect(second.length).toBe(first.length);
-    second.forEach((row, index) => {
-      expect(row).toBe(first[index]);
-    });
-  });
-
-  it('updates the round boundary when a following user arrives while keeping row keys', () => {
-    const assistant = wrap(makeMessage('boundary-answer', 'assistant', [text('done')], true));
-    const before = build([assistant]);
-    const user = wrap(makeMessage('boundary-followup', 'user', [text('continue')]));
-    const after = build([assistant, user]).filter((row) => row.type === 'assistant');
-    const first = after[0]!;
-    const last = after[after.length - 1]!;
-    expect(first.isFirstRowForMessage).toBe(true);
-    expect(last.endsRound).toBe(true);
-    expect(after.slice(0, -1).every((row) => !row.endsRound)).toBe(true);
-    expect(after.map((row) => row.key)).toEqual(before.map((row) => row.key));
-    expect(areAssistantChatVirtualRowsEqual(before[before.length - 1]!, last)).toBe(false);
-    const unchanged = build([assistant, user]);
-    after.forEach((row, index) => expect(unchanged[index]).toBe(row));
-    const removed = build([assistant]);
-    expect(removed[removed.length - 1]).toMatchObject({ endsRound: false });
-  });
-
-  it('a streaming delta rebuilds only the changed turn', () => {
-    const { finishedTurn, items } = makeConversation();
-    const first = build(items);
-
-    // Simulate a delta: the streaming turn gets a fresh wrapper + message (as
-    // buildChatStreamItems produces), the finished turn keeps its identity.
-    const streamingNext = wrap(
-      makeMessage('turn-b', 'assistant', [toolCall(), text('streaming… more')], false)
-    );
-    const second = build([finishedTurn, streamingNext]);
-
-    const firstTurnARows = first.filter((row) => row.key.includes('turn-a'));
-    const secondTurnARows = second.filter((row) => row.key.includes('turn-a'));
-    expect(secondTurnARows.length).toBe(firstTurnARows.length);
-    secondTurnARows.forEach((row, index) => {
-      expect(row).toBe(firstTurnARows[index]);
-    });
-
-    const firstTurnBRows = first.filter((row) => row.key.includes('turn-b'));
-    const secondTurnBRows = second.filter((row) => row.key.includes('turn-b'));
-    secondTurnBRows.forEach((row) => {
-      expect(firstTurnBRows).not.toContain(row);
-    });
-  });
-
-  it('an expansion-version bump invalidates cached rows', () => {
-    const { items } = makeConversation();
-    const first = build(items);
-    const second = build(items, { expansionVersion: 1 });
-    expect(second.length).toBe(first.length);
-    second.forEach((row, index) => {
-      expect(row).not.toBe(first[index]);
-      expect(row.key).toBe(first[index]?.key);
-    });
-  });
-
-  it('an index shift (prepended message) invalidates cached rows', () => {
-    const { finishedTurn, streamingTurn, items } = makeConversation();
-    const first = build(items);
-    const userTurn = wrap(makeMessage('turn-user', 'user', [text('hi')]));
-    // A prepend moves every later turn's absolute index, and
-    // `buildChatStreamItems` re-wraps a turn whose index changed.
-    const shifted = (item: ChatStreamItem & { type: 'message' }): ChatStreamItem => ({
-      ...item,
-      turnIndex: item.turnIndex + 1,
-    });
-    const second = build([
-      userTurn,
-      shifted(finishedTurn as ChatStreamItem & { type: 'message' }),
-      shifted(streamingTurn as ChatStreamItem & { type: 'message' }),
-    ]);
-    const secondAssistantRows = second.filter((row) => row.type === 'assistant');
-    secondAssistantRows.forEach((row) => {
-      expect(first).not.toContain(row);
-      expect(row.messageIndex).toBeGreaterThan(0);
-    });
-  });
-});
-
-it('does not create an empty live footer without a copy action', () => {
-  const item = wrap(makeMessage('stream-copy', 'assistant', [text('partial')], false));
-  const args = { items: [item], lastAssistantMessageId: 'stream-copy', expansionVersion: 0 };
-  const before = buildChatVirtualRows(args);
-  expect(before.some((row) => row.type === 'assistant' && row.content.kind === 'footer')).toBe(
-    false
-  );
-  const withCopy = buildChatVirtualRows({ ...args, copyContextAvailable: true });
-  expect(withCopy).toContainEqual(
-    expect.objectContaining({
-      content: expect.objectContaining({ kind: 'footer', isLive: true }),
-    })
-  );
-  const unchanged = buildChatVirtualRows({ ...args, copyContextAvailable: true });
-  expect(unchanged.every((row, index) => row === withCopy[index])).toBe(true);
-
-  const displaced = buildChatVirtualRows({ ...args, lastAssistantMessageId: 'newer-turn' });
-  expect(displaced.some((row) => row.type === 'assistant' && row.content.kind === 'footer')).toBe(
-    false
-  );
-});
-
-/* An active copy action is bound to ONE footer by `isLive`. That bound is only
-   as good as the memo: a displaced turn's rebuilt row differs from the mounted
-   one by this flag alone, so if the comparison ignores it the old footer keeps
-   its active action state beside the new turn. */
-it('reports a displaced turn footer as changed when it stops being the live one', () => {
-  const abandoned = wrap(makeMessage('turn-abandoned', 'assistant', [toolCall()], false));
-  const footerOf = (rows: ReturnType<typeof build>, messageId: string) =>
-    rows.find((row) => row.key === `assistant:${messageId}:footer`);
-
-  const whileLive = footerOf(build([abandoned], { copyContextAvailable: true }), 'turn-abandoned');
-  expect(whileLive).toMatchObject({ content: { kind: 'footer', isLive: true } });
-
-  const newTurn = wrap(makeMessage('turn-new', 'assistant', [text('taking over')], false));
-  const afterRows = build([abandoned, newTurn], { copyContextAvailable: true });
-  const afterDisplaced = footerOf(afterRows, 'turn-abandoned');
-  expect(afterDisplaced).toMatchObject({ content: { kind: 'footer', isLive: false } });
-  expect(footerOf(afterRows, 'turn-new')).toMatchObject({
-    content: { kind: 'footer', isLive: true },
-  });
-
-  expect(whileLive).toBeDefined();
-  expect(afterDisplaced).toBeDefined();
-  expect(areAssistantChatVirtualRowsEqual(whileLive!, afterDisplaced!)).toBe(false);
-});
-
-describe('DSH thought visibility', () => {
+describe('Thought visibility', () => {
   const thought: MessageContent = { type: 'thought', text: 'Synthetic reasoning.' };
+  const nextThought: MessageContent = { type: 'thought', text: 'Continue after the command.' };
+  const fixture = (id: string, content: MessageContent[], finished = false) => ({
+    items: [wrap(makeMessage(id, 'assistant', content, finished))],
+    lastAssistantMessageId: id,
+    expansionVersion: 0,
+  });
+  const visibleContents = (rows: ReturnType<typeof buildChatVirtualRows>) =>
+    rows.flatMap((row) => {
+      if (row.type !== 'assistant') return [];
+      if (row.content.kind === 'activity_detail') return [row.content.entry.content];
+      if (row.content.kind === 'content') return [row.content.block.entry.content];
+      return [];
+    });
+  const headers = (rows: ReturnType<typeof buildChatVirtualRows>) =>
+    rows.flatMap((row) =>
+      row.type === 'assistant' && row.content.kind === 'activity_group_header' ? [row.content] : []
+    );
+  const expansion = (
+    id: string,
+    expandedGroups: Record<string, boolean>,
+    expandedWorkedGroups: Record<string, boolean> = {}
+  ) =>
+    new Map([
+      [
+        id,
+        {
+          finished: true,
+          activeSearchBlockId: null,
+          expandState: {
+            expandedWorkedGroups,
+            expandedGroups,
+            expandedByIndex: {},
+            planOpen: false,
+          },
+        },
+      ],
+    ]);
 
-  const fixture = (id: string, content: MessageContent[], finished = false) => {
-    const item = wrap(makeMessage(id, 'assistant', content, finished));
+  it('keeps one collapsed group and its key when tools and thoughts stream into the turn', () => {
+    const id = 'dsh-streaming';
+    const before = buildChatVirtualRows(fixture(id, [thought]));
+    const tool = toolCall();
+    const after = buildChatVirtualRows(fixture(id, [thought, tool, nextThought]));
+    expect(visibleContents(after)).toEqual([]);
+    expect(headers(after).map((header) => header.expanded)).toEqual([false]);
+    expect(after.slice(0, before.length).map((row) => row.key)).toEqual(
+      before.map((row) => row.key)
+    );
+    expect(headers(after).map((header) => header.isThinking)).toEqual([true]);
+  });
+
+  it('folds the process on completion and restores ordered prose when expanded', () => {
+    const id = 'dsh-prose';
+    const tool = toolCall();
+    const progress = text('I will inspect the result.');
+    const answer = text('Answer');
+    const contents = [thought, tool, progress, nextThought, answer];
+    const live = buildChatVirtualRows(fixture(id, contents));
+    expect(visibleContents(live)).toEqual([progress, answer]);
+    expect(headers(live).map((header) => header.expanded)).toEqual([false, false]);
+
+    const args = fixture(id, contents, true);
+    const rows = buildChatVirtualRows(args);
+    // Completion folds progress with the thought and tool steps, leaving the answer.
+    expect(visibleContents(rows)).toEqual([answer]);
+    const header = rows.find(
+      (row) => row.type === 'assistant' && row.content.kind === 'worked_group_header'
+    );
+    expect(header).toMatchObject({ content: { expanded: false } });
+    expect(buildChatVirtualRows(args).every((row, index) => row === rows[index])).toBe(true);
+
+    const expanded = buildChatVirtualRows({
+      ...args,
+      selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: true }),
+    });
+    expect(visibleContents(expanded)).toEqual([progress, answer]);
+    expect(headers(expanded).map((group) => group.expanded)).toEqual([false, false]);
+    expect(
+      visibleContents(
+        buildChatVirtualRows({
+          ...args,
+          selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: false }),
+        })
+      )
+    ).toEqual([answer]);
+
+    // Search opens both the outer process and a manually collapsed thought group.
+    const firstThoughtKey = headers(live)[0]!.block.key;
+    const selected = expansion(id, { [firstThoughtKey]: false });
+    const searched = new Map([
+      [id, { ...selected.get(id)!, activeSearchBlockId: getMessageItemPrefix(id, 0) }],
+    ]);
+    expect(visibleContents(buildChatVirtualRows({ ...args, selectionLayouts: searched }))).toEqual([
+      thought,
+      tool,
+      progress,
+      answer,
+    ]);
+  });
+
+  it('toggles adjacent thoughts and tools together and reveals the whole group for search', () => {
+    const id = 'mixed-toggles';
+    const tool = toolCall();
+    const contents = [thought, tool, nextThought];
+    const args = fixture(id, contents, true);
+    const defaults = buildChatVirtualRows(args);
+    expect(headers(defaults)).toHaveLength(1);
+    const key = headers(defaults)[0]!.block.key;
+    const selected = expansion(id, { [key]: true });
+    expect(visibleContents(buildChatVirtualRows({ ...args, selectionLayouts: selected }))).toEqual(
+      contents
+    );
+    const collapsed = expansion(id, { [key]: false });
+    expect(visibleContents(buildChatVirtualRows({ ...args, selectionLayouts: collapsed }))).toEqual(
+      []
+    );
+    // Search retains original item indexes, including thoughts after a tool call.
+    const search = new Map([
+      [id, { ...collapsed.get(id)!, activeSearchBlockId: getMessageItemPrefix(id, 2) }],
+    ]);
+    expect(visibleContents(buildChatVirtualRows({ ...args, selectionLayouts: search }))).toEqual(
+      contents
+    );
+  });
+
+  it('preserves an expanded group when another tool and thought arrive', () => {
+    const id = 'mixed-streaming-toggle';
+    const before = buildChatVirtualRows(fixture(id, [thought]));
+    const key = headers(before)[0]!.block.key;
+    const contents = [thought, toolCall(), nextThought, toolCall()];
+    const selected = expansion(id, { [key]: true });
+    const after = buildChatVirtualRows({ ...fixture(id, contents), selectionLayouts: selected });
+    expect(headers(after)).toHaveLength(1);
+    expect(headers(after)[0]).toMatchObject({
+      expanded: true,
+      isThinking: false,
+      block: { key },
+    });
+    expect(visibleContents(after)).toEqual(contents);
+  });
+
+  it('keeps interrupted thoughts and tools in one closed group', () => {
+    const args = fixture('interrupted', [thought, toolCall(), nextThought], true);
+    expect(visibleContents(buildChatVirtualRows(args))).toEqual([]);
+    expect(headers(buildChatVirtualRows(args))).toHaveLength(1);
+  });
+});
+
+describe('Sticky work-group summary resolution', () => {
+  const layoutGeometry = (heights: number[]) => {
+    const offsets: number[] = [];
+    let cursor = 0;
+    for (const height of heights) {
+      offsets.push(cursor);
+      cursor += height;
+    }
     return {
-      items: [item],
+      getItemOffset: (index: number) => offsets[index] ?? cursor,
+      getItemSize: (index: number) => heights[index] ?? 0,
+    };
+  };
+
+  it('omits collapsed groups and bounds expanded worked groups before final answer prose', () => {
+    const id = 'sticky-finished';
+    const message = makeMessage(
+      id,
+      'assistant',
+      [
+        { type: 'thought', text: 'Inspecting files.' } as MessageContent,
+        toolCall(),
+        {
+          type: 'text',
+          text: 'Intermediate commentary',
+          messagePhase: 'commentary',
+        } as MessageContent,
+        toolCall(),
+        { type: 'text', text: 'Final answer body', messagePhase: 'final_answer' } as MessageContent,
+        {
+          type: 'subagent_task',
+          taskId: 'sub-1',
+          description: 'Done task',
+          status: 'completed',
+        } as unknown as MessageContent,
+      ],
+      true
+    );
+    const items = [wrap(message)];
+
+    // Default finished turn is collapsed: zero sticky work groups.
+    const collapsedRows = buildChatVirtualRows({
+      items,
       lastAssistantMessageId: id,
       expansionVersion: 0,
+    });
+    expect(collectStickyWorkGroups(collapsedRows)).toEqual([]);
+
+    // Expanding the worked group includes work rows only and stops before the final answer
+    // (even though a finished subagent_tasks row trails after the final answer).
+    const expandedRows = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: id,
+      expansionVersion: 1,
       selectionLayouts: new Map([
         [
           id,
           {
-            finished,
+            finished: true,
             activeSearchBlockId: null,
             expandState: {
-              expandedWorkedGroups: {},
-              expandedGroups: { [`activity-group:${id}:0:0`]: true },
+              expandedWorkedGroups: { [`segment:${id}:0`]: true },
+              expandedGroups: {},
               expandedByIndex: {},
               planOpen: false,
             },
           },
         ],
       ]),
-    };
-  };
-
-  it('renders a thought-only group and invalidates cached rows when visibility changes', () => {
-    const args = fixture('dsh-thought-only', [thought]);
-    const hidden = buildChatVirtualRows(args);
-    expect(
-      hidden.some((row) => row.type === 'assistant' && row.content.kind === 'activity_detail')
-    ).toBe(false);
-    const visible = buildChatVirtualRows({ ...args, showThoughts: true });
-    expect(
-      visible.flatMap((row) =>
-        row.type === 'assistant' && row.content.kind === 'activity_detail'
-          ? [row.content.entry.content]
-          : []
-      )
-    ).toEqual([thought]);
-    expect(buildChatVirtualRows({ ...args, showThoughts: true })[0]).toBe(visible[0]);
-    expect(buildChatVirtualRows({ ...args, showThoughts: false })).toEqual(hidden);
+    });
+    const groups = collectStickyWorkGroups(expandedRows);
+    expect(groups).toHaveLength(1);
+    const worked = groups[0]!;
+    expect(worked.depth).toBe(0);
+    expect(worked.parentHeaderRowIndex).toBeNull();
+    const finalAnswerRowIndex = expandedRows.findIndex(
+      (row) =>
+        row.type === 'assistant' && row.content.kind === 'content' && row.isWorkedDetail !== true
+    );
+    expect(finalAnswerRowIndex).toBeGreaterThan(worked.lastBodyRowIndex);
   });
 
-  it('keeps thoughts and tools in order for interrupted DSH turns without exposing them elsewhere', () => {
-    const tool = toolCall();
-    const args = fixture('dsh-mixed', [thought, tool, thought], true);
-    const details = (showThoughts: boolean) =>
-      buildChatVirtualRows({ ...args, showThoughts }).flatMap((row) =>
-        row.type === 'assistant' && row.content.kind === 'activity_detail'
-          ? [row.content.entry.content]
-          : []
-      );
-    expect(details(true)).toEqual([thought, tool, thought]);
-    expect(details(false)).toEqual([tool]);
-  });
+  it('tracks nested expanded activity groups, push-up handover, exit, and collapse screenY', () => {
+    const id = 'sticky-nested';
+    const message = makeMessage(
+      id,
+      'assistant',
+      [
+        { type: 'text', text: 'Commentary 1', messagePhase: 'commentary' } as MessageContent,
+        toolCall(),
+        toolCall(),
+        { type: 'text', text: 'Commentary 2', messagePhase: 'commentary' } as MessageContent,
+        { type: 'text', text: 'Final answer', messagePhase: 'final_answer' } as MessageContent,
+      ],
+      false
+    );
+    const items = [wrap(message)];
+    const initialRows = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: id,
+      expansionVersion: 0,
+    });
+    const activityRow = initialRows.find(
+      (row) => row.type === 'assistant' && row.content.kind === 'activity_group_header'
+    );
+    expect(activityRow).toBeDefined();
+    const activityBlockKey =
+      activityRow?.type === 'assistant' && activityRow.content.kind === 'activity_group_header'
+        ? activityRow.content.block.key
+        : '';
 
-  it('opens pure thoughts by default inside expanded work and respects an explicit collapse', () => {
-    const id = 'dsh-default-expanded';
-    const args = fixture(id, [thought, text('Answer')], true);
-    const selection = args.selectionLayouts.get(id)!;
-    const withExpansion = (expandedGroups: Record<string, boolean>) => ({
-      ...args,
-      showThoughts: true,
+    const rows = buildChatVirtualRows({
+      items,
+      lastAssistantMessageId: id,
+      expansionVersion: 1,
       selectionLayouts: new Map([
         [
           id,
           {
-            ...selection,
+            finished: false,
+            activeSearchBlockId: null,
             expandState: {
-              ...selection.expandState,
               expandedWorkedGroups: { [`segment:${id}:0`]: true },
-              expandedGroups,
+              expandedGroups: { [activityBlockKey]: true },
+              expandedByIndex: {},
+              planOpen: false,
             },
           },
         ],
       ]),
     });
-    const thoughtRows = (rows: ReturnType<typeof buildChatVirtualRows>) =>
-      rows.flatMap((row) =>
-        row.type === 'assistant' && row.content.kind === 'activity_detail'
-          ? [row.content.entry.content]
-          : []
-      );
-    expect(thoughtRows(buildChatVirtualRows(withExpansion({})))).toEqual([thought]);
-    expect(
-      thoughtRows(
-        buildChatVirtualRows(
-          withExpansion({
-            [`activity-group:${id}:0:0`]: false,
-          })
-        )
-      )
-    ).toEqual([]);
-    expect(
-      thoughtRows(
-        buildChatVirtualRows(
-          withExpansion({
-            [`activity-group:${id}:0:0`]: true,
-          })
-        )
-      )
-    ).toEqual([thought]);
 
-    const mixed = fixture('dsh-default-mixed', [thought, toolCall()]);
-    expect(
-      thoughtRows(
-        buildChatVirtualRows({
-          ...mixed,
-          selectionLayouts: undefined,
-          showThoughts: true,
-        })
-      )
-    ).toEqual([]);
-    expect(
-      thoughtRows(
-        buildChatVirtualRows({
-          ...fixture('dsh-default-live', [thought]),
-          selectionLayouts: undefined,
-          showThoughts: true,
-        })
-      )
-    ).toEqual([thought]);
-  });
+    const groups = collectStickyWorkGroups(rows);
+    expect(groups).toHaveLength(2);
+    const [workedGroup, activityGroup] = groups as [
+      (typeof groups)[number],
+      (typeof groups)[number],
+    ];
+    expect(workedGroup.depth).toBe(0);
+    expect(activityGroup.depth).toBe(1);
+    expect(activityGroup.parentHeaderRowIndex).toBe(workedGroup.headerRowIndex);
 
-  it('keeps DSH thought groups collapsible and the completed answer outside folded work', () => {
-    const args = fixture('dsh-folded', [thought, toolCall(), text('Answer')], true);
-    const rows = buildChatVirtualRows({ ...args, selectionLayouts: undefined, showThoughts: true });
-    expect(
-      rows.some((row) => row.type === 'assistant' && row.content.kind === 'worked_group_header')
-    ).toBe(true);
-    expect(
-      rows.some((row) => row.type === 'assistant' && row.content.kind === 'activity_detail')
-    ).toBe(false);
-    expect(
-      rows.flatMap((row) =>
-        row.type === 'assistant' &&
-        row.content.kind === 'content' &&
-        row.content.block.kind === 'content'
-          ? [row.content.block.entry.content]
-          : []
+    // Row heights: workedHeader(32), commentary1(168), activityHeader(32), tool1(200), tool2(200), commentary2(200), finalAnswer(300), footer(40)
+    const heights = rows.map((row) => {
+      if (row.type !== 'assistant') return 40;
+      if (
+        row.content.kind === 'worked_group_header' ||
+        row.content.kind === 'activity_group_header'
       )
-    ).toEqual([text('Answer')]);
+        return 32;
+      if (row.content.kind === 'activity_detail') return 200;
+      if (row.content.kind === 'footer') return 40;
+      return row.isWorkedDetail ? 168 : 300;
+    });
+    const geom = layoutGeometry(heights);
+    const contentOffset = 24;
+    const stickyBarHeight = 36;
+    const at = (scrollOffset: number, topInsetPx = 0) =>
+      resolveActiveStickyWorkGroup({
+        groups,
+        leadingRowCount: 0,
+        scrollOffset,
+        contentOffset,
+        topInsetPx,
+        stickyBarHeight,
+        ...geom,
+      });
+
+    // At rest (scrollOffset <= contentOffset): nothing sticks.
+    expect(at(0)).toBeNull();
+    expect(at(24)).toBeNull();
+
+    // Scrolled past workedGroup header (top=0), before activityGroup header (top=200): workedGroup sticks.
+    expect(at(24 + 50)).toEqual({ group: workedGroup, pushOffsetPx: 0 });
+
+    // Approaching nested activityGroup header (top=200): workedGroup pushes upward smoothly.
+    expect(at(24 + 180)).toEqual({ group: workedGroup, pushOffsetPx: -16 });
+
+    // Scrolled past nested activityGroup header (top=200): nested activityGroup takes over.
+    expect(at(24 + 300)).toEqual({ group: activityGroup, pushOffsetPx: 0 });
+
+    // Approaching end of activityGroup (bottom=200+32+400=632): pushes up before returning to outer workedGroup.
+    expect(at(24 + 612)).toEqual({ group: activityGroup, pushOffsetPx: -16 });
+
+    // Inside commentary 2 (632..800), still within workedGroup: outer workedGroup resumes.
+    expect(at(24 + 660)).toEqual({ group: workedGroup, pushOffsetPx: 0 });
+
+    // Approaching final answer (workedGroup bottom=800): workedGroup pushes out before final answer.
+    expect(at(24 + 780)).toEqual({ group: workedGroup, pushOffsetPx: -16 });
+
+    // In final answer (>= 800): nothing sticks, prose is unobstructed.
+    expect(at(24 + 800)).toBeNull();
+    expect(at(24 + 920)).toBeNull();
+
+    // Top inset (e.g. mobile frosted header of 48px, contentOffset = 72) shifts activation cleanly.
+    expect(
+      resolveActiveStickyWorkGroup({
+        groups,
+        leadingRowCount: 0,
+        scrollOffset: 24,
+        contentOffset: 72,
+        topInsetPx: 48,
+        stickyBarHeight,
+        ...geom,
+      })
+    ).toBeNull();
+    expect(
+      resolveActiveStickyWorkGroup({
+        groups,
+        leadingRowCount: 0,
+        scrollOffset: 24 + 50,
+        contentOffset: 72,
+        topInsetPx: 48,
+        stickyBarHeight,
+        ...geom,
+      })
+    ).toEqual({ group: workedGroup, pushOffsetPx: 0 });
+
+    // Collapse target screenY: top-level lands at topInsetPx; nested lands below parent sticky bar.
+    expect(
+      resolveStickyCollapseTargetScreenY({
+        group: workedGroup,
+        leadingRowCount: 0,
+        topInsetPx: 0,
+        stickyBarHeight,
+        getItemOffset: geom.getItemOffset,
+      })
+    ).toBe(0);
+    expect(
+      resolveStickyCollapseTargetScreenY({
+        group: activityGroup,
+        leadingRowCount: 0,
+        topInsetPx: 0,
+        stickyBarHeight,
+        getItemOffset: geom.getItemOffset,
+      })
+    ).toBe(36);
   });
 });

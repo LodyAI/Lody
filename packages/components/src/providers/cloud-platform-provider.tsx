@@ -1,31 +1,68 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useAtomValue } from 'jotai';
+import { assertGithubWorkspaceAccess } from '@/lib/github-workspace-admission';
+import i18next from 'i18next';
+import { normalizeSupportedLanguage } from '@lody/shared/language';
+import { Effect } from 'effect';
+import { makeAutomaticPairingRuntime } from '@lody/e2ee-client/automatic-pairing';
+import { E2eeAutomaticPairingInbox } from '@/components/pages/e2ee-automatic-pairing';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { assertLegacyWorkspaceAccess } from '@/lib/legacy-workspace-admission';
+import { e2eeAccessLoss } from '@/lib/e2ee-member-removal';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import { useAtomValue, useStore } from 'jotai';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import {
+  getTelemetryRouteTarget,
+  installWorkspaceTelemetryScope,
+  suspendWorkspaceTelemetry,
+} from '@/lib/posthog-privacy';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
+  accountPairingErrorCode,
   createStore,
   type PlatformProvider,
+  type MutableStore,
+  type E2eeRuntimeFactory,
+  type PlatformE2eeWorkspaces,
   type PlatformSessionState,
   type WorkspaceSummary,
   type WorkspacesState,
 } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useAuthSignOut } from './convex-provider';
 import { isElectronRenderer } from '@/lib/electron';
 import { cloudPlatformApi, useCloudPlatformClient } from './cloud-platform-api';
+import { accountPairingHints, withAccountPairingCode } from '@/lib/e2ee-account-pairing-ipc';
 import { createCloudE2eeWorkspaces } from './cloud-e2ee-workspaces';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { installGitHubTokenPort } from '@/lib/github-token-port';
-import { cloudGitHubTokenPort } from './cloud-github-token-port';
+import { createCloudGitHubTokenPort } from './cloud-github-token-port';
+import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
+import { readBootstrappedCurrentUser } from '@/lib/auth-bootstrap';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
+import { createCloudSessionAccess } from './cloud-session-access';
+import { currentPairingDeviceName } from './e2ee-pairing-device';
+import { mintAutomationControlProof } from '@/lib/automation-control-api';
 
 const CLOUD_HTTP_PORT = {
   authBaseUrl: import.meta.env.VITE_CONVEX_SITE_URL || null,
   serverBaseUrl: import.meta.env.VITE_API_BASE_URL || null,
+  mintAutomationControlProof,
 } as const;
 
 function toWorkspaceSummary(
@@ -37,6 +74,7 @@ function toWorkspaceSummary(
     contentModeVersion?: number;
     cryptoOrgId?: string;
     genesisHash?: string;
+    membershipId?: string;
   },
   role: string | undefined
 ): WorkspaceSummary {
@@ -51,6 +89,7 @@ function toWorkspaceSummary(
       : { contentModeVersion: organization.contentModeVersion }),
     ...(organization.cryptoOrgId === undefined ? {} : { cryptoOrgId: organization.cryptoOrgId }),
     ...(organization.genesisHash === undefined ? {} : { genesisHash: organization.genesisHash }),
+    ...(organization.membershipId === undefined ? {} : { membershipId: organization.membershipId }),
   };
 }
 
@@ -59,7 +98,15 @@ function toWorkspaceSummary(
  * Convex remain behind this component in Phase 0; Phase 1 moves this file to
  * the closed `platform-cloud` package without changing open UI consumers.
  */
-export function CloudPlatformProvider({ children }: { children: ReactNode }) {
+export function CloudPlatformProvider({
+  children,
+  createE2eeRuntime,
+  prepareE2eeCreation,
+}: {
+  children: ReactNode;
+  createE2eeRuntime?: E2eeRuntimeFactory;
+  prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
+}) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
@@ -68,31 +115,105 @@ export function CloudPlatformProvider({ children }: { children: ReactNode }) {
     localAgentEnabled,
   });
   const session = useStableSession();
-  const organization = useOrganization();
-  const {
-    activateOrganization,
-    createOrganization,
-    refetchActiveOrganization,
-    refetchOrganizations,
-    updateOrganization,
-  } = organization;
+  const hasAuthenticatedConvex = useOptionalAuthenticatedConvex() !== null;
   const signOut = useAuthSignOut();
   const [sessionStore] = useState(() => createStore<PlatformSessionState>({ status: 'loading' }));
   const [workspacesStore] = useState(() => createStore<WorkspacesState>({ status: 'loading' }));
-  const [uninstallGitHubTokenPort] = useState(() => installGitHubTokenPort(cloudGitHubTokenPort));
+  // Session refetches replace organization callbacks. Publish the committed
+  // child's latest actions without replacing the platform object or its consumers.
+  const organizationRef = useRef<ReturnType<typeof useOrganization> | null>(null);
+  const atomStore = useStore();
+  const telemetryLive = useRef({ session, hasAuthenticatedConvex });
+  telemetryLive.current = { session, hasAuthenticatedConvex };
+  useEffect(() => {
+    const uninstall = installWorkspaceTelemetryScope(() => {
+      const live = telemetryLive.current;
+      const organization = organizationRef.current;
+      if (
+        !live.hasAuthenticatedConvex ||
+        live.session.isPending ||
+        live.session.isRetrying ||
+        live.session.isOptimistic ||
+        !organization ||
+        organization.error ||
+        !organization.activeOrganization
+      )
+        return null;
+      const identity = sessionStore.get();
+      const mode = atomStore.get(workspaceContentModeAtom);
+      const target = getTelemetryRouteTarget();
+      if (
+        identity.status !== 'authenticated' ||
+        live.session.data?.user?.id !== identity.user.id ||
+        organization.activeOrganization.id !== mode?.workspaceId ||
+        ('contentMode' in organization.activeOrganization &&
+          organization.activeOrganization.contentMode !== undefined &&
+          String(organization.activeOrganization.contentMode) !== 'plaintext') ||
+        atomStore.get(userAtom)?.id !== identity.user.id ||
+        !target ||
+        mode?.accountId !== identity.user.id ||
+        mode.workspaceSlug !== target ||
+        atomStore.get(currentWorkspaceSlugAtom) !== target ||
+        atomStore.get(currentWorkspaceIdAtom) !== mode.workspaceId ||
+        !mode.descriptor ||
+        !('contentMode' in mode.descriptor) ||
+        mode.descriptor.contentMode !== 'plaintext'
+      )
+        return null;
+      const listed = workspacesStore.get();
+      if (
+        listed.status !== 'ready' ||
+        listed.activeWorkspaceId !== mode.workspaceId ||
+        listed.workspaces.some(
+          (item) => item.id === mode.workspaceId && item.contentMode === 'e2ee'
+        )
+      )
+        return null;
+      return JSON.stringify([identity.user.id, mode.workspaceId, target]);
+    });
+    return uninstall;
+  }, [atomStore, sessionStore, workspacesStore]);
+  useLayoutEffect(
+    () =>
+      installGitHubTokenPort(
+        createCloudGitHubTokenPort((workspaceId) =>
+          assertGithubWorkspaceAccess(
+            {
+              workspaceId,
+              platformKind: 'cloud',
+              mode: atomStore.get(workspaceContentModeAtom),
+              runtime: atomStore.get(activeWorkspaceRuntimeAtom),
+              accountId: atomStore.get(userAtom)?.id ?? null,
+              currentWorkspaceId: atomStore.get(currentWorkspaceIdAtom),
+              routeSlug: atomStore.get(currentWorkspaceSlugAtom),
+              workspacesState: workspacesStore.get(),
+            },
+            'github:getOperationAccessTokenByRepoNameForClient'
+          )
+        )
+      ),
+    [atomStore, workspacesStore]
+  );
   const [uninstallCloudHttpPort] = useState(() => installCloudHttpPort(CLOUD_HTTP_PORT));
 
-  useEffect(() => uninstallGitHubTokenPort, [uninstallGitHubTokenPort]);
   useEffect(() => uninstallCloudHttpPort, [uninstallCloudHttpPort]);
 
   useEffect(() => {
+    if (session.loginReplaced) {
+      sessionStore.set({ status: 'unauthenticated' });
+      return;
+    }
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;
     if (!user) {
-      sessionStore.set({ status: 'unauthenticated' });
+      sessionStore.set({
+        status: 'unauthenticated',
+        ...(session.error && !session.confirmedUnauthenticated ? { uncertain: true as const } : {}),
+      });
       return;
     }
     sessionStore.set({
@@ -106,11 +227,543 @@ export function CloudPlatformProvider({ children }: { children: ReactNode }) {
     });
   }, [
     session.data?.user,
+    session.error,
+    session.confirmedUnauthenticated,
     session.isOptimistic,
     session.isPending,
     session.isRetrying,
+    session.loginReplaced,
     sessionStore,
   ]);
+
+  const readOrganization = useCallback(() => {
+    if (!organizationRef.current) {
+      throw new Error('Cloud workspace operations require AuthenticatedConvexProvider');
+    }
+    return organizationRef.current;
+  }, []);
+  const signOutRef = useRef(signOut);
+  signOutRef.current = signOut;
+
+  // Borrow the application's port; never acquire host resources during render.
+  // Standalone anonymous login has no authenticated context or host dependency.
+  const portableRuntime = useMemo(() => {
+    if (electron || !hasAuthenticatedConvex || !createE2eeRuntime) return undefined;
+    return createE2eeRuntime({
+      session: {
+        get: () => sessionStore.get(),
+        subscribe: (listener) => sessionStore.subscribe(listener),
+      },
+    });
+  }, [createE2eeRuntime, electron, hasAuthenticatedConvex, sessionStore]);
+
+  const baseE2eeWorkspaces = useMemo(() => {
+    const native = electron ? getIpcServices()?.e2ee : undefined;
+    return createCloudE2eeWorkspaces({
+      session: () => sessionStore.get(),
+      ...(prepareE2eeCreation ? { prepareCreation: prepareE2eeCreation } : {}),
+      ...(native
+        ? {
+            prepareCreation: (request) => native.prepareCreation(request),
+            runtime: {
+              createMemberInvitation: (input) => native.createMemberInvitation(input),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
+              pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
+              memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
+              approveMemberJoin: (workspaceId, requestId, mode) =>
+                native.approveMemberJoin(workspaceId, requestId, mode),
+              memberKeyDeliveries: (workspaceId) => native.memberKeyDeliveries(workspaceId),
+              retryMemberKeyDelivery: (workspaceId, requestId) =>
+                native.retryMemberKeyDelivery(workspaceId, requestId),
+              rejectMemberJoin: (workspaceId, requestId) =>
+                native.rejectMemberJoin(workspaceId, requestId),
+              revokeMemberInvitation: (workspaceId, token) =>
+                native.revokeMemberInvitation(workspaceId, token),
+              claimMemberJoin: (workspaceId, requestId, recoveryAnchor) =>
+                native.claimMemberJoin(workspaceId, requestId, recoveryAnchor),
+              personalPairingOffer: (workspaceId) => native.personalPairingOffer(workspaceId),
+              preparePersonalJoin: (offer) => native.preparePersonalJoin(offer),
+              pendingPersonalJoin: (workspaceId) => native.pendingPersonalJoin(workspaceId),
+              inspectPersonalJoin: (workspaceId, pairingSessionId) =>
+                native.inspectPersonalJoin(workspaceId, pairingSessionId),
+              approvePersonalJoin: (workspaceId, pairingSessionId) =>
+                native.approvePersonalJoin(workspaceId, pairingSessionId),
+              claimPersonalJoin: (workspaceId, pairingSessionId) =>
+                native.claimPersonalJoin(workspaceId, pairingSessionId),
+              cancelPersonalJoin: (workspaceId, pairingSessionId) =>
+                native.cancelPersonalJoin(workspaceId, pairingSessionId),
+              requestAccountPairing: (input) => {
+                const allHints = accountPairingHints(workspacesStore.get());
+                const targetWorkspaceId = input.workspace?.workspaceId ?? input.workspaceId;
+                const matchedHint = targetWorkspaceId
+                  ? allHints.find((item) => item.workspaceId === targetWorkspaceId)
+                  : undefined;
+                const hints = input.workspace
+                  ? [matchedHint ? { ...matchedHint, ...input.workspace } : input.workspace]
+                  : allHints;
+                return withAccountPairingCode(
+                  native.requestAccountPairing(
+                    {
+                      pairingString: input.pairingString,
+                      expiresAt: input.expiresAt,
+                      preserveExisting: input.preserveExisting,
+                      workspaceId: targetWorkspaceId,
+                      primaryWorkspace: input.primaryWorkspace,
+                    },
+                    hints
+                  )
+                );
+              },
+              accountPairingRequest: () =>
+                withAccountPairingCode(
+                  native.accountPairingRequest(accountPairingHints(workspacesStore.get()))
+                ),
+              cancelAccountPairing: (input) =>
+                withAccountPairingCode(native.cancelAccountPairing(input)),
+              accountPairingCode: () => withAccountPairingCode(native.accountPairingCode()),
+              inspectAccountPairing: (pairingString) =>
+                withAccountPairingCode(
+                  native.inspectAccountPairing(
+                    pairingString,
+                    accountPairingHints(workspacesStore.get())
+                  )
+                ),
+              approveAccountPairing: (input) =>
+                withAccountPairingCode(
+                  native.approveAccountPairing(input, accountPairingHints(workspacesStore.get()))
+                ),
+              declineAccountPairing: (input) =>
+                withAccountPairingCode(
+                  native.declineAccountPairing(input, accountPairingHints(workspacesStore.get()))
+                ),
+              removeMember: (workspaceId, membershipId) =>
+                native.removeMember(workspaceId, membershipId),
+              setMemberRole: (workspaceId, membershipId, role) =>
+                native.setMemberRole(workspaceId, membershipId, role),
+              transferOwnership: (workspaceId, membershipId) =>
+                native.transferOwnership(workspaceId, membershipId),
+
+              beginRemoteMachinePairing: (workspaceId) =>
+                native.beginRemoteMachinePairing(workspaceId),
+              inspectRemoteMachinePairing: (workspaceId, pairingSessionId) =>
+                native.inspectRemoteMachinePairing(workspaceId, pairingSessionId),
+              approveRemoteMachinePairing: (workspaceId, pairingSessionId, summary) =>
+                native.approveRemoteMachinePairing(workspaceId, pairingSessionId, summary),
+              cancelRemoteMachinePairing: (workspaceId, pairingSessionId) =>
+                native.cancelRemoteMachinePairing(workspaceId, pairingSessionId),
+              prepareLocalAgent: (workspaceId) => native.prepareLocalAgent(workspaceId),
+              admitLocalAgent: (workspaceId, pairingSessionId) =>
+                native.admitLocalAgent(workspaceId, pairingSessionId),
+              managementState: (workspaceId) => native.managementState(workspaceId),
+              updateKeys: (workspaceId) => native.updateKeys(workspaceId),
+              revokeDevice: (workspaceId, signingPublicKey, confirmation) =>
+                native.revokeDevice(workspaceId, signingPublicKey, confirmation),
+              revokeDeviceAndRotate: (workspaceId, signingPublicKey) =>
+                native.revokeDeviceAndRotate(workspaceId, signingPublicKey),
+              refresh: (workspaceId, options) => native.refresh(workspaceId, options),
+              contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
+                native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
+              prepareFeatureRpc: (workspaceId, input) =>
+                native.prepareFeatureRpc(workspaceId, input),
+              acceptFeatureRpcResponse: (workspaceId, input, frame) =>
+                native.acceptFeatureRpcResponse(workspaceId, input, frame),
+              readMachineSharing: (workspaceId, machineId) =>
+                native.readMachineSharing(workspaceId, machineId),
+              updateMachineSharing: (workspaceId, machineId, generation, requestId, change) =>
+                native.updateMachineSharing(workspaceId, machineId, generation, requestId, change),
+              prepareDispatch: (workspaceId, machineId, input) =>
+                native.prepareDispatch(workspaceId, machineId, input),
+              signScheduleDeclaration: (workspaceId, document, manualRunKey) =>
+                native.signScheduleDeclaration(workspaceId, document, manualRunKey),
+              ...(native.signForkClaimResolution
+                ? {
+                    signForkClaimResolution: (workspaceId, input) =>
+                      native.signForkClaimResolution!(workspaceId, input),
+                  }
+                : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
+              acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
+                native.acceptDispatchResponse(workspaceId, machineId, input, frame),
+              irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),
+              irohReady: (workspaceId, machineId) => native.irohReady(workspaceId, machineId),
+              irohCall: (workspaceId, machineId, envelope, timeoutMs) =>
+                native.irohCall(workspaceId, machineId, envelope, timeoutMs),
+              seal: (workspaceId, input) => native.seal(workspaceId, input),
+              openContent: (workspaceId, input) => native.openContent(workspaceId, input),
+              account: (options) => native.account(options),
+              resetIdentity: (request) => native.resetIdentity(request),
+              resetLocalAgent: (request) => native.resetLocalAgent(request),
+              recordCreated: (request) => native.recordCreated(request),
+              open: (workspaceId, observed, expectedAccountId) =>
+                native.open(workspaceId, observed, expectedAccountId),
+              close: (workspaceId, expectedAccountId, readerOwner) =>
+                native.close(workspaceId, expectedAccountId, readerOwner),
+              readIdentity: (input) => native.readIdentity(input),
+              status: (workspaceId) => native.status(workspaceId),
+              upgradeHalt: (workspaceId) => native.upgradeHalt(workspaceId),
+              ingestLedgerRecords: (workspaceId, page) =>
+                native.ingestLedgerRecords(workspaceId, page),
+              ledgerView: (workspaceId) => native.ledgerView(workspaceId),
+            },
+          }
+        : portableRuntime
+          ? { runtime: portableRuntime }
+          : {}),
+      remote: {
+        reportDeviceProfile: (request) =>
+          cloudClient.mutation(cloudOperations.e2eeWorkspaces.reportDeviceProfile, request),
+        subscribeLedgerHead: (request, changed, failed) =>
+          cloudClient.subscribeValue(
+            cloudOperations.e2eeWorkspaces.ledgerHead,
+            request,
+            changed,
+            failed
+          ),
+        memberProfiles: (request) =>
+          cloudClient.query(cloudOperations.e2eeWorkspaces.memberProfiles, request),
+        create: (request) => cloudClient.action(cloudOperations.e2eeWorkspaces.create, request),
+        deleteWorkspace: (request) =>
+          cloudClient.action(cloudOperations.e2eeWorkspaces.deleteWorkspace, request),
+        describe: (request) => cloudClient.query(cloudOperations.e2eeWorkspaces.describe, request),
+        history: (request) => cloudClient.action(cloudOperations.e2eeWorkspaces.history, request),
+      },
+      onWorkspaceCreated: (workspace) => {
+        const current = workspacesStore.get();
+        if (
+          current.status !== 'ready' ||
+          current.workspaces.some((item) => item.id === workspace.id)
+        )
+          return;
+        workspacesStore.set({
+          ...current,
+          workspaces: [...current.workspaces, toWorkspaceSummary(workspace, 'owner')],
+        });
+      },
+      refreshWorkspaces: async () => {
+        await readOrganization().refetchOrganizations();
+      },
+    });
+  }, [
+    cloudClient,
+    electron,
+    portableRuntime,
+    prepareE2eeCreation,
+    readOrganization,
+    sessionStore,
+    workspacesStore,
+  ]);
+
+  const automaticPairing = useMemo(() => {
+    const runtime = baseE2eeWorkspaces.runtime;
+    if (!runtime?.requestAccountPairing || !runtime.accountPairingRequest) return undefined;
+    const io = <A,>(work: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: work,
+        catch: (cause) => {
+          const data = cause && typeof cause === 'object' && 'data' in cause ? cause.data : null;
+          const remote = data && typeof data === 'object' && 'code' in data ? data.code : null;
+          const code =
+            remote === 'e2ee_account_pairing_disabled'
+              ? 'pairing-unavailable'
+              : typeof remote === 'string'
+                ? remote.replace(/^e2ee_/, '')
+                : null;
+          const known = accountPairingErrorCode({ code });
+          return known
+            ? Object.assign(new Error(`e2ee_${known}`, { cause }), { code: known })
+            : cause;
+        },
+      });
+    return makeAutomaticPairingRuntime({
+      runtime,
+      account: () => {
+        const state = sessionStore.get();
+        if (state.status === 'authenticated') return state.user.id;
+        return session.data?.user?.id ?? atomStore.get(userAtom)?.id ?? null;
+      },
+      workspaces: () => accountPairingHints(workspacesStore.get()),
+      deviceName: currentPairingDeviceName(Boolean(electron)),
+      // A visible but unfocused window (another app in front, a second screen) still
+      // answers; only a hidden window falls back to the system notification.
+      canPresent: () => document.visibilityState === 'visible',
+      accessLoss: e2eeAccessLoss,
+      notifyPending: (id) => {
+        if (!electron) return;
+        void getIpcServices()
+          ?.notifications.showDevicePairingRequest({
+            requestId: id,
+            language:
+              normalizeSupportedLanguage(i18next.resolvedLanguage ?? i18next.language) ?? 'en',
+          })
+          .catch(() => {});
+      },
+      crypto: globalThis.crypto,
+      run: (work) => Effect.runPromise(work),
+      relay: {
+        subscribe: (changed) =>
+          cloudClient.subscribe(cloudOperations.e2eeAutomaticPairing.pending, {}, changed),
+        subscribeRead: (id, changed) =>
+          cloudClient.subscribe(cloudOperations.e2eeAutomaticPairing.read, { id }, changed),
+        pending: () =>
+          io(() => cloudClient.query(cloudOperations.e2eeAutomaticPairing.pending, {})),
+        read: (id) =>
+          io(() => cloudClient.query(cloudOperations.e2eeAutomaticPairing.read, { id })),
+        exchange: (command) =>
+          io(() => cloudClient.mutation(cloudOperations.e2eeAutomaticPairing.exchange, command)),
+      },
+    });
+  }, [
+    atomStore,
+    baseE2eeWorkspaces,
+    cloudClient,
+    electron,
+    sessionStore,
+    workspacesStore,
+    session.data?.user?.id,
+  ]);
+  useEffect(() => () => automaticPairing?.disposeAutomaticPairing(), [automaticPairing]);
+  const e2eeWorkspaces = useMemo(
+    () =>
+      automaticPairing && baseE2eeWorkspaces.runtime
+        ? {
+            ...baseE2eeWorkspaces,
+            runtime: {
+              ...baseE2eeWorkspaces.runtime,
+              ...automaticPairing,
+              // A hint only: the host still claims and verifies through its own relay.
+              subscribeAccountPairingRequest: (lookupId: string, changed: () => void) =>
+                /^[0-9a-f]{32}$/.test(lookupId)
+                  ? cloudClient.subscribe(
+                      cloudOperations.e2eeAccountPairing.claim,
+                      { lookupId },
+                      changed
+                    )
+                  : () => {},
+              // A hint only: the host still reads and verifies the request itself.
+              subscribeAccountPairingApproval: (lookupId: string, changed: () => void) =>
+                /^[0-9a-f]{32}$/.test(lookupId)
+                  ? cloudClient.subscribe(
+                      cloudOperations.e2eeAccountPairing.read,
+                      { lookupId },
+                      changed
+                    )
+                  : () => {},
+              ...(baseE2eeWorkspaces.runtime.accountApproval
+                ? {
+                    // A hint only: the host still reads and verifies pending requests itself.
+                    subscribePendingMemberRequests: (workspaceId: string, changed: () => void) => {
+                      const openApproval = baseE2eeWorkspaces.runtime?.accountApproval;
+                      if (!openApproval || !workspaceId) return () => {};
+                      const owner = sessionStore.get();
+                      const accountId = owner.status === 'authenticated' ? owner.user.id : null;
+                      let disposed = false;
+                      let unsubscribe: (() => void) | undefined;
+                      void (async () => {
+                        let approvalSession:
+                          | Awaited<ReturnType<NonNullable<typeof openApproval>>>
+                          | undefined;
+                        try {
+                          approvalSession = await openApproval(workspaceId);
+                          const access = await approvalSession.access();
+                          if (disposed) return;
+                          const current = sessionStore.get();
+                          if (
+                            accountId !== null &&
+                            (current.status !== 'authenticated' || current.user.id !== accountId)
+                          )
+                            return;
+                          unsubscribe = cloudClient.subscribe(
+                            cloudOperations.e2eeMembers.pending,
+                            access,
+                            changed
+                          );
+                        } catch {
+                          /* Untrusted wakeup hint; callers keep their polling fallback. */
+                        } finally {
+                          await approvalSession?.release().catch(() => {});
+                        }
+                      })();
+                      return () => {
+                        disposed = true;
+                        unsubscribe?.();
+                      };
+                    },
+                  }
+                : {}),
+            },
+          }
+        : baseE2eeWorkspaces,
+    [automaticPairing, baseE2eeWorkspaces, cloudClient, sessionStore]
+  );
+
+  const sessionAccess = useMemo(
+    () =>
+      createCloudSessionAccess({
+        client: cloudClient,
+        runtime: e2eeWorkspaces.runtime,
+        assertScope: (workspaceId) => {
+          const runtime = atomStore.get(activeWorkspaceRuntimeAtom);
+          const accountId = atomStore.get(userAtom)?.id ?? runtime?.accountId;
+          const identity = sessionStore.get();
+          if (
+            !runtime ||
+            !accountId ||
+            runtime.workspaceId !== workspaceId ||
+            atomStore.get(currentWorkspaceIdAtom) !== workspaceId ||
+            (runtime.accountId && runtime.accountId !== accountId) ||
+            (identity.status === 'authenticated' && identity.user.id !== accountId) ||
+            (identity.status === 'unauthenticated' && !identity.uncertain)
+          )
+            throw new Error('session_access_scope_changed');
+          if (runtime.contentMode !== 'e2ee')
+            assertLegacyWorkspaceAccess({
+              workspaceId,
+              platformKind: 'cloud',
+              mode: atomStore.get(workspaceContentModeAtom),
+              runtime,
+              accountId,
+              currentWorkspaceId: atomStore.get(currentWorkspaceIdAtom),
+              routeSlug: atomStore.get(currentWorkspaceSlugAtom),
+              workspacesState: workspacesStore.get(),
+            });
+          return { encrypted: runtime.contentMode === 'e2ee', accountId, token: runtime };
+        },
+      }),
+    [cloudClient, e2eeWorkspaces, atomStore, sessionStore, workspacesStore]
+  );
+
+  const provider = useMemo<PlatformProvider>(
+    () => ({
+      kind: 'cloud',
+      identity: {
+        session: sessionStore,
+        signOut: () => signOutRef.current(),
+      },
+      e2eeWorkspaces,
+      sessionAccess,
+      workspaces: {
+        state: workspacesStore,
+        retry: async () => {
+          await Promise.all([
+            readOrganization().refetchOrganizations(),
+            readOrganization().refetchActiveOrganization(),
+          ]);
+        },
+        setActive: async (workspaceId) => {
+          const current = workspacesStore.get();
+          if (current.status === 'ready' && current.activeWorkspaceId === workspaceId) {
+            await readOrganization().activateOrganization(workspaceId);
+            return;
+          }
+          const resume = suspendWorkspaceTelemetry();
+          try {
+            await readOrganization().activateOrganization(workspaceId);
+          } catch (error) {
+            resume();
+            throw error;
+          }
+        },
+        updateSlug: async (workspaceId, slug) => {
+          const updated = await readOrganization().updateOrganization(workspaceId, { slug });
+          if (!updated) {
+            throw new Error('Cloud workspace update returned no workspace');
+          }
+          const { activeOrganization, role } = readOrganization();
+          return toWorkspaceSummary(
+            updated,
+            updated.id === activeOrganization?.id ? role : undefined
+          );
+        },
+        create: async (input) => {
+          const created = await readOrganization().createOrganization(input.name, input.slug);
+          if (!created) {
+            throw new Error('Cloud workspace creation returned no workspace');
+          }
+          return toWorkspaceSummary(created, 'owner');
+        },
+      },
+      capabilities: CLOUD_PLATFORM_CAPABILITIES,
+      cloudApi: cloudPlatformApi,
+      sync: {
+        mode: localAgentSyncMode,
+      },
+    }),
+    [
+      e2eeWorkspaces,
+      sessionAccess,
+      localAgentSyncMode,
+      readOrganization,
+      sessionStore,
+      workspacesStore,
+    ]
+  );
+
+  useLayoutEffect(
+    () =>
+      installAttachmentWorkspaceAccess(provider, {
+        pendingAccountId: () => {
+          const live = telemetryLive.current.session;
+          if (live.confirmedUnauthenticated) return null;
+          return (
+            live.data?.user?.id ??
+            (live.hasLocalToken ? (readBootstrappedCurrentUser()?.id ?? null) : null)
+          );
+        },
+        refreshSession: () => {
+          const live = telemetryLive.current.session;
+          if (
+            !live.isPending &&
+            !live.confirmedUnauthenticated &&
+            (live.isOptimistic || live.isRetrying || Boolean(live.error && !live.data?.user))
+          ) {
+            void Promise.resolve(live.refetch?.()).catch(() => {});
+          }
+        },
+      }),
+    [provider]
+  );
+
+  return (
+    <PlatformContext.Provider value={provider}>
+      <CloudWorkspaceBridge organizationRef={organizationRef} workspacesStore={workspacesStore} />
+      <E2eeAutomaticPairingInbox
+        key={session.data?.user?.id ?? 'signed-out'}
+        runtime={e2eeWorkspaces.runtime}
+      >
+        {children}
+      </E2eeAutomaticPairingInbox>
+    </PlatformContext.Provider>
+  );
+}
+
+type CloudWorkspaceBridgeProps = {
+  organizationRef: RefObject<ReturnType<typeof useOrganization> | null>;
+  workspacesStore: MutableStore<WorkspacesState>;
+};
+
+// Standalone login has session/Convex contexts but no authenticated-query context.
+// Keep the optional boundary outside the component that invokes protected hooks.
+function CloudWorkspaceBridge(props: CloudWorkspaceBridgeProps) {
+  const auth = useOptionalAuthenticatedConvex();
+  return auth ? <AuthenticatedCloudWorkspaceBridge {...props} /> : null;
+}
+
+function AuthenticatedCloudWorkspaceBridge({
+  organizationRef,
+  workspacesStore,
+}: CloudWorkspaceBridgeProps) {
+  const organization = useOrganization();
+  useLayoutEffect(() => {
+    organizationRef.current = organization;
+  });
+  useEffect(
+    () => () => {
+      organizationRef.current = null;
+      workspacesStore.set({ status: 'loading' });
+    },
+    [organizationRef, workspacesStore]
+  );
 
   useEffect(() => {
     if (organization.error) {
@@ -145,96 +798,5 @@ export function CloudPlatformProvider({ children }: { children: ReactNode }) {
     workspacesStore,
   ]);
 
-  // What the provider's methods call, read when they run. These callbacks change
-  // identity on every session refetch (window focus, the keepalive) —
-  // `createOrganization` closes over the refetched `user` object — and a
-  // consumer that owns resources per platform object, like the Prompt Shortcut
-  // runtime, tore them down and reopened them each time: an open Shortcut editor
-  // lost its draft and closed. The platform object changes only with what it
-  // states, not with a refetch that changed nothing.
-  const actions = useRef({
-    activateOrganization,
-    createOrganization,
-    refetchActiveOrganization,
-    refetchOrganizations,
-    updateOrganization,
-    signOut,
-    activeOrganizationId: organization.activeOrganization?.id,
-    role: organization.role,
-  });
-  actions.current = {
-    activateOrganization,
-    createOrganization,
-    refetchActiveOrganization,
-    refetchOrganizations,
-    updateOrganization,
-    signOut,
-    activeOrganizationId: organization.activeOrganization?.id,
-    role: organization.role,
-  };
-
-  const e2eeWorkspaces = useMemo(() => {
-    const native = electron ? getIpcServices()?.e2ee : undefined;
-    return createCloudE2eeWorkspaces({
-      session: () => sessionStore.get(),
-      ...(native ? { prepareCreation: (request) => native.prepareCreation(request), runtime: { recordCreated: (request) => native.recordCreated(request), open: (workspaceId, observed) => native.open(workspaceId, observed), close: (workspaceId) => native.close(workspaceId), status: (workspaceId) => native.status(workspaceId), ingestLedgerRecords: (workspaceId, page) => native.ingestLedgerRecords(workspaceId, page), ledgerView: (workspaceId) => native.ledgerView(workspaceId) } } : {}),
-      remote: {
-        create: (request) => cloudClient.action(cloudOperations.e2eeWorkspaces.create, request),
-        describe: (request) => cloudClient.query(cloudOperations.e2eeWorkspaces.describe, request),
-        history: (request) => cloudClient.action(cloudOperations.e2eeWorkspaces.history, request),
-      },
-      refreshWorkspaces: async () => {
-        await actions.current.refetchOrganizations();
-      },
-    });
-  }, [cloudClient, electron, sessionStore]);
-
-  const provider = useMemo<PlatformProvider>(
-    () => ({
-      kind: 'cloud',
-      identity: {
-        session: sessionStore,
-        signOut: () => actions.current.signOut(),
-      },
-      e2eeWorkspaces,
-      workspaces: {
-        state: workspacesStore,
-        retry: async () => {
-          await Promise.all([
-            actions.current.refetchOrganizations(),
-            actions.current.refetchActiveOrganization(),
-          ]);
-        },
-        setActive: async (workspaceId) => {
-          await actions.current.activateOrganization(workspaceId);
-        },
-        updateSlug: async (workspaceId, slug) => {
-          const updated = await actions.current.updateOrganization(workspaceId, { slug });
-          if (!updated) {
-            throw new Error('Cloud workspace update returned no workspace');
-          }
-          const { activeOrganizationId, role } = actions.current;
-          return toWorkspaceSummary(
-            updated,
-            updated.id === activeOrganizationId ? role : undefined
-          );
-        },
-        create: async (input) => {
-          const created = await actions.current.createOrganization(input.name, input.slug);
-          if (!created) {
-            throw new Error('Cloud workspace creation returned no workspace');
-          }
-          return toWorkspaceSummary(created, 'owner');
-        },
-      },
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
-      cloudApi: cloudPlatformApi,
-      sync: {
-        mode: localAgentSyncMode,
-      },
-    }),
-    [e2eeWorkspaces, localAgentSyncMode, sessionStore, workspacesStore]
-  );
-
-  return <PlatformContext.Provider value={provider}>{children}</PlatformContext.Provider>;
+  return null;
 }

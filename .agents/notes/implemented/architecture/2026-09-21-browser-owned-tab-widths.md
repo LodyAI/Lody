@@ -53,7 +53,7 @@ and active width transitions are observed from page startup. All three browser
 tests and the 23 tests in `tests/session-tab-bar.test.tsx` pass; the latter remains
 the state-machine suite. Component typechecking also passes.
 
-The earlier [live-resize patch](../../archived/bug-fix/2026-09-21-tab-width-live-resize.md)
+The earlier live-resize patch
 suppressed transitions around JS allocations. Browser layout avoids that per-frame
 measurement and write loop. Full packaged Electron startup remains outside this
 component-level verification.

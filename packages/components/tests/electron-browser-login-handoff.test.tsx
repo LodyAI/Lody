@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,6 +10,9 @@ import type { LodyAuthClient } from '../src/lib/auth';
 import { initI18n } from '../src/i18n';
 import { Provider, createStore } from 'jotai';
 import { electronLoginErrorAtom, electronLoginPhaseAtom } from '../src/atoms';
+import { ConvexProvider, ConvexReactClient } from 'convex/react';
+import { CloudPlatformProvider } from '../src/providers/cloud-platform-provider';
+import { requireGitHubTokenPort } from '../src/lib/github-token-port';
 
 // jsdom cannot navigate to a custom scheme, and `window.location.replace` is
 // unforgeable, so the one navigation primitive is replaced. Everything else in
@@ -86,6 +88,8 @@ function createAuthClient(overrides: {
     signUp: { email: async () => ({ data: null, error: null }) },
     sendVerificationEmail: async () => ({ data: null, error: null }),
     signOut: overrides.signOut ?? (async () => undefined),
+    useListOrganizations: () => ({ data: [], isPending: false, refetch: async () => {} }),
+    useActiveOrganization: () => ({ data: null, isPending: false, refetch: async () => {} }),
     electron: overrides.transferUser ? { transferUser: overrides.transferUser } : undefined,
   } as unknown as LodyAuthClient;
 }
@@ -104,14 +108,24 @@ describe('electron browser sign-in handoff', () => {
   const renderLoginPage = async (
     authClient: LodyAuthClient,
     sessionValue: StableSessionValue = createSessionValue(true),
-    desktop = false
+    desktop = false,
+    standaloneClient?: ConvexReactClient,
+    replaceLocation: (path: string) => void = () => undefined
   ) => {
     await act(async () => {
       root.render(
         <Provider store={store}>
           <AuthProvider authClient={authClient}>
             <StableSessionContext.Provider value={sessionValue}>
-              <LoginPage replaceLocation={() => undefined} isElectronRenderer={desktop} />
+              {standaloneClient ? (
+                <ConvexProvider client={standaloneClient}>
+                  <CloudPlatformProvider>
+                    <LoginPage replaceLocation={replaceLocation} isElectronRenderer={desktop} />
+                  </CloudPlatformProvider>
+                </ConvexProvider>
+              ) : (
+                <LoginPage replaceLocation={replaceLocation} isElectronRenderer={desktop} />
+              )}
             </StableSessionContext.Provider>
           </AuthProvider>
         </Provider>
@@ -152,6 +166,57 @@ describe('electron browser sign-in handoff', () => {
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('renders the standalone browser login form without authenticated Convex context', async () => {
+    vi.stubEnv('VITE_LODY_PLATFORM', 'cloud');
+    window.history.replaceState({}, '', `/login${ELECTRON_QUERY}&view=email`);
+    const client = new ConvexReactClient('https://standalone-login.convex.cloud');
+    try {
+      await renderLoginPage(createAuthClient({}), createSessionValue(false), false, client);
+      expect(container.querySelector('input[type="email"]')).not.toBeNull();
+      expect(container.querySelector('input[type="password"]')).not.toBeNull();
+      expect(findButton(/Sign in with email/i)?.disabled).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('mounts and remounts standalone recovery login under StrictMode without GitHubTokenPort collision', async () => {
+    vi.stubEnv('VITE_LODY_PLATFORM', 'cloud');
+    window.history.replaceState({}, '', '/login?redirect=%2Frecovery&view=email');
+    const authClient = createAuthClient({});
+    const sessionValue = createSessionValue(false);
+    const client = new ConvexReactClient('https://standalone-login.convex.cloud');
+    const renderStandalone = (providerKey: string) =>
+      act(async () => {
+        root.render(
+          <StrictMode>
+            <Provider store={store}>
+              <AuthProvider authClient={authClient}>
+                <StableSessionContext.Provider value={sessionValue}>
+                  <ConvexProvider client={client}>
+                    <CloudPlatformProvider key={providerKey}>
+                      <LoginPage replaceLocation={() => undefined} isElectronRenderer={false} />
+                    </CloudPlatformProvider>
+                  </ConvexProvider>
+                </StableSessionContext.Provider>
+              </AuthProvider>
+            </Provider>
+          </StrictMode>
+        );
+      });
+
+    try {
+      await renderStandalone('initial');
+      await renderStandalone('redirect');
+      expect(container.querySelector('input[type="email"]')).not.toBeNull();
+      expect(findButton(/Sign in with email/i)?.disabled).toBe(false);
+      expect(() => requireGitHubTokenPort()).not.toThrow();
+    } finally {
+      await client.close();
+    }
   });
 
   it('shows the main-process failure and allows a new browser attempt', async () => {
@@ -172,27 +237,6 @@ describe('electron browser sign-in handoff', () => {
     await clickButton(/Open browser to sign in/i);
     expect(container.textContent).toContain('Waiting for browser sign-in');
     expect(findButton(/Open browser to sign in/i)?.disabled).toBe(false);
-  });
-
-  it('restores exchange progress from the main snapshot on a newly mounted page', async () => {
-    window.history.replaceState({}, '', '/login');
-    store.set(electronLoginPhaseAtom, 'exchanging');
-    await renderLoginPage(createAuthClient({}), createSessionValue(false), true);
-    expect(container.textContent).toContain('Signing you in');
-    expect(findButton(/Open browser to sign in/i)).toBeUndefined();
-  });
-
-  it.each(['en', 'zh_CN'])('shows certificate recovery guidance in %s', async (language) => {
-    await initI18n(language);
-    window.history.replaceState({}, '', '/login');
-    store.set(electronLoginPhaseAtom, 'error');
-    store.set(electronLoginErrorAtom, 'exchange_certificate_failed');
-    await renderLoginPage(createAuthClient({}), createSessionValue(false), true);
-    expect(container.textContent).toContain(language === 'en' ? 'certificate' : '证书');
-    expect(container.textContent).toContain(language === 'en' ? 'system clock' : '系统时间');
-    expect(container.textContent).toContain('TUN');
-    expect(container.textContent).not.toContain('login.desktopErrors.exchange_certificate_failed');
-    expect(container.querySelector('button')?.disabled).toBe(false);
   });
 
   it('names the browser account and hands nothing over until the user chooses', async () => {
@@ -239,6 +283,83 @@ describe('electron browser sign-in handoff', () => {
     expect(findButton(/Use a different account/i)).toBeDefined();
   });
 
+  it('offers continuing in the web browser instead of a desktop handoff', async () => {
+    const transferUser = vi.fn<TransferUser>(async () => ({
+      data: { electron_authorization_code: 'code-123' },
+    }));
+    const replaceLocation = vi.fn();
+    await renderLoginPage(
+      createAuthClient({ transferUser }),
+      undefined,
+      false,
+      undefined,
+      replaceLocation
+    );
+
+    await clickButton(/Continue in browser/i);
+
+    // The browser session is already good for the web app, so nothing is
+    // transferred and the page's normal authenticated target is used.
+    expect(transferUser).not.toHaveBeenCalled();
+    expect(replaceLocation).toHaveBeenCalledWith('/');
+    expect(deepLinkNavigations).toEqual([]);
+  });
+
+  it('still leaves for the web app after the handoff link exists', async () => {
+    const replaceLocation = vi.fn();
+    await renderLoginPage(
+      createAuthClient({
+        transferUser: async () => ({ data: { electron_authorization_code: 'code-123' } }),
+      }),
+      undefined,
+      false,
+      undefined,
+      replaceLocation
+    );
+    await clickButton(/Continue with this account/i);
+    expect(handoffLink()).not.toBeNull();
+
+    await clickButton(/Continue in browser/i);
+
+    expect(replaceLocation).toHaveBeenCalledWith('/');
+    // The mock leaves the page mounted; the panel must no longer offer the
+    // handoff link it just retracted.
+    expect(handoffLink()).toBeNull();
+  });
+
+  it('drops a transfer that lands after the user left for the web app', async () => {
+    let resolveTransfer: ((code: string) => void) | undefined;
+    const transferUser = vi.fn<TransferUser>(
+      () =>
+        new Promise((resolve) => {
+          resolveTransfer = (code) => resolve({ data: { electron_authorization_code: code } });
+        })
+    );
+    const replaceLocation = vi.fn();
+    await renderLoginPage(
+      createAuthClient({ transferUser }),
+      undefined,
+      false,
+      undefined,
+      replaceLocation
+    );
+
+    await clickButton(/Continue with this account/i);
+    expect(transferUser).toHaveBeenCalledTimes(1);
+
+    await clickButton(/Continue in browser/i);
+    expect(replaceLocation).toHaveBeenCalledWith('/');
+
+    await act(async () => {
+      resolveTransfer?.('code-from-old-account');
+    });
+
+    // The code minted for the desktop app must not open it after the user
+    // chose the web.
+    expect(handoffLink()).toBeNull();
+    expect(deepLinkNavigations).toEqual([]);
+  });
+
   it('returns Nightly authorization to Nightly and preserves its PKCE state', async () => {
     window.history.replaceState({}, '', `/login${ELECTRON_QUERY}&desktop_channel=nightly`);
     await renderLoginPage(
@@ -250,6 +371,27 @@ describe('electron browser sign-in handoff', () => {
     const url = handoffLink()?.getAttribute('href');
     expect(url).toMatch(/^ai\.lody\.nightly:\/\/auth\/callback#token=/);
     expect(readDeepLinkPayload(url!)).toEqual({ identifier: 'nightly-code', state: 'state-abc' });
+    expect(deepLinkNavigations).toEqual([url]);
+  });
+
+  it('uses an already-encoded better-auth.electron cookie token without double-encoding', async () => {
+    window.history.replaceState({}, '', `/login${ELECTRON_QUERY}&desktop_channel=stable`);
+    const encodedToken = btoa(JSON.stringify({ identifier: 'cookie-code', state: 'state-abc' }))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    await renderLoginPage(
+      createAuthClient({
+        transferUser: async () => {
+          document.cookie = `better-auth.electron=${encodedToken}; path=/`;
+          return { data: {} };
+        },
+      })
+    );
+    await clickButton(/Continue with this account/i);
+    const url = handoffLink()?.getAttribute('href');
+    expect(url).toMatch(/^ai\.lody\.stable:\/\/auth\/callback#token=/);
+    expect(readDeepLinkPayload(url!)).toEqual({ identifier: 'cookie-code', state: 'state-abc' });
     expect(deepLinkNavigations).toEqual([url]);
   });
 

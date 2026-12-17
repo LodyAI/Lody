@@ -1,7 +1,35 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
 import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
-import { ZoomableImageViewer } from '@/components/shared/zoomable-image-viewer';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
+import { MessageSelectionContext } from '@/components/ai-gui/message-selection';
+import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
+
+const styles = stylex.create({
+  container: {
+    display: 'flex',
+    height: '100%',
+    minHeight: 'calc(var(--spacing) * 0)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'auto',
+    padding: 'calc(var(--spacing) * 3)',
+  },
+  trigger: {
+    display: 'flex',
+    height: '100%',
+    width: '100%',
+    cursor: 'zoom-in',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  triggerInSelection: { cursor: 'default' },
+  image: { maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' },
+});
 
 interface SessionFileImagePreviewProps {
   readonly path: string;
@@ -35,6 +63,8 @@ export const SessionFileImagePreview = memo(function SessionFileImagePreview({
   url,
 }: SessionFileImagePreviewProps) {
   const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const readonly = useContext(SessionReadonlyContext) !== null;
   const mimeType = getImageMimeTypeForPath(path);
   const [objectUrl, setObjectUrl] = useState<string | undefined>(undefined);
   const [viewerOpen, setViewerOpen] = useState(false);
@@ -66,25 +96,37 @@ export const SessionFileImagePreview = memo(function SessionFileImagePreview({
   }, [bytes, svgText, mimeType]);
 
   const imageUrl = url ?? objectUrl;
+  useEffect(() => {
+    setViewerOpen(false);
+  }, [imageUrl]);
   const images = useMemo(
     () => (imageUrl ? [{ key: path, src: imageUrl, fileName: path }] : []),
     [imageUrl, path]
   );
   const handleClose = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src: imageUrl,
+    fileName: path,
+    allowExport: !readonly,
+    disabled: inMessageSelection,
+  });
 
   if (!mimeType || !imageUrl) return null;
   return (
-    <div
-      ref={containerRef}
-      className="flex h-full min-h-0 items-center justify-center overflow-auto p-3"
-    >
+    <div ref={containerRef} {...stylex.props(styles.container)}>
       <button
         type="button"
-        className="flex h-full w-full cursor-zoom-in items-center justify-center"
-        onClick={() => setViewerOpen(true)}
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        {...stylex.props(styles.trigger, inMessageSelection && styles.triggerInSelection)}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
         aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
       >
-        <img src={imageUrl} alt={path} className="max-h-full max-w-full object-contain" />
+        <img src={imageUrl} alt={path} {...stylex.props(styles.image)} />
       </button>
       <ZoomableImageViewer
         open={viewerOpen}
@@ -92,6 +134,7 @@ export const SessionFileImagePreview = memo(function SessionFileImagePreview({
         images={images}
         index={0}
         portalAnchorRef={containerRef}
+        allowExport={!readonly}
       />
     </div>
   );

@@ -1,5 +1,6 @@
 import {
   type AgentConfigId,
+  type AgentRoleId,
   type AgentConfigCliType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
@@ -19,7 +20,9 @@ import type { SessionStartStage } from './session-start-stage';
  */
 export interface SessionConfig {
   codexAuth?: import('@lody/shared').CodexAuthProfile;
-  codexProfile?: import('../agent/codex-profile-store').ResolvedCodexProfile;
+  accountProfile?: import('@lody/shared').AgentAccountProfile;
+  profileSharedAssets?: boolean;
+  managedProfile?: import('../agent/managed-profile').ResolvedManagedProfile;
   workspaceId: WorkspaceId;
   requesterUserId: string;
   machineId: string;
@@ -38,6 +41,16 @@ export interface SessionConfig {
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
   project?: ProjectRef;
+  projectRun?: import('@lody/shared').SessionProjectRun;
+  /**
+   * Encrypted turns: rejects execution inputs outside the authorized project scope.
+   * Called on every Project group or parent project read from synced metadata,
+   * because those can change after authorization.
+   */
+  authorizeExecutionInputs?: (input: {
+    project?: ProjectRef;
+    projectRun?: import('@lody/shared').SessionProjectRun;
+  }) => Promise<void>;
   // undefined means create a new session
   sessionId?: SessionId;
   // promptBuildConfig: PromptBuildConfig;
@@ -61,6 +74,11 @@ export interface SessionConfig {
   repoId?: RepoId;
   /** GitHub repository URL for cloning */
   githubRepoUrl?: string;
+  /** Per-call GitLab HTTPS clone URL and scoped `GIT_CONFIG_*` entries, kept ephemeral in memory. */
+  gitlabTransport?: {
+    cloneUrl: string;
+    configEntries: ReadonlyArray<readonly [string, string]>;
+  };
   /** GitHub worktree setup config passed from workspace-scoped repo settings. */
   worktreeSetup?: WorktreeSetupScriptConfig;
   /** GitHub worktree cleanup config passed from workspace-scoped repo settings. */
@@ -88,6 +106,8 @@ export interface SessionConfig {
 
   /** Parent session ID for child tab sessions. When set, reuse the parent's workspace directory. */
   parentSessionId?: SessionId;
+  agentRoleId?: AgentRoleId;
+  openedBySessionId?: SessionId;
 
   /** Git commit author name (from session creator) */
   userName: string;

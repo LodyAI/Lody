@@ -1,3 +1,4 @@
+import { ManagedDaemonUpgradeOptionsSchema } from '../daemon-update';
 import type { LocalSessionControlRequest, LocalSessionControlResponse } from '../message';
 
 const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
@@ -13,6 +14,20 @@ const SESSION_FILE_MAX_COUNT = 8;
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isLocalAttachment(value: unknown): boolean {
+  return (
+    isObjectRecord(value) &&
+    value.type === 'local_attachment' &&
+    ['machineId', 'path', 'fileName', 'mimeType'].every(
+      (key) => typeof value[key] === 'string' && value[key].length > 0
+    ) &&
+    (value.kind === 'file' || value.kind === 'image') &&
+    typeof value.sizeBytes === 'number' &&
+    Number.isSafeInteger(value.sizeBytes) &&
+    value.sizeBytes >= 0
+  );
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {
@@ -45,6 +60,10 @@ function isConfigOptionValueRecord(value: unknown): value is Record<string, stri
   );
 }
 
+function isOptionalPositiveInteger(value: unknown): boolean {
+  return typeof value === 'undefined' || (Number.isInteger(value) && Number(value) > 0);
+}
+
 function isOptionalString(value: unknown): boolean {
   return typeof value === 'undefined' || typeof value === 'string';
 }
@@ -74,14 +93,22 @@ function isSessionHistoryChange(value: unknown): boolean {
   if (value === null) return true;
   if (!isObjectRecord(value)) return false;
   if (value.kind === 'structure') {
-    return (
-      typeof value.from === 'number' &&
-      Number.isSafeInteger(value.from) &&
-      value.from >= 0 &&
-      typeof value.to === 'number' &&
-      Number.isSafeInteger(value.to) &&
-      value.to >= value.from
-    );
+    const hasFrom = typeof value.from !== 'undefined';
+    const hasTo = typeof value.to !== 'undefined';
+    if (hasFrom !== hasTo) return false;
+    const validBounds =
+      !hasFrom ||
+      (typeof value.from === 'number' &&
+        Number.isSafeInteger(value.from) &&
+        value.from >= 0 &&
+        typeof value.to === 'number' &&
+        Number.isSafeInteger(value.to) &&
+        value.to >= value.from);
+    const validIds =
+      typeof value.ids === 'undefined' ||
+      (Array.isArray(value.ids) &&
+        value.ids.every((id) => typeof id === 'string' && id.trim().length > 0));
+    return validBounds && validIds;
   }
   return (
     value.kind === 'changed' &&
@@ -261,11 +288,28 @@ function isProjectRef(value: unknown): boolean {
     return typeof value.repoFullName === 'string' && typeof value.branch === 'string';
   }
 
+  if (value.kind === 'gitlab') {
+    return (
+      isObjectRecord(value.remoteRepo) &&
+      value.remoteRepo.provider === 'gitlab' &&
+      typeof value.remoteRepo.baseUrl === 'string' &&
+      typeof value.remoteRepo.repoPath === 'string' &&
+      typeof value.branch === 'string'
+    );
+  }
+
   if (value.kind === 'local') {
+    const remoteRepoValid =
+      value.remoteRepo === undefined ||
+      (isObjectRecord(value.remoteRepo) &&
+        (value.remoteRepo.provider === 'github' || value.remoteRepo.provider === 'gitlab') &&
+        typeof value.remoteRepo.baseUrl === 'string' &&
+        typeof value.remoteRepo.repoPath === 'string');
     return (
       typeof value.localProjectId === 'string' &&
       isOptionalString(value.branch) &&
       isOptionalString(value.githubRepoFullName) &&
+      remoteRepoValid &&
       (value.useWorktree === undefined || typeof value.useWorktree === 'boolean')
     );
   }
@@ -452,12 +496,15 @@ function isACPSessionConfig(value: unknown): boolean {
   // import the ESM runtime table. Keep builtin additions aligned with ai.ts and the TS/CJS
   // parity test when changing this feature.
   const isBuiltinAgentType =
+    agentType === 'antigravity' ||
     agentType === 'claude' ||
     agentType === 'codex' ||
     agentType === 'kimi' ||
     agentType === 'deepseek' ||
     agentType === 'bub' ||
-    agentType === 'dimcode';
+    agentType === 'dimcode' ||
+    agentType === 'minimax' ||
+    agentType === 'sorbet';
   if (
     typeof value.prompt !== 'string' ||
     (cliType === 'builtin' && !isBuiltinAgentType) ||
@@ -521,6 +568,13 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
+  if (value.type === 'machine/dsh-providers') {
+    return (
+      typeof value.machineId === 'string' &&
+      Object.keys(value).every((key) => ['type', 'machineId'].includes(key))
+    );
+  }
+
   if (value.type === 'machine/status') {
     return typeof value.machineId === 'string' && typeof value.workspaceId === 'string';
   }
@@ -536,6 +590,10 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
 
   if (value.type === 'machine/restart' || value.type === 'machine/upgrade') {
     return (
+      (value.restoreMachineId === undefined ||
+        (value.type === 'machine/restart' &&
+          typeof value.restoreMachineId === 'string' &&
+          value.restoreMachineId.trim().length > 0)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.requesterUserId === 'string' &&
@@ -544,6 +602,8 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
       value.requestToken.trim().length > 0 &&
       typeof value.requestId === 'string' &&
       value.requestId.trim().length > 0 &&
+      (typeof value.upgrade === 'undefined' ||
+        ManagedDaemonUpgradeOptionsSchema.safeParse(value.upgrade).success) &&
       (value.type === 'machine/restart' ||
         typeof value.targetVersion === 'undefined' ||
         (typeof value.targetVersion === 'string' && value.targetVersion.trim().length > 0))
@@ -569,6 +629,7 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
       typeof value.configId === 'string' &&
       value.configId.trim().length > 0 &&
       (typeof value.force === 'undefined' || typeof value.force === 'boolean') &&
+      (typeof value.readModelOptions === 'undefined' || value.readModelOptions === true) &&
       typeof value.cliType === 'undefined' &&
       typeof value.agentType === 'undefined' &&
       typeof value.customAcp === 'undefined' &&
@@ -591,6 +652,10 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
       (value.action === 'start'
         ? typeof value.configId === 'string' &&
           value.configId.trim().length > 0 &&
+          (typeof value.methodId === 'undefined' ||
+            (typeof value.methodId === 'string' &&
+              value.methodId.trim().length > 0 &&
+              value.methodId.length <= 1024)) &&
           typeof value.authenticationRequestId === 'undefined' &&
           typeof value.authorizationCode === 'undefined' &&
           typeof value.interactionId === 'undefined' &&
@@ -631,26 +696,18 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
       typeof value.customAcp === 'undefined' &&
       typeof value.runtimeOverrides === 'undefined' &&
       typeof value.env === 'undefined' &&
-      typeof value.methodId === 'undefined'
+      (value.action === 'start' || typeof value.methodId === 'undefined')
     );
   }
 
   if (value.type === 'machine/acp-binary-status' || value.type === 'machine/acp-binary-install') {
     return (
+      (value.includeRuntimeUpdate === undefined ||
+        (value.type === 'machine/acp-binary-status' && value.includeRuntimeUpdate === true)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0
-    );
-  }
-
-  if (value.type === 'session/code-collab-host-start') {
-    return (
-      typeof value.machineId === 'string' &&
-      typeof value.workspaceId === 'string' &&
-      typeof value.sessionId === 'string' &&
-      typeof value.requestedByUserId === 'string' &&
-      value.requestedByUserId.trim().length > 0
     );
   }
 
@@ -663,6 +720,49 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
+  if (
+    value.type === 'session/image-prepare-local' ||
+    value.type === 'session/image-resolve-local'
+  ) {
+    if (
+      !['machineId', 'workspaceId', 'sessionId'].every(
+        (key) => typeof value[key] === 'string' && value[key].trim().length > 0
+      )
+    )
+      return false;
+    if (value.type === 'session/image-resolve-local') return isSessionImagePayload(value.image);
+    const source = value.source;
+    return (
+      typeof value.imageId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.imageId) &&
+      typeof value.fileName === 'string' &&
+      value.fileName.trim().length > 0 &&
+      typeof value.mimeType === 'string' &&
+      SESSION_IMAGE_ALLOWED_MIME_TYPES.has(value.mimeType) &&
+      isObjectRecord(source) &&
+      Object.keys(source).length === 1 &&
+      ((typeof source.path === 'string' && source.path.trim().length > 0) ||
+        (typeof source.base64 === 'string' &&
+          source.base64.length > 0 &&
+          source.base64.length <= 27962028))
+    );
+  }
+
+  if (value.type === 'session/attachment-prepare') {
+    if (
+      !['machineId', 'workspaceId', 'sessionId'].every(
+        (key) => typeof value[key] === 'string' && value[key].length > 0
+      )
+    )
+      return false;
+    return (
+      ['path', 'fileName', 'mimeType'].every(
+        (key) => typeof value[key] === 'string' && value[key].length > 0
+      ) &&
+      (value.kind === 'file' || value.kind === 'image')
+    );
+  }
+
   if (value.type === 'session/file-upload' || value.type === 'session/file-send-local') {
     return (
       typeof value.machineId === 'string' &&
@@ -672,7 +772,7 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
-  if (value.type === 'session/history-read') {
+  if (value.type === 'session/history-read' || value.type === 'session/history-subscription') {
     return (
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
@@ -728,7 +828,8 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
       typeof value.workspaceId === 'string' &&
       typeof value.sessionId === 'string' &&
       typeof value.requestedByUserId === 'string' &&
-      isOptionalString(value.reason)
+      isOptionalString(value.reason) &&
+      (value.stopProcess === undefined || typeof value.stopProcess === 'boolean')
     );
   }
 
@@ -826,6 +927,16 @@ export function isLocalSessionControlResponse(
       typeof value.sessionId === 'string' &&
       typeof value.success === 'boolean' &&
       isOptionalString(value.error)
+    );
+  }
+
+  if (value.type === 'machine/dsh-providers_response') {
+    return (
+      Array.isArray(value.providers) &&
+      value.providers.every(
+        (item) =>
+          isObjectRecord(item) && typeof item.id === 'string' && typeof item.name === 'string'
+      )
     );
   }
 
@@ -979,7 +1090,20 @@ export function isLocalSessionControlResponse(
   }
 
   if (value.type === 'machine/acp-binary-status_response') {
+    const update = value.runtimeUpdate;
     return (
+      (update === undefined ||
+        (isObjectRecord(update) &&
+          typeof update.targetVersion === 'string' &&
+          update.targetVersion.trim().length > 0 &&
+          typeof update.phase === 'string' &&
+          ['available', 'downloading', 'verifying', 'extracting', 'publishing', 'failed'].includes(
+            update.phase
+          ) &&
+          (update.percent === undefined ||
+            (typeof update.percent === 'number' &&
+              update.percent >= 0 &&
+              update.percent <= 100)))) &&
       typeof value.machineId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0 &&
@@ -1027,7 +1151,8 @@ export function isLocalSessionControlResponse(
         value.status === 'installed' ||
         value.status === 'unsupported-platform' ||
         value.status === 'incompatible-host' ||
-        value.status === 'error') &&
+        value.status === 'error' ||
+        value.status === 'reading-model-options') &&
       (typeof value.downloadedBytes === 'undefined' ||
         (typeof value.downloadedBytes === 'number' &&
           Number.isInteger(value.downloadedBytes) &&
@@ -1043,22 +1168,12 @@ export function isLocalSessionControlResponse(
       isOptionalString(value.current) &&
       isOptionalString(value.required) &&
       isOptionalString(value.command) &&
-      isOptionalString(value.error)
-    );
-  }
-
-  if (value.type === 'session/code-collab-host-start_response') {
-    return (
-      typeof value.sessionId === 'string' &&
-      typeof value.success === 'boolean' &&
-      (typeof value.status === 'undefined' ||
-        value.status === 'started' ||
-        value.status === 'already-running' ||
-        value.status === 'disabled' ||
-        value.status === 'failed' ||
-        value.status === 'stopped') &&
       isOptionalString(value.error) &&
-      isOptionalString(value.message)
+      isOptionalString(value.configId) &&
+      isOptionalString(value.modelId) &&
+      isOptionalString(value.modelName) &&
+      isOptionalPositiveInteger(value.modelIndex) &&
+      isOptionalPositiveInteger(value.modelCount)
     );
   }
 
@@ -1111,6 +1226,35 @@ export function isLocalSessionControlResponse(
     );
   }
 
+  if (value.type === 'session/image-prepare-local_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      (typeof value.image === 'undefined' || isSessionImagePayload(value.image)) &&
+      (!value.success || isSessionImagePayload(value.image))
+    );
+  }
+
+  if (value.type === 'session/image-resolve-local_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.path) &&
+      (!value.success || (typeof value.path === 'string' && value.path.trim().length > 0))
+    );
+  }
+
+  if (value.type === 'session/attachment-prepare_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      (!value.success || isLocalAttachment(value.attachment))
+    );
+  }
+
   if (value.type === 'session/file-send-local_response') {
     return (
       typeof value.sessionId === 'string' &&
@@ -1137,10 +1281,17 @@ export function isLocalSessionControlResponse(
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (typeof value.pageTurns === 'undefined' || Array.isArray(value.pageTurns)) &&
       (!value.success ||
-        (Object.hasOwn(value, 'result') &&
-          typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number')) &&
+        (Object.hasOwn(value, 'result') && typeof value.historyRevision === 'number')) &&
       isOptionalString(value.error)
+    );
+  }
+
+  if (value.type === 'session/history-subscription_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.subscriptionId === 'string' &&
+      ((value.event === 'publication' && isObjectRecord(value.publication)) ||
+        (value.event === 'closed' && isOptionalString(value.error)))
     );
   }
 
@@ -1154,7 +1305,6 @@ export function isLocalSessionControlResponse(
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
         (typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number' &&
           typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );

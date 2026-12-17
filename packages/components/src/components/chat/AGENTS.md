@@ -6,15 +6,15 @@ Index and rationale: [README.md](README.md).
 ## Composer and selectors
 
 - `attachment-add-menu.tsx` owns the single composer "+" menu and per-turn MCP
-  selection (`ChatComposer mcp` → `AttachmentAddMenuMcp`), never the footer row.
+  selection (`ChatComposer mcp` → `AttachmentAddMenuMcp`) and Schedule send.
   MCP uses a desktop hover submenu or a touch panel on the same surface with a
   back row. Toggling keeps it open; an empty catalog hides the entry.
-- Desktop project pickers use DropdownMenu with local/GitHub projects by recency.
-  Pin no-project/add-local/connect-GitHub actions; mount at most 20 rows (most
+- Desktop project pickers use DropdownMenu with local/GitHub/GitLab projects by recency.
+  Pin no-project/add-local/connect-GitHub/add-GitLab actions; mount at most 20 rows (most
   recent if empty, first matches from all options if searching). Scope order:
   machine → project → worktree/branch. Direct local sessions neither render nor
-  pass a branch; local worktrees and GitHub sessions keep theirs. GitHub projects
-  are machine-independent. Machine changes filter local projects/configs and clear
+  pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
+  are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
   incompatible local projects without replacement. Keep mobile pickers independent.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
@@ -26,11 +26,12 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   its value equals `visibleLocalMachineId`, never by ownership or Private access.
 - The sharing-review landing notice has two distinct durable actions: dismissal
   keeps the current source revision quiet, while "Don't remind me again"
-  suppresses that user's notice for the workspace across future revisions.
-- The composer box border is 1px. Light fill is `--composer`, dark fill is
-  `bg-input/90`; it stays `rounded-2xl` with a soft wide lift
-  (`COMPOSER_ELEVATION_CLASS`). The session info bar shares the light fill and
-  uses `INFO_BAR_ELEVATION_CLASS`.
+  suppresses that user's notice for the workspace across future revisions. The
+  composer notice concerns only the selected machine and projects the user owns;
+  unrelated private resources remain in the workspace Inbox review.
+- Composer uses the DS card material without a border; its textarea is bare
+  inside that surface, which owns the accent focus/drop ring. Shared material
+  lives in `chat/composer-surface.ts`; the info bar uses the region rung.
 - Desktop footer order: run config → permission → usage. Provider interaction mode
   belongs inside run config; the standalone button is explicit permission mode,
   falling back to legacy ACP modes. Plus / model / mode share `gap-x-1.5`; when
@@ -57,6 +58,15 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 
 ## Invariants
 
+- My Tasks and personal summaries filter by session assignment (`userId`) only.
+  Machine ownership preserves access and management independently of that filter.
+
+- A landing selection follows the machine the user chose, not presence. Liveness may
+  replace a restored selection only once per landing mount, when a synced room first
+  reports its machine offline; that fallback stays out of stored defaults and returns
+  to the remembered target when it comes back. Afterwards an offline selection stays
+  selected and marked, only a definite `offline` blocks send, and `unknown` proceeds.
+  [Decision](../../../../../.agents/notes/implemented/bug-fix/2026-11-05-landing-selection-presence-churn.md).
 - The chat-route URL declares selection, never one-shot event nonces. Once it names
   a selection, mirror composer steering through desktop `onSelectionUrlSync` using
   replace (incomplete selection → empty search). Plain `/chat` stays plain; restored
@@ -69,9 +79,12 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - Key the whole landing draft with `buildChatLandingDraftKey` using the workspace SLUG,
   not its initially unresolved id. Persist prompt/pasted text/mentions through
   localStorage; workspace windows are peers and MUST NOT select draft persistence by
-  window launch relationship. Keep the reserved session id and attachments
-  in module-level atoms. Route unmount neither revokes previews nor aborts uploads;
-  revoke/abort only on removal/full draft clear. App restart may lose attachments.
+  window launch relationship. Keep the reserved session id, attachments, and
+  unsent run-config edits in module-level atoms. Route unmount preserves them;
+  clear only on explicit removal, accepted submit, embedded unmount, or logout.
+- An embedded landing (`ChatLanding embedding`, Today's "Convert to task") keys its draft
+  with `buildChatLandingSurfaceDraftKey`, never the page's key, and releases that whole
+  draft when it unmounts. It hands the accepted session to its host instead of navigating.
 - Every new-chat entry point within a workspace reuses that one landing draft. Project
   selection may change, but navigation MUST NOT clear or replace Composer content;
   only an accepted submit or an explicit user removal may release draft resources.
@@ -102,7 +115,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - The ACP provider cycle command uses the same single-machine scope as the visible
   provider menu. Never cycle all workspace configs while retaining the old machine id.
 - Home starts folded; Now/Week is local. Stage-fit Now priorities; keep Week
-  tiles hand-placed, empty-safe. Honor reduced motion; load Now-only Codex forecast.
+  tiles hand-placed, empty-safe. Honor reduced motion.
   [Contract](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md).
 - Mobile composer pickers rely on `MobileInlinePicker` plus
   `MobileInlinePickerRowSlot` so dropdown panels project to a full-row slot,

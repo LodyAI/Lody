@@ -5,6 +5,11 @@ import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LocalProjectControlService } from '../src/lib/local-project-control-service';
+import {
+  buildPrecomputedFileSearchIndex,
+  scoreLocalProjectFilePath,
+  searchPrecomputedFilePaths,
+} from '../src/lib/local-project-file-search';
 import type { LocalProjectId } from '@lody/shared';
 import type { Logger } from '../src/utils/logger';
 
@@ -246,6 +251,54 @@ describe('LocalProjectControlService.listProjectDirectory', () => {
     expect(result.truncated).toBe(false);
   });
 
+  it('still lists the directory when a registered path or a child name is missing', async () => {
+    const directoryPath = await realpath(rootPath);
+    const srcRealPath = await realpath(path.join(rootPath, 'src'));
+    const realReaddir = fs.promises.readdir.bind(fs.promises);
+    const readdir = vi.spyOn(fs.promises, 'readdir').mockImplementation(async (target, options) => {
+      const entries = await realReaddir(target, options);
+      if (String(target) !== directoryPath) return entries;
+      entries.unshift({
+        name: undefined,
+        isDirectory: () => true,
+        isSymbolicLink: () => false,
+      } as unknown as (typeof entries)[number]);
+      return entries;
+    });
+
+    try {
+      const result = await service.browseDirectory({
+        absolutePath: rootPath,
+        registeredProjects: {
+          ['missing-path' as LocalProjectId]: undefined as unknown as string,
+          ['blank-path' as LocalProjectId]: '   ',
+          ['project-src' as LocalProjectId]: srcRealPath,
+        },
+      });
+
+      expect(result.path).toBe(directoryPath);
+      expect(result.entries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'src',
+            absolutePath: srcRealPath,
+            registeredProjectId: 'project-src',
+          }),
+          expect.objectContaining({ name: 'ignored-dir' }),
+        ])
+      );
+      expect(result.entries.every((entry) => typeof entry.name === 'string' && entry.name)).toBe(
+        true
+      );
+      expect(result.entries.map((entry) => entry.registeredProjectId)).not.toContain(
+        'missing-path'
+      );
+      expect(result.entries.map((entry) => entry.registeredProjectId)).not.toContain('blank-path');
+    } finally {
+      readdir.mockRestore();
+    }
+  });
+
   it('supports hidden directories and cursor pagination while browsing', async () => {
     const firstPage = await service.browseDirectory({
       absolutePath: rootPath,
@@ -292,13 +345,22 @@ describe('LocalProjectControlService.readProjectFile', () => {
    * observes, without racing a writer.
    */
   const understateSize = (byBytes: number): void => {
-    const realFstat = fs.fstatSync.bind(fs);
-    vi.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, options?: unknown) => {
-      const stat = realFstat(fd, options as never);
-      if (!stat.isFile()) return stat;
-      Object.defineProperty(stat, 'size', { value: Math.max(0, stat.size - byBytes) });
-      return stat;
-    }) as typeof fs.fstatSync);
+    const realOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation((async (
+      target: fs.PathLike,
+      flags?: string | number,
+      mode?: fs.Mode
+    ) => {
+      const handle = await realOpen(target, flags, mode);
+      const realStat = handle.stat.bind(handle);
+      handle.stat = (async (options?: unknown) => {
+        const stat = await realStat(options as never);
+        if (!stat.isFile()) return stat;
+        Object.defineProperty(stat, 'size', { value: Math.max(0, Number(stat.size) - byBytes) });
+        return stat;
+      }) as typeof handle.stat;
+      return handle;
+    }) as typeof fs.promises.open);
   };
 
   it('reads the whole file when it grew past the stat-sized buffer', async () => {
@@ -306,7 +368,9 @@ describe('LocalProjectControlService.readProjectFile', () => {
     await writeFile(path.join(rootPath, 'grows.txt'), content);
     understateSize(4_900);
 
-    const result = service.readProjectFile(rootPath, 'grows.txt', { maxBytes: 1024 * 1024 });
+    const result = await service.readProjectFileAsync(rootPath, 'grows.txt', {
+      maxBytes: 1024 * 1024,
+    });
 
     // A full buffer is not proof of EOF; the prefix must not be served as the file.
     expect(result?.content).toBe(content);
@@ -317,9 +381,180 @@ describe('LocalProjectControlService.readProjectFile', () => {
     await writeFile(path.join(rootPath, 'grows-past-budget.txt'), 'y'.repeat(5_000));
     understateSize(4_900);
 
-    const result = service.readProjectFile(rootPath, 'grows-past-budget.txt', { maxBytes: 200 });
+    const result = await service.readProjectFileAsync(rootPath, 'grows-past-budget.txt', {
+      maxBytes: 200,
+    });
 
     expect(result?.content).toHaveLength(200);
     expect(result?.truncated).toBe(true);
+  });
+});
+
+describe('LocalProjectControlService.searchProjectFiles', () => {
+  let rootPath: string;
+
+  beforeEach(async () => {
+    rootPath = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-local-project-search-')));
+    await mkdir(path.join(rootPath, 'src', 'components'), { recursive: true });
+    await mkdir(path.join(rootPath, 'docs'), { recursive: true });
+    await writeFile(path.join(rootPath, 'src', 'components', 'button.tsx'), '');
+    await writeFile(path.join(rootPath, 'src', 'components', 'button-group.tsx'), '');
+    await writeFile(path.join(rootPath, 'docs', 'buttons.md'), '');
+    await writeFile(path.join(rootPath, 'package.json'), '{}');
+  });
+
+  afterEach(async () => {
+    await rm(rootPath, { recursive: true, force: true });
+  });
+
+  it('returns only the best matches up to the limit', async () => {
+    const service = new LocalProjectControlService(noopLogger);
+
+    await expect(
+      service.searchProjectFiles(rootPath, { query: 'button.tsx', limit: 2 })
+    ).resolves.toEqual({
+      // The exact name ranks first; the fuzzy (in-order) match follows it.
+      paths: ['src/components/button.tsx', 'src/components/button-group.tsx'],
+      truncated: false,
+    });
+    await expect(
+      service.searchProjectFiles(rootPath, { query: 'button', limit: 2 })
+    ).resolves.toEqual({
+      paths: ['docs/buttons.md', 'src/components/button.tsx'],
+      truncated: false,
+    });
+    await expect(service.searchProjectFiles(rootPath, { query: 'readme' })).resolves.toMatchObject({
+      paths: [],
+    });
+    await expect(service.searchProjectFiles(rootPath, { query: 'scbt' })).resolves.toMatchObject({
+      paths: ['src/components/button.tsx', 'src/components/button-group.tsx'],
+    });
+  });
+
+  it('reuses one project scan across keystrokes and rescans once it expires', async () => {
+    let nowMs = 1_000;
+    const service = new LocalProjectControlService(noopLogger, { now: () => nowMs });
+
+    await service.searchProjectFiles(rootPath, { query: 'b' });
+    await writeFile(path.join(rootPath, 'docs', 'banner.md'), '');
+
+    nowMs += 5_000;
+    expect((await service.searchProjectFiles(rootPath, { query: 'banner' })).paths).toEqual([]);
+
+    nowMs += 10_000;
+    expect((await service.searchProjectFiles(rootPath, { query: 'banner' })).paths).toEqual([
+      'docs/banner.md',
+    ]);
+  });
+});
+
+describe('LocalProjectControlService.browseDirectory symlinks', () => {
+  it('lists linked directories under their real path and drops links to files', async () => {
+    const rootPath = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-browse-links-')));
+    try {
+      await mkdir(path.join(rootPath, 'real'));
+      await mkdir(path.join(rootPath, 'target'));
+      await writeFile(path.join(rootPath, 'file.txt'), '');
+      try {
+        await symlink(path.join(rootPath, 'target'), path.join(rootPath, 'b-link'), 'dir');
+        await symlink(path.join(rootPath, 'file.txt'), path.join(rootPath, 'c-file-link'));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EPERM' || code === 'EACCES') return;
+        throw error;
+      }
+      const service = new LocalProjectControlService(noopLogger);
+
+      const firstPage = await service.browseDirectory({ absolutePath: rootPath, limit: 2 });
+      expect(firstPage.entries).toEqual([
+        {
+          name: 'b-link',
+          absolutePath: path.join(rootPath, 'target'),
+          isSymlink: true,
+          hidden: false,
+        },
+        {
+          name: 'real',
+          absolutePath: path.join(rootPath, 'real'),
+          isSymlink: false,
+          hidden: false,
+        },
+      ]);
+      expect(firstPage.truncated).toBe(true);
+
+      const secondPage = await service.browseDirectory({
+        absolutePath: rootPath,
+        limit: 2,
+        cursor: firstPage.nextCursor,
+      });
+      expect(secondPage.entries.map((entry) => entry.name)).toEqual(['target']);
+      expect(secondPage.truncated).toBe(false);
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('searchPrecomputedFilePaths min-heap top-K equivalence', () => {
+  it('matches naive full-sort ranking exactly across queries, limits, and tie breaks', () => {
+    const corpus: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      corpus.push(`packages/mod-${i % 7}/src/item-${String(i).padStart(2, '0')}.ts`);
+      corpus.push(`apps/web/components/panel-${String(i).padStart(2, '0')}.tsx`);
+    }
+    corpus.push('item.ts', 'src/item.ts', 'a/item-00.ts', 'z/item-00.ts');
+    const index = buildPrecomputedFileSearchIndex(corpus, false);
+
+    const naiveSearch = (query: string, limit: number): string[] => {
+      const normalized = query.trim().replace(/^@+/u, '').toLowerCase();
+      if (!normalized) return index.shallowOrder.slice(0, limit);
+      return corpus
+        .map((p) => ({ path: p, score: scoreLocalProjectFilePath(p, normalized) }))
+        .filter((item): item is { path: string; score: number } => item.score !== null)
+        .sort((left, right) =>
+          right.score === left.score
+            ? left.path.localeCompare(right.path)
+            : right.score - left.score
+        )
+        .slice(0, limit)
+        .map((item) => item.path);
+    };
+
+    for (const query of ['', 'item', 'item.ts', 'item-00', 'pwc', 'nonexistent-xyz']) {
+      for (const limit of [1, 5, 15, 200]) {
+        expect(searchPrecomputedFilePaths(index, query, limit)).toEqual(naiveSearch(query, limit));
+      }
+    }
+  });
+});
+
+describe('LocalProjectControlService.readProjectFileAsync', () => {
+  it('reads text, truncates at maxBytes, and refuses traversal or symlink escapes outside root', async () => {
+    const rootPath = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-read-async-')));
+    const outsideDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-read-outside-')));
+    const service = new LocalProjectControlService(noopLogger);
+    try {
+      await writeFile(path.join(rootPath, 'hello.txt'), 'hello world');
+      await writeFile(path.join(rootPath, 'long.txt'), 'a'.repeat(500));
+      await writeFile(path.join(outsideDir, 'secret.txt'), 'top-secret');
+      await symlink(path.join(outsideDir, 'secret.txt'), path.join(rootPath, 'escape.txt'));
+
+      const full = await service.readProjectFileAsync(rootPath, 'hello.txt', { maxBytes: 1024 });
+      expect(full).toEqual({ path: 'hello.txt', content: 'hello world', truncated: false });
+
+      const truncated = await service.readProjectFileAsync(rootPath, 'long.txt', { maxBytes: 100 });
+      expect(truncated?.content).toHaveLength(100);
+      expect(truncated?.truncated).toBe(true);
+
+      await expect(
+        service.readProjectFileAsync(rootPath, '../secret.txt', { maxBytes: 1024 })
+      ).resolves.toBeNull();
+      await expect(
+        service.readProjectFileAsync(rootPath, 'escape.txt', { maxBytes: 1024 })
+      ).resolves.toBeNull();
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
   });
 });

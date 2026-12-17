@@ -1,3 +1,4 @@
+import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
 /**
  * Pure decision functions for session dispatch.
  *
@@ -9,7 +10,9 @@
  * See the class-level doc on `SessionDispatchWatcher` for the full behavioral design.
  */
 import {
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
+  resolveSessionAcpIdentity,
   resolveSessionAcpTargetId as resolveDispatchAcpSessionId,
   extractPromptPreviewFromInputBlocks,
   historyItemsToInputBlocks,
@@ -25,8 +28,7 @@ import {
   type SessionInputBlock,
   type SessionMeta,
 } from '@lody/shared';
-
-// ── Snapshot types ──────────────────────────────────────────────────────────
+import type { SessionDispatchEntry } from './session-dispatch-history';
 
 /** All state needed for a dispatch decision, gathered by the I/O shell. */
 export type SessionDispatchSnapshot = {
@@ -52,10 +54,10 @@ export type SessionWatchSnapshot = {
   hasAccessRetry: boolean;
 };
 
-export function findLastHistoryEntry(
-  history: SessionHistoryInput[],
+export function findLastHistoryEntry<T extends SessionDispatchEntry>(
+  history: readonly T[],
   turnId: string
-): SessionHistoryInput | undefined {
+): T | undefined {
   for (let index = history.length - 1; index >= 0; index--) {
     const entry = history[index];
     if (entry?.id === turnId) return entry;
@@ -71,7 +73,7 @@ export function findLastHistoryEntry(
  * arrived yet. Once it is here and terminal, waiting cannot change the answer.
  */
 export function isActivationAwaitingHistory(
-  history: SessionHistoryInput[],
+  history: readonly SessionDispatchEntry[],
   pendingUserTurnId: string
 ): boolean {
   const entry = findLastHistoryEntry(history, pendingUserTurnId);
@@ -81,8 +83,6 @@ export function isActivationAwaitingHistory(
   const status = resolveSessionHistoryStatus(entry);
   return status !== 'handled' && status !== 'failed' && status !== 'canceled';
 }
-
-// ── Action types ────────────────────────────────────────────────────────────
 
 export type DispatchAction =
   | {
@@ -109,7 +109,7 @@ export type CancelAction =
         | 'already-seen'
         | 'awaiting-cancel-request';
     }
-  | { type: 'cancel'; turnId: string; cancelId?: string };
+  | { type: 'cancel'; turnId: string; cancelId?: string; policy: 'stop' | 'interrupt' };
 
 export type DispatchTurnInput = {
   inputBlocks: SessionInputBlock[];
@@ -160,7 +160,7 @@ function getImportedAcpSourceAcpSessionId(meta: SessionMeta): string | undefined
   return externalHistory?.sourceAcpSessionId;
 }
 
-function isImportedAcpReplayUserTurn(entry: SessionHistoryInput, meta: SessionMeta): boolean {
+function isImportedAcpReplayUserTurn(entry: SessionDispatchEntry, meta: SessionMeta): boolean {
   const provider = meta.externalHistory
     ? getLocalProjectHistoryProviderKey(meta.externalHistory.provider)
     : null;
@@ -171,8 +171,6 @@ function isImportedAcpReplayUserTurn(entry: SessionHistoryInput, meta: SessionMe
     entry.id.startsWith(`${provider}:${sourceAcpSessionId}:turn:`)
   );
 }
-
-// ── Dispatch decision ───────────────────────────────────────────────────────
 
 /**
  * Given a snapshot of session state, determine what dispatch action to take.
@@ -187,7 +185,9 @@ function isImportedAcpReplayUserTurn(entry: SessionHistoryInput, meta: SessionMe
  */
 export function resolveSessionDispatchAction(
   snapshot: SessionDispatchSnapshot,
-  machineId: MachineId
+  machineId: MachineId,
+  /** This daemon's workspace; input fenced by an import into it never runs. */
+  workspaceId?: string
 ): DispatchAction {
   const {
     meta,
@@ -198,7 +198,6 @@ export function resolveSessionDispatchAction(
     hasRewriteBarrier,
   } = snapshot;
 
-  // ── Step 1: Guard checks ──
   if (!meta || meta.machineId !== machineId) {
     return { type: 'noop', reason: 'not-owned' };
   }
@@ -218,7 +217,6 @@ export function resolveSessionDispatchAction(
     return { type: 'noop', reason: 'active-session' };
   }
 
-  // ── Step 2: Stale status recovery ──
   const statusType = meta.status?.type;
   if (
     statusType === 'running' ||
@@ -228,18 +226,15 @@ export function resolveSessionDispatchAction(
     return { type: 'reset-stale-status', statusType };
   }
 
-  // ── Step 3: Find dispatchable turn ──
-  const turn = findNextDispatchableUserTurn(history, meta);
+  const turn = findNextDispatchableUserTurn(history, meta, workspaceId);
   if (!turn) {
     return { type: 'no-dispatchable-turn' };
   }
 
-  // ── Step 4: Decide create vs continue ──
-  const mode = hasReusableSession || resolveDispatchAcpSessionId(meta) ? 'continue' : 'create';
+  const mode =
+    hasReusableSession || resolveSessionAcpIdentity(meta).kind !== 'none' ? 'continue' : 'create';
   return { type: 'dispatch', mode, turn };
 }
-
-// ── Cancel decision ─────────────────────────────────────────────────────────
 
 /**
  * Given cancel-related state, determine whether to send a cancel request.
@@ -252,7 +247,7 @@ export function resolveSessionCancelAction(
   meta: SessionMeta | undefined,
   lastSeenCancelTurn: string | undefined,
   machineId: MachineId,
-  cancelRequest?: { id: string; turnId: string }
+  cancelRequest?: { id: string; turnId: string; pauseInbox?: boolean }
 ): CancelAction {
   if (!meta || meta.machineId !== machineId) {
     return { type: 'noop', reason: 'not-owned' };
@@ -279,12 +274,15 @@ export function resolveSessionCancelAction(
     ) {
       return { type: 'noop', reason: 'awaiting-cancel-request' };
     }
-    return { type: 'cancel', turnId: cancelRequest.turnId, cancelId: cancelRequest.id };
+    return {
+      type: 'cancel',
+      turnId: cancelRequest.turnId,
+      cancelId: cancelRequest.id,
+      policy: cancelRequest.pauseInbox === false ? 'interrupt' : 'stop',
+    };
   }
-  return { type: 'cancel', turnId: lastCanceledTurn };
+  return { type: 'cancel', turnId: lastCanceledTurn, policy: 'stop' };
 }
-
-// ── Turn finding ────────────────────────────────────────────────────────────
 
 /**
  * Find the first user turn in history that needs to be dispatched.
@@ -305,7 +303,7 @@ export function resolveSessionCancelAction(
  * 4. **Meta pointer: latestUserMsgId ≠ lastHandledUserMsgId**: Legacy dispatch
  *    mechanism.
  *
- * A turn matching `lastMissingHistoryUserMsgId` is excluded from every path:
+ * Every ID retained by `isMissingHistoryUserTurn` is excluded from every path:
  * recovery already surfaced its delivery failure, so a late payload must not be
  * resurrected by an unrelated activation. The exclusion is permanent for that
  * exact turn — the UI offers resending its content as a NEW message (new turn
@@ -313,10 +311,12 @@ export function resolveSessionCancelAction(
  *
  * Returns the first matching entry (chronological scan), or null.
  */
-export function findNextDispatchableUserTurn(
-  history: SessionHistoryInput[],
-  meta: SessionMeta
-): SessionHistoryInput | null {
+export function findNextDispatchableUserTurn<T extends SessionDispatchEntry>(
+  history: readonly T[],
+  meta: SessionMeta,
+  workspaceId?: string
+): T | null {
+  const fenced = getImportFence(meta, workspaceId).turnIds;
   // Concurrent queue promotion and steering can insert the same turn twice.
   // Match readTurn/updateEntry: only the last stored copy owns that identity.
   const lastPositions = new Map(history.map((entry, index) => [entry.id, index]));
@@ -328,6 +328,8 @@ export function findNextDispatchableUserTurn(
     if (isImportedAcpReplayUserTurn(entry, meta)) {
       continue;
     }
+    // Input carried by a workspace bundle into this workspace is history, not work.
+    if (fenced.includes(entry.id)) continue;
     // Applied guidance is already consumed, including across a daemon restart.
     if (entry.inputConfig?._lodyDeliveryKind === 'steer') continue;
     // Recovery already surfaced a delivery failure for this exact activation.
@@ -335,7 +337,7 @@ export function findNextDispatchableUserTurn(
     // the failed turn when an unrelated signal opens the room later.
     // `settledActivationUserMsgId` needs no twin exclusion here: a settled turn
     // is terminal in history by construction, so no path below can return it.
-    if (entry.id === meta.lastMissingHistoryUserMsgId) {
+    if (isMissingHistoryUserTurn(meta, entry.id)) {
       continue;
     }
 
@@ -382,10 +384,25 @@ export function findNextDispatchableUserTurn(
   return null;
 }
 
-export function resolveDispatchTurnInput(entry: SessionHistoryInput): DispatchTurnInput {
-  const historyBlocks = historyItemsToInputBlocks(entry.items);
+/**
+ * The input a start runs. An encrypted row's signature covers its input config and
+ * never its displayed items, so its input comes from that config alone, exactly as
+ * the signer and verifier normalize it; another writer's items never become its body.
+ */
+export function resolveDispatchTurnInput(
+  entry: SessionHistoryInput,
+  options: { readonly signedInputOnly?: boolean } = {}
+): DispatchTurnInput {
   const configuredBlocks = normalizeSessionInputBlocks(entry.inputConfig?.inputBlocks, '');
   const fallbackBlocks = normalizeSessionInputBlocks(undefined, entry.inputConfig?.prompt ?? '');
+  if (options.signedInputOnly) {
+    const inputBlocks = configuredBlocks.length > 0 ? configuredBlocks : fallbackBlocks;
+    return {
+      inputBlocks,
+      prompt: entry.inputConfig?.prompt ?? extractPromptPreviewFromInputBlocks(inputBlocks),
+    };
+  }
+  const historyBlocks = historyItemsToInputBlocks(entry.items);
   const inputBlocks =
     configuredBlocks.length > 0
       ? configuredBlocks
@@ -399,4 +416,17 @@ export function resolveDispatchTurnInput(entry: SessionHistoryInput): DispatchTu
   return { inputBlocks, prompt };
 }
 
-export { resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
+export { resolvePendingAcpFork, resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
+
+/** A queued item (or its promotion) that a workspace import fenced off here. */
+export function isImportFencedQueueItem(
+  meta: Pick<SessionMeta, 'importFence'> | undefined,
+  workspaceId: string | undefined,
+  item: { $cid?: string; userTurnId?: string }
+): boolean {
+  const fence = getImportFence(meta, workspaceId);
+  return (
+    (item.$cid !== undefined && fence.queueItemIds.includes(item.$cid)) ||
+    (item.userTurnId !== undefined && fence.turnIds.includes(item.userTurnId))
+  );
+}

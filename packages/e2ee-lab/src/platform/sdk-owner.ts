@@ -43,12 +43,14 @@ export function makeLabSdkOwner<T extends { close(): Promise<void> }>(
           Effect.try({
             try: () => {
               assertOpen();
-              const raw = Promise.resolve().then(() => {
-                assertOpen();
-                const current = sdk;
-                if (!current) throw new LabSdkError({ code: 'closed' });
-                return work(current);
-              });
+              const current = sdk;
+              if (!current) throw new LabSdkError({ code: 'closed' });
+              let raw: Promise<A>;
+              try {
+                raw = Promise.resolve(work(current));
+              } catch (cause) {
+                raw = Promise.reject(cause);
+              }
               active.add(raw);
               // Observers settle only with the raw SDK work, not Effect cancellation.
               raw.then(

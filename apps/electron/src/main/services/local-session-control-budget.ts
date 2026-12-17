@@ -1,25 +1,55 @@
-import { ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS } from '@lody/shared/acp-startup-budget'
+import {
+  ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS
+} from '@lody/shared/acp-startup-budget'
 import type { LocalSessionControlRequest } from '@lody/shared/message'
+import { SESSION_HISTORY_SUBSCRIPTION_TIMEOUT_MS } from '@lody/shared/message-schemas'
 
 const REQUEST_TIMEOUT_MS = 10_000
 const BINARY_INSTALL_TIMEOUT_MS = 300_000
 const FILE_SEND_TIMEOUT_MS = 120_000
 
-/** A parked watch still needs the ordinary read budget after its wait ends. */
+/** Bound each local control request according to the work it owns. */
 export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControlRequest): number {
   switch (message.type) {
-    case 'session/history-read':
-      return message.query.kind === 'watchChanges'
-        ? message.query.waitMs + REQUEST_TIMEOUT_MS
+    case 'session/history-subscription':
+      return message.subscription.action === 'open'
+        ? SESSION_HISTORY_SUBSCRIPTION_TIMEOUT_MS
         : REQUEST_TIMEOUT_MS
+    case 'machine/provider-rate-limits-refresh':
+      return PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS
     case 'machine/acp-capabilities-refresh':
       return ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS
     case 'machine/acp-authenticate':
     case 'machine/acp-binary-install':
       return BINARY_INSTALL_TIMEOUT_MS
+    case 'session/image-prepare-local':
+    case 'session/attachment-prepare':
     case 'session/file-send-local':
       return FILE_SEND_TIMEOUT_MS
-    default:
+    case 'machine/dsh-providers':
+    case 'session/create':
+    case 'session/chat':
+    case 'session/cancel':
+    case 'session/steer':
+    case 'machine/status':
+    case 'machine/ping':
+    case 'machine/restart':
+    case 'machine/upgrade':
+    case 'machine/acp-binary-status':
+    case 'session/image-upload':
+    case 'session/file-upload':
+    case 'session/image-resolve-local':
+    case 'session/history-read':
+    case 'session/history-write':
+    case 'session/preview-candidate-report':
+    case 'session/preview-create':
+    case 'session/preview-revoke':
+    case 'session/preview-status':
       return REQUEST_TIMEOUT_MS
+    default: {
+      const exhaustive: never = message
+      throw new Error(`Unhandled local session control request: ${String(exhaustive)}`)
+    }
   }
 }

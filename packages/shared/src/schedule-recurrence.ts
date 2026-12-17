@@ -1,6 +1,8 @@
-import type { ScheduleProposalRule } from './ai';
+import type { ScheduleEditProposalMeta, ScheduleProposalRule } from './ai';
+import { SCHEDULE_CUSTOM_STEP_MAX } from './message-schemas';
 import { validateScheduleTrigger } from './schedule-time';
-import type { ScheduleTrigger } from './schedule-types';
+import type { ScheduleDraft } from './schedule-repository';
+import type { ScheduleDocument, ScheduleTrigger } from './schedule-types';
 
 /**
  * The human-facing shape of a time rule.
@@ -174,10 +176,14 @@ export function triggerToRecurrence(trigger: TimedScheduleTrigger): ScheduleRecu
   if (trigger.kind === 'once') return { kind: 'once', at: trigger.at };
   const unsupported: ScheduleRecurrence = { kind: 'unsupported', trigger };
   if (trigger.kind === 'interval') {
-    // Interval carries the steps that do not divide the clock evenly.
-    if (trigger.everyMs % 3_600_000 === 0)
+    // Interval carries the steps that do not divide the clock evenly. A step
+    // longer than any client can carry is kept verbatim, never truncated.
+    if (
+      trigger.everyMs % 3_600_000 === 0 &&
+      trigger.everyMs / 3_600_000 <= SCHEDULE_CUSTOM_STEP_MAX
+    )
       return { kind: 'hours', every: trigger.everyMs / 3_600_000, timeZone: getDeviceTimeZone() };
-    if (trigger.everyMs % 60_000 === 0)
+    if (trigger.everyMs % 60_000 === 0 && trigger.everyMs / 60_000 <= SCHEDULE_CUSTOM_STEP_MAX)
       return { kind: 'minutes', every: trigger.everyMs / 60_000, timeZone: getDeviceTimeZone() };
     return unsupported;
   }
@@ -288,8 +294,11 @@ export function recurrenceToTrigger(recurrence: ScheduleRecurrence, now: number)
 export function sameScheduleRecurrence(a: ScheduleRecurrence, b: ScheduleRecurrence): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
-    case 'once':
-      return a.at === (b as typeof a).at;
+    case 'once': {
+      const aMs = Date.parse(a.at);
+      const bMs = Date.parse((b as typeof a).at);
+      return Number.isFinite(aMs) && aMs === bMs ? true : a.at === (b as typeof a).at;
+    }
     case 'minutes':
     case 'hours':
       return a.every === (b as typeof a).every && a.timeZone === (b as typeof a).timeZone;
@@ -325,7 +334,16 @@ export function applyScheduleRecurrence(
     sameScheduleRecurrence(triggerToRecurrence(previous), recurrence)
   )
     return previous;
-  return recurrenceToTrigger(recurrence, now);
+  const next = recurrenceToTrigger(recurrence, now);
+  // Fixed intervals have no time zone. Compare their duration in case the
+  // editor and the stored trigger use different zones or step units.
+  if (
+    previous?.kind === 'interval' &&
+    next.kind === 'interval' &&
+    previous.everyMs === next.everyMs
+  )
+    return previous;
+  return next;
 }
 
 export function defaultScheduleRecurrence(timeZone = getDeviceTimeZone()): ScheduleRecurrence {
@@ -461,6 +479,55 @@ export function scheduleProposalRuleToTrigger(
 ): ScheduleTrigger {
   const recurrence = scheduleProposalRuleToRecurrence(rule, deviceTimeZone);
   return recurrence ? recurrenceToTrigger(recurrence, now) : { kind: 'manual' };
+}
+
+/**
+ * Id of the latest activity that wrote the schedule's content. Pause, resume
+ * and manual runs keep it, so they do not make an edit proposal stale.
+ */
+export function scheduleContentRevision(document: Pick<ScheduleDocument, 'timeline'>): string {
+  const writes = document.timeline.filter((e) => e.kind === 'created' || e.kind === 'edited');
+  return writes[writes.length - 1]?.id ?? '';
+}
+
+/**
+ * The draft an edit proposal means for the schedule as it is now: the proposed
+ * fields over everything else unchanged. `null` when the schedule was edited
+ * after the agent read it, so a stale proposal never overwrites a newer edit.
+ * When `activityId` is already in the timeline, that save landed: the draft is the
+ * content as it is now, so a retried Apply completes the write and changes nothing.
+ */
+export function applyScheduleEditProposal(
+  proposal: Pick<ScheduleEditProposalMeta, 'patch' | 'baseActivityId'>,
+  document: ScheduleDocument,
+  now: number,
+  machineTimeZone: string,
+  activityId: string
+): ScheduleDraft | null {
+  const landed = document.timeline.some((entry) => entry.id === activityId);
+  if (!landed && scheduleContentRevision(document) !== proposal.baseActivityId) return null;
+  const patch: ScheduleEditProposalMeta['patch'] = landed ? {} : proposal.patch;
+  const current = document.definition;
+  const nextRecurrence = patch.rule
+    ? scheduleProposalRuleToRecurrence(patch.rule, machineTimeZone)
+    : undefined;
+  return {
+    title: patch.title ?? current.title,
+    prompt: patch.prompt ?? document.prompt,
+    trigger: !patch.rule
+      ? current.trigger
+      : nextRecurrence
+        ? applyScheduleRecurrence(nextRecurrence, now, current.trigger)
+        : { kind: 'manual' },
+    machineId: current.machineId,
+    misfirePolicy: current.misfirePolicy,
+    overlapPolicy: current.overlapPolicy,
+    agent: current.agent,
+    ...(current.project ? { project: current.project } : {}),
+    ...(current.mcpServerIds !== undefined ? { mcpServerIds: current.mcpServerIds } : {}),
+    destination: current.destination,
+    retryPolicy: current.retryPolicy,
+  };
 }
 
 /**

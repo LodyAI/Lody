@@ -2,14 +2,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  encodeProjectPreparationProgress,
   type ACPSessionId,
   type AgentConfigId,
   type AgentConfigMeta,
   type LocalProjectId,
   type MachineId,
+  type McpServerId,
   type RepoId,
   type SessionId,
   type SessionMeta,
@@ -20,12 +22,11 @@ import { getDefaultSessionWorkdir, Session } from './session';
 import { SessionManager, type ISession } from './session-manager';
 import { createNoopSessionSandbox } from './session-sandbox';
 import type { SessionConfig } from './types';
+import { TURN_BUDGETS } from './turn-budgets';
+import type { AgentSessionWarning } from '../agent/agent-client';
 import type { LoroDocumentManager } from '../lib/loro/doc';
 import type { Logger } from '../utils/logger';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
-import { getLegacySpeculativeWorktreeMarkerPath } from './worktree/legacy-speculative-worktrees';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
-import { localProjectsLegacy } from '@lody/shared/node/local-project';
 import {
   getWorktreeManager,
   type GitCredentialBrokerAuth,
@@ -33,6 +34,10 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentProfiles from '../agent/agent-profile-store';
+import * as agentSetting from '../agent/setting';
+import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
 
 vi.mock('./worktree/worktree-setup-runner', () => ({
   runWorktreeSetup: vi.fn(async () => undefined),
@@ -62,6 +67,317 @@ const createLogger = (): Logger => {
 
 const createTestCloudPort = () =>
   createLocalCloudPort({ identity: { userId: 'user-1' }, workspaces: [] });
+
+describe('SessionManager agent archive (#1537)', () => {
+  const sessionId = 'native-archive' as SessionId;
+  function fixture(
+    sync: NonNullable<ConstructorParameters<typeof SessionManager>[5]['syncAgentSessionArchive']>
+  ) {
+    const meta: SessionMeta = {
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      createdAt: '2026-11-03T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      agentConfigId: 'codex-provider' as AgentConfigId,
+      acpSessionId: 'exact-native-id' as ACPSessionId,
+      isArchived: true,
+    };
+    const provider: AgentConfigMeta = {
+      id: 'codex-provider' as AgentConfigId,
+      machineId: 'machine-1' as MachineId,
+      name: 'Codex',
+      description: undefined,
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: { CODEX_HOME: '/synthetic/codex-account' },
+      runtimeOverrides: { codexPath: '/synthetic/codex' },
+    };
+    let clean = false;
+    const workspace = {
+      repo: { getDocMeta: async () => ({ meta }) },
+      getAgentConfigById: async () => provider,
+      cleanSessionDoc: async () => {
+        clean = true;
+      },
+    } as unknown as LoroDocumentManager;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspace,
+      { cloudPort: createTestCloudPort(), syncAgentSessionArchive: sync }
+    );
+    return { manager, meta, provider, cleaned: () => clean };
+  }
+
+  it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
+    const sync = vi.fn(async () => 'native' as const);
+    const state = fixture(sync);
+    state.meta.acpSessionId = undefined;
+    state.meta.pendingAcpFork = {
+      sourceAcpSessionId: 'parent-native-thread' as ACPSessionId,
+      forkSessionTurnId: 'turn-1',
+    };
+    state.meta.isArchived = true;
+
+    const warning = await state.manager.syncNativeSessionArchive(sessionId, true);
+
+    expect(warning).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
+  it('keeps an independently archived native conversation archived on ordinary cold resume', async () => {
+    let nativeArchived = true;
+    const state = fixture(async ({ archived }) => {
+      nativeArchived = archived;
+      return 'native';
+    });
+    state.meta.isArchived = false;
+    const config = createSessionConfig({
+      sessionId,
+      agentCliType: 'custom',
+      agentType: 'custom-agent',
+    });
+    const stop = new Error('reached normal startup');
+    vi.spyOn(
+      state.manager as unknown as { prepareGitHubRepoSessionConfig(): Promise<never> },
+      'prepareGitHubRepoSessionConfig'
+    ).mockRejectedValue(stop);
+    await expect(
+      state.manager.createSession(config, { resumeSessionId: state.meta.acpSessionId })
+    ).rejects.toBe(stop);
+    expect(nativeArchived).toBe(true);
+  });
+
+  it('waits for an observed Lody restore before resuming its native session', async () => {
+    let nativeArchived = true;
+    const state = fixture(async ({ archived }) => {
+      nativeArchived = archived;
+      return 'native';
+    });
+    state.meta.isArchived = false;
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const observation = state.manager.observeArchiveChange(sessionId, async () => {
+      started.resolve();
+      await release.promise;
+      await state.manager.syncNativeSessionArchive(sessionId, false);
+    });
+    await started.promise;
+    const config = createSessionConfig({
+      sessionId,
+      agentCliType: 'custom',
+      agentType: 'custom-agent',
+    });
+    const stop = new Error('reached normal startup');
+    vi.spyOn(
+      state.manager as unknown as { prepareGitHubRepoSessionConfig(): Promise<never> },
+      'prepareGitHubRepoSessionConfig'
+    ).mockImplementation(async () => {
+      expect(nativeArchived).toBe(false);
+      throw stop;
+    });
+    const resume = state.manager.createSession(config, {
+      resumeSessionId: state.meta.acpSessionId,
+    });
+    release.resolve();
+    await expect(resume).rejects.toBe(stop);
+    await observation;
+  });
+
+  it('syncs the exact native id and saved account before releasing the Lody document', async () => {
+    let archived: string | undefined;
+    const state = fixture(async (input) => {
+      expect(state.cleaned()).toBe(false);
+      expect(input.env?.CODEX_HOME).toBe('/synthetic/codex-account');
+      expect(await input.shouldApply?.()).toBe(true);
+      archived = input.nativeSessionId;
+      return 'native';
+    });
+    await state.manager.archiveSession(sessionId);
+    expect(archived).toBe('exact-native-id');
+    expect(state.cleaned()).toBe(true);
+  });
+
+  it.each(['builtin', 'custom', 'registry'] as const)(
+    'negotiates archives for a %s provider',
+    async (cliType) => {
+      let nativeId: string | undefined;
+      const state = fixture(async (input) => {
+        expect(input.cliType).toBe(cliType);
+        expect(input.agentType).toBe('claude');
+        nativeId = input.nativeSessionId;
+        return 'native';
+      });
+      state.provider.cliType = cliType;
+      state.provider.agentType = 'claude';
+      await expect(state.manager.archiveSession(sessionId)).resolves.toBeUndefined();
+      expect(nativeId).toBe('exact-native-id');
+      expect(state.cleaned()).toBe(true);
+    }
+  );
+
+  it.each(['unsupported', 'title-marker'] as const)(
+    'reports %s separately from native archive success',
+    async (result) => {
+      const state = fixture(async () => result);
+      let warning: AgentSessionWarning | undefined;
+      await state.manager.archiveSession(sessionId, {
+        recordWarning: async (recorded) => {
+          expect(state.cleaned()).toBe(false);
+          warning = recorded;
+        },
+      });
+      expect(state.cleaned()).toBe(true);
+      expect(warning?.message).toContain(
+        result === 'unsupported' ? 'Lody only' : 'native history picker'
+      );
+    }
+  );
+
+  it('preserves native history and cleans the document when runtime release fails', async () => {
+    let nativeArchived = false;
+    const state = fixture(async () => {
+      nativeArchived = true;
+      return 'native';
+    });
+    let warning: AgentSessionWarning | undefined;
+    await state.manager.archiveSession(sessionId, {
+      releaseFailure: 'processes still running',
+      recordWarning: async (value) => {
+        warning = value;
+      },
+    });
+    expect(nativeArchived).toBe(false);
+    expect(state.cleaned()).toBe(true);
+    expect(warning?.message).toContain('Agent archive synchronization failed');
+  });
+
+  it('still releases the Lody document and exposes a warning after a native failure', async () => {
+    const state = fixture(async () => {
+      throw new Error('native failure');
+    });
+    let warning: AgentSessionWarning | undefined;
+    await state.manager.archiveSession(sessionId, {
+      recordWarning: async (recorded) => {
+        warning = recorded;
+      },
+    });
+    expect(state.cleaned()).toBe(true);
+    expect(warning?.message).toContain('Agent archive synchronization failed');
+  });
+
+  it.each(['success', 'failure'] as const)(
+    'keeps the document a restore adopted while archive synchronization ended in %s',
+    async (outcome) => {
+      const started = deferred<void>();
+      const release = deferred<void>();
+      const state = fixture(async (input) => {
+        if (!input.archived) return 'native';
+        started.resolve();
+        await release.promise;
+        if (outcome === 'failure') throw new Error('native failure');
+        return 'native';
+      });
+      const warnings: string[] = [];
+      const archive = state.manager.archiveSession(sessionId, {
+        recordWarning: async (warning) => {
+          warnings.push(warning.message);
+        },
+      });
+      await started.promise;
+      state.meta.isArchived = false;
+      const restore = state.manager.syncNativeSessionArchive(sessionId, false);
+      release.resolve();
+      await Promise.all([archive, restore]);
+      expect(state.cleaned()).toBe(false);
+      expect(warnings).toHaveLength(outcome === 'failure' ? 1 : 0);
+    }
+  );
+
+  it('cancels an archive at shutdown and records its failure before the final flush', async () => {
+    const started = deferred<void>();
+    const state = fixture(async (input) => {
+      started.resolve();
+      return await new Promise<never>((_resolve, reject) => {
+        input.signal?.addEventListener('abort', () => reject(input.signal?.reason), {
+          once: true,
+        });
+      });
+    });
+    const warnings: string[] = [];
+    const archive = state.manager.archiveSession(sessionId, {
+      recordWarning: async (warning) => {
+        warnings.push(warning.message);
+      },
+    });
+    await started.promise;
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    expect(warnings).toEqual([expect.stringContaining('Agent archive synchronization failed')]);
+    expect(state.cleaned()).toBe(true);
+    await expect(archive).resolves.toBeUndefined();
+  });
+
+  it('bounds the shutdown wait for an archive that ignores cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const started = deferred<void>();
+      const state = fixture(async () => {
+        started.resolve();
+        return await new Promise<never>(() => {});
+      });
+      void state.manager.archiveSession(sessionId);
+      await started.promise;
+      const cleanup = state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+      const rejected = expect(cleanup).rejects.toThrow('Session manager cleanup failed');
+      await vi.advanceTimersByTimeAsync(TURN_BUDGETS.agentCleanupMs);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('serializes restore behind archive and applies the newest committed state', async () => {
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const states: boolean[] = [];
+    const state = fixture(async (input) => {
+      if (input.archived) {
+        started.resolve();
+        await release.promise;
+      }
+      states.push(input.archived);
+      return 'native';
+    });
+    const archive = state.manager.syncNativeSessionArchive(sessionId, true);
+    await started.promise;
+    state.meta.isArchived = false;
+    const restore = state.manager.syncNativeSessionArchive(sessionId, false);
+    expect(states).toEqual([]);
+    release.resolve();
+    await Promise.all([archive, restore]);
+    expect(states).toEqual([true, false]);
+  });
+
+  it.each(['foreign-machine', 'missing-id', 'different-provider', 'stale-state'] as const)(
+    'does not change a native thread for %s',
+    async (reason) => {
+      const state = fixture(async () => {
+        throw new Error('must not reach native operation');
+      });
+      if (reason === 'foreign-machine') state.meta.machineId = 'machine-2' as MachineId;
+      if (reason === 'missing-id') state.meta.acpSessionId = undefined;
+      if (reason === 'different-provider') state.provider.id = 'different-id' as AgentConfigId;
+      if (reason === 'stale-state') state.meta.isArchived = false;
+      await expect(
+        state.manager.syncNativeSessionArchive(sessionId, true)
+      ).resolves.toBeUndefined();
+    }
+  );
+});
 
 type FakeSessionDoc = {
   getMetaState: ReturnType<typeof vi.fn<() => Promise<SessionMeta | undefined>>>;
@@ -159,6 +475,121 @@ const createSessionInner = async (
     }
   ).createSessionInner(config);
 
+describe('SessionManager repository Member credentials', () => {
+  it('keeps a GitHub-source local-copy session native and never enrolls its host worktree', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'repository-member-auth-'));
+    for (const key of Object.keys(process.env)) {
+      if (/^(GIT_|SSH_|LODY_GIT_)/.test(key)) vi.stubEnv(key, undefined);
+    }
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
+    try {
+      const root = createLocalRepo(temp);
+      runGit(root, ['remote', 'add', 'origin', 'https://github.com/example/web.git']);
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      vi.spyOn(manager, 'resolveLocalProjectRootPath').mockImplementation(async (id) =>
+        id === 'copy' ? root : temp
+      );
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const config = createSessionConfig({
+        onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+        sessionId: 'repo-member' as SessionId,
+        project: { kind: 'github', repoFullName: 'example/web' },
+        projectRun: {
+          id: '12345678-1234-4234-8234-123456789012' as never,
+          name: 'Group',
+          root: 'project-group-12345678-1234-4234-8234-123456789012',
+          members: {
+            ['docs' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+              o: 1,
+              src: {
+                kind: 'local',
+                machineId: 'machine-1' as MachineId,
+                localProjectId: 'docs' as LocalProjectId,
+              },
+              placement: { kind: 'root', dir: 'docs' },
+              path: 'docs',
+              base: 'HEAD',
+            },
+            ['web' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+              o: 0,
+              src: { kind: 'github', repoFullName: 'example/web', preferLocal: true },
+              placement: { kind: 'root', dir: 'web' },
+              path: 'web',
+              base: 'HEAD',
+              repositoryCheckout: {
+                kind: 'local',
+                machineId: 'machine-1' as MachineId,
+                localProjectId: 'copy' as LocalProjectId,
+              },
+            },
+          },
+        },
+      });
+      vi.spyOn(workspaceDocument, 'getOrCreateSessionDoc').mockResolvedValue({
+        getMetaState: async () => ({ projectRun: config.projectRun }),
+        setProjectRun: async (run: NonNullable<SessionConfig['projectRun']>) => {
+          config.projectRun = run;
+        },
+      } as never);
+      const internals = manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<import('./session-credentials').SessionCredentials>;
+        ensureGitCredentialBrokerEnv(): Promise<never>;
+        resolveHostGitBrokerAuth(
+          source: WorktreeManagerSource,
+          config: SessionConfig,
+          credentials: import('./session-credentials').SessionCredentials
+        ): Promise<GitCredentialBrokerAuth | undefined>;
+      };
+      vi.spyOn(internals, 'ensureGitCredentialBrokerEnv').mockRejectedValue(
+        new Error('Unexpected broker enrollment')
+      );
+      const credentials = await internals.prepareGitHubRepoSessionConfig(config);
+      expect(phases).toContainEqual({
+        phase: 'git-clone',
+        detail: encodeProjectPreparationProgress({ step: 'resolve' }),
+      });
+      expect(credentials.mode).toBe('native');
+      expect(config.env).toBeUndefined();
+      const releasedManaged = {
+        mode: 'managed',
+        lease: { active: false },
+      } as unknown as import('./session-credentials').SessionCredentials;
+      expect(
+        await internals.resolveHostGitBrokerAuth(
+          { kind: 'local-shared', originalRootPath: root },
+          config,
+          releasedManaged
+        )
+      ).toBeUndefined();
+      await expect(
+        internals.resolveHostGitBrokerAuth(
+          { kind: 'github', repoUrl: 'https://github.com/example/managed.git' },
+          config,
+          releasedManaged
+        )
+      ).rejects.toMatchObject({ message: 'github_runtime_context_released' });
+      await credentials.release();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('SessionManager ACP project identity', () => {
   it.each([undefined, 'parent-session' as SessionId])(
     'resolves the registered root for local worktree sessions, including child %s',
@@ -246,8 +677,8 @@ describe('SessionManager Codex provider binding', () => {
       );
       const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeCodexProfile(config: SessionConfig): Promise<void> }
-        ).freezeCodexProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'codex-restore' as SessionId,
@@ -268,10 +699,106 @@ describe('SessionManager Codex provider binding', () => {
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
       await freezeProfile(validConfig);
-      expect(validConfig.codexProfile).toMatchObject({
-        configId: provider.id,
-        profile: provider.codexAuth,
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'codex-api-key',
+        profile: {
+          configId: provider.id,
+          profile: provider.codexAuth,
+        },
       });
+      const profileFile = path.join(root, readyProfile.profile.profileId, 'profile.json');
+      const original = readFileSync(profileFile, 'utf8');
+      writeFileSync(profileFile, '{broken');
+      getProvider.mockResolvedValue({ ...provider, codexAuth: undefined });
+      await expect(freezeProfile({ ...restoredConfig(), codexAuth: undefined })).rejects.toThrow(
+        'This Codex provider account reference is missing'
+      );
+      await expect(
+        freezeProfile({
+          ...restoredConfig(),
+          agentConfigId: 'unrelated' as AgentConfigId,
+          codexAuth: undefined,
+        })
+      ).resolves.toBeUndefined();
+      getProvider.mockResolvedValue(provider);
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow('metadata could not be read');
+      writeFileSync(profileFile, original);
+      await expect(freezeProfile(restoredConfig())).resolves.toBeUndefined();
+    } finally {
+      storeSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes managed non-Codex agent profiles and fails closed when the account reference is missing', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-agent-freeze-test-'));
+    const store = new agentProfiles.AgentProfileStore(root, async () => {});
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const provider: AgentConfigMeta = {
+        id: 'claude-provider' as AgentConfigId,
+        machineId: 'machine-1' as MachineId,
+        name: 'Work Claude',
+        description: undefined,
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '31f7f0f4-7491-4582-b8b8-4382ef379619',
+        },
+        profileSharedAssets: true,
+      };
+      const readyProfile = await store.resolve('workspace-1', provider, true);
+      if (!readyProfile) throw new Error('Expected a managed agent profile');
+      await store.markReady(readyProfile);
+
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const getProvider = vi.mocked(workspaceDocument.getAgentConfigById);
+      const manager = new SessionManager(
+        createLogger(),
+        'test-token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      const freezeProfile = async (config: SessionConfig) =>
+        await (
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
+      const restoredConfig = () =>
+        createSessionConfig({
+          sessionId: 'claude-restore' as SessionId,
+          agentCliType: 'builtin',
+          agentType: 'claude',
+          agentConfigId: provider.id,
+          accountProfile: provider.accountProfile,
+        });
+
+      getProvider.mockResolvedValue(provider);
+      const validConfig = restoredConfig();
+      await freezeProfile(validConfig);
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'agent-oauth',
+        profile: {
+          configId: provider.id,
+          agentType: 'claude',
+          profile: provider.accountProfile,
+          shareHostAssets: true,
+        },
+      });
+
+      getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
+      await expect(
+        freezeProfile({ ...restoredConfig(), accountProfile: undefined })
+      ).rejects.toThrow('This provider account reference is missing');
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow(
+        'This provider account is no longer available'
+      );
     } finally {
       storeSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });
@@ -280,7 +807,7 @@ describe('SessionManager Codex provider binding', () => {
 });
 
 describe('SessionManager cleanup phases', () => {
-  it('stops session producers before closing the workspace document', async () => {
+  it('finishes independent cleanup after failures and retries failed owners', async () => {
     const workspaceDocument = createWorkspaceDocument(new Map());
     const manager = new SessionManager(
       createLogger(),
@@ -293,22 +820,73 @@ describe('SessionManager cleanup phases', () => {
         cloudPort: createTestCloudPort(),
       }
     );
-    const cleanupSessionsSpy = vi
-      .spyOn(manager as unknown as { cleanupSessions(): Promise<void> }, 'cleanupSessions')
-      .mockResolvedValue();
-
-    await manager.cleanUp({ keepWorkspaceDocumentOpen: true });
-
-    expect(cleanupSessionsSpy).toHaveBeenCalledTimes(1);
-    expect(workspaceDocument.cleanUp).not.toHaveBeenCalled();
-
-    await manager.cleanUp();
-
-    expect(cleanupSessionsSpy).toHaveBeenCalledTimes(2);
-    expect(workspaceDocument.cleanUp).toHaveBeenCalledTimes(1);
-    expect(cleanupSessionsSpy.mock.invocationCallOrder[1]).toBeLessThan(
-      vi.mocked(workspaceDocument.cleanUp).mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER
+    const events: string[] = [];
+    let failing = true;
+    const resource =
+      (name: string, fails = false) =>
+      async () => {
+        events.push(name);
+        if (fails && failing) throw new Error(name);
+      };
+    const sessionId = 'cleanup-failure' as SessionId;
+    const session = await createSessionInner(manager, createSessionConfig({ sessionId }));
+    const terminate = session.terminate.bind(session);
+    session.terminate = async () => {
+      await resource('session', true)();
+      await terminate(true);
+    };
+    Object.assign(manager, {
+      mcpAuthentication: { close: resource('mcp', true) },
+      workspaceDocument: { cleanUp: resource('workspace') },
+      gitCredentialBroker: { shutdown: resource('broker', true) },
+      githubTokenManager: { shutdown: resource('token') },
+    });
+    await expect(manager.cleanUp({ keepWorkspaceDocumentOpen: true })).rejects.toBeInstanceOf(
+      AggregateError
     );
+    expect(events).toEqual(['session']);
+    events.length = 0;
+    await expect(manager.cleanUp()).rejects.toBeInstanceOf(AggregateError);
+    expect(events).toEqual(['session', 'mcp', 'workspace', 'broker', 'token']);
+    expect(manager.getSession(sessionId)).toBe(session);
+    failing = false;
+    events.length = 0;
+    await manager.cleanUp();
+    expect(events).toEqual(['session', 'mcp', 'workspace', 'broker']);
+    expect(manager.getSession(sessionId)).toBeNull();
+  });
+});
+
+describe('SessionManager MCP credential revisions', () => {
+  it('lets only the CLI account observe local credential changes', () => {
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    let revision = 1;
+    Object.assign(manager, { mcpAuthentication: { getAuthRevision: () => revision } });
+    const ids = ['server-a' as McpServerId];
+    const mountFor = (userId: string) => ({
+      fingerprint: 'same-config',
+      authRevisions: manager.readMcpAuthRevisions(ids, userId),
+    });
+    const owner = mountFor('user-1');
+    const member = mountFor('member-1');
+    expect(owner.authRevisions).toEqual({ 'server-a': 1 });
+    revision = 2;
+    expect(sessionMcpAuthRevisionsChanged(owner, manager.readMcpAuthRevisions(ids, 'user-1'))).toBe(
+      true
+    );
+    expect(
+      sessionMcpAuthRevisionsChanged(member, manager.readMcpAuthRevisions(ids, 'member-1'))
+    ).toBe(false);
   });
 });
 
@@ -318,6 +896,7 @@ describe('SessionManager child session workdir resolution', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -328,7 +907,6 @@ describe('SessionManager child session workdir resolution', () => {
   it.each(['cold', 'parent'] as const)(
     'keeps requester auth through %s GitHub worktree creation',
     async (mode) => {
-      vi.stubEnv('LODY_DATA_DIR', tempHome);
       const sourceDir = createLocalRepo(tempHome);
       const repoId = `github---fixture---${mode}` as RepoId;
       const repoUrl = pathToFileURL(sourceDir).href;
@@ -377,7 +955,10 @@ describe('SessionManager child session workdir resolution', () => {
       const createSpy = vi
         .spyOn(worktrees, 'createWorktree')
         .mockImplementation(async (...args) => {
-          if (args[4] !== auth) throw new Error('requester auth was lost at the creation boundary');
+          const gitAuth = args[4];
+          if (gitAuth?.kind !== 'github-broker' || gitAuth.broker !== auth) {
+            throw new Error('requester auth was lost at the creation boundary');
+          }
           return realCreate(...args);
         });
       try {
@@ -662,6 +1243,7 @@ describe('SessionManager worktree setup', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
     vi.mocked(runWorktreeSetup).mockClear();
   });
@@ -729,8 +1311,18 @@ describe('SessionManager worktree setup', () => {
     expect(withScript.stages).toEqual(['workdir', 'worktree', 'worktree-setup']);
   });
 
-  it('does not rerun setup or switch branches when restoring an existing local worktree', async () => {
+  it('cuts a local worktree from the fetched remote once and restores it without fetching', async () => {
     const sourceDir = createLocalRepo(tempHome);
+    const remoteDir = path.join(tempHome, 'remote.git');
+    const teammateDir = path.join(tempHome, 'teammate');
+    runGit(tempHome, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(sourceDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(sourceDir, ['push', '-u', 'origin', 'main']);
+    runGit(tempHome, ['clone', remoteDir, teammateDir]);
+    const commit = ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit'];
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const pushed = runGit(teammateDir, ['rev-parse', 'HEAD']);
     const sessionId = 'setup-resume-session' as SessionId;
     const localProjectId = 'local-project-1' as LocalProjectId;
     const docs = new Map<SessionId, FakeSessionDoc>();
@@ -758,9 +1350,24 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
+    const warnings: Array<{ message: string; source?: string; branch?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     const workdir = createdSession.getWorkdir();
+    expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
+    expect(warnings).toEqual([
+      {
+        message: 'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        source: 'localWorktreeBaseFromRemote',
+        branch: 'refs/remotes/origin/main',
+      },
+    ]);
+    docs.get(sessionId)!.setBaseBranch.mockClear();
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
     runGit(workdir, ['switch', '-c', 'user/switched-worktree']);
     writeFileSync(path.join(workdir, 'dirty.txt'), 'keep me\n', 'utf8');
 
@@ -771,150 +1378,11 @@ describe('SessionManager worktree setup', () => {
 
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     expect(resumedSession.getWorkdir()).toBe(workdir);
+    expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).not.toHaveBeenCalled();
+    expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
-  });
-
-  const writeLegacyPreparationMarker = (input: {
-    sessionId: SessionId;
-    sourceDir: string;
-    baseBranch: string;
-    phase: 'speculative' | 'durable-pending-setup';
-  }): string => {
-    const originalRootPath = localProjectsLegacy.normalizeLocalProjectRootPath(input.sourceDir);
-    const markerPath = getLegacySpeculativeWorktreeMarkerPath(input.sessionId);
-    mkdirSync(path.dirname(markerPath), { recursive: true });
-    writeFileSync(
-      markerPath,
-      JSON.stringify({
-        version: 1,
-        preparationId: `prepare-${input.sessionId}`,
-        sessionId: input.sessionId,
-        workspaceId: 'workspace-1',
-        machineId: 'machine-1',
-        repoId: deriveRepoIdFromLocalProjectPath(originalRootPath),
-        source: { kind: 'local-shared', originalRootPath },
-        baseBranch: input.baseBranch,
-        ownsWorktree: true,
-        phase: input.phase,
-        createdAtMs: 0,
-      })
-    );
-    return markerPath;
-  };
-
-  const createLocalWorktreeManager = (docs: Map<SessionId, FakeSessionDoc>) =>
-    new SessionManager(
-      createLogger(),
-      'token',
-      'machine-1' as MachineId,
-      'workspace-1' as WorkspaceId,
-      createWorkspaceDocument(docs),
-      {
-        sessionSandboxFactory: async () => createNoopSessionSandbox(),
-        cloudPort: createTestCloudPort(),
-      }
-    );
-
-  /** `restoreBranchName` set means the shape of a real resume, which restores by name. */
-  const localWorktreeConfig = (
-    sessionId: SessionId,
-    sourceDir: string,
-    restoreBranchName?: string
-  ) =>
-    createSessionConfig({
-      sessionId,
-      branch: 'main',
-      workdir: sourceDir,
-      resume: restoreBranchName !== undefined,
-      ...(restoreBranchName ? { restoreBranchName } : {}),
-      project: {
-        kind: 'local',
-        localProjectId: 'local-project-legacy' as LocalProjectId,
-        branch: 'main',
-        useWorktree: true,
-      },
-    });
-
-  const currentBranch = (workdir: string) => runGit(workdir, ['symbolic-ref', '--short', 'HEAD']);
-
-  it('reruns setup on resume when an older daemon left it pending', async () => {
-    const sourceDir = createLocalRepo(tempHome);
-    const sessionId = 'setup-legacy-pending' as SessionId;
-    const manager = createLocalWorktreeManager(new Map());
-
-    const created = await createSessionInner(manager, localWorktreeConfig(sessionId, sourceDir));
-    expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
-    const branchName = currentBranch(created.getWorkdir());
-    writeFileSync(path.join(created.getWorkdir(), 'keep.txt'), 'reused\n', 'utf8');
-    const markerPath = writeLegacyPreparationMarker({
-      sessionId,
-      sourceDir,
-      baseBranch: 'main',
-      phase: 'durable-pending-setup',
-    });
-
-    const resumed = await createSessionInner(
-      manager,
-      localWorktreeConfig(sessionId, sourceDir, branchName)
-    );
-
-    expect(resumed.getWorkdir()).toBe(created.getWorkdir());
-    expect(existsSync(path.join(created.getWorkdir(), 'keep.txt'))).toBe(true);
-    expect(runWorktreeSetup).toHaveBeenCalledTimes(2);
-    expect(existsSync(markerPath)).toBe(false);
-  });
-
-  it('resumes an adopted worktree whose recorded base branch is spelled differently', async () => {
-    const sourceDir = createLocalRepo(tempHome);
-    const sessionId = 'setup-legacy-drift' as SessionId;
-    const manager = createLocalWorktreeManager(new Map());
-
-    const created = await createSessionInner(manager, localWorktreeConfig(sessionId, sourceDir));
-    const branchName = currentBranch(created.getWorkdir());
-    writeFileSync(path.join(created.getWorkdir(), 'keep.txt'), 'reused\n', 'utf8');
-    // A first create records the resolved ref; resume passes the project selector.
-    const markerPath = writeLegacyPreparationMarker({
-      sessionId,
-      sourceDir,
-      baseBranch: 'refs/heads/main',
-      phase: 'durable-pending-setup',
-    });
-
-    const resumed = await createSessionInner(
-      manager,
-      localWorktreeConfig(sessionId, sourceDir, branchName)
-    );
-
-    expect(resumed.getWorkdir()).toBe(created.getWorkdir());
-    expect(currentBranch(resumed.getWorkdir())).toBe(branchName);
-    expect(existsSync(path.join(created.getWorkdir(), 'keep.txt'))).toBe(true);
-    expect(runWorktreeSetup).toHaveBeenCalledTimes(2);
-    expect(existsSync(markerPath)).toBe(false);
-  });
-
-  it('rebuilds an unadopted worktree an older daemon prepared for another base branch', async () => {
-    const sourceDir = createLocalRepo(tempHome);
-    const sessionId = 'setup-legacy-mismatch' as SessionId;
-    const manager = createLocalWorktreeManager(new Map());
-
-    // Stands in for the directory a preparation materialized for the draft.
-    const prepared = await createSessionInner(manager, localWorktreeConfig(sessionId, sourceDir));
-    const workdir = prepared.getWorkdir();
-    writeFileSync(path.join(workdir, 'stale.txt'), 'from the old base\n', 'utf8');
-    const markerPath = writeLegacyPreparationMarker({
-      sessionId,
-      sourceDir,
-      baseBranch: 'dev',
-      phase: 'speculative',
-    });
-
-    const created = await createSessionInner(manager, localWorktreeConfig(sessionId, sourceDir));
-
-    expect(created.getWorkdir()).toBe(workdir);
-    expect(existsSync(path.join(workdir, 'stale.txt'))).toBe(false);
-    expect(runWorktreeSetup).toHaveBeenCalledTimes(2);
-    expect(existsSync(markerPath)).toBe(false);
   });
 });
 
@@ -924,6 +1392,7 @@ describe('SessionManager.requestSessionTerminate', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -1166,6 +1635,58 @@ describe('SessionManager durable create ownership', () => {
     expect(managerTerminated).toEqual([]);
   });
 
+  it('does not let an abandoned create overwrite or remove a replacement session during createSessionInner', async () => {
+    const firstSandboxEntered = deferred<void>();
+    const firstSandboxRelease = deferred<void>();
+    const firstSandboxTerminate = vi.fn(async () => undefined);
+    let sandboxCalls = 0;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => {
+          sandboxCalls += 1;
+          const base = createNoopSessionSandbox();
+          if (sandboxCalls === 1) {
+            firstSandboxEntered.resolve();
+            await firstSandboxRelease.promise;
+            return {
+              ...base,
+              terminate: firstSandboxTerminate,
+            };
+          }
+          return base;
+        },
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const sessionId = 'abandoned-during-inner-session' as SessionId;
+    const config = createSessionConfig({ sessionId });
+    const managerTerminated: SessionId[] = [];
+    manager.on('terminated', (event: { sessionId: SessionId }) => {
+      managerTerminated.push(event.sessionId);
+    });
+
+    const abandonedCreate = manager.createSession(config);
+    await firstSandboxEntered.promise;
+    expect(manager.abandonPendingSessionCreate(sessionId, 'session-stop')).toBe(true);
+
+    // A replacement create finishes and registers before the abandoned create
+    // unwinds out of `createSessionInner`.
+    const replacement = await createSessionInner(manager, config);
+    expect(manager.getSession(sessionId)).toBe(replacement);
+
+    firstSandboxRelease.resolve();
+    await expect(abandonedCreate).rejects.toThrow('session-stop');
+
+    expect(firstSandboxTerminate).toHaveBeenCalledWith(true);
+    expect(manager.getSession(sessionId)).toBe(replacement);
+    expect(managerTerminated).toEqual([]);
+  });
+
   it('does not forward an old runtime exit as the replacement runtime death', async () => {
     const manager = buildOwnershipManager();
     const sessionId = 'runtime-generation-events' as SessionId;
@@ -1244,6 +1765,7 @@ describe('SessionManager failed agent creation', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
   });
 
@@ -1251,6 +1773,94 @@ describe('SessionManager failed agent creation', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it('delivers startup usage in order only after a successful session creation', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'startup-usage' as SessionId;
+    const doc = { ...createSessionDoc(), setACPSessionId: vi.fn(async () => undefined) };
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map([[sessionId, doc]])),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const events: Array<{ acpSessionId: ACPSessionId; usage: { sessionId: string } }> = [];
+    manager.on('onUsageUpdate', (event) => events.push(event));
+    const row = (n: number) => ({
+      sessionId: 'native',
+      usage: { inputTokens: n, outputTokens: 0, cacheReadInputTokens: 0 },
+    });
+    const start = vi.spyOn(Session.prototype, 'createAgent');
+    start.mockImplementationOnce(async (callbacks) => {
+      callbacks.onUsageUpdate(row(1));
+      throw new Error('startup failed');
+    });
+    start.mockImplementationOnce(async (callbacks) => {
+      callbacks.onUsageUpdate(row(2), 'native:scope:one');
+      callbacks.onUsageUpdate(row(3));
+      expect(events).toEqual([]);
+      return 'native';
+    });
+    const config = createSessionConfig({
+      sessionId,
+      agentCliType: 'custom',
+      agentType: 'synthetic',
+      customAcp: { command: 'never-started', args: [] },
+      workdir: sourceDir,
+    });
+    await expect(manager.createSession(config)).rejects.toThrow('startup failed');
+    expect(events).toEqual([]);
+    await manager.createSession(config);
+    expect(events).toEqual([
+      { sessionId, acpSessionId: 'native', usage: row(2), accountingId: 'native:scope:one' },
+      { sessionId, acpSessionId: 'native', usage: row(3), accountingId: undefined },
+    ]);
+    await manager.terminateSession(sessionId, true);
+  });
+
+  it('rejects a replacement native conversation before changing the durable resume pointer', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'strict-native-resume' as SessionId;
+    let persisted = 'native-original';
+    const doc = {
+      ...createSessionDoc(),
+      setACPSessionId: async (id: ACPSessionId) => {
+        persisted = id;
+      },
+    };
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map([[sessionId, doc]])),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValue('native-replacement');
+    await expect(
+      manager.createSession(
+        createSessionConfig({
+          sessionId,
+          agentCliType: 'custom',
+          agentType: 'synthetic',
+          customAcp: { command: 'never-started', args: [] },
+          workdir: sourceDir,
+        }),
+        { resumeSessionId: 'native-original' as ACPSessionId, requireExactResume: true }
+      )
+    ).rejects.toThrow('AUTOMATION_NATIVE_RESUME_UNCONFIRMED');
+    expect(persisted).toBe('native-original');
+    expect(manager.getSession(sessionId)).toBeNull();
+    expect(manager.getPendingSession(sessionId)).toBeNull();
   });
 
   it('publishes no lifecycle events for an instance whose agent never started', async () => {
@@ -1313,12 +1923,391 @@ describe('SessionManager failed agent creation', () => {
     expect(exit).not.toHaveBeenCalled();
     createAgent.mockResolvedValueOnce('acp-memory');
     const memory = { providerId: 'nowledge-mem', memoryId: 'reviewer' };
-    const reconfigured = await manager.createSession({ ...config, memory });
+    const mcpServerIds = ['server-a' as McpServerId];
+    const reconfigured = await manager.createSession({ ...config, memory, mcpServerIds });
+    expect(reconfigured.getMcpServerIds?.()).toEqual(mcpServerIds);
     expect(reconfigured.getMemoryBinding?.()).toEqual(memory);
+    expect(manager.getSession(sessionId)).toBe(reconfigured);
+    manager.detachSession(replacement);
+    expect(manager.getSession(sessionId)).toBe(reconfigured);
+    await replacement.terminate(true);
     expect(manager.getSession(sessionId)).toBe(reconfigured);
     await manager.terminateSession(sessionId, true);
     expect(terminated).toHaveBeenCalledTimes(1);
     expect(terminated).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
     expect(manager.getSession(sessionId)).toBeNull();
+  });
+
+  it('publishes resuming presence step when reviving a session vs creating a fresh ACP session', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.spyOn(Session.prototype, 'createAgent').mockImplementation(async (agentConfig) => {
+      agentConfig.onStartupStage?.({ type: 'initialize_start' });
+      agentConfig.onStartupStage?.({ type: 'new_session_start' });
+      return (agentConfig.resumeSessionId ?? 'acp-fresh') as ACPSessionId;
+    });
+
+    const resumePhases: Array<{ phase: string; detail?: string }> = [];
+    const resumeId = 'resume-stage-session' as SessionId;
+    docs.set(resumeId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: resumeId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => resumePhases.push({ phase, detail }),
+      }),
+      { resumeSessionId: 'acp-old' as ACPSessionId }
+    );
+    expect(resumePhases).toEqual(
+      expect.arrayContaining([
+        { phase: 'acp', detail: 'Starting agent process' },
+        { phase: 'acp', detail: 'Negotiating ACP capabilities' },
+        { phase: 'resuming', detail: 'Resuming agent session' },
+      ])
+    );
+    expect(resumePhases).not.toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+
+    const freshPhases: Array<{ phase: string; detail?: string }> = [];
+    const freshId = 'fresh-stage-session' as SessionId;
+    docs.set(freshId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: freshId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => freshPhases.push({ phase, detail }),
+      })
+    );
+    expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
+
+  it('aborts overlapped runtime resolution and silences late progress events when startup fails early', async () => {
+    const tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-sm-abort-'));
+    try {
+      const docs = new Map<SessionId, FakeSessionDoc>();
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(docs),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+
+      let capturedSignal: AbortSignal | undefined;
+      let emitProgress:
+        | ((event: {
+            runtimeName: 'claude' | 'codex' | 'kimi' | 'pi';
+            phase: 'downloading' | 'extracting' | 'complete';
+            percent?: number;
+          }) => void)
+        | undefined;
+      vi.spyOn(agentSetting, 'resolveACPProcessLaunchAsync').mockImplementation(async (options) => {
+        capturedSignal = options.signal;
+        emitProgress = options.onManagedRuntimeProgress;
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+      });
+
+      const worktreeError = new Error('synthetic worktree failure');
+      vi.spyOn(
+        manager as unknown as { createSessionInner: () => Promise<never> },
+        'createSessionInner'
+      ).mockRejectedValueOnce(worktreeError);
+
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const sessionId = 'abort-prestart-session' as SessionId;
+      docs.set(sessionId, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async () => undefined,
+      } as unknown as FakeSessionDoc);
+
+      await expect(
+        manager.createSession(
+          createSessionConfig({
+            sessionId,
+            agentCliType: 'builtin',
+            agentType: 'claude',
+            workdir: tempHome,
+            onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+          })
+        )
+      ).rejects.toBe(worktreeError);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      emitProgress?.({ runtimeName: 'claude', phase: 'downloading', percent: 50 });
+      emitProgress?.({ runtimeName: 'claude', phase: 'complete' });
+      expect(phases.some((entry) => entry.phase === 'managed-runtime')).toBe(false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SessionManager GitHub shim enrollment', () => {
+  const createHostedCloudPort = () => ({
+    ...createTestCloudPort(),
+    githubTokens: {
+      createTokenManager: () =>
+        ({
+          getWriteTokenForRepo: vi.fn(),
+          getCredentialCandidate: vi.fn(),
+          invalidate: vi.fn(),
+          stopAutoRefresh: vi.fn(),
+          shutdown: vi.fn(async () => undefined),
+        }) as never,
+    },
+  });
+
+  const prepareCredentials = async (
+    manager: SessionManager,
+    config: SessionConfig
+  ): Promise<import('./session-credentials').SessionCredentials> =>
+    await (
+      manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<import('./session-credentials').SessionCredentials>;
+      }
+    ).prepareGitHubRepoSessionConfig(config);
+
+  it('uses native local gh without installing the managed shim for owner non-GitHub chat sessions on non-cloud hosts', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId: 'chat-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      if (credentials.mode === 'native') {
+        expect(credentials.ownerUserId).toBe('user-1');
+      }
+      expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
+      expect(config.env?.GIT_EXEC_PATH).toBeUndefined();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an owner-native non-GitHub chat session on ownership transfer so the new owner restarts isolated', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-transfer-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const sessionId = 'chat-transfer' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const workspaceDocument = createWorkspaceDocument(docs);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId,
+        requesterUserId: 'user-1',
+        workdir: temp,
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      const terminate = vi.fn(async () => undefined);
+      const fakeSession = {
+        sessionId,
+        getGitHubCredentials: () => credentials,
+        terminate,
+      } as unknown as ISession;
+      (manager as unknown as { sessions: Map<SessionId, ISession> }).sessions.set(
+        sessionId,
+        fakeSession
+      );
+
+      vi.mocked(workspaceDocument.repo.getDocMeta).mockResolvedValue({
+        meta: { userId: 'user-2' },
+      } as never);
+
+      await expect(
+        manager.validateSessionCredentials(fakeSession, 'user-2', 'replace-before-prompt')
+      ).resolves.toBe('retired');
+      expect(terminate).toHaveBeenCalledWith(true);
+      expect(manager.getSession(sessionId)).toBeNull();
+
+      const replacement = await prepareCredentials(manager, { ...config, resume: true });
+      expect(replacement.mode).toBe('managed');
+      if (replacement.mode === 'managed') {
+        expect(replacement.lease.allowLocalAuth).toBe(false);
+        expect(replacement.lease.context.requesterUserId).toBe('user-2');
+        await replacement.release();
+      }
+
+      // Without replace-before-prompt (e.g. live steer), ownership change terminates and throws.
+      terminate.mockClear();
+      await expect(manager.validateSessionCredentials(fakeSession, 'user-2')).rejects.toMatchObject(
+        { message: 'github_owner_changed' }
+      );
+      expect(terminate).toHaveBeenCalledWith(true);
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed isolation for non-owners and Cloud Machines in non-GitHub chat sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-managed-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const nonOwnerManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    const cloudManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+        cloudMachine: true,
+      }
+    );
+    try {
+      const nonOwnerConfig = createSessionConfig({
+        sessionId: 'chat-non-owner' as SessionId,
+        requesterUserId: 'user-2',
+      });
+      const nonOwnerCreds = await prepareCredentials(nonOwnerManager, nonOwnerConfig);
+      expect(nonOwnerCreds.mode).toBe('managed');
+      if (nonOwnerCreds.mode === 'managed') {
+        expect(nonOwnerCreds.lease.allowLocalAuth).toBe(false);
+        await nonOwnerCreds.release();
+      }
+
+      const cloudConfig = createSessionConfig({
+        sessionId: 'chat-cloud-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const cloudCreds = await prepareCredentials(cloudManager, cloudConfig);
+      expect(cloudCreds.mode).toBe('managed');
+      if (cloudCreds.mode === 'managed') {
+        expect(cloudCreds.lease.allowLocalAuth).toBe(true);
+        await cloudCreds.release();
+      }
+    } finally {
+      await nonOwnerManager.cleanUp();
+      await cloudManager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed credentials for GitHub project sessions and child tabs of GitHub sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-repo-session-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const parentId = 'gh-parent' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>([
+      [
+        parentId,
+        {
+          getMetaState: async () => ({
+            project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          }),
+          setACPSessionId: async () => undefined,
+        } as unknown as FakeSessionDoc,
+      ],
+    ]);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const repoConfig = createSessionConfig({
+        sessionId: parentId,
+        requesterUserId: 'user-1',
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      });
+      const repoCreds = await prepareCredentials(manager, repoConfig);
+      expect(repoCreds.mode).toBe('managed');
+      await repoCreds.release();
+
+      const childConfig = createSessionConfig({
+        sessionId: 'gh-child' as SessionId,
+        parentSessionId: parentId,
+        requesterUserId: 'user-1',
+      });
+      const childCreds = await prepareCredentials(manager, childConfig);
+      expect(childCreds.mode).toBe('managed');
+      await childCreds.release();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
   });
 });

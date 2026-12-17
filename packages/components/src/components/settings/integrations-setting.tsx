@@ -1,13 +1,19 @@
+import {
+  useGithubWorkspaceQuery,
+  useGithubWorkspaceMutation,
+  useGithubWorkspaceAction,
+} from '@/hooks/use-github-workspace';
+import { GitHubInstallationNotice } from '@/components/settings/github-installation-notice';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { AlertCircle, CheckCircle2, Github } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
-import { useCloudAction, useCloudMutation } from '@lody/platform/react';
 import { useAtomValue } from 'jotai';
-import { currentWorkspaceSlugAtom } from '@/atoms';
+import { currentWorkspaceSlugAtom, settingsSelectedProjectKeyAtom } from '@/atoms';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useAppCapability } from '@/lib/app-platform';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -15,6 +21,12 @@ import { toast } from '@/lib/toast';
 import { useSettingsDataCache, type SettingsWorkspaceRepoWithStatus } from './settings-data-cache';
 import { MobileIntegrationsSettings } from '@/components/mobile/mobile-integrations-settings';
 import { GitHubSettingsView } from './github-settings-view';
+import { GitLabIntegrationPanel } from './machine-git-hosts';
+import { SettingsLineTabs } from './settings-line-tabs';
+import { settingsSurface as surface } from './surface';
+import { useInSettingsPane } from './settings-page-header';
+import { settingsRecordsCard } from './compact-layout';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import { isElectronRenderer } from '@/lib/electron';
 import { openExternalUrl } from '@/lib/native-browser';
 import { getPersonalGitHubAuthorizationUrl } from '@/components/settings/github-personal-authorization';
@@ -24,7 +36,6 @@ import { invalidateGitHubTokensForWorkspace } from '@/lib/github-token';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
-import { useCloudQuery } from '@lody/platform/react';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 
 const WIDE = '@media (min-width: 640px)';
@@ -87,7 +98,32 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     color: colors.secondaryLabel,
   },
+  authorizeButton: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+      '@media (hover: hover)': {
+        default: null,
+        ':hover': 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
+      },
+    },
+    [buttonTokens.gap]: 'calc(var(--spacing) * 1)',
+    alignSelf: { default: 'flex-start', '@media (min-width: 40rem)': 'auto' },
+  },
   authorizeIcon: { width: '14px', height: '14px' },
+  integrationsShell: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    minWidth: 0,
+  },
+  tabIcon: { width: '14px', height: '14px', flexShrink: 0 },
+  localGitHubNote: {
+    margin: 0,
+    padding: space[4],
+    fontSize: '13px',
+    lineHeight: 1.5,
+    color: colors.secondaryLabel,
+  },
 });
 
 export type GitHubPersonalIdentityAuthorizationState = 'missing' | 'authorized' | 'expired';
@@ -133,7 +169,7 @@ export function GitHubPersonalIdentitySettingsCard({
   /* Mobile only: the parent renders the toggle row with `MobileSettingsRowGroup`,
      so this is just the "act-as-you" details panel. Desktop draws the identity
      row itself (`GitHubSettingsView`). */
-  if (!enabled) return null;
+  if (!enabled && authorizationReady) return null;
   return (
     <div {...stylex.props(styles.personalIdentityCard)}>
       <div {...stylex.props(styles.identityDetails)}>
@@ -177,12 +213,12 @@ export function GitHubPersonalIdentitySettingsCard({
         <Button
           size="small"
           variant="ghost"
-          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap bg-foreground/[0.06] self-start hover:bg-foreground/[0.1] sm:self-auto"
+          xstyle={styles.authorizeButton}
           onClick={onAuthorize}
           disabled={!workspaceReady || authorizing}
         >
           {authorizing ? (
-            <Spinner className="h-3.5 w-3.5" />
+            <Spinner diameter="calc(var(--spacing) * 3.5)" />
           ) : (
             <Github {...stylex.props(styles.authorizeIcon)} />
           )}
@@ -193,18 +229,63 @@ export function GitHubPersonalIdentitySettingsCard({
   );
 }
 
-/**
- * 集成设置组件
- * 用于管理第三方服务集成，如 GitHub App，支持移动端响应式布局
- */
+type GitIntegrationProviderTab = 'github' | 'gitlab';
+
 export function IntegrationsSettingsComponent() {
-  // Registry-level gating already hides the GitHub tab without the
-  // 'githubIntegration' capability; safety net for deep links in local builds.
+  const { t } = useTranslation();
+  const inSettingsPane = useInSettingsPane();
   const githubIntegrationAvailable = useAppCapability('githubIntegration');
-  if (!githubIntegrationAvailable) {
-    return null;
-  }
-  return <CloudIntegrationsSettings />;
+  const target = useAtomValue(settingsSelectedProjectKeyAtom);
+  const [activeProvider, setActiveProvider] = useState<GitIntegrationProviderTab>(() =>
+    githubIntegrationAvailable && !target?.startsWith('gitlab:') ? 'github' : 'gitlab'
+  );
+
+  const GitHubBrandIcon = getGitHostPresentation('github').BrandIcon;
+  const GitLabBrandIcon = getGitHostPresentation('gitlab').BrandIcon;
+
+  const tabs = useMemo(
+    () => [
+      {
+        id: 'github' as const,
+        label: 'GitHub',
+        leading: <GitHubBrandIcon {...stylex.props(styles.tabIcon)} aria-hidden="true" />,
+      },
+      {
+        id: 'gitlab' as const,
+        label: 'GitLab',
+        leading: <GitLabBrandIcon {...stylex.props(styles.tabIcon)} aria-hidden="true" />,
+      },
+    ],
+    [GitHubBrandIcon, GitLabBrandIcon]
+  );
+
+  return (
+    <div {...stylex.props(inSettingsPane && surface.container, styles.integrationsShell)}>
+      <SettingsLineTabs
+        tabs={tabs}
+        current={activeProvider}
+        onChange={setActiveProvider}
+        ruled
+        label={t('settings.subpages.gitIntegrations', 'Git integrations')}
+      />
+      {activeProvider === 'github' ? (
+        githubIntegrationAvailable ? (
+          <CloudIntegrationsSettings />
+        ) : (
+          <section {...stylex.props(settingsRecordsCard)}>
+            <p {...stylex.props(styles.localGitHubNote)}>
+              {t(
+                'settings.integrations.github.localModeNote',
+                'In local mode, GitHub repositories use your machine’s local Git and gh CLI credentials automatically. GitHub App cloud syncing is not required.'
+              )}
+            </p>
+          </section>
+        )
+      ) : (
+        <GitLabIntegrationPanel />
+      )}
+    </div>
+  );
 }
 
 function CloudIntegrationsSettings() {
@@ -233,18 +314,21 @@ function CloudIntegrationsSettings() {
   const authorizeInBrowser = isElectronRenderer() || isNativeAppShell();
   const canAuthorizePersonalGitHub = Boolean(currentWorkspaceSlug);
 
-  const personalOperationSettings = useCloudQuery(
+  const personalOperationSettings = useGithubWorkspaceQuery(
     cloudOperations.github.getPersonalOperationSettings,
     currentWorkspaceId ? { workspaceId: currentWorkspaceId } : 'skip'
   );
-  const createGitHubInstallState = useCloudAction(cloudOperations.github.createGitHubInstallState);
-  const setRepoEnabled = useCloudMutation(cloudOperations.github.setRepoEnabled);
-  const setPersonalOperationPreference = useCloudMutation(
+  const createGitHubInstallState = useGithubWorkspaceAction(
+    cloudOperations.github.createGitHubInstallState
+  );
+  const setRepoEnabled = useGithubWorkspaceMutation(cloudOperations.github.setRepoEnabled);
+  const setPersonalOperationPreference = useGithubWorkspaceMutation(
     cloudOperations.github.setPersonalOperationPreference
   );
-  const refreshPersonalGitHubProfile = useCloudAction(
+  const refreshPersonalGitHubProfile = useGithubWorkspaceAction(
     cloudOperations.github.refreshPersonalGitHubProfile
   );
+  const [installNeedsAuthorization, setInstallNeedsAuthorization] = useState(false);
   const [connectingToGitHub, setConnectingToGitHub] = useState(false);
   const [updatingPersonalPreference, setUpdatingPersonalPreference] = useState(false);
   const [authorizingPersonalGitHub, setAuthorizingPersonalGitHub] = useState(false);
@@ -312,6 +396,12 @@ function CloudIntegrationsSettings() {
       return;
     }
 
+    if (personalOperationSettings === undefined) return;
+    if (personalAuthorizationState !== 'authorized') {
+      setInstallNeedsAuthorization(true);
+      return;
+    }
+    setInstallNeedsAuthorization(false);
     const githubAppName = import.meta.env.VITE_GITHUB_APP_NAME || 'lodyai';
     const isElectron = isElectronRenderer();
     const popup = isElectron ? null : window.open('', '_blank');
@@ -360,6 +450,8 @@ function CloudIntegrationsSettings() {
     currentWorkspaceId,
     currentWorkspaceSlug,
     getConvexErrorMessage,
+    personalAuthorizationState,
+    personalOperationSettings,
     t,
   ]);
 
@@ -440,7 +532,9 @@ function CloudIntegrationsSettings() {
     try {
       if (authorizeInBrowser) {
         const opened = await openExternalUrl(
-          getPersonalGitHubAuthorizationUrl(currentWorkspaceSlug!)
+          getPersonalGitHubAuthorizationUrl(currentWorkspaceSlug!, {
+            installation: installNeedsAuthorization,
+          })
         );
         if (!opened) {
           throw new Error(
@@ -464,6 +558,7 @@ function CloudIntegrationsSettings() {
     authedWorkspaceId,
     authorizeInBrowser,
     canAuthorizePersonalGitHub,
+    installNeedsAuthorization,
     currentWorkspaceSlug,
     t,
   ]);
@@ -472,6 +567,17 @@ function CloudIntegrationsSettings() {
 
   return (
     <GitHubSettingsView
+      embedded
+      installationNotice={
+        <GitHubInstallationNotice
+          needsAuthorization={
+            installNeedsAuthorization && personalAuthorizationState !== 'authorized'
+          }
+          authorized={personalAuthorizationState === 'authorized'}
+          onAuthorize={() => void handleAuthorizePersonalGitHub()}
+          disabled={!workspaceAuthReady || authorizingPersonalGitHub}
+        />
+      }
       key={currentWorkspaceId ?? 'none'}
       canManage={canManage}
       workspaceReady={workspaceAuthReady}

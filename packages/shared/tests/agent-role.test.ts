@@ -11,22 +11,22 @@ import {
   canManageAgentRole,
   formatAgentRoleMentionValue,
   getAgentRoleTargets,
+  reconcileAgentRoleRunConfig,
   resolveAgentRoleMentionValue,
   canReadAgentRole,
   isAgentRoleContentEqual,
   isSensitiveAgentRoleConfigOptionKey,
-  DEFAULT_AGENT_ROLE_EMOJI,
-  getAgentRoleEmoji,
   getAgentRoleMentionSlug,
   listAccessibleAgentRoles,
   normalizeAgentRole,
-  normalizeAgentRoleEmoji,
   normalizeAgentRoleMentionSlug,
   normalizeAgentRoleRunConfig,
   resolveAgentRoleAvailability,
+  selectAgentRoleCapability,
   type AgentRole,
   type AgentRoleAvailabilityContext,
 } from '../src/agent-role';
+import type { AcpCapabilityCacheEntry } from '../src/ai';
 import type { AgentConfigId, AgentRoleId, MachineId } from '../src/ids';
 
 const role = (overrides: Partial<AgentRole> = {}): AgentRole => ({
@@ -66,11 +66,6 @@ describe('agent role description', () => {
     }
     expect(normalizeAgentRole({ ...role(), description: 42 })).toBeUndefined();
   });
-
-  it('treats missing and blank as equal but detects description edits', () => {
-    expect(isAgentRoleContentEqual(role(), role({ description: '' }))).toBe(true);
-    expect(isAgentRoleContentEqual(role(), role({ description: 'Review changes' }))).toBe(false);
-  });
 });
 
 describe('agent role mention slug', () => {
@@ -92,23 +87,6 @@ describe('agent role mention slug', () => {
     expect(getAgentRoleMentionSlug({ name: 'Code Reviewer' })).toBe('Code-Reviewer');
     // Renaming the Role renames its mention; the range still carries the id.
     expect(getAgentRoleMentionSlug({ name: 'Deep Reviewer' })).toBe('Deep-Reviewer');
-  });
-});
-
-describe('agent role emoji', () => {
-  it('keeps one short glyph and drops what would smuggle in a second line', () => {
-    expect(normalizeAgentRoleEmoji('🔍')).toBe('🔍');
-    expect(normalizeAgentRoleEmoji('  🧑\u200d💻  ')).toBe('🧑\u200d💻');
-    expect(normalizeAgentRoleEmoji('a b')).toBe('ab');
-    expect(normalizeAgentRoleEmoji('😀'.repeat(20))).toBe('😀'.repeat(8));
-    expect(normalizeAgentRoleEmoji('   ')).toBeUndefined();
-    expect(normalizeAgentRoleEmoji(42)).toBeUndefined();
-  });
-
-  it('falls back to one shared default so every Role reads the same', () => {
-    expect(getAgentRoleEmoji({ emoji: '🔍' })).toBe('🔍');
-    expect(getAgentRoleEmoji({})).toBe(DEFAULT_AGENT_ROLE_EMOJI);
-    expect(getAgentRoleEmoji({ emoji: '' })).toBe(DEFAULT_AGENT_ROLE_EMOJI);
   });
 });
 
@@ -134,40 +112,259 @@ describe('agent role run config', () => {
     });
   });
 
-  it('omits an empty option map rather than persisting one', () => {
-    expect(normalizeAgentRoleRunConfig({ configOptionValues: {} })).toEqual({});
-    expect(normalizeAgentRoleRunConfig(null)).toEqual({});
-  });
-});
-
-describe('agent role rows', () => {
-  it('normalizes a stored row and drops malformed ones', () => {
-    const stored = {
-      ...role({ name: '  Reviewer  ', emoji: ' 🔍 ', promptPrefix: '  Be strict.  ' }),
-      runConfig: { modelId: 'gpt-5.6', configOptionValues: { auth_token: 'x' } },
+  it('reconciles away borrowed per-model options the target model does not support while keeping permission pins', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      cliType: 'custom',
+      agentType: 'antigravity',
+      provenance: 'runtime',
+      modes: [],
+      models: [
+        { modelId: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+        { modelId: 'gemini-pro-orchestrator', name: 'Gemini Pro Orchestrator' },
+      ],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-3.1-pro',
+          options: [
+            { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+            { value: 'gemini-pro-orchestrator', name: 'Gemini Pro Orchestrator' },
+          ],
+        },
+        {
+          id: 'mode',
+          name: 'Permission',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'agent-auto-review',
+          options: [
+            { value: 'agent-auto-review', name: 'Agent (Auto Review)' },
+            { value: 'yolo', name: 'YOLO' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+      observedModelConfigOptions: {
+        'gemini-pro-orchestrator': [
+          {
+            id: 'mode',
+            name: 'Permission',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'agent-auto-review',
+            options: [{ value: 'agent-auto-review', name: 'Agent (Auto Review)' }],
+          },
+        ],
+      },
+      fetchedAt: 1,
     };
-    expect(normalizeAgentRole(stored)).toEqual(
-      role({
-        name: 'Reviewer',
-        emoji: '🔍',
-        promptPrefix: 'Be strict.',
-        runConfig: { modelId: 'gpt-5.6' },
-      })
-    );
 
-    expect(normalizeAgentRole({ ...role(), v: 2 })).toBeUndefined();
-    // A name with no mention token left is a Role that could never be used.
-    expect(normalizeAgentRole({ ...role(), name: '---' })).toBeUndefined();
-    expect(normalizeAgentRole({ ...role(), machineId: '  ' })).toBeUndefined();
-    expect(normalizeAgentRole(null)).toBeUndefined();
+    const reconciled = reconcileAgentRoleRunConfig(
+      {
+        modelId: 'gemini-pro-orchestrator',
+        modeId: 'yolo',
+        configOptionValues: {
+          mode: 'yolo',
+          thought_level: 'medium',
+        },
+      },
+      capability
+    );
+    expect(reconciled).toEqual({
+      modelId: 'gemini-pro-orchestrator',
+      modeId: 'yolo',
+      configOptionValues: {
+        mode: 'yolo',
+      },
+    });
   });
 
-  it('treats option-key ordering as unchanged content', () => {
-    const left = role({ runConfig: { configOptionValues: { a: '1', b: '2' } } });
-    const right = role({ runConfig: { configOptionValues: { b: '2', a: '1' } } });
-    expect(isAgentRoleContentEqual(left, right)).toBe(true);
-    expect(isAgentRoleContentEqual(left, role({ ...left, promptPrefix: 'x' }))).toBe(false);
-    expect(isAgentRoleContentEqual(left, role({ ...left, emoji: '🔍' }))).toBe(false);
+  it('drops effort or fast option keys declared absent on the target model while preserving advertised values', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'codex',
+      provenance: 'runtime',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-6.2-sol',
+          options: [
+            { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+            { value: 'no-controls-model', name: 'No Controls' },
+            { value: 'effort-only-model', name: 'Effort Only' },
+          ],
+        },
+        {
+          id: 'reasoning_effort',
+          name: 'Effort',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+        {
+          id: 'fast-mode',
+          name: 'Speed',
+          category: 'model_config',
+          type: 'select',
+          currentValue: 'off',
+          options: [
+            { value: 'off', name: 'Standard' },
+            { value: 'fast', name: 'Fast' },
+          ],
+        },
+      ],
+      declaredModelControls: {
+        'no-controls-model': {
+          effortValues: [],
+          fastMode: false,
+        },
+        'effort-only-model': {
+          effortValues: ['low'],
+          fastMode: false,
+        },
+      },
+      fetchedAt: 1,
+    };
+
+    expect(
+      reconcileAgentRoleRunConfig(
+        {
+          modelId: 'no-controls-model',
+          configOptionValues: {
+            reasoning_effort: 'high',
+            'fast-mode': 'fast',
+          },
+        },
+        capability
+      )
+    ).toEqual({
+      modelId: 'no-controls-model',
+      configOptionValues: {},
+    });
+
+    expect(
+      reconcileAgentRoleRunConfig(
+        {
+          modelId: 'effort-only-model',
+          configOptionValues: {
+            reasoning_effort: 'xhigh',
+            'fast-mode': 'fast',
+          },
+        },
+        capability
+      )
+    ).toEqual({
+      modelId: 'effort-only-model',
+      configOptionValues: {
+        reasoning_effort: 'xhigh',
+      },
+    });
+  });
+
+  describe('a model the runtime once reported without effort', () => {
+    const answerWithoutEffort = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select' as const,
+        currentValue: 'gpt-6.3-astra',
+        options: [
+          { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+          { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+        ],
+      },
+    ];
+    const upgradedCodex = (
+      overrides: Partial<AcpCapabilityCacheEntry> = {}
+    ): AcpCapabilityCacheEntry => ({
+      cliType: 'builtin',
+      agentType: 'codex',
+      provenance: 'runtime',
+      sourceVersion: 'codex-new',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-6.2-sol',
+          options: [
+            { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+            { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+          ],
+        },
+        {
+          id: 'reasoning_effort',
+          name: 'Reasoning effort',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+            { value: 'max', name: 'Max' },
+          ],
+        },
+      ],
+      observedModelConfigOptions: { 'gpt-6.3-astra': answerWithoutEffort },
+      observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-old' },
+      fetchedAt: 1,
+      ...overrides,
+    });
+    const astraMax = {
+      modelId: 'gpt-6.3-astra',
+      configOptionValues: { reasoning_effort: 'max' },
+    };
+
+    it('keeps the effort the current declaration supports', () => {
+      const capability = upgradedCodex({
+        declaredModelControls: {
+          'gpt-6.3-astra': { effortValues: ['medium', 'high', 'max'] },
+        },
+        observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-new' },
+      });
+      expect(reconcileAgentRoleRunConfig(astraMax, capability)).toBe(astraMax);
+    });
+
+    it('does not let an older runtime answer authorize removal', () => {
+      expect(reconcileAgentRoleRunConfig(astraMax, upgradedCodex())).toBe(astraMax);
+    });
+
+    it('still removes the effort when the current runtime reports the model without it', () => {
+      const capability = upgradedCodex({
+        observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-new' },
+      });
+      expect(reconcileAgentRoleRunConfig(astraMax, capability)).toEqual({
+        modelId: 'gpt-6.3-astra',
+        configOptionValues: {},
+      });
+    });
   });
 });
 
@@ -252,6 +449,72 @@ it('preserves memory references, revises identity changes, and gates older machi
   ).toBeUndefined();
 });
 
+describe('agent role run config availability', () => {
+  const capability = (overrides: Partial<AcpCapabilityCacheEntry> = {}) =>
+    ({
+      agentType: 'codex',
+      cliType: 'builtin',
+      provenance: 'runtime',
+      models: [{ modelId: 'model-new', name: 'New' }],
+      modes: [{ id: 'mode-new', name: 'New' }],
+      fetchedAt: 1,
+      ...overrides,
+    }) as AcpCapabilityCacheEntry;
+  const config = { agentType: 'codex', cliType: 'builtin' } as const;
+  const judged = (entry: AcpCapabilityCacheEntry | undefined, runConfig: AgentRole['runConfig']) =>
+    resolveAgentRoleAvailability(
+      role({ runConfig }),
+      context({ runConfigCapability: () => selectAgentRoleCapability(entry, config) })
+    );
+
+  it('disables a Role whose pinned model the agent stopped offering', () => {
+    expect(judged(capability(), { modelId: 'model-old' })).toEqual({
+      kind: 'unavailable',
+      reason: 'model_unavailable',
+    });
+    expect(judged(capability(), { modelId: 'model-new' })).toEqual({ kind: 'available' });
+  });
+
+  it('disables a Role whose pinned mode or permission is gone', () => {
+    expect(judged(capability(), { modeId: 'mode-old' })).toEqual({
+      kind: 'unavailable',
+      reason: 'mode_unavailable',
+    });
+    expect(
+      judged(
+        capability({
+          configOptions: [
+            {
+              id: 'permission_mode',
+              category: '_permission',
+              type: 'select',
+              options: [{ value: 'ask', name: 'Ask' }],
+            },
+          ] as AcpCapabilityCacheEntry['configOptions'],
+        }),
+        { configOptionValues: { permission_mode: 'yolo' } }
+      )
+    ).toEqual({ kind: 'unavailable', reason: 'mode_unavailable' });
+  });
+
+  it('never judges a pin against capabilities that do not prove it is gone', () => {
+    const pin = { modelId: 'model-old' };
+    expect(judged(undefined, pin)).toEqual({ kind: 'available' });
+    expect(judged(capability({ provenance: undefined }), pin)).toEqual({ kind: 'available' });
+    expect(judged(capability({ models: [], modes: [] }), pin)).toEqual({ kind: 'available' });
+    expect(judged(capability({ agentType: 'claude' }), pin)).toEqual({ kind: 'available' });
+  });
+
+  it('keeps the binding reason ahead of the run config one', () => {
+    expect(
+      resolveAgentRoleAvailability(
+        role({ runConfig: { modelId: 'model-old' } }),
+        context({ onlineMachineIds: new Set(), runConfigCapability: () => capability() })
+      )
+    ).toEqual({ kind: 'unavailable', reason: 'machine_offline' });
+  });
+});
+
 describe('agent role machine targets', () => {
   const second = {
     machineId: 'machine-2' as MachineId,
@@ -297,19 +560,6 @@ describe('agent role machine targets', () => {
     });
     expect(bound?.additionalTargets?.map((target) => target.machineId)).toEqual(['machine-1']);
     expect(bindAgentRoleTarget(multi, 'machine-3' as MachineId)).toBeUndefined();
-  });
-
-  it('treats a change on any machine as an edit', () => {
-    expect(
-      isAgentRoleContentEqual(multi, role({ alias: 'Reviewer-Mac', additionalTargets: [second] }))
-    ).toBe(true);
-    expect(
-      isAgentRoleContentEqual(
-        multi,
-        role({ alias: 'Reviewer-Mac', additionalTargets: [{ ...second, runConfig: {} }] })
-      )
-    ).toBe(false);
-    expect(isAgentRoleContentEqual(multi, role({ alias: 'Reviewer-Mac' }))).toBe(false);
   });
 
   it('resolves a mention to one machine and never guesses for a bare id', () => {

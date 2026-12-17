@@ -24,42 +24,13 @@ describe('session workspace path resolver', () => {
     expect(resolveMachineDotlodyPath({}, '/Users/local')).toBe('/Users/local/.lody');
   });
 
-  it('derives worktree paths from dotlody path and repo identity', () => {
-    expect(
-      resolveSessionWorkspacePath({
-        sessionId: 'session123' as SessionId,
-        isWorktree: true,
-        dotlodyPath: '/Users/alice/.lody',
-        repoFullName: 'example/project',
-      })
-    ).toBe('/Users/alice/.lody/repos/github---example---project/worktrees/session123');
-  });
-
-  it('derives non-worktree paths without per-session machine meta entries', () => {
-    expect(
-      resolveSessionWorkspacePath({
-        sessionId: 'session123' as SessionId,
-        isWorktree: false,
-        dotlodyPath: '/Users/alice/.lody',
-        localProjectRootPath: '/Users/alice/Code/lody',
-      })
-    ).toBe('/Users/alice/Code/lody');
-
-    expect(
-      resolveSessionWorkspacePath({
-        sessionId: 'session123' as SessionId,
-        isWorktree: false,
-        dotlodyPath: '/Users/alice/.lody',
-      })
-    ).toBe('/Users/alice/.lody/chats/session123');
-  });
-
   it('spells a Windows machine its own way, so it matches the paths the daemon creates', () => {
     expect(
       resolveSessionWorkspacePath({
         sessionId: 'session123' as SessionId,
         isWorktree: true,
         dotlodyPath: 'C:\\Users\\alice\\.lody',
+        project: null,
         repoFullName: 'example/project',
       })
     ).toBe('C:\\Users\\alice\\.lody\\repos\\github---example---project\\worktrees\\session123');
@@ -69,6 +40,7 @@ describe('session workspace path resolver', () => {
         sessionId: 'session123' as SessionId,
         isWorktree: false,
         dotlodyPath: 'C:\\Users\\alice\\.lody',
+        project: null,
       })
     ).toBe('C:\\Users\\alice\\.lody\\chats\\session123');
 
@@ -76,11 +48,31 @@ describe('session workspace path resolver', () => {
     expect(resolveMachineDotlodyPath({}, 'C:\\Users\\alice')).toBe('C:\\Users\\alice\\.lody');
   });
 
+  it('derives deterministic worktree paths for managed GitLab projects', () => {
+    expect(
+      resolveSessionWorkspacePath({
+        sessionId: 'session-gl' as SessionId,
+        isWorktree: true,
+        dotlodyPath: '/Users/alice/.lody',
+        project: {
+          kind: 'gitlab',
+          remoteRepo: {
+            provider: 'gitlab',
+            baseUrl: 'https://git.corp.internal',
+            repoPath: 'org/team/app',
+          },
+          branch: 'main',
+        },
+      })
+    ).toMatch(/^\/Users\/alice\/\.lody\/repos\/gitlab---[^/]+\/worktrees\/session-gl$/);
+  });
+
   it('keeps legacy workspacePaths as a compatibility fallback', () => {
     expect(
       resolveSessionWorkspacePath({
         sessionId: 'session123' as SessionId,
         isWorktree: true,
+        project: null,
         legacyWorkspacePath: '/legacy/workspace',
       })
     ).toBe('/legacy/workspace');
@@ -93,6 +85,7 @@ describe('session workspace path resolver', () => {
         ownerSessionId: 'parent-session' as SessionId,
         isWorktree: false,
         dotlodyPath: '/Users/alice/.lody',
+        project: null,
       })
     ).toBe('/Users/alice/.lody/chats/parent-session');
   });

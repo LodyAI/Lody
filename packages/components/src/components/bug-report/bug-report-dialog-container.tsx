@@ -5,15 +5,23 @@ import { useTranslation } from 'react-i18next';
 import type { MachineId } from '@lody/shared';
 import { bugReportDialogOpenAtom, currentWorkspaceIdAtom, userAtom } from '@/atoms';
 import { runtimeAtom } from '@/atoms/runtime';
+import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { readStoredAuthToken } from '@/lib/auth-bootstrap';
 import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 import {
   attachClientDiagnostics,
+  attachNativeDiagnostics,
   mintBugReportRequestToken,
   submitWebBugReport,
 } from '@/lib/bug-report-api';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import {
+  NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES,
+  NativeEngineDiagnosticsSchema,
+} from '@lody/cloud-api/native-engine-diagnostics';
 import { appendClientBuildInfo } from '@/lib/client-build-info';
 import { buildClientLogUploadWithin, recordClientLog } from '@/lib/client-log';
 import {
@@ -30,7 +38,27 @@ type PendingReport = {
   bugReportId: string;
   diagnostics: string;
   withLogs: boolean;
+  attachment: 'client' | 'native';
 };
+
+/**
+ * The desktop's native engine diagnostics for an encrypted workspace, as the text
+ * the dialog shows and sends. Anything outside the protocol's strict shape or
+ * size is never offered.
+ */
+async function loadNativeDiagnosticsPreview(workspaceId: string): Promise<string | null> {
+  const collect = getIpcServices()?.app.collectNativeDiagnostics;
+  if (!collect) return null;
+  const parsed = NativeEngineDiagnosticsSchema.safeParse(
+    await collect(workspaceId).catch(() => null)
+  );
+  // Only a workspace this desktop actually runs on the engine has anything to show.
+  if (!parsed.success || !parsed.data.workspace.attached) return null;
+  const preview = JSON.stringify(parsed.data, null, 2);
+  return new TextEncoder().encode(preview).byteLength <= NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES
+    ? preview
+    : null;
+}
 
 export function BugReportDialogContainer() {
   const { t } = useTranslation();
@@ -38,12 +66,54 @@ export function BugReportDialogContainer() {
   // Same machine source as the chat landing picker / sidebar: includes
   // machines shared with the team, not just the ones whose meta rooms this
   // client happens to have cached.
-  const { machines: visibleMachines } = useVisibleMachineMetas();
+  const visibleMachineIndex = useVisibleMachineMetas();
+  // Log collection uses ordinary machine RPC, which encrypted shared machines never offer.
+  const visibleMachines = useMemo(
+    () => withoutEncryptedSharedMachines(visibleMachineIndex.machines, visibleMachineIndex),
+    [visibleMachineIndex]
+  );
   const onlineMachineIds = useOnlineMachineIds();
   const user = useAtomValue(userAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const runtime = useAtomValue(runtimeAtom);
+  const contentMode = useAtomValue(workspaceContentModeAtom);
+  const descriptor = contentMode?.workspaceId === workspaceId ? contentMode.descriptor : null;
+  const reportMode: 'ordinary' | 'e2ee' | 'unknown' =
+    workspaceId == null
+      ? 'unknown'
+      : (descriptor && 'contentMode' in descriptor && descriptor.contentMode === 'e2ee') ||
+          (runtime?.workspaceId === workspaceId && runtime.contentMode === 'e2ee')
+        ? 'e2ee'
+        : descriptor &&
+            (('contentMode' in descriptor &&
+              descriptor.contentMode === 'plaintext' &&
+              descriptor.contentModeVersion === 1) ||
+              ('admission' in descriptor && descriptor.admission === 'legacy-unclassified'))
+          ? 'ordinary'
+          : 'unknown';
+  const descriptionOnly = reportMode !== 'ordinary';
   const [state, setState] = useState<BugReportSubmitState>({ status: 'idle' });
+  // Encrypted workspaces may attach counts-only native diagnostics, previewed and
+  // included by default: the user sees the exact text and can leave it out.
+  const [nativePreview, setNativePreview] = useState<{
+    workspaceId: string;
+    text: string;
+  } | null>(null);
+  const [nativeIncluded, setNativeIncluded] = useState(true);
+  useEffect(() => {
+    setNativePreview(null);
+    setNativeIncluded(true);
+    if (!open || reportMode !== 'e2ee' || !workspaceId) return undefined;
+    let active = true;
+    void loadNativeDiagnosticsPreview(workspaceId).then((text) => {
+      if (active && text) setNativePreview({ workspaceId, text });
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, reportMode, workspaceId]);
+  const nativeDiagnostics =
+    nativePreview && nativePreview.workspaceId === workspaceId ? nativePreview.text : null;
   const pendingReport = useRef<PendingReport | null>(null);
   const submitting = useRef(false);
   const submissionGeneration = useRef(0);
@@ -72,14 +142,17 @@ export function BugReportDialogContainer() {
       status: 'success' as const,
       bugReportId: report.bugReportId,
       withLogs: report.withLogs,
+      attachment: report.attachment,
     };
     // The report is already durable. Optional diagnostics must never hold its ID
     // or dismissal hostage, including during a retry.
     setState({ ...saved, clientDiagnostics: 'uploading' });
     let attached = false;
     try {
+      const attach =
+        report.attachment === 'native' ? attachNativeDiagnostics : attachClientDiagnostics;
       attached = (
-        await attachClientDiagnostics({
+        await attach({
           workspaceId: report.workspaceId,
           bugReportId: report.bugReportId,
           diagnostics: report.diagnostics,
@@ -99,12 +172,13 @@ export function BugReportDialogContainer() {
   // Offline machines cannot answer the log-upload RPC, so they are not listed.
   const machines = useMemo<BugReportMachineOption[]>(() => {
     const options: BugReportMachineOption[] = [];
+    if (descriptionOnly) return options;
     for (const [id, meta] of visibleMachines) {
       if (!onlineMachineIds.has(id)) continue;
       options.push({ id, name: meta.name || id });
     }
     return options.sort((a, b) => a.name.localeCompare(b.name));
-  }, [visibleMachines, onlineMachineIds]);
+  }, [descriptionOnly, visibleMachines, onlineMachineIds]);
 
   // Preselect the user's most recently used machine (the chat-landing default
   // persisted per workspace) when it is online; otherwise fall back to any
@@ -142,13 +216,44 @@ export function BugReportDialogContainer() {
             bugReportId,
             diagnostics,
             withLogs,
+            attachment: 'client',
           });
       };
       let diagnostics: string;
       try {
+        const reportDescription = appendClientBuildInfo(description);
+        if (descriptionOnly) {
+          const result = await submitWebBugReport({
+            workspaceId,
+            description: reportDescription,
+            sessionToken: readStoredAuthToken() ?? '',
+          });
+          if (!isCurrent()) return;
+          if (result.ok && reportMode === 'e2ee' && nativeDiagnostics && nativeIncluded) {
+            void uploadDiagnostics({
+              workspaceId,
+              reporterUserId,
+              bugReportId: result.bugReportId,
+              diagnostics: nativeDiagnostics,
+              withLogs: false,
+              attachment: 'native',
+            });
+            return;
+          }
+          setState(
+            result.ok
+              ? {
+                  status: 'success',
+                  bugReportId: result.bugReportId,
+                  withLogs: false,
+                  clientDiagnostics: 'omitted',
+                }
+              : { status: 'error', message: result.error }
+          );
+          return;
+        }
         diagnostics = await collectClientDiagnostics();
         if (!isCurrent()) return;
-        const reportDescription = appendClientBuildInfo(description);
 
         if (machineId == null) {
           const result = await submitWebBugReport({
@@ -219,7 +324,17 @@ export function BugReportDialogContainer() {
         if (isCurrent()) submitting.current = false;
       }
     },
-    [runtime, t, user?.id, workspaceId, uploadDiagnostics]
+    [
+      descriptionOnly,
+      runtime,
+      t,
+      user?.id,
+      workspaceId,
+      uploadDiagnostics,
+      reportMode,
+      nativeDiagnostics,
+      nativeIncluded,
+    ]
   );
 
   const handleClose = useCallback(() => {
@@ -233,7 +348,19 @@ export function BugReportDialogContainer() {
       open={open}
       machines={machines}
       initialMachineId={initialMachineId}
+      descriptionOnly={
+        descriptionOnly ? (reportMode === 'e2ee' ? 'encrypted' : 'pending') : undefined
+      }
       state={state}
+      {...(nativeDiagnostics
+        ? {
+            nativeDiagnostics: {
+              preview: nativeDiagnostics,
+              included: nativeIncluded,
+              onIncludedChange: setNativeIncluded,
+            },
+          }
+        : {})}
       onSubmit={(args) => {
         void handleSubmit(args);
       }}

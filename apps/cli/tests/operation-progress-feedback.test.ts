@@ -1,10 +1,9 @@
+import { sessionDocSchema } from '@lody/shared/session-doc-schemas';
 import {
   getSessionRoomId,
-  sessionDocSchema,
   type SessionHistoryInput,
   type SessionId,
-  type StoredLodyOperation,
-} from '@lody/shared';
+  type StoredLodyOperation} from '@lody/shared';
 import { Loro } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -17,7 +16,9 @@ import { updateTestHistory, withHistoryPort } from './history-port-fixture';
 
 // Use real Mirror notifications: an array-only history mock hides this feedback loop.
 describe('nested operation progress feedback', () => {
-  it('quiesces for A -> B -> C and still publishes subsequent child completion', async () => {
+  it.each(['session_create', 'session_chat'] as const)(
+    'quiesces for A -> B -> C (%s) and still publishes subsequent target completion',
+    async (kind) => {
     vi.useFakeTimers({
       toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
     });
@@ -81,7 +82,7 @@ describe('nested operation progress feedback', () => {
       requesterSessionId: parent as SessionId,
       requesterUserId: 'user-1',
       operationId: `op-${parent}`,
-      kind: 'session_create',
+      kind,
       fingerprint: parent,
       canonicalCommand: {},
       frozenContinuationConfig: { inputConfig: {} },

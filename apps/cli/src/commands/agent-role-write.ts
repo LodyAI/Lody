@@ -7,11 +7,10 @@ import {
   SessionToolResultSchema,
   type SessionId,
 } from '@lody/shared';
-import { makeLocalControlClientAuto } from '@lody/shared/node/local-ipc';
 import { makeLocalWorkspaceCatalog } from '@/lib/local-workspace-catalog';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import {
-  classifyLocalDaemonIpcError,
+  localMachineRpc,
   getAuthContextOrThrow,
   resolveWorkspaceOrThrow,
   printJson,
@@ -80,7 +79,7 @@ export function agentRoleWriteCommand(action: 'create' | 'update'): Command {
           : { action, requestId, roleId: values[0], patch: data }
       );
       const { action: _, ...args } = input;
-      const name = `lody_agent_role_${action}`;
+      const name = 'lody_agent_role';
       let machineId: string;
       let workspaceId: string;
       if (getCliPlatformKind() === 'local') {
@@ -102,20 +101,18 @@ export function agentRoleWriteCommand(action: 'create' | 'update'): Command {
         machineId = auth.machineId;
         workspaceId = workspace.id;
       }
-      const response = await Effect.runPromise(
-        makeLocalControlClientAuto()
-          .machineRpc({
-            method: 'session/call-tool',
-            machineId,
-            workspaceId,
-            ownerSessionId: sessionId,
-            params: { sessionId: sessionId as SessionId, name, arguments: args },
-          })
-          .pipe(Effect.result)
-      );
-      if (response._tag === 'Failure') throw classifyLocalDaemonIpcError(response.failure);
-      if (!response.success.ok) throw new Error(response.success.error);
-      const result = SessionToolResultSchema.parse(response.success.result);
+      const response = await localMachineRpc({
+        method: 'session/call-tool',
+        machineId,
+        workspaceId,
+        ownerSessionId: sessionId,
+        params: {
+          sessionId: sessionId as SessionId,
+          name,
+          arguments: { action, arguments: args },
+        },
+      });
+      const result = SessionToolResultSchema.parse(response);
       if (result.isError)
         throw new Error(
           result.content

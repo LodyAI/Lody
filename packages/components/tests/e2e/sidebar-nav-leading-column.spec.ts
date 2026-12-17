@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { devices, expect, test } from '@playwright/test';
 
 test('sidebar footer controls share one desktop height and inset across identity states', async ({
   page,
@@ -232,6 +232,200 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
   }
 });
 
+/* A row's last trailing mark — PR icon, a worktree glyph with no PR after it, or a
+   status mark — centres on one column, so a column of rows reads as a straight edge. */
+test('session rows centre their last trailing mark on one column', async ({ page }) => {
+  await page.goto('/iframe.html?id=sidebar-row-end-slot--trailing-column&viewMode=story');
+  const slots = page.locator('[data-session-row-end-slot]');
+  await expect(slots).toHaveCount(4);
+  const centres = await slots.evaluateAll((nodes) =>
+    nodes.map((slot) => {
+      const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
+        (mark) => mark.getBoundingClientRect().width > 0 && !mark.parentElement?.closest('svg')
+      );
+      const last = marks.reduce((a, b) =>
+        b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
+      );
+      const box = last.getBoundingClientRect();
+      return box.left + box.width / 2;
+    })
+  );
+  for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+});
+
+/* ⇧'s lucide artwork fills ~55% of its grid where ⌘'s fills 75%; the pill
+   grows the artwork (the 11px box and 18px cap are unchanged), not the layout. */
+test('binding pill draws ⇧ at the same ink as ⌘', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as { __LODY_PLATFORM__?: { os?: string } }).__LODY_PLATFORM__ = { os: 'darwin' };
+  });
+  await page.goto('/iframe.html?id=sidebar-shortcut-pills--pill-gallery&viewMode=story');
+  const pill = page.locator('[data-sidebar-binding-pill="Mod+Shift+D"]');
+  await expect(pill).toBeVisible({ timeout: 30_000 });
+  await expect(pill.locator('svg')).toHaveCount(2);
+  await expect(pill).toHaveText('D');
+  const pillBox = await pill.boundingBox();
+  const commandBox = await pill.locator('svg').nth(0).boundingBox();
+  const shiftBox = await pill.locator('svg').nth(1).boundingBox();
+  expect(pillBox?.height).toBe(18);
+  expect(commandBox?.height).toBe(11);
+  expect(shiftBox?.height).toBeCloseTo(14.85, 1);
+  await expect(pill.locator('svg').nth(1)).toHaveAttribute('stroke-width', '1.5');
+  await expect(pill.locator('svg').nth(0)).toHaveAttribute('stroke-width', '2');
+});
+
+const narrowWorkspaceStory =
+  '/iframe.html?id=components-lodysidebar--narrow-three-column&viewMode=story';
+
+for (const { name, userAgent, viewport } of [
+  {
+    name: 'iPhone Duo',
+    userAgent: devices['iPhone 13 landscape'].userAgent,
+    viewport: { width: 867, height: 669 },
+  },
+  {
+    name: 'iPad',
+    userAgent: devices['iPad Mini landscape'].userAgent,
+    viewport: { width: 1024, height: 768 },
+  },
+]) {
+  test.describe(`wide mobile workspace on ${name}`, () => {
+    test.use({ userAgent, viewport, isMobile: true, hasTouch: true });
+
+    test.beforeEach(async ({ page }) => {
+      await page.goto(narrowWorkspaceStory);
+    });
+
+    test('touch drag gives the conversation more space and remembers the narrower width', async ({
+      page,
+      context,
+      browserName,
+    }) => {
+      test.skip(browserName !== 'chromium', 'Touch drag uses Chromium input dispatch');
+      const separator = page.getByRole('separator', { name: 'Resize navigation sidebar' });
+      const chat = page.getByRole('region', { name: 'Conversation' });
+      const simulator = page.getByRole('region', { name: 'iOS Simulator' });
+      await expect(separator).toHaveAttribute('aria-valuenow', '300', { timeout: 15_000 });
+      const chatWidth = (await chat.boundingBox())!.width;
+      const seam = (await separator.boundingBox())!;
+      const touch = { x: seam.x + seam.width / 2 + 18, y: seam.y + seam.height / 2 };
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [touch] });
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: touch.x - 160, y: touch.y }],
+      });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+
+      await expect(separator).toHaveAttribute('aria-valuenow', '180', { timeout: 15_000 });
+      await expect
+        .poll(async () => (await chat.boundingBox())!.width)
+        .toBeGreaterThan(chatWidth + 40);
+      await expect(simulator).toBeInViewport({ ratio: 1 });
+      await page.reload();
+      await expect(separator).toHaveAttribute('aria-valuenow', '180', { timeout: 15_000 });
+    });
+
+    test('focus and arrow keys resize the navigation sidebar', async ({ page }) => {
+      const separator = page.getByRole('separator', { name: 'Resize navigation sidebar' });
+      await separator.press('Home');
+      await expect(separator).toHaveAttribute('aria-valuenow', '180');
+      await separator.press('ArrowRight');
+      await expect(separator).toHaveAttribute('aria-valuenow', '196');
+      await expect(separator).toBeFocused();
+    });
+  });
+}
+
+test('wide mobile workspace supports an iPad using the desktop Safari user agent', async ({
+  browser,
+  baseURL,
+}) => {
+  const page = await browser.newPage({
+    userAgent: devices['Desktop Safari'].userAgent,
+    hasTouch: true,
+    isMobile: true,
+    baseURL,
+    viewport: { width: 1024, height: 768 },
+  });
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+    });
+    await page.goto(narrowWorkspaceStory);
+    await expect(page.getByRole('separator', { name: 'Resize navigation sidebar' })).toBeVisible({
+      timeout: 15_000,
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+test('wide mobile workspace supports Android tablets', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({
+    userAgent: devices['Galaxy Tab S4 landscape'].userAgent,
+    hasTouch: true,
+    isMobile: true,
+    baseURL,
+    viewport: { width: 1024, height: 768 },
+  });
+  try {
+    await page.goto(narrowWorkspaceStory);
+    const separator = page.getByRole('separator', { name: 'Resize navigation sidebar' });
+    await expect(separator).toBeVisible({ timeout: 15_000 });
+    await separator.press('Home');
+    await expect(separator).toHaveAttribute('aria-valuenow', '180');
+  } finally {
+    await page.close();
+  }
+});
+
+test('desktop workspace keeps the regular sidebar on a touchscreen', async ({
+  browser,
+  baseURL,
+}) => {
+  const page = await browser.newPage({
+    userAgent: devices['Desktop Chrome'].userAgent,
+    hasTouch: true,
+    baseURL,
+    viewport: { width: 867, height: 669 },
+  });
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+      localStorage.setItem('lody-sidebar-last-width', '180');
+    });
+    await page.goto(narrowWorkspaceStory);
+    const sash = page.locator('[data-sidebar-resize-handle]');
+    await expect(sash).toBeVisible();
+    await expect(page.getByRole('separator', { name: 'Resize navigation sidebar' })).toHaveCount(0);
+    await expect
+      .poll(() => sash.evaluate((element) => element.parentElement!.getBoundingClientRect().width))
+      .toBe(240);
+  } finally {
+    await page.close();
+  }
+});
+
+test('narrow mobile workspace uses its ordinary navigation', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({
+    userAgent: devices['iPhone 13'].userAgent,
+    hasTouch: true,
+    isMobile: true,
+    baseURL,
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    await page.goto(narrowWorkspaceStory);
+    await expect(page.locator('[data-sidebar-footer]')).toBeVisible();
+    await expect(page.getByRole('separator', { name: 'Resize navigation sidebar' })).toHaveCount(0);
+  } finally {
+    await page.close();
+  }
+});
+
 test('settings account avatars stay square and centred on the navigation row', async ({ page }) => {
   for (const theme of ['light', 'dark']) {
     for (const story of ['with-image', 'initials']) {
@@ -276,4 +470,188 @@ test('settings account avatars stay square and centred on the navigation row', a
       }
     }
   }
+});
+
+test('sidebar bottom floating update banner stays above sticky section headers', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-lodysidebar--sticky-section-headers-with-update-banner&viewMode=story'
+  );
+
+  const restartButton = page.getByRole('button', { name: 'Update & Restart' });
+  const laterButton = page.getByRole('button', { name: 'Later' });
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  const secondSectionHeader = page.getByText('MacBook Pro', { exact: true });
+
+  await expect(restartButton).toBeVisible();
+  await expect(laterButton).toBeVisible();
+  await expect(viewport).toBeVisible();
+  await expect(secondSectionHeader).toBeVisible();
+
+  // Scroll the sticky section header directly behind the update banner's action buttons.
+  const restartBox = await restartButton.boundingBox();
+  const headerBox = await secondSectionHeader.boundingBox();
+  expect(restartBox).not.toBeNull();
+  expect(headerBox).not.toBeNull();
+  const deltaY = headerBox!.y + headerBox!.height / 2 - (restartBox!.y + restartBox!.height / 2);
+  await viewport.evaluate((el, y) => {
+    el.scrollTop += y;
+  }, deltaY);
+
+  const updatedRestartBox = await restartButton.boundingBox();
+  const updatedLaterBox = await laterButton.boundingBox();
+  const updatedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(updatedRestartBox).not.toBeNull();
+  expect(updatedLaterBox).not.toBeNull();
+  expect(updatedHeaderBox).not.toBeNull();
+  expect(updatedHeaderBox!.y + updatedHeaderBox!.height).toBeGreaterThan(updatedRestartBox!.y);
+  expect(updatedHeaderBox!.y).toBeLessThan(updatedRestartBox!.y + updatedRestartBox!.height);
+
+  const restartHitInside = await restartButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedRestartBox!.x + updatedRestartBox!.width / 2,
+      y: updatedRestartBox!.y + updatedRestartBox!.height / 2,
+    }
+  );
+
+  const laterHitInside = await laterButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedLaterBox!.x + updatedLaterBox!.width / 2,
+      y: updatedLaterBox!.y + updatedLaterBox!.height / 2,
+    }
+  );
+
+  expect(restartHitInside).toBe(true);
+  expect(laterHitInside).toBe(true);
+
+  // Scrolling past the section header still pins it at the top of the scroll viewport.
+  const viewportBox = await viewport.boundingBox();
+  expect(viewportBox).not.toBeNull();
+  await viewport.evaluate(
+    (el, y) => {
+      el.scrollTop += y;
+    },
+    updatedHeaderBox!.y - viewportBox!.y + 120
+  );
+  const pinnedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(pinnedHeaderBox).not.toBeNull();
+  expect(pinnedHeaderBox!.y).toBeGreaterThanOrEqual(viewportBox!.y - 1);
+  expect(pinnedHeaderBox!.y).toBeLessThan(viewportBox!.y + 32);
+});
+
+test('sidebar overlay scrollbar stays above custom pin sections and sticky headers and remains draggable', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 500 });
+  await page.goto('/iframe.html?id=components-lodysidebar--sticky-pinned-sections&viewMode=story');
+
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  await expect(viewport).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lody Ops', exact: true })).toBeVisible();
+
+  const viewportBox = (await viewport.boundingBox())!;
+  expect(viewportBox).not.toBeNull();
+
+  // Trigger user wheel scrolling so the overlay vertical scrollbar appears.
+  await page.mouse.move(
+    viewportBox.x + viewportBox.width / 2,
+    viewportBox.y + viewportBox.height / 2
+  );
+  await page.mouse.wheel(0, 40);
+
+  const scrollbar = page.locator('[data-orientation="vertical"]').first();
+  await expect(scrollbar).toBeVisible();
+  await expect
+    .poll(() => scrollbar.evaluate((el) => getComputedStyle(el).pointerEvents))
+    .toBe('auto');
+
+  const hitResults = await page.evaluate(() => {
+    const vp = document.querySelector<HTMLElement>('[data-scroll-area-viewport]')!;
+    const root = vp.parentElement!;
+    const sb = root.querySelector<HTMLElement>('[data-orientation="vertical"]')!;
+    const thumb = sb.firstElementChild as HTMLElement;
+    const thumbRect = thumb.getBoundingClientRect();
+    const vpRect = vp.getBoundingClientRect();
+
+    return Array.from(vp.querySelectorAll<HTMLElement>('div'))
+      .filter((el) => getComputedStyle(el).position === 'sticky')
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          text: (el.textContent ?? '').trim(),
+          rect,
+        };
+      })
+      .filter(
+        ({ rect }) =>
+          rect.bottom > vpRect.top &&
+          rect.top < vpRect.bottom &&
+          rect.right > thumbRect.left &&
+          rect.bottom > thumbRect.top &&
+          rect.top < thumbRect.bottom
+      )
+      .map(({ text, rect }) => {
+        const x = thumbRect.left + 0.5;
+        const y = Math.min(
+          vpRect.bottom - 2,
+          Math.max(vpRect.top + 2, (rect.top + rect.bottom) / 2)
+        );
+        const hit = document.elementFromPoint(x, y);
+        return {
+          text,
+          x,
+          y,
+          hitsScrollbar: hit ? sb.contains(hit) : false,
+        };
+      });
+  });
+
+  expect(hitResults.length).toBeGreaterThanOrEqual(2);
+  for (const result of hitResults) {
+    expect(
+      result.hitsScrollbar,
+      `expected scrollbar on top of sticky header "${result.text}"`
+    ).toBe(true);
+  }
+
+  // Dragging from the left edge of the thumb that overlaps a sticky custom section header scrolls the list.
+  const target = hitResults[0]!;
+  await page.mouse.wheel(0, 1);
+  const scrollBeforeDrag = await viewport.evaluate((el) => el.scrollTop);
+  await page.mouse.move(target.x, target.y);
+  await page.mouse.down();
+  await page.mouse.move(target.x, target.y + 80, { steps: 6 });
+  await page.mouse.up();
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(scrollBeforeDrag + 20);
+
+  // Sticky pinning still holds when scrolling past a custom section header.
+  const lodyOpsButton = page.getByRole('button', { name: 'Lody Ops', exact: true });
+  await viewport.evaluate((el) => {
+    el.scrollTop = 140;
+  });
+  const pinnedBox = (await lodyOpsButton.boundingBox())!;
+  expect(pinnedBox.y).toBeGreaterThanOrEqual(viewportBox.y - 1);
+  expect(pinnedBox.y).toBeLessThan(viewportBox.y + 32);
+
+  // Collapsing and expanding a custom pin section still toggles its rows.
+  await viewport.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toHaveCount(0);
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
 });

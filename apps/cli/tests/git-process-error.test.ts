@@ -36,6 +36,7 @@ import {
   WorktreeGit,
   WorktreeGitHost,
   WorktreeGitLive,
+  BEST_EFFORT_FETCH_TIMEOUT_MS,
   WorktreeGitCommandFailed,
   WorktreeGitExecutionFailed,
 } from '../src/session/worktree/git-execution';
@@ -43,6 +44,7 @@ import {
   rethrowWorktreeGitInfrastructureFailure,
   worktreeGitLegacy,
 } from '../src/session/worktree/git-execution-legacy';
+import { isWorkspaceDirty, type GitRunner } from '../src/lib/git/git-diff-stats';
 
 const nativeError = <A, E>(exit: Exit.Exit<A, E>) =>
   Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause)) : undefined;
@@ -247,17 +249,28 @@ describe('worktree Git execution boundary', () => {
       });
     })
   );
-  for (const kind of ['git', 'helper'] as const) {
+  for (const kind of ['git', 'helper', 'fetch'] as const) {
     effectIt.effect(`${kind} deadline waits for whole-tree cleanup`, () =>
       Effect.gen(function* () {
         const { table, started, cleaning, layer } = yield* fixture;
         table.queueSpawn({ ignores: ['SIGTERM'] });
-        const command = yield* (kind === 'git' ? gitCommand : helperProbe).pipe(
-          Effect.provide(layer),
-          Effect.forkChild
-        );
+        const command = yield* (
+          kind === 'fetch'
+            ? Effect.flatMap(WorktreeGit, (git) =>
+                git.run({
+                  args: ['fetch', 'origin'],
+                  cwd: '/project',
+                  timeout: BEST_EFFORT_FETCH_TIMEOUT_MS,
+                })
+              )
+            : kind === 'git'
+              ? gitCommand
+              : helperProbe
+        ).pipe(Effect.provide(layer), Effect.forkChild);
         const { pid, descendant } = yield* Deferred.await(started);
-        yield* TestClock.adjust(kind === 'git' ? '10 minutes' : '5 seconds');
+        yield* TestClock.adjust(
+          kind === 'fetch' ? '30 seconds' : kind === 'git' ? '10 minutes' : '5 seconds'
+        );
         yield* Deferred.await(cleaning);
         expect(command.pollUnsafe()).toBeUndefined();
         expect(table.isAlive(descendant)).toBe(true);
@@ -392,5 +405,19 @@ describe('worktree Git execution boundary', () => {
       stderr: '',
     });
     expect(() => rethrowWorktreeGitInfrastructureFailure(absent)).not.toThrow();
+  });
+});
+
+describe('git diff stats', () => {
+  it('returns undefined (unknown, NOT clean) when git status throws — a transient spawn failure', async () => {
+    const runGit: GitRunner = async (args) => {
+      const key = args.join(' ');
+      if (key === 'status --porcelain') throw new Error('spawn git ENOMEM');
+      throw new Error(`Unexpected git args: ${key}`);
+    };
+
+    // Must NOT be `false`: a transient failure that read as "clean" hid the
+    // Create PR / Commit & Push actions on genuinely dirty sessions.
+    await expect(isWorkspaceDirty(runGit)).resolves.toBeUndefined();
   });
 });

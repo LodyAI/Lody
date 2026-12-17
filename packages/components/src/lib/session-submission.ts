@@ -14,13 +14,16 @@ import {
   getSessionRoomId,
   getMachineRoomId,
   getServerNow,
+  isWorktreeSessionMeta,
   LEGACY_SESSION_HISTORY_BACKEND,
+  machineSupportsE2eeRoostStreams,
   normalizeSessionTurnInputConfig,
   resolveNewSessionHistoryBackend,
   type MachineMeta,
   type SessionHistoryBackendKind,
   SessionStatusFactory,
 } from '@lody/shared';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { resolveSessionCreateRepoFullName } from './session-repo';
@@ -34,9 +37,17 @@ export type SessionSubmissionPorts = {
   /** Default backend for new sessions when the payload has no explicit choice. */
   defaultHistoryBackend?: SessionHistoryBackendKind;
   assertSessionCreateAllowed: (sessionId: SessionId) => void;
+  /** Current UI permission for existing targets; separate from billing admission. */
+  assertSessionEditable?: (sessionId: SessionId) => Promise<void>;
   recordWorkspaceActivity: (workspaceId: string | undefined) => void;
   publishSessionMeta: (roomId: string, meta: SessionMeta) => void;
   readSessionMeta: (sessionId: SessionId) => SessionMeta | undefined;
+  /**
+   * Focus `orderKey` for a brand-new top-level Session so it lands at the top
+   * of 进行中. Not consulted for Sessions opened by another conversation or
+   * child Tabs: they render nested under their opener and must never reorder it.
+   */
+  planNewSessionOrderKey?: () => string | undefined;
   recordChat: (
     meta: SessionMeta | undefined,
     sessionId: SessionId,
@@ -82,11 +93,12 @@ function buildSessionCreateResult(
   if (payload.project) {
     sessionMeta.project = payload.project;
   }
-  if (
-    payload.isWorktree === true ||
-    payload.project?.kind === 'github' ||
-    payload.project?.useWorktree === true
-  ) {
+  // The creation snapshot of a multi-repository Session. After this write the
+  // owning daemon is its only writer.
+  if (payload.projectRun) {
+    sessionMeta.projectRun = payload.projectRun;
+  }
+  if (isWorktreeSessionMeta(payload)) {
     sessionMeta.isWorktree = true;
   }
   const baseBranch =
@@ -119,6 +131,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     recordWorkspaceActivity,
     publishSessionMeta,
     readSessionMeta,
+    planNewSessionOrderKey,
     recordChat,
     onRpcDelivered,
   } = ports;
@@ -131,17 +144,38 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
             | MachineMeta
             | undefined)
         : undefined;
-    const backend = resolveNewSessionHistoryBackend(machine, {
-      requested: payload.historyBackend,
-      preferred: defaultHistoryBackend,
-    });
-    return buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);
+    const backend =
+      runtime!.contentMode === 'e2ee' &&
+      wanted === 'roost' &&
+      !machineSupportsE2eeRoostStreams(machine)
+        ? (() => {
+            if (payload.historyBackend === 'roost') requireEncryptedRoostStreamsOwner(machine);
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(machine, {
+            requested: payload.historyBackend,
+            preferred: defaultHistoryBackend,
+          });
+    const result = buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);
+    // A new top-level conversation lands at the top of Status Focus. Sessions
+    // opened by another conversation and child Tabs render nested under their
+    // opener, so they keep no key and never reorder the root row.
+    if (!payload.parentSessionId && !payload.openedBySessionId && !payload.openedByRootSessionId) {
+      const orderKey = payload.orderKey ?? planNewSessionOrderKey?.();
+      if (orderKey) result.sessionMeta.orderKey = orderKey;
+      if (payload.isPinned === true) {
+        result.sessionMeta.isPinned = true;
+        if (payload.pinSectionId) result.sessionMeta.pinSectionId = payload.pinSectionId;
+      }
+    }
+    return result;
   };
 
   const createSession = async (payload: SessionToCreate): Promise<CreateSessionResult> => {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
+    if (payload.parentSessionId) await ports.assertSessionEditable?.(payload.parentSessionId);
     const { sessionId, sessionMeta } = await prepareCreate(payload);
     const sessionRoomId = getSessionRoomId(sessionId);
     // The local Flock index is the session-count source of truth. Incomplete
@@ -168,12 +202,13 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
 
   const startSession = async (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ): Promise<StartSessionResult> => {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
+    if (payload.parentSessionId) await ports.assertSessionEditable?.(payload.parentSessionId);
     const { sessionId, sessionMeta } = await prepareCreate(payload);
     // The accept unit includes the first user message, so the meta it
     // publishes already carries that activity. Written here, not by a
@@ -182,7 +217,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // archived).
     sessionMeta.lastMessageAt = getServerNow();
     const sessionRoomId = getSessionRoomId(sessionId);
-    const historyEntry = { ...history, id: uuidv4() } as SessionHistory;
+    const historyEntry = { ...history, id: history.id ?? uuidv4() } as SessionHistory;
     const inputConfig = normalizeSessionTurnInputConfig(historyEntry.inputConfig);
     const userId = historyEntry.userId?.trim();
     const timestamp = historyEntry.timestamp?.trim();
@@ -223,6 +258,8 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
+
+    await ports.assertSessionEditable?.(sessionId);
 
     // Sending any user message (new chat, reply, child-session/filter reply)
     // counts as an explicit active user action.
@@ -287,17 +324,25 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   const requestSessionDispatch = async (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
-    // A held send is written and dispatched by the pending queue.
+    // A held send is written and dispatched by the pending queue. Check this
+    // before the management guard: a new conversation held for attachment
+    // preparation has no session metadata yet, so the guard would refuse it.
     if (
       runtime.pendingSends?.has(userTurnId) ||
       runtime.pendingSends?.ownsDelivery?.(userTurnId, 'dispatch')
     )
       return;
+    await ports.assertSessionEditable?.(sessionId);
     await dispatchUserTurn(runtime, sessionId, userTurnId, {
       ...options,
       onAccepted: () => onRpcDelivered(sessionId, userTurnId),
@@ -319,6 +364,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       runtime.pendingSends?.ownsDelivery?.(userTurnId, 'guide')
     )
       return false;
+    await ports.assertSessionEditable?.(sessionId);
     return steerUserTurn(runtime, sessionId, expectedTurnId, userTurnId, {
       machineId: options?.machineId,
       onApplied: () => onRpcDelivered(sessionId, userTurnId),

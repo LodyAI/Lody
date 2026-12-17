@@ -1,4 +1,5 @@
-import { createFileRoute, Navigate, Outlet, useMatchRoute } from '@tanstack/react-router';
+import { createFileRoute, Outlet, useMatchRoute } from '@tanstack/react-router';
+import { useEffect } from 'react';
 
 export const Route = createFileRoute('/$workspaceName/_auth/sessions')({
   component: SessionsRoute,
@@ -6,18 +7,15 @@ export const Route = createFileRoute('/$workspaceName/_auth/sessions')({
 
 export function SessionsRoute() {
   const matchRoute = useMatchRoute();
+  const navigate = Route.useNavigate();
   const { workspaceName } = Route.useParams();
+  const isIndex = !!matchRoute({ to: '/$workspaceName/sessions', params: { workspaceName } });
 
-  // Check if we're on the exact /machines route
-  const isExactRoute = matchRoute({
-    to: '/$workspaceName/sessions',
-    params: { workspaceName },
-  });
+  // Pending router updates re-render this route while chat loads. Redirect
+  // once per index visit, without re-submitting the pending navigation.
+  useEffect(() => {
+    if (isIndex) void navigate({ to: '/$workspaceName/chat', params: { workspaceName }, replace: true });
+  }, [isIndex, navigate, workspaceName]);
 
-  // If we're not on the exact route (i.e., on a child route like /machines/$machineId), render the Outlet
-  if (!isExactRoute) {
-    return <Outlet />;
-  }
-
-  return <Navigate to="/$workspaceName/chat" params={{ workspaceName }} replace />;
+  return isIndex ? null : <Outlet />;
 }

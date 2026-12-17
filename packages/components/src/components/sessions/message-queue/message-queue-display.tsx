@@ -1,5 +1,14 @@
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   closestCenter,
   DndContext,
@@ -16,12 +25,11 @@ import {
 } from '@dnd-kit/sortable';
 import { useTranslation } from 'react-i18next';
 import type { MessageQueueItem, SessionId } from '@lody/shared';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { Collapsible } from '@lody/ui/collapsible';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
   NO_SCROLL_EDGE_OVERFLOW,
@@ -30,83 +38,234 @@ import {
   scrollEdgeOverflowEquals,
 } from '@/lib/scroll-edge-fade';
 import { MessageQueueRow } from './message-queue-row';
+import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-row';
 import { PendingQueueRow } from './pending-queue-row';
-import { useMessageQueueEditing } from './use-message-queue-editing';
-import { usePendingQueueActions, usePendingQueueRecords } from './use-pending-queue-records';
+import type { QueuedRunConfigSummary } from './queued-message-details';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { isNativeAppShell } from '@/lib/native-platform';
+import { queueSurface } from './surface';
+import {
+  usePendingQueueActions,
+  usePendingQueueEdits,
+  usePendingQueueRecords,
+} from './use-pending-queue-records';
 
 export type MessageQueueDisplayProps = {
   sessionId: SessionId;
   items: MessageQueueItem[];
   onRemove: (cid: string) => void | Promise<void>;
   onReorder: (activeCid: string, overCid: string) => void | Promise<void>;
+  /** Start a composer edit of this row. */
   onEditStart: (item: MessageQueueItem) => void | Promise<void>;
-  onEditCancel: (item: MessageQueueItem) => void | Promise<void>;
-  onEditSave: (item: MessageQueueItem, task: string) => void | Promise<void>;
+  /** The row this device is editing in the composer, if any. */
+  editingCid?: string | null;
+  /** The held row's "Editing" label returns focus to the composer. */
+  onFocusEdit?: (item: MessageQueueItem) => void;
+  /** A held edit was discarded before it saved; release the row. */
+  onPendingEditDiscarded?: (item: MessageQueueItem) => void | Promise<void>;
+  /** Return a failed held queued-message edit back to the composer. */
+  onEditPendingEdit?: (
+    item: MessageQueueItem,
+    pendingEdit: PendingSessionSend
+  ) => void | Promise<void>;
+  /** Return a failed queue-bound pending send back to the composer. */
+  onEditPendingSend?: (record: PendingSessionSend) => void | Promise<boolean | void>;
   onSteer: (item: MessageQueueItem) => void | Promise<void>;
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;
+  sendWhileIdle?: boolean;
+  renderItemFooter?: (item: MessageQueueItem) => ReactNode;
+  /** A sender face per row; omitted when the queue has a single sender. */
+  renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
+  /** How each row's frozen run configuration reads, for its details and tag. */
+  describeRunConfig?: (item: MessageQueueItem) => QueuedRunConfigSummary | undefined;
+  /** Dedicated reservations, kept out of the executable mq list. */
+  scheduledItems?: readonly ScheduledQueueItem[];
+  onOpenScheduled?: (item: ScheduledQueueItem) => void;
+  onEditScheduledTime?: (item: ScheduledQueueItem) => void;
+  onCancelScheduled?: (item: ScheduledQueueItem) => void;
+  footerPosition?: 'below' | 'start' | 'end' | 'inline';
+  roomy?: boolean | 'airy';
+  title?: string;
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 };
 
 const FADE_PX = 20;
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+/** The list scrolls inside this. The mask must not live on the scroller. */
+const LIST_MAX_HEIGHT = 'min(25vh, 240px)';
+/** Below this sheet width, row actions fold into one More button. */
+const INLINE_ACTIONS_MIN_WIDTH = 520;
+const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
+const COARSE = '@media (pointer: coarse)';
+
+function readCoarsePointer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+/**
+ * Native Capacitor shells (iOS/Android) and coarse-pointer touch devices keep
+ * touch queue interactions (40 × 36 More menu, no drag handle) even in wide
+ * landscape viewports where `useIsMobile()` or `(max-width: 600px)` is false.
+ */
+function useIsTouchQueue(): boolean {
+  const [coarsePointer, setCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mql = window.matchMedia('(pointer: coarse)');
+    const update = () => setCoarsePointer(mql.matches);
+    mql.addEventListener?.('change', update);
+    update();
+    return () => {
+      mql.removeEventListener?.('change', update);
+    };
+  }, []);
+
+  return isNativeAppShell() || coarsePointer;
+}
+
+/** Move focus onto the disclosure without leaving the iOS focus ring up. */
+function focusQueueDisclosure(element: HTMLElement) {
+  // `focusVisible` is not in this project's DOM lib yet. Passing it keeps
+  // browsers that understand it from painting the ring after a tap.
+  element.focus({ preventScroll: true, focusVisible: false } as FocusOptions);
+}
+
 const styles = stylex.create({
+  sheet: {
+    overflow: 'hidden',
+    borderTopLeftRadius: 'var(--radius-lg)',
+    borderTopRightRadius: 'var(--radius-lg)',
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
+    borderWidth: '0.5px',
+    borderStyle: 'solid',
+    borderBottomWidth: 0,
+    borderColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
+      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--input-border) / 1) 45%, transparent)',
+    },
+    backgroundColor: {
+      default: 'hsl(var(--composer))',
+      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--input) / 1) 70%, transparent)',
+    },
+  },
+  joinedSheet: { paddingBottom: space[4], marginBottom: `calc(-1 * ${space[4]})` },
+  // The header's chevron sits in the rows' 16 px gutter, so the disclosure,
+  // the indices and the Scheduled label share one left edge.
+  // A tap focuses the header so folding does not blur-save a row draft. On
+  // iOS that focus keeps the inset ring, which reads as a blue box around the
+  // sheet. Coarse pointers skip it; a keyboard still gets it.
   header: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[1.5],
+    gap: space[2],
     width: '100%',
-    minHeight: { default: 24, '@media (pointer: coarse), (max-width: 600px)': 44 },
-    paddingBlock: space[1],
-    paddingInline: space[2],
-    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    minHeight: { default: 30, [TOUCH]: 32 },
+    paddingInline: `calc(${space[1]} + ${space[1.5]})`,
+    backgroundColor: 'transparent',
     color: colors.secondaryLabel,
-    fontSize: text.captionSize,
+    fontSize: text.footnoteSize,
     textAlign: 'start',
     cursor: 'pointer',
-    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': {
+        default: `inset 0 0 0 2px ${colors.accent}`,
+        [COARSE]: 'none',
+      },
+    },
   },
-  title: { fontWeight: 500 },
-  count: { marginInlineStart: space[1.5] },
+  touchHeader: { minHeight: 32 },
+  chevron: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 16, // the rows' gutter
+    transitionProperty: 'transform',
+    transitionDuration: duration.regular,
+    transitionTimingFunction: ease.standard,
+    transform: 'rotate(-90deg)',
+  },
+  chevronOpen: { transform: 'none' },
+  title: { fontWeight: 500, color: colors.label, opacity: 0.86 },
+  count: { color: colors.secondaryLabel, fontVariantNumeric: 'tabular-nums' },
   status: {
     display: 'flex',
     flexWrap: 'wrap',
     gap: space[2],
-    paddingInline: space[2],
-    paddingBottom: space[1],
-    fontSize: text.captionSize,
+    marginInlineStart: 'auto',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
   failed: { color: colors.destructive },
+  scrollRegion: { overflowY: 'auto' },
 });
 
 export function MessageQueueDisplay({
   sessionId,
-  items,
+  items: sourceItems,
   onRemove,
   onReorder,
   onEditStart,
-  onEditCancel,
-  onEditSave,
+  editingCid = null,
+  onFocusEdit,
+  onPendingEditDiscarded,
+  onEditPendingEdit,
+  onEditPendingSend,
   onSteer,
   showSteerAction = false,
   nativeSteerAvailable = false,
+  sendWhileIdle = false,
+  renderItemFooter,
+  renderSenderAvatar,
+  describeRunConfig,
+  scheduledItems: dedicatedScheduledItems = [],
+  onOpenScheduled,
+  onEditScheduledTime,
+  onCancelScheduled,
+  footerPosition = 'below',
+  roomy = false,
+  title,
   className,
+  xstyle,
 }: MessageQueueDisplayProps) {
   const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(true);
   const [overflow, setOverflow] = useState(NO_SCROLL_EDGE_OVERFLOW);
+  const [compact, setCompact] = useState(false);
+  const touch = useIsTouchQueue();
 
-  const editing = useMessageQueueEditing(items, { onEditStart, onEditCancel, onEditSave });
+  const items = sourceItems;
+  const ordinaryItems = sourceItems;
+  const dedicatedScheduled = useMemo(
+    () => [...dedicatedScheduledItems].sort((a, b) => a.at - b.at),
+    [dedicatedScheduledItems]
+  );
   const pending = usePendingQueueRecords(sessionId, items);
+  const pendingEdits = usePendingQueueEdits(sessionId);
   const pendingActions = usePendingQueueActions();
-  const rowCount = items.length + pending.length;
+  const rowCount = items.length + pending.length + dedicatedScheduled.length;
   const failedCount = pending.filter((record) => Boolean(record.error)).length;
+  const onlyScheduled = items.length + pending.length === 0 && dedicatedScheduled.length > 0;
+  const scheduledFailedCount = dedicatedScheduled.filter((item) => item.state === 'failed').length;
   const preparingCount = pending.length - failedCount;
 
-  const itemIds = useMemo(() => items.map((item) => item.$cid), [items]);
-  const canReorder = items.length > 1;
+  const itemIds = useMemo(() => ordinaryItems.map((item) => item.$cid), [ordinaryItems]);
+  const canReorder = ordinaryItems.length > 1;
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -118,11 +277,12 @@ export function MessageQueueDisplay({
     if (!el) return;
     const next = readScrollEdgeOverflow(el);
     setOverflow((current) => (scrollEdgeOverflowEquals(current, next) ? current : next));
+    setCompact(el.clientWidth > 0 && el.clientWidth < INLINE_ACTIONS_MIN_WIDTH);
   }, []);
 
   useLayoutEffect(() => {
     updateOverflow();
-  }, [editing.editingCid, expanded, items, pending.length, updateOverflow]);
+  }, [dedicatedScheduled.length, editingCid, expanded, items, pending.length, updateOverflow]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -142,130 +302,218 @@ export function MessageQueueDisplay({
       if (!overId) return;
       const activeCid = String(event.active.id);
       const overCid = String(overId);
-      if (activeCid === overCid) return;
+      if (activeCid === overCid || !itemIds.includes(activeCid) || !itemIds.includes(overCid))
+        return;
       void onReorder(activeCid, overCid);
     },
-    [onReorder]
+    [onReorder, itemIds]
   );
 
   if (rowCount === 0) {
     return null;
   }
 
+  const editBlocked = editingCid !== null;
+  const renderRow = (item: MessageQueueItem, index: number) => {
+    const pendingEdit = pendingEdits.get(item.$cid);
+    const pendingProgress = pendingEdit ? deriveSessionSendProgress(pendingEdit) : null;
+    return (
+      <MessageQueueRow
+        key={item.$cid}
+        sessionId={sessionId}
+        item={item}
+        footer={renderItemFooter?.(item)}
+        footerPosition={touch ? 'inline' : footerPosition}
+        roomy={roomy}
+        compact={compact}
+        touch={touch}
+        onMoveToTop={index > 0 ? () => onReorder(item.$cid, items[0]!.$cid) : undefined}
+        index={index}
+        isFirst={index === 0}
+        showSteerAction={showSteerAction}
+        nativeSteerAvailable={nativeSteerAvailable}
+        sendWhileIdle={sendWhileIdle}
+        canReorder={canReorder}
+        isEditing={editingCid === item.$cid}
+        editBlocked={editBlocked}
+        pendingEdit={
+          pendingEdit && pendingProgress
+            ? {
+                progress: pendingProgress.totalBytes > 0 ? pendingProgress.progress : null,
+                error: pendingEdit.error,
+                busy: pendingActions.busyId === pendingEdit.id,
+                onRetry: () => void pendingActions.run(pendingEdit, 'retry'),
+                onEdit:
+                  onEditPendingEdit && !editBlocked
+                    ? () => {
+                        void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                          if (ok) return onEditPendingEdit(item, pendingEdit);
+                          return undefined;
+                        });
+                      }
+                    : undefined,
+                onCancel: () => {
+                  void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                    if (ok) return onPendingEditDiscarded?.(item);
+                    return undefined;
+                  });
+                },
+              }
+            : undefined
+        }
+        onStartEdit={(nextItem) => {
+          void onEditStart(nextItem);
+        }}
+        onFocusEdit={onFocusEdit}
+        onRemove={onRemove}
+        onSteer={onSteer}
+        senderAvatar={renderSenderAvatar?.(item)}
+        runConfig={describeRunConfig?.(item)}
+      />
+    );
+  };
+
   const fadeMask = buildScrollEdgeFadeMask(overflow, FADE_PX);
 
   // A sheet tucked onto the surface below it (the info bar, or the composer when
   // there is no bar): rounded top, square open bottom, and the composer's own
   // fill and hairline so the stack reads as one piece rather than a gray slab.
-  // Rows use divide-y so the list feels continuous rather than stacked cards.
   return (
     <Tooltip.Provider>
       <Collapsible.Root
         open={expanded}
         onOpenChange={setExpanded}
         className={cn(
-          'overflow-hidden rounded-t-lg rounded-b-none border-[0.5px] border-b-0',
-          'border-foreground/[0.10] bg-[hsl(var(--composer))] dark:border-input-border/45 dark:bg-input/70',
+          stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).className,
           className
         )}
+        style={stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).style}
       >
         <Collapsible.Trigger
-          {...stylex.props(styles.header)}
+          {...stylex.props(styles.header, touch && styles.touchHeader)}
           data-message-queue-toggle=""
           onPointerDown={(event) => {
-            if (event.button === 0) event.currentTarget.focus();
+            if (event.button === 0) focusQueueDisclosure(event.currentTarget);
           }}
-          onClick={(event) => event.currentTarget.focus()}
+          onClick={(event) => focusQueueDisclosure(event.currentTarget)}
         >
-          {expanded ? (
-            <ChevronDown size={12} aria-hidden="true" />
-          ) : (
-            <ChevronRight size={12} aria-hidden="true" />
-          )}
-          <span {...stylex.props(styles.title)}>
-            {t('sessions.messageQueue.upNext', 'Up next')}
-            <span {...stylex.props(styles.count)}>
-              {t('sessions.messageQueue.queuedCount', {
-                count: rowCount,
-                defaultValue: '{{count}} queued',
-              })}
-            </span>
+          <span {...stylex.props(styles.chevron, expanded && styles.chevronOpen)}>
+            <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
           </span>
+          <span {...stylex.props(styles.title)}>
+            {title ??
+              (onlyScheduled
+                ? t('sessions.messageQueue.scheduledTitle', 'Scheduled')
+                : t('sessions.messageQueue.upNext', 'Up next'))}
+          </span>
+          {!title && !onlyScheduled && (
+            <span {...stylex.props(styles.count)}>
+              {[
+                items.length + pending.length > 0
+                  ? t('sessions.messageQueue.queuedCount', {
+                      count: items.length + pending.length,
+                      defaultValue: '{{count}} queued',
+                    })
+                  : null,
+                dedicatedScheduled.length > 0
+                  ? t('sessions.messageQueue.scheduledCount', {
+                      count: dedicatedScheduled.length,
+                      defaultValue: '{{count}} scheduled',
+                    })
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          )}
+          {!expanded && (pending.length > 0 || scheduledFailedCount > 0) ? (
+            <span role="status" {...stylex.props(styles.status)}>
+              {failedCount > 0 ? (
+                <span {...stylex.props(styles.failed)}>
+                  {t('sessions.messageQueue.failedCount', { count: failedCount })}
+                </span>
+              ) : null}
+              {preparingCount > 0 ? (
+                <span>{t('sessions.messageQueue.preparingCount', { count: preparingCount })}</span>
+              ) : null}
+              {scheduledFailedCount > 0 ? (
+                <span {...stylex.props(styles.failed)}>
+                  {t('sessions.messageQueue.scheduledFailedCount', {
+                    count: scheduledFailedCount,
+                    defaultValue: '{{count}} scheduled not sent',
+                  })}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
         </Collapsible.Trigger>
-        {!expanded && pending.length > 0 ? (
-          <div role="status" {...stylex.props(styles.status)}>
-            {failedCount > 0 ? (
-              <span {...stylex.props(styles.failed)}>
-                {t('sessions.messageQueue.failedCount', { count: failedCount })}
-              </span>
-            ) : null}
-            {preparingCount > 0 ? (
-              <span>{t('sessions.messageQueue.preparingCount', { count: preparingCount })}</span>
-            ) : null}
-          </div>
-        ) : null}
 
         <Collapsible.Panel keepMounted>
+          {/* Mask the viewport, scroll the child. WKWebView paints an
+              `overflow: auto` element that also carries `mask-image` as a
+              solid black tile — the queued list, with one line peeking out. */}
           <div
-            ref={scrollRef}
-            className="overflow-y-auto border-t border-border/30"
             style={{
-              maxHeight: 'min(25vh, 240px)',
+              maxHeight: LIST_MAX_HEIGHT,
+              overflow: 'hidden',
               maskImage: fadeMask,
               WebkitMaskImage: fadeMask,
             }}
           >
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleDragEnd}
+            <div
+              ref={scrollRef}
+              data-message-queue-scroll-region=""
+              {...stylex.props(queueSurface.list, styles.scrollRegion)}
+              style={{ maxHeight: LIST_MAX_HEIGHT }}
             >
-              <SortableContext items={itemIds} strategy={verticalListSortingStrategy}>
-                {items.map((item, index) => {
-                  const isEditing = editing.editingCid === item.$cid;
-                  return (
-                    <MessageQueueRow
-                      key={item.$cid}
-                      sessionId={sessionId}
-                      item={item}
-                      index={index}
-                      isFirst={index === 0}
-                      showSteerAction={showSteerAction}
-                      nativeSteerAvailable={nativeSteerAvailable}
-                      canReorder={canReorder}
-                      isEditing={isEditing}
-                      editValue={isEditing ? editing.editValue : ''}
-                      isPending={editing.pendingCid === item.$cid}
-                      onEditValueChange={editing.setEditValue}
-                      onStartEdit={(nextItem) => {
-                        void editing.startEdit(nextItem);
-                      }}
-                      onCancelEdit={(nextItem) => {
-                        void editing.cancelEdit(nextItem);
-                      }}
-                      onSaveEdit={(nextItem) => {
-                        void editing.saveEdit(nextItem);
-                      }}
-                      onRemove={onRemove}
-                      onSteer={onSteer}
-                    />
-                  );
-                })}
-              </SortableContext>
-            </DndContext>
-            {/* Local rows stay outside the sortable list: they are not queue items
-              yet, and the real item is appended at exactly this position. */}
-            {pending.map((record, index) => (
-              <PendingQueueRow
-                key={record.id}
-                record={record}
-                index={items.length + index}
-                divided={items.length + index > 0}
-                busy={pendingActions.busyId === record.id}
-                onRetry={() => void pendingActions.run(record, 'retry')}
-                onCancel={() => void pendingActions.run(record, 'cancel')}
-              />
-            ))}
+              <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                onDragEnd={handleDragEnd}
+              >
+                <SortableContext items={itemIds} strategy={verticalListSortingStrategy}>
+                  {ordinaryItems.map(renderRow)}
+                </SortableContext>
+                {/* Local rows stay outside the sortable list: they are not queue items
+                yet, and the real item is appended at exactly this position. */}
+                {pending.map((record, index) => (
+                  <PendingQueueRow
+                    key={record.id}
+                    record={record}
+                    index={ordinaryItems.length + index}
+                    touch={touch}
+                    busy={pendingActions.busyId === record.id}
+                    onRetry={() => void pendingActions.run(record, 'retry')}
+                    onEdit={
+                      onEditPendingSend
+                        ? () =>
+                            void pendingActions.runAction(record.id, () =>
+                              onEditPendingSend(record)
+                            )
+                        : undefined
+                    }
+                    onCancel={() => void pendingActions.run(record, 'cancel')}
+                  />
+                ))}
+                {!onlyScheduled && dedicatedScheduled.length > 0 ? (
+                  <div {...stylex.props(queueSurface.sectionLabel)}>
+                    {t('sessions.messageQueue.scheduledTitle', 'Scheduled')}
+                  </div>
+                ) : null}
+                {dedicatedScheduled.map((item) => (
+                  <ScheduledQueueRow
+                    key={item.scheduleId}
+                    item={item}
+                    roomy={roomy}
+                    compact={compact}
+                    touch={touch}
+                    onOpen={onOpenScheduled}
+                    onEditTime={onEditScheduledTime}
+                    onCancel={onCancelScheduled}
+                  />
+                ))}
+              </DndContext>
+            </div>
           </div>
         </Collapsible.Panel>
       </Collapsible.Root>

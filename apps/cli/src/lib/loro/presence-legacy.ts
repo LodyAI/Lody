@@ -1,5 +1,7 @@
 import { Cause, Effect, Exit, Scope } from 'effect';
+import type { LoroStreamsWebSocketOptions } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   getServerNow,
   createLoroStreamsTokenProviderLegacy,
   type LoroStreamsTokenProvider,
@@ -22,6 +24,15 @@ import {
   type WorkspacePresence,
 } from './workspace-presence';
 
+/** Third-party WS callback bridge. Token producers remain owned by the provider Scope. */
+export const createPresenceWebSocketAuthLegacy = (
+  auth: PresenceRemoteOptions['auth']
+): NonNullable<LoroStreamsWebSocketOptions['auth']> =>
+  createLoroStreamsWebSocketAuth(
+    (context) => Effect.runPromise(auth(context)),
+    'presence_websocket_token_unavailable'
+  );
+
 /** Complete owning Cause, including every retained cleanup owner, crosses this door. */
 export class WorkspacePresenceLegacyFailure extends Error {
   constructor(readonly effectCause: Cause.Cause<unknown>) {
@@ -43,7 +54,10 @@ export const bindWorkspacePresenceApplicationLegacy = (
 /** @deprecated One execution facade for doc/bridge and current session/relay consumers.
  * Delete after those owners compose WorkspacePresenceOwners directly.
  */
-export const createCliPresenceRuntimeLegacy = async (workspaceId: WorkspaceId) => {
+export const createCliPresenceRuntimeLegacy = async (
+  workspaceId: WorkspaceId,
+  replicaOptions: { minimal?: boolean } = {}
+) => {
   const root = application;
   if (!root || root.isClosing()) throw new Error('Presence application owner unavailable');
   const run = async <A, E>(effect: Effect.Effect<A, E>, signal?: AbortSignal): Promise<A> => {
@@ -52,7 +66,7 @@ export const createCliPresenceRuntimeLegacy = async (workspaceId: WorkspaceId) =
     return exit.value;
   };
   const acquired = await root.runtime.runPromiseExit(
-    Effect.flatMap(WorkspacePresenceOwners, (owners) => owners.create(workspaceId))
+    Effect.flatMap(WorkspacePresenceOwners, (owners) => owners.create(workspaceId, replicaOptions))
   );
   if (Exit.isFailure(acquired)) throw new WorkspacePresenceLegacyFailure(acquired.cause);
   const owner: WorkspacePresence = acquired.value;
@@ -96,6 +110,7 @@ export const createCliPresenceRuntimeLegacy = async (workspaceId: WorkspaceId) =
       sessionId: SessionId;
       machineId: MachineId | undefined;
       status: SessionStatus | undefined;
+      lastOutputAt?: number;
     }) => owner.replica.setSessionPresence(args, getServerNow()),
     clearSessionPresence: (sessionId: SessionId) => owner.replica.clearSessionPresence(sessionId),
   };

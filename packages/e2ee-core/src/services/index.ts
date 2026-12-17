@@ -25,6 +25,7 @@
  */
 export {
   BackendError,
+  EngineKeyringSinkError,
   KeyProtectorError,
   LedgerLogError,
   LedgerViewSourceError,
@@ -33,6 +34,7 @@ export {
 export {
   CandidateProtector,
   EpochStagingStore,
+  LocalCryptoWork,
   KeyMailbox,
   KeyProtector,
   type KeyMailboxStatus,
@@ -40,6 +42,8 @@ export {
 export {
   EpochPublicationSource,
   LedgerFeedSource,
+  LedgerJoinSource,
+  LedgerFeedInvalidation,
   LedgerLog,
   LedgerPinStore,
   LedgerSync,
@@ -48,6 +52,7 @@ export {
   type SubmissionEntry,
   type SubmissionOutcome,
   type SubmissionResult,
+  type UpgradeHalt,
 } from './ledger';
 export {
   DeliveryOutbox,
@@ -68,15 +73,51 @@ export {
   type RepairTaskRow,
 } from './stores';
 export { DeviceIdentity, WorkspaceScope } from './workspace';
+export { EngineKeyringSink, type EngineKeyringDevice } from './engine-keyring';
 export { RecoveryVaultLocalStore, RecoveryVaultStore } from './recovery';
+export {
+  ClientCustodyError,
+  ClientKeyCustody,
+  ClientInstallationStore,
+  CLIENT_IDENTITY_PURPOSES,
+  CLIENT_KEY_PURPOSES,
+  type ClientCustodyBinding,
+  type ClientCustodyScope,
+  type ClientCustodyStatus,
+  type ClientKeyPurpose,
+  type ClientWrappedKey,
+  type ClientInstallation,
+} from './client-custody';
 
 // Value types that appear in port signatures.
-export type { DeviceSigner } from '../internal/foundation/signing';
-export { nativeDeviceSigner } from '../internal/foundation/signing';
 export type { GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
-export type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
+export type { LedgerTip, LedgerView } from '../internal/ledger';
 export { LedgerFeedError, type LedgerReadPage } from '../internal/ledger/feed-page';
 export type { MailboxSlot } from '../internal/keys/reports';
 export type { EpochStagedGroup, EpochStagedGroupKey } from '../internal/keys/staging';
 export type { LedgerFeedState } from '../internal/ledger/feed-page';
 export type { VaultCiphertext } from '../internal/recovery/crypto';
+
+export {
+  ClientPairingOriginalStore,
+  type ClientPairingKey,
+  type ClientPairingOriginal,
+  type ClientPairingPurpose,
+} from './client-pairing';
+
+export { ClientCustodyWriter } from './client-custody';
+
+export {
+  SnapshotPublicationJournal,
+  SnapshotPublicationError,
+  snapshotPublicationDigest,
+  type SnapshotPublicationRow,
+  type SnapshotPublicationIdentity,
+  type SnapshotPublicationOriginal,
+} from './snapshot-publication';
+
+export { ClientIdentityOriginals } from './client-custody';
+
+export { ClientRpcOriginalStore, type ClientRpcOriginal } from './client-rpc';
+
+export { ClientApprovalEvidenceStore } from './client-approval-evidence';

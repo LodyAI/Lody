@@ -12,7 +12,9 @@ import {
   type StackedAreaBucket,
   type StackedAreaSeriesMarkerRender,
 } from './usage-stacked-area-chart';
+import { noCostEstimate, UsageCostLabel } from './usage-cost-label';
 import { UsageCalendarSkeleton } from './usage-calendar-skeleton';
+import { themeShadow } from '../../style/theme-scale.stylex';
 import type {
   SettingsUsageCalendarData,
   SettingsUsageDayData,
@@ -26,7 +28,7 @@ export type StatsSettingsViewProps = {
   onRangeChange: (range: SettingsUsageRange) => void;
   /** True once the timeline for the active range has loaded. */
   ready: boolean;
-  totals: { tokens: number; costUSD: number } | null;
+  totals: SettingsUsageTimelineData['totals'] | null;
   byModelBuckets: StackedAreaBucket[];
   byMemberBuckets: StackedAreaBucket[];
   usageCalendar?: SettingsUsageCalendarData;
@@ -122,7 +124,7 @@ const styles = stylex.create({
   rangeTabSelected: {
     backgroundColor: 'hsl(var(--background))',
     color: 'hsl(var(--foreground))',
-    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
+    boxShadow: themeShadow.xs,
   },
   statGrid: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' },
   statTile: {
@@ -155,7 +157,7 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
-  statFooter: { marginTop: '8px' },
+  statFooter: { marginTop: '8px', pointerEvents: 'none' },
   watermarkTokens: {
     position: 'absolute',
     right: '-32px',
@@ -260,7 +262,7 @@ function StatTile({
   children,
   footer,
 }: {
-  label: string;
+  label: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
 }) {
@@ -338,7 +340,7 @@ export function StatsSettingsView({
     [locale]
   );
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(styles.page)} data-text-selectable>
       {/* Page header — no redundant "Usage" title (the settings tab already
          says Usage). Workspace name + the time-window selector. */}
       <div {...stylex.props(styles.header)}>
@@ -397,12 +399,12 @@ export function StatsSettingsView({
           />
         </StatTile>
         <StatTile
-          label={t('workspace.usage.cost')}
+          label={<UsageCostLabel totals={totals} />}
           footer={<DollarSign {...stylex.props(styles.watermarkCost)} />}
         >
           <CountUpValue
             value={totals?.costUSD ?? 0}
-            ready={ready}
+            ready={ready && !noCostEstimate(totals)}
             locale={locale}
             format={{
               style: 'currency',

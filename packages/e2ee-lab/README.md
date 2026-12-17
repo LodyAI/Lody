@@ -81,7 +81,7 @@ it does not release resources merely because five seconds passed.
 | `./content-session`, `src/platform/flock-session.ts`                     | Loro/Flock adapters sharing one document lifecycle and atomic native-state/cursor storage                                                         |
 | `./host`, `./http-identity`                                              | Synthetic challenge/bearer HTTP, signed genesis discovery, joins, mailbox and bounded control/content transport                                   |
 | `./driver`, `./actions`, `./scenarios`                                   | Native Effect permits, finite actions, real process crashes and measured evidence                                                                 |
-| `./snapshot-cache`, `./reference-model`, `./replay`                      | Reverified ledger snapshot bytes, independent predictions and inert-material comparison                                                           |
+| `./reference-model`, `./replay`                                          | Independent predictions and inert-material comparison                                                                                             |
 
 The receiver owns one protected installed-key store. The distributor and full
 session borrow its `installedEpochKeys`; they do not reopen duplicate owners.
@@ -147,7 +147,10 @@ SQLite stores share the current-format connection helper. Opening validates the
 file identity and bindings; local hostile-process mutation audits are outside the
 threat model. Signed history is still verified on reopen and transaction/target-row
 readback semantics remain in place.
-Explicit recovery rebuilds the native owner and uses the released SDK's available
+Rejected native snapshots first replay verified retained history; if that prefix is
+trimmed, repair-enabled sessions retry the next authentic snapshot. The validated
+410 recovery cause stays retryable, including when a prior provider check failed.
+Explicit recovery rebuilds the native owner and uses the patched SDK's available
 history or authenticated content snapshot plus suffix. An ordinary read from the
 beginning can return HTTP 410 after native snapshot retention while bootstrap still
 succeeds; this does not restore the pruned prefix. Insufficient recovery material
@@ -171,10 +174,8 @@ genuine read result rather than replaying the same history twice.
 
 ## Remaining boundaries
 
-- After [loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) is released,
-  upgrade the SQLite dependency and delete `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`.
 - Production checkpoint qualification acquisition; the current synthetic host now persists verified originals/checkpoints and resumes creation or lost-ACK gaps.
-- Production qualification and retention policy for content snapshots; the current content-v0 field authenticates the exact continuation position.
+- Production qualification and retention policy for content snapshots; the current content-v1 field authenticates the exact continuation position.
 - Recovery vault and production/native candidate protection.
 - Full adversarial/live collaboration exploration. Original-input replay/shrink, captured reads and measured backend/insider probes have explicit coverage; freshly resealed ciphertext equality is not promised.
 - Comparison-note authority, strict freshness B, native key custody and product wiring.
@@ -204,21 +205,37 @@ an independent expected endpoint. Read startup avoids the old control prefix;
 P09 writes still require full-history verification. Production trust acquisition,
 production snapshot qualification acquisition and snapshot-only P09 writes remain incomplete.
 
+## Checkpoint snapshots and joins
+
+The control gateway builds `buildSnapshotArchive(view)` for each tag 13 checkpoint and
+stores its manifest and chunks in its own `snapshotPath` SQLite, keyed by
+`(genesis, stateDigest)`, before the CAS; a failed build or store refuses the append.
+The host serves the cloud-api snapshot routes with the Lab bearer credential (the Lab
+has no separate account session) and `workspaceId` = genesis hex. A route serves a row
+only when the committed checkpoint carries its digest; recovery devices are refused,
+and a revoked bound device reads only checkpoints strictly before its invalidating record.
+The Lab has no position-paged `history`; `labJoinSource` adapts its Durable Streams
+control read and the snapshot routes to `LedgerJoinSource`, deriving each `nextOffset`
+from Riverrun byte offsets that the feed then verifies. `makeLabLedgerClient({ join })`
+opens a `LedgerFeed` from a `joinFromAnchor` checkpoint origin.
+
 ## Current content snapshots and atomic removal consumers
 
 Document configuration explicitly enables `snapshotUpload: true` before
 `uploadSnapshot(id)`. The Lab uses the released SDK's internal-marked
 `uploadSnapshotForTesting`, not a public production upload API. Provider header4 is
-exactly `[4]`. Content v0 carries a u16be byte length and raw ASCII continuation
-offset immediately after its signing public key; the entire field enters the
+exactly `[4]`. Content v1 carries a u16be byte length and raw ASCII continuation
+offset immediately after its 32-byte `signerDeviceId`; the entire field enters the device P-384
 signature and AEAD. All four document purposes share the same leaf key and retain
-docEpoch=0. Update content-frame overhead stays 143 bytes; snapshots add 2 bytes plus
+docEpoch=0. Update content-frame overhead is 175 bytes (96-byte P-384 signature); snapshots add 2 bytes plus
 the offset byte count. The gateway checks an actual record boundary no later than the native
 head, without interpreting opaque caller offsets. Readers compare the exact
 continuation after decryption; native document state and cursor commit together.
 The [three-role plan](test/plan-snapshot.test.ts) bootstraps Loro/Flock snapshot plus
-tail, rejects a moved response offset without durable advancement, and recovers
-through a fresh actual bootstrap. It preserves native retention and ordinary HTTP 410.
+tail, rejects a moved response offset, observes the real trimmed-history 410, and
+automatically retries an authentic native bootstrap before reopening its durable
+result. The SQL failure case still proves that neither half of the durable pair
+advances when replay persistence is refused. It preserves native retention and ordinary HTTP 410.
 
 `removeMemberAndRotate(member)` shares the existing candidate publisher/P09 and
 writes one removal+epoch record. A real admitted R now exercises personal-device
@@ -329,4 +346,30 @@ cannot delete its group even when providing a genuine occupied tuple.
 
 Every action records an independent pre-action prediction and measured comparison. Transport/storage failures are not permission-refusal proofs; missing observations remain unavailable. `explore <directory> <goal-and-actors.json>` is optional and manual, using `OPENAI_API_KEY` and `E2EE_LAB_MODEL`. It sends only the explicit synthetic goal, actor configuration and action schema, and never runs in CI. Model expectations are discarded; actual property violations count only after fresh deterministic replay. Tests use recorded replies and no model network. See [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs).
 
-Snapshot admission uses the backend `record-boundary` HTTP extension rather than internal tables. The exact SQLite 0.3.0 dependency patch carries the matching upstream change; this is not claimed as an unmodified published capability.
+Snapshot admission uses the native Riverrun 0.5.0 backward read with a one-byte limit.
+The last frame establishes alignment at the requested offset. At the retention floor,
+the native snapshot's stored position supplies the evidence. Exact accepted originals
+retain their receipts after fresh authentication, including after retention advances.
+
+## Synthetic exit canary
+
+Run `node packages/e2ee-lab/bin/e2ee-canary.mjs /absolute/manifest.json` from the
+repository root. The manifest contains `canaries` with `message`, `title`,
+`fileName`, `mcpEnvironment`, and `machineConfig` markers (each an ASCII
+`CANARY-` prefix plus at least 24 random characters), and `sources`, an array of
+`{kind: "streams" | "http", id, path}`. Paths are absolute files containing
+server-side Streams storage bytes or captured HTTP request bodies. Include the
+WAL when observing an active SQLite server. Never point this at client caches:
+local plaintext storage is explicitly allowed. Inputs are synthetic only, with
+an aggregate 256 MiB observation limit.
+
+The command checks UTF-8, hexadecimal and base64 representations, reports only
+field/source/offset, and exits 0 for no findings, 2 for a leak or missing exit,
+and 64 for invalid input. Empty observations cannot pass. This is a bounded
+canary check, not a proof against compression, arbitrary encodings, or an
+unobserved route. `test/canary.test.ts` runs real protected Loro/Flock peers over
+local HTTP, captures request bodies, scans native entries and file-backed snapshots, and proves
+that an injected plaintext regression fails. Full product acceptance still needs
+all Convex/Worker/Streams requests captured while using the actual application.
+
+The control gateway reserves per-membership self-service quota (rolling 10/hour, 30/day) in a separate SQLite file at `quotaPath`. Unknown CAS outcomes retain reservations; exact-original retries are charged once and management records are exempt. HTTP limits return 429, `self-service-rate-limited` and `retryAt`. This does not establish private Cloud deployment.

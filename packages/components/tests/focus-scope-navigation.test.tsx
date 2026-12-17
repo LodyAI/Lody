@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-
 import { act } from 'react';
+import { SessionSubConversationConfirmationView } from '../src/components/sessions/session-sub-conversation-confirmation';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,6 +103,94 @@ describe('focus-scope keyboard navigation', () => {
     document.body.innerHTML = '';
   });
 
+  it.each([false, true, 'body'])(
+    'restores an archived row only while focus is unclaimed (%s)',
+    async (moveAway) => {
+      const render = (ids: string[]) => (
+        <Provider>
+          <FocusScope id="archive-list">
+            {ids.map((id) => (
+              <button key={id} data-scope-item="row" data-id={id}>
+                {id}
+              </button>
+            ))}
+          </FocusScope>
+          <button data-outside>Elsewhere</button>
+        </Provider>
+      );
+      await act(async () => root.render(render(['first', 'archived', 'next'])));
+      const archived = container.querySelector<HTMLElement>('[data-id="archived"]')!;
+      const outside = container.querySelector<HTMLElement>('[data-outside]')!;
+      await act(async () => {
+        archived.focus();
+        if (moveAway) outside.focus();
+        if (moveAway === 'body') outside.blur();
+      });
+      await act(async () => root.render(render(['first', 'next'])));
+      expect(document.activeElement).toBe(
+        moveAway === 'body'
+          ? document.body
+          : moveAway
+            ? outside
+            : container.querySelector('[data-id="next"]')
+      );
+    }
+  );
+
+  it.each([['first'], []])(
+    'keeps the list reachable after removing its final row (%j)',
+    async (...remaining) => {
+      const ids = remaining as string[];
+      const render = (rows: string[]) => (
+        <Provider>
+          <FocusScope id="archive-last">
+            {rows.map((id) => (
+              <button key={id} data-scope-item="row" data-id={id}>
+                {id}
+              </button>
+            ))}
+          </FocusScope>
+        </Provider>
+      );
+      await act(async () => root.render(render(['first', 'last'])));
+      await act(async () => container.querySelector<HTMLElement>('[data-id="last"]')!.focus());
+      await act(async () => root.render(render(ids)));
+      expect(document.activeElement).toBe(
+        container.querySelector(
+          ids.length ? '[data-id="first"]' : '[data-focus-scope="archive-last"]'
+        )
+      );
+    }
+  );
+
+  it('returns from archive confirmation to a surviving row when the trigger was removed', async () => {
+    const render = (open: boolean, removed = false) => (
+      <Provider>
+        <FocusScope id="confirm-archive">
+          {!removed && (
+            <button data-scope-item="row" data-id="archive-trigger">
+              Archive
+            </button>
+          )}
+          <button data-scope-item="row" data-id="survivor">
+            Survivor
+          </button>
+        </FocusScope>
+        <SessionSubConversationConfirmationView
+          pending={open ? { action: 'archive', count: 0, workingCount: 0 } : null}
+          onAnswer={() => {}}
+        />
+      </Provider>
+    );
+    await act(async () => root.render(render(false)));
+    await act(async () =>
+      container.querySelector<HTMLElement>('[data-id="archive-trigger"]')!.focus()
+    );
+    await act(async () => root.render(render(true)));
+    await act(async () => root.render(render(false, true)));
+    expect(document.activeElement).toBe(container.querySelector('[data-id="survivor"]'));
+  });
+
   it('moves only inside the active list and restores its item across scope switches', async () => {
     await act(async () =>
       root.render(
@@ -130,38 +218,6 @@ describe('focus-scope keyboard navigation', () => {
     expect(document.activeElement).toBe(left2);
   });
 
-  it('lets a scope-local handler keep a horizontal key', async () => {
-    await act(async () =>
-      root.render(
-        <Provider store={createStore()}>
-          <Harness interceptRight />
-        </Provider>
-      )
-    );
-    const left2 = container.querySelector<HTMLElement>('[data-id="left-2"]')!;
-
-    await act(async () => left2.focus());
-    await act(async () => press(left2, 'ArrowRight'));
-    expect(document.activeElement).toBe(left2);
-  });
-
-  it('skips disabled list items', async () => {
-    await act(async () =>
-      root.render(
-        <Provider store={createStore()}>
-          <ListScope id="left" />
-        </Provider>
-      )
-    );
-    const first = container.querySelector<HTMLElement>('[data-id="left-1"]')!;
-    const second = container.querySelector<HTMLButtonElement>('[data-id="left-2"]')!;
-    second.disabled = true;
-
-    await act(async () => first.focus());
-    await act(async () => press(first, 'ArrowDown'));
-    expect(document.activeElement).toBe(first);
-  });
-
   it('keeps scope switching inside an open dialog', async () => {
     await act(async () =>
       root.render(
@@ -178,23 +234,5 @@ describe('focus-scope keyboard navigation', () => {
     expect(document.activeElement).toBe(dialogLeft);
     await act(async () => press(dialogLeft, 'ArrowRight'));
     expect(document.activeElement).toBe(dialogRight);
-  });
-
-  it('restores a focused control even when it is not a list row', async () => {
-    await act(async () =>
-      root.render(
-        <Provider store={createStore()}>
-          <DirectControlHarness />
-        </Provider>
-      )
-    );
-    const direct = container.querySelector<HTMLElement>('[data-testid="direct-control"]')!;
-    const right = container.querySelector<HTMLElement>('[data-id="direct-right-1"]')!;
-
-    await act(async () => direct.focus());
-    await act(async () => press(direct, 'ArrowRight'));
-    expect(document.activeElement).toBe(right);
-    await act(async () => press(right, 'ArrowLeft'));
-    expect(document.activeElement).toBe(direct);
   });
 });

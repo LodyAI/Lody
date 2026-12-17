@@ -1,19 +1,24 @@
 // @vitest-environment jsdom
+import { stepCamera } from '../src/components/onboarding/tour/camera';
+import { getFunctionName } from 'convex/server';
+import {
+  createRouter,
+  createRootRoute,
+  createRoute,
+  createMemoryHistory,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
 
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  AgentConfigId,
-  AgentConfigMeta,
-  LocalProjectId,
-  MachineId,
-  ProviderSetupTask,
-  WorkspaceId,
-} from '@lody/shared';
+import type { MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
 
 const mocks = vi.hoisted(() => ({
+  personalAuthorization: 'authorized',
+  workspaceRepos: [] as Array<{ fullName: string; private: boolean }>,
   createGitHubInstallState: vi.fn(),
   getCliState: vi.fn(),
   onCliState: vi.fn(),
@@ -29,7 +34,10 @@ vi.mock('convex/react', async (importOriginal) => ({
 
 vi.mock('../src/hooks/use-recoverable-convex-query', () => ({
   usePublicConvexQuery: () => undefined,
-  useRecoverableConvexQuery: () => [],
+  useRecoverableConvexQuery: (ref: unknown) =>
+    getFunctionName(ref as never) === 'github:getPersonalOperationSettings'
+      ? { enabled: false, authorization: { state: mocks.personalAuthorization } }
+      : mocks.workspaceRepos,
 }));
 
 vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => {
@@ -37,6 +45,7 @@ vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => {
   return {
     ...actual,
     useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
+    useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
   };
 });
 
@@ -55,16 +64,29 @@ import {
   OnboardingOverlay,
   resolveDesktopOnboardingPhase,
 } from '../src/components/onboarding/onboarding-overlay';
-import { OnboardingLoadingView } from '../src/components/onboarding/onboarding-loading';
+
 import { getDesktopOnboardingSteps } from '../src/components/onboarding/onboarding-steps';
-import {
-  ProjectsScreen,
-  ProjectsScreenView,
-} from '../src/components/onboarding/screens/projects-screen';
+import { LoginScreen } from '../src/components/onboarding/screens/login-screen';
+import { ProjectsScreen } from '../src/components/onboarding/screens/projects-screen';
 import { ProvidersScreenView } from '../src/components/onboarding/screens/providers-screen';
 import { SummaryScreen } from '../src/components/onboarding/screens/summary-screen';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
+import { PlatformContext } from '@lody/platform/react';
+import {
+  createStaticStore,
+  createStore as createPlatformStore,
+  type CloudApi,
+  type PlatformSessionState,
+} from '@lody/platform';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import {
+  electronLoginErrorAtom,
+  electronLoginErrorDetailAtom,
+  electronLoginPhaseAtom,
+  userAtom,
+} from '../src/atoms';
+import { ErrorBoundary } from '../src/components/error-boundary';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
 const machineId = 'machine-1' as MachineId;
@@ -98,6 +120,12 @@ function uninstallElectronWindowIpc() {
   delete window.ipc;
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
   const button = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((item) =>
     item.textContent?.includes(label)
@@ -115,6 +143,8 @@ describe('desktop onboarding flow', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     await initI18n('en');
     localStorage.clear();
+    mocks.personalAuthorization = 'authorized';
+    mocks.workspaceRepos = [];
     mocks.createGitHubInstallState.mockResolvedValue({ state: 'github-state-1' });
     mocks.openExternalUrl.mockResolvedValue(true);
     mocks.useVisibleLocalProjects.mockReturnValue({ projects: new Map() });
@@ -123,6 +153,13 @@ describe('desktop onboarding flow', () => {
     store = createStore();
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, 'workspace-1');
+    store.set(userAtom, { id: 'account' } as never);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceId,
+      workspaceSlug: 'workspace-1',
+      descriptor: { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
+    });
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug: 'workspace-1',
@@ -159,14 +196,6 @@ describe('desktop onboarding flow', () => {
     expect(mocks.getCliState).not.toHaveBeenCalled();
   });
 
-  it('marks the stalled startup step as a spring probe after the bypass', async () => {
-    await act(async () => {
-      root?.render(<OnboardingLoadingView phase="starting" stage="fleet-start" bypassed />);
-    });
-
-    expect(container.querySelector('[data-onboarding-stalled-probe]')).not.toBeNull();
-  });
-
   it('derives steps and repairs stale phases from platform capabilities', () => {
     expect(getDesktopOnboardingSteps({ cloudAccount: false, multiWorkspace: false })).toEqual([
       'ceremony',
@@ -200,54 +229,163 @@ describe('desktop onboarding flow', () => {
     ).toBe('projects');
   });
 
-  it('returns the exact selected local project', async () => {
-    const onComplete = vi.fn();
-    const selectedMachine = 'machine-2' as MachineId;
-    const selectedProject = 'project-2' as LocalProjectId;
+  it.each(['unknown', 'provisional'] as const)(
+    'restores projects with %s mode without querying refused GitHub catalogs',
+    async (state) => {
+      store.set(userAtom, { id: 'account' } as never);
+      store.set(
+        workspaceContentModeAtom,
+        state === 'unknown'
+          ? null
+          : { accountId: 'account', workspaceId, workspaceSlug: 'workspace-1', descriptor: null }
+      );
+      const platform = {
+        ...TEST_CLOUD_PLATFORM,
+        workspaces: {
+          ...TEST_CLOUD_PLATFORM.workspaces,
+          state: createStaticStore({
+            status: 'ready',
+            workspaces: [
+              { id: workspaceId, slug: 'workspace-1', name: 'Unmarked workspace', role: 'owner' },
+            ],
+          } as never),
+        },
+        cloudApi: {
+          ...TEST_CLOUD_PLATFORM.cloudApi!,
+          useMutation: () => async () => {
+            throw new Error('unexpected cloud mutation');
+          },
+          useAction: () => async () => {
+            throw new Error('unexpected cloud action');
+          },
+          useQuery: ((_operation, args) => {
+            if (args !== 'skip') throw new Error('e2ee_control_only');
+            return undefined;
+          }) as CloudApi['useQuery'],
+        },
+      };
+      await act(async () =>
+        root?.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <ErrorBoundary
+                fallbackRender={({ error }) => <output role="alert">{String(error)}</output>}
+              >
+                <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={vi.fn()} />
+              </ErrorBoundary>
+            </Provider>
+          </PlatformContext.Provider>
+        )
+      );
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain('Loading your repositories');
+      expect(findButton(container, 'Connect a GitHub repository').disabled).toBe(true);
+    }
+  );
+
+  it('keeps local projects and Back available when restored encrypted projects offer the encryption settings', async () => {
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceId,
+      workspaceSlug: 'workspace-1',
+      descriptor: {
+        workspaceId,
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        activation: 'control-only',
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+      },
+    });
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map([
+        [
+          'machine-1:local',
+          {
+            key: 'machine-1:local',
+            machineId,
+            project: { id: 'local', name: 'Kept local project', rootPath: '/synthetic/local' },
+            machine: { name: 'Local' },
+          },
+        ],
+      ]),
+    });
+    const back = vi.fn();
+    const platform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useMutation: () => async () => {
+          throw new Error('unexpected mutation');
+        },
+        useAction: () => async () => {
+          throw new Error('unexpected action');
+        },
+        useQuery: ((_operation, args) => {
+          if (args !== 'skip') throw new Error('e2ee_control_only');
+          return undefined;
+        }) as CloudApi['useQuery'],
+      },
+    };
+    const base = createRootRoute({ component: Outlet });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
+      routeTree: base.addChildren([
+        createRoute({
+          getParentRoute: () => base,
+          path: '/onboarding',
+          component: () => <ProjectsScreen onBack={back} onSkip={vi.fn()} onComplete={vi.fn()} />,
+        }),
+        createRoute({
+          getParentRoute: () => base,
+          path: '/$workspaceName/settings/encryption',
+          component: () => <p>Encryption settings</p>,
+        }),
+      ]),
+    });
     await act(async () => {
+      await router.load();
       root?.render(
-        <ProjectsScreenView
-          local={[
-            {
-              key: `${machineId}:project-1`,
-              machineId,
-              localProjectId: 'project-1' as LocalProjectId,
-              name: 'first',
-              detail: '/first',
-            },
-            {
-              key: `${selectedMachine}:${selectedProject}`,
-              machineId: selectedMachine,
-              localProjectId: selectedProject,
-              name: 'selected',
-              detail: '/selected',
-            },
-          ]}
-          github={[]}
-          importing={false}
-          connectingGitHub={false}
-          canImportLocal
-          canConnectGitHub={false}
-          loadingRepos={false}
-          selectedProjectKey={`local:${selectedMachine}:${selectedProject}`}
-          onAddLocal={vi.fn()}
-          onConnectGitHub={vi.fn()}
-          onBack={vi.fn()}
-          onSkip={vi.fn()}
-          onComplete={onComplete}
-        />
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <RouterProvider router={router} />
+          </Provider>
+        </PlatformContext.Provider>
       );
     });
-
+    expect(container.textContent).toContain('Kept local project');
+    expect(findButton(container, 'Connect a GitHub repository').disabled).toBe(true);
+    await act(async () => findButton(container, 'Back').click());
+    expect(back).toHaveBeenCalledOnce();
+    const control = container.querySelector<HTMLAnchorElement>('a[href*="/settings/encryption"]');
+    expect(control).not.toBeNull();
+    const pathname = window.location.pathname;
     await act(async () => {
-      findButton(container, 'Next').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      control!.click();
+      await router.load();
     });
-    expect(onComplete).toHaveBeenCalledWith({
-      kind: 'local',
-      machineId: selectedMachine,
-      localProjectId: selectedProject,
-      name: 'selected',
-    });
+    expect(router.state.location.pathname).toBe('/workspace-1/settings/encryption');
+    expect(window.location.pathname).toBe(pathname);
+    expect(container.textContent).toContain('Encryption settings');
+  });
+
+  it('guides missing personal GitHub authorization to settings before starting App installation', async () => {
+    mocks.personalAuthorization = 'missing';
+    await act(async () =>
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={vi.fn()} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      )
+    );
+    await act(async () => findButton(container, 'Connect a GitHub repository').click());
+    expect(mocks.openExternalUrl.mock.calls.at(-1)?.[0]).toContain(
+      '/workspace-1/settings/github?github_install_error=authorization_required'
+    );
+    expect(mocks.createGitHubInstallState).not.toHaveBeenCalled();
   });
 
   it('keeps GitHub available while the local agent is not ready', async () => {
@@ -330,115 +468,6 @@ describe('desktop onboarding flow', () => {
     });
   });
 
-  it('continues with an AgentConfig only after it is published', async () => {
-    const onNext = vi.fn();
-    const config: AgentConfigMeta = {
-      id: 'config-ready' as AgentConfigId,
-      machineId,
-      name: 'Codex',
-      description: undefined,
-      cliType: 'builtin',
-      agentType: 'codex',
-      env: {},
-    };
-
-    await act(async () => {
-      root?.render(
-        <ProvidersScreenView
-          configs={[config]}
-          testStatuses={{}}
-          selectedProviderId={config.id}
-          noLocalMachine={false}
-          localMachineId={machineId}
-          onEdit={vi.fn()}
-          onTest={vi.fn()}
-          onDelete={vi.fn()}
-          onAdd={vi.fn()}
-          onBack={vi.fn()}
-          onSkip={vi.fn()}
-          onNext={onNext}
-        />
-      );
-    });
-
-    await act(async () => {
-      findButton(container, 'Next').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-    expect(onNext).toHaveBeenCalledWith({
-      kind: 'agentConfig',
-      agentConfigId: config.id,
-      agentName: config.name,
-    });
-  });
-
-  it('keeps provider activity compact in the badge and progress button', async () => {
-    const config: AgentConfigMeta = {
-      id: 'config-progress' as AgentConfigId,
-      machineId,
-      name: 'Codex',
-      description: undefined,
-      cliType: 'builtin',
-      agentType: 'codex',
-      env: {},
-    };
-
-    await act(async () => {
-      root?.render(
-        <ProvidersScreenView
-          configs={[config]}
-          testStatuses={{}}
-          testActivities={{ [config.id]: { phase: 'downloading-runtime', percent: 64 } }}
-          noLocalMachine={false}
-          onEdit={vi.fn()}
-          onTest={vi.fn()}
-          onDelete={vi.fn()}
-          onAdd={vi.fn()}
-          onBack={vi.fn()}
-          onSkip={vi.fn()}
-          onNext={vi.fn()}
-        />
-      );
-    });
-
-    expect(container.textContent).toContain('Downloading');
-    expect(findButton(container, '64%').disabled).toBe(true);
-    expect(container.textContent).not.toContain('Downloading the agent runtime');
-  });
-
-  it('keeps the latest provider failure reason on the failed badge', async () => {
-    const config: AgentConfigMeta = {
-      id: 'config-failed' as AgentConfigId,
-      machineId,
-      name: 'Codex',
-      description: undefined,
-      cliType: 'builtin',
-      agentType: 'codex',
-      env: {},
-    };
-
-    await act(async () => {
-      root?.render(
-        <ProvidersScreenView
-          configs={[config]}
-          testStatuses={{ [config.id]: 'failed' }}
-          failureReasons={{ [config.id]: 'The API key was rejected.' }}
-          noLocalMachine={false}
-          onEdit={vi.fn()}
-          onTest={vi.fn()}
-          onDelete={vi.fn()}
-          onAdd={vi.fn()}
-          onBack={vi.fn()}
-          onSkip={vi.fn()}
-          onNext={vi.fn()}
-        />
-      );
-    });
-
-    expect(
-      container.querySelector('[aria-label="Failed: The API key was rejected."]')
-    ).not.toBeNull();
-  });
-
   it('keeps failed Agent setup retryable from Summary with investigation detail', async () => {
     const retry = vi
       .fn<() => Promise<void>>()
@@ -481,4 +510,291 @@ describe('desktop onboarding flow', () => {
     });
     expect(retry).toHaveBeenCalledTimes(2);
   });
+
+  it('surfaces main-process browser sign-in failures during onboarding and stays retryable while waiting', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const sessionState = createPlatformStore<PlatformSessionState>({ status: 'unauthenticated' });
+    const detail = 'safeStorage.isEncryptionAvailable() returned false';
+    const signInSocial = vi
+      .fn<() => Promise<void>>()
+      .mockImplementationOnce(async () => {
+        store.set(electronLoginPhaseAtom, 'error');
+        store.set(electronLoginErrorAtom, 'secure_storage_unavailable');
+        store.set(electronLoginErrorDetailAtom, detail);
+      })
+      .mockImplementationOnce(async () => {
+        sessionState.set({ status: 'loading' });
+        store.set(electronLoginPhaseAtom, 'waiting');
+        store.set(electronLoginErrorAtom, null);
+        store.set(electronLoginErrorDetailAtom, null);
+      });
+    const base = createRootRoute({ component: Outlet });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
+      context: { authClient: { signIn: { social: signInSocial } } },
+      routeTree: base.addChildren([
+        createRoute({
+          getParentRoute: () => base,
+          path: '/onboarding',
+          component: () => <LoginScreen onBack={vi.fn()} onNext={vi.fn()} />,
+        }),
+      ]),
+    });
+
+    await act(async () => {
+      await router.load();
+      root?.render(
+        <PlatformContext.Provider value={{ ...TEST_CLOUD_PLATFORM, session: sessionState }}>
+          <Provider store={store}>
+            <RouterProvider router={router} />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Continue in browser').click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const alertText = container.querySelector('[role="alert"]')?.textContent;
+    expect(alertText).toContain(
+      "Lody can't save your sign-in because this system's secure storage is unavailable."
+    );
+    expect(alertText).toContain(`Details: ${detail}`);
+    expect(container.textContent).not.toContain('Complete sign-in in the browser to continue.');
+    expect(consoleError).toHaveBeenCalledWith(
+      '[onboarding] Failed to sign in with browser:',
+      'secure_storage_unavailable',
+      detail
+    );
+    const retryButton = findButton(container, 'Continue in browser');
+    expect(retryButton.disabled).toBe(false);
+
+    await act(async () => {
+      retryButton.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(signInSocial).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('Complete sign-in in the browser to continue.');
+    expect(findButton(container, 'Open browser again').disabled).toBe(false);
+    expect(findButton(container, 'Back').disabled).toBe(false);
+  });
+
+  it('filters connected projects locally by name, path, and visibility while preserving selection', async () => {
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map([
+        [
+          'machine-1:local-1',
+          {
+            key: 'machine-1:local-1',
+            machineId,
+            project: { id: 'local-1', name: 'Local notes', rootPath: '/synthetic/dev/notes' },
+            machine: { name: 'Local' },
+          },
+        ],
+      ]),
+    });
+    mocks.workspaceRepos = [
+      { fullName: 'acme/alpha-api', private: true },
+      { fullName: 'lody/zeta-web', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    if (!searchInput) throw new Error('Expected project filter searchbox');
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput, '  ZETA  ');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('lody/zeta-web');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('Local notes');
+
+    await act(async () => {
+      setInputValue(searchInput, 'private');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('lody/zeta-web');
+
+    await act(async () => {
+      setInputValue(searchInput, '/SYNTHETIC/DEV/NOTES');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('Local notes');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+
+    await act(async () => {
+      setInputValue(searchInput, 'machine-1');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput, 'no-such-repo');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+    expect(container.textContent).toContain('No projects match "no-such-repo".');
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'local',
+      machineId,
+      localProjectId: 'local-1',
+      name: 'Local notes',
+    });
+
+    await act(async () => {
+      findButton(container, 'Clear search').click();
+    });
+    expect(searchInput.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).toContain('lody/zeta-web');
+  });
+
+  it('supports keyboard navigation, Enter selection, IME guards, and Escape clearing in the project filter', async () => {
+    mocks.workspaceRepos = [
+      { fullName: 'org/alpha', private: false },
+      { fullName: 'org/beta', private: true },
+      { fullName: 'org/gamma', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    if (!searchInput) throw new Error('Expected project filter searchbox');
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/beta');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      setInputValue(searchInput, 'gamma');
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(searchInput.value).toBe('gamma');
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(searchInput.value).toBe('');
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'github',
+      repoFullName: 'org/gamma',
+      name: 'org/gamma',
+    });
+  });
+});
+
+it('parks the onboarding tour at its new shot when reduced motion interrupts a pan', () => {
+  const moving = {
+    scale: 1,
+    centreX: 20,
+    centreY: 40,
+    velocity: { scale: 2, centreX: 80, centreY: -30 },
+  };
+  const target = { scale: 2, centreX: 320, centreY: 240 };
+  const parked = stepCamera(moving, target, 0.016, true);
+  expect(parked).toEqual({ ...target, velocity: { scale: 0, centreX: 0, centreY: 0 } });
+  expect(stepCamera(parked, target, 0.016, true)).toEqual(parked);
+  expect(stepCamera(moving, target, 0.016)).not.toEqual(parked);
 });

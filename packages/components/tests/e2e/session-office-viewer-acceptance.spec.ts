@@ -126,6 +126,76 @@ test('XLSX resizes and copies a worker-backed selection without editing cells', 
   await page.getByRole('button', { name: 'Zoom in' }).click();
   await expect(page.getByText('110%')).toBeVisible();
   await expect(page.getByText('Document preview unavailable')).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Revenue', selected: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'All sheets' })).toHaveCount(0);
+});
+
+test('XLSX switches worksheets from the bottom tab bar, menu, and keyboard', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto(story('xlsx-multi-sheet-workbook'));
+  await expect(page.getByRole('region', { name: 'XLSX viewer' })).toBeVisible();
+  await expect(page.getByText('3 sheets')).toBeVisible();
+
+  const tablist = page.getByRole('tablist', { name: 'Worksheets' });
+  const revenueTab = tablist.getByRole('tab', { name: 'Revenue' });
+  const expensesTab = tablist.getByRole('tab', { name: 'Expenses' });
+  const summaryTab = tablist.getByRole('tab', { name: 'Summary' });
+  await expect(revenueTab).toHaveAttribute('aria-selected', 'true');
+  await expect(expensesTab).toHaveAttribute('aria-selected', 'false');
+  await expect(summaryTab).toHaveAttribute('aria-selected', 'false');
+
+  const revenueGrid = page.getByRole('grid', { name: 'Revenue worksheet grid' });
+  await expect(revenueGrid).toBeVisible();
+  await revenueGrid.press('ControlOrMeta+Home');
+  await page.getByRole('button', { name: 'Copy selection' }).click();
+  await expect(page.getByText('Selection copied')).toBeVisible();
+
+  await expensesTab.click();
+  await expect(expensesTab).toHaveAttribute('aria-selected', 'true');
+  await expect(revenueTab).toHaveAttribute('aria-selected', 'false');
+  await expect(page.getByText('Selection copied')).toHaveCount(0);
+  const expensesGrid = page.getByRole('grid', { name: 'Expenses worksheet grid' });
+  await expect(expensesGrid).toBeVisible();
+  await expensesGrid.press('ControlOrMeta+Home');
+  await expensesGrid.press('Shift+ArrowDown');
+  await expensesGrid.press('Shift+ArrowRight');
+  await page.getByRole('button', { name: 'Copy selection' }).click();
+  await expectClipboardTable(page, [
+    ['Category', 'Amount'],
+    ['Infrastructure', '42000'],
+  ]);
+  await page.getByRole('button', { name: 'Annotate selected cells' }).click();
+  await expect(page.getByRole('region', { name: 'Selection annotation' })).toContainText(
+    'Expenses!A1:B2'
+  );
+  await page.getByRole('button', { name: 'Add to chat', exact: true }).click();
+  expect(
+    await page.evaluate(
+      () => (window as Window & { documentSelection?: { text: string } }).documentSelection?.text
+    )
+  ).toBe('Category\tAmount\nInfrastructure\t42000');
+
+  await page.getByRole('button', { name: 'All sheets' }).click();
+  await page.getByRole('menuitemradio', { name: 'Summary' }).click();
+  await expect(summaryTab).toHaveAttribute('aria-selected', 'true');
+  const summaryGrid = page.getByRole('grid', { name: 'Summary worksheet grid' });
+  await expect(summaryGrid).toBeVisible();
+  await summaryGrid.press('ControlOrMeta+Home');
+  await summaryGrid.press('Shift+ArrowDown');
+  await summaryGrid.press('Shift+ArrowRight');
+  await page.getByRole('button', { name: 'Copy selection' }).click();
+  await expectClipboardTable(page, [
+    ['Metric', 'Value'],
+    ['Net', '162500'],
+  ]);
+
+  await summaryTab.focus();
+  await summaryTab.press('ArrowLeft');
+  await expect(expensesTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('grid', { name: 'Expenses worksheet grid' })).toBeVisible();
 });
 
 test('PowerPoint opens a virtual slide with thumbnail navigation', async ({ page }) => {

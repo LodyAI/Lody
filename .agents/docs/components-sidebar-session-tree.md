@@ -16,21 +16,35 @@ unread in the shared ⋯ menu. When a row's whole surface is a navigation anchor
 browser starts its own link drag unless `draggable` sits on the row and the anchor
 opts out.
 
-## Two fields, not one
+## Three fields, distinct roles
 
-`SessionMeta.openedBySessionId` records the Session that created another one — for
-example through the `lody_session_create` MCP tool. Opened Sessions keep their own
-workspace and stay first-class rows. Archive follows the opened-by descendants as
-well as contained Tabs; restore and deletion still use direct containment only. See
-[Session relations](../../specs/session-relations.md). Meanwhile,
-`parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
+`SessionMeta.openedBySessionId` records immutable creation provenance — the Session or Tab
+that created another one (e.g. via `lody_session_create`). `SessionMeta.parentConversationId`
+(`SessionId | null | undefined`) is the mutable logical parent used for sidebar nesting,
+Workspace group placement, Info Bar relations, Status-tree actions, opted-in archive trees,
+and collaboration stop (`null` detaches as standalone, a root id attaches/reparents, and
+`undefined` falls back to `openedBySessionId`). Opened and attached Sessions keep their own
+workspace and stay first-class rows. Restore and permanent deletion still use direct
+containment (`parentSessionId`) only. See [Session relations](../../specs/session-relations.md)
+and the [orchestration hierarchy and unread decision](../notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md).
+Meanwhile, `parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
 
-`openedByRowSessionId` exists because the precise opener may be a child Tab, which has
-no sidebar row of its own. `buildSidebarOpenerRowResolver` walks `parentSessionId` up to
-the root row to find something that can be indented under. Collapsing the two fields
-into one by rewriting `openedBySessionId` to the root would break "Go to Opener Session"
-and the conversation's "Opened by" entry, which must land on the exact Tab that created
-the Session.
+`openedByRowSessionId` on sidebar row models carries the resolved logical parent row id
+(`resolveSidebarLogicalParentRowId`), keeping explicit `null` distinct from omitted `undefined`
+so detached conversations never fall back to `openedBySessionId`. `openerRootSessionId`
+(`resolveSidebarOpenerProvenanceRootId`) independently preserves the creation opener's root
+route so "Go to Opener Session" and the conversation's "Opened by" entry keep landing on the
+exact Tab that created the Session even after detachment or reparenting.
+
+Manually collapsed opener rows aggregate the highest-priority status of their hidden children
+(`sendFailed > waiting > working > sending > failedTurn > unread`) into the parent row's single
+trailing status mark via memoized `buildFoldedChildrenActivityMap` and
+`sidebarGroupActivityToStatusFlags` in `SidebarRowEndSlot` (`foldedChildrenActivity`), matching
+`SidebarGroupActivityMark` without inline count badges. Changing a root conversation's parent
+opens the workspace-singleton `<ParentConversationPickerHost />` (via
+`useOpenParentConversationPicker`, deriving live root parent and candidates from
+`allActiveSessionsAtom`) and runs inline detaches through `detachSessionParentWithToast`
+(sidebar drag-to-reparent is deferred).
 
 The resolver needs `allActiveSessions` because that is the only view that still contains
 child Tabs; a list that re-derives the set from its own rows cannot resolve openers that
@@ -38,12 +52,35 @@ live outside it.
 
 ## Nesting inside one rendered list
 
-Nesting is resolved inside a single rendered list, which is what keeps section
-boundaries intact: a pinned opener and an unpinned opened Session are in different
-arrays, so both stay top-level. The tree never hides a Session — a missing,
-cross-section, cross-group, cycling, or deeper-than-one-level opener degrades to a
-top-level row — and the preview cap counts top-level rows so a bucket's visible size
-does not depend on how deeply it happens to nest.
+Desktop section membership is resolved before nesting: `getPinnedSessionTreeIds`
+keeps a pinned opener and its visible opened-by descendants together in Pinned.
+Workspace and Updated exclude that same set, so rows never appear twice. This
+does not change descendants' own pin flags: unpinning an opener returns its tree
+to the ordinary list, while an independently pinned descendant keeps its subtree
+in Pinned. Missing or filtered openers do not pull otherwise visible rows into Pinned.
+Nesting is then resolved inside each rendered list. The tree never hides a Session — a missing,
+cross-section, cycling, or deeper-than-one-level opener degrades to a top-level
+row — and the preview cap counts top-level rows so a bucket's visible size does not
+depend on how deeply it happens to nest.
+
+Workspace mode groups rows by work context, so an opened Session often lives in
+another group than its opener: a Role dispatched from a Local Project to another
+Machine becomes a plain chat or a GitHub-repository Session. Before the groups build
+their trees, `placeWorkspaceSessionsWithOpeners` (`sessions/session-list-rows.ts`)
+moves each such row into the group of its topmost rendered ancestor, so the fan-out
+stays legible. The row leaves its own group, keeping every Session in exactly one
+place for keyboard navigation and counts; it travels with its opener when that group
+is folded. Only rendered groups take part, so an opener in a hidden project, the
+archive leaves the row where it was. Pinned trees have already been removed from
+Workspace groups before this placement. A Local Project Session
+joining a task group becomes a task row, and a local group's hover card names the
+moved row's own Machine rather than the project's. Two alternatives were rejected:
+making the remote Session a `parentSessionId` child, which would break the child
+contract of one shared machine and workspace, and showing the row in both groups,
+which would duplicate navigation targets. Updated mode is one list and already nests
+across contexts. Mobile project buckets follow the same placement, and mobile date
+buckets file a whole tree under the day of its freshest member, the time that already
+ranks its opener, so a stale opener and its fresh fan-out are not split across days.
 
 Every list here is sorted by latest activity, so each surface passes `rootRank` and an
 opener is ranked by its freshest opened Session. Without that, nesting would bury a
@@ -77,9 +114,10 @@ Work, wait, unread and send status is still the end slot's alone; +/- totals sta
 
 The opener and unrelated top-level rows keep the exact flat-list alignment; only a child
 widens the shared leading slot from 14px to 26px, which produces the 12px title indent
-without shifting the row background. The node and its hover menu share a 7px centre:
-replacing a disclosure or connector with ⋯ therefore leaves the title in place. The
-context-menu expand/collapse action uses the disclosure's callback, so either route
+without shifting the row background. The slot used to lend that same centre to the row's
+⋯ on hover; the menu now reveals in the end slot immediately before Archive, so a
+disclosure or connector keeps the 7px centre to itself and stays drawn while hovering.
+The context-menu expand/collapse action uses the disclosure's callback, so either route
 changes the same tree state.
 
 The connector is drawn from the slot, but its length encodes the ROW, and it reads the
@@ -122,6 +160,14 @@ end slot still shows one thing at a time: a running row reads `[├─ title ...
 with nothing competing for the right edge and more room for the title. Nothing is lost —
 the diff, branch, and PR detail were already in the desktop hover info card, which is
 where a user goes when they want numbers rather than a glance.
+
+The end slot reserves a 20px column per revealed action (⋯ parks left of Archive).
+That reservation is what keeps the actions off the title: the title is a flex sibling
+that truncates (or, while its marquee runs, clips inside its own container) before the
+slot. The slot paints no background of its own. An earlier slot fill tried to match the
+row's hover or selection fill, but any mismatch (a selected `group/row` row whose
+selection override never compiled, or the fill's transition lagging the row's) showed
+as a separate grey block around the icons; the ⋯'s pressed tint is an inset shadow.
 
 The mobile chat rows still keep status on their leading node; their geometry (48px
 indent, a selection checkbox in the same slot, a chevron that has to sit outside the row

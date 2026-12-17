@@ -10,12 +10,15 @@
   Detail reads ignore late results after source changes/unmount and offer retry;
   full runs live only in the mounted detail, never in a global cache.
 - The shipped implementation is `createConversationViewFromReader`. Its index
-  comes from directory reads; bodies are acquired by window. Loro imports its
-  document and reads an O(total) directory. Roost opens the latest active-branch
-  page and loads older pages at the viewport edge. Complete index/fact/search
-  consumers hold an `acquireDirectory` lease; saved-anchor restoration requests
-  that turn before accepting the first viewport report. Unloaded absolute slots are
-  sentinels, never messages, body-read targets, or proof of complete fact coverage.
+  comes from directory reads; bodies are acquired by window. Loro and Roost both
+  open the latest directory page and load older pages at the viewport edge; Loro
+  imports the whole document and allocates position-based sentinel holes (`loadedFrom`),
+  while ID/cursor-addressed Roost pages hold loaded turns only with opaque cursors,
+  no sentinels, and no global `count()`/`totalCount`. A structural change refreshes
+  hydrated survivors from its reported position or re-keys loaded Roost ids cleanly.
+  Complete index/fact/search consumers hold an `acquireDirectory` lease; saved-anchor
+  restoration requests that turn before accepting the first viewport report. Unloaded
+  slots are never messages, body-read targets, or proof of complete fact coverage.
 - Preserve the cursor of a retained older prefix during live append. Rebase a
   stale branch cursor across the loaded window only; retries must not silently
   fetch the unloaded prefix. Page membership and positions must agree before merge.
@@ -44,7 +47,7 @@
   object — placeholder and Virtua caches key on that identity — so carry forward
   the counts a directory refresh does not supply before comparing them.
 - A row's send configuration projects on first read and memoizes. Do not force
-  it while collecting sources; the resolver reads the newest turn or two.
+  it while collecting sources; the resolver reads the newest turn or two. `TurnIndexInputConfig` retains `agentConfigId`, `isLatestAssistantForkBlockedByAgentSwitch` derives post-switch fork blocking from index rows, and `resolveInFlightTurnAgentConfigId` reads pending/processing switch provenance without hydrating bodies.
 - Derivations retain small facts and weak identity hints, not evicted bodies.
   Whole-directory business readers omit prose summaries and patch reported ids;
   token deltas still refresh visible bodies and live outline summaries. Adjacent
@@ -52,21 +55,27 @@
   Structure updates prune deleted ids and restart incomplete coverage. Search
   refreshes membership/positions after structure changes. Directory leases and
   retry timers stop on release/dispose; a page failure is never complete coverage.
-- Roost's renderer bridge retains a durable read projection scoped by account,
-  workspace, machine and session. Persist page bodies, positions and owner revision
-  together with an owner-issued checkpoint. Negotiate `sessionHistoryIncremental`
-  independently; verified catch-up patches only changed rows, including revision gaps.
-  Coherent checkpoint replies may advance behind newer hints; keep catching up.
-  Body-only edits retain directory cursor validity.
-  Independently negotiate `sessionHistoryWatch`; park one checkpoint observation per
-  active bridge outside body-read capacity. Hints accelerate the same recovery owner,
-  never replace its durable coverage. Idle replies do not invalidate unchanged bodies.
-  Unknown coverage stages a new snapshot while retaining the durable old one.
-  During replacement, display reads use the owner and hints still invalidate the
-  view; repeated supersessions back off. Publish only complete checkpoint coverage.
-  Committed cache changes must notify readers even if a newer hint requests catch-up.
-  Never persist commands or claim remote
-  acceptance from the cache. Cache-clear must include its database.
+- Every whole-conversation consumer re-renders per view change, so work over a long
+  history must not announce per chunk. A structure event starts where membership
+  moved or the caller reported, never at 0 by default: consumers drop what they
+  derived inside it. A content flush that finds the length changed re-keys from its
+  lowest reported turn. Directory leases double their page size. The fact table's
+  background pass reads bodies through `readDetached`, which never hydrates, retains
+  or announces them; a fenced read is omitted and the pass reruns. Its background
+  notifications are throttled; foreground changes and completion notify at once.
+- Roost's browser replica (`roost-history-replica.ts`) runs Effect `makeDurableStream`
+  (`mode: 'explicit'`, `tail-join`) on `{workspaceId}:sh:{sessionId}` with Web Locks
+  leader election and `BroadcastChannel` coordination. Its fallback cache (`lody:roost-history-v4`)
+  keys rows by message id scoped by account, workspace, machine and session, persisting
+  bodies, ordered turn ids, revision and checkpoint atomically. Negotiate
+  `sessionHistoryIncremental` (v2) and `sessionHistorySubscription` independently; verified
+  catch-up patches changed ids at exact cached checkpoints and drops superseded `removedIds`.
+  An in-flight older page joins only when the anchor and older ids stayed uninvalidated;
+  unknown coverage swaps slots atomically. Never claim remote acceptance from the cache,
+  and keep both `lody:roost-history-v4` and `lody-roost-replica-v2:` in cache-clear.
+  Direct browser Roost writes (`acceptUserTurn`/`respondPermission`) gate fast-path
+  `dispatch` RPC on Streams upload ACK, never rewrite steer status or auto-promote
+  `guide` turns, and compare activation watermarks via `compareTurnOrder`.
 - Send through the selected SessionData backend (the shared HistoryWriter for
   Loro, the owner bridge for Roost), with no optimistic display overlay;
   `readAll` is the authoritative export/hash read.
@@ -76,6 +85,10 @@
   release HOLDS the background scan and keeps the facts: deriving one needs the
   turn's body, so discarding them re-materialized the conversation on the next
   open. The table is collected with its view.
+- Retained hidden chat surfaces release optional fact/directory leases. Reacquisition
+  preserves unchanged facts and yields before history backfill; held edits invalidate
+  stale facts without deriving bodies. Body batches yield by elapsed work as well as
+  item/turn counts, retaining asynchronous read concurrency and epoch fencing.
 - `lastUpdateAt` stamps backend change notifications only, never opening,
   hydration or paging. It stays in memory and never bumps `version`. Liveness UI
   must not persist it or move `endedAt` while a turn streams, and must count it
@@ -84,6 +97,10 @@
 - Control-plane Mirror ignores history and does not enumerate its containers.
   Queue identity must retain non-enumerable `$cid` through Immer, not a
   `structuredClone` that drops it.
+- `createForkPreviewConversationView` is a read-only prefix slice appending a synthetic
+  `session-fork-origin:<targetId>` turn; callers hold a ref-counted source store handle,
+  suppress post-boundary updates, and hand off only once the real target view contains
+  `session-fork-origin:<targetId>`.
 - Regressions and the benchmark run the shipped reader. Exercise evicted
   goal/file-diff edits, mixed structure/content batches, stale async reads and
   lease release with explicit signals. Library measurements are not device

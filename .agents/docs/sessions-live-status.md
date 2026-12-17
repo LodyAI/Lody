@@ -29,7 +29,7 @@ this page is the full text of the rules summarised there.
 - Explicit `running + phase: finalizing` presence displays “Finalizing…” /
   “收尾中…” until the execution owner clears presence or starts another phase.
   It still counts as busy for submission routing and Stop; a finished history
-  row alone never selects this label. See [intent](../../specs/session-finalization-status.md).
+  row alone never selects this label. See [finalizing status note](../notes/implemented/bug-fix/2026-10-06-finalizing-status-label.md).
 - Live working/waiting UI (spinners, permission badges, Stop visibility, tab/dock
   status) must use presence (`sessionLiveStatusAtomFamily` or an explicit
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.
@@ -79,3 +79,12 @@ null`: browser offline, machine removed or offline) — the chip owns that story
   (Stop visibility, busy-send queue routing) shares the SAME time-bounded
   pre-start signal, so a stalled dispatch no longer holds the composer in a busy
   state either.
+
+## Stop and retained queue drafts
+
+Stop pauses existing queue rows without removing their content or adding them to model context.
+The queue keeps editing and removal, and offers Send while idle or Steer while working. Explicitly
+sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
+out of automatic dispatch even when a later message clears the Inbox pause. Host cancellation
+receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)
+explains the split between retained drafts and retired execution eligibility.

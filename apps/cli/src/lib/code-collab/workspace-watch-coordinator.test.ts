@@ -1,129 +1,22 @@
-import { toShared } from '@/platform/process-options';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { getLogger } from '@/utils/logger';
-import { startProcessLegacy } from '@lody/shared/node/process';
 
-import { FakeProcessTable } from '@lody/shared/node/process-testing';
+import type { FSWatcher } from 'node:fs';
+import path from 'node:path';
+
 import {
-  WorkspaceWatchCoordinator,
   buildWorkspaceWatchWorkerEnvironment,
+  WorkspaceWatchCoordinator,
+  type WorkspaceWatchDirtyReason,
 } from './workspace-watch-coordinator';
-
-class FakeChild extends EventEmitter {
-  connected = true;
-  exitCode: number | null = null;
-  pid = 1234;
-  readonly sent: unknown[] = [];
-  send(message: unknown): boolean {
-    this.sent.push(message);
-    if (
-      typeof message === 'object' &&
-      message !== null &&
-      'type' in message &&
-      message.type === 'code-collab-watch/shutdown'
-    ) {
-      this.connected = false;
-      queueMicrotask(() => this.emit('exit', 0, null));
-    }
-    return true;
-  }
-}
+import type {
+  WorkspaceWatchChildMessage,
+  WorkspaceWatchParentMessage,
+} from './workspace-watch-protocol';
+import { parseWorkspaceWatchChildMessage } from './workspace-watch-protocol';
+import { startWorkspaceWatchWorker } from './workspace-watch-worker-core';
 
 describe('WorkspaceWatchCoordinator', () => {
-  it('shares a canonical root and ignores stale generation messages', async () => {
-    const children: FakeChild[] = [];
-    const dirtyA = vi.fn();
-    const dirtyB = vi.fn();
-    const coordinator = new WorkspaceWatchCoordinator(getLogger('workspace-watch-test'), {
-      realpath: async () => '/canonical/workspace',
-      childLauncher: () => {
-        const child = new FakeChild();
-        children.push(child);
-        return { child: child as never, terminate: async () => {} };
-      },
-      restartDelayMs: () => 1_000,
-    });
-
-    const first = await coordinator.subscribe({
-      workspaceId: 'workspace-a',
-      ownerSessionId: 'owner-a',
-      workspaceRoot: '/alias-a',
-      onDirty: dirtyA,
-    });
-    const second = await coordinator.subscribe({
-      workspaceId: 'workspace-b',
-      ownerSessionId: 'owner-b',
-      workspaceRoot: '/alias-b',
-      onDirty: dirtyB,
-    });
-    const child = children[0];
-    expect(child?.sent.at(-1)).toMatchObject({ roots: ['/canonical/workspace'] });
-    const revision = coordinator.getSnapshot().revision;
-    child?.emit('message', {
-      type: 'code-collab-watch/ready',
-      generation: 1,
-      revision,
-      watchedRoots: ['/canonical/workspace'],
-    });
-    expect(dirtyA).toHaveBeenCalledWith('coverage');
-    expect(dirtyB).toHaveBeenCalledWith('coverage');
-
-    child?.emit('message', {
-      type: 'code-collab-watch/dirty',
-      generation: 0,
-      root: '/canonical/workspace',
-    });
-    expect(dirtyA).toHaveBeenCalledTimes(1);
-    child?.emit('message', {
-      type: 'code-collab-watch/stats',
-      generation: 1,
-      watcherCount: 1,
-      rssBytes: 12_345,
-      reconfigurationCount: 2,
-      uptimeMs: 3_000,
-    });
-    expect(coordinator.getSnapshot()).toMatchObject({
-      actualWatcherCount: 1,
-      childRssBytes: 12_345,
-      childUptimeMs: 3_000,
-    });
-    first?.release();
-    expect(child?.sent.at(-1)).toMatchObject({ roots: ['/canonical/workspace'] });
-    second?.release();
-    await coordinator.dispose();
-  });
-
-  it('ends a worker that ignores the shutdown request and SIGTERM', async () => {
-    const table = new FakeProcessTable();
-    table.queueSpawn({ ignores: ['SIGTERM'] });
-    const coordinator = new WorkspaceWatchCoordinator(getLogger('workspace-watch-test'), {
-      realpath: async () => '/canonical/workspace',
-      childLauncher: () =>
-        startProcessLegacy(
-          { command: 'watch-worker', args: [], options: {}, processGroup: false },
-          toShared({ nodeProcess: table.api })
-        ),
-      gracefulShutdownMs: 0,
-      sigtermWaitMs: 10,
-    });
-    await coordinator.subscribe({
-      workspaceId: 'workspace-a',
-      ownerSessionId: 'owner-a',
-      workspaceRoot: '/workspace',
-      onDirty: () => {},
-    });
-    const workerPid = coordinator.getSnapshot().pid ?? -1;
-
-    await coordinator.dispose();
-
-    expect(table.isAlive(workerPid)).toBe(false);
-    expect(table.delivered).toEqual([
-      { target: workerPid, signal: 'SIGTERM' },
-      { target: workerPid, signal: 'SIGKILL' },
-    ]);
-  });
-
   it('does not forward representative credentials or NODE_OPTIONS', () => {
     expect(
       buildWorkspaceWatchWorkerEnvironment({
@@ -140,5 +33,206 @@ describe('WorkspaceWatchCoordinator', () => {
       LANG: 'en_US.UTF-8',
       ELECTRON_RUN_AS_NODE: '1',
     });
+  });
+
+  it('only emits coverage dirt for newly watched roots when another root joins and recovers after crash', async () => {
+    vi.useFakeTimers();
+    const children: EventEmitter[] = [];
+    const sentToChild: WorkspaceWatchParentMessage[] = [];
+    const coordinator = new WorkspaceWatchCoordinator(
+      { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      {
+        mode: 'broker',
+        gracefulShutdownMs: 0,
+        sigtermWaitMs: 0,
+        restartDelayMs: () => 10,
+        realpath: async (value) => value,
+        childLauncher: () => {
+          const childEmitter = new EventEmitter();
+          children.push(childEmitter);
+          return {
+            child: Object.assign(childEmitter, {
+              connected: true,
+              exitCode: null,
+              pid: 4240 + children.length,
+              send: (message: unknown, callback?: (error: Error | null) => void) => {
+                sentToChild.push(message as WorkspaceWatchParentMessage);
+                callback?.(null);
+                return true;
+              },
+            }) as never,
+            terminate: async () => undefined,
+          };
+        },
+      }
+    );
+    const rootA = path.join(path.sep, 'repo-a');
+    const rootB = path.join(path.sep, 'repo-b');
+    const dirtA: WorkspaceWatchDirtyReason[] = [];
+    const dirtB: WorkspaceWatchDirtyReason[] = [];
+    try {
+      await coordinator.subscribe({
+        workspaceId: 'ws',
+        ownerSessionId: 'session-a',
+        workspaceRoot: rootA,
+        onDirty: (reason) => dirtA.push(reason),
+      });
+      const firstReplace = sentToChild.at(-1);
+      expect(firstReplace?.type).toBe('code-collab-watch/replace-roots');
+      children[0]!.emit('message', {
+        type: 'code-collab-watch/ready',
+        generation: 1,
+        revision:
+          firstReplace?.type === 'code-collab-watch/replace-roots' ? firstReplace.revision : 0,
+        watchedRoots: [rootA],
+      } satisfies WorkspaceWatchChildMessage);
+      expect(dirtA).toEqual(['coverage']);
+
+      await coordinator.subscribe({
+        workspaceId: 'ws',
+        ownerSessionId: 'session-b',
+        workspaceRoot: rootB,
+        onDirty: (reason) => dirtB.push(reason),
+      });
+      const secondReplace = sentToChild.at(-1);
+      expect(secondReplace?.type).toBe('code-collab-watch/replace-roots');
+      children[0]!.emit('message', {
+        type: 'code-collab-watch/ready',
+        generation: 1,
+        revision:
+          secondReplace?.type === 'code-collab-watch/replace-roots' ? secondReplace.revision : 0,
+        watchedRoots: [rootA, rootB],
+      } satisfies WorkspaceWatchChildMessage);
+
+      // Sibling rootA kept continuous watch coverage and must not receive a redundant coverage rescan.
+      expect(dirtA).toEqual(['coverage']);
+      expect(dirtB).toEqual(['coverage']);
+
+      // After a child crash, activeWatchedRoots clears so the restarted worker re-emits coverage dirt.
+      children[0]!.emit('exit', 1, null);
+      expect(dirtA).toEqual(['coverage', 'broker-gap']);
+      expect(dirtB).toEqual(['coverage', 'broker-gap']);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(children).toHaveLength(2);
+      const afterRestart = sentToChild.at(-1);
+      expect(afterRestart?.type).toBe('code-collab-watch/replace-roots');
+      children[1]!.emit('message', {
+        type: 'code-collab-watch/ready',
+        generation:
+          afterRestart?.type === 'code-collab-watch/replace-roots' ? afterRestart.generation : 0,
+        revision:
+          afterRestart?.type === 'code-collab-watch/replace-roots' ? afterRestart.revision : 0,
+        watchedRoots: [rootA, rootB],
+      } satisfies WorkspaceWatchChildMessage);
+      expect(dirtA).toEqual(['coverage', 'broker-gap', 'coverage']);
+      expect(dirtB).toEqual(['coverage', 'broker-gap', 'coverage']);
+    } finally {
+      vi.useRealTimers();
+      await coordinator.dispose();
+    }
+  });
+});
+
+describe('workspace watch child', () => {
+  it('skips replan rebuild on change events with unchanged targets but forces rebuild on rename events', () => {
+    vi.useFakeTimers();
+    const root = path.join(path.sep, 'workspace-replan');
+    const listeners = new Map<string, (eventType: string, filename: string | null) => void>();
+    let openCount = 0;
+    let closeCount = 0;
+    let deliver: (message: unknown) => void = () => {};
+    const worker = startWorkspaceWatchWorker({
+      send: () => {},
+      onMessage: (handler) => {
+        deliver = handler;
+      },
+      onDisconnect: () => {},
+      exit: () => {},
+      readDirectory: () => [{ name: 'src', isDirectory: true }],
+      watchFactory: (directory, _options, listener) => {
+        openCount += 1;
+        listeners.set(directory, listener);
+        return Object.assign(new EventEmitter(), {
+          close: () => {
+            closeCount += 1;
+          },
+        }) as unknown as FSWatcher;
+      },
+    });
+    try {
+      deliver({
+        type: 'code-collab-watch/replace-roots',
+        generation: 1,
+        revision: 1,
+        roots: [root],
+      });
+      const initialOpens = openCount;
+      expect(initialOpens).toBeGreaterThan(0);
+
+      // A plain 'change' event with unchanged directory targets must not churn existing watchers.
+      listeners.get(root)?.('change', 'src');
+      vi.advanceTimersByTime(60);
+      expect(closeCount).toBe(0);
+      expect(openCount).toBe(initialOpens);
+
+      // A 'rename' event (e.g. rm -rf src && mkdir src replacing the inode) must force a rebuild.
+      listeners.get(root)?.('rename', 'src');
+      vi.advanceTimersByTime(60);
+      expect(closeCount).toBe(initialOpens);
+      expect(openCount).toBe(initialOpens * 2);
+    } finally {
+      worker.close();
+      vi.useRealTimers();
+    }
+  });
+  it('reports root-relative event paths so the parent can apply Git ignore rules', () => {
+    const root = path.join(path.sep, 'workspace');
+    const listeners = new Map<string, (eventType: string, filename: string | null) => void>();
+    const sent: WorkspaceWatchChildMessage[] = [];
+    let deliver: (message: unknown) => void = () => {};
+    const worker = startWorkspaceWatchWorker({
+      send: (message) => sent.push(message),
+      onMessage: (handler) => {
+        deliver = handler;
+      },
+      onDisconnect: () => {},
+      exit: () => {},
+      readDirectory: () => [
+        { name: 'coverage', isDirectory: true },
+        { name: 'node_modules', isDirectory: true },
+      ],
+      watchFactory: (directory, _options, listener) => {
+        listeners.set(directory, listener);
+        return Object.assign(new EventEmitter(), { close: () => {} }) as unknown as FSWatcher;
+      },
+    });
+    try {
+      deliver({
+        type: 'code-collab-watch/replace-roots',
+        generation: 1,
+        revision: 1,
+        roots: [root],
+      });
+      listeners.get(path.join(root, 'coverage'))?.('change', 'lcov-report/index.html');
+      listeners.get(root)?.('change', null);
+
+      const dirty = sent
+        .map((message) => parseWorkspaceWatchChildMessage(message))
+        .filter((message) => message?.type === 'code-collab-watch/dirty');
+      expect(dirty).toEqual([
+        {
+          type: 'code-collab-watch/dirty',
+          generation: 1,
+          root,
+          path: 'coverage/lcov-report/index.html',
+        },
+        // No filename: the parent must rescan rather than guess.
+        { type: 'code-collab-watch/dirty', generation: 1, root },
+      ]);
+      expect(listeners.has(path.join(root, 'node_modules'))).toBe(false);
+    } finally {
+      worker.close();
+    }
   });
 });

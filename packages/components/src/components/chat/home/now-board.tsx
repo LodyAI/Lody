@@ -13,11 +13,11 @@ import {
   CircleX,
   GitMerge,
   GitPullRequest,
+  GitPullRequestDraft,
   Hand,
   ChevronDown,
   ChevronUp,
   History,
-  PencilLine,
   type LucideIcon,
 } from 'lucide-react';
 import { flushSync } from 'react-dom';
@@ -27,12 +27,15 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { HomeNowItem, HomeNowList, HomeNowModel, HomeNowReason } from '@/lib/home-now';
 import {
+  HOME_NOW_COLUMN,
   layoutHomeNow,
   type HomeNowBlock,
+  type HomeNowColumn,
   type HomeNowListKey,
   type HomeNowTotals,
 } from '@/lib/home-now-layout';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { WorkingGrid } from '@/ui/working-grid';
 import { FocusMotion, canAnimateFocus } from './focus-motion';
 import {
   Tile,
@@ -44,7 +47,9 @@ import {
 } from './tiles';
 
 const styles = stylex.create({
-  /* The board is two stacked columns, each list in its fixed one (`layoutHomeNow`). */
+  focusViewport: { overscrollBehavior: 'contain' },
+  movingScrollbar: { display: { default: 'flex', ':is([data-focus-moving] *)': 'none' } },
+  /* The board is two stacked columns, or one spanning both (a lone card). */
   columns: {
     display: 'grid',
     gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
@@ -52,14 +57,8 @@ const styles = stylex.create({
     gap: space[1.5],
     width: '100%',
   },
+  columnsSingle: { gridTemplateColumns: 'minmax(0, 1fr)' },
   column: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
-  /* The usage and the Codex reset side by side, inside one column. */
-  usagePair: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    gap: space[1.5],
-    minWidth: 0,
-  },
   count: {
     flexShrink: 0,
     minWidth: '1.5em',
@@ -202,29 +201,39 @@ const styles = stylex.create({
     outlineStyle: 'none',
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
-    lineHeight: 1,
+    lineHeight: text.footnoteLeading,
     textAlign: 'start',
     color: colors.label,
     cursor: 'pointer',
   },
   glyph: { flexShrink: 0, width: '14px', height: '14px' },
-  /* A running agent: a still accent dot. Nothing on the page pulses. */
-  dot: {
-    flexShrink: 0,
-    boxSizing: 'border-box',
-    width: '14px',
-    height: '14px',
-    borderWidth: '4px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
-    borderRadius: '50%',
-    backgroundClip: 'content-box',
-    backgroundColor: colors.accent,
+  working: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    color: colors.accent,
   },
   waiting: { color: colors.warning },
   failed: { color: colors.destructive },
   good: { color: colors.success },
   quiet: { color: colors.secondaryLabel },
+  /* Same 14px slot as the other row marks, so titles stay aligned. */
+  unreadSlot: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '14px',
+    height: '14px',
+  },
+  /* The 8px unread dot used on session rows. */
+  unreadDot: {
+    width: '8px',
+    height: '8px',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: 'hsl(var(--primary))',
+  },
   title: {
     flex: '1 1 auto',
     minWidth: 0,
@@ -241,10 +250,14 @@ const styles = stylex.create({
   },
   body: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 },
   pressable: { cursor: 'pointer' },
+  /* The quiet card's head: the mark and the words on one line. */
+  quietHead: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   summary: { display: 'inline-flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   summaryPart: { display: 'inline-flex', alignItems: 'center', gap: '3px' },
   /* Nothing of its kind: the part keeps its place in the line, faded. */
   summaryZero: { opacity: 0.45 },
+  /* Nothing at all is happening: one quiet phrase, in the same place the counters were. */
+  summaryQuiet: { color: colors.secondaryLabel },
 });
 
 const REASON_GLYPH: Record<HomeNowReason, { glyph: LucideIcon | null; tone: stylex.StyleXStyles }> =
@@ -252,16 +265,37 @@ const REASON_GLYPH: Record<HomeNowReason, { glyph: LucideIcon | null; tone: styl
     waiting: { glyph: Hand, tone: styles.waiting },
     working: { glyph: null, tone: styles.quiet },
     ciFailed: { glyph: CircleX, tone: styles.failed },
-    finished: { glyph: CircleCheck, tone: styles.good },
-    draft: { glyph: PencilLine, tone: styles.quiet },
+    // The unread dot is not a lucide glyph; ReasonMark draws it.
+    finished: { glyph: null, tone: styles.quiet },
+    draft: { glyph: GitPullRequestDraft, tone: styles.quiet },
     readyToMerge: { glyph: GitMerge, tone: styles.good },
     openPr: { glyph: GitPullRequest, tone: styles.quiet },
     recent: { glyph: History, tone: styles.quiet },
   };
 
+function RunningMark({ active = true }: { active?: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      {...stylex.props(styles.glyph, styles.working, !active && styles.quiet)}
+    >
+      <WorkingGrid {...(active ? {} : { scale: 'none', minOpacity: 1 })} />
+    </span>
+  );
+}
+
+function UnreadMark() {
+  return (
+    <span aria-hidden="true" {...stylex.props(styles.unreadSlot)}>
+      <span data-unread-dot="" {...stylex.props(styles.unreadDot)} />
+    </span>
+  );
+}
+
 function ReasonMark({ reason }: { reason: HomeNowReason }) {
+  if (reason === 'finished') return <UnreadMark />;
   const { glyph: Glyph, tone } = REASON_GLYPH[reason];
-  if (!Glyph) return <i aria-hidden="true" {...stylex.props(styles.dot)} />;
+  if (!Glyph) return <RunningMark />;
   return <Glyph aria-hidden="true" {...stylex.props(styles.glyph, tone)} />;
 }
 
@@ -291,7 +325,7 @@ function useAgo(nowMs: number) {
 const LIST_TITLES: Record<HomeNowListKey, [key: string, fallback: string]> = {
   attention: ['home.now.attention', 'Needs you'],
   running: ['home.now.running', 'Running'],
-  finished: ['home.now.finished', 'Just finished'],
+  finished: ['home.now.finished', 'Unread'],
   next: ['home.now.next', 'Worth continuing'],
 };
 
@@ -475,9 +509,9 @@ function NowFocus({
       <ScrollArea
         {...stylex.props(styles.focusScroll)}
         viewportRef={rowsRef}
-        viewportClassName="overscroll-contain"
+        viewportXstyle={styles.focusViewport}
         // Hidden while the frame moves (`focus-motion.ts` marks it), so no bar slides with it.
-        scrollbarClassName="[[data-focus-moving]_&]:hidden"
+        scrollbarXstyle={styles.movingScrollbar}
       >
         <ul {...stylex.props(styles.rows, styles.focusRowsFoot)}>
           {list.items.map((item, index) => (
@@ -531,16 +565,18 @@ export function homeNowTotals(model: HomeNowModel): HomeNowTotals {
 /**
  * What the person's agents are doing right now: what needs the person, what is running, what
  * just finished, and what is worth picking back up, beside the plan usage, since running out is
- * something to act on too. Every list keeps its fixed place, and how much each shows is
- * `layoutHomeNow`'s call: a row budget spent by priority, within the rows the window has room
- * for, in two columns with level bottoms. A row opens its session; "Show all" (or the tile
- * itself, while it hides rows) opens its whole list over its column. A pure picture of its props.
+ * something to act on too. Every list keeps its place — running and just finished swap sides
+ * only for a level board (`solveHomeNowColumn`) — and how much each shows is `layoutHomeNow`'s
+ * call: a row budget spent by priority, within the rows the window has room for, in two columns
+ * with level bottoms. A row opens its session; "Show all" (or the tile itself, while it hides
+ * rows) opens its whole list over its column. A pure picture of its props, `column` included.
  */
 export function NowBoard({
   model,
   agentIcon,
   nowMs,
   maxRows,
+  column = HOME_NOW_COLUMN,
   onOpenSession,
   ...usage
 }: UsageProps & {
@@ -550,8 +586,11 @@ export function NowBoard({
   nowMs: number;
   /** The rows one column has room for (`layoutHomeNow`); unlimited when absent. */
   maxRows?: number;
+  /** Which arrangement to speak with (`solveHomeNowColumn`); the level one when absent. */
+  column?: HomeNowColumn;
   onOpenSession?: (sessionId: string) => void;
 }) {
+  const { t } = useTranslation();
   const stageRef = useRef<HTMLDivElement>(null);
   const boardRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
@@ -641,23 +680,22 @@ export function NowBoard({
     });
   };
 
-  const layout = layoutHomeNow(homeNowTotals(model), usage.usage != null, maxRows);
+  const layout = layoutHomeNow(homeNowTotals(model), usage.usage != null, maxRows, column);
   const block = (item: HomeNowBlock) => {
     switch (item.kind) {
       case 'usage':
+        return <UsageTiles key="usage" {...usage} agentIcon={agentIcon} nowMs={nowMs} />;
+      case 'quiet':
         return (
-          <div key="usage" {...stylex.props(styles.usagePair)}>
-            <UsageTiles
-              {...usage}
-              agentIcon={agentIcon}
-              nowMs={nowMs}
-              areas={{
-                usage: { column: '1', row: '1' },
-                side: { column: '2', row: '1' },
-                wide: { column: '1 / span 2', row: '1' },
-              }}
-            />
-          </div>
+          <Tile key="quiet" testId="home-now-quiet">
+            <div {...stylex.props(styles.quietHead)}>
+              <CircleCheck aria-hidden="true" {...stylex.props(styles.glyph, styles.good)} />
+              <p {...stylex.props(tileStyles.value)}>{t('home.now.quiet', 'All quiet')}</p>
+            </div>
+            <p {...stylex.props(tileStyles.note)}>
+              {t('home.now.quietNote', 'Nothing is running or waiting on you.')}
+            </p>
+          </Tile>
         );
       case 'list':
         return (
@@ -678,7 +716,7 @@ export function NowBoard({
   const away = opened != null && !closing;
   return (
     <div ref={stageRef} data-testid="home-now" data-focus={opened?.key}>
-      <div {...stylex.props(styles.columns)}>
+      <div {...stylex.props(styles.columns, layout.columns.length === 1 && styles.columnsSingle)}>
         {layout.columns.map((column, index) => {
           // The column the opened list belongs to: it opens over this column only.
           const holds =
@@ -724,6 +762,11 @@ export function NowBoard({
  * What "now" says in the line: how many things need the person, how many agents run, how many
  * finished. All three always keep their places (a zero fades), so the line never changes shape
  * while the counts change.
+ *
+ * With nothing at all happening, the three zeros are noise: they read as three failures rather
+ * than as a quiet page. Then the line says so in one quiet phrase instead, and the shape of the
+ * segment changes with the state — a phrase is shorter than three counters, and the line is
+ * centred under the heading, so nothing else moves.
  */
 export function NowSummary({ model }: { model: HomeNowModel }) {
   const { t } = useTranslation();
@@ -737,16 +780,26 @@ export function NowSummary({ model }: { model: HomeNowModel }) {
     {
       key: 'running',
       count: model.running.total,
-      mark: <i aria-hidden="true" {...stylex.props(styles.dot)} />,
+      mark: <RunningMark active={model.running.total > 0} />,
       label: t('home.now.running', 'Running'),
     },
     {
       key: 'finished',
       count: model.finished.total,
-      mark: <CircleCheck aria-hidden="true" {...stylex.props(styles.glyph, styles.good)} />,
-      label: t('home.now.finished', 'Just finished'),
+      mark: <UnreadMark />,
+      label: t('home.now.finished', 'Unread'),
     },
   ];
+  const quiet = parts.every((part) => part.count === 0);
+  if (quiet) {
+    return (
+      <span data-testid="home-now-summary" data-summary="quiet" {...stylex.props(styles.summary)}>
+        <span {...stylex.props(styles.summaryPart, styles.summaryQuiet)}>
+          {t('home.now.allCaughtUp', 'All caught up')}
+        </span>
+      </span>
+    );
+  }
   return (
     <span data-testid="home-now-summary" {...stylex.props(styles.summary)}>
       {parts.map((part) => (

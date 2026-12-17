@@ -1,5 +1,8 @@
+import {
+  getLocalIpcServerCredentials,
+  matchesLocalIpcToken,
+} from '@lody/shared/node/local-ipc-auth';
 import { makeNodeLocalLoroWriterConnection } from '@lody/shared/node/local-loro-writer';
-import { closeProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
 import fs from 'node:fs';
 import net from 'node:net';
 import {
@@ -7,6 +10,7 @@ import {
   LocalLoroDataPlaneClientMessageSchema,
   LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+  roomKey,
   type LocalLoroDataPlaneClientMessage,
 } from '@lody/shared';
 import type {
@@ -58,10 +62,15 @@ export async function startLocalLoroDataPlaneServer(
 }
 
 async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise<void> {
-  const socketPath = getLocalLoroDataPlaneSocketPath();
+  const { token, pipeSuffix } = getLocalIpcServerCredentials();
+  const socketPath = getLocalLoroDataPlaneSocketPath(undefined, pipeSuffix);
   await removeStaleUnixSocket(socketPath, 'local_loro_data_plane_socket_in_use');
 
   const server = net.createServer((socket) => {
+    let authenticated = false;
+    let handshakeBytes = 0;
+    const authenticationDeadline = setTimeout(() => socket.destroy(), 5_000);
+    authenticationDeadline.unref();
     const connectionId = `dp:${process.pid}:${++connectionSeq}`;
     // Track engines this socket touched so we can drop its subscriptions on close.
     const touchedEngines = new Set<LocalLoroDataPlaneServerLegacy>();
@@ -69,23 +78,113 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
 
     const connection = makeNodeLocalLoroWriterConnection(connectionId, socket);
 
-    // Room topology/import messages retain connection order because join awaits
-    // real I/O and leave/update must not overtake it.
-    let roomMessageChain: Promise<void> = Promise.resolve();
+    // Preserve strict message ordering per (workspace, peer, room) while
+    // allowing independent rooms/workspaces/peers to progress concurrently so
+    // one cold SQLite->WASM load does not head-of-line block sibling rooms.
+    // Peer-wide `detach` acts as a barrier across all rooms of that peer.
+    const peerRoomChains = new Map<string, Map<string, Promise<void>>>();
+    const peerBarriers = new Map<string, Promise<void>>();
+    const controlChains = new Map<string, Promise<void>>();
+
+    const enqueueMessage = (
+      message: Exclude<LocalLoroDataPlaneClientMessage, { type: 'ping' }>
+    ): void => {
+      const run = () =>
+        socket.destroyed ? undefined : handleMessage(config, connection, touchedEngines, message);
+
+      if (message.type === 'join' || message.type === 'update' || message.type === 'leave') {
+        const peerKey = `${message.workspaceId}\0${message.peerId}`;
+        const rk = roomKey(message.room);
+        let roomMap = peerRoomChains.get(peerKey);
+        if (!roomMap) {
+          roomMap = new Map();
+          peerRoomChains.set(peerKey, roomMap);
+        }
+        const prev = roomMap.get(rk) ?? peerBarriers.get(peerKey) ?? Promise.resolve();
+        const next = prev
+          .then(run)
+          .catch((error) => logMessageHandlingError(config.logger, error))
+          .finally(() => {
+            if (roomMap?.get(rk) === next) {
+              roomMap.delete(rk);
+              if (roomMap.size === 0 && peerRoomChains.get(peerKey) === roomMap) {
+                peerRoomChains.delete(peerKey);
+              }
+            }
+          });
+        roomMap.set(rk, next);
+        return;
+      }
+
+      if (message.type === 'detach') {
+        const peerKey = `${message.workspaceId}\0${message.peerId}`;
+        const pending: Promise<void>[] = [];
+        const existingRooms = peerRoomChains.get(peerKey);
+        if (existingRooms) {
+          for (const chain of existingRooms.values()) pending.push(chain);
+          peerRoomChains.delete(peerKey);
+        }
+        const existingBarrier = peerBarriers.get(peerKey);
+        if (existingBarrier) pending.push(existingBarrier);
+        const prev =
+          pending.length > 0 ? Promise.all(pending).then(() => undefined) : Promise.resolve();
+        const barrier = prev
+          .then(run)
+          .catch((error) => logMessageHandlingError(config.logger, error))
+          .finally(() => {
+            if (peerBarriers.get(peerKey) === barrier) {
+              peerBarriers.delete(peerKey);
+            }
+          });
+        peerBarriers.set(peerKey, barrier);
+        return;
+      }
+
+      const controlKey = message.workspaceId;
+      const prev = controlChains.get(controlKey) ?? Promise.resolve();
+      const next = prev
+        .then(run)
+        .catch((error) => logMessageHandlingError(config.logger, error))
+        .finally(() => {
+          if (controlChains.get(controlKey) === next) {
+            controlChains.delete(controlKey);
+          }
+        });
+      controlChains.set(controlKey, next);
+    };
 
     const splitLines = createJsonLineSplitter({
       onLine: (line) => {
+        if (!authenticated) {
+          let hello: unknown;
+          try {
+            hello = JSON.parse(line);
+          } catch {
+            socket.destroy();
+            return;
+          }
+          if (
+            !hello ||
+            typeof hello !== 'object' ||
+            !('type' in hello) ||
+            hello.type !== 'authenticate' ||
+            !('token' in hello) ||
+            !matchesLocalIpcToken(token, hello.token)
+          ) {
+            socket.destroy();
+            return;
+          }
+          authenticated = true;
+          clearTimeout(authenticationDeadline);
+          socket.setTimeout(CONNECTION_IDLE_TIMEOUT_MS);
+          socket.write(`${JSON.stringify({ type: 'authenticated' })}\n`);
+          return;
+        }
         const message = parseLine(connection, line);
         if (!message) {
           return;
         }
-        roomMessageChain = roomMessageChain
-          .then(() =>
-            socket.destroyed
-              ? undefined
-              : handleMessage(config, connection, touchedEngines, message)
-          )
-          .catch((error) => logMessageHandlingError(config.logger, error));
+        enqueueMessage(message);
       },
       maxBufferBytes: config.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
       // Defense-in-depth only (compliant senders enforce the frame budget and
@@ -93,6 +192,10 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
       // connection alive — destroying the socket would take down every room of
       // every window multiplexed over it.
       onOverflow: () => {
+        if (!authenticated) {
+          socket.destroy();
+          return;
+        }
         connection.send({
           type: 'error',
           protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
@@ -103,7 +206,17 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
     });
     // Hand the splitter raw bytes: it owns the stateful UTF-8 decode, so a
     // multi-byte character straddling a socket chunk boundary survives.
-    socket.on('data', (chunk) => splitLines(chunk));
+    socket.on('data', (chunk: Buffer) => {
+      if (!authenticated) {
+        const newline = chunk.indexOf(0x0a);
+        handshakeBytes += newline < 0 ? chunk.length : newline;
+        if (handshakeBytes > 1024) {
+          socket.destroy();
+          return;
+        }
+      }
+      splitLines(chunk);
+    });
 
     // Dead-peer cleanup half of the idle watchdog (the relay pings often enough
     // that a healthy connection never trips this).
@@ -113,6 +226,7 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
     });
 
     socket.on('close', () => {
+      clearTimeout(authenticationDeadline);
       activeClientSockets.delete(socket);
       for (const engine of touchedEngines) {
         const release = () => engine.handleDisconnectLegacy(connectionId);
@@ -250,14 +364,14 @@ async function stopInner(): Promise<void> {
   activeClientSockets.clear();
   if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
   // The close event registered the recovery owners before server.close resolves.
-  // Failures leave those owners and the application writer available for retry.
+  // Failures leave those owners available for retry. The process writer is shared
+  // with every workspace engine, so its application owner releases it afterwards.
   await Promise.all(
     [...connectionReleases].map(async (release) => {
       await release();
       connectionReleases.delete(release);
     })
   );
-  await closeProcessLocalLoroWriterLegacy();
   dataPlaneServer = null;
   activeSocketPath = null;
   if (socketPath && process.platform !== 'win32' && fs.existsSync(socketPath))

@@ -16,6 +16,7 @@ Ownership: [README.md](README.md).
   facts; its selection has no history lease.
   Map history indexes to rows. Collapsed activity is one row; expanded details
   are siblings, never nested scrollers or fixed-height panels.
+  Manual disclosure scrolling follows [the header-position contract](README.md#manual-disclosures).
 - Native selection retains its row corridor and history leases: hold prose/folding,
   keep actions live, release on clear. [Contract](README.md#native-text-selection).
 - `buildChatStreamItems()` must drop empty assistant entries and de-duplicate
@@ -24,34 +25,38 @@ Ownership: [README.md](README.md).
   targets; never overlay or persist it.
 - Empty state stays outside the list even with an empty leading Fragment; zero-height
   caches can hide the first user row. Keep activity labels/tones and one header inset.
-- Creation cards: [contract](README.md#creation-progress). Bind status to the
-  target Turn and subscribe only to its title; `progressMessageId` prevents
-  duplicates. Share a five-card scroller; retain full hydration.
-  Keep concrete cards; hide contentless successes and their empty batch rows.
+- Progress cards: [contract](README.md#creation-progress). Bind status to the
+  target Turn and subscribe only to its title; `progressMessageId` deduplicates
+  creates only. Group same-kind cards (create or chat) in a five-card scroller;
+  retain hydration. Keep concrete cards; hide contentless successes and empty batches.
+- The scroll-to-latest control reveals its arrow during live work on hover or keyboard
+  focus through StyleX ancestor selectors; never add presence state for that swap.
 
 ## Turn Folding And Layout
 
-- Finished turns keep the answer/result tail visible and fold earlier work;
-  streaming turns stay expanded.
-- The final answer is the contiguous text run before trailing never-collapsed
-  items. Walk backward over adjacent text blocks to the first non-text boundary.
-- Plan approval cuts an `AssistantTurnRenderSegment` in a live turn. Match ACP
-  kind `switch_mode`, never a title (`plan-surface.ts`). Keep `workBlockKeys`,
-  `hasVisibleFinalContent`, last-item visibility and `expandedWorkedGroups` per
-  segment; expansion keys include it. Only the last segment shows duration;
-  earlier ones say "Finished working".
-- `shouldUseWorkedGroup` requires a finished turn, foldable work, and visible
-  final content outside `workBlockKeys`. A cancelled/interrupted or tool-only
-  turn with no answer stays expanded; `message.finished` cannot prove
-  completion alone. A reused entry reopening upstream
+- Work regions start expanded while streaming and may be folded by the reader.
+  Finished turns keep the final contiguous text run before trailing attachments,
+  plans and notices visible, and fold earlier text with thoughts and tool calls.
+  Apply this rule per plan segment regardless of ACP phase or provider.
+  Interrupted work without a visible result stays expanded. Expanded details keep
+  chronological order, with the header before the first work item.
+- Plan approval cuts a live turn by ACP kind `switch_mode`, never title.
+  `plan-surface.ts` prefers nonempty `rawInput.plan` over replaceable tool content.
+  Keep `workBlockKeys`, `hasVisibleFinalContent`, last-item visibility and expansion
+  keys per segment. Only the last segment shows duration; earlier segments say
+  "Finished working".
+- A finished `shouldUseWorkedGroup` requires foldable work and visible final
+  content outside `workBlockKeys`. A cancelled/interrupted or tool-only turn
+  with no answer stays expanded; `message.finished` cannot prove completion
+  alone. A reused entry reopening upstream
   must clear `finished` and `endedAt` (see
   `apps/cli/src/session/AGENTS.md`).
-- Thought and tool rows share one compact transparent timeline, 13px, no glyphs:
-  the verb says the kind of step. Execute calls are not cards. Disclosure labels
-  lead; the chevron trails (desktop: hover-only, body type, no fill). Only builtin DeepSeek Harness retains thought rows in expandable
-  activity groups; pure thoughts default open unless explicitly collapsed. Other providers
-  keep thoughts hidden.
-  Assistant footers show config, not author identity.
+- Thought/tool timelines are compact, transparent, 13px and glyph-free; verbs label
+  steps. Execute calls are not cards. Disclosure labels lead, chevrons trail
+  (desktop: hover-only, body type, no fill). Every provider shows thoughts:
+  adjacent thoughts and tools share one default-closed group; explicit toggles win
+  (opening one pins its `WorkedGroup` open unless closed; see [README](README.md#manual-disclosures)).
+  Thought prose uses answer typography, secondary ink and shared work folding. Footers show config, not author identity.
 - An expanded tool step is ONE `ToolDetailSheet` (`tool-call-detail.tsx`): composer
   fill + card shadow, no header restating the row, sections in content order. Only
   the command is highlighted, via the Shiki worker; output stays ANSI text. Drop
@@ -65,10 +70,14 @@ Ownership: [README.md](README.md).
   has no footer.
 - Streaming replies use a direct Copy action and turn-config info (set at open);
   Fork controls and loading need a finished turn.
+- Post-switch fork blocking (`lastAgentSwitchedTurnIndex`) reverse-scans hydrated `message` and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`, rendering `AgentSwitchedMeta` notices.
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
-  footer sit at `conversation.railInset`; expansion never shifts content right.
+  footer sit at `conversation.railInset`; thought prose aligns with its label.
   Footer bleed is trailing-only (`-mr-[7px]`). See `AssistantTurnAlignment.stories`.
+- The trailing row (`trailingContent`: pending sends, continuation notes) is
+  full-bleed like the scroller, so each item mounts its own `ConversationColumn`.
+  Stream rows never rely on the row shell for width or gutter.
 - Follow the StyleX [spacing contract](../../../../../specs/conversation-rhythm.md).
   User rows own `responseGap`; assistant tails own `roundGap` (desktop: including
   footer/metadata; mobile: below the footer).
@@ -82,6 +91,11 @@ Ownership: [README.md](README.md).
 
 ## Content Contracts
 
+- Conversation file-path candidates become interactive only for an absolute path
+  or an exact match in the owning Session's file index. Unconfirmed relative paths
+  keep their text/code presentation. Open known targets directly; copy actions use
+  the authored path without file resolution or a worktree picker.
+
 - Child cancel requires subagentCancellation/subagentEvents v1, `support.cancel`
   and an exact parent turn; never Stop the parent or invent state. Dialogs reuse
   parent renderers/grouping, one scroller, and read run bodies only while open:
@@ -92,10 +106,10 @@ Ownership: [README.md](README.md).
   hosts require CSS typed division. Stream engine: live turns only;
   remounts show existing text immediately and animate only additions.
 - Rendering and search share CJK emphasis rules.
-- A Mermaid diagram in a message is a still preview until a pointer click
-  activates it, and an unmodified wheel is NEVER taken — activated or not.
-  Deactivation preserves pan/zoom and activation adds no outline; see the
-  [inline view contract](../../../../../specs/mermaid-inline-view.md).
+- A Mermaid diagram in a message is drawn inline, not as a card, and is a still
+  preview until a pointer click activates it. An unmodified wheel is NEVER taken
+  — activated or not. Deactivation preserves pan/zoom and activation adds no
+  outline; see the [inline view contract](../../../../../specs/mermaid-inline-view.md).
   `mermaid-diagram-viewer.tsx` stays the only full-screen surface, reached from
   the block's action bar. Invariants:
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
@@ -116,7 +130,7 @@ Ownership: [README.md](README.md).
   dialog resends the same content as a new ordinary message, then marks the old
   entry `canceled` while retaining the marker as a tombstone. Never automatically
   dispatch or revive the old turn.
-- Frozen Agent/Role names/icons never use human profiles or live catalogs. Human names
+- Frozen Agent/Role and external authors never use human profiles or live catalogs. Human names
   sit right of time; only desktop avatars open accessible name/email cards.
 - Attachment layout, preview continuity, and mobile previews follow
   [session-files-rendering.md](session-files-rendering.md).
@@ -125,3 +139,4 @@ Ownership: [README.md](README.md).
 - Live file Markdown images and plain-text image links use the owning file provider:
   same-machine reads are automatic; remote ones need a per-image click. Anonymous
   shares never get this resolver. Release own Blob URLs; drop late reads.
+- Allowlist `lody://today/...` via `parseTodayLink` in `markdownUrlTransform`, rendering clickable chips only when `useTodayLinkNavigator()` is live and `!readonly` (inert `<span>` in read-only shares).

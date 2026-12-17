@@ -3,12 +3,37 @@
 `CLAUDE.md` symlinks here. Edit `AGENTS.md` only.
 
 - `turn-notification-audience.ts` interprets exact input provenance, not Session
-  parent/opened-by metadata. Provenance is not authorization; requester identity
-  stays frozen in the execution invocation. Missing RPC history is unknown.
+  parent/opened-by metadata. `turnNotificationAudience(authorInput)` strictly
+  reflects causal sender provenance (`'agent'` vs `'user'`) and never overrides
+  causal sender for `_lodyStandaloneCreate`; `resolveEffectiveTurnAudience` and
+  `notificationOrigins` elevate `_lodyStandaloneCreate` to human alerting so
+  `getActiveInvocationContext().sender` stays accurate for `REVERSE_CHAT_FORBIDDEN`
+  and plugin telemetry. Provenance is not authorization; requester identity stays
+  frozen in the execution invocation. Missing RPC history is unknown.
+- Completion and in-turn upload activity updates pass `{ alertUser, settleIfLatest }`
+  through `SessionDocument.setLastMessageAt` via `computeActivityWatermarkPatch`
+  inside `activityWrites`: quiet Agent-consumed turns preserve any prior human
+  `unreadMessageAt` watermark (`shouldAlertUserForActiveTurn` gates in-turn upload
+  timestamps), and end-of-turn `settleIfLatest` never runs a second unserialized
+  `upsertDocMeta` that could lower `settledAt` or clobber a newer `snoozedUntil`.
 - Execution freezes one terminal fact after resource/Inbox settlement and the final
   Stop check. Release the prompt slot before awaiting `onTurnOutcome`; the existing Host
   work drain owns delivery through shutdown, independently of Inbox launch. Never retry the callback
   or re-run Agent work to notify.
+- `session/turn-completion.ts` gates successful completion publication after release:
+  persist the actual history backend, then confirm its history/control sync for an
+  attached remote generation. Local-only needs local durability, not cloud sync.
+  Only confirmation retries, for at most 30s; unconfirmed completion logs a warning
+  and publishes neither unread nor success. Failure attention stays independent.
+  Freeze activity time before waking successors; never lower activity metadata.
+  Shutdown cancels confirmation before the Host drain; begun writes remain owned.
+- A Turn whose agent still reports native work at release publishes success only
+  after that work settles; if the process ends first (including ACP child exit or
+  reaching Antigravity's cap unsettled), it awaits an interruption notice on a live
+  document before flushing completion and alerts an `unknown` result. That wait
+  holds no write and is not owned bookkeeping; a newer Turn, Stop, archive/delete,
+  or shutdown withdraws it
+  ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-18-gc-respects-native-agent-work.md#completion-signals)).
 - MessageHandler consumes the actual AttentionItem (source, scope, outcome) and
   `notifyTurnOutcome` submits mobile through the legacy-named cloud adapter. It
   projects user terminal outcomes into a latest control-document
@@ -29,8 +54,13 @@
   input before accepting an Operation, or reject retryably without persisting it.
 - Permission push and silent Live Activity sync are independent. Provider
   acceptance cannot suppress an ordinary permission alert.
+- A fresh `desktop-foreground` presence entry for the recipient, found in any
+  workspace this daemon hosts, skips only the terminal-outcome mobile push. Live
+  Activity sync, the desktop projection and permission/question pushes are unchanged.
+  Suppress only on positive evidence: an unreadable, unjoined or stale presence
+  sends. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-agent-native-attention.md#focused-desktop-mobile-suppression-2026-11-17).
 - Best-effort delivery is intentional. No notification database, outbox, pending
-  TTL, background retry, reconnect replay, lock-to-mobile handoff or exactly-once
+  TTL, notification-send retry, reconnect replay, lock-to-mobile handoff or exactly-once
   protocol. Existing execution/Operation persistence and recovery are unchanged.
 - Never await notification work before the provider prompt. Outcomes belong at
   finalization; errors, cancellations and unknown results are not success/idle.
@@ -40,7 +70,11 @@
 - Presentation reads at most 32 exact originating inputs after execution release,
   under a document lease; larger/mixed batches use the conversation name. Resolve
   project display names locally, never GitHub or full filesystem paths. Mobile
-  display names cross the cloud/provider boundary; raw tool inputs/errors do not.
+  display names and optional reply excerpts cross the cloud/provider boundary.
+  `TurnOutcomeFact.assistantTurnId` freezes the actual output entry before release;
+  `MessageHandler.buildNotificationPresentation` reads that one entry for the excerpt,
+  never the latest reply or the original delegated input. Missing/unreadable output
+  preserves existing context. Raw tool inputs/errors are not separately attached.
 - Scheduled prepared user turns use ordinary result policy; do not special-case
   `SessionMeta.scheduleId` or parse prompt text to choose whether to notify.
 - Public `notifySessionCompleted` cloud/IPC names remain compatibility boundaries.

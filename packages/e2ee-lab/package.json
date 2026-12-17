@@ -30,7 +30,6 @@
     "./key-round": "./src/platform/key-round.ts",
     "./http-identity": "./src/platform/http-identity.ts",
     "./workspace-session": "./src/platform/workspace-session.ts",
-    "./snapshot-cache": "./src/platform/snapshot-cache.ts",
     "./synthetic-protection": "./src/platform/synthetic-protection.ts",
     "./full-session": "./src/platform/full-session.ts",
     "./actions": "./src/platform/action-executor.ts",
@@ -50,16 +49,17 @@
   },
   "scripts": {
     "typecheck": "tsgo --noEmit",
-    "test": "vitest run --no-file-parallelism",
+    "test": "vitest run",
     "check": "pnpm typecheck && pnpm test",
     "format": "oxfmt 'src/**/*.ts' 'test/**/*.ts' 'test/**/*.mts'",
     "format:check": "oxfmt --check 'src/**/*.ts' 'test/**/*.ts' 'test/**/*.mts'",
     "lab": "node bin/e2ee-lab.mjs"
   },
   "dependencies": {
+    "@lody/cloud-api": "workspace:*",
     "@lody/e2ee-core": "workspace:*",
     "@loro-dev/streams-client": "catalog:",
-    "@loro-dev/sqlite-riverrun": "0.3.0",
+    "@loro-dev/sqlite-riverrun": "0.5.0",
     "effect": "catalog:",
     "@loro-dev/streams-crdt": "catalog:",
     "loro-crdt": "catalog:",
@@ -69,11 +69,11 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "typescript": "catalog:",
-    "vitest": "3.2.4",
+    "vitest": "catalog:",
     "oxfmt": "^0.65.0",
     "tsx": "4.23.7",
     "@types/better-sqlite3": "catalog:",
-    "@lody/cloud-api": "workspace:*"
+    "@lody/e2ee-client": "workspace:*"
   },
   "bin": {
     "e2ee-lab": "./bin/e2ee-lab.mjs"

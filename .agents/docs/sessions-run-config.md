@@ -22,6 +22,18 @@ Older agents advertising `collaboration_mode` retain
 their `default`/`plan` select values; do not rewrite those cached contracts into
 new wire ids. A live `configOptions` snapshot determines the current controls.
 
+A capability snapshot's `configOptions` describe only the model that was current
+when it was taken. A refresh a person asks for on a built-in agent switches the
+probe session to every model and stores each model's own options in
+`acpModelConfigOptions` rows, one stored list shared by every model that reported it; selectors and CLI/MCP validation compose the selected
+model's options from them, falling back to the snapshot for an unrecorded model
+([design](../notes/proposed/architecture/2026-11-11-observed-model-config-options.md)).
+Live ACP model switches and `config_option_update` events passively record the active
+model's options into the same rows, Role authoring skips borrowed model-dependent
+defaults, and session defaults and composer drafts scope effort and multi-tier speed
+(`off` / `fast` / `ultrafast`) under each `modelId`
+([per-model session config](../notes/implemented/architecture/2026-11-23-per-model-session-config-and-same-replica-flock-authority.md)).
+
 Scope: `packages/components/src/components/sessions`. Binding rules and the
 pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
@@ -32,9 +44,11 @@ this page is the full text of the rules summarised there.
   `child-tab-empty-state.tsx`; it uses the same `px-3` + `ConversationColumn` as
   the composer, so its right edge and max width must stay aligned automatically.
   Desktop run knobs are TWO footer buttons from `desktop-run-config-menu.tsx`:
-  `DesktopRunConfigMenu` (`[agent icon] model · reasoning ⌄` face; dropdown =
-  Agent/Model/Interaction/Reasoning plus provider-defined select side submenus +
-  Plan/Fast toggle rows) and
+  `DesktopRunConfigMenu` (`[agent icon] model · reasoning ⌄` face, plus Plan
+  and speed glyphs: Fast is lucide's `Zap`, Ultrafast the stacked
+  `StackedZapIcon`, with the tier name only in the glyph's `aria-label` and the
+  menu; dropdown = Agent/Model/Interaction/Reasoning plus provider-defined select
+  side submenus, including the Speed select, + Plan/Fast toggle rows) and
   `DesktopPermissionModeButton` (permission icon + full name; flat permission
   list). Its tooltip/aria noun follows what the face resolved — "Permission"
   only for an explicit `_permission` option, otherwise the provider's selector
@@ -44,22 +58,23 @@ this page is the full text of the rules summarised there.
   modes; provider interaction modes stay inside the run-config dropdown. Both
   are also used by the desktop chat landing; `DesktopRunConfigMenu` receives an
   explicit agent selection/machine scope rather than reading `SessionMeta`.
+  For an explicitly scoped machine, Agent options come from its known config
+  catalog even while presence is offline or pending. A blank child tab can change
+  its draft Agent without waiting for online status; empty scopes stay empty,
+  and existing-conversation locks still apply.
   All side submenus, including Role, anchor to their own trigger rows.
   Option-only panels use top-edge alignment; searchable Model panels lift their
   search header above the row so the option area starts beside it when space permits.
   The shared menu primitive opens toward inline-end
   (right in LTR); horizontal collisions may flip the side, and vertical collisions
-  shift the popup within the viewport. Searchable model menus use the same trigger
+  shift the popup within the viewport. When neither side fits, the product
+  `ui/menu.tsx` measures the submenu as it mounts and switches it to Base UI's
+  side-`shift` mode, so it covers part of the parent instead of being clipped;
+  option widths cap at `--available-width`. Searchable model menus use the same trigger
   anchor while filtering, with dimensions determined by the current results.
   Submenus do not center against the whole parent
   popup or clamp to its bottom. Intent:
   [run-config submenu placement](../../specs/composer-run-config-submenu-placement.md).
-  Builtin DeepSeek Harness sessions using a non-Pro model show the same linked
-  delegation-cost warning here and in `MobileRunConfigSheet`: until upstream DSH
-  fixes child-route inheritance, a delegated child may use the session's
-  creation-time DeepSeek-V4-Pro seed rather than the parent's visible model.
-  Keep the warning tied to that agent/model combination and its upstream
-  discussion rather than turning it into a global banner.
   Agent/Model/Reasoning option selection closes the dropdown and must not return
   keyboard focus to its trigger; Plan/Fast toggle rows intentionally stay open.
   Once the model list reaches `OPTION_SEARCH_MIN_OPTIONS`
@@ -103,11 +118,31 @@ this page is the full text of the rules summarised there.
   draft, its current revision re-seeds the composer after an edit, and its
   instruction is frozen into the first Turn before draft promotion.
 
-  **An existing session** (`useSessionAgentRole`) can NOT: its agent, machine,
-  and runtime are fixed. So it offers only Roles bound to that exact machine +
-  Agent Config (the model provider shown by the composer) and applies only their
-  RUN CONFIG, which is exactly what transfers: model / reasoning / permission
-  are the values a session can still change every turn. Keep the Role's real
+  **An existing session** (`useSessionAgentRole`) keeps its machine fixed, so it
+  offers only Roles bound to that exact machine + active Agent Config (either
+  the committed `SessionMeta` config or a staged same-machine handover target)
+  and applies only their RUN CONFIG, which is what moves across turns: model /
+  reasoning / permission. When the target machine advertises `sessionAgentSwitch`,
+  non-empty conversations allow selecting another Agent Config on the same
+  machine at next handover through `useSessionAgentSwitch` and `AgentLockMode`
+  (`'unlocked' | 'switch-only' | 'locked'`; keep `agent_preset` locked in
+  `'switch-only'` mode and lock switching during `queuedEdit` while hiding the
+  switch banner): staging a switch captures a revision-fenced draft state in
+  `useSessionAgentSwitch`, resolves the baseline across active queue items
+  (skipping paused rows) and any in-flight promoted switch turn via
+  `resolveInFlightTurnAgentConfigId` before falling back to committed
+  `SessionMeta`, keeps `committedAgentConfig` isolated for non-composer
+  consumers (skills, queued-item config summaries, share images, and capacity
+  auto-retry, which pins its `agentConfigOverride` and durable run config to
+  the committed agent without consuming staged switch drafts),
+  resets run-config preferences and permissions to target defaults so higher
+  source permissions never carry over, omits `agentConfigId` from turn inputs
+  when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
+  warning banner about prompt cache reset and bounded text replay with quick
+  revert, retires any live ACP process on execution, starts a fresh native session
+  without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
+  records an `agent_switched` notice divider that bounds `Edit & Resend` and
+  `Fork` to subsequent turns. Keep the Role's real
   availability so a stale binding stays visible but cannot be selected. The
   Role's INSTRUCTION is not applied, because a prompt prefix belongs to the
   first turn of a session the Role creates. The row is NOT gated on
@@ -124,7 +159,10 @@ this page is the full text of the rules summarised there.
   document is ready. Keep the known logical Turn lineage as its supersession
   fence: queue promotion, deletion, reordering, and older history backfill are
   not newer Turns; consume a draft only when the authoritative current Turn
-  moves to a previously unseen key. Role
+  moves to a previously unseen key. A composer edit of a queued Turn selects in
+  its own scope keyed by the row (run-config draft target and Role choice),
+  seeded from the row's frozen values, so the Session's unsent choices survive
+  the edit ([queue edit](../../specs/message-queue.md#editing-in-the-composer)). Role
   selection and Turn submission stay disabled until the Session document is
   ready because its transient provider defaults are not a valid run config.
   Programmatic Turns inherit the current
@@ -185,10 +223,10 @@ this page is the full text of the rules summarised there.
   deliberately absent: a sentence about what one value allows belongs to the
   Role editor, not to a scan of what is pinned. Its machine is passed
   in rather than looked up, so the pane stays renderable without the workspace's
-  machine-visibility context. Its two
-  panes grow with their content up to 14rem, then scroll
-  independently. Create stays at the bottom of the Role list pane while its
-  rows scroll; it has no separator above it. The detail pane's header flows
+  machine-visibility context. The two-pane submenu has a fixed 14rem height so
+  previewing another Role does not resize it; its panes scroll independently.
+  The compact list grows with its content up to 14rem. Create stays at the bottom
+  of the Role list pane while its rows scroll; it has no separator above it. The detail pane's header flows
   into the pinned values without a divider. The parent, permission, and Role
   menus retain the shared `@lody/ui` popup inset; neither list compensates for
   it with custom horizontal margins. The Role editor is a Dialog and is
@@ -207,7 +245,34 @@ this page is the full text of the rules summarised there.
   generations; remote Turns and navigation preserve unsent edits. Returning to the
   same target restores its draft. Confirmed deletion and account teardown invalidate
   stale callbacks. See [private run-config drafts](../../specs/session-run-config-drafts.md).
-  Landing and new-session drafts retain their component-local selection lifetime.
+  `useAcpSessionConfigSelectionState` chooses edit storage through a
+  discriminated `storage` union (`'local' | 'landing-draft' | 'session-draft'`),
+  and every storage mode shares one pure edit reducer (`applyAcpSessionConfigEditTable`
+  in `lib/acp-session-config-selection.ts`) for per-model option migration.
+  Chat Landing's unsent run-config edits and discriminated Role draft live in
+  `chatLandingRunConfigDraftsAtom` (mutated solely via
+  `updateChatLandingRunConfigDraftAtom`) keyed by `chatLandingDraftKey` and per
+  `${machineId}:${agentId}` target so desktop route unmounts preserve explicit
+  model, reasoning effort, mode, and option selections through first send;
+  reads fence purely without mutating the store so transient remount frames
+  (`targetKey === null` or unhydrated Role catalogs) never wipe stored edits.
+  Accepted sends, embedded-landing unmounts, and account teardown clear them;
+  keep this store separate from `sessionRunConfigDraftsAtom`, whose entries
+  `doc-meta.ts` probes as persisted session docs. Child-tab drafts persist
+  resolved selections on `DraftSessionTab` and merge flat overrides over
+  per-model agent defaults through `overlayFlatAcpSessionConfigPreferences`.
+  Every accepted manual send (landing, child-tab draft or existing Session)
+  records its run config through `learnAgentStartDefaults` as that Provider's
+  device-local start values and as a Recently used entry, because a person who
+  fixes a permission inside a conversation wants the next one to start that way.
+  Scheduled saves and Role-applied Turns are not learned (a Role's values are
+  the Role's), and planning never becomes a start value: `plan_mode` and
+  `collaboration_mode` are dropped and a `plan` permission keeps the one learned
+  before it. The Provider's synced `sessionDefaults` win over learned values for
+  whatever they name; the permission menu's "Use for new conversations" row and
+  the Agent settings "Default permission" field write `sessionDefaults.modeId`
+  or the `_permission` option through `lib/agent-permission-default.ts`, and
+  never offer Plan.
   Never reintroduce a
   reducer that stores the resolved selection or an effect that reconciles it —
   two dispatches disagreeing about a runtime-omitted key plus options rebuilt
@@ -274,6 +339,10 @@ this page is the full text of the rules summarised there.
   only once the workspace catalog can answer — before that, "not in the list"
   means "not loaded yet", so the stored id must not be overwritten with null.
   `SessionMeta.agentRoleId`/`agentRoleRevision` record provenance only.
+  Configuration-source caching retains detached tail metadata, memoized by weak
+  message identity, and lazy index rows for older user turns. This preserves array
+  reuse without retaining evicted message bodies. The [streaming-cost decision](../notes/implemented/bug-fix/2026-09-16-streaming-cost-scales-with-conversation-length.md)
+  explains the full tail configuration and lazy historical-source distinction.
   A Role also appears in **Recently used**, because a Role IS one of those whole
   combinations: the record carries `agentRoleId`, that id is part of
   `getRecentRunConfigKey` (the same knobs picked by hand are a DIFFERENT entry —
@@ -286,8 +355,10 @@ this page is the full text of the rules summarised there.
   its `inputConfig`; `resolveSessionConversationConfig` reads the latest accepted
   or queued Turn. ACP `config_option_update`/`current_mode_update` events update
   the separate shared `SessionDoc.acpRuntimeConfig` baseline, causally fenced by
-  the driving `userTurnId`. A queued Turn and a newer accepted Turn always beat
-  an older runtime event. Apply that shared baseline only to composer fields the
+  the driving `userTurnId`. The composer checks that identity against indexed
+  configuration sources, so unloaded message bodies cannot discard a valid runtime
+  baseline and revive an older Plan request. A queued Turn and a newer accepted Turn
+  always beat an older runtime event. Apply that shared baseline only to composer fields the
   local user has not edited; local unsent choices remain a private draft until
   send freezes them into a Turn. Never infer runtime config from a permission
   click or its history outcome: consent is not proof that the agent applied the
@@ -296,6 +367,10 @@ this page is the full text of the rules summarised there.
   fixes) are different: they create a new user Turn and must freeze a supported
   non-Plan mode into that Turn's `inputConfig`; they still must not mutate local
   composer state as a substitute for agent-confirmed runtime projection.
+  Sending does not require a `sessionConfiguration` capability: [#2185](https://github.com/LodyAI/Lody/pull/2185)
+  reverted confirmed-revision admission because it blocked existing execution machines.
+  [#2211](https://github.com/LodyAI/Lody/pull/2211) fixes the demonstrated Plan hydration
+  case through indexed Turn identity while retaining legacy behavior.
   `DesktopMachineMenu` is the matching elevated machine picker used by chat landing.
   Both render on the app-wide DropdownMenu surface (color-mix bg + layered
   float shadow). The old bottom bar row is gone: machine name + workdir badge moved to

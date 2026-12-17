@@ -1,12 +1,17 @@
+import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space, radius } from '@lody/ui/tokens/scales.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
-import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore } from 'lucide-react';
+import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore, CircleAlert } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
-import { cn } from '@/lib/utils';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
-import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
+import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
+import {
+  getSessionLaunchConfigLegacyFields,
+  hasUnseenFailedLatestTurn,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
@@ -43,6 +48,7 @@ import {
 import { isArchivedOutsideWorkspace, isSessionTabClosed } from '@/lib/session-tab-url';
 import { AdaptiveTabStrip, AdaptiveTabStripItem } from './adaptive-tab-strip';
 import { SESSION_PAGE_CONTAINER_CLASS } from './session-conversation-page';
+import { dndPointerPoint } from '@/lib/dnd-pointer';
 import {
   armSessionMentionDrag,
   clearSessionMentionDrag,
@@ -65,14 +71,16 @@ type SessionTabBarVariant = 'mixed' | 'session' | 'viewer';
 type MaybePromiseVoid = void | Promise<void>;
 
 interface SessionTabBarProps {
+  as?: 'div' | 'header';
   variant?: SessionTabBarVariant;
+  readOnly?: boolean;
   parentSession: SessionMeta;
   childSessions: SessionMeta[];
   draftTabs: DraftSessionTab[];
   archivedChildSessions: SessionMeta[];
   activeTabSessionId: string;
   onTabSelect: (tabId: string) => MaybePromiseVoid;
-  onNewTab: () => MaybePromiseVoid;
+  onNewTab?: () => MaybePromiseVoid;
   onTabRename?: (sessionId: SessionId, title: string) => MaybePromiseVoid;
   onTabClose?: (tabId: string) => MaybePromiseVoid;
   onTabRestore?: (sessionId: SessionId) => MaybePromiseVoid;
@@ -92,8 +100,8 @@ interface SessionTabBarProps {
   rightSlot?: React.ReactNode;
   /** Optional element rendered before the tab list (e.g. sidebar expand). */
   leftSlot?: React.ReactNode;
-  /** Extra classes on the bar root (e.g. macOS traffic-light inset). */
   className?: string;
+  xstyle?: stylex.StyleXStyles;
   /**
    * Dropping a session tab onto the conversation inserts a mention of it.
    * Parent tabs use HTML5 drag; child session tabs share the strip's pointer
@@ -105,6 +113,7 @@ interface SessionTabBarProps {
 const savingPulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
 
 const styles = stylex.create({
+  workingSpinner: { color: 'hsl(var(--tab-active-accent) / 1)' },
   tab: {
     position: 'relative',
     display: 'flex',
@@ -117,12 +126,12 @@ const styles = stylex.create({
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: 'transparent',
-    borderRadius: 'var(--radius-md)',
+    borderRadius: radius.medium,
     paddingInline: space[3],
     fontSize: '0.9em',
     cursor: 'default',
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
@@ -141,6 +150,11 @@ const styles = stylex.create({
     width: '12px',
     height: '12px',
     color: 'hsl(var(--status-warning))',
+  },
+  failedIcon: {
+    width: '12px',
+    height: '12px',
+    color: 'hsl(var(--destructive))',
   },
   closedUnreadMark: {
     display: 'block',
@@ -210,6 +224,7 @@ const styles = stylex.create({
   hiddenAction: {
     opacity: {
       default: 0,
+      ':focus-visible': 1,
       [stylex.when.ancestor(':where([role="tab"]):hover')]: {
         default: null,
         '@media (hover: hover)': 1,
@@ -261,7 +276,7 @@ const styles = stylex.create({
       },
     },
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
     backgroundColor: {
@@ -328,7 +343,7 @@ const styles = stylex.create({
     textAlign: 'left',
     fontSize: '0.9em',
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to',
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
     backgroundColor: {
@@ -374,20 +389,6 @@ const styles = stylex.create({
     maxHeight: '15rem',
   },
 });
-
-function clientPointFromDragEnd(event: DragEndEvent): { x: number; y: number } | null {
-  const source = event.activatorEvent;
-  if (
-    !source ||
-    !('clientX' in source) ||
-    !('clientY' in source) ||
-    typeof source.clientX !== 'number' ||
-    typeof source.clientY !== 'number'
-  ) {
-    return null;
-  }
-  return { x: source.clientX + event.delta.x, y: source.clientY + event.delta.y };
-}
 
 function getTabLabel(
   session: SessionMeta,
@@ -464,6 +465,7 @@ function TabContent({
      answer stays invisible until the user happens to click the tab. Suppressed
      on the ACTIVE tab because that surface is the one clearing unread — the dot
      would be a flash between the click and the read receipt landing. */
+  const isFailed = !isActive && hasUnseenFailedLatestTurn(session);
   const isUnread = !isActive && sessionHasUnreadMessages(session);
   const label = getTabLabel(session, isParent, defaultTitle, t);
   // A lone tab has no close button: there is nothing to switch to, and closing
@@ -502,6 +504,7 @@ function TabContent({
         if (!isEditing) void onTabSelect(session.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (isEditing) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -515,7 +518,7 @@ function TabContent({
         }
       }}
     >
-      {/* ONE status slot, priority-ordered `waiting > working > unread > agent`,
+      {/* ONE status slot, priority-ordered `waiting > working > failed > unread > agent`,
           matching the sidebar row and the mobile tab sheet. `isWaiting` must be
           tested BEFORE `isWorking`: a permission request is also live presence,
           so the busy spinner would otherwise swallow the one state that needs
@@ -527,7 +530,16 @@ function TabContent({
         {isWaiting ? (
           <Hand {...stylex.props(styles.waitingIcon)} />
         ) : isWorking ? (
-          <Spinner className="h-3 w-3 text-tab-active-accent" />
+          <Spinner
+            diameter="calc(var(--spacing) * 3)"
+            className={stylex.props(styles.workingSpinner).className}
+          />
+        ) : isFailed ? (
+          <CircleAlert
+            data-session-tab-failed=""
+            strokeWidth={2.25}
+            {...stylex.props(styles.failedIcon)}
+          />
         ) : isUnread ? (
           <span
             data-session-tab-unread=""
@@ -632,6 +644,7 @@ function DraftTabContent({
         void onSelect(draft.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           void onSelect(draft.id);
@@ -715,6 +728,7 @@ function ViewerTabContent({
         void onSelect(tab.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           void onSelect(tab.id);
@@ -794,7 +808,9 @@ type SortableItemData =
   | { kind: 'viewer'; tab: ViewerTabItem };
 
 export const SessionTabBar = memo(function SessionTabBar({
+  as = 'div',
   variant = 'mixed',
+  readOnly = false,
   parentSession,
   childSessions,
   draftTabs,
@@ -814,10 +830,11 @@ export const SessionTabBar = memo(function SessionTabBar({
   rightSlot,
   leftSlot,
   className,
+  xstyle,
   onMentionSession,
 }: SessionTabBarProps) {
   const { t } = useTranslation();
-  const windowDragClass = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
   useListKeyboardNavigation({ scopeId: WORKSPACE_FOCUS_SCOPES.sessionConversation });
   const defaultTitle = t('sessions.untitled', 'Untitled session');
   const showSessionTabs = variant !== 'viewer';
@@ -825,7 +842,7 @@ export const SessionTabBar = memo(function SessionTabBar({
   const showParentTab = showSessionTabs && !isSessionTabClosed(parentSession, workspaceArchived);
   const showViewerTabs = variant !== 'session';
   // An archived workspace is review-only: no new conversation until Restore.
-  const showNewTabButton = variant !== 'viewer' && !workspaceArchived;
+  const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
   const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
   const [editDraft, setEditDraft] = useState('');
@@ -949,7 +966,7 @@ export const SessionTabBar = memo(function SessionTabBar({
       const { active, over } = event;
       const activeId = String(active.id);
       const overId = over ? String(over.id) : null;
-      const point = clientPointFromDragEnd(event);
+      const point = dndPointerPoint(event);
       // Tab droppables stay the closest collision even when the pointer is in
       // the conversation below, so mention wins whenever the pointer is there.
       const droppedOnConversation =
@@ -1004,27 +1021,27 @@ export const SessionTabBar = memo(function SessionTabBar({
         ? activeTabSessionId
         : null;
 
-  const newTabButton = showNewTabButton ? (
-    <button
-      type="button"
-      className={cn(stylex.props(styles.barAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
-      onClick={() => {
-        void onNewTab();
-      }}
-      aria-label={t('sessions.tabs.newTab', 'New tab')}
-    >
-      <Plus {...stylex.props(styles.actionGlyph)} />
-    </button>
-  ) : null;
+  const newTabButton =
+    showNewTabButton && onNewTab ? (
+      <button
+        type="button"
+        className={cn(stylex.props(styles.barAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
+        onClick={() => {
+          void onNewTab();
+        }}
+        aria-label={t('sessions.tabs.newTab', 'New tab')}
+      >
+        <Plus {...stylex.props(styles.actionGlyph)} />
+      </button>
+    ) : null;
+
+  const barStyleProps = stylex.props(styles.bar, windowDragStyle, xstyle);
+  const Container = as;
 
   return (
-    <div
-      className={cn(
-        SESSION_PAGE_CONTAINER_CLASS,
-        stylex.props(styles.bar).className,
-        windowDragClass,
-        className
-      )}
+    <Container
+      className={cn(SESSION_PAGE_CONTAINER_CLASS, barStyleProps.className, className)}
+      style={barStyleProps.style}
     >
       {leftSlot ? (
         <div
@@ -1043,10 +1060,12 @@ export const SessionTabBar = memo(function SessionTabBar({
         aria-label={t('sessions.tabs.label', 'Session tabs')}
         // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
         className={stylex.props(styles.adaptiveStrip).className}
-        // A little more than the 6px tab gap, so the first tab reads as part of
-        // the strip rather than attached to the sidebar edge.
-        paddingLeft={8}
-        paddingRight={8}
+        // A filled first pill needs more than the 6px inter-tab gap from the
+        // workspace card's left edge, or it hugs the card's 14px corner. A solo tab
+        // has no fill, and a leading slot already supplies its own 8px gap, so
+        // those keep the tight 3px inset that leaves the label where it was.
+        paddingLeft={soloTab || leftSlot ? 3 : 8}
+        paddingRight={3}
       >
         {showParentTab && (
           <AdaptiveTabStripItem itemId={parentSession.id}>
@@ -1055,7 +1074,7 @@ export const SessionTabBar = memo(function SessionTabBar({
               isActive={!hasActiveViewerTab && parentSession.id === activeTabSessionId}
               isEditing={editingTabId === parentSession.id}
               isParent={true}
-              html5MentionDrag={!soloTab}
+              html5MentionDrag={!soloTab && !readOnly}
               {...sharedTabProps}
             />
           </AdaptiveTabStripItem>
@@ -1115,23 +1134,26 @@ export const SessionTabBar = memo(function SessionTabBar({
           <ClosedTabsPopover
             archivedSessions={archivedChildSessions}
             workspaceArchived={workspaceArchived}
+            readOnly={readOnly}
             onRestore={onTabRestore}
           />
         )}
         {rightSlot}
       </div>
-    </div>
+    </Container>
   );
 });
 
 export function ClosedTabsPopover({
   archivedSessions,
   workspaceArchived,
+  readOnly = false,
   onRestore,
 }: {
   archivedSessions: SessionMeta[];
   /** Reopening a tab never unarchives; only archived children of a live workspace restore. */
   workspaceArchived: boolean;
+  readOnly?: boolean;
   onRestore: (sessionId: SessionId) => MaybePromiseVoid;
 }) {
   const { t } = useTranslation();
@@ -1178,7 +1200,7 @@ export function ClosedTabsPopover({
           {t('sessions.tabs.closedTabs', 'Closed conversations')}
         </Tooltip.Content>
       </Tooltip.Root>
-      <Popover.Content align="end" className="w-72 p-0" sideOffset={4}>
+      <Popover.Content align="end" padding="none" width="calc(var(--spacing) * 72)" sideOffset={4}>
         <div {...stylex.props(styles.popoverHeader)}>
           <p {...stylex.props(styles.popoverTitle)}>
             {t('sessions.tabs.closedTabs', 'Closed conversations')}
@@ -1191,9 +1213,11 @@ export function ClosedTabsPopover({
               const time = formatRelativeTime(session.lastMessageAt ?? session.createdAt, t);
               const restoresArchive = isArchivedOutsideWorkspace(session, workspaceArchived);
               const ActionIcon = restoresArchive ? ArchiveRestore : Undo2;
-              const actionLabel = restoresArchive
-                ? t('archive.restore', 'Restore session')
-                : t('sessions.tabs.reopenTab', 'Reopen conversation');
+              const actionLabel = readOnly
+                ? label
+                : restoresArchive
+                  ? t('archive.restore', 'Restore session')
+                  : t('sessions.tabs.reopenTab', 'Reopen conversation');
               return (
                 <button
                   key={session.id}
@@ -1202,14 +1226,14 @@ export function ClosedTabsPopover({
                   onClick={() => {
                     void onRestore(session.id);
                   }}
-                  aria-label={`${actionLabel}: ${label}`}
+                  aria-label={readOnly ? label : `${actionLabel}: ${label}`}
                 >
                   <span {...stylex.props(styles.closedStatus)}>
                     <ClosedConversationStatus session={session} />
                   </span>
                   <span {...stylex.props(styles.closedLabel)}>{label}</span>
                   <span {...stylex.props(styles.closedTime)}>{time}</span>
-                  <ActionIcon {...stylex.props(styles.closedActionIcon)} />
+                  {readOnly ? null : <ActionIcon {...stylex.props(styles.closedActionIcon)} />}
                 </button>
               );
             })}
@@ -1230,7 +1254,7 @@ function ClosedConversationStatus({ session }: { session: SessionMeta }) {
         aria-label={t('sessions.waitingPermission', 'Waiting for permission')}
       />
     );
-  if (status) return <Spinner className="h-3 w-3" />;
+  if (status) return <Spinner diameter="calc(var(--spacing) * 3)" />;
   if (closedSessionHasUnreadMessages(session))
     return (
       <span

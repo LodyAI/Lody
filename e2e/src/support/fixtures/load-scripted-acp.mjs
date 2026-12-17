@@ -49,8 +49,8 @@ async function emitText(client, sessionId, text) {
 
 const agent = acp
   .agent({ name: 'lody-heavy-load-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {},
     agentInfo: { name: 'Lody Heavy Load Agent', version: '1' },
   }))

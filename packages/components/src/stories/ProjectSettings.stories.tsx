@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import {
@@ -10,11 +11,26 @@ import {
 import {
   ProjectSettingsView,
   type AddableProjectMachine,
+  type MultiRepoProjectRow,
   type ProjectSettingsSection,
   type ProjectSettingsRow,
   type GithubProjectSettingsSection,
 } from '@/components/settings/project-settings';
 import { SettingsStoryProviders } from './settings-story-shell';
+const storyLayout = stylex.create({
+  frame: {
+    marginInline: 'auto',
+    height: 'min(90vh, 950px)',
+    maxWidth: '1100px',
+    overflow: 'hidden',
+    borderRadius: 'var(--radius-xl)',
+    borderStyle: 'solid',
+    borderWidth: '1px',
+    borderColor: 'hsl(var(--border) / 1)',
+    backgroundColor: 'hsl(var(--background) / 1)',
+    padding: 'calc(var(--spacing) * 4)',
+  },
+});
 
 const machineLocal = 'machine-local' as MachineId;
 const machineRemote = 'machine-remote' as MachineId;
@@ -31,7 +47,8 @@ function makeRow(
   machineName: string,
   name: string,
   rootPath: string,
-  sharedWithTeam: boolean
+  sharedWithTeam: boolean,
+  machineSharedWithTeam = true
 ): ProjectSettingsRow {
   return {
     key,
@@ -44,10 +61,13 @@ function makeRow(
       rootPath,
       createdAtMs: 1,
     },
-    sharedWithTeam,
+    sharing: {
+      kind: 'toggleable',
+      sharedWithTeam,
+      machineSharedWithTeam,
+      isUpdating: false,
+    },
     conversationCount: sharedWithTeam ? 12 : 3,
-    isUpdating: false,
-    canUpdateSharing: true,
     worktreeSetup: emptySetup,
     isWorktreeSetupLoading: false,
     isWorktreeSetupSaving: false,
@@ -160,6 +180,7 @@ const baseAddableMachines: AddableProjectMachine[] = [
 
 function StoryWrapper({
   sections = baseSections,
+  multiRepoProjects,
   githubSections = baseGithubSections,
   addableMachines = baseAddableMachines,
   isLoading = false,
@@ -168,6 +189,7 @@ function StoryWrapper({
   initialProjectKey = null,
 }: {
   sections?: ProjectSettingsSection[];
+  multiRepoProjects?: readonly MultiRepoProjectRow[];
   githubSections?: GithubProjectSettingsSection[];
   addableMachines?: AddableProjectMachine[];
   isLoading?: boolean;
@@ -179,22 +201,42 @@ function StoryWrapper({
   const [currentGithubSections, setCurrentGithubSections] = useState(githubSections);
 
   return (
-    <div className="mx-auto h-[min(90vh,950px)] max-w-[1100px] overflow-hidden rounded-xl border border-border bg-background p-4">
+    <div {...stylex.props(storyLayout.frame)}>
       <ProjectSettingsView
         sections={currentSections}
+        multiRepoProjects={multiRepoProjects}
         githubSections={currentGithubSections}
         isLoading={isLoading}
         githubProjectsLoading={false}
         initialProjectKey={initialProjectKey}
         onSharedWithTeamChange={async (row, sharedWithTeam) => {
           setCurrentSections((prev) =>
-            prev.map((section) => ({
-              ...section,
-              rows: section.rows.map((current) =>
-                current.key === row.key ? { ...current, sharedWithTeam } : current
-              ),
-            }))
+            prev.map((section) =>
+              section.machineId !== row.machineId
+                ? section
+                : {
+                    ...section,
+                    sharedWithTeam: sharedWithTeam ? true : section.sharedWithTeam,
+                    rows: section.rows.map((current) =>
+                      current.key === row.key && current.sharing.kind === 'toggleable'
+                        ? {
+                            ...current,
+                            sharing: {
+                              ...current.sharing,
+                              sharedWithTeam,
+                              machineSharedWithTeam: sharedWithTeam
+                                ? true
+                                : current.sharing.machineSharedWithTeam,
+                            },
+                          }
+                        : current
+                    ),
+                  }
+            )
           );
+        }}
+        onOpenMachineSettings={(machineId) => {
+          console.info('Open machine settings', machineId);
         }}
         addableMachines={addableMachines}
         onAddLocalProject={(machineId) => {
@@ -457,6 +499,20 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {};
+
+export const ProjectTypes: Story = {
+  args: {
+    multiRepoProjects: [
+      {
+        id: 'multi-repo',
+        name: 'Lody',
+        memberCount: 5,
+        boundMachineId: machineLocal,
+        canManage: false,
+      },
+    ],
+  },
+};
 
 export const SingleMachine: Story = {
   args: {

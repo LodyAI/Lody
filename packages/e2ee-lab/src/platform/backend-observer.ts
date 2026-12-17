@@ -1,5 +1,7 @@
 import { openSqliteConnection } from '@lody/e2ee-core/internal';
-import { isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 
@@ -26,6 +28,39 @@ const Metadata = Schema.Struct({
   byteLength: Schema.Int,
   bodyType: Schema.Literal('blob'),
 });
+const StoredBody = Schema.Struct({
+  body: Schema.Uint8Array,
+  filePath: Schema.NullOr(Schema.String),
+  digest: Schema.NullOr(Schema.Uint8Array),
+});
+
+function readSnapshotFile(
+  dataDir: string,
+  name: string,
+  byteLength: number,
+  digest: Uint8Array | null
+): Uint8Array {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.snap$/u.test(name) || digest?.length !== 32)
+    throw fail('corrupt');
+  const file = openSync(
+    join(dataDir, 'snapshots', name),
+    constants.O_RDONLY | constants.O_NOFOLLOW
+  );
+  try {
+    const stat = fstatSync(file);
+    if (!stat.isFile() || stat.size !== byteLength) throw fail('corrupt');
+    const body = new Uint8Array(byteLength);
+    if (
+      readSync(file, body) !== byteLength ||
+      !createHash('sha256').update(body).digest().equals(digest)
+    )
+      throw fail('corrupt');
+    return body;
+  } finally {
+    closeSync(file);
+  }
+}
+
 export interface LabBackendBytesRow {
   readonly kind: 'entry' | 'snapshot';
   readonly model: 'loro' | 'flock';
@@ -40,21 +75,24 @@ export interface LabBackendBytesRow {
 /** Read actual raw backend bytes, including physically retained entries hidden
  * by snapshot retention. This is a bounded insider observation, never history
  * recovery, ledger authority, decryption, or a change to backend retention.
- * The locked sqlite-riverrun 0.3.0 schema is the sole native storage format here. */
+ * Riverrun 0.5.0 stores large snapshot bodies outside SQLite. */
 export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
   readonly path: string;
+  readonly dataDir: string;
   readonly genesis: Bytes.GenesisHash;
   /** Optional smaller observation budget; the fixed caps cannot be raised. */
   readonly budget?: { readonly maxRows: number; readonly maxBytes: number };
 }) {
-  const path = input.path,
-    rowLimit = input.budget?.maxRows ?? maxRows,
+  const { path, dataDir } = input;
+  const rowLimit = input.budget?.maxRows ?? maxRows,
     byteLimit = input.budget?.maxBytes ?? maxBytes;
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
   const org = Buffer.from(genesis.toBytes()).toString('hex');
   if (
     typeof path !== 'string' ||
     !isAbsolute(path) ||
+    typeof dataDir !== 'string' ||
+    !isAbsolute(dataDir) ||
     !Number.isSafeInteger(rowLimit) ||
     rowLimit < 1 ||
     rowLimit > maxRows ||
@@ -84,7 +122,7 @@ export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
               .prepare(`SELECT CAST(p.id AS TEXT) AS storageId,s.stream_id AS model,
                 NULL AS startOffset,NULL AS endOffset,
                 printf('%020d',p.snapshot_offset) AS snapshotOffset,
-                length(p.body) AS byteLength,typeof(p.body) AS bodyType
+                p.byte_length AS byteLength,typeof(p.body) AS bodyType
                 FROM streams s JOIN snapshots p ON p.stream_id_fk=s.id
                 WHERE s.bucket_id=? AND s.stream_id IN ('loro','flock') LIMIT ?`)
               .all(org, rowLimit - entryMetadata.length + 1);
@@ -106,19 +144,24 @@ export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
                 metadata.push({ ...row, kind });
               }
             }
-            const readEntry = db.prepare(`SELECT e.body FROM entries e
+            const readEntry =
+              db.prepare(`SELECT e.body, NULL AS filePath, NULL AS digest FROM entries e
               JOIN streams s ON e.stream_id_fk=s.id
               WHERE e.id=? AND s.bucket_id=? AND s.stream_id=? AND length(e.body)=?`);
-            const readSnapshot = db.prepare(`SELECT p.body FROM snapshots p
+            const readSnapshot =
+              db.prepare(`SELECT p.body, p.file_rel_path AS filePath, p.sha256 AS digest
+              FROM snapshots p
               JOIN streams s ON p.stream_id_fk=s.id
-              WHERE p.id=? AND s.bucket_id=? AND s.stream_id=? AND length(p.body)=?`);
+              WHERE p.id=? AND s.bucket_id=? AND s.stream_id=? AND p.byte_length=?
+                AND ((p.storage_kind='inline' AND p.file_rel_path IS NULL AND length(p.body)=p.byte_length)
+                  OR (p.storage_kind='file' AND p.file_rel_path IS NOT NULL AND length(p.body)=0))`);
             const models = {
               loro: { entries: 0, snapshots: 0, bytes: 0 },
               flock: { entries: 0, snapshots: 0, bytes: 0 },
             };
             const rows: LabBackendBytesRow[] = [];
             for (const row of metadata) {
-              const found = Schema.decodeUnknownResult(Schema.Struct({ body: Schema.Uint8Array }))(
+              const found = Schema.decodeUnknownResult(StoredBody)(
                 (row.kind === 'entry' ? readEntry : readSnapshot).get(
                   row.storageId,
                   org,
@@ -126,8 +169,12 @@ export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
                   row.byteLength
                 )
               );
-              if (Result.isFailure(found) || found.success.body.length !== row.byteLength)
-                throw fail('corrupt');
+              if (Result.isFailure(found)) throw fail('corrupt');
+              const stored = found.success;
+              const body =
+                stored.filePath === null
+                  ? new Uint8Array(stored.body)
+                  : readSnapshotFile(dataDir, stored.filePath, row.byteLength, stored.digest);
               const { kind, model, storageId, startOffset, endOffset, snapshotOffset } = row;
               rows.push(
                 Object.freeze({
@@ -137,7 +184,7 @@ export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
                   startOffset,
                   endOffset,
                   snapshotOffset,
-                  body: new Uint8Array(found.success.body),
+                  body,
                 })
               );
               models[model][kind === 'entry' ? 'entries' : 'snapshots']++;
@@ -150,7 +197,7 @@ export const observeLabBackendBytes = Effect.fnUntraced(function* (input: {
                 a.storageId.localeCompare(b.storageId)
             );
             return Object.freeze({
-              source: 'sqlite-riverrun-0.3.0' as const,
+              source: 'sqlite-riverrun-0.5.0' as const,
               genesis: org,
               rows: Object.freeze(rows),
               metadata: Object.freeze({

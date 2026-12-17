@@ -7,7 +7,8 @@ import Conf from 'conf'
 import {
   backupAuthStorageFile,
   createRecoveringAuthStorage,
-  openAuthStorageBackend
+  openAuthStorageBackend,
+  makeOfflineAuthIdentityCache
 } from './auth-storage.ts'
 
 // Synthetic stand-in for safeStorage: only ciphertext produced under the
@@ -89,6 +90,54 @@ void test('a value is never dropped while the keychain cannot answer', async (t)
   }
 })
 
+void test('a temporarily locked or denied keychain preserves stored credentials until unlocked', async (t) => {
+  const { path, open } = fixture(t)
+  const { store } = open()
+  const value = encrypt('{"better-auth.session_token":"live"}')
+  store.set('better-auth.cookie', value)
+  const recoveries = []
+  let lockedError = new Error('Keychain is locked (errSecInteractionNotAllowed)')
+  const auth = createRecoveringAuthStorage(
+    {
+      path,
+      get: (key) => store.get(key, null),
+      set: (key, next) => store.set(key, next),
+      delete: (key) => store.delete(key)
+    },
+    {
+      encryptedKeys: ['better-auth.cookie'],
+      cipher: {
+        isReady: () => true,
+        isEncryptionAvailable: () => true,
+        decryptString: (buffer) => {
+          if (lockedError) throw lockedError
+          return buffer.toString('utf8').slice(CURRENT_KEY.length)
+        }
+      },
+      backup: (source) => backupAuthStorageFile(source),
+      onRecovered: (recovery) => recoveries.push(recovery)
+    }
+  )
+
+  for (const error of [
+    new Error(
+      'Error while decrypting the ciphertext provided to safeStorage.decryptString. Decryption is not available.'
+    ),
+    new Error('Keychain is locked (errSecInteractionNotAllowed)'),
+    new Error('User canceled keychain authorization'),
+    Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+  ]) {
+    lockedError = error
+    assert.equal(auth.getItem('better-auth.cookie'), null)
+    assert.equal(store.get('better-auth.cookie', null), value)
+    assert.deepEqual(recoveries, [])
+  }
+
+  lockedError = null
+  assert.equal(auth.getItem('better-auth.cookie'), value)
+  assert.deepEqual(recoveries, [])
+})
+
 void test('an unparsable auth store is moved aside and reopened empty', async (t) => {
   const { path, open, storage } = fixture(t)
   writeFileSync(path, '{"better-auth": {"cookie": "trunc')
@@ -97,4 +146,24 @@ void test('an unparsable auth store is moved aside and reopened empty', async (t
   assert.equal(readFileSync(opened.backupPath, 'utf8'), '{"better-auth": {"cookie": "trunc')
   assert.equal(storage(opened.store).getItem('better-auth.cookie'), null)
   assert.equal(opened.store.size, 0)
+})
+
+void test('offline E2EE identity survives reopening without an expiry and only matches its token', (t) => {
+  const { open, path } = fixture(t)
+  const cache = (store) =>
+    makeOfflineAuthIdentityCache({
+      get: (key) => store.get(key, null),
+      set: (key, value) => store.set(key, value),
+      delete: (key) => store.delete(key)
+    })
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  cache(open().store).remember('synthetic-device-session', 'account-one')
+  t.mock.timers.tick(8 * 24 * 60 * 60 * 1000)
+  assert.equal(readFileSync(path, 'utf8').includes('synthetic-device-session'), false)
+  const reopened = cache(open().store)
+  assert.equal(reopened.read('synthetic-device-session'), 'account-one')
+  assert.equal(reopened.read('other-session'), null)
+  assert.equal(reopened.read(null), null)
+  reopened.clear()
+  assert.equal(cache(open().store).read('synthetic-device-session'), null)
 })

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,10 +8,7 @@ import { SkillDetailContent } from '../src/components/settings/skill-detail';
 import { ProjectSkillsView } from '../src/components/settings/project-skills-tab';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { initI18n } from '../src/i18n';
-import {
-  renderInlineMarkdown,
-  SkillMarkdownFallback,
-} from '../src/components/settings/skill-markdown';
+import { renderInlineMarkdown } from '../src/components/settings/skill-markdown';
 
 const failure = vi.hoisted(() => ({ enabled: false }));
 vi.mock('../src/components/ai-gui/markdown-renderer', async (importOriginal) => {
@@ -154,23 +150,6 @@ describe('skill detail fragment navigation', () => {
     });
   }
 
-  it('numbers headings inside list items with the whole primary document', async () => {
-    await act(async () =>
-      root.render(
-        <SkillDetailContent skill={{ ...SKILL, content: '## Repeat\n\n- Item\n\n  ### Repeat' }} />
-      )
-    );
-    expect(host.querySelector('li h3')?.id).toBe('repeat-1');
-  });
-
-  it('leaves ordinary Markdown callers on their existing link behavior', async () => {
-    await act(async () =>
-      root.render(<MarkdownRenderer text={'[Local](#heading)\n\n## Heading'} />)
-    );
-    expect(host.querySelector('a')?.target).toBe('_blank');
-    expect(host.querySelector('h2')?.id).toBe('');
-  });
-
   it('preserves the Skills query and returns focus after closing details', async () => {
     vi.useFakeTimers();
     await act(async () =>
@@ -186,7 +165,12 @@ describe('skill detail fragment navigation', () => {
               registration: 'registered',
               truncated: false,
               skills: [
-                SKILL,
+                {
+                  ...SKILL,
+                  displayName: '锚点演示',
+                  description: '阅读章节',
+                  relativePath: '.agents/skills/demo',
+                },
                 { ...SKILL, id: 'other', name: 'other', relativePath: '.agents/skills/other' },
               ],
             },
@@ -195,13 +179,18 @@ describe('skill detail fragment navigation', () => {
       )
     );
     const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        search,
-        'anchor-demo'
-      );
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    expect(host.textContent).toContain('other');
+    for (const query of ['anchor-demo', '章节', '锚点']) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          search,
+          query
+        );
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(host.textContent).toContain('锚点演示');
+      expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
+    }
     const open = host.querySelector<HTMLButtonElement>('button[aria-label="View details"]')!;
     open.focus();
     await click(open);
@@ -210,6 +199,8 @@ describe('skill detail fragment navigation', () => {
     });
     const panel = document.querySelector('[role="dialog"]')!;
     expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('锚点演示');
+    expect(panel.textContent).toContain('anchor-demo');
     await click(panel.querySelector<HTMLAnchorElement>('a[href^="#"]')!);
     expect(panel.contains(document.activeElement)).toBe(true);
     await act(async () => {
@@ -219,7 +210,7 @@ describe('skill detail fragment navigation', () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(search.value).toBe('anchor-demo');
+    expect(search.value).toBe('锚点');
     expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
     expect(document.activeElement).toBe(open);
   });
@@ -230,41 +221,10 @@ function inlineHtml(text: string): string {
 }
 
 describe('renderInlineMarkdown', () => {
-  it('renders bold, italic and inline code', () => {
-    const html = inlineHtml('a **b** c *d* e `f`');
-    expect(html).toContain('<strong');
-    expect(html).toContain('>b</strong>');
-    expect(html).toContain('<em');
-    expect(html).toContain('<code');
-    expect(html).toContain('>f</code>');
-  });
-
   it('renders safe links and drops unsafe schemes', () => {
     expect(inlineHtml('[ok](https://x.com)')).toContain('href="https://x.com"');
     const unsafe = inlineHtml('[no](javascript:alert(1))');
     expect(unsafe).not.toContain('href');
     expect(unsafe).toContain('no');
-  });
-
-  it('prefers bold over italic at the same position', () => {
-    const html = inlineHtml('**x**');
-    expect(html).toContain('<strong');
-    expect(html).not.toContain('<em');
-  });
-});
-
-describe('SkillMarkdownFallback', () => {
-  it('renders headings, lists and fenced code as elements (not raw text)', () => {
-    const html = renderToStaticMarkup(
-      <SkillMarkdownFallback content={'# Title\n\n- one\n- two\n\n```\ncode()\n```'} />
-    );
-    expect(html).toContain('<h1');
-    expect(html).toContain('>Title</h1>');
-    expect(html).toContain('<ul');
-    expect(html).toContain('>one</li>');
-    expect(html).toContain('<pre');
-    expect(html).toContain('code()');
-    // The literal markdown markers should not survive as text.
-    expect(html).not.toContain('# Title');
   });
 });

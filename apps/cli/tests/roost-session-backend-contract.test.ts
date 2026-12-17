@@ -1,8 +1,13 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { signExecutionIntent } from '@lody/e2ee-core/protocol';
+import { E2EE_INTENT_KIND, encodeE2eeIntentRecord, turnExecutionDigest } from '@lody/shared';
+import { envelopeFixture } from '../../../packages/e2ee-core/test/keys/fixture';
+import { makeVerifiedExecutionIntent } from '../src/lib/e2ee/execution-intent-verification';
+import { prepareReplacement } from '@lody/shared/history-writer';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { LoroRepo } from 'loro-repo';
 import { LoroDoc } from 'loro-crdt';
 import { Cause, Effect, Exit, Fiber } from 'effect';
@@ -10,13 +15,8 @@ import { TestClock } from 'effect/testing';
 import Database from 'better-sqlite3';
 import {
   encryptCodeCollabV2RpcPayload,
-  LoroStreamsMachineRpcClient,
-  LoroStreamsMachineRpcServer,
-  type LoroJsonLiveBatchHandler,
-  type LoroStreamsJsonStreamClient,
   type SessionHistoryRpcRequest,
 } from '@lody/loro-streams-rpc';
-import { createRemoteRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
 import {
   getSessionHistoryRpcRejection,
   putSessionHistoryRpcRejection,
@@ -27,15 +27,14 @@ import {
   SESSION_HISTORY_METADATA_TIMEOUT_MS,
 } from '../src/session/session-history-owner';
 import { SessionDocument } from '../src/lib/loro/doc';
-import { installRoostNodeSessionBackend } from '../src/session/roost-node-session';
 import {
   createSessionBackend,
   routeRemoteOwnedSessionHistory,
-  type SessionBackendFactory,
 } from '../src/session/session-backend';
-import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
+import { NodeLodyHistory, type HistoryIdentity } from '@loro-dev/roost/lody-history';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  applyNotificationOnHistory,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
   getMachineRoomId,
@@ -44,10 +43,8 @@ import {
   type SessionId,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
-  type SessionHistoryReadQuery,
   SessionHistoryChangesSchema,
   type SessionHistoryWriteResponse,
-  type SessionHistoryWriteOperation,
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -61,279 +58,79 @@ import {
   createRoostDirectoryRow,
   hashHistoryEntryForVersion,
   hashText,
-  applySessionHistoryPatches,
-  type HistoryImportInput,
+  applyHistoryAction,
 } from '@lody/shared/session-data';
 import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient, RoostHostError } from '@loro-dev/roost-node';
 import { describeRoostHistoryFailure } from '../src/session/roost-history-diagnostics';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
+import { encodeRoostHistoryChange } from '../src/session/roost-history-change-codec';
+import {
+  agentReceiptKey,
+  agentReceiptPut,
+  decodeAgentReceipt,
+} from '../src/session/roost-content-patches';
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import type { SessionMeta } from '@lody/shared';
-import { encodeRoostContent } from '../src/session/roost-history-port';
+import { ROOST_HEAD_KEY } from '../src/session/roost-history-head';
 import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
-import type { SessionBackendContractFixtureFactory } from './session-backend-contract';
 import { defineSessionBackendContract } from './session-backend-contract';
-let nativeDirectory: string;
-let ordinal = 0;
-const nativeFixtures = new Set<{ close(): Promise<void> }>();
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.useRealTimers();
-});
-beforeAll(async () => {
-  nativeDirectory = await mkdtemp(join(tmpdir(), 'lody-production-roost-'));
-  installRoostNodeSessionBackend({
-    dbPath: join(nativeDirectory, 'history.db'),
-  });
-});
-afterAll(async () => {
-  vi.restoreAllMocks();
-  for (const fixture of nativeFixtures) await fixture.close();
-  await rm(nativeDirectory, { recursive: true, force: true });
-});
-const nativeUser = (id: string): SessionHistoryInput => ({
-  id,
-  role: 'user',
-  userId: 'test-user',
-  timestamp: '2026-10-09T00:00:00.000Z',
-  status: 'pending',
-  read: false,
-  items: [{ type: 'text', text: id }],
-  fileDiff: [],
-});
-const nativeAssistant = (id: string): SessionHistoryInput => ({
-  id,
-  role: 'assistant',
-  timestamp: '2026-10-09T00:00:01.000Z',
-  finished: false,
-  items: [],
-  fileDiff: [],
-});
-async function nativeFixture(
-  id = `native-contract-${ordinal++}`,
-  queued = false,
-  factory?: SessionBackendFactory
-) {
-  const repo = await LoroRepo.create({});
-  const sessionId = id as SessionId;
-  await repo.upsertDocMeta(getSessionRoomId(sessionId), {
-    id: sessionId,
-    historyBackend: 'roost',
-    userId: 'test-user',
-    machineId: 'test-machine',
-    status: SessionStatusFactory.idle(),
-  });
-  const doc = new SessionDocument(
-    repo,
-    sessionId,
-    (room) => repo.unloadDoc(room),
-    undefined,
-    factory
-  );
-  doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
-  doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
-  if (queued)
-    await doc.pushMessageQueue({
-      task: 'hello',
-      userId: 'test-user',
-      userTurnId: 'queue-turn',
-      operationId: 'queue:queue-turn',
-      timestamp: '2026-10-09T00:00:00.000Z',
-      acpSessionConfig: {},
-    });
-  let backend: Awaited<ReturnType<typeof createSessionBackend>>;
-  try {
-    backend = await createSessionBackend(doc, { historyBackend: 'roost' });
-  } catch (error) {
-    await doc.destroy({ preserveStatus: true }).catch(() => undefined);
-    await repo.destroy();
-    throw error;
-  }
-  let closed = false;
-  const result = {
-    repo,
-    doc,
-    backend,
-    close: async () => {
-      if (closed) return;
-      closed = true;
-      await doc.destroy({ preserveStatus: true });
-      await repo.destroy();
-      nativeFixtures.delete(result);
-    },
-  };
-  nativeFixtures.add(result);
-  return result;
-}
-const nativeContractFixture: SessionBackendContractFixtureFactory = async (options = {}) => {
-  const fixture = await nativeFixture(undefined, true);
-  const queueItem = (await fixture.backend.getMessageQueue())[0]!;
-  let failed = false;
-  const fail = (point: string) => {
-    if (!failed && options.failOnceAt === point) {
-      failed = true;
-      throw new Error(`Injected ${point}`);
-    }
-  };
-  const setRecord = fixture.doc.setQueuePromotionRecord.bind(fixture.doc);
-  fixture.doc.setQueuePromotionRecord = async (id, record) => {
-    await setRecord(id, record);
-    const points = {
-      prepared: 'prepared_receipt',
-      history_accepted: 'history_receipt',
-      activation_published: 'activation_receipt',
-      queue_consumed: 'consumed_receipt',
-    };
-    if (record) fail(points[record.state]);
-  };
-  const append = fixture.backend.appendHistoryTurn.bind(fixture.backend);
-  fixture.backend.appendHistoryTurn = async (entry) => {
-    await append(entry);
-    fail('history_acceptance');
-  };
-  const activate = fixture.doc.publishUserTurnActivation.bind(fixture.doc);
-  fixture.doc.publishUserTurnActivation = async (id) => {
-    await activate(id);
-    fail('activation_publication');
-  };
-  const remove = fixture.doc.removeMessageQueueItem.bind(fixture.doc);
-  fixture.doc.removeMessageQueueItem = async (cid) => {
-    await remove(cid);
-    fail('queue_consumption');
-  };
-  return {
-    backend: fixture.backend,
-    queueItem,
-    entry: nativeUser(queueItem.userTurnId!),
-    readCopies: async (id) =>
-      (await fixture.backend.readHistory()).filter((entry) => entry.id === id),
-    readQueueCids: async () => (await fixture.backend.getMessageQueue()).map((item) => item.$cid),
-    readActivation: async () => (await fixture.doc.getMetaState())?.latestUserMsgId,
-    readPromotionRecord: (id) => fixture.doc.getQueuePromotionRecord(id),
-    dispose: fixture.close,
-  };
-};
+import {
+  coldHistoryHandlerFixture,
+  nativeAssistant,
+  nativeContractFixture,
+  nativeDirectory,
+  nativeFixture,
+  nativeUser,
+  nextOrdinal,
+  registerRoostNativeBackendSuite,
+} from './roost-session-backend-test-helpers';
+
+registerRoostNativeBackendSuite();
 defineSessionBackendContract('Production Roost SQLite', nativeContractFixture);
 
-async function coldHistoryHandlerFixture(count: number) {
-  const repo = await LoroRepo.create({});
-  const docs = new Map<SessionId, SessionDocument>();
-  for (let index = 0; index < count; index++) {
-    const id = `pending-handler-${ordinal++}` as SessionId;
-    await repo.upsertDocMeta(getSessionRoomId(id), {
-      id,
-      historyBackend: 'roost',
-      userId: 'test-user',
-    });
-    docs.set(id, new SessionDocument(repo, id, (room) => repo.unloadDoc(room)));
-  }
-  const noop = () => undefined;
-  const handler = new MessageHandler(
-    {
-      on: noop,
-      setRequestPermissionHandler: noop,
-      getSession: () => undefined,
-      cleanUp: async () => undefined,
-    } as never,
-    {
-      repo,
-      getOrCreateSessionDoc: async (id: SessionId) => {
-        const doc = docs.get(id)!;
-        if (!doc.handle) {
-          doc.handle = await repo.openPersistedDoc(getSessionRoomId(id));
-          doc.composeSessionData(doc.handle.doc, undefined, await doc.getMetaState());
-        }
-        return doc;
-      },
-      isTransportConnected: () => false,
-      markMachineFlockDocDirty: noop,
-      publishSessionPresence: noop,
-      clearSessionPresence: noop,
-      sendMachineHeartbeat: async () => undefined,
-    } as never,
-    getDefaultLogger(),
-    {
-      machineId: 'test-machine',
-      workspaceId: 'test-workspace' as never,
-      token: 'synthetic-token',
-      userId: 'test-user',
-      machineName: 'synthetic',
-      cliVersion: '0.0.0',
-      cloudPort: createTestCloudPort(),
-    }
-  );
-  const observers = new Set<object>();
-  const observerWaiters = new Map<number, () => void>();
-  const observe = repo.observeDocs.bind(repo);
-  vi.spyOn(repo, 'observeDocs').mockImplementation((listener, options) => {
-    const subscription = observe(listener, options);
-    observers.add(subscription);
-    observerWaiters.get(observers.size)?.();
-    return {
-      ...subscription,
-      unsubscribe: () => {
-        subscription.unsubscribe();
-        observers.delete(subscription);
-      },
-    };
-  });
-  return {
-    repo,
-    docs,
-    observers,
-    handler,
-    rpc: handler as unknown as {
-      readSessionHistoryForRpc(
-        id: SessionId,
-        query: SessionHistoryReadQuery,
-        signal?: AbortSignal
-      ): Promise<SessionHistoryReadResponse>;
-      writeSessionHistoryForRpc(
-        id: SessionId,
-        operation: SessionHistoryWriteOperation,
-        payload: Record<string, unknown>
-      ): Promise<SessionHistoryWriteResponse>;
-      resolveSessionHistoryOwnerSessionId(
-        id: SessionId,
-        options: { signal: AbortSignal }
-      ): Promise<SessionId>;
-    },
-    observing: (expected: number) =>
-      observers.size === expected
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            observerWaiters.set(expected, resolve);
-          }),
-    ready: (id: SessionId) =>
-      repo.upsertDocMeta(getSessionRoomId(id), {
-        machineId: 'test-machine',
-        status: SessionStatusFactory.idle(),
-      }),
-    close: async () => {
-      await handler.cleanup();
-      for (const doc of docs.values()) if (doc.handle) await doc.destroy({ preserveStatus: true });
-      await repo.destroy();
-    },
-  };
-}
-
 describe('Production Roost history semantics', () => {
+  it('isolates simultaneous encrypted and ordinary owner histories with identical session IDs', async () => {
+    const id = 'same-session';
+    const paths = ['encrypted-a', 'encrypted-b'].map((name) => join(nativeDirectory, name));
+    const sessions = await Promise.all(
+      [undefined, ...paths].map((dir) => nativeFixture(id, false, undefined, dir))
+    );
+    try {
+      for (const [index, session] of sessions.entries())
+        await session.backend.appendHistoryTurn(nativeUser('private-' + index));
+      await sessions[1]!.close();
+      sessions[1] = await nativeFixture(id, false, undefined, paths[0]);
+      for (const [index, session] of sessions.entries())
+        expect((await session.backend.readHistory()).map((turn) => turn.id)).toEqual([
+          'private-' + index,
+        ]);
+    } finally {
+      await Promise.all(sessions.map((session) => session.close()));
+    }
+  });
   it('cancels parked history observers without cancelling a writer waiting for the same owner', async () => {
     const fixture = await coldHistoryHandlerFixture(1);
     const id = [...fixture.docs.keys()][0]!;
-    const watching = fixture.rpc.readSessionHistoryForRpc(id, {
-      kind: 'watchChanges',
-      checkpoint: 'synthetic-checkpoint',
-      waitMs: 15_000,
-    });
+    const replies: unknown[] = [];
+    const watching = fixture.handler.handleMessage(
+      {
+        type: 'session/history-subscription',
+        workspaceId: 'test-workspace' as WorkspaceId,
+        machineId: 'test-machine' as MachineId,
+        sessionId: id,
+        subscription: { action: 'open', id: crypto.randomUUID() },
+      },
+      { source: 'local', send: (response) => replies.push(response) }
+    );
     const writing = fixture.rpc.writeSessionHistoryForRpc(id, 'append', {
       entry: nativeUser('writer-survives-observer-stop'),
     });
     try {
       await fixture.observing(2);
-      fixture.handler.cancelPendingHistoryWatches();
-      expect(await watching).toMatchObject({ success: false });
+      fixture.handler.cancelPendingHistorySubscriptions();
+      await watching;
+      expect(replies).toEqual([expect.objectContaining({ event: 'closed' })]);
       expect(fixture.observers.size).toBe(1);
       await fixture.ready(id);
       expect(await writing).toMatchObject({ success: true });
@@ -380,14 +177,12 @@ describe('Production Roost history semantics', () => {
       if (!wait) throw new Error('Expected native watch');
       const parked = Promise.withResolvers<void>();
       let watchSignal: AbortSignal | undefined;
-      vi.spyOn(watchedBackend.history, 'waitForChanges').mockImplementation(
-        (cursor, waitMs, signal) => {
-          watchSignal = signal;
-          const pending = wait(cursor, waitMs, signal);
-          parked.resolve();
-          return pending;
-        }
-      );
+      vi.spyOn(watchedBackend.history, 'waitForChanges').mockImplementation((cursor, signal) => {
+        watchSignal = signal;
+        const pending = wait(cursor, signal);
+        parked.resolve();
+        return pending;
+      });
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
       });
@@ -410,11 +205,11 @@ describe('Production Roost history semantics', () => {
       });
       Reflect.set(runtime, 'handler', fixture.handler);
       const watching = runtime.dispatchLocalMessageForResponse({
-        type: 'session/history-read',
+        type: 'session/history-subscription',
         sessionId: watchedId,
         workspaceId: 'test-workspace' as WorkspaceId,
         machineId: 'test-machine' as MachineId,
-        query: { kind: 'watchChanges', checkpoint, waitMs: 15_000 },
+        subscription: { action: 'open', id: crypto.randomUUID(), checkpoint },
       });
       await parked.promise;
       closing = runtime.cleanup();
@@ -422,7 +217,8 @@ describe('Production Roost history semantics', () => {
       // No native I/O guard or ACP batch timer is advanced to make shutdown pass.
       expect(watchSignal?.aborted).toBe(true);
       expect(await watching).toMatchObject([
-        { type: 'session/history-read_response', success: false },
+        { type: 'session/history-subscription_response', event: 'publication' },
+        { type: 'session/history-subscription_response', event: 'closed' },
       ]);
       await closing;
       expect(Date.now()).toBe(startedAt);
@@ -434,7 +230,7 @@ describe('Production Roost history semantics', () => {
         turn: { items: [{ type: 'text', text: 'final buffered reply' }] },
       });
     } finally {
-      fixture.handler.cancelPendingHistoryWatches();
+      fixture.handler.cancelPendingHistorySubscriptions();
       await closing;
       await fixture.close();
     }
@@ -505,8 +301,48 @@ describe('Production Roost history semantics', () => {
     }
   });
 
+  it('retains an admitted edit proof past the original RPC deadline and rejects renewed envelopes after reopen', async () => {
+    const filename = join(nativeDirectory, `rpc-claim-${nextOrdinal()}.sqlite3`);
+    const request: SessionHistoryRpcRequest = {
+      jsonrpc: '2.0',
+      id: 'claimed-edit',
+      rpcVersion: '1',
+      workspaceId: 'synthetic-workspace' as never,
+      machineId: 'synthetic-machine' as never,
+      replyTo: 'reply',
+      method: 'session/history-write',
+      sentAt: 1,
+      expiresAt: 30_001,
+      params: await encryptCodeCollabV2RpcPayload('session', {
+        sessionId: 'session',
+        operation: 'append',
+        payload: {},
+      }),
+    };
+    const claim = {
+      code: 'session_history_write_already_claimed',
+      message: 'Outcome may be unknown.',
+    } as const;
+    await Effect.runPromise(putSessionHistoryRpcRejection(filename, request, claim, 1, 60_001));
+    expect(
+      await Effect.runPromise(getSessionHistoryRpcRejection(filename, request, 31_001))
+    ).toEqual(claim);
+    await expect(
+      Effect.runPromise(
+        getSessionHistoryRpcRejection(
+          filename,
+          { ...request, sentAt: 31_001, expiresAt: 61_001 },
+          31_001
+        )
+      )
+    ).rejects.toMatchObject({ code: 'rpc_request_identity_mismatch' });
+    expect(
+      await Effect.runPromise(getSessionHistoryRpcRejection(filename, request, 60_001))
+    ).toBeNull();
+  });
+
   it('retains rejected RPC identity across SQLite reopen, isolates targets, and removes expired refusals', async () => {
-    const filename = join(nativeDirectory, `rpc-refusals-${ordinal++}.sqlite3`);
+    const filename = join(nativeDirectory, `rpc-refusals-${nextOrdinal()}.sqlite3`);
     const request: SessionHistoryRpcRequest = {
       jsonrpc: '2.0',
       id: 'synthetic-rejected-rpc',
@@ -612,7 +448,7 @@ describe('Production Roost history semantics', () => {
   });
 
   it('fails closed when durable RPC refusal storage is unavailable and preserves the local cause', async () => {
-    const blocked = join(nativeDirectory, `blocked-rpc-refusals-${ordinal++}`);
+    const blocked = join(nativeDirectory, `blocked-rpc-refusals-${nextOrdinal()}`);
     await writeFile(blocked, 'synthetic path obstruction');
     const request: SessionHistoryRpcRequest = {
       jsonrpc: '2.0',
@@ -644,7 +480,7 @@ describe('Production Roost history semantics', () => {
     'accepts the first cold write after %s metadata arrives without opening Loro history',
     async (phase) => {
       const repo = await LoroRepo.create({});
-      const sessionId = `metadata-${phase}-${ordinal++}` as SessionId;
+      const sessionId = `metadata-${phase}-${nextOrdinal()}` as SessionId;
       const roomId = getSessionRoomId(sessionId);
       if (phase !== 'absent') {
         await repo.upsertDocMeta(
@@ -848,8 +684,22 @@ describe('Production Roost history semantics', () => {
       await fixture.backend.appendHistoryTurn(nativeUser('rpc-retained-user'));
       const workerFailure = new RoostHostError('workerFailed');
       workerFailure.cause = new Error('synthetic private Worker path');
-      const request = vi.spyOn(RoostNativeClient.prototype, 'request');
-      request.mockRejectedValueOnce(workerFailure);
+      const nativeRequest = RoostNativeClient.prototype.request;
+      let rejected = false;
+      const request = vi
+        .spyOn(RoostNativeClient.prototype, 'request')
+        .mockImplementation(function (dto, options) {
+          const target =
+            kind === 'write'
+              ? dto.method === 'writeBatch' && dto.writes?.length
+              : dto.method === 'indexRead' &&
+                dto.keys?.some((key) => key.table === ROOST_HEAD_KEY.table);
+          if (!rejected && dto.stream === `lody-session:${fixture.doc.sessionId}` && target) {
+            rejected = true;
+            return Promise.reject(workerFailure);
+          }
+          return nativeRequest.call(this, dto, options);
+        });
       const noop = () => undefined;
       const handler = new MessageHandler(
         {
@@ -917,8 +767,22 @@ describe('Production Roost history semantics', () => {
     await fixture.backend.appendHistoryTurn(nativeUser('retained-user'));
     const workerFailure = new RoostHostError('workerFailed');
     workerFailure.cause = new Error('synthetic private loader detail');
-    const request = vi.spyOn(RoostNativeClient.prototype, 'request');
-    request.mockRejectedValueOnce(workerFailure);
+    const nativeRequest = RoostNativeClient.prototype.request;
+    let rejected = false;
+    const request = vi
+      .spyOn(RoostNativeClient.prototype, 'request')
+      .mockImplementation(function (dto, options) {
+        if (
+          !rejected &&
+          dto.stream === `lody-session:${fixture.doc.sessionId}` &&
+          dto.method === 'writeBatch' &&
+          dto.writes?.length
+        ) {
+          rejected = true;
+          return Promise.reject(workerFailure);
+        }
+        return nativeRequest.call(this, dto, options);
+      });
     const failure = await fixture.backend
       .appendHistoryTurn(nativeUser('failed-user'))
       .catch((error: unknown) => error);
@@ -936,6 +800,237 @@ describe('Production Roost history semantics', () => {
     expect(fixture.doc.handle?.doc.getList('history').length).toBe(0);
   });
 
+  it('keeps encrypted attachment manifests and their authenticated source session through Roost fork and edit', async () => {
+    const { SessionForkService } = await import('../src/session/session-fork-service');
+    const { uploadEncryptedAttachment, readEncryptedAttachment } = await import('@lody/shared');
+    const directory = join(nativeDirectory, 'attachment-workspace');
+    const source = await nativeFixture('attachment-source', false, undefined, directory);
+    const { SessionEditAndResendService } =
+      await import('../src/session/session-edit-and-resend-service');
+    const targetId = 'attachment-fork' as SessionId;
+    const target = new SessionDocument(
+      source.repo,
+      targetId,
+      (room) => source.repo.unloadDoc(room),
+      undefined,
+      undefined,
+      directory
+    );
+    const workspaceDocument = {
+      repo: source.repo,
+      isEncryptedWorkspace: () => true,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        if (id === source.doc.sessionId) return source.doc;
+        if (id !== targetId) throw new Error('Unknown session');
+        if (!target.handle) {
+          target.handle = await source.repo.openPersistedDoc(getSessionRoomId(id));
+          target.composeSessionData(target.handle.doc, undefined, { historyBackend: 'roost' });
+        }
+        return target;
+      },
+      getAgentConfigById: async () => ({}),
+      signMachineInput: async () => 'B'.repeat(227),
+      persistPendingChanges: async () => {},
+    };
+    const agentClient = {
+      prepareReplacementSession: async () => ({ sessionId: 'edited-acp' }),
+      adoptPreparedSession: () => {},
+      closeDetachedSession: async () => true,
+    };
+    const sessionManager = {
+      createSession: async () => {},
+      getSession: (id: string) => ({
+        acpSessionId: id === targetId ? 'target-acp' : 'source-acp',
+        agentClient,
+      }),
+    };
+    const deps = {
+      workspaceDocument,
+      sessionManager,
+      workspaceId: 'workspace',
+      machineId: 'test-machine',
+      userResolver: { resolve: async () => ({ name: 'User', email: '' }) },
+      logger: getDefaultLogger(),
+    };
+    const plain = new TextEncoder().encode('synthetic attachment');
+    const parts = new Map<string, Uint8Array>();
+    const workspaceId = 'workspace';
+    try {
+      const { encryption, sha256 } = await uploadEncryptedAttachment({
+        workspaceId,
+        sessionId: source.doc.sessionId,
+        kind: 'file',
+        fileName: 'test.txt',
+        mimeType: 'text/plain',
+        sizeBytes: plain.length,
+        read: async () => plain.slice(),
+        upload: async (bytes, index) => {
+          const key = 'part-' + index;
+          parts.set(key, bytes.slice());
+          return key;
+        },
+      });
+      const file = {
+        type: 'file' as const,
+        fileId: encryption.parts[0]!,
+        encryption,
+        fileName: 'test.txt',
+        mimeType: 'text/plain',
+        sizeBytes: plain.length,
+        sha256,
+        textPreview: false,
+        transport: 'r2' as const,
+        uploadedAt: 1,
+      };
+      const signed = {
+        ...nativeUser('input'),
+        e2eeIntent: 'A'.repeat(227),
+        inputConfig: { inputBlocks: [file] },
+        items: [file],
+      };
+      await source.backend.inputAcceptance!.accept(signed);
+      expect(await source.backend.readTurn('input')).toMatchObject({
+        turn: { e2eeIntent: signed.e2eeIntent },
+      });
+      await source.backend.appendHistoryTurn({ ...nativeAssistant('finished'), finished: true });
+      await source.repo.upsertDocMeta(getSessionRoomId(source.doc.sessionId), {
+        agentConfigId: 'agent',
+        acpSessionId: 'source-acp',
+        cliType: 'builtin',
+        agentType: 'codex',
+      });
+      const service = new SessionForkService({ ...deps, isSourceBusy: () => false } as never);
+      const forked = await service.fork({
+        sourceSessionId: source.doc.sessionId,
+        sourceTurnId: 'finished',
+        targetSessionId: targetId,
+        requestedByUserId: 'test-user',
+      });
+      expect(forked, JSON.stringify(forked)).toMatchObject({ success: true });
+      const backend = await createSessionBackend(target);
+      const [copied] = await backend.readHistory();
+      const block = copied?.inputConfig?.inputBlocks?.[0];
+      if (block?.type !== 'file' || !block.encryption || !block.storageSessionId)
+        throw new Error('Lost file namespace');
+      expect(copied?.items?.[0]).toMatchObject({
+        storageSessionId: source.doc.sessionId,
+        encryption,
+      });
+      const edit = new SessionEditAndResendService({
+        ...deps,
+        enqueueDispatch: () => {},
+        executionService: {
+          tryAcquireSessionRewriteBarrier: () => () => {},
+          getExecutionSnapshot: () => ({}),
+          acceptInboxHumanInput: async () => {},
+        },
+      } as never);
+      const edited = await edit.editAndResend({
+        sessionId: targetId,
+        expectedUserTurnId: 'input',
+        replacementUserTurnId: 'edited',
+        requestedByUserId: 'test-user',
+        timestamp: signed.timestamp,
+        inputConfig: { inputBlocks: [block] },
+      });
+      expect(edited, JSON.stringify(edited)).toMatchObject({ success: true });
+      expect(await backend.readTurn('edited')).toMatchObject({
+        turn: { e2eeIntent: 'B'.repeat(227), inputConfig: { inputBlocks: [block] } },
+      });
+      const decoded = [];
+      for await (const bytes of readEncryptedAttachment({
+        workspaceId,
+        sessionId: block.storageSessionId,
+        encryption: block.encryption,
+        fetchPart: async (id) => new Response(Uint8Array.from(parts.get(id)!)),
+      }))
+        decoded.push(...bytes);
+      expect(decoded).toEqual([...plain]);
+      expect(parts.get('part-0')).not.toEqual(plain);
+      expect(target.handle!.doc.getList('history').length).toBe(0);
+    } finally {
+      await target.destroy({ preserveStatus: true });
+      await source.close();
+    }
+  });
+  it('serves encrypted Roost history through local control on the owning machine', async () => {
+    const machineId = 'fixture-machine' as MachineId;
+    const owner = await coldHistoryHandlerFixture(1, {
+      machineId,
+      resolveVerifiedExecutionOriginal: () => Effect.succeed(undefined),
+    });
+    const doc = [...owner.docs.values()][0]!;
+    try {
+      await owner.ready(doc.sessionId);
+      doc.handle = await owner.repo.openPersistedDoc(getSessionRoomId(doc.sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, await doc.getMetaState());
+      const backend = await createSessionBackend(doc);
+      await backend.appendHistoryTurn(nativeUser('local-read'));
+      const message = {
+        type: 'session/history-read',
+        workspaceId: 'test-workspace' as WorkspaceId,
+        machineId,
+        sessionId: doc.sessionId,
+        query: { kind: 'readTurn', turnId: 'local-read' },
+      } as const;
+      const read = async (source: 'local' | 'runtime', targetMachineId: MachineId = machineId) => {
+        const replies: unknown[] = [];
+        await owner.handler.handleMessage(
+          { ...message, machineId: targetMachineId },
+          { source, send: (reply) => replies.push(reply) }
+        );
+        return replies;
+      };
+      expect(await read('local')).toMatchObject([
+        {
+          type: 'session/history-read_response',
+          sessionId: doc.sessionId,
+          success: true,
+          result: { state: 'ready', turn: { id: 'local-read' } },
+        },
+      ]);
+      const refused = [{ success: false, error: 'Session history read access was refused.' }];
+      expect(await read('runtime')).toMatchObject(refused);
+      expect(await read('local', 'other-machine' as MachineId)).toMatchObject(refused);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  it('opens encrypted Roost stores for standalone --offline commands on their owning machine', async () => {
+    const directory = join(nativeDirectory, 'encrypted-command');
+    const owner = await nativeFixture(undefined, false, undefined, directory);
+    const factory = (machineId: string) =>
+      createCommandSessionHistoryFactory(
+        () => ({ isEncryptedWorkspace: () => true }) as LoroDocumentManager,
+        { machineId, userId: 'test-user' } as AuthContext,
+        'test-workspace',
+        async () => {
+          throw new Error('unexpected plaintext request');
+        },
+        { offline: true }
+      );
+    try {
+      await owner.backend.appendHistoryTurn(nativeUser('local-command'));
+      await expect(
+        nativeFixture(owner.doc.sessionId, false, factory('other-machine'), directory)
+      ).rejects.toThrow('requires a session owned by this machine');
+      const local = await nativeFixture(
+        owner.doc.sessionId,
+        false,
+        factory('test-machine'),
+        directory
+      );
+      try {
+        expect(await local.backend.readHistory()).toMatchObject([{ id: 'local-command' }]);
+      } finally {
+        await local.close();
+      }
+    } finally {
+      await owner.close();
+    }
+  });
+
   it('serves different members and devices through owner RPC and preserves access failures', async () => {
     const owner = await nativeFixture();
     await owner.backend.appendHistoryTurn(nativeUser('remote-u'));
@@ -946,7 +1041,12 @@ describe('Production Roost history semantics', () => {
     let denied = false;
     const remoteClient = async (auth: AuthContext) => {
       const factory = createCommandSessionHistoryFactory(
-        () => ({ repo: owner.repo, waitUntilMetaSynced: async () => true }) as LoroDocumentManager,
+        () =>
+          ({
+            repo: owner.repo,
+            isEncryptedWorkspace: () => false,
+            waitUntilMetaSynced: async () => true,
+          }) as LoroDocumentManager,
         auth,
         'test-workspace',
         async (target, run) => {
@@ -1010,7 +1110,9 @@ describe('Production Roost history semantics', () => {
       })
     );
     const before = await owner.backend.readHistory();
-    expect(before.map(({ id, userId, author }) => ({ id, userId, author }))).toEqual([
+    // The owner applies concurrent appends in arrival order; only the seed turn's place is fixed.
+    const [seed, ...added] = before.map(({ id, userId, author }) => ({ id, userId, author }));
+    expect([seed, ...added.sort((a, b) => a.id.localeCompare(b.id))]).toEqual([
       { id: 'remote-u', userId: 'test-user', author: undefined },
       ...devices.map(({ userId }, index) => ({
         id: `remote-added-${index}`,
@@ -1037,7 +1139,12 @@ describe('Production Roost history semantics', () => {
       protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
     });
     const refusedOwner = createCommandSessionHistoryFactory(
-      () => ({ repo: owned.repo, waitUntilMetaSynced: async () => true }) as LoroDocumentManager,
+      () =>
+        ({
+          repo: owned.repo,
+          isEncryptedWorkspace: () => false,
+          waitUntilMetaSynced: async () => true,
+        }) as LoroDocumentManager,
       { userId: 'test-user', machineId: 'daemon-machine', token: 'synthetic' } as AuthContext,
       'test-workspace',
       async (target) => {
@@ -1128,477 +1235,14 @@ describe('Production Roost history semantics', () => {
       await fixture.close();
     }
   });
+});
 
-  it('transmits native streaming edits without resending an unchanged large tool result', async () => {
-    const fixture = await coldHistoryHandlerFixture(1);
-    const id = [...fixture.docs.keys()][0]!;
-    try {
-      await fixture.ready(id);
-      const tool = {
-        type: 'tool_call' as const,
-        toolCallId: 'synthetic-large-tool',
-        status: 'completed' as const,
-        rawOutput: { text: 'unchanged tool result '.repeat(16384) },
-      };
-      const turn = {
-        ...nativeAssistant('rpc-stream'),
-        items: [tool, { type: 'text' as const, text: 'a🙂bc🚀d' }],
-      };
-      expect(
-        await fixture.rpc.writeSessionHistoryForRpc(id, 'append', { entry: turn })
-      ).toMatchObject({ success: true });
-      const page = await fixture.rpc.readSessionHistoryForRpc(id, {
-        kind: 'readLatestPage',
-        limit: 40,
-        withCheckpoint: true,
-      });
-      let checkpoint = (page.result as { checkpoint: string }).checkpoint;
-      let reconstructed = page.pageTurns![0]!;
-      let patchBytes = 0;
-      let completeBytes = 0;
-      for (let step = 0; step < 32; step++) {
-        const items = [tool, { type: 'text' as const, text: `a🙂XYZ🚀d${'尾'.repeat(step + 1)}` }];
-        expect(
-          await fixture.rpc.writeSessionHistoryForRpc(id, 'apply_action', {
-            action: { kind: 'assistant-items', turnId: turn.id, mode: 'replace', items },
-          })
-        ).toMatchObject({ success: true });
-        const query = { checkpoint, includeBodiesFrom: 0 };
-        const legacy = await fixture.rpc.readSessionHistoryForRpc(id, {
-          kind: 'readChanges',
-          ...query,
-        });
-        const response = await fixture.rpc.readSessionHistoryForRpc(
-          id,
-          step % 2
-            ? { kind: 'watchChanges', waitMs: 0, ...query, withPatches: true }
-            : { kind: 'readChanges', ...query, withPatches: true }
-        );
-        expect(response.success).toBe(true);
-        const changes = SessionHistoryChangesSchema.parse(response.result);
-        if (changes.state !== 'ready' || !changes.patches) throw new Error('Expected native patches');
-        expect(changes.patches.baseCheckpoint).toBe(checkpoint);
-        expect(changes.patches.turns.map((row) => row.turnId)).toEqual([turn.id]);
-        expect(changes.bodies).toEqual({ changed: [], suffix: [] });
-        reconstructed = applySessionHistoryPatches(
-          reconstructed,
-          changes.patches.turns[0]!.operations
-        );
-        const complete = SessionHistoryChangesSchema.parse(legacy.result);
-        if (complete.state !== 'ready') throw new Error('Expected legacy complete response');
-        expect(complete.patches).toBeUndefined();
-        expect(complete.bodies?.changed).toEqual([reconstructed]);
-        expect(reconstructed.items).toEqual(items);
-        checkpoint = changes.checkpoint;
-        patchBytes += Buffer.byteLength(JSON.stringify(response));
-        completeBytes += Buffer.byteLength(JSON.stringify(legacy));
-      }
-      expect(patchBytes).toBeLessThan(32 * 4096);
-      expect(patchBytes).toBeLessThan(completeBytes / 50);
-      expect(
-        await fixture.rpc.writeSessionHistoryForRpc(id, 'apply_action', {
-          action: { kind: 'finish-assistant', turnId: turn.id, endedAt: 42 },
-        })
-      ).toMatchObject({ success: true });
-      const sealed = SessionHistoryChangesSchema.parse(
-        (
-          await fixture.rpc.readSessionHistoryForRpc(id, {
-            kind: 'readChanges',
-            checkpoint,
-            includeBodiesFrom: 0,
-            withPatches: true,
-          })
-        ).result
-      );
-      expect(sealed).toMatchObject({
-        state: 'ready',
-        bodies: { changed: [{ finished: true, endedAt: 42 }] },
-      });
-      if (sealed.state !== 'ready') throw new Error('Expected sealed fallback');
-      expect(sealed.patches).toBeUndefined();
-      expect(
-        await fixture.rpc.writeSessionHistoryForRpc(id, 'apply_action', {
-          action: {
-            kind: 'assistant-items',
-            turnId: turn.id,
-            mode: 'replace',
-            items: [tool, { type: 'text', text: 'late state correction' }],
-          },
-        })
-      ).toMatchObject({ success: true });
-      const state = SessionHistoryChangesSchema.parse(
-        (
-          await fixture.rpc.readSessionHistoryForRpc(id, {
-            kind: 'readChanges',
-            checkpoint: sealed.checkpoint,
-            includeBodiesFrom: 0,
-            withPatches: true,
-          })
-        ).result
-      );
-      expect(state).toMatchObject({
-        state: 'ready',
-        bodies: { changed: [{ items: [tool, { type: 'text', text: 'late state correction' }] }] },
-      });
-      if (state.state !== 'ready') throw new Error('Expected state fallback');
-      expect(state.patches).toBeUndefined();
-      expect(
-        (
-          await fixture.rpc.readSessionHistoryForRpc(id, {
-            kind: 'readChanges',
-            checkpoint: 'unrecognized-checkpoint',
-            withPatches: true,
-          })
-        ).result
-      ).toMatchObject({ state: 'reset' });
-    } finally {
-      await fixture.close();
-    }
-  });
-
-  it('recovers coalesced patches after reopen and projects derived fields through complete reads', async () => {
-    let fixture = await nativeFixture();
-    const initial = {
-      ...nativeAssistant('reopened-patches'),
-      items: [
-        { type: 'text' as const, text: 'a🙂bc🚀d' },
-        { type: 'text' as const, text: 'remove' },
-      ],
-    };
-    await fixture.backend.appendHistoryTurn(initial);
-    const checkpoint = await fixture.backend.history.getCheckpoint!();
-    for (const items of [
-      [{ type: 'text' as const, text: 'a🙂XYZ🚀d' }],
-      [
-        { type: 'text' as const, text: 'a🙂XYZ🚀d尾' },
-        { type: 'text' as const, text: 'added' },
-      ],
-    ])
-      await fixture.backend.applyHistoryAction({
-        kind: 'assistant-items',
-        turnId: initial.id,
-        mode: 'replace',
-        items,
-      });
-    const sessionId = fixture.doc.sessionId;
-    await fixture.close();
-    fixture = await nativeFixture(sessionId);
-    const changes = await fixture.backend.history.readChanges!(checkpoint, { withPatches: true });
-    if (changes.state !== 'ready' || !changes.patches)
-      throw new Error('Expected reopened native patches');
-    const expected = applySessionHistoryPatches(initial, changes.patches.turns[0]!.operations);
-    expect(await fixture.backend.readTurn(initial.id)).toEqual({ state: 'ready', turn: expected });
-    await fixture.backend.applyHistoryAction({
-      kind: 'assistant-file-diff',
-      turnId: initial.id,
-      change: { kind: 'clear' },
-    });
-    const derived = await fixture.backend.history.readChanges!(changes.checkpoint, {
-      withPatches: true,
-    });
-    expect(derived).toMatchObject({ state: 'ready', ids: [initial.id] });
-    if (derived.state !== 'ready') throw new Error('Expected derived-field changes');
-    expect(derived.patches).toBeUndefined();
-    expect(await fixture.backend.readTurn(initial.id)).toMatchObject({
-      state: 'ready',
-      turn: { fileDiff: [] },
-    });
-  });
-
-  it('preserves Unicode scalar edits and list changes through sealing and state correction', async () => {
-    const fixture = await nativeFixture();
-    const turn = {
-      ...nativeAssistant('delta-unicode'),
-      items: [
-        { type: 'text' as const, text: 'a🙂bc🚀d' },
-        { type: 'text' as const, text: 'unchanged' },
-        { type: 'text' as const, text: 'removed' },
-      ],
-    };
-    await fixture.backend.appendHistoryTurn(turn);
-    let items = [{ type: 'text' as const, text: 'a🙂XYZ🚀d' }, turn.items[1]!];
-    await fixture.backend.applyHistoryAction({
-      kind: 'assistant-items',
-      turnId: turn.id,
-      mode: 'replace',
-      items,
-    });
-    expect(await fixture.backend.readTurn(turn.id)).toMatchObject({
-      state: 'ready',
-      turn: { items },
-    });
-    items = [...items, { type: 'text' as const, text: 'added' }];
-    await fixture.backend.applyHistoryAction({
-      kind: 'assistant-items',
-      turnId: turn.id,
-      mode: 'replace',
-      items,
-    });
-    await fixture.backend.applyHistoryAction({
-      kind: 'finish-assistant',
-      turnId: turn.id,
-      endedAt: 42,
-    });
-    expect(await fixture.backend.readTurn(turn.id)).toMatchObject({
-      state: 'ready',
-      turn: { items, finished: true, endedAt: 42 },
-    });
-    // A sealed primary's first correction still uses its SDK state contract;
-    // subsequent state edits can use the same atomic delta path.
-    for (const text of ['state 🙂 text', 'state 😀 text']) {
-      items = [{ type: 'text' as const, text }, turn.items[1]!];
-      await fixture.backend.applyHistoryAction({
-        kind: 'assistant-items',
-        turnId: turn.id,
-        mode: 'replace',
-        items,
-      });
-      expect(await fixture.backend.readTurn(turn.id)).toMatchObject({
-        state: 'ready',
-        turn: { items, finished: true },
-      });
-    }
-    await fixture.backend.flushLocalWrites();
-    const id = fixture.doc.sessionId;
-    await fixture.close();
-    const reopened = await nativeFixture(id);
-    expect(await reopened.backend.readTurn(turn.id)).toMatchObject({
-      state: 'ready',
-      turn: { items, finished: true, endedAt: 42 },
-    });
-  });
-
-  it('reads legacy whole-message states across reopen and converts only the next mutation', async () => {
-    let fixture = await nativeFixture();
-    const turn = { ...nativeAssistant('legacy-state'), finished: true,
-      items: [{ type: 'text' as const, text: 'sealed body' }] };
-    await fixture.backend.appendHistoryTurn(turn);
-    const legacy = { ...turn, items: [{ type: 'text' as const, text: 'legacy correction' }] };
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
-    const previous = vi.spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch').mockImplementation(async function (batchId, commands, options) {
-      return batch.call(this, batchId, commands.map(command =>
-        command.type === 'accept' && command.identity.segmentId.startsWith('state:')
-          ? { ...command, content: encodeRoostContent(legacy) } : command
-      ), options);
-    });
-    try {
-      await fixture.backend.applyHistoryAction({ kind: 'assistant-items', turnId: turn.id,
-        mode: 'replace', items: legacy.items });
-    } finally { previous.mockRestore(); }
-    const sessionId = fixture.doc.sessionId;
-    await fixture.close();
-    fixture = await nativeFixture(sessionId);
-    expect(await fixture.backend.readTurn(turn.id)).toMatchObject({ state: 'ready', turn: legacy });
-    const items = [{ type: 'text' as const, text: 'next correction 🙂' }];
-    await fixture.backend.applyHistoryAction({ kind: 'assistant-items', turnId: turn.id,
-      mode: 'replace', items });
-    await fixture.close();
-    fixture = await nativeFixture(sessionId);
-    expect(await fixture.backend.readTurn(turn.id)).toMatchObject({
-      state: 'ready', turn: { ...legacy, items },
-    });
-  });
-
-  it('keeps post-seal state updates bounded and recovers a lost first-state reply', async () => {
-    const fixture = await nativeFixture();
-    const untouched = 'sealed synthetic tool body '.repeat(16384);
-    const tool = { type: 'tool_call' as const, toolCallId: 'large-tool', status: 'completed' as const,
-      title: 'Synthetic tool', rawOutput: { text: untouched } };
-    const turn = {
-      ...nativeAssistant('sealed-state-budget'),
-      items: [
-        tool,
-        { type: 'text' as const, text: 'base🙂' },
-      ],
-    };
-    let primaryId: Uint8Array | undefined;
-    const accept = NodeLodyHistory.prototype.acceptToView;
-    const capture = vi.spyOn(NodeLodyHistory.prototype, 'acceptToView').mockImplementation(async function (...args) {
-      const result = await accept.apply(this, args);
-      if (args[0].input.businessId === turn.id) primaryId = result.turnId.slice();
-      return result;
-    });
-    try { await fixture.backend.appendHistoryTurn(turn); }
-    finally { capture.mockRestore(); }
-    if (!primaryId) throw new Error('Expected primary');
-    await fixture.backend.applyHistoryAction({ kind: 'finish-assistant', turnId: turn.id, endedAt: 42 });
-    const updates = () => {
-      const db = new Database(join(nativeDirectory, 'history.db'), { readonly: true });
-      try {
-        const kv = db.pragma('user_version', { simple: true }) === 4
-          ? '(SELECT roost_spaces.name AS space, key, value FROM roost_kv JOIN roost_spaces ON roost_spaces.id = roost_kv.space_id)'
-          : 'roost_kv';
-        return db.prepare(`SELECT key, value FROM ${kv} WHERE space LIKE ?`)
-          .all(`%${fixture.doc.sessionId}%:updates`) as { key: Buffer; value: Buffer }[];
-      } finally { db.close(); }
-    };
-    const before = new Map(updates().map(row => [row.key.toString('hex'), row.value]));
-    let items = turn.items;
-    const batch = NodeLodyHistory.prototype.commitHistoryBatch;
-    const lost = vi.spyOn(NodeLodyHistory.prototype, 'commitHistoryBatch').mockImplementationOnce(async function (...args) {
-      await batch.apply(this, args);
-      throw new Error('Lost first-state reply');
-    });
-    items = [tool, { type: 'text', text: 'base🙂🚀' }];
-    try {
-      await expect(fixture.backend.applyHistoryAction({ kind: 'assistant-items', turnId: turn.id,
-        mode: 'replace', items })).rejects.toThrow('Lost first-state reply');
-    } finally { lost.mockRestore(); }
-    expect(await fixture.backend.readTurn(turn.id)).toMatchObject({ state: 'ready', turn: { items } });
-    for (let step = 1; step < 32; step++) {
-      items = [tool, { type: 'text', text: `base🙂${'🚀'.repeat(step + 1)}` }];
-      await fixture.backend.applyHistoryAction({ kind: 'assistant-items', turnId: turn.id, mode: 'replace', items });
-    }
-    await fixture.backend.flushLocalWrites();
-    const after = updates();
-    for (const row of after) {
-      const old = before.get(row.key.toString('hex'));
-      if (old) expect(row.value.equals(old)).toBe(true);
-    }
-    expect(after.filter(row => before.has(row.key.toString('hex'))).length).toBe(before.size);
-    const added = after.filter(row => !before.has(row.key.toString('hex')));
-    expect(added.reduce((sum, row) => sum + row.value.length, 0)).toBeLessThan(128 * 1024);
-    for (const row of added) {
-      expect(row.key.subarray(0, 16).equals(Buffer.from(primaryId))).toBe(false);
-      expect(row.value.length).toBeLessThan(16 * 1024);
-    }
-    const sessionId = fixture.doc.sessionId;
-    await fixture.close();
-    const reopened = await nativeFixture(sessionId);
-    expect(await reopened.backend.readTurn(turn.id)).toMatchObject({
-      state: 'ready', turn: { items, finished: true, endedAt: 42 },
-    });
-    expect((await reopened.backend.readHistory()).length).toBe(1);
-  });
-
-  it('observes owner checkpoints without holding the writer and closes waits on cancellation', async () => {
-    const fixture = await nativeFixture();
-    const history = fixture.backend.history;
-    if (!history.getCheckpoint || !history.waitForChanges)
-      throw new Error('Expected checkpoint watch');
-    const checkpoint = await history.getCheckpoint();
-    const original = history.getCheckpoint;
-    let armed = Promise.withResolvers<void>();
-    vi.spyOn(history, 'getCheckpoint').mockImplementation(async () => {
-      const value = await original();
-      armed.resolve();
-      return value;
-    });
-    vi.useFakeTimers();
-    const observed = history.waitForChanges(checkpoint, 15_000);
-    await armed.promise;
-    await fixture.backend.appendHistoryTurn(nativeUser('watched-owner-write'));
-    await observed;
-    const next = await original();
-    expect(next).not.toBe(checkpoint);
-    // The durable checkpoint covers a write between the initial read and watch admission.
-    await history.waitForChanges(checkpoint, 15_000);
-    expect(await history.readTurn('watched-owner-write')).toMatchObject({ state: 'ready' });
-    armed = Promise.withResolvers<void>();
-    const deadline = history.waitForChanges(next, 15_000);
-    await armed.promise;
-    await vi.advanceTimersByTimeAsync(15_000);
-    await deadline;
-    armed = Promise.withResolvers<void>();
-    const abort = new AbortController();
-    const cancelled = history.waitForChanges(next, 15_000, abort.signal).catch((error) => error);
-    await armed.promise;
-    abort.abort();
-    expect(await cancelled).toBeInstanceOf(Error);
-    // An aborted viewer does not retire the shared writer or checkpoint reader.
-    await fixture.backend.appendHistoryTurn(nativeUser('after-observer-abort'));
-    expect(await history.readTurn('after-observer-abort')).toMatchObject({ state: 'ready' });
-    const atClose = await original();
-    armed = Promise.withResolvers<void>();
-    const closing = history.waitForChanges(atClose, 15_000).catch((error) => error);
-    await armed.promise;
-    await fixture.close();
-    expect(await closing).toBeInstanceOf(Error);
-  });
-
-  it('recovers missed logical edits and appends from an owner-issued checkpoint', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('catchup-user'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('catchup-assistant'));
-    const history = fixture.backend.history;
-    if (!history.getCheckpoint || !history.readChanges)
-      throw new Error('Expected incremental owner');
-    const checkpoint = await history.getCheckpoint();
-    await fixture.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'catchup-user',
-      status: 'seen',
-    });
-    await fixture.backend.appendHistoryTurn(nativeUser('catchup-next'));
-    await fixture.backend.flushLocalWrites();
-    const changes = await history.readChanges(checkpoint);
-    expect(changes).toMatchObject({ state: 'ready', from: 2 });
-    if (changes.state !== 'ready') throw new Error('Expected complete recovery');
-    expect(changes.ids).toContain('catchup-user');
-    expect(await history.readTurn('catchup-user')).toMatchObject({
-      state: 'ready',
-      turn: { status: 'seen' },
-    });
-    expect(await history.readAt(2)).toMatchObject({ state: 'ready', turn: { id: 'catchup-next' } });
-    expect(await history.readChanges(changes.checkpoint)).toMatchObject({
-      state: 'ready',
-      ids: [],
-    });
-    expect(await history.readChanges('synthetic-foreign-checkpoint')).toMatchObject({
-      state: 'reset',
-    });
-  });
-
-  it('publishes logical corrections to observers and keeps streaming reads bounded', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('observed-u'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('observed-a'));
-    const changes: unknown[] = [];
-    const observation = fixture.backend.history.observe((change) => changes.push(change));
-    await observation.initial;
-    const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
-      .mockRejectedValue(new Error('Full hydration is forbidden'));
-    const page = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage')
-      .mockRejectedValue(new Error('Streaming branch reload is forbidden'));
-    await fixture.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'observed-u',
-      status: 'seen',
-    });
-    await fixture.backend.applyAgentBatch({
-      targetAssistantEntryId: 'observed-a',
-      contents: [{ type: 'text', text: 'bounded output' }],
-      operationIds: ['bounded-output'],
-    });
-    expect(await fixture.backend.readTurn('observed-a')).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ text: 'bounded output' }] },
-    });
-    expect(changes).toEqual(
-      expect.arrayContaining([
-        { kind: 'changed', ids: ['observed-u'] },
-        { kind: 'changed', ids: ['observed-a'] },
-      ])
-    );
-    observation.unsubscribe();
-    const observed = [...changes];
-    await fixture.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'observed-u',
-      status: 'processing',
-    });
-    expect(changes).toEqual(observed);
-    full.mockRestore();
-    page.mockRestore();
-  });
-
-  it('allows concurrent readers to follow an atomic generation and fences the old writer', async () => {
-    const seed = new Uint8Array(32).fill(39);
+describe('Production Roost compact agent receipts', () => {
+  it('preserves exact identity and digest bytes, rejecting malformed receipts instead of falling through', async () => {
+    const seed = new Uint8Array(32).fill(47);
     const owner = Identity.fromSeed(seed).owner();
     const client = new RoostNativeClient({
-      dbPath: join(nativeDirectory, 'generation.db'),
+      dbPath: join(nativeDirectory, 'receipt-encoding.db'),
       seed,
       allowedOwners: [owner],
       maxQueuedRequests: 32,
@@ -1606,1258 +1250,263 @@ describe('Production Roost history semantics', () => {
     });
     try {
       await client.ready;
-      const writer = new RoostHistoryGeneration(client, owner, 'generation-race');
-      const reader = new RoostHistoryGeneration(client, owner, 'generation-race');
-      const old = reader.history;
-      await writer.replace([nativeUser('generation-u')], 'generation-replace');
-      await Promise.all([reader.resolve(), reader.resolve(), reader.resolve()]);
-      expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
-      ).toEqual(['generation-u']);
-      await expect(
-        old.acceptToView({
-          viewId: 'generation-race',
-          expectedRevision: 0n,
-          expectedHead: null,
-          operationId: 'old-writer',
-          input: {
-            kind: 'message',
-            businessId: 'stale-u',
-            segmentId: 'primary',
-            parents: [],
-            content: encodeRoostContent(nativeUser('stale-u')),
-          },
-        })
-      ).rejects.toMatchObject({ code: 'stale' });
-      const cursor = await reader.history.observedEventCursor();
-      await reader.history.accept({
+      const generation = new RoostHistoryGeneration(client, owner, 'receipt-encoding');
+      const identity: HistoryIdentity = {
         kind: 'publication',
-        businessId: 'generation-race',
-        segmentId: 'newer',
-        parents: [],
-        content: encodeRoostContent(null),
-      });
-      await expect(reader.replace([], 'stale-generation', cursor)).rejects.toMatchObject({
-        code: 'stale',
-      });
-      expect(
-        (await reader.history.readActiveBranch('generation-race')).messages.map(
-          (row) => row.businessId
-        )
-      ).toEqual(['generation-u']);
-    } finally {
-      await client.close();
-    }
-  });
-
-  it('copies opaque stored values into an empty target without validating them as newly authored items', async () => {
-    const id = `opaque-${ordinal++}` as SessionId;
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const owner = Identity.fromSeed(seed).owner();
-    const client = new RoostNativeClient({
-      dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [owner],
-      maxQueuedRequests: 32,
-      maxQueuedBytes: 8 * 1024 * 1024,
-    });
-    const opaque = {
-      ...nativeUser('opaque-u'),
-      extension: { version: 2 },
-      items: [{ type: 'future_item', opaque: ['unchanged'] }],
-    };
-    try {
-      await client.ready;
-      await new RoostHistoryGeneration(client, owner, id).replace([opaque as never], 'stored-seed');
-    } finally {
-      await client.close();
-    }
-    const source = await nativeFixture(id);
-    const target = await nativeFixture();
-    const snapshot = await source.backend.captureForkSnapshot();
-    await source.close();
-    await target.backend.importForkHistory(snapshot, snapshot.history);
-    expect(await target.backend.readHistory()).toEqual([opaque]);
-    await target.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'opaque-u',
-      status: 'seen',
-    });
-    expect(await target.backend.readHistory()).toMatchObject([
-      { extension: opaque.extension, items: opaque.items, status: 'seen' },
-    ]);
-  });
-
-  it('republishes a committed history correction after its control cursor write fails', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('cursor-u'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('cursor-a'));
-    const before = await fixture.doc.getRoostHistoryCursor();
-    const spy = vi
-      .spyOn(fixture.doc, 'setRoostHistoryCursor')
-      .mockRejectedValueOnce(new Error('Injected cursor failure'));
-    await expect(
-      fixture.backend.applyHistoryAction({
-        kind: 'user-status',
-        turnId: 'cursor-u',
-        status: 'seen',
-      })
-    ).rejects.toThrow('Injected cursor failure');
-    spy.mockRestore();
-    await fixture.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'cursor-u',
-      status: 'seen',
-    });
-    expect(await fixture.backend.readTurn('cursor-u')).toMatchObject({
-      state: 'ready',
-      turn: { status: 'seen' },
-    });
-    expect((await fixture.doc.getRoostHistoryCursor())?.historyRevision).toBeGreaterThan(
-      before!.historyRevision!
-    );
-  });
-
-  it('restores only the owned editable tail while retaining later appends and refuses concurrent edits', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('editable-u'));
-    const result = await fixture.backend.replaceEditableTail({
-      expectedUserTurnId: 'editable-u',
-      expectedForkTurnId: undefined,
-      replacement: nativeUser('replacement-u') as never,
-    });
-    expect(result.status).toBe('accepted');
-    if (result.status !== 'accepted') throw new Error('Expected editable tail');
-    await fixture.backend.appendHistoryTurn(nativeAssistant('later-a'));
-    await result.rollback();
-    expect((await fixture.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'editable-u',
-      'later-a',
-    ]);
-    const conflict = await nativeFixture();
-    await conflict.backend.appendHistoryTurn(nativeUser('conflict-u'));
-    const conflicting = await conflict.backend.replaceEditableTail({
-      expectedUserTurnId: 'conflict-u',
-      expectedForkTurnId: undefined,
-      replacement: nativeUser('changed-u') as never,
-    });
-    if (conflicting.status !== 'accepted') throw new Error('Expected editable tail');
-    await conflict.backend.applyHistoryAction({
-      kind: 'upsert-turn',
-      turn: { ...nativeUser('changed-u'), items: [{ type: 'text', text: 'peer edit' }] } as never,
-    });
-    await expect(conflicting.rollback()).rejects.toThrow('rollback_conflict');
-    expect(await conflict.backend.readTurn('changed-u')).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ text: 'peer edit' }] },
-    });
-    const reused = await nativeFixture();
-    await reused.backend.appendHistoryTurn(nativeUser('reused-u'));
-    await reused.backend.appendHistoryTurn(nativeAssistant('reused-a'));
-    const replaced = await reused.backend.replaceEditableTail({
-      expectedUserTurnId: 'reused-u',
-      expectedForkTurnId: undefined,
-      replacement: nativeUser('reused-replacement') as never,
-    });
-    expect(replaced.status).toBe('accepted');
-    await reused.backend.appendHistoryTurn({
-      ...nativeAssistant('reused-a'),
-      items: [{ type: 'text', text: 'new use of removed identity' }],
-    });
-    expect((await reused.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'reused-replacement',
-      'reused-a',
-    ]);
-    expect(await reused.backend.readTurn('reused-a')).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ text: 'new use of removed identity' }] },
-    });
-  });
-
-  it('rejects an edit for an older active goal and rebuilds an invalid derived cache', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('goal-first-u'));
-    await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('goal-first-a'),
-      finished: true,
-      acpTurnId: 'goal-boundary',
-      items: [{ type: 'goal', threadId: 'old-goal', objective: 'Keep working', status: 'active' }],
-    });
-    await fixture.backend.appendHistoryTurn(nativeUser('goal-tail-u'));
-    for (let index = 0; index < 43; index += 1)
-      await fixture.backend.appendHistoryTurn({
-        ...nativeAssistant(`goal-tail-${index}`),
-        finished: true,
-      });
-    const input = {
-      expectedUserTurnId: 'goal-tail-u',
-      expectedForkTurnId: 'goal-boundary',
-      replacement: nativeUser('goal-replacement') as never,
-    };
-    const before = await fixture.backend.readHistory();
-    const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
-      .mockRejectedValue(new Error('Cached guard must not scan'));
-    try {
-      expect(await fixture.backend.replaceEditableTail(input)).toEqual({
-        status: 'rejected',
-        reason: { code: 'active_goal' },
-      });
-    } finally {
-      full.mockRestore();
-    }
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const client = new RoostNativeClient({
-      dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
-      maxQueuedRequests: 32,
-      maxQueuedBytes: 8 * 1024 * 1024,
-    });
-    try {
-      await client.ready;
-      await client.stream(`lody-session:${fixture.doc.sessionId}`).writeBatch([], {
-        indexPuts: [
-          {
-            table: 'lody_goal_projection_v1',
-            key: new Uint8Array(),
-            value: new TextEncoder().encode('{invalid'),
-          },
-        ],
-      });
-      expect(await fixture.backend.replaceEditableTail(input)).toEqual({
-        status: 'rejected',
-        reason: { code: 'active_goal' },
-      });
-      expect(await fixture.backend.readHistory()).toEqual(before);
-    } finally {
-      await client.close();
-    }
-  });
-
-  it('does not advance a goal cache across a concurrent owner write', async () => {
-    const first = await nativeFixture();
-    await first.backend.appendHistoryTurn(nativeUser('concurrent-goal-u'));
-    await first.backend.appendHistoryTurn({
-      ...nativeAssistant('concurrent-goal-a'),
-      finished: true,
-      acpTurnId: 'concurrent-boundary',
-    });
-    await first.backend.appendHistoryTurn(nativeUser('concurrent-tail-u'));
-    const peer = await nativeFixture(first.doc.sessionId);
-    const original = RoostHistoryGeneration.prototype.commitPatches;
-    let injected = false;
-    const spy = vi
-      .spyOn(RoostHistoryGeneration.prototype, 'commitPatches')
-      .mockImplementation(async function (...args) {
-        const result = await original.apply(this, args);
-        if (!injected) {
-          injected = true;
-          await peer.backend.applyHistoryAction({
-            kind: 'upsert-turn',
-            turn: {
-              ...nativeAssistant('concurrent-goal-a'),
-              finished: true,
-              acpTurnId: 'concurrent-boundary',
-              items: [
-                {
-                  type: 'goal',
-                  threadId: 'concurrent-goal',
-                  objective: 'Do not discard',
-                  status: 'active',
-                },
-              ],
-            } as never,
-          });
-        }
-        return result;
-      });
-    try {
-      await first.backend.applyHistoryAction({
-        kind: 'user-status',
-        turnId: 'concurrent-tail-u',
-        status: 'handled',
-      });
-    } finally {
-      spy.mockRestore();
-    }
-    expect(injected).toBe(true);
-    expect(
-      await first.backend.replaceEditableTail({
-        expectedUserTurnId: 'concurrent-tail-u',
-        expectedForkTurnId: 'concurrent-boundary',
-        replacement: nativeUser('concurrent-replacement') as never,
-      })
-    ).toEqual({ status: 'rejected', reason: { code: 'active_goal' } });
-    expect((await first.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'concurrent-goal-u',
-      'concurrent-goal-a',
-      'concurrent-tail-u',
-    ]);
-  });
-
-  it('refreshes the same-session prefix edit after its committed activation loses the reply', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('lost-u'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('lost-a'));
-    const original = RoostHistoryGeneration.prototype.fork;
-    const spy = vi
-      .spyOn(RoostHistoryGeneration.prototype, 'fork')
-      .mockImplementationOnce(async function (...args) {
-        await original.apply(this, args);
-        throw new Error('Injected lost branch reply');
-      });
-    let result: Awaited<ReturnType<typeof fixture.backend.replaceEditableTail>>;
-    try {
-      result = await fixture.backend.replaceEditableTail({
-        expectedUserTurnId: 'lost-u',
-        expectedForkTurnId: undefined,
-        replacement: nativeUser('lost-replacement') as never,
-      });
-    } finally {
-      spy.mockRestore();
-    }
-    expect(result.status).toBe('indeterminate');
-    expect(await fixture.backend.history.count()).toBe(1);
-    expect(await fixture.backend.history.readAt(0)).toMatchObject({
-      state: 'ready',
-      turn: { id: 'lost-replacement' },
-    });
-    await fixture.backend.flushLocalWrites();
-    expect(await fixture.doc.getRoostHistoryCursor()).toMatchObject({ historyCount: 1 });
-    expect((await fixture.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'lost-replacement',
-    ]);
-  });
-
-  it('keeps an import baseline with its native commit when the Loro cursor projection fails', async () => {
-    const fixture = await nativeFixture();
-    const entry = { ...nativeUser('import-u'), status: 'handled' as const, read: true };
-    const hashes = [hashHistoryEntryForVersion(entry as never, 2)];
-    const input: HistoryImportInput = {
-      mode: 'initialize',
-      replay: {
-        history: [entry as never],
-        turnHashes: hashes,
-        replayDigest: hashText(hashes.join('\n')),
-        hashVersion: 2,
-        droppedNotifications: 0,
-      },
-    };
-    const spy = vi
-      .spyOn(fixture.doc, 'setExternalHistoryCursor')
-      .mockRejectedValueOnce(new Error('Injected import cursor failure'));
-    expect(await fixture.backend.applyHistoryImport(input)).toMatchObject({
-      status: 'indeterminate',
-    });
-    spy.mockRestore();
-    await fixture.close();
-    const reopened = await nativeFixture(fixture.doc.sessionId);
-    expect(
-      await reopened.backend.applyHistoryImport({
-        ...input,
-        mode: 'refresh',
-        externalHistory: {
-          importedTurnCount: 1,
-          importedTurnHashes: hashes,
-          replayDigest: input.replay.replayDigest,
-          hashVersion: 2,
-        },
-      })
-    ).toMatchObject({ status: 'accepted', appended: 0 });
-    expect(await reopened.backend.readHistory()).toMatchObject([{ id: 'import-u' }]);
-    expect((await reopened.doc.getExternalHistoryCursor())?.importedTurnHashes).toEqual(hashes);
-  });
-
-  it('continues a permission-bearing assistant with sparse tool updates and text', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('live-permission-a'),
-      items: [
-        {
-          type: 'tool_call',
-          toolCallId: 'live-tool',
-          status: 'pending',
-          permissionRequest: {
-            requestId: 'live-request',
-            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
-          },
-        },
-      ],
-    });
-    expect(
-      await fixture.backend.respondPermission('live-request', {
-        outcome: 'selected',
-        optionId: 'allow',
-      })
-    ).toBe(true);
-    const permissionCheckpoint = await fixture.backend.history.getCheckpoint!();
-    await fixture.backend.applyAgentBatch({
-      targetAssistantEntryId: 'live-permission-a',
-      notifications: [
-        {
-          sessionId: 'acp-test',
-          update: {
-            sessionUpdate: 'tool_call_update',
-            toolCallId: 'live-tool',
-            status: 'completed',
-          },
-        },
-        {
-          sessionId: 'acp-test',
-          update: {
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text: 'continued after approval' },
-          },
-        },
-      ],
-      operationIds: ['permission-tool-update', 'permission-text-update'],
-    });
-    const permissionChanges = await fixture.backend.history.readChanges!(permissionCheckpoint, {
-      withPatches: true,
-    });
-    expect(permissionChanges.state).toBe('ready');
-    if (permissionChanges.state !== 'ready') throw new Error('Expected permission changes');
-    expect(permissionChanges.patches).toBeUndefined();
-    expect(await fixture.backend.readTurn('live-permission-a')).toMatchObject({
-      state: 'ready',
-      turn: {
-        finished: false,
-        items: [
-          {
-            status: 'completed',
-            permissionRequest: { outcome: { outcome: 'selected', optionId: 'allow' } },
-          },
-          { text: 'continued after approval' },
-        ],
-      },
-    });
-    await fixture.close();
-    expect(
-      await (await nativeFixture(fixture.doc.sessionId)).backend.readTurn('live-permission-a')
-    ).toMatchObject({
-      state: 'ready',
-      turn: {
-        items: [
-          { permissionRequest: { outcome: { optionId: 'allow' } } },
-          { text: 'continued after approval' },
-        ],
-      },
-    });
-  });
-
-  it('keeps a sealed user status correction separate from ongoing assistant output, including reopen', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('u'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('a'));
-    await fixture.backend.applyHistoryAction({ kind: 'user-status', turnId: 'u', status: 'seen' });
-    await fixture.backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'u',
-      status: 'processing',
-    });
-    await fixture.backend.applyAgentBatch({
-      targetAssistantEntryId: 'a',
-      contents: [{ type: 'text', text: 'continued' }],
-      operationIds: ['status-output'],
-    });
-    expect(await fixture.backend.readHistory()).toMatchObject([
-      { id: 'u', status: 'processing' },
-      { id: 'a', items: [{ type: 'text', text: 'continued' }], finished: false },
-    ]);
-    await fixture.close();
-    const reopened = await nativeFixture(fixture.doc.sessionId);
-    expect(await reopened.backend.readHistory()).toMatchObject([
-      { id: 'u', status: 'processing' },
-      { id: 'a', items: [{ type: 'text', text: 'continued' }] },
-    ]);
-  });
-
-  it('answers an older permission by request id and continues the current assistant', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('permission-a'),
-      items: [
-        {
-          type: 'tool_call',
-          toolCallId: 'tool',
-          status: 'pending',
-          permissionRequest: {
-            requestId: 'native-request',
-            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
-          },
-        },
-      ],
-    });
-    await fixture.backend.appendHistoryTurn(nativeAssistant('current-a'));
-    expect(
-      await fixture.backend.respondPermission('native-request', {
-        outcome: 'selected',
-        optionId: 'allow',
-      })
-    ).toBe(true);
-    expect(
-      await fixture.backend.respondPermission('native-request', {
-        outcome: 'selected',
-        optionId: 'allow',
-      })
-    ).toBe(false);
-    await fixture.backend.applyAgentBatch({
-      targetAssistantEntryId: 'current-a',
-      contents: [{ type: 'text', text: 'current output' }],
-      operationIds: ['permission-current-output'],
-    });
-    await fixture.backend.applyAgentBatch({
-      targetAssistantEntryId: 'permission-a',
-      contents: [{ type: 'text', text: 'tool finished' }],
-      operationIds: ['permission-late-output'],
-    });
-    expect(await fixture.backend.readTurn('permission-a')).toMatchObject({
-      state: 'ready',
-      turn: {
-        items: [
-          { permissionRequest: { outcome: { outcome: 'selected', optionId: 'allow' } } },
-          { type: 'text', text: 'tool finished' },
-        ],
-      },
-    });
-    expect(await fixture.backend.readTurn('current-a')).toMatchObject({
-      state: 'ready',
-      turn: { finished: false, items: [{ text: 'current output' }] },
-    });
-  });
-
-  it('copies a held source snapshot with a new Fork notice before target initialization', async () => {
-    const source = await nativeFixture();
-    const target = await nativeFixture();
-    await source.backend.appendHistoryTurn(nativeUser('fork-u'));
-    await target.backend.appendHistoryTurn({ ...nativeAssistant('target-init'), role: 'system' });
-    const snapshot = await source.backend.captureForkSnapshot();
-    await source.close();
-    snapshot.history[0]!.items![0] = { type: 'text', text: 'authored copy' };
-    await target.backend.importForkHistory(snapshot, [
-      ...snapshot.history,
-      {
-        id: 'fork-origin',
-        role: 'system',
-        timestamp: '2026-10-09T00:00:00.000Z',
-        items: [
-          {
-            type: 'system_notice',
-            name: 'session_fork_origin',
-            meta: {
-              sourceSessionId: source.doc.sessionId,
-              sourceTurnId: 'fork-u',
-              sourceTitle: 'Source session',
-            },
-          },
-        ],
-        fileDiff: [],
-      },
-    ]);
-    expect((await target.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'fork-u',
-      'fork-origin',
-      'target-init',
-    ]);
-    await expect(target.backend.importForkHistory(snapshot, snapshot.history)).rejects.toThrow(
-      'copy_target_conflict'
-    );
-    await expect(
-      target.backend.importForkHistory({ ...snapshot, storageSnapshot: { history: [] } }, [])
-    ).rejects.toThrow('invalid_snapshot');
-  });
-
-  it('leaves the old branch intact if preparing a structural replacement fails', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeUser('old-u'));
-    await fixture.backend.appendHistoryTurn(nativeAssistant('old-a'));
-    const before = await fixture.backend.readHistory();
-    const original = NodeLodyHistory.prototype.acceptToView;
-    let stages = 0;
-    const spy = vi
-      .spyOn(NodeLodyHistory.prototype, 'acceptToView')
-      .mockImplementation(async function (input) {
-        if (input.operationId.startsWith('stage:') && ++stages === 2)
-          throw new Error('Injected stage failure');
-        return original.call(this, input);
-      });
-    await expect(
-      fixture.backend.applyHistoryAction({
-        kind: 'upsert-turn',
-        turn: nativeUser('insert-u') as never,
-        beforeTurnId: 'old-u',
-      })
-    ).rejects.toThrow('Injected stage failure');
-    spy.mockRestore();
-    expect(await fixture.backend.readHistory()).toEqual(before);
-    await fixture.backend.applyHistoryAction({
-      kind: 'upsert-turn',
-      turn: nativeUser('insert-u') as never,
-      beforeTurnId: 'old-u',
-    });
-    await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'old-u' });
-    expect((await fixture.backend.readHistory()).map((entry) => entry.id)).toEqual([
-      'insert-u',
-      'old-a',
-    ]);
-    await fixture.close();
-    expect(
-      (await (await nativeFixture(fixture.doc.sessionId)).backend.readHistory()).map(
-        (entry) => entry.id
-      )
-    ).toEqual(['insert-u', 'old-a']);
-  });
-
-  it('refreshes count and position reads after a committed generation loses its reply', async () => {
-    const source = await nativeFixture();
-    for (const id of ['copied-one', 'copied-two', 'copied-three'])
-      await source.backend.appendHistoryTurn(nativeUser(id));
-    const snapshot = await source.backend.captureForkSnapshot();
-    for (const reader of ['count', 'readAt', 'readDirectory'] as const) {
-      const target = await nativeFixture();
-      await target.backend.appendHistoryTurn(nativeUser('target-u'));
-      await target.backend.appendHistoryTurn(nativeAssistant('target-a'));
-      const original = RoostHistoryGeneration.prototype.replace;
-      const spy = vi
-        .spyOn(RoostHistoryGeneration.prototype, 'replace')
-        .mockImplementationOnce(async function (...args) {
-          await original.apply(this, args);
-          throw new Error('Injected lost activation reply');
-        });
-      await expect(target.backend.importForkHistory(snapshot, snapshot.history)).rejects.toThrow(
-        'Injected lost activation reply'
+        businessId: 'abcdef01-2345-6789-abcd-ef0123456789',
+        segmentId: `agent:${'ab'.repeat(32)}`,
+      };
+      const identities = [
+        identity,
+        { ...identity, businessId: identity.businessId.toUpperCase() },
+        { ...identity, businessId: `${identity.businessId}\n` },
+        { ...identity, segmentId: `${identity.segmentId}\n` },
+        { ...identity, segmentId: identity.segmentId.toUpperCase() },
+        ...['non-uuid', '🙂', 'a\u0000b'].map((businessId) => ({
+          ...identity,
+          businessId,
+        })),
+        { ...identity, businessId: identity.businessId.replace('abcdef01', 'abcdef02') },
+        { ...identity, segmentId: `agent:${'ab'.repeat(31)}ac` },
+      ];
+      const receipts = identities.map((id, index) =>
+        agentReceiptPut(id, index.toString(16).padStart(64, '0'))
       );
-      spy.mockRestore();
-      if (reader === 'count') expect(await target.backend.history.count()).toBe(5);
-      if (reader === 'readAt')
-        expect(await target.backend.history.readAt(4)).toMatchObject({
-          state: 'ready',
-          turn: { id: 'target-a' },
+      await generation.commitPatches([], receipts, undefined, []);
+      for (const [index, id] of identities.entries())
+        expect(await generation.lookupOperation(id)).toEqual({
+          digest: index.toString(16).padStart(64, '0'),
         });
-      if (reader === 'readDirectory')
-        expect(await target.backend.history.readDirectory(4, 5)).toMatchObject([
-          { position: 4, turnId: 'target-a' },
-        ]);
-      await target.backend.flushLocalWrites();
-      expect(await target.doc.getRoostHistoryCursor()).toMatchObject({ historyCount: 5 });
-      expect((await target.backend.readHistory()).map((entry) => entry.id)).toEqual([
-        'copied-one',
-        'copied-two',
-        'copied-three',
-        'target-u',
-        'target-a',
-      ]);
-    }
-  });
-
-  it('persists sparse ACP tool updates and subsequent text together, including retry after reopen', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn(nativeAssistant('sparse-tools'));
-    const checkpoint = await fixture.backend.history.getCheckpoint?.();
-    const input = {
-      targetAssistantEntryId: 'sparse-tools',
-      notifications: [
-        {
-          sessionId: 'synthetic-acp',
-          update: {
-            sessionUpdate: 'tool_call' as const,
-            toolCallId: 'synthetic-tool',
-            title: 'Synthetic tool',
-            status: 'in_progress' as const,
-          },
-        },
-        {
-          sessionId: 'synthetic-acp',
-          update: {
-            sessionUpdate: 'tool_call_update' as const,
-            toolCallId: 'synthetic-tool',
-            status: 'completed' as const,
-          },
-        },
-        {
-          sessionId: 'synthetic-acp',
-          update: {
-            sessionUpdate: 'agent_message_chunk' as const,
-            content: { type: 'text' as const, text: 'Visible reply after tool' },
-          },
-        },
-      ],
-      operationIds: ['sparse-tool-start', 'sparse-tool-finish', 'sparse-text'],
-    };
-    await fixture.backend.applyAgentBatch(input);
-    const expected = {
-      state: 'ready',
-      turn: {
-        items: [
-          { type: 'tool_call', toolCallId: 'synthetic-tool', status: 'completed' },
-          { type: 'text', text: 'Visible reply after tool' },
-        ],
-      },
-    };
-    expect(await fixture.backend.readTurn('sparse-tools')).toMatchObject(expected);
-    if (!checkpoint || !fixture.backend.history.readChanges)
-      throw new Error('Expected incremental owner');
-    expect(await fixture.backend.history.readChanges(checkpoint)).toMatchObject({
-      state: 'ready',
-      ids: ['sparse-tools'],
-    });
-    await fixture.backend.flushLocalWrites();
-    const sessionId = fixture.doc.sessionId;
-    await fixture.close();
-    const reopened = await nativeFixture(sessionId);
-    await reopened.backend.applyAgentBatch(input);
-    expect(await reopened.backend.readTurn('sparse-tools')).toMatchObject(expected);
-  });
-
-  it('delivers an accepted user turn through the ACP buffer and Native history to peer RPC reads', async () => {
-    const fixture = await coldHistoryHandlerFixture(1);
-    const sessionId = [...fixture.docs.keys()][0];
-    if (!sessionId) throw new Error('Missing synthetic session');
-    const host = fixture.handler as unknown as {
-      beginConversationTurn(id: SessionId, userTurnId: string): string;
-      enqueueACPUpdate(
-        id: SessionId,
-        notification: import('@lody/shared').AcpSessionNotification
-      ): void;
-      flushACPUpdatesNow(id: SessionId): Promise<void>;
-      store: { get(id: SessionId): { acpUpdateBuffer: unknown[] } };
-    };
-    try {
-      await fixture.ready(sessionId);
+      expect(await generation.lookupOperation({ ...identity, kind: 'message' })).toBeUndefined();
+      for (const businessId of ['\ud800', '\ud801'])
+        expect(() => agentReceiptKey({ ...identity, businessId })).toThrow('unpaired surrogate');
+      // Identity property order has never been significant in the canonical contract.
       expect(
-        await fixture.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
-          entry: nativeUser('synthetic-request'),
+        agentReceiptKey({
+          segmentId: identity.segmentId,
+          kind: identity.kind,
+          businessId: identity.businessId,
         })
-      ).toMatchObject({ success: true });
-      const doc = fixture.docs.get(sessionId);
-      if (!doc) throw new Error('Missing synthetic document');
-      const backend = await createSessionBackend(doc);
-      const assistantId = host.beginConversationTurn(sessionId, 'synthetic-request');
-      await backend.appendHistoryTurn(nativeAssistant(assistantId));
-      const page = await fixture.rpc.readSessionHistoryForRpc(sessionId, {
-        kind: 'readLatestPage',
-        limit: 40,
-        withCheckpoint: true,
-      });
-      const checkpoint = (page.result as { checkpoint?: string }).checkpoint;
-      if (!page.success || !checkpoint) throw new Error('Expected peer checkpoint');
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'tool_call',
-          toolCallId: 'buffered-tool',
-          title: 'Synthetic tool',
-          status: 'in_progress',
-        },
-      });
-      const chunks = Array.from({ length: 31 }, (_, index) => `chunk-${index};`);
-      for (const text of chunks)
-        host.enqueueACPUpdate(sessionId, {
-          sessionId,
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
-        });
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'tool_call_update',
-          toolCallId: 'buffered-tool',
-          status: 'completed',
-        },
-      });
-      await host.flushACPUpdatesNow(sessionId);
-      expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
-      const response = SessionHistoryReadResponseSchema.parse(
-        JSON.parse(
-          JSON.stringify(
-            await fixture.rpc.readSessionHistoryForRpc(sessionId, {
-              kind: 'readChanges',
-              checkpoint,
-              includeBodiesFrom: 0,
-            })
-          )
-        )
-      );
-      expect(response.success).toBe(true);
-      const changes = SessionHistoryChangesSchema.parse(response.result);
-      const expected = {
-        id: assistantId,
-        items: [
-          { type: 'tool_call', toolCallId: 'buffered-tool', status: 'completed' },
-          { type: 'text', text: chunks.join('') },
-        ],
-      };
-      expect(changes).toMatchObject({
-        state: 'ready',
-        ids: [assistantId],
-        bodies: { changed: [expected] },
-      });
-      await backend.flushLocalWrites();
-      await fixture.close();
-      const reopened = await nativeFixture(sessionId);
-      expect(await reopened.backend.readTurn(assistantId)).toMatchObject({
-        state: 'ready',
-        turn: expected,
-      });
-      expect(await reopened.backend.readHistoryCount()).toBe(2);
+      ).toEqual(agentReceiptKey(identity));
+      for (const digest of [
+        '',
+        'ab'.repeat(31),
+        'AB'.repeat(32),
+        `${'ab'.repeat(32)}\n`,
+        'gg'.repeat(32),
+      ])
+        expect(() => agentReceiptPut(identity, digest)).toThrow('digest is invalid');
+      const valid = agentReceiptPut(identity, 'ff'.repeat(32));
+      expect(decodeAgentReceipt(valid.value)).toEqual({ digest: 'ff'.repeat(32) });
+      for (const value of [
+        new Uint8Array(),
+        valid.value.slice(1),
+        Buffer.concat([valid.value, Buffer.from([0])]),
+        Buffer.concat([Buffer.from([1]), valid.value.slice(1)]),
+        Buffer.from('{"version":1,"digest":"old"}'),
+      ]) {
+        await generation.host.writeBatch([], { indexPuts: [{ ...valid, value }] });
+        await expect(generation.lookupOperation(identity)).rejects.toThrow('receipt is invalid');
+      }
     } finally {
-      await fixture.close();
+      await client.close();
     }
   });
 
-  it.each([false, true])(
-    'updates two independent renderer replicas through encrypted RPC without control hints (lostNativeReply=%s)',
-    async (lostNativeReply) => {
-      // The renderer package owns its browser test dependency; the CLI runtime
-      // stays free of IndexedDB dependencies.
-      const rendererRequire = createRequire(
-        new URL('../../../packages/components/package.json', import.meta.url)
-      );
-      const idb = rendererRequire('fake-indexeddb') as {
-        IDBFactory: new () => IDBFactory;
-        IDBKeyRange: typeof IDBKeyRange;
-      };
-      vi.stubGlobal('indexedDB', new idb.IDBFactory());
-      vi.stubGlobal('IDBKeyRange', idb.IDBKeyRange);
-      const fixture = await coldHistoryHandlerFixture(1);
-      const sessionId = [...fixture.docs.keys()][0];
-      if (!sessionId) throw new Error('Missing synthetic session');
-      const host = fixture.handler as unknown as {
-        beginConversationTurn(id: SessionId, userTurnId: string): string;
-        enqueueACPUpdate(id: SessionId, value: import('@lody/shared').AcpSessionNotification): void;
-        flushACPUpdatesNow(id: SessionId): Promise<void>;
-        waitForSessionHistoryChanges(args: {
-          sessionId: SessionId;
-          checkpoint: string;
-          waitMs: number;
-          signal: AbortSignal;
-        }): Promise<void>;
-        store: { get(id: SessionId): { acpUpdateBuffer: unknown[] } };
-      };
-      // Substitute only delivery. Both production RPC endpoints still serialize,
-      // encrypt, validate and decrypt every request/result.
-      const receivers = new Map<string, LoroJsonLiveBatchHandler>();
-      const streams: LoroStreamsJsonStreamClient = {
-        ensureJsonStream: async () => undefined,
-        appendJson: async (streamId, value) => {
-          const receive = receivers.get(streamId);
-          if (!receive) throw new Error('Synthetic stream has no receiver');
-          await receive({ messages: [JSON.parse(JSON.stringify(value))], upToDate: true });
-          return 'synthetic-offset';
-        },
-        readJsonLive: (streamId, _state, receive, options) =>
-          new Promise<void>((resolve) => {
-            if (options?.signal?.aborted) return resolve();
-            receivers.set(streamId, receive);
-            options?.signal?.addEventListener(
-              'abort',
-              () => {
-                receivers.delete(streamId);
-                resolve();
-              },
-              { once: true }
-            );
-          }),
-      };
-      const workspaceId = 'test-workspace' as WorkspaceId;
-      const machineId = 'test-machine' as MachineId;
-      const parked = Promise.withResolvers<void>();
-      let observations = 0;
-      let checkedObservations = 0;
-      const refusalPath = join(nativeDirectory, `replica-refusals-${ordinal++}.db`);
-      const server = new LoroStreamsMachineRpcServer({
-        workspaceId,
-        machineId,
-        streamClient: streams,
-        logger: getDefaultLogger(),
-        getMachineStatus: async () => {
-          throw new Error('Unused machine status');
-        },
-        refreshMachineAcpCapabilities: async () => {
-          throw new Error('Unused capability refresh');
-        },
-        historyRequestRejections: {
-          get: (request) =>
-            Effect.runPromise(getSessionHistoryRpcRejection(refusalPath, request, Date.now())),
-          put: (request, refusal) =>
-            Effect.runPromise(
-              putSessionHistoryRpcRejection(refusalPath, request, refusal, Date.now())
-            ),
-        },
-        resolveSessionHistoryOwnerSessionId: (id, options) =>
-          fixture.rpc.resolveSessionHistoryOwnerSessionId(id, options),
-        readSessionHistory: ({ sessionId: id, query, signal }) =>
-          fixture.rpc.readSessionHistoryForRpc(id, query, signal),
-        writeSessionHistory: ({ sessionId: id, operation, payload }) =>
-          fixture.rpc.writeSessionHistoryForRpc(id, operation, payload),
-        waitForSessionHistoryChanges: (args) => {
-          const waiting = host.waitForSessionHistoryChanges(args);
-          observations++;
-          return waiting;
-        },
+  it.each(['agent', 'renderer-v1', 'renderer-v2'] as const)(
+    'rejects old and mixed %s receipt formats before opening or mutating a session, without deleting data',
+    async (kind) => {
+      const dbPath = join(nativeDirectory, 'history.db');
+      const seed = await loadRoostOwnerSeedLegacy(dbPath);
+      const owner = Identity.fromSeed(seed).owner();
+      const client = new RoostNativeClient({
+        dbPath,
+        seed,
+        allowedOwners: [owner],
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 8 * 1024 * 1024,
       });
-      const client = new LoroStreamsMachineRpcClient({
-        workspaceId,
-        machineId,
-        streamClient: streams,
-      });
-      const peers: ReturnType<ReturnType<typeof createRemoteRoostSessionDataFactory>>[] = [];
-      let receivedContentPatches = false;
-      const peerDocs = [new LoroDoc(), new LoroDoc()];
-      const stops: (() => void)[] = [];
       try {
-        await fixture.ready(sessionId);
-        await server.start();
-        await client.start();
-        expect(
-          await client.requestSessionHistoryWrite({
-            sessionId,
-            operation: 'append',
-            payload: { entry: nativeUser('replica-user') },
-          })
-        ).toMatchObject({ success: true });
-        const doc = fixture.docs.get(sessionId);
-        if (!doc) throw new Error('Missing synthetic document');
-        const backend = await createSessionBackend(doc);
-        const checkpoint = backend.history.getCheckpoint;
-        if (!checkpoint) throw new Error('Missing native checkpoint observation');
-        vi.spyOn(backend.history, 'getCheckpoint').mockImplementation(async () => {
-          const result = await checkpoint();
-          if (observations > 0 && ++checkedObservations === 2) parked.resolve();
-          return result;
-        });
-        const assistantId = host.beginConversationTurn(sessionId, 'replica-user');
-        await backend.appendHistoryTurn(nativeAssistant(assistantId));
-        const chunks = Array.from({ length: 31 }, (_, index) => `跨端-${index}🙂;`);
-        const finalText = chunks.join('');
-        const visible = peerDocs.map(() => Promise.withResolvers<void>());
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-        const ticks: number[] = [];
-        let timerReady = Promise.withResolvers<void>();
-        const setTimer = globalThis.setTimeout;
-        vi.spyOn(globalThis, 'setTimeout').mockImplementation((...args) => {
-          const timer = setTimer(...args);
-          // Advance scheduled recovery explicitly, without expiring a parked
-          // 15-second owner watch or relying on native I/O scheduling speed.
-          if (args[1] === 0 || args[1] === 500) {
-            ticks.push(args[1]);
-            timerReady.resolve();
-          }
-          return timer;
-        });
-        for (const [index, peerDoc] of peerDocs.entries()) {
-          const peer = createRemoteRoostSessionDataFactory({
-            accountId: `synthetic-peer-${index}`,
-            workspaceId,
-            machineId,
-            incremental: true,
-            watch: true,
-            patches: index === 0,
-            requestHistoryRead: async (_machine, id, query) => {
-              if (query.kind === 'watchChanges' || query.kind === 'readChanges')
-                expect(query.withPatches).toBe(index === 0 ? true : undefined);
-              const result = await client.requestSessionHistoryRead({ sessionId: id, query });
-              if (!result) throw new Error('Missing history read response');
-              if (query.kind === 'watchChanges' || query.kind === 'readChanges') {
-                const changes = SessionHistoryChangesSchema.parse(result.result);
-                if (changes.state === 'ready' && changes.patches) {
-                  expect(index).toBe(0);
-                  receivedContentPatches = true;
+        await client.ready;
+        for (const mixed of [false, true]) {
+          const id = randomUUID();
+          const raw = client.stream(`lody-session:${id}`);
+          const identity: HistoryIdentity = {
+            kind: 'publication',
+            businessId: id,
+            segmentId: `agent:${'ab'.repeat(32)}`,
+          };
+          const previous =
+            kind === 'agent'
+              ? {
+                  table: 'lody_agent_operation_receipts_v1',
+                  key: Buffer.from(JSON.stringify(identity)),
+                  value: Buffer.from(JSON.stringify({ version: 1, digest: 'cd'.repeat(32) })),
                 }
-              }
-              return result;
-            },
-            requestHistoryWrite: async (args) => {
-              const result = await client.requestSessionHistoryWrite(args);
-              if (!result) throw new Error('Missing history write response');
-              return result;
-            },
-          })({ sessionId, doc: peerDoc, backendKind: 'roost' });
-          peers.push(peer);
-          const observation = peer.history.observe(() => {
-            void peer.history.readTurn(assistantId).then((read) => {
-              if (
-                read.state === 'ready' &&
-                read.turn.items?.some((item) => item.type === 'text' && item.text === finalText)
-              )
-                visible[index]!.resolve();
-            }, visible[index]!.reject);
+              : {
+                  table:
+                    kind === 'renderer-v1'
+                      ? 'lody_renderer_history_changes_v1'
+                      : 'lody_renderer_history_changes_v2',
+                  key: Buffer.alloc(8),
+                  value: Buffer.from(
+                    JSON.stringify({
+                      version: 1,
+                      scope: 'ab'.repeat(32),
+                      nonce: id,
+                      before: '0',
+                      through: '0',
+                      reset: false,
+                      ids: [],
+                    })
+                  ),
+                };
+          const current = kind === 'agent' ? agentReceiptPut(identity, 'cd'.repeat(32)) : null;
+          await raw.writeBatch([], {
+            indexPuts: [previous, ...(mixed && current ? [current] : [])],
           });
-          stops.push(observation.unsubscribe);
-          await observation.initial;
-        }
-        await vi.advanceTimersByTimeAsync(0);
-        await parked.promise;
-        host.enqueueACPUpdate(sessionId, {
-          sessionId,
-          update: {
-            sessionUpdate: 'tool_call',
-            toolCallId: 'replica-tool',
-            title: 'Synthetic tool',
-            status: 'in_progress',
-          },
-        });
-        for (const text of chunks)
-          host.enqueueACPUpdate(sessionId, {
-            sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text },
-            },
-          });
-        host.enqueueACPUpdate(sessionId, {
-          sessionId,
-          update: {
-            sessionUpdate: 'tool_call_update',
-            toolCallId: 'replica-tool',
-            status: 'completed',
-          },
-        });
-        if (lostNativeReply) {
-          const commit = RoostHistoryGeneration.prototype.commitPatches;
-          vi.spyOn(RoostHistoryGeneration.prototype, 'commitPatches').mockImplementationOnce(
-            async function (this: RoostHistoryGeneration, ...args) {
-              await commit.apply(this, args);
-              throw new Error('Synthetic committed native reply loss');
-            }
+          const scope = Buffer.alloc(32, 0xab);
+          if (mixed && !current)
+            await raw.annotateCommit(scope, 0n, {
+              before: 0n,
+              value: encodeRoostHistoryChange({ nonce: id, reset: false, ids: [] }),
+            });
+          const metadataBefore = await raw.readCommitMetadata(scope, 0n);
+          const generation = new RoostHistoryGeneration(client, owner, id);
+          const error = `Unsupported Roost ${kind === 'agent' ? 'agent' : 'renderer'} receipt format`;
+          await expect(generation.resolve()).rejects.toThrow(error);
+          await expect(generation.lookupOperation(identity)).rejects.toThrow(error);
+          await expect(
+            generation.commitPatches(
+              [],
+              [agentReceiptPut(identity, 'ef'.repeat(32))],
+              undefined,
+              []
+            )
+          ).rejects.toThrow(error);
+          await expect(
+            generation.replace([nativeUser('must-not-write')], 'must-not-activate')
+          ).rejects.toThrow(error);
+          await expect(nativeFixture(id)).rejects.toThrow(error);
+          expect(await raw.readIndex([previous])).toEqual([new Uint8Array(previous.value)]);
+          if (current)
+            expect(await raw.readIndex([current])).toEqual([
+              mixed ? new Uint8Array(current.value) : null,
+            ]);
+          expect(await raw.readCommitMetadata(scope, 0n)).toEqual(metadataBefore);
+          expect(await raw.scanIndex('lody_history_generation_v1', new Uint8Array(), 1n)).toEqual(
+            []
           );
         }
-        await host.flushACPUpdatesNow(sessionId);
-        expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
-        const displayed = Promise.all(visible.map((result) => result.promise));
-        for (;;) {
-          const outcome = await Promise.race([
-            displayed.then(() => 'displayed' as const),
-            (ticks.length ? Promise.resolve() : timerReady.promise).then(() => 'tick' as const),
-          ]);
-          if (outcome === 'displayed') break;
-          timerReady = Promise.withResolvers<void>();
-          const delay = ticks.shift();
-          if (delay === undefined) throw new Error('Missing scheduled recovery');
-          await vi.advanceTimersByTimeAsync(delay);
-        }
-        const expected = {
-          id: assistantId,
-          items: [
-            { type: 'tool_call', toolCallId: 'replica-tool', status: 'completed' },
-            { type: 'text', text: finalText },
-          ],
-        };
-        for (const peer of peers) {
-          expect(await peer.history.readTurn(assistantId)).toMatchObject({
-            state: 'ready',
-            turn: expected,
-          });
-          expect(await peer.history.count()).toBe(2);
-        }
-        expect(peerDocs.map((peerDoc) => peerDoc.getMap('roostHistoryCursor').toJSON())).toEqual([
-          {},
-          {},
-        ]);
-        if (!lostNativeReply) expect(receivedContentPatches).toBe(true);
-        stops.forEach((stop) => stop());
-        peers.forEach((peer) => peer.dispose?.());
-        server.stop();
-        client.stop();
-        await Promise.all(
-          (server as unknown as { inFlightRequests: Set<Promise<void>> }).inFlightRequests
-        );
-        vi.restoreAllMocks();
-        vi.useRealTimers();
-        await fixture.close();
-        const reopened = await nativeFixture(sessionId);
-        expect(await reopened.backend.readTurn(assistantId)).toMatchObject({
-          state: 'ready',
-          turn: expected,
-        });
-        expect(await reopened.backend.readHistoryCount()).toBe(2);
+        const fresh = await nativeFixture();
+        await fresh.backend.appendHistoryTurn(nativeUser('independent'));
+        expect(await fresh.backend.readHistory()).toMatchObject([{ id: 'independent' }]);
       } finally {
-        stops.forEach((stop) => stop());
-        peers.forEach((peer) => peer.dispose?.());
-        server.stop();
-        client.stop();
-        await Promise.all(
-          (server as unknown as { inFlightRequests: Set<Promise<void>> }).inFlightRequests
-        );
-        vi.restoreAllMocks();
-        vi.useRealTimers();
-        vi.unstubAllGlobals();
-        await fixture.close();
+        await client.close();
       }
     }
   );
 
-  it('uses the same JSON absence rules for inserted items and newly assigned nested fields', async () => {
-    const fixture = await nativeFixture();
+  it('rolls back output and receipts together, then recovers a partially committed multi-chunk retry after reopen', async () => {
+    let fixture = await nativeFixture(randomUUID());
     await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('nested-optionals'),
-      items: [{ type: 'tool_call', toolCallId: 'nested-tool', status: 'completed' }],
+      ...nativeAssistant('atomic-output'),
+      items: [{ type: 'text', text: '' }],
     });
-    const item = {
-      type: 'tool_call' as const,
-      toolCallId: 'nested-tool',
-      status: 'completed' as const,
-      kind: undefined,
-      rawOutput: {
-        absent: undefined,
-        kept: null,
-        nested: { absent: undefined, kept: 'value' },
-        list: [undefined, { absent: undefined, kept: 0 }],
-      },
-    };
-    for (const items of [[item], [item, { type: 'text' as const, text: 'after nested data' }]]) {
-      await fixture.backend.applyHistoryAction({
-        kind: 'assistant-items',
-        turnId: 'nested-optionals',
-        mode: 'replace',
-        items,
-      });
-      const read = await fixture.backend.readTurn('nested-optionals');
-      if (read.state !== 'ready') throw new Error('Expected persisted content');
-      expect(read.turn.items).toEqual(JSON.parse(JSON.stringify(items)));
-    }
-  });
-
-  it('deduplicates durable per-item retries and retains identical output with different identities', async () => {
-    const fixture = await nativeFixture();
-    await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('retry-a'),
-      items: [{ type: 'text', text: 'start:' }],
-    });
+    const checkpoint = await fixture.backend.history.getCheckpoint!();
     const original = RoostHistoryGeneration.prototype.commitPatches;
-    const spy = vi
+    const input = {
+      targetAssistantEntryId: 'atomic-output',
+      contents: Array.from({ length: 65 }, (_, i) => ({ type: 'text' as const, text: `🙂${i};` })),
+      operationIds: Array.from({ length: 65 }, (_, i) => `atomic-${i}`),
+    };
+    const rollback = vi
+      .spyOn(RoostHistoryGeneration.prototype, 'commitPatches')
+      .mockImplementation(function (writes, receipts, cursor, changedIds) {
+        const edit = writes.find((write) => write.kind === 'edit');
+        if (!edit) throw new Error('Expected native content edit');
+        return original.call(
+          this,
+          [...writes, { ...edit, expectedNextSeq: edit.expectedNextSeq + 100n }],
+          receipts,
+          cursor,
+          changedIds
+        );
+      });
+    await expect(fixture.backend.applyAgentBatch(input)).rejects.toThrow();
+    rollback.mockRestore();
+    expect(await fixture.backend.readTurn('atomic-output')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ text: '' }] },
+    });
+    const lostReply = vi
       .spyOn(RoostHistoryGeneration.prototype, 'commitPatches')
       .mockImplementationOnce(async function (...args) {
         await original.apply(this, args);
-        throw new Error('Injected lost native reply');
+        throw new Error('Injected lost chunk reply');
       });
-    const input = {
-      targetAssistantEntryId: 'retry-a',
-      notifications: [
-        {
-          sessionId: 'acp-test',
-          update: {
-            sessionUpdate: 'agent_message_chunk' as const,
-            content: { type: 'text' as const, text: 'same' },
-          },
-        },
-      ],
-      operationIds: ['output-once'],
-    };
     await expect(fixture.backend.applyAgentBatch(input)).rejects.toThrow(
-      'Injected lost native reply'
+      'Injected lost chunk reply'
     );
-    spy.mockRestore();
+    lostReply.mockRestore();
+    const id = fixture.doc.sessionId;
+    await fixture.close();
+    fixture = await nativeFixture(id);
     await fixture.backend.applyAgentBatch(input);
-    await fixture.backend.applyAgentBatch({ ...input, operationIds: ['output-twice'] });
-    expect(await fixture.backend.readTurn('retry-a')).toMatchObject({
+    const before = await fixture.backend.readTurn('atomic-output');
+    expect(before).toMatchObject({
       state: 'ready',
-      turn: { items: [{ type: 'text', text: 'start:samesame' }] },
+      turn: { items: [{ text: input.contents.map((item) => item.text).join('') }] },
     });
+    expect(await fixture.backend.history.readChanges!(checkpoint)).toMatchObject({
+      state: 'ready',
+      ids: ['atomic-output'],
+    });
+    await fixture.backend.applyAgentBatch({
+      ...input,
+      contents: input.contents.slice(25),
+      operationIds: input.operationIds.slice(25),
+    });
+    expect(await fixture.backend.readTurn('atomic-output')).toEqual(before);
     await expect(
       fixture.backend.applyAgentBatch({
         ...input,
-        notifications: [
-          {
-            sessionId: 'acp-test',
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: 'changed' },
-            },
-          },
-        ],
+        contents: [{ type: 'text', text: 'conflict' }],
+        operationIds: ['atomic-29'],
       })
     ).rejects.toThrow('identity conflict');
   });
 
-  it('keeps sustained streaming writes bounded with a large unchanged field and survives reopen', async () => {
-    const fixture = await nativeFixture();
-    const untouched = 'unchanged'.repeat(4096);
-    await fixture.backend.appendHistoryTurn({
-      ...nativeAssistant('bounded-stream'),
-      items: [
-        {
-          type: 'tool_call',
-          toolCallId: 'unchanged-tool',
-          status: 'completed',
-          title: 'Synthetic unchanged tool',
-          rawOutput: { text: untouched },
-        },
-        { type: 'text', text: '' },
-      ],
-    });
-    const notification = (index: number) => ({
-      sessionId: 'synthetic-acp',
-      update: {
-        sessionUpdate: 'agent_message_chunk' as const,
-        content: { type: 'text' as const, text: `🙂increment-${index};` },
-      },
-    });
-    const output = Array.from(
-      { length: 128 },
-      (_, index) => notification(index).update.content.text
-    ).join('');
-    for (let i = 0; i < 128; i++)
-      await fixture.backend.applyAgentBatch({
-        targetAssistantEntryId: 'bounded-stream',
-        notifications: [notification(i)],
-        operationIds: [`bounded-stream-${i}`],
-      });
-    await fixture.backend.flushLocalWrites();
-    const streamed = await fixture.backend.readTurn('bounded-stream');
-    expect(streamed).toMatchObject({ state: 'ready' });
-    if (streamed.state === 'ready') {
-      const text =
-        streamed.turn.items?.map((item) => (item.type === 'text' ? item.text : '')).join('') ?? '';
-      expect(text).toBe(output);
-      expect(streamed.turn.items?.[0]).toMatchObject({ rawOutput: { text: untouched } });
-    }
-    const db = new Database(join(nativeDirectory, 'history.db'), { readonly: true });
-    try {
-      const containerVersion = db.pragma('user_version', { simple: true });
-      expect([3, 4]).toContain(containerVersion);
-      const kvRows =
-        containerVersion === 4
-          ? `(SELECT roost_spaces.name AS space, key, value
-              FROM roost_kv JOIN roost_spaces ON roost_spaces.id = roost_kv.space_id)`
-          : 'roost_kv';
-      const stats = db
-        .prepare(`SELECT COUNT(*) AS rows, SUM(LENGTH(key) + LENGTH(value)) AS bytes
-        FROM ${kvRows} WHERE space LIKE ?`)
-        .get(`%${fixture.doc.sessionId}%:updates`) as { rows: number; bytes: number };
-      expect(stats.rows).toBeGreaterThan(128);
-      expect(stats.bytes).toBeLessThan(1024 * 1024);
-      const receipts = db
-        .prepare(`SELECT COUNT(*) AS count FROM ${kvRows} WHERE space LIKE ?`)
-        .get(`%${fixture.doc.sessionId}%:lody_agent_operation_receipts_v1`) as { count: number };
-      expect(receipts.count).toBe(128);
-      const projection = db
-        .prepare(`SELECT COUNT(*) AS count FROM ${kvRows} WHERE space LIKE ?`)
-        .get(`%${fixture.doc.sessionId}%:projection`) as { count: number };
-      expect(projection.count).toBeGreaterThan(0);
-      expect(projection.count).toBeLessThan(1000);
-    } finally {
-      db.close();
-    }
-    const sessionId = fixture.doc.sessionId;
+  it('retains agent receipts across branch removal, generation replacement and reopen without reviving removed output', async () => {
+    let fixture = await nativeFixture(randomUUID());
+    await fixture.backend.appendHistoryTurn(nativeUser('branch-user'));
+    await fixture.backend.appendHistoryTurn(nativeAssistant('branch-assistant'));
+    const input = {
+      targetAssistantEntryId: 'branch-assistant',
+      contents: [{ type: 'text' as const, text: 'once' }],
+      operationIds: ['branch-output'],
+    };
+    await fixture.backend.applyAgentBatch(input);
+    expect(
+      await fixture.backend.replaceEditableTail({
+        expectedUserTurnId: 'branch-user',
+        expectedForkTurnId: undefined,
+        replacement: nativeUser('replacement-user') as never,
+      })
+    ).toMatchObject({ status: 'accepted' });
+    await fixture.backend.applyAgentBatch(input);
+    expect((await fixture.backend.readHistory()).map((turn) => turn.id)).toEqual([
+      'replacement-user',
+    ]);
+    await fixture.backend.applyHistoryAction({ kind: 'remove-turn', turnId: 'replacement-user' });
+    const id = fixture.doc.sessionId;
     await fixture.close();
-    const reopened = await nativeFixture(sessionId);
-    await reopened.backend.applyAgentBatch({
-      targetAssistantEntryId: 'bounded-stream',
-      notifications: [notification(127)],
-      operationIds: ['bounded-stream-127'],
-    });
-    expect(await reopened.backend.readTurn('bounded-stream')).toMatchObject({
-      state: 'ready',
-      turn: {
-        items: [
-          { type: 'tool_call', rawOutput: { text: untouched } },
-          { type: 'text', text: output },
-        ],
-      },
-    });
+    fixture = await nativeFixture(id);
+    await fixture.backend.applyAgentBatch(input);
+    expect(await fixture.backend.readHistory()).toEqual([]);
+    await expect(
+      fixture.backend.applyAgentBatch({ ...input, contents: [{ type: 'text', text: 'conflict' }] })
+    ).rejects.toThrow('identity conflict');
   });
 });
 
@@ -2891,11 +1540,11 @@ describe('Production Roost immutable input acceptance', () => {
     const sessionId = fixture.doc.sessionId;
     await fixture.close();
     const reopened = await nativeFixture(sessionId);
-    const readPage = NodeLodyHistory.prototype.readActiveBranchPage;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage').mockImplementation(
-      function (id, options) {
-        if (options.before) throw new Error('Unrelated old history is unavailable');
-        return readPage.call(this, id, options);
+    const readPage = NodeLodyHistory.prototype.readVisiblePrimaryPage;
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockImplementation(
+      function (options) {
+        if (options?.before) throw new Error('Unrelated old history is unavailable');
+        return readPage.call(this, options);
       }
     );
     const input = nativeUser('first-input-after-reopen');
@@ -2966,9 +1615,10 @@ describe('Production Roost immutable input acceptance', () => {
       .mockImplementation(async function (args, options) {
         if (
           !paused &&
-          args.method === 'writeBatch' &&
           args.stream === `lody-session:${fixture.doc.sessionId}` &&
-          args.indexPuts?.some((put) => put.table === 'lody_history_branch_operations_v1')
+          (args.method === 'createOnce' ||
+            (args.method === 'writeBatch' &&
+              args.writes?.some((write) => write.kind === 'create' || write.kind === 'createOnce')))
         ) {
           paused = true;
           entered.resolve();
@@ -3163,9 +1813,12 @@ describe('Production Roost immutable input acceptance', () => {
         .mockImplementation(async function (request, options) {
           if (
             !gated &&
-            request.method === 'writeBatch' &&
             request.stream === `lody-session:${source.doc.sessionId}` &&
-            request.indexPuts?.some((put) => put.table === 'lody_history_branch_operations_v1')
+            (request.method === 'createOnce' ||
+              (request.method === 'writeBatch' &&
+                request.writes?.some(
+                  (write) => write.kind === 'create' || write.kind === 'createOnce'
+                )))
           ) {
             gated = true;
             entered.resolve();
@@ -3219,7 +1872,7 @@ describe('Production Roost immutable input acceptance', () => {
   );
 
   it('recovers the original input receipt after state changes and owner reopen without another history append', async () => {
-    const id = `immutable-input-${ordinal++}`;
+    const id = `immutable-input-${nextOrdinal()}`;
     let fixture = await nativeFixture(id);
     const input = nativeUser('immutable-user');
     expect(await inputPort(fixture).lookup(input)).toEqual({ status: 'unobserved' });
@@ -3275,7 +1928,7 @@ describe('Production Roost immutable input acceptance', () => {
   });
 
   it('retains receipts across branch removal and storage-generation replacement', async () => {
-    const id = `immutable-generation-${ordinal++}`;
+    const id = `immutable-generation-${nextOrdinal()}`;
     let fixture = await nativeFixture(id);
     const input = nativeUser('removed-input');
     await inputPort(fixture).accept(input);
@@ -3495,6 +2148,7 @@ describe.each(recoveryTurnCounts)('Roost cache recovery with %i retained turns',
       expect(revision).toBe(initialRevision + 1);
       const doc = new LoroDoc();
       const hints = doc.getMap('roostHistoryCursor');
+      hints.set('cursor', String(revision));
       hints.set('historyRevision', revision);
       hints.set('historyCount', count);
       hints.set('historyChangeJson', JSON.stringify({ kind: 'changed', ids: [initial.id] }));
@@ -3574,7 +2228,7 @@ describe.each(recoveryTurnCounts)('Roost cache recovery with %i retained turns',
         checkpoint: undefined,
         recoveryCheckpoint: checkpoint,
       });
-      expect((await cache.readRows(count - 1, count))?.[0]?.turn.items).toEqual([
+      expect((await cache.readAllTurns())?.at(-1)?.items).toEqual([
         { type: 'text', text: 'baseA' },
       ]);
       supports = true;
@@ -3583,12 +2237,12 @@ describe.each(recoveryTurnCounts)('Roost cache recovery with %i retained turns',
       (await nextTimer())();
       await patchedCommitted.promise;
       const complete = await fixture.rpc.readSessionHistoryForRpc(sessionId, { kind: 'readAll' });
-      expect((await cache.readRows(0, count))?.map((row) => row.turn)).toEqual(complete.result);
+      expect(await cache.readAllTurns()).toEqual(complete.result);
       expect(await cache.getHead()).toMatchObject({
-        start: 0,
-        count,
+        hasMoreOlder: false,
         recoveryCheckpoint: undefined,
       });
+      expect((await cache.getHead())?.turnIds.length).toBe(count);
     } finally {
       stop?.();
       data?.dispose?.();
@@ -3596,5 +2250,131 @@ describe.each(recoveryTurnCounts)('Roost cache recovery with %i retained turns',
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('Production Roost planned content operations', () => {
+  it('commits mixed markup, tool and plan updates without body readback, including resumed state', async () => {
+    const fixture = await nativeFixture();
+    const id = 'mixed-planned';
+    await fixture.backend.appendHistoryTurn(nativeUser('mixed-user'));
+    await fixture.backend.appendHistoryTurn({
+      ...nativeAssistant(id),
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'retained-tool',
+          status: 'completed',
+          rawOutput: { text: 'retained'.repeat(32768) },
+        },
+        { type: 'text', text: '' },
+      ],
+    });
+    const original = RoostNativeClient.prototype.request;
+    let forbidBody = false;
+    vi.spyOn(RoostNativeClient.prototype, 'request').mockImplementation(async function (...args) {
+      if (forbidBody && ['readTurn', 'readTurns'].includes(args[0].method))
+        throw new Error('Synthetic body readback unavailable');
+      return original.apply(this, args);
+    });
+    const events = [
+      {
+        sessionUpdate: 'agent_message_chunk' as const,
+        content: { type: 'text' as const, text: '\n<thinking>🙂' },
+      },
+      {
+        sessionUpdate: 'agent_message_chunk' as const,
+        content: { type: 'text' as const, text: 'reasoning\n</thinking>\nanswer🚀' },
+      },
+      {
+        sessionUpdate: 'tool_call' as const,
+        toolCallId: 'new-tool',
+        title: 'Synthetic',
+        status: 'in_progress' as const,
+        rawInput: { nested: ['a', '🙂'] },
+      },
+      {
+        sessionUpdate: 'tool_call_update' as const,
+        toolCallId: 'new-tool',
+        status: 'completed' as const,
+        rawOutput: { nested: [1, null, { result: '🚀' }] },
+      },
+      {
+        sessionUpdate: 'plan' as const,
+        entries: [{ content: 'first', priority: 'medium' as const, status: 'pending' as const }],
+      },
+      {
+        sessionUpdate: 'agent_message_chunk' as const,
+        content: {
+          type: 'text' as const,
+          text: '\n<proposed_plan>\nstep 🙂\n</proposed_plan>\nend',
+        },
+      },
+    ];
+    for (const phase of ['primary', 'resumed'] as const) {
+      if (phase === 'resumed') {
+        const action = {
+          kind: 'finish-assistant',
+          turnId: id,
+          endedAt: 42,
+        } as const;
+        const previous = await fixture.backend.readTurn(id);
+        if (previous.state !== 'ready') throw new Error('Expected turn before finish');
+        const reference = applyHistoryAction([structuredClone(previous.turn)], action).turns[0];
+        forbidBody = true;
+        try {
+          await fixture.backend.applyHistoryAction(action);
+        } finally {
+          forbidBody = false;
+        }
+        expect(await fixture.backend.readTurn(id)).toMatchObject({
+          state: 'ready',
+          turn: reference,
+        });
+        await fixture.backend.openAssistantTurn({ turnId: id, userTurnId: 'mixed-user' });
+      }
+      const initial = await fixture.backend.readTurn(id);
+      if (initial.state !== 'ready') throw new Error('Expected planned turn');
+      let reference = [initial.turn] as SessionHistoryInput[];
+      for (const [index, update] of events.entries()) {
+        const notification = { sessionId: 'synthetic-acp', update };
+        const previous = reference;
+        const next = structuredClone(reference);
+        applyNotificationOnHistory(next, [notification], undefined, { targetAssistantEntryId: id });
+        reference = JSON.parse(
+          JSON.stringify(next.map((entry, i) => prepareReplacement(previous[i], entry)))
+        ) as SessionHistoryInput[];
+        forbidBody = true;
+        try {
+          await fixture.backend.applyAgentBatch({
+            targetAssistantEntryId: id,
+            notifications: [notification],
+            operationIds: [`${phase}-${index}`],
+          });
+        } finally {
+          forbidBody = false;
+        }
+        expect(await fixture.backend.readTurn(id)).toMatchObject({
+          state: 'ready',
+          turn: reference[0],
+        });
+      }
+      const fresh = await nativeFixture(fixture.doc.sessionId);
+      expect(JSON.stringify(await fresh.backend.readTurn(id))).toBe(
+        JSON.stringify(await fixture.backend.readTurn(id))
+      );
+      await fresh.close();
+    }
+    const before = JSON.stringify(await fixture.backend.readTurn(id));
+    await fixture.backend.applyAgentBatch({
+      targetAssistantEntryId: id,
+      notifications: [{ sessionId: 'synthetic-acp', update: events[5] as (typeof events)[number] }],
+      operationIds: ['resumed-5'],
+    });
+    expect(JSON.stringify(await fixture.backend.readTurn(id))).toBe(before);
+    const sessionId = fixture.doc.sessionId;
+    await fixture.close();
+    const reopened = await nativeFixture(sessionId);
+    expect(JSON.stringify(await reopened.backend.readTurn(id))).toBe(before);
   });
 });

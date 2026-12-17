@@ -1,14 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import {
-  getAgentConfigRoomId,
-  getMachineFlockDocId,
-  machineFlockKeys,
-  type AgentConfigId,
-  type AgentConfigMeta,
-  type MachineId,
-  type WorkspaceId,
-} from '@lody/shared';
-import { mergeAgentConfigs, readMergedAgentConfigById } from './agent-config-machine-flock';
+import { type AgentConfigMeta } from '@lody/shared';
+import type { LoroRepo } from 'loro-repo';
+import { listLoroRepoMetaAgentConfigs, mergeAgentConfigs } from './agent-config-machine-flock';
 
 const createAgentConfig = (overrides: Partial<AgentConfigMeta> = {}): AgentConfigMeta => ({
   id: 'agent-config-id',
@@ -44,66 +37,33 @@ describe('agent-config machine flock helpers', () => {
     ]);
   });
 
-  it('reads one Machine Flock row by exact config id without scanning repo meta', async () => {
-    const workspaceId = 'workspace-id' as WorkspaceId;
-    const machineId = 'machine-id' as MachineId;
-    const agentConfigId = 'target-config' as AgentConfigId;
-    const config = createAgentConfig({ id: agentConfigId, machineId });
-    const rows = [
-      { key: machineFlockKeys.agentConfig(agentConfigId), value: config },
-      {
-        key: machineFlockKeys.agentConfig('unrelated-config' as AgentConfigId),
-        value: createAgentConfig({ id: 'unrelated-config' }),
-      },
-    ];
-    const scan = vi.fn((options?: { prefix?: readonly unknown[] }) => {
-      const prefix = options?.prefix;
-      return prefix
-        ? rows.filter((row) => prefix.every((part, index) => row.key[index] === part))
-        : rows;
-    });
-    const getDocMeta = vi.fn();
-    const getMeta = vi.fn(() => {
-      throw new Error('repo meta enumeration is forbidden for point lookup');
-    });
+  it('scans the bounded e/ existence index instead of the full m/ table for legacy agent configs', async () => {
+    const scan = vi.fn(() => [
+      { key: ['e', 'agent-active'], value: true },
+      { key: ['e', 'agent-deleted'], value: false },
+      { key: ['e', 'session-ignored'], value: true },
+    ]);
+    const activeConfig = createAgentConfig({ id: 'active' });
+    const getDocMeta = vi.fn(async (docId: string) =>
+      docId === 'agent-active' ? { meta: activeConfig, deleted: false } : undefined
+    );
     const repo = {
-      openFlockDoc: vi.fn(async () => ({ flock: { scan } })),
+      metadataMode: 'flock',
+      getMeta: () => ({ scan }),
       getDocMeta,
-      getMeta,
-    };
+    } as unknown as LoroRepo;
 
-    await expect(
-      readMergedAgentConfigById(repo as never, workspaceId, machineId, agentConfigId)
-    ).resolves.toEqual({ config, source: 'machine-flock' });
+    const result = await listLoroRepoMetaAgentConfigs(repo);
 
-    expect(repo.openFlockDoc).toHaveBeenCalledWith(getMachineFlockDocId(workspaceId, machineId));
-    expect(scan).toHaveBeenCalledWith({ prefix: machineFlockKeys.agentConfig(agentConfigId) });
-    expect(getDocMeta).not.toHaveBeenCalled();
-    expect(getMeta).not.toHaveBeenCalled();
-  });
-
-  it('falls back to one legacy repo-meta document lookup by config id', async () => {
-    const workspaceId = 'workspace-id' as WorkspaceId;
-    const machineId = 'machine-id' as MachineId;
-    const agentConfigId = 'legacy-config' as AgentConfigId;
-    const legacyConfig = createAgentConfig({ id: agentConfigId, machineId });
-    const scan = vi.fn((_options?: { prefix?: readonly unknown[] }) => []);
-    const getDocMeta = vi.fn(async () => ({ meta: legacyConfig }));
-    const getMeta = vi.fn(() => {
-      throw new Error('repo meta enumeration is forbidden for point lookup');
+    expect(scan).toHaveBeenCalledWith({
+      prefix: ['e'],
+      start: { kind: 'inclusive', key: ['e', 'agent-'] },
+      end: { kind: 'exclusive', key: ['e', 'agent.'] },
+      includeRaw: false,
     });
-    const repo = {
-      openFlockDoc: vi.fn(async () => ({ flock: { scan } })),
-      getDocMeta,
-      getMeta,
-    };
-
-    await expect(
-      readMergedAgentConfigById(repo as never, workspaceId, machineId, agentConfigId)
-    ).resolves.toEqual({ config: legacyConfig, source: 'legacy-repo-meta' });
-
-    expect(getDocMeta).toHaveBeenCalledOnce();
-    expect(getDocMeta).toHaveBeenCalledWith(getAgentConfigRoomId(agentConfigId));
-    expect(getMeta).not.toHaveBeenCalled();
+    expect(getDocMeta).toHaveBeenCalledWith('agent-active');
+    expect(getDocMeta).not.toHaveBeenCalledWith('agent-deleted');
+    expect(getDocMeta).not.toHaveBeenCalledWith('session-ignored');
+    expect(result).toEqual([activeConfig]);
   });
 });

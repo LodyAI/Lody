@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import type { ConversationFontSize } from '@/atoms/settings';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 
 /** Document baseline shared by product text and portalled controls. */
 export const UI_FONT_SIZE_CSS_VARIABLE = '--ui-font-size';

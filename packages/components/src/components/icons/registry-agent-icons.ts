@@ -21,6 +21,7 @@ import factoryDroidSvg from './registry-assets/factory-droid.svg?raw';
 import fastAgentSvg from './registry-assets/fast-agent.svg?raw';
 import geminiSvg from './registry-assets/gemini.svg?raw';
 import githubCopilotCliSvg from './registry-assets/github-copilot-cli.svg?raw';
+import gitlabDuoSvg from './registry-assets/gitlab-duo.svg?raw';
 import glmAcpAgentSvg from './registry-assets/glm-acp-agent.svg?raw';
 import gooseSvg from './registry-assets/goose.svg?raw';
 import grokBuildSvg from './registry-assets/grok-build.svg?raw';
@@ -29,11 +30,14 @@ import junieSvg from './registry-assets/junie.svg?raw';
 import kiloSvg from './registry-assets/kilo.svg?raw';
 import kimchiSvg from './registry-assets/kimchi.svg?raw';
 import kimiSvg from './registry-assets/kimi.svg?raw';
+import kiroSvg from './registry-assets/kiro.svg?raw';
 import minimaxCodeSvg from './registry-assets/minimax-code.svg?raw';
 import minionCodeSvg from './registry-assets/minion-code.svg?raw';
 import mistralVibeSvg from './registry-assets/mistral-vibe.svg?raw';
+import museCodeSvg from './registry-assets/muse-code.svg?raw';
 import novaSvg from './registry-assets/nova.svg?raw';
 import opencodeSvg from './registry-assets/opencode.svg?raw';
+import opencodeV2Svg from './registry-assets/opencode-v2.svg?raw';
 import piAcpSvg from './registry-assets/pi-acp.svg?raw';
 import poolsideSvg from './registry-assets/poolside.svg?raw';
 import qoderSvg from './registry-assets/qoder.svg?raw';
@@ -64,6 +68,7 @@ export const REGISTRY_AGENT_ICON_SVGS: Partial<Record<string, string>> = {
   'fast-agent': fastAgentSvg,
   gemini: geminiSvg,
   'github-copilot-cli': githubCopilotCliSvg,
+  'gitlab-duo': gitlabDuoSvg,
   'glm-acp-agent': glmAcpAgentSvg,
   goose: gooseSvg,
   'grok-build': grokBuildSvg,
@@ -72,11 +77,14 @@ export const REGISTRY_AGENT_ICON_SVGS: Partial<Record<string, string>> = {
   kilo: kiloSvg,
   kimchi: kimchiSvg,
   kimi: kimiSvg,
+  kiro: kiroSvg,
   'minimax-code': minimaxCodeSvg,
   'minion-code': minionCodeSvg,
   'mistral-vibe': mistralVibeSvg,
+  'muse-code': museCodeSvg,
   nova: novaSvg,
   opencode: opencodeSvg,
+  'opencode-v2': opencodeV2Svg,
   'pi-acp': piAcpSvg,
   poolside: poolsideSvg,
   qoder: qoderSvg,

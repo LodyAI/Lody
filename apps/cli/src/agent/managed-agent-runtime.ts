@@ -12,7 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { finished as waitForStreamFinished, pipeline } from 'node:stream/promises';
@@ -33,6 +33,7 @@ import devinPinsJson from './devin-runtime-manifest.json';
 import grokPinsJson from './grok-runtime-manifest.json';
 import claudeRuntimeManifestJson from './claude-runtime-manifest.json';
 import codexRuntimeManifestJson from './codex-runtime-manifest.json';
+import antigravityRuntimeManifestJson from './antigravity-runtime-manifest.json';
 import kimiRuntimeManifestJson from './kimi-runtime-manifest.json';
 import piRuntimeManifestJson from './pi-runtime-manifest.json';
 
@@ -40,6 +41,7 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   MACHINE_PROTOCOL_CAPABILITIES,
   getManagedBuiltinRuntimeByRuntimeName,
+  type MachineAcpBinaryStatusResponse,
   type ManagedBuiltinRuntimeName,
   PI_EXTENSIONS_PROTOCOL_VERSION,
 } from '@lody/shared';
@@ -50,6 +52,7 @@ import { resolveProxyUrl } from '@/utils/proxy';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 
 const COMPLETE_MARKER = '.lody-complete';
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 
 /**
  * Floor between managed-runtime progress emissions. A listener republishes these as
@@ -94,7 +97,7 @@ export type ManagedRuntimeStatus =
       current: string;
       required: string;
     }
-  | { kind: 'not-installed'; platformArch: string; version: string }
+  | { kind: 'not-installed'; platformArch: string; version: string; warning?: string }
   | {
       kind: 'installed';
       platformArch: string;
@@ -141,6 +144,7 @@ export type EnsureManagedRuntimeOptions = {
 };
 
 type ManagedRuntimeInstallEntry = {
+  progress?: ManagedRuntimeProgressEvent;
   consumers: Set<object>;
   controller: AbortController;
   promise: Promise<ManagedRuntimeInstallation>;
@@ -148,6 +152,7 @@ type ManagedRuntimeInstallEntry = {
 };
 
 const MANAGED_RUNTIME_NAME_VALUES = [
+  'antigravity',
   'pi',
   'codex',
   'claude-code',
@@ -174,27 +179,10 @@ const ManagedRuntimeInstallMetadataSchema = z
 
 type ManagedRuntimeInstallMetadata = z.infer<typeof ManagedRuntimeInstallMetadataSchema>;
 
-const LegacyManagedRuntimeInstallMetadataSchema = z
-  .object({
-    name: ManagedRuntimeNameSchema,
-    version: z.string().min(1),
-    platform: z.string().min(1),
-    archiveSha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    archiveSize: z.number().int().positive(),
-    executableSha256: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/u)
-      .optional(),
-    executableSize: z.number().int().positive().optional(),
-    installedAt: z.string().min(1),
-  })
-  .strict();
-
 export type ManagedRuntimeDiagnostics = {
   runtimeName: ManagedRuntimeName;
   version: string;
   platformArch: string;
-  runtimeBaseHost?: string;
   proxyEnvPresent: boolean;
   proxyConfiguredForRuntimeUrl: boolean;
 };
@@ -224,6 +212,8 @@ export class ManagedRuntimeError extends Error {
     this.name = 'ManagedRuntimeError';
   }
 }
+
+class CorruptRuntimeCacheError extends ManagedRuntimeError {}
 
 export class ManagedRuntimeUnsupportedPlatformError extends ManagedRuntimeError {
   readonly platformArch: string;
@@ -329,6 +319,7 @@ const CODEX_DEPENDENCY_VERSION = resolveSingleDependencyVersion(
   '@openai/codex',
   codexPackageJson.dependencies['@openai/codex']
 );
+export const ANTIGRAVITY_RUNTIME_VERSION = antigravityRuntimeManifestJson.version;
 export const CODEX_RUNTIME_VERSION = codexRuntimeManifestJson.version;
 if (CODEX_RUNTIME_VERSION !== CODEX_DEPENDENCY_VERSION) {
   throw new Error(
@@ -376,7 +367,11 @@ export const KIMI_CODE_MIN_NODE_VERSION = resolveMinimumNodeVersion(
   `>=${kimiRuntimeManifestJson.minNodeVersion}`
 );
 
-export const BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION = `builtin-codex-acp:${CODEX_ACP_ADAPTER_VERSION}+codex:${CODEX_RUNTIME_VERSION}`;
+export const CODEX_CAPABILITY_SCHEMA_VERSION = 'speed-tiers:1';
+export const formatBuiltinCodexCapabilitySourceVersion = (runtimeVersion: string): string =>
+  `builtin-codex-acp:${CODEX_ACP_ADAPTER_VERSION}+codex:${runtimeVersion}+${CODEX_CAPABILITY_SCHEMA_VERSION}`;
+export const BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION =
+  formatBuiltinCodexCapabilitySourceVersion(CODEX_RUNTIME_VERSION);
 export const BUILTIN_CLAUDE_CAPABILITY_SOURCE_VERSION = `builtin-claude-acp:${CLAUDE_ACP_ADAPTER_VERSION}+agent-sdk:${CLAUDE_AGENT_SDK_VERSION}+claude-code:${CLAUDE_CODE_RUNTIME_VERSION}`;
 export const BUILTIN_KIMI_CAPABILITY_SOURCE_VERSION = `builtin-kimi:${KIMI_CODE_VERSION}`;
 export const BUILTIN_GROK_CAPABILITY_SOURCE_VERSION = `builtin-grok-acp:${GROK_ACP_ADAPTER_VERSION}+official-grok:${GROK_BUILD_RUNTIME_VERSION}`;
@@ -430,6 +425,22 @@ function createDevinRuntimeArchive(platform: keyof typeof devinPinsJson.artifact
 }
 
 const RUNTIMES: Record<ManagedRuntimeName, RuntimeDefinition> = {
+  antigravity: {
+    name: 'antigravity',
+    version: ANTIGRAVITY_RUNTIME_VERSION,
+    platforms: Object.fromEntries(
+      Object.entries(antigravityRuntimeManifestJson.artifacts).map(([platform, artifact]) => [
+        platform,
+        {
+          fileName: artifact.fileName,
+          sha256: artifact.sha256,
+          size: artifact.size,
+          compression: 'zstd' as const,
+          cmd: platform.startsWith('win32-') ? 'agy.exe' : 'agy',
+        },
+      ])
+    ),
+  },
   devin: {
     name: 'devin',
     version: DEVIN_RUNTIME_VERSION,
@@ -580,7 +591,8 @@ export function mapManagedRuntimePlatform(
   if (platform === 'darwin') return `darwin-${archPart}`;
   if (platform === 'win32') return `win32-${archPart}`;
   if (platform === 'linux') {
-    const muslSuffix = name === 'claude-code' && isMuslLibc() ? '-musl' : '';
+    const muslSuffix =
+      (name === 'claude-code' || name === 'antigravity') && isMuslLibc() ? '-musl' : '';
     return `linux-${archPart}${muslSuffix}`;
   }
   return undefined;
@@ -633,6 +645,7 @@ export class ManagedAgentRuntimeManager {
   private readonly arch: string;
   private readonly nodeVersion: string;
   private readonly inFlight = new Map<string, ManagedRuntimeInstallEntry>();
+  private readonly failedInstalls = new Set<ManagedRuntimeName>();
   private readonly progressListeners = new Map<string, Set<ManagedRuntimeProgressCallback>>();
 
   constructor(options: ManagedAgentRuntimeManagerOptions = {}) {
@@ -653,6 +666,29 @@ export class ManagedAgentRuntimeManager {
     return RUNTIMES[name].version;
   }
 
+  getRuntimeUpdate(
+    name: ManagedRuntimeName,
+    status: ManagedRuntimeStatus
+  ): MachineAcpBinaryStatusResponse['runtimeUpdate'] {
+    if (
+      status.kind !== 'not-installed' &&
+      !(status.kind === 'installed' && status.updateAvailable)
+    ) {
+      return undefined;
+    }
+    const targetVersion = this.getTargetVersion(name);
+    const entry = this.inFlight.get(`${name}:${targetVersion}:${status.platformArch}`);
+    if (!entry || entry.controller.signal.aborted) {
+      return { targetVersion, phase: this.failedInstalls.has(name) ? 'failed' : 'available' };
+    }
+    const progress = entry.progress;
+    return {
+      targetVersion,
+      phase: progress?.phase === 'complete' ? 'publishing' : (progress?.phase ?? 'downloading'),
+      percent: progress?.percent,
+    };
+  }
+
   getDiagnostics(name: ManagedRuntimeName): ManagedRuntimeDiagnostics {
     const resolvedArchive = this.resolveArchive(name);
     const definition = RUNTIMES[name];
@@ -662,18 +698,10 @@ export class ManagedAgentRuntimeManager {
       archive && this.runtimeBaseUrl
         ? this.artifactUrl(name, definition.version, platformArch, archive.fileName)
         : this.runtimeBaseUrl;
-    let runtimeBaseHost: string | undefined;
-    try {
-      runtimeBaseHost = this.runtimeBaseUrl ? new URL(this.runtimeBaseUrl).host : undefined;
-    } catch {
-      runtimeBaseHost = undefined;
-    }
-
     return {
       runtimeName: name,
       version: definition.version,
       platformArch,
-      runtimeBaseHost,
       proxyEnvPresent: resolveCliHttpTransportConfig().proxyEnvPresent,
       proxyConfiguredForRuntimeUrl: targetUrl
         ? Boolean(resolveProxyUrl(targetUrl).proxyUrl)
@@ -732,9 +760,57 @@ export class ManagedAgentRuntimeManager {
   private async readInstallation(
     name: ManagedRuntimeName,
     version: string,
-    platformArch: string
+    platformArch: string,
+    acceptsMetadata?: (metadata: ManagedRuntimeInstallMetadata) => boolean
   ): Promise<(ManagedRuntimeInstallation & { metadata: ManagedRuntimeInstallMetadata }) | null> {
     const dir = this.targetDir(name, version, platformArch);
+    const entries = await readdir(dirname(dir), { withFileTypes: true }).catch(() => []);
+    const directories = [
+      dir,
+      ...entries
+        .filter(
+          (entry) =>
+            entry.isDirectory() && entry.name.startsWith(`${sanitizeSegment(platformArch)}.gen-`)
+        )
+        .map((entry) => join(dirname(dir), entry.name)),
+    ];
+    const installations = [];
+    let corruption: CorruptRuntimeCacheError | undefined;
+    for (const candidateDir of directories) {
+      try {
+        const installation = await this.readInstallationDirectory(
+          name,
+          version,
+          platformArch,
+          candidateDir
+        );
+        if (installation) installations.push(installation);
+      } catch (error) {
+        if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+        corruption ??= error;
+        if (candidateDir !== dir) this.warnCacheMaintenanceFailure(name, 'cache generation', error);
+      }
+    }
+    if (installations.length === 0 && corruption) throw corruption;
+    const eligible = installations.filter(
+      (installation) =>
+        this.isHostCompatible(installation) &&
+        (!acceptsMetadata || acceptsMetadata(installation.metadata))
+    );
+    eligible.sort(
+      (a, b) =>
+        b.metadata.installedAt.localeCompare(a.metadata.installedAt) ||
+        b.command.localeCompare(a.command)
+    );
+    return eligible[0] ?? null;
+  }
+
+  private async readInstallationDirectory(
+    name: ManagedRuntimeName,
+    version: string,
+    platformArch: string,
+    dir: string
+  ): Promise<(ManagedRuntimeInstallation & { metadata: ManagedRuntimeInstallMetadata }) | null> {
     if (!existsSync(join(dir, COMPLETE_MARKER))) {
       return null;
     }
@@ -742,32 +818,9 @@ export class ManagedAgentRuntimeManager {
     let metadata: ManagedRuntimeInstallMetadata;
     try {
       const rawMetadata: unknown = JSON.parse(await readFile(join(dir, 'metadata.json'), 'utf8'));
-      const currentMetadata = ManagedRuntimeInstallMetadataSchema.safeParse(rawMetadata);
-      if (currentMetadata.success) {
-        metadata = currentMetadata.data;
-      } else {
-        const legacyMetadata = LegacyManagedRuntimeInstallMetadataSchema.parse(rawMetadata);
-        const legacyDefinition = RUNTIMES[legacyMetadata.name];
-        const legacyArchive = legacyDefinition.platforms[legacyMetadata.platform];
-        if (!legacyArchive) {
-          throw new ManagedRuntimeError(
-            `Managed runtime legacy cache platform is unsupported for ${legacyMetadata.name}/${legacyMetadata.version}/${legacyMetadata.platform}`
-          );
-        }
-        metadata = {
-          schemaVersion: 1,
-          runtimeName: legacyMetadata.name,
-          runtimeVersion: legacyMetadata.version,
-          platformArch: legacyMetadata.platform,
-          command: legacyArchive.cmd,
-          minNodeVersion: legacyDefinition.minNodeVersion,
-          archiveSha256: legacyMetadata.archiveSha256,
-          archiveSize: legacyMetadata.archiveSize,
-          installedAt: legacyMetadata.installedAt,
-        };
-      }
+      metadata = ManagedRuntimeInstallMetadataSchema.parse(rawMetadata);
     } catch (error) {
-      throw new ManagedRuntimeError(
+      throw new CorruptRuntimeCacheError(
         `Managed runtime cache metadata is invalid for ${name}/${version}/${platformArch}`,
         { cause: error }
       );
@@ -777,7 +830,7 @@ export class ManagedAgentRuntimeManager {
       metadata.runtimeVersion !== version ||
       metadata.platformArch !== platformArch
     ) {
-      throw new ManagedRuntimeError(
+      throw new CorruptRuntimeCacheError(
         `Managed runtime cache metadata does not match its directory for ${name}/${version}/${platformArch}`
       );
     }
@@ -789,7 +842,7 @@ export class ManagedAgentRuntimeManager {
       relativeCommand.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
       !existsSync(command)
     ) {
-      throw new ManagedRuntimeError(
+      throw new CorruptRuntimeCacheError(
         `Managed runtime command is invalid for ${name}/${version}/${platformArch}: ${metadata.command}`
       );
     }
@@ -820,20 +873,17 @@ export class ManagedAgentRuntimeManager {
     platformArch: string,
     archive: RuntimeArchive
   ): Promise<(ManagedRuntimeInstallation & { metadata: ManagedRuntimeInstallMetadata }) | null> {
-    const installation = await this.readInstallation(name, definition.version, platformArch);
-    if (!installation) return null;
-    if (
-      installation.metadata.command !== archive.cmd ||
-      installation.metadata.archiveSha256 !== archive.sha256 ||
-      installation.metadata.archiveSize !== archive.size ||
-      installation.metadata.minNodeVersion !== definition.minNodeVersion
-    ) {
-      // A repacked artifact can keep its source version but change its integrity
-      // pins. It is not the current installation: never launch it, and let the
-      // normal verified install path replace it instead of blocking CLI startup.
-      return null;
-    }
-    return installation;
+    // Same-version repacks can coexist: filter every candidate before ranking.
+    return this.readInstallation(
+      name,
+      definition.version,
+      platformArch,
+      (metadata) =>
+        metadata.command === archive.cmd &&
+        metadata.archiveSha256 === archive.sha256 &&
+        metadata.archiveSize === archive.size &&
+        metadata.minNodeVersion === definition.minNodeVersion
+    );
   }
 
   private async findReusableInstallation(
@@ -848,7 +898,13 @@ export class ManagedAgentRuntimeManager {
     > = [];
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === sanitizeSegment(definition.version)) continue;
-      const installation = await this.readInstallation(name, entry.name, platformArch);
+      const installation = await this.readInstallation(name, entry.name, platformArch).catch(
+        (error: unknown) => {
+          if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+          this.warnCacheMaintenanceFailure(name, 'cache reuse', error);
+          return null;
+        }
+      );
       if (installation && this.isHostCompatible(installation)) {
         installations.push(installation);
       }
@@ -877,7 +933,19 @@ export class ManagedAgentRuntimeManager {
       return { kind: 'unsupported-platform', platformArch: resolvedArchive.platformArch };
     }
     const { definition, platformArch, archive } = resolvedArchive;
-    const current = await this.readCurrentInstallation(name, definition, platformArch, archive);
+    let current;
+    try {
+      current = await this.readCurrentInstallation(name, definition, platformArch, archive);
+    } catch (error) {
+      if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+      this.warnCacheMaintenanceFailure(name, 'cache status', error);
+      return {
+        kind: 'not-installed',
+        platformArch,
+        version: definition.version,
+        warning: error.message,
+      };
+    }
     if (current && this.isHostCompatible(current)) {
       return {
         kind: 'installed',
@@ -935,18 +1003,18 @@ export class ManagedAgentRuntimeManager {
   }
 
   async listAvailableUpdates(): Promise<ManagedRuntimeName[]> {
-    const updates: ManagedRuntimeName[] = [];
-    for (const name of MANAGED_RUNTIME_NAMES) {
-      try {
-        const status = await this.getRuntimeStatus(name);
-        if (status.kind === 'installed' && status.updateAvailable) {
-          updates.push(name);
+    const results = await Promise.all(
+      MANAGED_RUNTIME_NAMES.map(async (name) => {
+        try {
+          const status = await this.getRuntimeStatus(name);
+          return status.kind === 'installed' && status.updateAvailable ? name : null;
+        } catch (error) {
+          this.warnCacheMaintenanceFailure(name, 'update scan', error);
+          return null;
         }
-      } catch (error) {
-        this.warnCacheMaintenanceFailure(name, 'update scan', error);
-      }
-    }
-    return updates;
+      })
+    );
+    return results.filter((name): name is ManagedRuntimeName => name !== null);
   }
 
   async pruneSupersededVersions(name: ManagedRuntimeName): Promise<void> {
@@ -956,27 +1024,43 @@ export class ManagedAgentRuntimeManager {
     const current = await this.readCurrentInstallation(name, definition, platformArch, archive);
     const fallback = await this.findReusableInstallation(name, definition, platformArch);
     const retainedVersions = new Set(
-      [current?.version, fallback?.version].filter((version): version is string => Boolean(version))
+      [definition.version, current?.version, fallback?.version].filter(
+        (version): version is string => Boolean(version)
+      )
     );
     const runtimeRoot = join(this.rootDir, sanitizeSegment(name));
     const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (entry.isDirectory() && !retainedVersions.has(entry.name)) {
-        await rm(join(runtimeRoot, entry.name), { recursive: true, force: true });
+        const versionDir = join(runtimeRoot, entry.name);
+        const children = await readdir(versionDir, { withFileTypes: true });
+        // The manager has no reader leases: never collect a repair tree or an
+        // unreadable original merely because another version became current.
+        if (children.some((child) => child.isDirectory() && child.name.includes('.gen-'))) continue;
+        try {
+          await this.readInstallation(name, entry.name, platformArch);
+        } catch (error) {
+          if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+          this.warnCacheMaintenanceFailure(name, 'cache cleanup', error);
+          continue;
+        }
+        await rm(versionDir, { recursive: true, force: true });
       }
     }
   }
 
   async prepareCache(): Promise<void> {
-    for (const name of MANAGED_RUNTIME_NAMES) {
-      try {
-        await this.pruneSupersededVersions(name);
-      } catch (error) {
-        // Cache maintenance must never prevent the daemon from starting or
-        // stop cleanup of unrelated runtimes. Launch/install still validate.
-        this.warnCacheMaintenanceFailure(name, 'startup cache cleanup', error);
-      }
-    }
+    await Promise.all(
+      MANAGED_RUNTIME_NAMES.map(async (name) => {
+        try {
+          await this.pruneSupersededVersions(name);
+        } catch (error) {
+          // Cache maintenance must never prevent the daemon from starting or
+          // stop cleanup of unrelated runtimes. Launch/install still validate.
+          this.warnCacheMaintenanceFailure(name, 'startup cache cleanup', error);
+        }
+      })
+    );
   }
 
   private warnCacheMaintenanceFailure(
@@ -1014,7 +1098,15 @@ export class ManagedAgentRuntimeManager {
         definition.minNodeVersion
       );
     }
-    const current = await this.readCurrentInstallation(name, definition, platformArch, archive);
+    const current = await this.readCurrentInstallation(
+      name,
+      definition,
+      platformArch,
+      archive
+    ).catch((error: unknown) => {
+      if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+      return null;
+    });
     if (current) {
       options.onProgress?.({
         runtimeName: name,
@@ -1036,6 +1128,7 @@ export class ManagedAgentRuntimeManager {
     }
 
     if (!entry) {
+      this.failedInstalls.delete(name);
       const controller = new AbortController();
       let nextEntry!: ManagedRuntimeInstallEntry;
       const promise = this.downloadAndPublish(
@@ -1048,6 +1141,7 @@ export class ManagedAgentRuntimeManager {
         controller.signal
       )
         .catch((error: unknown) => {
+          if (!controller.signal.aborted) this.failedInstalls.add(name);
           if (error instanceof ManagedRuntimeError) {
             throw error;
           }
@@ -1170,6 +1264,8 @@ export class ManagedAgentRuntimeManager {
   }
 
   private emitProgress(key: string, event: ManagedRuntimeProgressEvent): void {
+    const entry = this.inFlight.get(key);
+    if (entry) entry.progress = event;
     const listeners = this.progressListeners.get(key);
     if (!listeners || listeners.size === 0) return;
     for (const listener of listeners) {
@@ -1191,6 +1287,20 @@ export class ManagedAgentRuntimeManager {
     signal: AbortSignal
   ): Promise<ManagedRuntimeInstallation> {
     signal.throwIfAborted();
+    // Existing readers may still need this path even when its metadata is bad.
+    // Publish a verified successor independently; never move their directory.
+    try {
+      await this.readCurrentInstallation(name, definition, platformArch, archive);
+    } catch (error) {
+      if (!(error instanceof CorruptRuntimeCacheError)) throw error;
+      signal.throwIfAborted();
+      this.warnCacheMaintenanceFailure(
+        name,
+        'corrupt cache retained; installing a new generation',
+        error
+      );
+    }
+    if (existsSync(dir)) dir = `${dir}.gen-${randomUUID()}`;
     await mkdir(this.rootDir, { recursive: true });
     const scratch = await mkdtemp(join(this.rootDir, 'tmp-'));
     const artifactPath = join(scratch, basename(archive.fileName));
@@ -1260,8 +1370,30 @@ export class ManagedAgentRuntimeManager {
         totalBytes: archive.size,
         percent: 100,
       });
-      await this.publish(unpackDir, dir);
+      const published = await this.publish(unpackDir, dir);
       signal.throwIfAborted();
+      if (!published) {
+        const existing = await this.readCurrentInstallation(
+          name,
+          definition,
+          platformArch,
+          archive
+        );
+        if (!existing)
+          throw new ManagedRuntimeError(
+            'Concurrent runtime installation does not match the current definition'
+          );
+        this.emitProgress(progressKey, {
+          runtimeName: name,
+          version: definition.version,
+          platformArch,
+          phase: 'complete',
+          downloadedBytes: archive.size,
+          totalBytes: archive.size,
+          percent: 100,
+        });
+        return existing;
+      }
       await writeFile(
         join(dir, 'metadata.json'),
         JSON.stringify(
@@ -1478,6 +1610,45 @@ export class ManagedAgentRuntimeManager {
     offset: number,
     signal: AbortSignal
   ): Promise<'downloaded' | 'retry-from-start'> {
+    const controller = new AbortController();
+    const downloadSignal = AbortSignal.any([signal, controller.signal]);
+    const abort = () =>
+      controller.abort(new ManagedRuntimeError('Managed runtime download timed out'));
+    let idle = setTimeout(abort, DOWNLOAD_IDLE_TIMEOUT_MS);
+    const onData = () => {
+      clearTimeout(idle);
+      idle = setTimeout(abort, DOWNLOAD_IDLE_TIMEOUT_MS);
+    };
+    try {
+      return await this.streamDownload(
+        progressKey,
+        name,
+        version,
+        platformArch,
+        url,
+        partialPath,
+        archive,
+        offset,
+        downloadSignal,
+        onData
+      );
+    } finally {
+      clearTimeout(idle);
+    }
+  }
+
+  private async streamDownload(
+    progressKey: string,
+    name: ManagedRuntimeName,
+    version: string,
+    platformArch: string,
+    url: string,
+    partialPath: string,
+    archive: RuntimeArchive,
+    offset: number,
+    signal: AbortSignal,
+    onData: () => void
+  ): Promise<'downloaded' | 'retry-from-start'> {
     const headers = new Headers();
     if (offset > 0) {
       headers.set('Range', `bytes=${offset}-`);
@@ -1540,6 +1711,7 @@ export class ManagedAgentRuntimeManager {
     };
     const progressStream = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
+        onData();
         downloadedBytes += chunk.byteLength;
         emitDownloadProgress();
         callback(null, chunk);
@@ -1596,16 +1768,17 @@ export class ManagedAgentRuntimeManager {
     }
   }
 
-  private async publish(unpackDir: string, dir: string): Promise<void> {
+  private async publish(unpackDir: string, dir: string): Promise<boolean> {
     await mkdir(dirname(dir), { recursive: true });
-    if (existsSync(dir)) {
-      await rm(dir, { recursive: true, force: true });
-    }
     try {
       await rename(unpackDir, dir);
+      return true;
     } catch (error) {
-      if (existsSync(join(dir, COMPLETE_MARKER))) return;
-      throw error;
+      if (!existsSync(join(dir, COMPLETE_MARKER))) throw error;
+      // Another process won publication. Release only our own unpacked tree;
+      // the caller must return before writing metadata or markers into theirs.
+      await rm(unpackDir, { recursive: true, force: true });
+      return false;
     }
   }
 }

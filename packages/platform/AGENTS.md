@@ -8,18 +8,33 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 ## Composition and capabilities
 
 - Settings must represent real platform support: local hides cloud usage and
-  PR-driven auto-archive, and omits machine selection when `remoteMachines` is
+  the legacy PR-driven auto-archive setting, and omits machine selection when `remoteMachines` is
   absent. Gate entries and their background work through capabilities rather
-  than build-kind or environment checks.
+  than build-kind or environment checks. Explicitly granted local Automations may
+  request ordinary Session archive through the local Host authority; this requires
+  no product-cloud port. [Contract](../../apps/cli/src/automations/README.md).
 - Shared packages stay platform-neutral. The public Electron composition
-  selects `local` explicitly; private Web/mobile entries and cloud composition
+  selects `local` explicitly; Web, Capacitor mobile entries and cloud composition
   roots may inject `cloud` without forking those shared packages.
-- The OSS desktop entry is local-only and must not make authenticated product-cloud requests;
+- The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
-- An absent platform selector resolves to `local`; public build scripts must
+- An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when
   unrelated PostHog variables exist in the caller's shell.
+
+- `E2eeRuntimeFactory` synchronously borrows an application-owned runtime port.
+  Keep factory calls pure: acquire no custody, perform no I/O, and create no Effect
+  runtime during React render. The application retains its Layers/executor through
+  confirmed retirement. Its read-only live session is account routing, never device
+  approval. Local and Electron compositions retain their existing owners.
+
+## Telemetry privacy
+
+- Cloud surfaces (desktop, web, mobile, and CLI) share product usage events and redacted errors by default and follow one unified account-level usage sharing switch in Settings → About. Honor opt-out before collection and delivery, including queued events, early boot reports, local PostHog storage, CLI daemons, and account-side analytics. Local composition always disables telemetry.
+
+- Disable session replay, DOM autocapture, network recording, pageview/pageleave browsing capture, analytics cookies, and workspace or person profile property updates in every workspace.
+- Project analytics at the upload boundary, including queued requests. Application events upload with the properties their callers capture; there is no event-name or per-event property allowlist ([decision](../../.agents/notes/implemented/simplification/2026-12-05-remove-telemetry-allowlist.md)). Every surface removes the keys in the shared `POSTHOG_PROPERTY_DENYLIST` (`@lody/shared/analytics`): credentials, URLs, paths, names, branch and repository names, and error text. Callers must not pass those values under other keys or put conversation content in analytics. SDK-reserved `$` events other than `$identify` and `$exception` are dropped, `$` fields are limited to ingestion and coarse platform/OS/SDK metadata, and exceptions keep fixed categories. User-submitted support reports have a separate delivery path.
 
 ## Streams token capability
 
@@ -41,6 +56,7 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - `./host-keys` is host-only and remains unconnected until the crypto and host
   adapters are reviewed. CLI assembly receives machine identity only; never grant
   it personal management operations. No generic private export or arbitrary signing.
+- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing. Ordinary failures never authorize deletion.
 - Failure, scope close, logout and ordinary cache cleanup must not delete identity
   keys. Preserve uncertain failure reasons and writes. Personal devices never use file protection; machine-only custody may select file protection at first creation under the owner-approved M1 policy, never on reopen.
 - Native fixtures use random UUIDs and isolated test keychains only. Verify exact
@@ -54,11 +70,36 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Keep request identity and original genesis across unknown results. Never expose
   private keys, silently replace interrupted preparation, or infer plaintext from
   missing mode fields. A retained encrypted identity rejects mode downgrade.
-- E2EE stays invisible to ordinary users. A workspace without local encrypted
-  evidence or an encrypted listing opens via the pre-E2EE path while `describe`
-  runs in the background; an encrypted or contradicting answer retires that runtime
-  and fails closed. Evidence, pins and encrypted listings still require admission
-  before any data plane.
+- A workspace without encrypted evidence may open its local Repo while `describe`
+  runs in the background. Unknown mode never authorizes ordinary body egress:
+  transports, RPC, attachments, accepted sends and copies wait for authenticated
+  classification. Retained immutable account/workspace admission preserves ordinary
+  offline access. An encrypted or contradicting answer retires the provisional
+  runtime; encrypted evidence still requires admission before opening content.
 - Control-only encrypted workspaces must not acquire ordinary content/execution
   transports. Before changing creation, mode admission, cache cleanup or ledger UI,
   read the [bootstrap guide](../../.agents/docs/e2ee-workspace-bootstrap.md).
+
+- Optional `memberProfiles` is a display directory scoped to the live account and
+  workspace. Resolve its crypto user IDs through verified ledger members; it cannot
+  grant permissions, pin keys, identify the creator, or block ledger availability.
+- Never show server-stored device display profiles as device names; names come from
+  [device notes](../../specs/e2ee/device-notes.md). Attach owner names only through a
+  device's verified ledger member. Report only the current host's metadata. Labels
+  cannot alter admission, keys or revocation targets.
+- Optional `subscribeLedgerHead` belongs to an open control reader. Its values are
+  refresh hints, never verified checkpoints or permission grants; callers fetch
+  and verify original suffixes and unsubscribe when their scope closes. Absence or
+  failure preserves verified reads and manual refresh, without a new polling loop.
+- Account-only machine-policy display reads return opaque ciphertext and untrusted
+  metadata. They never replace device-authenticated execution freshness, and a
+  server removal tombstone never substitutes for a verified latest-policy pin.
+
+- `e2eeMachineScope` is an explicit single-workspace machine-service composition.
+  It has no ordinary Streams/account capabilities or account catalog bootstrap.
+  Fleet admits only that encrypted workspace and pinned genesis; device-auth discovery
+  and the encrypted runtime own access and protected Streams tokens respectively.
+- Optional `runtime.readIdentity` returns only workspace ID/genesis from the expected
+  account's retained verified ledger, releasing its temporary read before replying.
+  Missing capability fails closed; never fall back to unleased `status`. A server
+  answer other than encrypted is admitted only after it reports missing identity.

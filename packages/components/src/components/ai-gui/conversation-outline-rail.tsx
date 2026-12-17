@@ -11,9 +11,10 @@ import {
   type FocusEvent as ReactFocusEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import * as stylex from '@stylexjs/stylex';
+import { cn } from '@lody/views/lib/cn';
 import { Popover } from '@/ui/armed-overlays';
 import type { ConversationOutlineEntry } from '@/lib/conversation-outline';
 import { useLatestRef } from '@/hooks/use-latest-ref';
@@ -45,6 +46,14 @@ import {
   type ArrivalIntentEvaluation,
   type ArrivalIntentRect,
 } from './conversation-outline-arrival-intent';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 
 /**
  * A fixed left rail of one tick per conversation round, so a reader can see
@@ -145,6 +154,101 @@ export type ConversationOutlineArrivalIntentDebugEvent =
 
 const OUTLINE_INDEX_ATTRIBUTE = 'data-outline-index';
 
+const styles = stylex.create({
+  tickListItem: { display: 'contents' },
+  tickButton: {
+    '--outline-tick-ink': {
+      default: null,
+      '@media (hover: hover)': {
+        default: null,
+        ':hover:not(:focus-visible)':
+          'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 80%, transparent)',
+      },
+      ':focus-visible': 'color-mix(in oklab, hsl(var(--foreground) / 1) 80%, transparent)',
+    },
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+  },
+  tickLine: {
+    height: '2px',
+    borderRadius: themeRadius.full,
+    backgroundColor: 'var(--outline-tick-ink)',
+    transitionProperty: 'background-color,width',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.out,
+  },
+  rail: {
+    '--outline-tick-ink': {
+      default: 'hsl(var(--muted-foreground) / 0.32)',
+      '@media (hover: hover)': {
+        default: null,
+        ':hover': 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 50%, transparent)',
+      },
+    },
+    pointerEvents: 'none',
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 10,
+    display: { default: 'none', '@container (min-width: 928px)': 'flex' },
+    alignItems: 'center',
+  },
+  strip: {
+    pointerEvents: 'auto',
+    overflowY: 'auto',
+    scrollbarWidth: 'none',
+    '::-webkit-scrollbar': { display: 'none' },
+  },
+  track: { position: 'relative' },
+  list: {
+    margin: 0,
+    display: 'flex',
+    listStyleType: 'none',
+    flexDirection: 'column',
+    padding: 0,
+  },
+  activeBar: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    height: '2px',
+    borderRadius: themeRadius.full,
+    backgroundColor: 'hsl(var(--foreground) / 0.8)',
+    transitionProperty: 'transform,width',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.out,
+  },
+  card: {
+    padding: 'calc(var(--spacing) * 3)',
+    pointerEvents: 'none',
+    width: '18rem',
+    userSelect: 'none',
+  },
+  cardTitle: {
+    overflow: 'hidden',
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 3,
+    fontSize: '13px',
+    fontWeight: themeFontWeight.medium,
+    lineHeight: '1.375',
+    color: themeColors.foreground,
+  },
+  cardPreview: {
+    marginTop: themeSpace[1.5],
+    overflow: 'hidden',
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 6,
+    fontSize: '12px',
+    lineHeight: '1.625',
+    color: themeColors.mutedForeground,
+  },
+});
+
 /** All rail interaction is delegated from the list, so events resolve here. */
 const readTickElement = (target: EventTarget | null): HTMLElement | null => {
   if (!(target instanceof Element)) return null;
@@ -166,11 +270,42 @@ const readTickIndex = (target: EventTarget | null): number =>
  * re-run after any commit that re-creates them — hence the dependency on the
  * tick list's own inputs, not just on `activeIndex`.
  */
+const OUTLINE_WINDOW_THRESHOLD = 120;
+const OUTLINE_WINDOW_OVERSCAN = 24;
+const OUTLINE_DEFAULT_VIEWPORT_TICKS = 48;
+
+function resolveOutlineWindow(
+  tickCount: number,
+  scrollTop: number,
+  clientHeight: number,
+  anchorIndex: number
+): { start: number; end: number } {
+  if (tickCount <= OUTLINE_WINDOW_THRESHOLD) {
+    return { start: 0, end: tickCount };
+  }
+  if (clientHeight <= 0) {
+    const center = anchorIndex >= 0 ? anchorIndex : tickCount - 1;
+    const half = Math.ceil(OUTLINE_DEFAULT_VIEWPORT_TICKS / 2) + OUTLINE_WINDOW_OVERSCAN;
+    const start = Math.max(0, Math.min(tickCount - 1, center - half));
+    const end = Math.min(tickCount, start + half * 2);
+    return { start, end };
+  }
+  const visibleStart = Math.floor(Math.max(0, scrollTop - RAIL_SCROLL_PADDING) / TICK_PITCH);
+  const visibleEnd = Math.ceil(
+    Math.max(0, scrollTop - RAIL_SCROLL_PADDING + clientHeight) / TICK_PITCH
+  );
+  const start = Math.max(0, visibleStart - OUTLINE_WINDOW_OVERSCAN);
+  const end = Math.min(tickCount, visibleEnd + OUTLINE_WINDOW_OVERSCAN);
+  return { start, end };
+}
+
 function useActiveTickSync(
   containerRef: React.RefObject<HTMLOListElement | null>,
   activeIndex: number,
   /** The tick list's own input — re-run whenever a commit re-created the buttons. */
-  entries: readonly ConversationOutlineEntry[]
+  entries: readonly ConversationOutlineEntry[],
+  windowStart: number,
+  windowEnd: number
 ): void {
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -180,7 +315,7 @@ function useActiveTickSync(
     if (activeIndex < 0) return;
     const next = container.querySelector(`[${OUTLINE_INDEX_ATTRIBUTE}="${activeIndex}"]`);
     next?.setAttribute('aria-current', 'true');
-  }, [activeIndex, containerRef, entries]);
+  }, [activeIndex, containerRef, entries, windowStart, windowEnd]);
 }
 
 /**
@@ -200,7 +335,7 @@ const OutlineTick = memo(function OutlineTick({
   label: string;
 }) {
   return (
-    <li className="contents">
+    <li {...stylex.props(styles.tickListItem)}>
       <button
         type="button"
         {...{ [OUTLINE_INDEX_ATTRIBUTE]: index }}
@@ -209,26 +344,10 @@ const OutlineTick = memo(function OutlineTick({
         // The hit area spans the whole track and one full pitch of height; only
         // the inner line is visible. Focus shows on the line (via the group),
         // never as a ring around the invisible hit box.
-        className="group/tick flex w-full items-center outline-hidden"
+        className={cn('group/tick', stylex.props(styles.tickButton).className)}
         style={{ height: TICK_PITCH }}
       >
-        <span
-          aria-hidden="true"
-          style={{ width }}
-          className={cn(
-            // Resting contrast has to carry the edge fade: at /25 the ticks
-            // were faint enough that a gradient over them had almost nothing
-            // to take away, so a scrollable edge looked the same as a hard one.
-            // /45 at rest read as a barcode beside the text in peripheral
-            // vision, so the rail rests at /32 and lifts while the pointer is on it.
-            'h-[2px] rounded-full bg-muted-foreground/32 group-hover/rail:bg-muted-foreground/50',
-            // Ease-out so the swell tracks the cursor immediately and settles,
-            // rather than lagging behind it.
-            'transition-[background-color,width] duration-150 ease-out',
-            'group-hover/tick:bg-muted-foreground/80',
-            'group-focus-visible/tick:bg-foreground/80'
-          )}
-        />
+        <span aria-hidden="true" style={{ width }} {...stylex.props(styles.tickLine)} />
       </button>
     </li>
   );
@@ -236,29 +355,36 @@ const OutlineTick = memo(function OutlineTick({
 
 const OutlineTickList = memo(function OutlineTickList({
   entries,
+  windowStart,
+  windowEnd,
   tabbableIndex,
   magnifiedIndex,
   jumpLabel,
 }: {
   entries: readonly ConversationOutlineEntry[];
+  windowStart: number;
+  windowEnd: number;
   tabbableIndex: number;
   /** Tick under the pointer, or -1 when the pointer is off the rail. */
   magnifiedIndex: number;
   jumpLabel: (entry: ConversationOutlineEntry) => string;
 }) {
-  return (
-    <>
-      {entries.map((entry, index) => (
-        <OutlineTick
-          key={entry.key}
-          index={index}
-          width={outlineTickWidthAt(outlineTickRestingWidth(entry.weight), index, magnifiedIndex)}
-          tabbable={index === tabbableIndex}
-          label={jumpLabel(entry)}
-        />
-      ))}
-    </>
-  );
+  const start = Math.max(0, Math.min(windowStart, entries.length));
+  const end = Math.max(start, Math.min(windowEnd, entries.length));
+  const rendered: React.ReactNode[] = [];
+  for (let index = start; index < end; index += 1) {
+    const entry = entries[index]!;
+    rendered.push(
+      <OutlineTick
+        key={entry.key}
+        index={index}
+        width={outlineTickWidthAt(outlineTickRestingWidth(entry.weight), index, magnifiedIndex)}
+        tabbable={index === tabbableIndex}
+        label={jumpLabel(entry)}
+      />
+    );
+  }
+  return <>{rendered}</>;
 });
 
 export function ConversationOutlineRail({
@@ -293,13 +419,25 @@ export function ConversationOutlineRail({
   const tickCount = entries.length;
   const postHog = usePostHog();
 
+  const untitledRound = t('sessions.outline.untitledRound', 'Untitled turn');
   const jumpLabel = useCallback(
-    (entry: ConversationOutlineEntry) =>
-      entry.title || t('sessions.outline.untitledRound', 'Untitled turn'),
-    [t]
+    (entry: ConversationOutlineEntry) => entry.title || untitledRound,
+    [untitledRound]
   );
 
-  useActiveTickSync(listRef, activeIndex, entries);
+  const [tickWindow, setTickWindow] = useState(() =>
+    resolveOutlineWindow(tickCount, 0, 0, activeIndex)
+  );
+  const pendingFocusIndexRef = useRef<number | null>(null);
+  const effectiveWindow =
+    tickCount <= OUTLINE_WINDOW_THRESHOLD
+      ? { start: 0, end: tickCount }
+      : {
+          start: Math.max(0, Math.min(tickWindow.start, tickCount)),
+          end: Math.max(0, Math.min(tickWindow.end, tickCount)),
+        };
+
+  useActiveTickSync(listRef, activeIndex, entries, effectiveWindow.start, effectiveWindow.end);
 
   useEffect(() => {
     if (!enableArrivalIntent) {
@@ -390,7 +528,16 @@ export function ConversationOutlineRail({
     if (!strip) return;
     const next = readScrollEdgeOverflow(strip);
     setEdgeOverflow((current) => (scrollEdgeOverflowEquals(current, next) ? current : next));
-  }, []);
+    const nextWindow = resolveOutlineWindow(
+      tickCount,
+      strip.scrollTop,
+      strip.clientHeight,
+      activeIndexRef.current
+    );
+    setTickWindow((current) =>
+      current.start === nextWindow.start && current.end === nextWindow.end ? current : nextWindow
+    );
+  }, [activeIndexRef, tickCount]);
 
   // Only the tick COUNT can change which edges overflow, and `entries` takes a
   // new identity for every delta that grows a preview — so keying this on the
@@ -534,12 +681,48 @@ export function ConversationOutlineRail({
     [arrivalIntentDebugRef, cardOpenRef, clearOpenTimer, jumpTo, postHog, tickCount]
   );
 
-  const focusTick = useCallback((index: number) => {
-    const container = listRef.current;
-    if (!container) return;
-    const tick = container.querySelector<HTMLElement>(`[${OUTLINE_INDEX_ATTRIBUTE}="${index}"]`);
-    tick?.focus();
-  }, []);
+  const focusTick = useCallback(
+    (index: number) => {
+      const container = listRef.current;
+      if (!container) return;
+      const tick = container.querySelector<HTMLElement>(`[${OUTLINE_INDEX_ATTRIBUTE}="${index}"]`);
+      if (tick) {
+        pendingFocusIndexRef.current = null;
+        tick.focus();
+        return;
+      }
+      // Target tick lies outside the currently windowed slice: scroll the strip
+      // to bring it into the window and focus it once React commits the slice.
+      pendingFocusIndexRef.current = index;
+      const strip = scrollRef.current;
+      if (strip) {
+        const viewport = strip.clientHeight;
+        const lineTop = RAIL_SCROLL_PADDING + tickLineTopOffset(index);
+        const target = Math.max(0, Math.min(lineTop - viewport / 2, strip.scrollHeight - viewport));
+        strip.scrollTop = target;
+      }
+      setTickWindow(
+        resolveOutlineWindow(
+          tickCount,
+          scrollRef.current?.scrollTop ?? 0,
+          scrollRef.current?.clientHeight ?? 0,
+          index
+        )
+      );
+    },
+    [tickCount]
+  );
+
+  useLayoutEffect(() => {
+    const targetIndex = pendingFocusIndexRef.current;
+    if (targetIndex === null) return;
+    const tick = listRef.current?.querySelector<HTMLElement>(
+      `[${OUTLINE_INDEX_ATTRIBUTE}="${targetIndex}"]`
+    );
+    if (!tick) return;
+    pendingFocusIndexRef.current = null;
+    tick.focus();
+  }, [effectiveWindow.start, effectiveWindow.end]);
 
   /**
    * Tab lands on the round the reader is actually in rather than always on the
@@ -615,21 +798,13 @@ export function ConversationOutlineRail({
       // Low contrast at rest so the rail reads as a margin marker, not chrome;
       // the whole strip lifts together on hover so a single tick never has to
       // be found before it becomes visible.
-      className={cn(
-        'group/rail pointer-events-none absolute inset-y-0 left-0 z-10 hidden items-center',
-        // The conversation column is 804px wide (768px of content plus its
-        // gutter) and centered. Below this the rail would sit on top of message
-        // content, so it does not render at all. A container query keeps that
-        // decision in CSS — no JS measurement, no layout shift on mount.
-        '@[928px]:flex',
-        className
-      )}
+      className={cn('group/rail', stylex.props(styles.rail).className, className)}
       style={{ width: RAIL_WIDTH }}
     >
       <div
         ref={scrollRef}
         onScroll={syncEdgeFade}
-        className="pointer-events-auto overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        {...stylex.props(styles.strip)}
         style={{
           // Capped rather than full-height: a long session otherwise runs the
           // ticks edge to edge and the rail reads as page chrome instead of a
@@ -650,10 +825,21 @@ export function ConversationOutlineRail({
             The list also stays IN FLOW — an absolutely-positioned list would
             leave this box with nothing to size from, collapsing every tick to
             zero width. Only the active bar is taken out of flow. */}
-        <div className="relative" style={{ width: RAIL_TRACK_WIDTH, height: contentHeight }}>
+        <div
+          {...stylex.props(styles.track)}
+          style={{ width: RAIL_TRACK_WIDTH, height: contentHeight }}
+        >
           <ol
             ref={listRef}
-            className="m-0 flex list-none flex-col p-0"
+            {...stylex.props(styles.list)}
+            style={
+              tickCount > OUTLINE_WINDOW_THRESHOLD
+                ? {
+                    paddingTop: effectiveWindow.start * TICK_PITCH,
+                    paddingBottom: (tickCount - effectiveWindow.end) * TICK_PITCH,
+                  }
+                : undefined
+            }
             onPointerOver={handlePointerOver}
             onPointerLeave={handlePointerLeave}
             onClick={handleClick}
@@ -662,7 +848,15 @@ export function ConversationOutlineRail({
           >
             <OutlineTickList
               entries={entries}
-              tabbableIndex={tabbableIndex}
+              windowStart={effectiveWindow.start}
+              windowEnd={effectiveWindow.end}
+              tabbableIndex={
+                tabbableIndex >= effectiveWindow.start && tabbableIndex < effectiveWindow.end
+                  ? tabbableIndex
+                  : activeIndex >= effectiveWindow.start && activeIndex < effectiveWindow.end
+                    ? activeIndex
+                    : effectiveWindow.start
+              }
               magnifiedIndex={pointerIndex}
               jumpLabel={jumpLabel}
             />
@@ -670,7 +864,7 @@ export function ConversationOutlineRail({
           {activeIndex < 0 ? null : (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute left-0 top-0 h-[2px] rounded-full bg-foreground/80 transition-[transform,width] duration-150 ease-out"
+              {...stylex.props(styles.activeBar)}
               style={{
                 width: activeBarWidth,
                 transform: `translateY(${activeBarTop}px)`,
@@ -693,7 +887,7 @@ export function ConversationOutlineRail({
           // dismissing it is the pointer's job.
           initialFocus={false}
           finalFocus={false}
-          className="pointer-events-none w-72 select-none p-3"
+          xstyle={styles.card}
           onTransitionEnd={(event) => {
             // The surface transitions out before Base UI unmounts it; clear the
             // anchor's state only once that fade has ended.
@@ -708,10 +902,8 @@ export function ConversationOutlineRail({
         >
           {hoveredEntry === null ? null : (
             <>
-              <div className="line-clamp-3 text-[13px] font-medium leading-snug text-foreground">
-                {jumpLabel(hoveredEntry)}
-              </div>
-              <div className="mt-1.5 line-clamp-6 text-[12px] leading-relaxed text-muted-foreground">
+              <div {...stylex.props(styles.cardTitle)}>{jumpLabel(hoveredEntry)}</div>
+              <div {...stylex.props(styles.cardPreview)}>
                 {hoveredEntry.preview ||
                   (hoveredEntry.startsWithAgent
                     ? t('sessions.outline.noUserMessage', 'Started by the agent.')

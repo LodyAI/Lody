@@ -2,34 +2,89 @@ import { toShared } from '@/platform/process-options';
 import fs from 'fs';
 import path from 'path';
 
-import type { RepoId, SessionId, SessionMeta } from '@lody/shared';
+import {
+  STATUS_VIEW_IDLE_AFTER_MS,
+  statusViewActivityAt,
+  statusViewIdle,
+  statusViewTier,
+  type RepoId,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 
+import {
+  cleanWorktreeArtifacts,
+  clearWorktreeArtifactsCleaned,
+  markWorktreeArtifactsCleaned,
+  type WorktreeArtifactCleanResult,
+} from './worktree-artifact-cleaner';
 import { getWorktreeManager } from './worktree-manager';
 
 const GIT_PROBE_TIMEOUT_MS = 30_000;
 
+export const SETTLED_ARTIFACT_CLEANUP_GRACE_MS = 24 * 60 * 60 * 1000;
+
+const finiteTimestamp = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number | null {
+  if (meta.parentSessionId || meta.isArchived === true || meta.isPinned === true) {
+    return null;
+  }
+
+  const isWorking = meta.status?.type === 'running' || meta.status?.type === 'initializing';
+  const isWaitingPermission = meta.status?.type === 'requestPermission';
+  const lastMessageAt = finiteTimestamp(meta.lastMessageAt);
+  const createdAtMs = Date.parse(meta.createdAt ?? '') || 0;
+  const activityAt = lastMessageAt ?? createdAtMs;
+
+  const tierInput = {
+    activityAt,
+    isWorking,
+    isWaitingPermission,
+    snoozedUntil: finiteTimestamp(meta.snoozedUntil),
+    settledAt: finiteTimestamp(meta.settledAt),
+    focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
+  };
+  const tier = statusViewTier(tierInput, nowMs);
+  const effectiveMessageMs = statusViewActivityAt(activityAt, tierInput.snoozedUntil, nowMs);
+  if (tier === 'settled') {
+    return tierInput.settledAt;
+  }
+
+  if (!statusViewIdle(tierInput, nowMs)) {
+    return null;
+  }
+  const effectiveActivityMs = Math.max(effectiveMessageMs, tierInput.focusRestoredAt ?? 0);
+  return effectiveActivityMs + STATUS_VIEW_IDLE_AFTER_MS;
+}
+
 /**
- * What the workspace knows about the root Session that owns a worktree directory.
+ * What the workspace knows about the root Session that owns a managed workdir.
  *
  * `unknown` is not evidence of anything: the same data directory serves every
  * workspace this machine joins, so a directory this workspace has never heard
  * of may belong to a live Session elsewhere. Only `archived` and `deleted`
- * make a directory eligible for removal.
+ * make a directory eligible for removal; `settled` makes only its gitignored
+ * code artifacts eligible for cleanup after the grace period.
  */
 export type WorktreeOwnerState =
   | { kind: 'unknown' }
   | { kind: 'active' }
+  | { kind: 'settled'; meta: SessionMeta; settledSinceMs: number }
   | { kind: 'archived'; meta: SessionMeta }
   | { kind: 'deleted'; meta: SessionMeta | undefined };
 
 export type WorktreeGcDeps = {
   /** `<data>/repos`; every Lody-created worktree lives at `<reposDir>/<repoId>/worktrees/<sessionId>`. */
   reposDir: string;
+  /** `<data>/chats`; no-project workdirs are named after their root Session. */
+  chatsDir: string;
   logger: Logger;
   /**
    * Whether workspace metadata is complete enough to trust an `archived` or
@@ -38,8 +93,8 @@ export type WorktreeGcDeps = {
    */
   hasCompleteMetadata: () => boolean;
   readOwnerState: (sessionId: SessionId) => Promise<WorktreeOwnerState>;
-  /** The Session's process is still being released; leave its directory for the next sweep. */
-  isRuntimeActive: (sessionId: SessionId) => boolean;
+  /** The Session's process or a shared worktree terminal is active; leave its directory for the next sweep. */
+  isRuntimeActive: (sessionId: SessionId, worktreePath?: string) => boolean;
   /**
    * User-configured cleanup hook, run once before the directory goes away.
    * Failures are the callee's to report; a rejection here is logged and does
@@ -56,17 +111,24 @@ export type WorktreeGcDeps = {
    * written back). Restore reads `branchName`, so the real name must be kept.
    */
   recordArchivedBranch: (sessionId: SessionId, branchName: string) => Promise<void>;
+  archiveProjectGroup?: (input: { sessionId: SessionId; worktreePath: string }) => Promise<void>;
+  cleanArtifacts?: (
+    worktreePath: string,
+    options: {
+      shouldAbort: () => boolean | Promise<boolean>;
+      onBeforeDelete?: (targetPath: string) => Promise<void>;
+    }
+  ) => Promise<WorktreeArtifactCleanResult>;
+  settledArtifactGraceMs?: number;
   now?: () => number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
 };
 
 export type WorktreeGcSweepResult = {
-  /** Directories inspected. */
   scanned: number;
-  /** Directories removed by this sweep. */
   removed: SessionId[];
-  /** Directories whose removal threw and will be retried with backoff. */
+  artifactsCleaned: SessionId[];
   failed: SessionId[];
 };
 
@@ -83,12 +145,15 @@ type RepoSource =
  * whose root Session is archived or deleted is removed, after a backup commit,
  * with its branch preserved. There is no request and no acknowledgement; the
  * directory's existence is the only evidence that work remains, so every sweep
- * is safe to repeat.
+ * is safe to repeat. Chat workdirs are also reconciled, but archive removes only
+ * empty directories because they have no Git backup.
  */
 export class WorktreeGarbageCollector {
   private readonly deps: WorktreeGcDeps;
-  private readonly inFlight = new Set<SessionId>();
-  private readonly retryState = new Map<SessionId, { attempt: number; notBeforeMs: number }>();
+  private readonly inFlight = new Set<string>();
+  private readonly retryState = new Map<string, { attempt: number; notBeforeMs: number }>();
+  private readonly settledCleanedState = new Map<string, number>();
+  private readonly lastActiveObservedAt = new Map<string, number>();
   private sweepPromise: Promise<WorktreeGcSweepResult> | null = null;
   private rerunRequested = false;
 
@@ -108,7 +173,12 @@ export class WorktreeGarbageCollector {
     this.sweepPromise = this.sweep()
       .catch((error: unknown) => {
         this.deps.logger.debug(`[worktree-gc] Sweep failed: ${formatErrorMessage(error)}`);
-        return { scanned: 0, removed: [], failed: [] } satisfies WorktreeGcSweepResult;
+        return {
+          scanned: 0,
+          removed: [],
+          artifactsCleaned: [],
+          failed: [],
+        } satisfies WorktreeGcSweepResult;
       })
       .finally(() => {
         this.sweepPromise = null;
@@ -120,8 +190,19 @@ export class WorktreeGarbageCollector {
     return this.sweepPromise;
   }
 
+  async waitForIdle(): Promise<void> {
+    while (this.sweepPromise) {
+      await this.sweepPromise;
+    }
+  }
+
   async sweep(): Promise<WorktreeGcSweepResult> {
-    const result: WorktreeGcSweepResult = { scanned: 0, removed: [], failed: [] };
+    const result: WorktreeGcSweepResult = {
+      scanned: 0,
+      removed: [],
+      artifactsCleaned: [],
+      failed: [],
+    };
     if (!this.deps.hasCompleteMetadata()) {
       this.deps.logger.debug('[worktree-gc] Workspace metadata incomplete; skipping sweep');
       return result;
@@ -131,10 +212,21 @@ export class WorktreeGarbageCollector {
       for (const sessionId of this.listSessionDirs(worktreesDir)) {
         result.scanned += 1;
         const worktreePath = path.join(worktreesDir, sessionId);
-        if (this.inFlight.has(sessionId) || !this.isRetryDue(sessionId)) continue;
+        if (this.inFlight.has(sessionId)) continue;
 
         const state = await this.deps.readOwnerState(sessionId);
+        if (state.kind === 'active') {
+          this.lastActiveObservedAt.set(sessionId, this.now());
+          this.settledCleanedState.delete(sessionId);
+          this.retryState.delete(`settled:${sessionId}`);
+          continue;
+        }
+        if (state.kind === 'settled') {
+          await this.sweepSettledArtifacts(sessionId, worktreePath, state.settledSinceMs, result);
+          continue;
+        }
         if (state.kind !== 'archived' && state.kind !== 'deleted') continue;
+        if (!this.isRetryDue(sessionId)) continue;
         if (this.deps.isRuntimeActive(sessionId)) {
           this.deps.logger.debug(
             `[worktree-gc] ${sessionId} runtime still releasing; deferring worktree removal`
@@ -157,7 +249,11 @@ export class WorktreeGarbageCollector {
           ) {
             await this.deps.recordArchivedBranch(sessionId, branchName);
           }
+          await clearWorktreeArtifactsCleaned(worktreePath);
           this.retryState.delete(sessionId);
+          this.retryState.delete(`settled:${sessionId}`);
+          this.settledCleanedState.delete(sessionId);
+          this.lastActiveObservedAt.delete(sessionId);
           result.removed.push(sessionId);
           this.deps.logger.info(
             `[worktree-gc] Removed ${state.kind} session worktree ${worktreePath} (branch preserved)`
@@ -173,7 +269,150 @@ export class WorktreeGarbageCollector {
         }
       }
     }
+    // Keep the existing worktree sweep ahead of chat filesystem I/O.
+    await this.sweepChatWorkdirs(result);
     return result;
+  }
+
+  private async sweepSettledArtifacts(
+    sessionId: SessionId,
+    worktreePath: string,
+    settledSinceMs: number,
+    result: WorktreeGcSweepResult
+  ): Promise<void> {
+    const graceMs = this.deps.settledArtifactGraceMs ?? SETTLED_ARTIFACT_CLEANUP_GRACE_MS;
+    const effectiveSettledSinceMs = Math.max(
+      settledSinceMs,
+      this.lastActiveObservedAt.get(sessionId) ?? 0
+    );
+    if (this.now() - effectiveSettledSinceMs < graceMs) {
+      return;
+    }
+    if (this.settledCleanedState.get(sessionId) === effectiveSettledSinceMs) {
+      return;
+    }
+    const retryKey = `settled:${sessionId}`;
+    if (!this.isRetryDue(retryKey)) {
+      return;
+    }
+    if (this.deps.isRuntimeActive(sessionId, worktreePath)) {
+      this.deps.logger.debug(
+        `[worktree-gc] ${sessionId} runtime active; deferring settled artifact cleanup`
+      );
+      return;
+    }
+
+    this.inFlight.add(sessionId);
+    try {
+      const clean = this.deps.cleanArtifacts ?? cleanWorktreeArtifacts;
+      let markedCleaned = false;
+      const cleanResult = await clean(worktreePath, {
+        shouldAbort: async () => {
+          if (this.deps.isRuntimeActive(sessionId, worktreePath)) return true;
+          const freshState = await this.deps.readOwnerState(sessionId);
+          return freshState.kind !== 'settled' || freshState.settledSinceMs !== settledSinceMs;
+        },
+        onBeforeDelete: async () => {
+          if (markedCleaned) return;
+          await markWorktreeArtifactsCleaned(worktreePath);
+          markedCleaned = true;
+        },
+      });
+      if (cleanResult.aborted) {
+        this.deps.logger.debug(
+          `[worktree-gc] Aborted settled artifact cleanup for ${sessionId}; session or runtime became active`
+        );
+        return;
+      }
+      if (cleanResult.errors.length > 0) {
+        this.scheduleRetry(retryKey);
+        result.failed.push(sessionId);
+        const summary = cleanResult.errors
+          .slice(0, 3)
+          .map((err) => `${err.path}: ${err.message}`)
+          .join('; ');
+        this.deps.logger.warn(
+          `[worktree-gc] Settled artifact cleanup for ${worktreePath} had ${cleanResult.errors.length} error(s); will retry: ${summary}`
+        );
+        return;
+      }
+      this.retryState.delete(retryKey);
+      this.settledCleanedState.set(sessionId, effectiveSettledSinceMs);
+      if (cleanResult.deletedPaths.length > 0) {
+        result.artifactsCleaned.push(sessionId);
+        this.deps.logger.info(
+          `[worktree-gc] Cleaned ${cleanResult.deletedPaths.length} gitignored artifact dir(s) from settled worktree ${worktreePath}`
+        );
+      }
+    } catch (error) {
+      this.scheduleRetry(retryKey);
+      result.failed.push(sessionId);
+      this.deps.logger.warn(
+        `[worktree-gc] Failed to clean settled worktree artifacts ${worktreePath}; will retry: ${formatErrorMessage(error)}`
+      );
+    } finally {
+      this.inFlight.delete(sessionId);
+    }
+  }
+
+  private async sweepChatWorkdirs(result: WorktreeGcSweepResult): Promise<void> {
+    const { chatsDir } = this.deps;
+    if (!this.isRetryDue(chatsDir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(chatsDir, { withFileTypes: true });
+      this.retryState.delete(chatsDir);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+      this.scheduleRetry(chatsDir);
+      this.deps.logger.warn(
+        `[worktree-gc] Failed to read chat workdirs ${chatsDir}; will retry: ${formatErrorMessage(error)}`
+      );
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !SAFE_SESSION_DIR_RE.test(entry.name)) continue;
+      const sessionId = entry.name as SessionId;
+      result.scanned += 1;
+      const workdir = path.join(chatsDir, sessionId);
+      if (this.inFlight.has(workdir) || !this.isRetryDue(workdir)) continue;
+      this.inFlight.add(workdir);
+      try {
+        const state = await this.deps.readOwnerState(sessionId);
+        if (state.kind !== 'archived' && state.kind !== 'deleted') continue;
+        if (this.deps.isRuntimeActive(sessionId)) {
+          this.deps.logger.debug(
+            `[worktree-gc] ${sessionId} runtime still releasing; deferring chat workdir removal`
+          );
+          continue;
+        }
+        if (state.kind === 'archived') {
+          // rmdir checks emptiness at removal; never discard an archived chat's files.
+          try {
+            await fs.promises.rmdir(workdir);
+          } catch (error) {
+            const code = error instanceof Error && 'code' in error ? error.code : undefined;
+            if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
+            this.retryState.delete(workdir);
+            continue;
+          }
+        } else {
+          await fs.promises.rm(workdir, { recursive: true, force: true });
+        }
+        this.retryState.delete(workdir);
+        result.removed.push(sessionId);
+        this.deps.logger.info(`[worktree-gc] Removed ${state.kind} chat workdir ${workdir}`);
+      } catch (error) {
+        this.scheduleRetry(workdir);
+        result.failed.push(sessionId);
+        this.deps.logger.warn(
+          `[worktree-gc] Failed to clean chat workdir ${workdir}; will retry: ${formatErrorMessage(error)}`
+        );
+      } finally {
+        this.inFlight.delete(workdir);
+      }
+    }
   }
 
   /** Returns the branch the removed worktree was on, when git could tell. */
@@ -184,6 +423,12 @@ export class WorktreeGarbageCollector {
     meta: SessionMeta | undefined;
   }): Promise<string | null> {
     const { repoId, sessionId, worktreePath, meta } = input;
+    if (repoId.startsWith('project-')) {
+      if (!meta?.projectRun || meta.projectRun.root !== repoId || !this.deps.archiveProjectGroup)
+        throw new Error('Project group snapshot is unavailable; preserving its directory');
+      await this.deps.archiveProjectGroup({ sessionId, worktreePath });
+      return null;
+    }
     // Resolve the owning repository BEFORE anything destructive. A worktree
     // whose repository cannot be found is preserved: the backup commit has
     // nowhere to go, and the directory may hold the only copy of the work.
@@ -273,9 +518,15 @@ export class WorktreeGarbageCollector {
     }
     const dirs: Array<{ repoId: RepoId; worktreesDir: string }> = [];
     for (const entry of repoEntries) {
-      if (!entry.isDirectory()) continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
       const worktreesDir = path.join(this.deps.reposDir, entry.name, 'worktrees');
-      if (!fs.existsSync(worktreesDir)) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(worktreesDir);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
       dirs.push({ repoId: entry.name as RepoId, worktreesDir });
     }
     return dirs;
@@ -289,21 +540,24 @@ export class WorktreeGarbageCollector {
       return [];
     }
     return entries
-      .filter((entry) => entry.isDirectory() && SAFE_SESSION_DIR_RE.test(entry.name))
+      .filter(
+        (entry) =>
+          !entry.isSymbolicLink() && entry.isDirectory() && SAFE_SESSION_DIR_RE.test(entry.name)
+      )
       .map((entry) => entry.name as SessionId);
   }
 
-  private isRetryDue(sessionId: SessionId): boolean {
-    const retry = this.retryState.get(sessionId);
+  private isRetryDue(key: string): boolean {
+    const retry = this.retryState.get(key);
     return !retry || retry.notBeforeMs <= this.now();
   }
 
-  private scheduleRetry(sessionId: SessionId): void {
-    const attempt = (this.retryState.get(sessionId)?.attempt ?? 0) + 1;
+  private scheduleRetry(key: string): void {
+    const attempt = (this.retryState.get(key)?.attempt ?? 0) + 1;
     const base = this.deps.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     const max = this.deps.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
     const delayMs = Math.min(base * 2 ** (attempt - 1), max);
-    this.retryState.set(sessionId, { attempt, notBeforeMs: this.now() + delayMs });
+    this.retryState.set(key, { attempt, notBeforeMs: this.now() + delayMs });
   }
 
   private now(): number {

@@ -1,31 +1,72 @@
-# Atomic member removal and staged epoch publication
+# Member removal and staged epoch publication
 
-Status: draft
+Status: approved · whitepaper 0.21 post-quantum ledger revision: control-signed records, checkpoints and tag 12 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md)
 Translation: current
 
 [中文](atomic-removal.zh.md)
 
 ## Ledger transition
 
-An active Owner/Admin personal device observing `rotationRequired = true` may
-produce tag 7. Tag 8 is `[8, targetMembershipId, nextEpoch, commitment,
-previousEpochKey]` in the existing ordinary record, with exact arity and unchanged
-`lody-e2ee/sig/v1\0` and `lody-e2ee/rec/v1\0` domains. Only the current Owner's
-personal device may produce tag 8; its target must exist and cannot be Owner.
-The next epoch is exactly current + 1; overflow and reused commitments fail.
-Tag 2 remains unsupported. There is one current prelaunch format, no dual reader.
+The MVP removal action is tag 10 `[10, targetMembershipId]` in an ordinary
+record, under the same control-signature and record-hash domains as every other
+record. A prior authorized tag 9
+declaration of capability 1 is required. Owner personal devices may remove any
+non-Owner member; Admin personal devices may remove Member/Guest only. Owner
+cannot be removed. Owner alone may promote or demote Admin through tag 3.
 
-One tag 8 transition removes the membership and all its personal, machine and
-Recovery devices, retains historical authors and retired identities, stores the
-new commitment and existing 72-byte history packet, and clears rotationRequired.
-The publisher opens the packet and checks the old commitment. Replay verifies
-signature, shape and pre-state authority; ciphertext shape cannot prove its key.
+Removal immediately drops the membership and all its personal, machine and
+Recovery devices from current authority, retaining historical authors, member
+instances, join requests and retired keys. It preserves the epoch and commitment
+and sets `rotationRequired = true` as an advisory reminder. Remaining writers
+continue sealing with the published epoch. Administrators explicitly finish the
+key update in settings; failed publication leaves the old epoch usable. A former
+member retaining the old key can decrypt any ciphertext it obtains until a new
+key is used; server access revocation is therefore essential.
+
+Snapshots, retained state and the authorization-state digest that checkpoints
+commit to are current-only and preserve the monotonic declared capability set;
+snapshots use format v7 ([proposal §10](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)).
+Unknown supported-shape declarations
+require an upgrade; older state formats are rejected, not migrated. Ledger v1 is
+not yet production-frozen; its independent vector is updated with capability 1,
+tag 10 and an unknown capability stop. Tag 2 remains rejected. Existing tag 8
+`[8, targetMembershipId, nextEpoch, commitment, previousEpochKey]` keeps its
+Owner-personal atomic removal/next-epoch semantics, but is not the MVP removal UI.
+An active Owner/Admin personal device may separately publish tag 7. It may also
+revoke another device of its own membership and publish the next epoch in one
+tag 12 record `[12, targetDeviceId, epoch, commitment, history(72)]`, valid only
+where tag 5 followed by tag 7 would be valid at that position. Tag 12 is in the
+v1 base set without a capability declaration; its exact bytes are fixed with the
+phase 1 vectors, and separate tag 5 and tag 7 records stay valid. Epoch overflow
+and reused commitments fail; publication clears the rotation reminder.
+
+Server acceptance must invalidate every device projection, credential and renewal
+permission in the same acceptance transaction. Auxiliary cleanup and rotation do
+not gate removal. The owner-approved MVP mitigation requests E2EE content tokens with at most
+480 seconds of validity. With the fixed gateway's 60-second JWT leeway and
+300-second SSE lifetime, the nominal read-delivery budget is 840 seconds
+(14 minutes), leaving 60 seconds toward a 15-minute target. This is not an
+end-to-end cutoff: request-body buffering, upstream waits/retries, clock error,
+response draining and storage commit are not bounded by that headroom. Previously
+issued 900-second tokens retain their old lifetime during rollout. Ordinary
+workspace tokens are unchanged. Strict absolute-expiry enforcement for SSE and
+long-poll, rechecks after buffering/retry, and storage-side commit deadlines are
+deferred upstream work, not launch blockers. The MVP does not actively revoke
+issued JWTs or disconnect a connection when a member is removed. Honest
+clients stop sync/remote execution and delete this encrypted workspace's local
+data when removal is learned on the next open. This does not erase maliciously
+retained copies. Readmission requires a new invitation, membership instance and
+device keys; retired credentials never revive.
 
 ## Stage first, commit once
 
-1. Generate the candidate key, original signed record R and its hash h, and signed
+1. If the next ledger position is a checkpoint position, first append that
+   checkpoint or adopt the one another writer appended ([proposal §8](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+   Then generate the candidate key, original signed record R and its hash h, and signed
    HPKE envelopes for **every** post-transition active device, including Recovery
-   and Guest. Persist all originals locally before dispatch. Protect the candidate
+   and Guest; for tag 12 these are the devices still active after its revocation.
+   Persist all originals locally before dispatch. Protect the candidate
    key with the initialized host port.
 2. Stage the whole group atomically, addressed by
    `(genesis, nextEpoch, commitment, h, recipient)`. One Convex mutation writes
@@ -37,16 +78,20 @@ signature, shape and pre-state authority; ciphertext shape cannot prove its key.
    candidate. On an unknown outcome reconcile exact original R through P09 and
    retain/reuse the same staged group, including after a process crash.
 
-A staged envelope is inert until a genuine verified ledger includes its tag 7/8
-record, exact epoch, commitment and signer. This historical publication proof
+A staged envelope is inert until a genuine verified ledger includes its tag 7, 8,
+11 or 12 record, exact epoch, commitment and signer. This historical publication proof
 remains distinct from ordinary mailbox sender eligibility: later revocation of
 that publisher does not strand still-eligible staged recipients. Recipients
 verify their current device/key binding and the actual HPKE/commitment before
 installation. Later-joined devices use the existing mailbox and repair path.
 
 The storage adapter must authenticate device possession, bind the staging caller
-to R's signing device, verify R and every envelope's fixed outer signature/context,
-and make the full group immutable at its locator. A retry either matches every
+to R's signing device and make the full group immutable at its locator. Verifying R
+and every envelope's fixed outer signature/context at staging is an optional tier of
+the reference host; the hosted backend applies structural checks only
+([backend guide](../../packages/e2ee-core/docs/backend-guide.md#3-epoch-staging)). The honest
+publisher reads the group back byte for byte, and recipients verify R, every envelope
+signature and the key commitment before installing. A retry either matches every
 original byte or fails; it never replaces or shrinks a group. Account membership
 or an account's management role alone is not device possession. Where cloud
 credentials identify only an account, stage/delete requests need a device-signed
@@ -57,8 +102,8 @@ of a physical cleanup. The Convex mutation checks the original signer and delete
 its rows in the same transaction. Missing groups return success without deletion. Other members and other management devices are denied,
 even if they supply a genuine occupied tuple. The server enforces this device
 binding; it does not read Streams or accept `occupied` as ledger authority.
-The honest client additionally requires a genuine committed *different commitment
-at the same epoch* before requesting cleanup. A timeout, age, untrusted host hint or absent record never does. Local
+The honest client additionally requires a genuine committed _different commitment
+at the same epoch_ before requesting cleanup. A timeout, age, untrusted host hint or absent record never does. Local
 results/originals retain their explicit acknowledgement contract.
 
 ## Owners and limits
@@ -78,8 +123,9 @@ force a malicious publisher to make usable ciphertext or preserve it forever.
 
 ## Approval and evidence
 
-The design direction above is supplied by the user; this revised Spec remains
-**draft for approval**. It does not enable production, select vault/native custody,
+The user approved the 2026-10-28 revision of this Spec. The post-quantum changes
+above (control-signed records, checkpoints before signing and tag 12) await
+approval and are not implemented. Neither revision enables production or selects vault/native custody,
 strict B, account recovery or an MLS replacement. See [producer and replay](../../packages/e2ee-core/src/internal/ledger/ADMISSION.md),
 [staging port](../../packages/e2ee-core/src/internal/keys/staging.ts),
 [rotation workflow](../../packages/e2ee-core/src/internal/keys/publisher.ts) and

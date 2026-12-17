@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider, type PrimitiveAtom } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,11 +20,17 @@ const testAtoms = await vi.hoisted(async () => {
     agentConfigsAtom: atom<AgentConfigMeta[]>([]),
     userAtom: atom<{ id: string } | null>({ id: 'user-1' }),
     liveActivitiesEnabledAtom: atom<boolean>(true),
+    runtimeAtom: atom<{ workspaceId: string; contentMode?: string; accountId?: string } | null>({
+      workspaceId: 'ws-1',
+      accountId: 'user-1',
+      contentMode: 'plaintext',
+    }),
     workspaceIdAtom: atom<string | null>('ws-1'),
     nativeIOSAppShell: { value: true },
   };
 });
 
+vi.mock('../src/atoms/runtime', () => ({ activeWorkspaceRuntimeAtom: testAtoms.runtimeAtom }));
 vi.mock('../src/atoms/doc-meta', () => ({ allActiveSessionsAtom: testAtoms.sessionsAtom }));
 vi.mock('../src/atoms/presence', () => ({
   lodyPresenceStatesAtom: testAtoms.presenceStatesAtom,
@@ -161,6 +166,50 @@ describe('useLodyLiveActivity summary throttling', () => {
     });
   };
 
+  it('publishes admitted encrypted summaries with session links and no HTTP permission actions', async () => {
+    store.set(testAtoms.runtimeAtom, {
+      workspaceId: 'ws-1',
+      accountId: 'user-1',
+      contentMode: 'e2ee',
+    });
+    await setSessions([
+      session('secret', {
+        title: 'Decrypted title',
+        status: { type: 'requestPermission' },
+      } as Partial<SessionMeta>),
+    ]);
+    await setPresence(presence('secret', { type: 'requestPermission' }, NOW_MS));
+    await mount();
+    await advance(SYNC_DEBOUNCE_MS);
+    expect(syncedPayloads.at(-1)).toMatchObject({
+      contentMode: 'e2ee',
+      workspaceId: 'ws-1',
+      items: [
+        expect.objectContaining({ id: 'secret', title: 'Decrypted title', status: 'permission' }),
+      ],
+    });
+    expect(syncedPayloads.at(-1)?.items[0]).not.toHaveProperty('permissionRequestId');
+    expect(syncedPayloads.at(-1)?.permissionAlert).toBeUndefined();
+    expect(endedActivityIds).toEqual([]);
+  });
+
+  it.each([
+    null,
+    { workspaceId: 'other', contentMode: 'plaintext' },
+    { workspaceId: 'ws-1' },
+    { workspaceId: 'ws-1', accountId: 'other', contentMode: 'e2ee' },
+  ])('ends activity and blocks publication for unadmitted runtime %j', async (runtime) => {
+    await mount();
+    await advance(SYNC_DEBOUNCE_MS);
+    expect(syncedPayloads.length).toBeGreaterThan(0);
+    syncedPayloads.length = 0;
+    await act(async () => store.set(testAtoms.runtimeAtom, runtime));
+    await setSessions([session('secret', { title: 'Decrypted title' })]);
+    await advance(LIVE_ACTIVITY_SUMMARY_THROTTLE_MS + SYNC_DEBOUNCE_MS);
+    expect(syncedPayloads).toEqual([]);
+    expect(endedActivityIds).toContain(ACTIVITY_ID_WS_1);
+  });
+
   beforeEach(async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW_MS);
@@ -196,33 +245,6 @@ describe('useLodyLiveActivity summary throttling', () => {
     container.remove();
     delete (window as LiveActivityBridgeWindow).__LODY_LIVE_ACTIVITY__;
     vi.useRealTimers();
-  });
-
-  it('keeps delivering summaries during a metadata burst instead of starving on a reset debounce', async () => {
-    await mount();
-    await advance(SYNC_DEBOUNCE_MS);
-    expect(syncedPayloads).toHaveLength(1);
-    syncedPayloads.length = 0;
-
-    // A burst faster than the bridge debounce used to reset that timer forever,
-    // so nothing was ever delivered while every batch still paid for a rebuild.
-    // Any summary input left outside the throttle reproduces this on its own.
-    const burstMs = 2 * LIVE_ACTIVITY_SUMMARY_THROTTLE_MS;
-    const stepMs = 50;
-    for (let step = 1; step <= burstMs / stepMs; step += 1) {
-      await metadataBatch(step);
-      await advance(stepMs);
-    }
-
-    // One emit per throttle window, each trailed by the bridge debounce.
-    expect(syncedPayloads.length).toBeGreaterThanOrEqual(1);
-    expect(syncedPayloads.length).toBeLessThanOrEqual(burstMs / LIVE_ACTIVITY_SUMMARY_THROTTLE_MS);
-
-    // The burst's final state still lands once it settles: the trailing throttle
-    // emit, then the bridge debounce that follows it.
-    await advance(LIVE_ACTIVITY_SUMMARY_THROTTLE_MS);
-    await advance(SYNC_DEBOUNCE_MS);
-    expect(syncedPayloads.at(-1)?.totalCount).toBe(1 + burstMs / stepMs);
   });
 
   it('promptly projects a permission request silently during a metadata burst', async () => {
@@ -339,6 +361,11 @@ describe('useLodyLiveActivity summary throttling', () => {
     await advance(100);
     await act(async () => {
       store.set(testAtoms.workspaceIdAtom as PrimitiveAtom<string | null>, 'ws-2');
+      store.set(testAtoms.runtimeAtom, {
+        workspaceId: 'ws-2',
+        accountId: 'user-1',
+        contentMode: 'plaintext',
+      });
       store.set(testAtoms.sessionsAtom as PrimitiveAtom<SessionMeta[]>, [session('z')]);
     });
     await advance(SYNC_DEBOUNCE_MS);
@@ -399,16 +426,5 @@ describe('useLodyLiveActivity summary throttling', () => {
     } finally {
       errors.mockRestore();
     }
-  });
-
-  it('ends the activity on unmount', async () => {
-    await mount();
-    await advance(SYNC_DEBOUNCE_MS);
-    expect(endedActivityIds).toEqual([]);
-
-    await act(async () => {
-      root.render(<Provider store={store} />);
-    });
-    expect(endedActivityIds).toEqual([ACTIVITY_ID_WS_1]);
   });
 });

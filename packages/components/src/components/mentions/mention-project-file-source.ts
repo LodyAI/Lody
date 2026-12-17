@@ -1,11 +1,10 @@
 import * as React from 'react';
-import i18next from 'i18next';
 import { useAtomValue } from 'jotai';
-import { usePostHog } from '@posthog/react';
 import type { LocalProjectId, MachineId, SessionId, WorkspaceId } from '@lody/shared';
 
-import { currentWorkspaceIdAtom, runtimeAtom, userAtom } from '@/atoms';
-import { buildPathSuggestions, useRepoFilePaths } from '@/components/mentions/file-at-mention';
+import { runtimeAtom, userAtom } from '@/atoms';
+import { useRepoFilePaths } from '@/components/mentions/file-at-mention';
+import { forEachAtTokenSpan } from '@/components/mentions/mention-hydration';
 import type {
   FileWorkspaceProvider,
   FileWorkspaceProviderEntry,
@@ -13,12 +12,10 @@ import type {
 import {
   createLocalProjectIpcFileTransport,
   createLocalProjectRpcFileTransport,
+  DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT,
+  type LocalProjectFileTransport,
 } from '@/lib/local-project-rpc-file-provider';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import {
-  captureMentionFileLocalFetchError,
-  type MentionLocalFetchErrorCode,
-} from '@/components/mentions/mention-analytics';
 import {
   useLocalProjectFilePaths,
   type LocalProjectFilePathsSource,
@@ -33,6 +30,7 @@ export type MentionProjectSource =
       kind: 'github';
       repoFullName?: string;
       isPublic?: boolean;
+      issuePrEnabled?: boolean;
       localWorktree?: { machineId: MachineId; repoKey: string; sessionId: SessionId };
     }
   | {
@@ -41,6 +39,7 @@ export type MentionProjectSource =
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
       githubRepoFullName?: string;
+      isPublic?: boolean;
       localWorktree?: { machineId: MachineId; repoKey: string; sessionId: SessionId };
     }
   | {
@@ -48,10 +47,16 @@ export type MentionProjectSource =
       provider?: FileWorkspaceProvider | null;
       providerPending?: boolean;
       providerMessage?: string;
-      /** Project identity retained when a live provider serves a local Session workspace. */
-      localProject?: { machineId: MachineId; localProjectId: LocalProjectId };
+      /** Project identity retained when a live provider serves a local Session workspace,
+          or when a remote local-project session has no provider yet. */
+      localProject?: {
+        workspaceId?: WorkspaceId;
+        machineId: MachineId;
+        localProjectId: LocalProjectId;
+      };
       githubRepoFullName?: string;
       isPublic?: boolean;
+      issuePrEnabled?: boolean;
     };
 
 export type MentionLazyDirectoryEntry = {
@@ -184,26 +189,48 @@ function providerFileDataErrorState(
   };
 }
 
-// The local file-paths hook localizes its error before exposing it, so the raw
-// `cli_not_running` / `api_unavailable` code is gone by the time we see it. Map
-// the message back by comparing against the same i18n keys the hook uses; fall
-// back to substring detection (raw code passthrough) so we still classify.
-// Rejected: changing the hook to expose a code — it lives outside this area.
-function classifyLocalFetchError(message: string | undefined): MentionLocalFetchErrorCode {
-  if (!message) return 'unknown';
-  if (message === i18next.t('sessions.localProject.files.cliNotRunning')) return 'cli_not_running';
-  if (message === i18next.t('sessions.localProject.files.apiUnavailable')) return 'api_unavailable';
-  const lower = message.toLowerCase();
-  if (lower.includes('cli_not_running') || lower.includes('cli not running')) {
-    return 'cli_not_running';
-  }
-  if (lower.includes('api_unavailable') || lower.includes('unavailable')) return 'api_unavailable';
-  return 'unknown';
-}
+/** Draft tokens looked up on the host when a restored draft needs hydration. */
+const REMOTE_HYDRATION_MAX_TOKENS = 20;
+/** Bounds the paths a long-lived composer accumulates from host searches. */
+const REMOTE_SEARCH_MAX_KNOWN_PATHS = 20_000;
 
-export function useMentionProjectFiles(source?: MentionProjectSource) {
-  const postHog = usePostHog();
-  const analyticsWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+type RemoteFileSearchState = {
+  sourceKey: string | null;
+  paths: readonly string[];
+  truncated: boolean;
+  pending: number;
+  /** A search has answered (or failed); until then the source is still loading. */
+  settled: boolean;
+  error?: string;
+  /** The host answered "no such request": use the full-list path instead. */
+  unsupported: boolean;
+};
+
+const EMPTY_REMOTE_FILE_SEARCH: RemoteFileSearchState = {
+  sourceKey: null,
+  paths: [],
+  truncated: false,
+  pending: 0,
+  settled: false,
+  unsupported: false,
+};
+
+export type UseMentionProjectFilesOptions = {
+  /**
+   * Whether anything needs the file list yet: the `@` menu asked, or the draft
+   * carries an `@` token to hydrate. Nothing is fetched while false.
+   */
+  active?: boolean;
+  /** The draft text; a remote search source looks up its `@` tokens once. */
+  hydrationText?: string;
+};
+
+export function useMentionProjectFiles(
+  source?: MentionProjectSource,
+  options: UseMentionProjectFilesOptions = {}
+) {
+  const active = options.active ?? true;
+  const hydrationText = options.hydrationText ?? '';
   const runtime = useAtomValue(runtimeAtom);
   const requestedByUserId = useAtomValue(userAtom)?.id ?? null;
   const localDaemonMachineId = useAtomValue(localMachineIdAtom);
@@ -251,15 +278,217 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
     useLocalWorktreeSource,
   ]);
 
-  const githubFileData = useRepoFilePaths(repoFullName);
-  const localFileData = useLocalProjectFilePaths(localSource);
+  const providerSupportsOnDemandSearch = Boolean(
+    sourceKind === 'provider' && provider?.supportsOnDemandQueries
+  );
+
+  const remoteSearchTransport = React.useMemo<LocalProjectFileTransport | null>(() => {
+    if (useLocalWorktreeSource || sourceKind !== 'local') return null;
+    if (!localWorkspaceId || !localProjectId || !localMachineId) return null;
+    const ipcServices = getIpcServices();
+    if (ipcServices && localMachineId === localDaemonMachineId) {
+      if (typeof ipcServices.localProjects?.control !== 'function') return null;
+      return createLocalProjectIpcFileTransport({
+        workspaceId: localWorkspaceId,
+        localProjectId,
+        machineId: localDaemonMachineId,
+      });
+    }
+    if (!runtime || !requestedByUserId) return null;
+    return createLocalProjectRpcFileTransport({
+      workspaceId: localWorkspaceId,
+      machineId: localMachineId,
+      localProjectId,
+      requestedByUserId,
+      requestLocalProjectControl: (request, requestOptions) =>
+        runtime.requestLocalProjectControl(request, requestOptions),
+    });
+  }, [
+    localDaemonMachineId,
+    localMachineId,
+    localProjectId,
+    localWorkspaceId,
+    requestedByUserId,
+    runtime,
+    sourceKind,
+    useLocalWorktreeSource,
+  ]);
+  const providerSearchKeyRef = React.useRef<{
+    provider: FileWorkspaceProvider | null | undefined;
+    id: number;
+  }>({ provider: undefined, id: 0 });
+  if (providerSearchKeyRef.current.provider !== provider) {
+    providerSearchKeyRef.current = {
+      provider,
+      id: providerSearchKeyRef.current.id + 1,
+    };
+  }
+  const remoteSourceKey = providerSupportsOnDemandSearch
+    ? `provider:${providerSearchKeyRef.current.id}`
+    : remoteSearchTransport
+      ? `${localWorkspaceId}:${localMachineId}:${localProjectId}`
+      : null;
+  const [remoteSearchState, setRemoteSearchState] =
+    React.useState<RemoteFileSearchState>(EMPTY_REMOTE_FILE_SEARCH);
+  const remoteSearch =
+    remoteSearchState.sourceKey === remoteSourceKey ? remoteSearchState : EMPTY_REMOTE_FILE_SEARCH;
+  const useProviderOnDemandSearch = providerSupportsOnDemandSearch && !remoteSearch.unsupported;
+  const useRemoteSearch =
+    (Boolean(remoteSearchTransport) || providerSupportsOnDemandSearch) && !remoteSearch.unsupported;
+  const remoteQueriedRef = React.useRef<{ sourceKey: string | null; terms: Set<string> }>({
+    sourceKey: null,
+    terms: new Set(),
+  });
+
+  const searchRemoteFiles = React.useCallback(
+    (term: string) => {
+      const query = term.trim();
+      if (!remoteSourceKey) return;
+      if (!providerSupportsOnDemandSearch && !remoteSearchTransport) return;
+      if (remoteQueriedRef.current.sourceKey !== remoteSourceKey) {
+        remoteQueriedRef.current = { sourceKey: remoteSourceKey, terms: new Set() };
+      }
+      const queried = remoteQueriedRef.current.terms;
+      if (queried.has(query)) return;
+      queried.add(query);
+
+      const update = (apply: (prev: RemoteFileSearchState) => RemoteFileSearchState) =>
+        setRemoteSearchState((prev) =>
+          apply(
+            prev.sourceKey === remoteSourceKey
+              ? prev
+              : { ...EMPTY_REMOTE_FILE_SEARCH, sourceKey: remoteSourceKey }
+          )
+        );
+      update((prev) => ({ ...prev, pending: prev.pending + 1 }));
+      const runSearch = async (): Promise<{ paths: string[]; truncated: boolean } | null> => {
+        if (providerSupportsOnDemandSearch && provider) {
+          const entries = await provider.searchFiles(query);
+          return {
+            paths: entries
+              .filter((entry) => entry.entryType !== 'lazy-directory')
+              .map((entry) => entry.path)
+              .filter(Boolean),
+            truncated: false,
+          };
+        }
+        return await remoteSearchTransport!.searchFiles({
+          query,
+          limit: DEFAULT_LOCAL_PROJECT_SEARCH_LIMIT,
+        });
+      };
+      void runSearch()
+        .then((result) => {
+          update((prev) => {
+            if (!result) {
+              return { ...prev, pending: prev.pending - 1, settled: true, unsupported: true };
+            }
+            const known = new Set(prev.paths);
+            const added = result.paths.filter((path) => !known.has(path));
+            const paths =
+              added.length === 0 || known.size >= REMOTE_SEARCH_MAX_KNOWN_PATHS
+                ? prev.paths
+                : [...prev.paths, ...added].sort((left, right) => left.localeCompare(right));
+            const { error: _previousError, ...rest } = prev;
+            return {
+              ...rest,
+              paths,
+              truncated: result.truncated,
+              pending: prev.pending - 1,
+              settled: true,
+            };
+          });
+        })
+        .catch((error: unknown) => {
+          queried.delete(query);
+          update((prev) => ({
+            ...prev,
+            pending: prev.pending - 1,
+            settled: true,
+            error: error instanceof Error ? error.message : 'Failed to load files.',
+          }));
+        });
+    },
+    [provider, providerSupportsOnDemandSearch, remoteSearchTransport, remoteSourceKey]
+  );
+
+  const remoteHydratedSourceRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!active || !useRemoteSearch || !remoteSourceKey || !hydrationText.includes('@')) return;
+    if (remoteHydratedSourceRef.current === remoteSourceKey) return;
+    remoteHydratedSourceRef.current = remoteSourceKey;
+    const tokens = new Set<string>();
+    forEachAtTokenSpan(hydrationText, ({ token }) => {
+      if (token && tokens.size < REMOTE_HYDRATION_MAX_TOKENS)
+        tokens.add(token.replace(/\/+$/u, ''));
+      return false;
+    });
+    if (tokens.size === 0) return;
+    if (useProviderOnDemandSearch && provider?.checkPaths) {
+      const candidatePaths = [...tokens];
+      const update = (apply: (prev: RemoteFileSearchState) => RemoteFileSearchState) =>
+        setRemoteSearchState((prev) =>
+          apply(
+            prev.sourceKey === remoteSourceKey
+              ? prev
+              : { ...EMPTY_REMOTE_FILE_SEARCH, sourceKey: remoteSourceKey }
+          )
+        );
+      update((prev) => ({ ...prev, pending: prev.pending + 1 }));
+      void provider
+        .checkPaths(candidatePaths)
+        .then((result) => {
+          if (!result && remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
+          update((prev) => {
+            if (!result) {
+              return { ...prev, pending: prev.pending - 1, settled: true };
+            }
+            const known = new Set(prev.paths);
+            const added = result.existing.filter((p) => !known.has(p));
+            const paths =
+              added.length === 0 || known.size >= REMOTE_SEARCH_MAX_KNOWN_PATHS
+                ? prev.paths
+                : [...prev.paths, ...added].sort((left, right) => left.localeCompare(right));
+            return {
+              ...prev,
+              paths,
+              pending: prev.pending - 1,
+              settled: true,
+            };
+          });
+        })
+        .catch(() => {
+          if (remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
+          update((prev) => ({ ...prev, pending: prev.pending - 1, settled: true }));
+        });
+      return;
+    }
+    for (const token of tokens) searchRemoteFiles(token);
+  }, [
+    active,
+    hydrationText,
+    provider,
+    remoteSourceKey,
+    searchRemoteFiles,
+    useProviderOnDemandSearch,
+    useRemoteSearch,
+  ]);
+
+  const githubFileData = useRepoFilePaths(active ? repoFullName : undefined);
+  const localFileData = useLocalProjectFilePaths(
+    active && !useRemoteSearch ? localSource : undefined
+  );
   const [providerFileData, setProviderFileData] = React.useState<MentionFileDataState>({
     entry: null,
     status: 'idle',
   });
 
   React.useEffect(() => {
-    if (sourceKind !== 'provider') {
+    if (sourceKind !== 'provider' || !active || useProviderOnDemandSearch) {
       return undefined;
     }
 
@@ -328,7 +557,7 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
       cancelled = true;
       unsubscribeFiles?.();
     };
-  }, [provider, providerMessage, providerPending, sourceKind]);
+  }, [active, provider, providerMessage, providerPending, sourceKind, useProviderOnDemandSearch]);
 
   const initializeLazyDirectory = React.useCallback(
     async (directoryId: string): Promise<void> => {
@@ -350,42 +579,34 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
     [provider, sourceKind]
   );
 
-  // `mention/file/local_fetch_error` (tier A). Fire once per distinct error
-  // message so a sticky error state does not re-emit on every re-render.
-  const usesLocalSource = sourceKind === 'local' || useLocalWorktreeSource;
-  const localErrorTrackedRef = React.useRef<string | null>(null);
-  React.useEffect(() => {
-    if (!usesLocalSource) {
-      localErrorTrackedRef.current = null;
-      return;
-    }
-    if (localFileData.status !== 'error') {
-      localErrorTrackedRef.current = null;
-      return;
-    }
-    const message = localFileData.error ?? '';
-    if (localErrorTrackedRef.current === message) return;
-    localErrorTrackedRef.current = message;
-    captureMentionFileLocalFetchError(
-      postHog,
-      { workspaceId: analyticsWorkspaceId },
-      {
-        errorCode: classifyLocalFetchError(localFileData.error),
-        sourceKind: useLocalWorktreeSource ? 'worktree' : 'local',
-      }
-    );
-  }, [
-    analyticsWorkspaceId,
-    localFileData.error,
-    localFileData.status,
-    postHog,
-    useLocalWorktreeSource,
-    usesLocalSource,
-  ]);
+  const remoteEntry = React.useMemo<MentionFilePathsEntry | null>(
+    () =>
+      remoteSearch.paths.length === 0
+        ? null
+        : { paths: [...remoteSearch.paths], truncated: remoteSearch.truncated, fetchedAt: 0 },
+    [remoteSearch.paths, remoteSearch.truncated]
+  );
 
   const fileData = React.useMemo<MentionFileDataState>(() => {
-    if (sourceKind === 'provider') {
+    if (!active && source) {
+      return { entry: null, status: 'loading' };
+    }
+    if (sourceKind === 'provider' && !useProviderOnDemandSearch) {
       return providerFileData;
+    }
+    if (useRemoteSearch) {
+      return {
+        entry: remoteEntry,
+        status:
+          remoteSearch.pending > 0 || !remoteSearch.settled
+            ? remoteEntry
+              ? 'refreshing'
+              : 'loading'
+            : remoteSearch.error && !remoteEntry
+              ? 'error'
+              : 'ready',
+        ...(remoteSearch.error ? { error: remoteSearch.error } : {}),
+      };
     }
     if (sourceKind === 'local' || useLocalWorktreeSource) {
       return localFileData;
@@ -402,7 +623,21 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
       status: githubFileData.status,
       error: githubFileData.error,
     };
-  }, [githubFileData, localFileData, providerFileData, sourceKind, useLocalWorktreeSource]);
+  }, [
+    active,
+    githubFileData,
+    localFileData,
+    providerFileData,
+    remoteEntry,
+    remoteSearch.error,
+    remoteSearch.pending,
+    remoteSearch.settled,
+    source,
+    sourceKind,
+    useLocalWorktreeSource,
+    useProviderOnDemandSearch,
+    useRemoteSearch,
+  ]);
 
   // Expanding every indexed path into its suggestion tokens is O(repo file
   // count) and its only consumer is draft hydration, which no-ops on an empty
@@ -415,15 +650,12 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
     return (): Set<string> => {
       if (cached) return cached;
       const paths = entry?.paths ?? [];
-      const lazyDirectoryTokens =
-        entry?.lazyDirectories?.flatMap((lazyEntry) => {
-          const token = buildLazyDirectoryToken(lazyEntry.path);
-          return token ? [token] : [];
-        }) ?? [];
-      cached =
-        !paths.length && lazyDirectoryTokens.length === 0
-          ? new Set<string>()
-          : new Set([...buildPathSuggestions(paths).allTokens, ...lazyDirectoryTokens]);
+      const lazyDirectories = entry?.lazyDirectories;
+      if (paths.length === 0 && (!lazyDirectories || lazyDirectories.length === 0)) {
+        cached = new Set<string>();
+        return cached;
+      }
+      cached = buildKnownFileTokenSet(paths, lazyDirectories);
       return cached;
     };
   }, [fileData.entry]);
@@ -442,6 +674,7 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
           return await createLocalProjectIpcFileTransport({
             workspaceId: localWorkspaceId,
             localProjectId,
+            machineId: localDaemonMachineId,
           }).readFile({ relativePath: path, maxBytes: options?.maxBytes });
         }
         if (!runtime || !requestedByUserId || !localMachineId) {
@@ -488,10 +721,43 @@ export function useMentionProjectFiles(source?: MentionProjectSource) {
     initializeLazyDirectory,
     getKnownFileTokens,
     readLocalProjectFile,
+    /** Set when the host searches for the menu; the menu feeds it each typed term. */
+    searchRemoteFiles: useRemoteSearch ? searchRemoteFiles : undefined,
   };
 }
 
 export function buildLazyDirectoryToken(path: string): string | null {
   const normalized = path.replace(/^\/+|\/+$/gu, '');
   return normalized ? `${normalized}/` : null;
+}
+
+function buildKnownFileTokenSet(
+  filePaths: readonly string[],
+  lazyDirectories?: readonly MentionLazyDirectoryEntry[]
+): Set<string> {
+  const tokens = new Set<string>();
+  for (const filePath of filePaths) {
+    let start = 0;
+    while (start < filePath.length && filePath.charCodeAt(start) === 47) start += 1;
+    if (start >= filePath.length) continue;
+    const normalized = start === 0 ? filePath : filePath.slice(start);
+    tokens.add(normalized);
+    let slashIndex = normalized.indexOf('/');
+    while (slashIndex !== -1) {
+      if (slashIndex > 0) {
+        const dirToken = normalized.slice(0, slashIndex + 1);
+        if (!tokens.has(dirToken)) {
+          tokens.add(dirToken);
+        }
+      }
+      slashIndex = normalized.indexOf('/', slashIndex + 1);
+    }
+  }
+  if (lazyDirectories) {
+    for (const lazyEntry of lazyDirectories) {
+      const token = buildLazyDirectoryToken(lazyEntry.path);
+      if (token) tokens.add(token);
+    }
+  }
+  return tokens;
 }

@@ -19,7 +19,7 @@ A renderer implementation using the app's own `@/ui/context-menu` was built firs
 
 Three details are load-bearing:
 
-- **An image yields.** `image-export-service.ts` already draws a native menu for the image preview, driven from the renderer because it holds the only copy of the bytes. Both handlers see the same click, so `mediaType === 'image'` returns an empty template. Inline conversation images therefore still have no menu, exactly as before.
+- **An image yields.** `image-export-service.ts` already draws a native menu for the image preview and inline conversation/file images, driven from the renderer because it holds the only copy of the bytes. Both handlers see the same click, so `mediaType === 'image'` returns an empty template.
 - **An empty template draws nothing.** A popup whose only entry is a disabled Copy reads as broken, so a right-click on blank space stays inert the way it always was. This also covers a selection Chromium will not let us copy.
 - **`selectAll` is absent from the read-only branch.** Outside a field Chromium selects the whole focused document, so in the app shell it would sweep up the sidebar and every other panel rather than selecting "this". Inside a field it is exactly right and is kept.
 

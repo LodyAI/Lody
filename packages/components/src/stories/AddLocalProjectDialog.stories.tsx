@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import { fn } from 'storybook/test';
@@ -8,6 +9,16 @@ import {
   type RemoteDirectoryPickerMachine,
 } from '@/components/local-projects/add-local-project-dialog';
 import { Button } from '@lody/ui/button';
+const storyLayout = stylex.create({
+  row: {
+    display: 'flex',
+    height: '680px',
+    'align-items': 'flex-start',
+    'justify-content': 'center',
+    'background-color': 'color-mix(in oklab, hsl(var(--muted) / 1) 10%, transparent)',
+    padding: 'calc(var(--spacing) * 6)',
+  },
+});
 
 type FakeEntry = {
   name: string;
@@ -109,13 +120,21 @@ const offlineOps: RemoteDirectoryOps = {
   addProject: async () => ({ ok: false, errorCode: 'timeout', message: 'No response' }),
 };
 
+const localAgentOffOps: RemoteDirectoryOps = {
+  ...fakeOps,
+  listRoots: async () => ({
+    ok: false,
+    errorCode: 'local_agent_disabled',
+    message: 'The local agent is turned off.',
+  }),
+};
+
 const ONE_MACHINE: RemoteDirectoryPickerMachine[] = [
   {
     id: 'm_macbook' as MachineId,
     name: 'MacBook Pro',
     online: true,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];
@@ -126,15 +145,13 @@ const MANY_MACHINES: RemoteDirectoryPickerMachine[] = [
     id: 'm_build' as MachineId,
     name: 'build-server-01',
     online: true,
-    ownerName: 'Alex Chen',
-    canAddProjects: false,
+    ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
   },
   {
     id: 'm_old' as MachineId,
     name: 'old-laptop',
     online: false,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];
@@ -154,7 +171,7 @@ function StoryShell({
 }) {
   const [open, setOpen] = useState(true);
   return (
-    <div className="flex h-[680px] items-start justify-center bg-muted/10 p-6">
+    <div {...stylex.props(storyLayout.row)}>
       <Button type="button" onClick={() => setOpen(true)}>
         Add local project
       </Button>
@@ -195,6 +212,10 @@ export const DesktopLoadingMachines: Story = {
 
 export const DesktopMachineOffline: Story = {
   args: { machines: ONE_MACHINE, ops: offlineOps },
+};
+
+export const DesktopLocalAgentOff: Story = {
+  args: { initialMachineId: ONE_MACHINE[0].id, ops: localAgentOffOps },
 };
 
 export const DesktopLongCurrentPath: Story = {

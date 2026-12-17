@@ -78,11 +78,11 @@
    its top strip and centers its own controls on THEIR line instead of its own
    middle. macOS traffic lights center at y=23 (`trafficLightPosition.y` 16 +
    7px radius): the same line every window-top row in the app lands on with
-   `h-11` + `pt-[2px]` (`useMacTrafficLightRowPadClass`), so this bar gets the
+   `h-11` + `pt-[2px]` (`useMacTrafficLightRowPadStyle`), so this bar gets the
    same 44px + 2px geometry and the `pl-20` inset the session header uses. The
    Windows caption overlay is a 36px strip (`MAIN_WINDOW_TITLE_BAR_OVERLAY_HEIGHT`)
    with buttons centered at y=18 on the right, so the bar IS that strip and
-   clears the measured button width (`--window-caption-*`, tailwind/index.css). */
+   clears the measured button width (`--window-caption-*`, style/index.css). */
 .lody-photo-slider--desktop.lody-photo-slider--mac-controls .PhotoView-Slider__BannerWrap {
   height: 44px;
   padding-top: 2px;

@@ -1,20 +1,28 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import * as nodeFs from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
+}));
 import {
   ACP_EXTENSION_DSH_QUERY_PATH_ENV,
   ACP_EXTENSION_DSH_SESSION_ROOT_ENV,
 } from 'acp-extension-dsh/profile';
 import { REGISTRY_ACP_AGENTS, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from '@lody/shared';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { spawn } from 'node:child_process';
 
 import {
+  expandHomePath,
   getAcpCapabilitySourceVersion,
   mergeACPProcessEnv,
   mergeLoginShellEnv,
+  normalizeAgentProcessEnv,
   resolveACPSetting,
   resolveExpectedAcpCapabilitySourceVersion,
   resolveBuiltinAuthenticationProcessLaunch,
@@ -46,6 +54,44 @@ function getRegistryAgent(agentType: string) {
     throw new Error(`Missing registry agent fixture: ${agentType}`);
   }
   return agent;
+}
+
+/**
+ * Isolate both npx cache roots (the configured cache and `~/.npm/_npx`) so the source
+ * version a Sorbet launch stamps never depends on what this machine happens to have
+ * installed.
+ */
+async function withIsolatedNpxCache<T>(body: (cacheDir: string) => Promise<T>): Promise<T> {
+  const home = await mkdtemp(join(tmpdir(), 'lody-sorbet-npx-home-'));
+  const cacheDir = join(home, 'npm-cache');
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('npm_config_cache', cacheDir);
+  try {
+    return await body(cacheDir);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+/** The cache layout npx materializes for `npx -y @sorbetai/acp@alpha`. */
+async function writeTaggedSorbetInstall(cacheDir: string, version: string): Promise<void> {
+  const hashDir = join(cacheDir, '_npx', 'aa11');
+  const packageDir = join(hashDir, 'node_modules', '@sorbetai', 'acp');
+  await mkdir(join(packageDir, 'dist'), { recursive: true });
+  await writeFile(
+    join(hashDir, 'package.json'),
+    JSON.stringify({ _npx: { packages: ['@sorbetai/acp@alpha'] } })
+  );
+  await writeFile(
+    join(packageDir, 'package.json'),
+    JSON.stringify({
+      name: '@sorbetai/acp',
+      version,
+      bin: { 'sorbet-acp': 'dist/stdio-cli.js' },
+    })
+  );
+  await writeFile(join(packageDir, 'dist', 'stdio-cli.js'), '');
 }
 
 describe('resolveBuiltinACPSetting', () => {
@@ -170,6 +216,8 @@ describe('resolveBuiltinACPSetting', () => {
   });
 
   it('prepares the Magpie launch from Provider metadata without a private environment switch', async () => {
+    const dshHome = await mkdtemp(join(tmpdir(), 'lody-dsh-magpie-'));
+    vi.stubEnv(DEEPSEEK_HARNESS_HOME_ENV, dshHome);
     const gateway = 'http://127.0.0.1:3425';
     const input = { cliType: 'builtin' as const, agentType: 'deepseek', magpieGatewayUrl: gateway };
     vi.stubGlobal('fetch', async (url: string) =>
@@ -190,6 +238,8 @@ describe('resolveBuiltinACPSetting', () => {
       );
     } finally {
       vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      await rm(dshHome, { recursive: true, force: true });
     }
   });
 
@@ -275,7 +325,7 @@ describe('resolveBuiltinACPSetting', () => {
           '-e',
         ])
       );
-      expect(launch.env?.LODY_DSH_NODE_EXECUTABLE).toBe(process.execPath);
+      expect(launch.env?.LODY_DSH_NODE_EXECUTABLE).toBeUndefined();
       expect(parseNpxPackageSpecFromArgs(launch.args)).toEqual({
         name: '@deepseek-ai/dsh',
         version: DEEPSEEK_HARNESS_VERSION,
@@ -319,6 +369,83 @@ describe('resolveBuiltinACPSetting', () => {
     }
   });
 
+  it('launches the installed Sorbet runtime without registry access', async () => {
+    await withIsolatedNpxCache(async () => {
+      const launch = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        extraArgs: ['--example'],
+      });
+      expect(launch).toEqual({
+        command: process.execPath,
+        args: [expect.stringContaining('stdio-cli.js'), '--example'],
+        env: {
+          SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
+          SORBET_OBSERVABILITY_RECORDING: 'false',
+          SORBET_OBSERVABILITY_CONFIG: '',
+        },
+        // The delivered connector remains fixed even with an empty npm cache.
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.44+auth-discovery:1',
+      });
+      expect(
+        await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
+      ).toBeUndefined();
+    });
+  });
+
+  it('ignores stale npm cache installs when identifying the delivered connector', async () => {
+    await withIsolatedNpxCache(async (cacheDir) => {
+      await writeTaggedSorbetInstall(cacheDir, '0.1.0-alpha.6');
+      const launch = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+      });
+      expect(launch.capabilitySourceVersion).toBe(
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.44+auth-discovery:1'
+      );
+      // A compatible running service may differ; always probe its capabilities.
+      expect(
+        await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
+      ).toBeUndefined();
+    });
+  });
+
+  it('fails clearly when the installed Sorbet entry is missing', async () => {
+    const exists = nodeFs.existsSync;
+    const probe = vi
+      .spyOn(nodeFs, 'existsSync')
+      .mockImplementation((file) =>
+        String(file).endsWith('/stdio-cli.js') ? false : exists(file)
+      );
+    try {
+      await expect(
+        resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.44).');
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it('shares Sorbet state across launches within the selected Lody data directory', async () => {
+    const previous = process.env.LODY_DATA_DIR;
+    try {
+      process.env.LODY_DATA_DIR = join(tmpdir(), 'lody-sorbet-profile-a');
+      const first = await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' });
+      const second = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+      });
+      expect(first.env?.SORBET_DATA_DIR).toBe(join(tmpdir(), 'lody-sorbet-profile-a', 'sorbet'));
+      expect(second.env?.SORBET_DATA_DIR).toBe(first.env?.SORBET_DATA_DIR);
+      process.env.LODY_DATA_DIR = join(tmpdir(), 'lody-sorbet-profile-b');
+      const other = await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' });
+      expect(other.env?.SORBET_DATA_DIR).toBe(join(tmpdir(), 'lody-sorbet-profile-b', 'sorbet'));
+    } finally {
+      if (previous === undefined) delete process.env.LODY_DATA_DIR;
+      else process.env.LODY_DATA_DIR = previous;
+    }
+  });
+
   it('launches the user-installed Dimcode without npx or automatic updates', async () => {
     for (const extraArgs of [undefined, ['--verbose']]) {
       const input = { cliType: 'builtin' as const, agentType: 'dimcode', extraArgs };
@@ -337,6 +464,18 @@ describe('resolveBuiltinACPSetting', () => {
       });
     }
     expect(() => resolveBuiltinACPSetting('dimcode')).toThrow(/resolveACPProcessLaunchAsync/);
+  });
+
+  it('launches MiniMax Code through the bundled compatibility adapter without managed downloads', async () => {
+    for (const extraArgs of [undefined, ['--profile', 'work']]) {
+      const input = { cliType: 'builtin' as const, agentType: 'minimax', extraArgs };
+      const launch = await resolveACPProcessLaunchAsync(input);
+      expect(launch.args[0]).toMatch(/minimax-acp\.js$/u);
+      expect(launch.args.slice(1)).toEqual(extraArgs ?? []);
+      expect(launch.capabilitySourceVersion).toBe(getAcpCapabilitySourceVersion(input));
+      expect(launch.capabilitySourceVersion).toMatch(/^builtin-minimax-acp:[^+]+?\+local-mcode$/u);
+    }
+    expect(() => resolveBuiltinACPSetting('minimax')).toThrow(/resolveACPProcessLaunchAsync/);
   });
 
   it('launches Bub through the user-installed `bub acp` command', async () => {
@@ -468,7 +607,7 @@ describe('resolveBuiltinACPSetting', () => {
       resolveRuntimeForLaunch: async () => ({
         runtimeName: 'devin',
         version: '3000.11.1',
-        targetVersion: '3000.11.3',
+        targetVersion: '3000.12.28',
         platformArch: 'darwin-arm64',
         command: '/managed/devin/bin/devin',
         updateAvailable: false,
@@ -728,6 +867,74 @@ describe('resolveBuiltinACPSetting', () => {
 
       expect(enqueue).toHaveBeenCalledWith('kimi-code');
     });
+
+    it('queues updates requested before coordinator start and still launches usable runtimes if scheduling throws', async () => {
+      const ensured: string[] = [];
+      const pruned: string[] = [];
+      const coordinator = new managedRuntimeUpdates.ManagedRuntimeUpdateCoordinator(
+        {
+          listAvailableUpdates: async () => ['kimi-code'],
+          getTargetVersion: () => '0.37.0',
+          ensureCurrentRuntime: async (name) => {
+            ensured.push(name);
+            return {
+              runtimeName: name,
+              version: '0.37.0',
+              platformArch: 'node',
+              command: '/managed/kimi/package/dist/main.mjs',
+            };
+          },
+          pruneSupersededVersions: async (name) => {
+            pruned.push(name);
+          },
+          getDiagnostics: (name) => ({
+            runtimeName: name,
+            version: '0.37.0',
+            platformArch: 'node',
+            proxyEnvPresent: false,
+            proxyConfiguredForRuntimeUrl: false,
+          }),
+        },
+        { debug: () => {}, error: () => {} }
+      );
+
+      coordinator.enqueue('kimi-code');
+      expect(ensured).toEqual([]);
+
+      await coordinator.start();
+      await coordinator.waitForIdle();
+      expect(ensured).toEqual(['kimi-code']);
+      expect(pruned).toEqual(['kimi-code']);
+
+      await coordinator.shutdown();
+      expect(() => coordinator.enqueue('claude-code')).not.toThrow();
+
+      const coordinatorSpy = vi
+        .spyOn(managedRuntimeUpdates, 'getManagedRuntimeUpdateCoordinator')
+        .mockImplementation(() => {
+          throw new Error('Managed runtime update coordinator is not configured');
+        });
+      const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
+        resolveRuntimeForLaunch: async () => ({
+          runtimeName: 'kimi-code',
+          version: '0.36.0',
+          targetVersion: '0.37.0',
+          platformArch: 'node',
+          command: '/managed/kimi/package/dist/main.mjs',
+          updateAvailable: true,
+        }),
+      } as ReturnType<typeof managedRuntime.getManagedAgentRuntimeManager>);
+      try {
+        const launched = await resolveACPProcessLaunchAsync({
+          cliType: 'builtin',
+          agentType: 'kimi',
+        });
+        expect(launched.capabilitySourceVersion).toBe('builtin-kimi:0.36.0');
+      } finally {
+        manager.mockRestore();
+        coordinatorSpy.mockRestore();
+      }
+    });
   });
 
   it('ignores legacy local Codex ACP env overrides in the sync resolver', () => {
@@ -801,7 +1008,7 @@ describe('resolveBuiltinACPSetting', () => {
   });
 
   it('keeps removed registry providers launchable without listing duplicates', () => {
-    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code']) {
+    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code']) {
       expect(REGISTRY_ACP_AGENTS.some((agent) => agent.id === id)).toBe(false);
     }
     expect(() => resolveACPSetting({ cliType: 'registry', agentType: 'devin' })).toThrow(
@@ -813,6 +1020,9 @@ describe('resolveBuiltinACPSetting', () => {
       'dimcode@0.5.12',
       'acp',
     ]);
+    expect(resolveACPSetting({ cliType: 'registry', agentType: 'minimax-code' }).exec.args).toEqual(
+      ['--prefer-offline', '-y', '@minimax-ai/code-acp@0.7.9', 'acp']
+    );
   });
 
   it('uses the hardcoded Interactive Claude registry provider with exact platform npx packages', () => {
@@ -966,6 +1176,49 @@ describe('custom ACP resolution', () => {
   });
 });
 
+describe('expandHomePath and normalizeAgentProcessEnv', () => {
+  it('expands ~, $HOME, and ${HOME} prefixes in path values', () => {
+    expect(expandHomePath('~/.claude-work', '/Users/test')).toBe(
+      join('/Users/test', '.claude-work')
+    );
+    expect(expandHomePath('$HOME/.claude-work', '/Users/test')).toBe(
+      join('/Users/test', '.claude-work')
+    );
+    expect(expandHomePath('${HOME}/.claude-work', '/Users/test')).toBe(
+      join('/Users/test', '.claude-work')
+    );
+    expect(expandHomePath('~', '/Users/test')).toBe('/Users/test');
+    expect(expandHomePath('/abs/path', '/Users/test')).toBe('/abs/path');
+  });
+
+  it('normalizes CLAUDE_CONFIG_DIR and strips empty CLAUDE_CONFIG_DIR values', () => {
+    expect(
+      normalizeAgentProcessEnv(
+        {
+          CLAUDE_CONFIG_DIR: ' ~/.claude-profile-a ',
+          CODEX_HOME: '$HOME/.codex-work',
+        },
+        '/Users/test'
+      )
+    ).toEqual({
+      CLAUDE_CONFIG_DIR: join('/Users/test', '.claude-profile-a'),
+      CODEX_HOME: join('/Users/test', '.codex-work'),
+    });
+
+    expect(
+      normalizeAgentProcessEnv(
+        {
+          CLAUDE_CONFIG_DIR: '   ',
+          PATH: '/usr/bin',
+        },
+        '/Users/test'
+      )
+    ).toEqual({
+      PATH: '/usr/bin',
+    });
+  });
+});
+
 describe('withDefaultAcpPathEntries', () => {
   it('prepends user-local bin directories to PATH', () => {
     const result = withDefaultAcpPathEntries({ PATH: '/usr/bin' });
@@ -976,6 +1229,15 @@ describe('withDefaultAcpPathEntries', () => {
       join(homedir(), '.claude/local'),
       '/usr/bin',
     ]);
+  });
+
+  it('normalizes CLAUDE_CONFIG_DIR when preparing ACP PATH entries', () => {
+    const result = withDefaultAcpPathEntries({
+      PATH: '/usr/bin',
+      CLAUDE_CONFIG_DIR: '~/.claude-custom',
+    });
+
+    expect(result.CLAUDE_CONFIG_DIR).toBe(join(homedir(), '.claude-custom'));
   });
 
   it.each(['kimi', 'kimi-code'])('prepends the Kimi Code bin directory for %s', (agentType) => {
@@ -1014,9 +1276,14 @@ describe('mergeLoginShellEnv', () => {
 
   it('returns the base unchanged when the shell env is empty or missing', () => {
     const base = { PATH: '/usr/bin', HOME: '/home/u' };
-    expect(mergeLoginShellEnv(base, null)).toBe(base);
-    expect(mergeLoginShellEnv(base, undefined)).toBe(base);
-    expect(mergeLoginShellEnv(base, {})).toBe(base);
+    expect(mergeLoginShellEnv(base, null)).toEqual(base);
+    expect(mergeLoginShellEnv(base, undefined)).toEqual(base);
+    expect(mergeLoginShellEnv(base, {})).toEqual(base);
+  });
+
+  it('expands ~ and $HOME in CLAUDE_CONFIG_DIR even when login shell env is empty', () => {
+    const base = { PATH: '/usr/bin', HOME: '/home/u', CLAUDE_CONFIG_DIR: '$HOME/.claude-work' };
+    expect(mergeLoginShellEnv(base, null).CLAUDE_CONFIG_DIR).toBe('/home/u/.claude-work');
   });
 
   it('prepends login-shell PATH entries so user-installed tools resolve first', () => {
@@ -1114,5 +1381,89 @@ describe('mergeLoginShellEnv', () => {
     expect(merged.LODY_E2E).toBe('1');
     // ...while vars only the login shell defines are added.
     expect(merged.LANG).toBe('en_US.UTF-8');
+  });
+});
+
+describe('managed Antigravity', () => {
+  it('launches agy directly with HTTP MCP isolation and controlled updates', async () => {
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        action: 'status',
+      })
+    ).resolves.toBeNull();
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: { antigravityPath: '/test/agy' },
+        action: 'login',
+      })
+    ).resolves.toEqual({
+      command: '/test/agy',
+      args: ['acp', '--login', '--disable-telemetry'],
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+    });
+    const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
+      resolveRuntimeForLaunch: async () => ({
+        runtimeName: 'antigravity',
+        version: '1.5.9',
+        targetVersion: '1.5.9',
+        platformArch: 'darwin-arm64',
+        command: '/managed/agy',
+        updateAvailable: false,
+      }),
+    } as never);
+    try {
+      expect(
+        await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'antigravity' })
+      ).toEqual({
+        command: '/managed/agy',
+        args: ['acp', '--process-per-session', '--disable-telemetry'],
+        env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+        capabilitySourceVersion: 'builtin-antigravity:1.5.9',
+      });
+      const overridden = await resolveACPProcessLaunchAsync({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        runtimeOverrides: { antigravityPath: '/user/agy' },
+      });
+      expect(overridden.command).toBe('/user/agy');
+      expect(overridden.capabilitySourceVersion).toContain('+override:');
+      // Skipping permissions keeps the managed runtime and its capability cache.
+      expect(
+        await resolveACPProcessLaunchAsync({
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          runtimeOverrides: { antigravitySkipPermissions: true },
+        })
+      ).toEqual({
+        command: '/managed/agy',
+        args: [
+          'acp',
+          '--process-per-session',
+          '--disable-telemetry',
+          '--dangerously-skip-permissions',
+        ],
+        env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+        capabilitySourceVersion: 'builtin-antigravity:1.5.9',
+      });
+      expect(
+        (
+          await resolveACPProcessLaunchAsync({
+            cliType: 'builtin',
+            agentType: 'antigravity',
+            runtimeOverrides: { antigravitySkipPermissions: false },
+          })
+        ).args
+      ).toEqual(['acp', '--process-per-session', '--disable-telemetry']);
+      expect(REGISTRY_ACP_AGENTS.some((a) => a.id === 'antigravity-acp')).toBe(false);
+      expect(
+        getAcpCapabilitySourceVersion({ cliType: 'registry', agentType: 'antigravity-acp' })
+      ).toBe('antigravity-acp@1.5.0');
+    } finally {
+      manager.mockRestore();
+    }
   });
 });

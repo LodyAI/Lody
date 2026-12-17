@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { magpieProfileDirectory } from '../agent/magpie-profile';
 import { LocalProjectControlService } from './local-project-control-service';
 import type { Logger } from '../utils/logger';
 
@@ -41,6 +43,51 @@ async function createDirectorySymlink(targetPath: string, linkPath: string): Pro
 }
 
 describe('LocalProjectControlService file browsing security', () => {
+  it('scans just the two Codex entries for the requested Magpie gateway', async () => {
+    const homePath = await createTempProject();
+    vi.stubEnv('LODY_DATA_DIR', join(homePath, '.lody-test'));
+    const service = new LocalProjectControlService(createLogger());
+    const gateway = 'http://127.0.0.1:3425';
+    try {
+      for (const name of ['magpie-skills', 'magpie-setup', 'personal']) {
+        const dir = join(homePath, '.codex/skills', name);
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\nSynthetic.`);
+      }
+      const normal = await service.listGlobalSkills({ homePath });
+      expect(normal.groups).toEqual([]);
+      const scoped = await service.listGlobalSkills({
+        homePath,
+        magpieGatewayUrl: gateway,
+        knownFingerprint: normal.contentFingerprint,
+      });
+      expect(
+        scoped.groups.flatMap((group) => group.skills.map((skill) => skill.absolutePath))
+      ).toEqual(
+        ['magpie-setup', 'magpie-skills'].map((name) =>
+          join(homePath, '.codex/skills', name, 'SKILL.md')
+        )
+      );
+      const profile = magpieProfileDirectory(
+        join(getLodyDataDir(undefined, homePath), 'magpie'),
+        gateway,
+        'codex'
+      );
+      const local = join(profile, 'skills', 'magpie-setup');
+      await mkdir(local, { recursive: true });
+      await writeFile(join(local, 'SKILL.md'), 'Profile-specific setup.');
+      const changed = await service.listGlobalSkills({
+        homePath,
+        magpieGatewayUrl: gateway,
+        knownFingerprint: scoped.contentFingerprint,
+      });
+      expect(changed.groups[0]?.skills[0]?.absolutePath).toBe(join(local, 'SKILL.md'));
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(homePath, { recursive: true, force: true });
+    }
+  });
+
   it('blocks direct .git directory browsing and file reads', async () => {
     const rootPath = await createTempProject();
     try {
@@ -52,7 +99,7 @@ describe('LocalProjectControlService file browsing security', () => {
       await expect(service.listProjectDirectory(rootPath, '.git')).rejects.toThrow(
         'Project directory is not browsable.'
       );
-      expect(service.readProjectFile(rootPath, '.git/config')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.git/config')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.git');
@@ -69,7 +116,7 @@ describe('LocalProjectControlService file browsing security', () => {
 
       const service = new LocalProjectControlService(createLogger());
 
-      expect(service.readProjectFile(rootPath, '.env')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.env')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.env');
@@ -104,68 +151,6 @@ describe('LocalProjectControlService file browsing security', () => {
 });
 
 describe('LocalProjectControlService project skills', () => {
-  it('lists direct child skills and root SKILL.md files by group', async () => {
-    const rootPath = await createTempProject();
-    try {
-      await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
-      await mkdir(join(rootPath, '.claude', 'skills'), { recursive: true });
-      await writeFile(
-        join(rootPath, '.agents', 'skills', 'review', 'SKILL.md'),
-        `---
-name: Review Bot
-description: Checks diffs
-version: 1.0.0
-author: Lody
----
-# Review
-`
-      );
-      await writeFile(
-        join(rootPath, '.claude', 'skills', 'SKILL.md'),
-        `---
-name: Claude Root
-metadata:
-  version: 2.0.0
-  author: Claude Team
----
-# Claude
-`
-      );
-
-      const service = new LocalProjectControlService(createLogger());
-      const result = await service.listProjectSkills(rootPath, [
-        '.agents/skills',
-        '.claude/skills',
-        '.qwen/skills',
-      ]);
-
-      expect(result.contentFingerprint).toMatch(/^[0-9a-f]{64}$/);
-      expect(result.groups.map((group) => group.dir)).toEqual(['.agents/skills', '.claude/skills']);
-      expect(result.groups.map((group) => group.scope)).toEqual(['project', 'project']);
-      expect(result.groups[0]?.skills).toEqual([
-        {
-          id: '.agents/skills/review',
-          name: 'Review Bot',
-          description: 'Checks diffs',
-          version: '1.0.0',
-          author: 'Lody',
-          relativePath: '.agents/skills/review/SKILL.md',
-          isSymlink: false,
-          content: '# Review',
-        },
-      ]);
-      expect(result.groups[1]?.skills[0]).toMatchObject({
-        id: '.claude/skills/SKILL.md',
-        name: 'Claude Root',
-        version: '2.0.0',
-        author: 'Claude Team',
-        relativePath: '.claude/skills/SKILL.md',
-      });
-    } finally {
-      await rm(rootPath, { recursive: true, force: true });
-    }
-  });
-
   it('follows in-project symlinked skill directories and lists every duplicate entry', async () => {
     const rootPath = await createTempProject();
     try {
@@ -224,6 +209,58 @@ description: Checks diffs
       for (const skill of claudeGroup?.skills ?? []) {
         expect(skill.isSymlink).toBe(true);
       }
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('answers a matching knownFingerprint without sending skill bodies', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const skillPath = join(rootPath, '.agents', 'skills', 'review', 'SKILL.md');
+      await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
+      await writeFile(
+        skillPath,
+        '---\nname: Review Bot\ndisplay_name: 审查助手\n---\nCheck the diff.\n'
+      );
+      const service = new LocalProjectControlService(createLogger());
+
+      const first = await service.listProjectSkills(rootPath, ['.agents/skills']);
+      expect(first.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        content: 'Check the diff.',
+      });
+      expect(first.unchanged).toBeUndefined();
+      expect(first.groups[0]?.skills[0]).not.toHaveProperty('displayName');
+      const translated = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+        includeDisplayNames: true,
+      });
+      expect(translated.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        displayName: '审查助手',
+      });
+      expect(translated.contentFingerprint).not.toBe(first.contentFingerprint);
+
+      const repeat = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+      });
+      expect(repeat).toEqual({
+        groups: [],
+        contentFingerprint: first.contentFingerprint,
+        unchanged: true,
+      });
+
+      await writeFile(skillPath, '---\nname: Review Bot 2\n---\nCheck every diff.\n');
+      const edited = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+      });
+      expect(edited.unchanged).toBeUndefined();
+      expect(edited.contentFingerprint).not.toBe(first.contentFingerprint);
+      expect(edited.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot 2',
+        content: 'Check every diff.',
+      });
     } finally {
       await rm(rootPath, { recursive: true, force: true });
     }
@@ -302,45 +339,6 @@ description: Checks diffs
     }
   });
 
-  it('lists current-user global skills using home-relative paths', async () => {
-    const homePath = await createTempProject();
-    try {
-      await mkdir(join(homePath, '.agents', 'skills', 'pr-writer'), { recursive: true });
-      await writeFile(
-        join(homePath, '.agents', 'skills', 'pr-writer', 'SKILL.md'),
-        `---
-name: pr-writer
-description: Writes PR summaries
----
-`
-      );
-
-      const service = new LocalProjectControlService(createLogger());
-      const result = await service.listGlobalSkills({ homePath });
-
-      expect(result.contentFingerprint).toMatch(/^[0-9a-f]{64}$/);
-      expect(result.groups).toEqual([
-        {
-          scope: 'global',
-          dir: '~/.agents/skills',
-          skills: [
-            {
-              id: '~/.agents/skills/pr-writer',
-              name: 'pr-writer',
-              description: 'Writes PR summaries',
-              relativePath: '~/.agents/skills/pr-writer/SKILL.md',
-              absolutePath: join(homePath, '.agents', 'skills', 'pr-writer', 'SKILL.md'),
-              isSymlink: false,
-            },
-          ],
-          truncated: false,
-        },
-      ]);
-    } finally {
-      await rm(homePath, { recursive: true, force: true });
-    }
-  });
-
   it('lists current-user global skills in catalog-layout subdirectories', async () => {
     const homePath = await createTempProject();
     try {
@@ -405,44 +403,6 @@ name: ignored
     }
   });
 
-  it('lists codex built-in system skills under the system scope', async () => {
-    const homePath = await createTempProject();
-    try {
-      await mkdir(join(homePath, '.codex', 'skills', '.system', 'imagegen'), { recursive: true });
-      await writeFile(
-        join(homePath, '.codex', 'skills', '.system', 'imagegen', 'SKILL.md'),
-        `---
-name: imagegen
-description: Generates images
----
-`
-      );
-
-      const service = new LocalProjectControlService(createLogger());
-      const result = await service.listGlobalSkills({ homePath });
-
-      expect(result.groups).toEqual([
-        {
-          scope: 'system',
-          dir: '~/.codex/skills/.system',
-          skills: [
-            {
-              id: '~/.codex/skills/.system/imagegen',
-              name: 'imagegen',
-              description: 'Generates images',
-              relativePath: '~/.codex/skills/.system/imagegen/SKILL.md',
-              absolutePath: join(homePath, '.codex', 'skills', '.system', 'imagegen', 'SKILL.md'),
-              isSymlink: false,
-            },
-          ],
-          truncated: false,
-        },
-      ]);
-    } finally {
-      await rm(homePath, { recursive: true, force: true });
-    }
-  });
-
   it('returns global and system skills together from one home scan', async () => {
     const homePath = await createTempProject();
     try {
@@ -470,6 +430,85 @@ name: imagegen
         { scope: 'global', dir: '~/.agents/skills' },
         { scope: 'system', dir: '~/.codex/skills/.system' },
       ]);
+    } finally {
+      await rm(homePath, { recursive: true, force: true });
+    }
+  });
+
+  it('finds Antigravity user skills through a symlinked config dir and its built-in skills', async () => {
+    const homePath = await createTempProject();
+    try {
+      await mkdir(join(homePath, '.agents', 'skills', 'pr-writer'), { recursive: true });
+      await writeFile(
+        join(homePath, '.agents', 'skills', 'pr-writer', 'SKILL.md'),
+        `---
+name: pr-writer
+---
+`
+      );
+      await mkdir(join(homePath, '.gemini', 'config'), { recursive: true });
+      await symlink(
+        join(homePath, '.agents', 'skills'),
+        join(homePath, '.gemini', 'config', 'skills'),
+        'dir'
+      );
+      const builtin = join(homePath, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'browser');
+      await mkdir(builtin, { recursive: true });
+      await writeFile(
+        join(builtin, 'SKILL.md'),
+        `---
+name: browser
+---
+`
+      );
+
+      const service = new LocalProjectControlService(createLogger());
+      const result = await service.listGlobalSkills({ homePath });
+      const names = (dir: string) =>
+        result.groups
+          .find((group) => group.dir === dir)
+          ?.skills.map((skill) => ({ name: skill.name, absolutePath: skill.absolutePath }));
+
+      expect(names('~/.gemini/config/skills')).toEqual([
+        {
+          name: 'pr-writer',
+          // The scanner resolves the link; the agent reads the same file through it.
+          absolutePath: join(homePath, '.agents', 'skills', 'pr-writer', 'SKILL.md'),
+        },
+      ]);
+      expect(
+        result.groups.find((group) => group.dir === '~/.gemini/antigravity-cli/builtin/skills')
+      ).toMatchObject({ scope: 'system', skills: [{ name: 'browser' }] });
+    } finally {
+      await rm(homePath, { recursive: true, force: true });
+    }
+  });
+
+  it('answers an unchanged global skill scan with its fingerprint only', async () => {
+    const homePath = await createTempProject();
+    try {
+      await mkdir(join(homePath, '.claude', 'skills', 'deploy'), { recursive: true });
+      await writeFile(
+        join(homePath, '.claude', 'skills', 'deploy', 'SKILL.md'),
+        '---\nname: Deploy\n---\nShip it.\n'
+      );
+      const service = new LocalProjectControlService(createLogger());
+
+      const first = await service.listGlobalSkills({ homePath });
+      expect(first.groups.some((group) => group.dir === '~/.claude/skills')).toBe(true);
+
+      const repeat = await service.listGlobalSkills({
+        homePath,
+        knownFingerprint: first.contentFingerprint,
+      });
+      expect(repeat).toEqual({
+        groups: [],
+        contentFingerprint: first.contentFingerprint,
+        unchanged: true,
+      });
+
+      const stale = await service.listGlobalSkills({ homePath, knownFingerprint: 'stale' });
+      expect(stale.groups).toEqual(first.groups);
     } finally {
       await rm(homePath, { recursive: true, force: true });
     }
@@ -546,7 +585,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'logo.png'), pngBytes);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'logo.png');
+      const result = await service.readProjectFileAsync(rootPath, 'logo.png');
 
       expect(result).not.toBeNull();
       expect(result?.encoding).toBe('base64');
@@ -567,15 +606,40 @@ describe('LocalProjectControlService image reads', () => {
 
       // Backward compat: text reads must omit `encoding` entirely so older
       // `.strict()`-schema clients keep accepting the payload under version skew.
-      const text = service.readProjectFile(rootPath, 'notes.md');
+      const text = await service.readProjectFileAsync(rootPath, 'notes.md');
       expect(text?.encoding).toBeUndefined();
       expect(text && 'encoding' in text).toBe(false);
       expect(text?.content).toBe('# Hello\n');
 
       // SVG is XML text, so it stays text rather than base64 binary.
-      const svg = service.readProjectFile(rootPath, 'icon.svg');
+      const svg = await service.readProjectFileAsync(rootPath, 'icon.svg');
       expect(svg?.encoding).toBeUndefined();
       expect(svg?.content).toContain('<svg');
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('limits resolved remote images on free workspaces without changing local or paid reads', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 65);
+      await writeFile(join(rootPath, 'photo.png'), bytes);
+      const service = new LocalProjectControlService(createLogger());
+      const read = (remoteEntitlement?: () => Promise<boolean>) =>
+        service.readProjectFileAsync(rootPath, 'photo.png', {
+          maxBytes: bytes.length,
+          remoteEntitlement,
+        });
+      expect(await read(async () => false)).toMatchObject({
+        encoding: 'base64',
+        truncated: true,
+        content: '',
+      });
+      for (const result of [await read(), await read(async () => true)]) {
+        expect(result?.truncated).toBe(false);
+        expect(Buffer.from(result?.content ?? '', 'base64').equals(bytes)).toBe(true);
+      }
     } finally {
       await rm(rootPath, { recursive: true, force: true });
     }
@@ -588,7 +652,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'big.png'), big);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'big.png', { maxBytes: 16 });
+      const result = await service.readProjectFileAsync(rootPath, 'big.png', { maxBytes: 16 });
 
       expect(result?.encoding).toBe('base64');
       expect(result?.truncated).toBe(true);

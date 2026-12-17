@@ -1,13 +1,37 @@
+import {
+  control,
+  corner,
+  duration as sharedMotion,
+  radius,
+  space,
+  text,
+} from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { cn } from '@lody/views/lib/cn';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { motion, useReducedMotion, type Variants } from 'framer-motion';
-import { ArrowLeft, ArrowRight, ExternalLink, Github, Mail } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Github, Mail } from 'lucide-react';
+import { MajesticonsExternalLinkLine } from '@lody/ui';
 import * as stylex from '@stylexjs/stylex';
 import { Badge } from '@lody/ui/badge';
 import { Spinner } from '@lody/ui/spinner';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
-import { usePostHog } from '@posthog/react';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../style/theme-scale.stylex';
+import { usePostHog } from '@/lib/posthog-context';
+import {
+  consumePendingOAuthLastMethod,
+  inferIsNewUser,
+  readAndClearPendingOAuth,
+  writePendingOAuth,
+} from '@/lib/oauth-return-analytics';
 import { useAtomValue, useSetAtom } from 'jotai';
 import isEmail from 'validator/lib/isEmail';
 import {
@@ -29,9 +53,11 @@ import { formatPasswordValidationFailure, validateNewPassword } from '@/lib/pass
 import { BootShell } from '@/components/boot-shell';
 import { LoadingPlaceholder } from '@/components/loading-placeholder';
 import { useStableSession } from '@/hooks/useStableSession';
+import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import { hasUsableSessionUser } from '@/hooks/stable-session-state';
 import {
   buildElectronRedirectUrl,
+  buildElectronRedirectUrlFromCookie,
   buildElectronWebLoginCallbackUrl,
   clearElectronAuthorizationCode,
   type ElectronOAuthQuery,
@@ -39,6 +65,7 @@ import {
   redirectToElectronDeepLink,
 } from '@/lib/electron-oauth';
 import { signOutWithoutRedirect } from '@/lib/auth';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { useAuthClient } from '../providers/convex-provider';
 import {
   getAppCurrentPathWithSearch,
@@ -66,7 +93,6 @@ import {
   getAppLaunchPerformanceProperties,
 } from '@/lib/posthog-analytics';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
-import { cn } from '@/lib/utils';
 
 const LEGAL_LINK_FALLBACK_ORIGIN = 'https://lody.ai';
 const ELECTRON_OAUTH_DEBUG_PREFIX = '[electron-oauth-debug]';
@@ -251,86 +277,6 @@ const VERIFICATION_ERROR_KEYS: Record<string, { key: string; fallback: string }>
   },
 };
 
-// OAuth is a full-page redirect away from the app, so success cannot be observed
-// inline in handleSocialLogin. We stash a short-lived marker before redirecting
-// and read it back when the provider returns the user to /login with a session.
-// Rejected firing oauth_succeeded purely on `hasRawUser`: that would also fire
-// when an already-signed-in user merely revisits /login (no OAuth round-trip).
-const OAUTH_PENDING_STORAGE_KEY = 'lody.auth.oauth_pending';
-const OAUTH_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
-// Heuristic only — the authoritative is_new_user comes from better-auth on the
-// server (spec §3.5). Treat accounts created within this window as new signups.
-const OAUTH_NEW_USER_WINDOW_MS = 2 * 60 * 1000;
-
-type PendingOAuth = {
-  provider: SocialProvider;
-  login_surface: string;
-  started_at_ms: number;
-};
-
-function writePendingOAuth(marker: PendingOAuth): void {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  try {
-    window.sessionStorage?.setItem(OAUTH_PENDING_STORAGE_KEY, JSON.stringify(marker));
-  } catch {
-    // sessionStorage can be unavailable (private mode / sandboxed iframe); the
-    // marker is best-effort and oauth_succeeded simply degrades to not firing.
-  }
-}
-
-function readAndClearPendingOAuth(): PendingOAuth | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  let raw: string | null = null;
-  try {
-    raw = window.sessionStorage?.getItem(OAUTH_PENDING_STORAGE_KEY) ?? null;
-    window.sessionStorage?.removeItem(OAUTH_PENDING_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-  if (!raw) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof (parsed as PendingOAuth).provider !== 'string' ||
-      typeof (parsed as PendingOAuth).started_at_ms !== 'number'
-    ) {
-      return null;
-    }
-    const marker = parsed as PendingOAuth;
-    if (Date.now() - marker.started_at_ms > OAUTH_PENDING_MAX_AGE_MS) {
-      return null;
-    }
-    return marker;
-  } catch {
-    return null;
-  }
-}
-
-type SessionUserWithCreatedAt = { id?: string; createdAt?: string | number | Date };
-
-function inferIsNewUser(sessionUser: unknown): boolean | null {
-  if (!sessionUser || typeof sessionUser !== 'object') {
-    return null;
-  }
-  const createdAt = (sessionUser as SessionUserWithCreatedAt).createdAt;
-  if (createdAt == null) {
-    return null;
-  }
-  const createdAtMs = new Date(createdAt).getTime();
-  if (!Number.isFinite(createdAtMs)) {
-    return null;
-  }
-  return Date.now() - createdAtMs <= OAUTH_NEW_USER_WINDOW_MS;
-}
-
 function logElectronOAuthDebug(message: string, meta?: Record<string, unknown>): void {
   if (meta) {
     console.info(ELECTRON_OAUTH_DEBUG_PREFIX, message, meta);
@@ -422,14 +368,7 @@ function BrowserRedirect({
 
 function ProviderIcon({ className, children }: { className?: string; children: React.ReactNode }) {
   return (
-    <span
-      className={cn(
-        'flex h-[18px] w-[18px] shrink-0 items-center justify-center [&_svg]:size-[18px]!',
-        className
-      )}
-    >
-      {children}
-    </span>
+    <span className={cn(stylex.props(styles.providerIcon).className, className)}>{children}</span>
   );
 }
 
@@ -437,6 +376,7 @@ function GoogleIcon() {
   return (
     <ProviderIcon>
       <svg
+        {...stylex.props(styles.providerGlyph)}
         aria-hidden="true"
         xmlns="http://www.w3.org/2000/svg"
         viewBox="-0.5 0 48 48"
@@ -467,6 +407,7 @@ function AppleIcon() {
   return (
     <ProviderIcon>
       <svg
+        {...stylex.props(styles.providerGlyph)}
         fill="currentColor"
         viewBox="-52.01 0 560.035 560.035"
         xmlns="http://www.w3.org/2000/svg"
@@ -485,6 +426,7 @@ function DiscordIcon() {
   return (
     <ProviderIcon>
       <svg
+        {...stylex.props(styles.providerGlyph)}
         aria-hidden="true"
         xmlns="http://www.w3.org/2000/svg"
         viewBox="0 -28.5 256 256"
@@ -503,7 +445,7 @@ function DiscordIcon() {
 function GitHubIcon() {
   return (
     <ProviderIcon>
-      <Github />
+      <Github {...stylex.props(styles.providerGlyph)} />
     </ProviderIcon>
   );
 }
@@ -551,7 +493,7 @@ function SocialLoginButtonContent({
 }) {
   return (
     <span
-      className="mx-auto grid grid-cols-[18px_minmax(0,1fr)] items-center gap-2 whitespace-nowrap"
+      {...stylex.props(styles.socialButtonContent)}
       style={width ? { width: `${width}px` } : undefined}
     >
       {icon}
@@ -625,9 +567,29 @@ export function LoginPage({
   const [lastLoginMethod] = useState(readLastLoginMethod);
   const prefersReducedMotion = useReducedMotion();
   const taglineRef = useRef<HTMLParagraphElement | null>(null);
+  // The page is outside the workspace layouts that pad for the iOS keyboard,
+  // so it lifts itself (`styles.page`) and keeps the focused field centred in
+  // the panel that is still visible.
+  const panelRef = useRef<HTMLElement | null>(null);
+  useKeyboardAwareScrollIntoView(panelRef);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const focusEmailInput = useCallback(() => {
-    emailInputRef.current?.focus({ preventScroll: true });
+    const input = emailInputRef.current;
+    if (!input) return;
+    // Never steal focus when the user already moved into the email panel during
+    // the 320ms view-slot transition (e.g. focused the password field); doing so
+    // redirects password keystrokes into the email input in plaintext.
+    const activeElement = typeof document === 'undefined' ? null : document.activeElement;
+    if (
+      activeElement &&
+      activeElement !== document.body &&
+      activeElement !== document.documentElement &&
+      (input.form?.contains(activeElement) ||
+        activeElement.closest('[data-login-panel="1"]') !== null)
+    ) {
+      return;
+    }
+    input.focus({ preventScroll: true });
   }, []);
   const loginViewedRef = useRef(false);
   const electronOAuthQuery = getElectronOAuthQuery();
@@ -639,10 +601,10 @@ export function LoginPage({
   });
   const canUseEmailPasswordLogin =
     !isElectronRendererLogin || isDevElectronEmailPasswordLoginEnabled;
-  const isChinese = i18n.resolvedLanguage?.startsWith('zh') ?? false;
+  const currentLanguage = i18n.resolvedLanguage ?? i18n.language;
   const legalLinksOrigin = getLegalLinksOrigin();
-  const termsUrl = new URL(isChinese ? '/zh/terms' : '/terms', legalLinksOrigin).toString();
-  const privacyUrl = new URL(isChinese ? '/zh/privacy' : '/privacy', legalLinksOrigin).toString();
+  const termsUrl = getSiteLocalizedUrl('/terms', currentLanguage, legalLinksOrigin);
+  const privacyUrl = getSiteLocalizedUrl('/privacy', currentLanguage, legalLinksOrigin);
   const emailAuthCallbackURL = getEmailAuthCallbackURL(electronOAuthQuery);
   const isNativeApp = isNativeAppShell();
   const {
@@ -729,7 +691,7 @@ export function LoginPage({
   useEffect(() => scheduleIdleTask(() => void preloadMainLayout().catch(() => {})), []);
 
   useEffect(() => {
-    if (loginViewedRef.current) {
+    if (!postHog || loginViewedRef.current) {
       return;
     }
     loginViewedRef.current = true;
@@ -757,9 +719,19 @@ export function LoginPage({
   // resolve the pending marker into a single oauth_succeeded event and identify
   // the now-authenticated user (spec §4.2/§4.3). is_new_user is a best-effort
   // client signal; the authoritative value comes from better-auth (spec §3.5).
+  useEffect(() => {
+    if (!canRedirectAuthenticatedUser) {
+      return;
+    }
+    const provider = consumePendingOAuthLastMethod();
+    if (provider) {
+      writeLastLoginMethod(provider);
+    }
+  }, [canRedirectAuthenticatedUser]);
+
   const oauthSucceededFiredRef = useRef(false);
   useEffect(() => {
-    if (!canRedirectAuthenticatedUser || oauthSucceededFiredRef.current) {
+    if (!postHog || !canRedirectAuthenticatedUser || oauthSucceededFiredRef.current) {
       return;
     }
     const pending = readAndClearPendingOAuth();
@@ -767,7 +739,9 @@ export function LoginPage({
       return;
     }
     oauthSucceededFiredRef.current = true;
-    writeLastLoginMethod(pending.provider);
+    if (!pending.last_method_recorded) {
+      writeLastLoginMethod(pending.provider);
+    }
     const sessionUser = session?.user;
     identifyPostHogUser(
       postHog,
@@ -916,6 +890,7 @@ export function LoginPage({
             return;
           }
 
+          readAndClearPendingOAuth();
           writeLastLoginMethod('email');
           capturePostHogEvent(postHog, 'auth/email_sign_in_succeeded', {
             login_surface: loginSurface,
@@ -1125,25 +1100,27 @@ export function LoginPage({
             // so fire success here rather than relying on the post-redirect return.
             // The session atom may not be hydrated yet, so identify by the user id
             // resolved from a fresh getSession() rather than the stale React state.
-            readAndClearPendingOAuth();
             writeLastLoginMethod(provider);
-            const refreshedSession = await authClient.getSession().catch(() => null);
-            const nativeUser =
-              refreshedSession && typeof refreshedSession === 'object'
-                ? (refreshedSession as { data?: { user?: unknown } }).data?.user
-                : undefined;
-            const nativeUserId =
-              nativeUser && typeof (nativeUser as { id?: unknown }).id === 'string'
-                ? (nativeUser as { id: string }).id
-                : undefined;
-            identifyPostHogUser(postHog, nativeUserId);
-            capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
-              provider,
-              login_surface: loginSurface,
-              launch_mode: detectAppLaunchMode(isElectronRenderer),
-              device_class: detectAppDeviceClass(),
-              is_new_user: inferIsNewUser(nativeUser),
-            });
+            if (postHog) {
+              readAndClearPendingOAuth();
+              const refreshedSession = await authClient.getSession().catch(() => null);
+              const nativeUser =
+                refreshedSession && typeof refreshedSession === 'object'
+                  ? (refreshedSession as { data?: { user?: unknown } }).data?.user
+                  : undefined;
+              const nativeUserId =
+                nativeUser && typeof (nativeUser as { id?: unknown }).id === 'string'
+                  ? (nativeUser as { id: string }).id
+                  : undefined;
+              identifyPostHogUser(postHog, nativeUserId);
+              capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+                provider,
+                login_surface: loginSurface,
+                launch_mode: detectAppLaunchMode(isElectronRenderer),
+                device_class: detectAppDeviceClass(),
+                is_new_user: inferIsNewUser(nativeUser),
+              });
+            }
             setLoginHintCookie(true);
             replaceLocation(getRedirectTarget());
             keepNativeSignInFence = true;
@@ -1256,8 +1233,10 @@ export function LoginPage({
           query: electronOAuthQuery,
         },
       });
-      const authorizationCode =
-        result?.data?.electron_authorization_code ?? readElectronAuthorizationCode();
+      const responseAuthorizationCode = result?.data?.electron_authorization_code ?? null;
+      const cookieAuthorizationValue = responseAuthorizationCode
+        ? null
+        : readElectronAuthorizationCode();
       clearElectronAuthorizationCode();
       if (!isCurrentAccount()) {
         logElectronOAuthDebug('login page discarded transferUser result after account switch');
@@ -1268,23 +1247,30 @@ export function LoginPage({
         });
         return;
       }
-      if (!authorizationCode) {
+      const authorizationPayload = responseAuthorizationCode ?? cookieAuthorizationValue;
+      if (!authorizationPayload) {
         throw new Error('Missing Electron authorization code');
       }
 
       logElectronOAuthDebug('login page received electron authorization code from transferUser', {
-        authorizationCodeLength: authorizationCode.length,
+        authorizationCodeLength: authorizationPayload.length,
       });
       capturePostHogEvent(postHog, 'auth/electron_session_transfer_succeeded', {
         login_surface: loginSurface,
         launch_mode: detectAppLaunchMode(isElectronRenderer),
       });
       setElectronHandoffUrl(
-        buildElectronRedirectUrl(
-          authorizationCode,
-          electronOAuthQuery.state,
-          electronOAuthQuery.desktop_channel
-        )
+        responseAuthorizationCode
+          ? buildElectronRedirectUrl(
+              responseAuthorizationCode,
+              electronOAuthQuery.state,
+              electronOAuthQuery.desktop_channel
+            )
+          : buildElectronRedirectUrlFromCookie(
+              cookieAuthorizationValue!,
+              electronOAuthQuery.state,
+              electronOAuthQuery.desktop_channel
+            )
       );
     } catch (err) {
       if (!isCurrentAccount()) {
@@ -1369,6 +1355,29 @@ export function LoginPage({
       setIsSwitchingElectronAccount(false);
     }
   }, [authClient, isElectronRenderer, loginSurface, postHog, t]);
+
+  // The third way out of the handoff: keep the session in this browser instead
+  // of transferring it to the desktop app. The bail-out is the same as an
+  // account switch — a transfer already in flight must not mint a handoff link
+  // (or its automatic `lody://` open) after the user chose the web — then the
+  // page's ordinary authenticated redirect carries the existing session into
+  // the app: the validated `redirect` target, or the app root.
+  const handleUseInWebBrowser = useCallback(async () => {
+    electronAccountGenerationRef.current += 1;
+    autoOpenedElectronHandoffRef.current = null;
+    setElectronHandoffUrl(null);
+    setIsPreparingElectronHandoff(false);
+    setError('');
+    clearElectronAuthorizationCode();
+    capturePostHogEvent(postHog, 'auth/electron_handoff_use_web', {
+      login_surface: loginSurface,
+      launch_mode: detectAppLaunchMode(isElectronRenderer),
+      device_class: detectAppDeviceClass(),
+    });
+    if (await prepareAuthenticatedRedirect()) {
+      replaceLocation(getRedirectTarget());
+    }
+  }, [isElectronRenderer, loginSurface, postHog, prepareAuthenticatedRedirect, replaceLocation]);
 
   const handleLegalLinkClick = useCallback(
     async (event: React.MouseEvent<HTMLAnchorElement>, url: string) => {
@@ -1459,7 +1468,7 @@ export function LoginPage({
         >
           <span {...stylex.props(styles.methodContent)}>
             <ProviderIcon>
-              <Mail strokeWidth={1.75} />
+              <Mail {...stylex.props(styles.providerGlyph)} strokeWidth={1.75} />
             </ProviderIcon>
             <span {...stylex.props(styles.methodLabel)}>{emailEntryLabel}</span>
             {lastLoginMethod === 'email' ? lastUsedBadge : null}
@@ -1470,30 +1479,34 @@ export function LoginPage({
   );
 
   const renderVerificationSentPanel = () => (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-col items-center gap-3 pt-1 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
-          <Mail className="size-6 text-foreground" strokeWidth={1.75} aria-hidden="true" />
+    <div {...stylex.props(styles.verificationPanel)}>
+      <div {...stylex.props(styles.verificationHead)}>
+        <div {...stylex.props(styles.verificationMark)}>
+          <Mail
+            {...stylex.props(styles.verificationMarkIcon)}
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
         </div>
-        <p className="text-sm leading-relaxed text-muted-foreground">
+        <p {...stylex.props(styles.verificationBody)}>
           <Trans
             i18nKey="login.verificationSentBody"
             values={{ email: email.trim() }}
             components={{
               br: <br />,
-              strong: <span className="font-medium text-foreground" />,
+              strong: <span {...stylex.props(styles.verificationStrong)} />,
             }}
           />
         </p>
       </div>
-      <div className="flex flex-col items-center gap-3 pt-1">
-        <p className="text-xs text-muted-foreground">
+      <div {...stylex.props(styles.verificationActions)}>
+        <p {...stylex.props(styles.verificationPrompt)}>
           {t('login.newEmailAccountPrompt', 'Creating a new email account?')}{' '}
           <button
             type="button"
             onClick={() => void handleResendVerification()}
             disabled={isButtonsDisabled}
-            className="font-medium text-foreground underline-offset-4 transition-colors hover:underline disabled:opacity-50"
+            {...stylex.props(styles.linkButton)}
           >
             {isResendingVerification
               ? t('login.resendingVerification', 'Sending...')
@@ -1504,16 +1517,16 @@ export function LoginPage({
           type="button"
           onClick={handleForgotPassword}
           disabled={isButtonsDisabled}
-          className="text-xs font-medium text-foreground underline-offset-4 transition-colors hover:underline disabled:opacity-50"
+          {...stylex.props(styles.linkButton, styles.linkButtonSmall)}
         >
           {t('login.setPasswordForExistingAccount', 'Set or reset password')}
         </button>
-        <span className="h-px w-8 bg-border/70" aria-hidden="true" />
+        <span {...stylex.props(styles.divider)} aria-hidden="true" />
         <button
           type="button"
           onClick={handleExitEmailView}
           disabled={isButtonsDisabled}
-          className="text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+          {...stylex.props(styles.quietLinkButton)}
         >
           {t('login.backToSignIn', 'Back to sign-in options')}
         </button>
@@ -1533,7 +1546,7 @@ export function LoginPage({
 
     return (
       <form
-        className="flex flex-col gap-4"
+        {...stylex.props(styles.emailForm)}
         onSubmit={(event) => {
           void handleEmailSubmit(event);
         }}
@@ -1544,7 +1557,10 @@ export function LoginPage({
         <div {...stylex.props(styles.fields)}>
           <LoginExpandingRow open={isSignUp} reducedMotion={!!prefersReducedMotion}>
             <div {...stylex.props(styles.nameField)}>
-              <UiField.Label htmlFor="email-auth-name" className="text-xs font-medium">
+              <UiField.Label
+                htmlFor="email-auth-name"
+                className={stylex.props(styles.authFieldLabel).className}
+              >
                 {t('login.nameLabel', 'Name')}
               </UiField.Label>
               <Input
@@ -1558,13 +1574,16 @@ export function LoginPage({
                   setError('');
                 }}
                 placeholder={t('login.namePlaceholder', 'Jane Doe')}
-                className="h-10"
+                controlHeight="calc(var(--spacing) * 10)"
               />
             </div>
           </LoginExpandingRow>
 
           <div {...stylex.props(styles.emailField)}>
-            <UiField.Label htmlFor="email-auth-email" className="text-xs font-medium">
+            <UiField.Label
+              htmlFor="email-auth-email"
+              className={stylex.props(styles.authFieldLabel).className}
+            >
               {t('login.emailLabel', 'Email address')}
             </UiField.Label>
             <Input
@@ -1581,14 +1600,17 @@ export function LoginPage({
                 setEmailAuthStatus('idle');
               }}
               placeholder={t('login.emailPlaceholder', 'you@example.com')}
-              className="h-10"
+              controlHeight="calc(var(--spacing) * 10)"
             />
           </div>
 
           <div {...stylex.props(styles.passwordField)}>
-            <div className="grid gap-1.5">
-              <div className="flex items-center justify-between">
-                <UiField.Label htmlFor="email-auth-password" className="text-xs font-medium">
+            <div {...stylex.props(styles.passwordGrid)}>
+              <div {...stylex.props(styles.passwordHead)}>
+                <UiField.Label
+                  htmlFor="email-auth-password"
+                  className={stylex.props(styles.authFieldLabel).className}
+                >
                   {t('login.passwordLabel', 'Password')}
                 </UiField.Label>
               </div>
@@ -1607,7 +1629,7 @@ export function LoginPage({
                     ? t('login.passwordSignUpPlaceholder', 'Letters and numbers, 8+ characters')
                     : t('login.passwordPlaceholder', 'At least 8 characters')
                 }
-                className="h-10"
+                controlHeight="calc(var(--spacing) * 10)"
                 labels={{
                   show: t('login.showPassword', 'Show password'),
                   hide: t('login.hidePassword', 'Hide password'),
@@ -1615,12 +1637,12 @@ export function LoginPage({
               />
             </div>
             <LoginExpandingRow open={!isSignUp} reducedMotion={!!prefersReducedMotion}>
-              <div className="flex justify-end pt-1.5">
+              <div {...stylex.props(styles.forgotRow)}>
                 <button
                   type="button"
                   onClick={handleForgotPassword}
                   disabled={isButtonsDisabled || isSignUp}
-                  className="text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                  {...stylex.props(styles.quietLinkButton)}
                 >
                   {t('login.forgotPassword', 'Forgot password?')}
                 </button>
@@ -1631,29 +1653,34 @@ export function LoginPage({
           <Button
             type="submit"
             aria-label={submitLabel}
-            className="mt-1 h-10 w-full"
+            height="calc(var(--spacing) * 10)"
+            width="100%"
+            className={stylex.props(styles.emailSubmitSpacing).className}
             disabled={isButtonsDisabled}
           >
             {isEmailSubmitting ? (
               <>
-                <Spinner className="mr-2 h-4 w-4" />
+                <Spinner
+                  diameter="calc(var(--spacing) * 4)"
+                  className={stylex.props(styles.pendingSpinnerSpacing).className}
+                />
                 {submitLabel}
               </>
             ) : (
-              <span aria-hidden="true" className="flex items-center justify-center gap-2">
+              <span aria-hidden="true" {...stylex.props(styles.submitContent)}>
                 {submitLabel}
-                <ArrowRight className="size-4 opacity-80" strokeWidth={1.75} />
+                <ArrowRight {...stylex.props(styles.submitArrow)} strokeWidth={1.75} />
               </span>
             )}
           </Button>
 
           {emailAuthStatus === 'unverified' && !isElectronRendererLogin ? (
-            <div className="flex justify-center">
+            <div {...stylex.props(styles.resendRow)}>
               <button
                 type="button"
                 onClick={() => void handleResendVerification()}
                 disabled={isButtonsDisabled}
-                className="text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                {...stylex.props(styles.quietLinkButton)}
               >
                 {isResendingVerification
                   ? t('login.resendingVerification', 'Sending...')
@@ -1664,7 +1691,7 @@ export function LoginPage({
         </div>
 
         {!isElectronRendererLogin ? (
-          <div className="text-center text-xs text-muted-foreground">
+          <div {...stylex.props(styles.emailFooter)}>
             {isSignUp ? (
               <>
                 {t('login.haveAccountPrompt', 'Already have an account?')}{' '}
@@ -1672,7 +1699,7 @@ export function LoginPage({
                   type="button"
                   onClick={handleToggleEmailAuthMode}
                   disabled={isButtonsDisabled}
-                  className="font-medium text-foreground underline-offset-4 transition-colors hover:underline disabled:opacity-50"
+                  {...stylex.props(styles.linkButton)}
                 >
                   {t('login.emailSignInTab', 'Sign in')}
                 </button>
@@ -1684,7 +1711,7 @@ export function LoginPage({
                   type="button"
                   onClick={handleToggleEmailAuthMode}
                   disabled={isButtonsDisabled}
-                  className="font-medium text-foreground underline-offset-4 transition-colors hover:underline disabled:opacity-50"
+                  {...stylex.props(styles.linkButton)}
                 >
                   {t('login.emailSignUpTab', 'Create account')}
                 </button>
@@ -1702,14 +1729,15 @@ export function LoginPage({
       : renderEmailFormPanel();
 
   const renderElectronRendererPanel = () => (
-    <div className="flex flex-col gap-3">
+    <div {...stylex.props(styles.electronPanel)}>
       <Button
         onClick={() => void handleElectronBrowserLogin()}
-        className="h-10 w-full"
+        height="calc(var(--spacing) * 10)"
+        width="100%"
         disabled={isButtonsDisabled}
       >
         <SocialLoginButtonContent
-          icon={<ExternalLink />}
+          icon={<MajesticonsExternalLinkLine width={18} height={18} aria-hidden="true" />}
           label={
             isOpeningElectronBrowser
               ? t('login.openingBrowser', 'Opening browser...')
@@ -1718,7 +1746,7 @@ export function LoginPage({
           width={null}
         />
       </Button>
-      <p className="text-center text-xs leading-5 text-muted-foreground">
+      <p {...stylex.props(styles.electronHint)}>
         {electronLoginPhase === 'waiting'
           ? t('login.desktopWaiting')
           : t(
@@ -1731,13 +1759,14 @@ export function LoginPage({
           type="button"
           variant="secondary"
           onClick={handleEnterEmailView}
-          className="h-10 w-full"
+          width="100%"
+          height="calc(var(--spacing) * 10)"
           disabled={isButtonsDisabled}
         >
           <SocialLoginButtonContent
             icon={
               <ProviderIcon>
-                <Mail strokeWidth={1.75} />
+                <Mail {...stylex.props(styles.providerGlyph)} strokeWidth={1.75} />
               </ProviderIcon>
             }
             label={emailEntryLabel}
@@ -1749,16 +1778,13 @@ export function LoginPage({
   );
 
   const renderElectronBrowserHandoffPanel = () => (
-    <div className="flex flex-col gap-3">
+    <div {...stylex.props(styles.handoffPanel)}>
       {electronHandoffAccountLabel ? (
-        <div className="rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-center">
-          <div className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground/80">
+        <div {...stylex.props(styles.handoffCard)}>
+          <div {...stylex.props(styles.handoffCardLabel)}>
             {t('login.desktopHandoff.signedInAs', 'This browser is signed in as')}
           </div>
-          <div
-            className="truncate text-sm font-medium text-foreground"
-            title={electronHandoffAccountLabel}
-          >
+          <div {...stylex.props(styles.handoffAccount)} title={electronHandoffAccountLabel}>
             {electronHandoffAccountLabel}
           </div>
         </div>
@@ -1766,13 +1792,15 @@ export function LoginPage({
 
       {electronHandoffUrl ? (
         <Button
+          nativeButton={false}
           render={<a href={electronHandoffUrl} data-electron-handoff-link />}
-          className="h-10 w-full"
+          height="calc(var(--spacing) * 10)"
+          width="100%"
         >
           {/* A real link: the automatic navigation may be refused, and this is
               then the user's way to open the desktop app. */}
           <SocialLoginButtonContent
-            icon={<ExternalLink />}
+            icon={<MajesticonsExternalLinkLine width={18} height={18} aria-hidden="true" />}
             label={t('login.desktopHandoff.openApp', 'Open Lody Desktop')}
             width={null}
           />
@@ -1781,12 +1809,16 @@ export function LoginPage({
         <Button
           type="button"
           onClick={() => void handleElectronSessionTransfer()}
-          className="h-10 w-full"
+          height="calc(var(--spacing) * 10)"
+          width="100%"
           disabled={isButtonsDisabled || hasFailedElectronAccountSwitch}
         >
           {isPreparingElectronHandoff ? (
             <>
-              <Spinner className="mr-2 h-4 w-4" />
+              <Spinner
+                diameter="calc(var(--spacing) * 4)"
+                className={stylex.props(styles.pendingSpinnerSpacing).className}
+              />
               {t('login.desktopHandoff.preparing', 'Preparing desktop sign-in...')}
             </>
           ) : (
@@ -1799,6 +1831,20 @@ export function LoginPage({
         </Button>
       )}
 
+      {/* Not gated on `isButtonsDisabled` either: during an in-flight transfer
+          this is the exit that cancels it. Disabled only while signing out,
+          when the session this path relies on is being torn down. */}
+      <Button
+        type="button"
+        variant="secondary"
+        onClick={() => void handleUseInWebBrowser()}
+        width="100%"
+        size="large"
+        disabled={isSwitchingElectronAccount}
+      >
+        {t('login.desktopHandoff.useWeb', 'Continue in browser')}
+      </Button>
+
       {/* Deliberately not gated on `isButtonsDisabled`: a transfer in flight for
           the wrong account is exactly when the user needs this way out, and its
           late result is discarded by the account generation. */}
@@ -1806,7 +1852,8 @@ export function LoginPage({
         type="button"
         variant="secondary"
         onClick={() => void handleSwitchElectronAccount()}
-        className="h-10 w-full"
+        height="calc(var(--spacing) * 10)"
+        width="100%"
         disabled={isSwitchingElectronAccount}
       >
         {isSwitchingElectronAccount
@@ -1888,6 +1935,7 @@ export function LoginPage({
       </section>
 
       <motion.main
+        ref={panelRef}
         initial={entranceInitial}
         animate="shown"
         variants={ENTRANCE_STAGGER}
@@ -1925,16 +1973,10 @@ export function LoginPage({
             </div>
 
             {effectiveError ? (
-              <p
-                id="login-form-error"
-                role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
-              >
+              <p id="login-form-error" role="alert" {...stylex.props(styles.errorCard)}>
                 {effectiveError}
                 {effectiveErrorDetail ? (
-                  <span className="mt-1 block select-text break-all text-[11px] opacity-80">
-                    {effectiveErrorDetail}
-                  </span>
+                  <span {...stylex.props(styles.errorDetail)}>{effectiveErrorDetail}</span>
                 ) : null}
               </p>
             ) : null}
@@ -1992,9 +2034,29 @@ const NARROW = '@media (max-width: 860px)';
 // A phone on its side, or a very short window: no room for a visual above the form.
 const NARROW_SHORT = '@media (max-width: 860px) and (max-height: 600px)';
 const SAFE_TOP = 'max(12px, env(safe-area-inset-top))';
-const SAFE_BOTTOM = 'max(12px, env(safe-area-inset-bottom))';
+// The iOS shell overlays the keyboard (`resize: "none"`, viewport
+// `overlaps-content`), so `100dvh` never shrinks; reserving the keyboard height
+// shrinks the panel row instead. The keyboard already covers the home
+// indicator, so the two are not added.
+const SAFE_BOTTOM = 'max(12px, env(safe-area-inset-bottom), var(--native-keyboard-height, 0px))';
 
 const styles = stylex.create({
+  authFieldLabel: {
+    [field.labelSize]: 'var(--text-xs)',
+    [field.labelLeading]: 'var(--text-xs--line-height)',
+    [field.labelWeight]: 'var(--font-weight-medium)',
+  },
+  providerIcon: {
+    display: 'flex',
+    height: '18px',
+    width: '18px',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  providerGlyph: { width: '18px', height: '18px' },
+  pendingSpinnerSpacing: { marginRight: 'calc(var(--spacing) * 2)' },
+  emailSubmitSpacing: { marginTop: 'calc(var(--spacing) * 1)' },
   // The window holds two things: an inset visual surface and the sign-in
   // column. On a narrow window they stack, the visual on top.
   page: {
@@ -2033,7 +2095,7 @@ const styles = stylex.create({
       [NARROW]: 'height, opacity',
       [REDUCED_MOTION]: 'none',
     },
-    transitionDuration: '320ms',
+    transitionDuration: sharedMotion.slow,
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   // Only a stacked layout folds; side by side there is room for both.
@@ -2141,6 +2203,8 @@ const styles = stylex.create({
   methodLabel: {
     flexGrow: 1,
     minWidth: 0,
+    // Ellipsis clips vertically too; the button's 1em line box cuts off descenders.
+    lineHeight: text.subheadlineLeading,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     textAlign: 'start',
@@ -2159,5 +2223,199 @@ const styles = stylex.create({
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     textDecoration: 'underline',
     textUnderlineOffset: '3px',
+  },
+
+  /**
+   * The parts of the sign-in column that were Tailwind. They read the theme's
+   * own variables, so a migrated element keeps exactly the ink it had.
+   */
+  socialButtonContent: {
+    marginInline: 'auto',
+    display: 'grid',
+    gridTemplateColumns: '18px minmax(0, 1fr)',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    whiteSpace: 'nowrap',
+  },
+  verificationPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[5],
+  },
+  verificationHead: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: themeSpace[3],
+    paddingTop: themeSpace[1],
+    textAlign: 'center',
+  },
+  verificationMark: {
+    display: 'flex',
+    height: themeSpace[12],
+    width: themeSpace[12],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.muted,
+  },
+  verificationMarkIcon: {
+    width: themeSpace[6],
+    height: themeSpace[6],
+    color: themeColors.foreground,
+  },
+  verificationBody: {
+    fontSize: themeFontSize.sm,
+    lineHeight: 1.625,
+    color: themeColors.mutedForeground,
+  },
+  verificationStrong: {
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  verificationActions: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: themeSpace[3],
+    paddingTop: themeSpace[1],
+  },
+  verificationPrompt: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  /** A link in a sentence: the ink of the sentence, underlined under the pointer. */
+  linkButton: {
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+    textUnderlineOffset: '4px',
+    textDecorationLine: { default: 'none', ':hover': 'underline' },
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
+  },
+  linkButtonSmall: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+  },
+  /** A quiet link: the secondary ink, the primary ink under the pointer. */
+  quietLinkButton: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
+  },
+  divider: {
+    height: '1px',
+    width: themeSpace[8],
+    backgroundColor: 'hsl(var(--border) / 0.7)',
+  },
+  emailForm: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[4],
+  },
+  passwordGrid: {
+    display: 'grid',
+    gap: themeSpace[1.5],
+  },
+  passwordHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  forgotRow: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    paddingTop: themeSpace[1.5],
+  },
+  submitContent: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: themeSpace[2],
+  },
+  submitArrow: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    opacity: 0.8,
+  },
+  resendRow: {
+    display: 'flex',
+    justifyContent: 'center',
+  },
+  emailFooter: {
+    textAlign: 'center',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  electronPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+  },
+  electronHint: {
+    textAlign: 'center',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeSpace[5],
+    color: themeColors.mutedForeground,
+  },
+  handoffPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+  },
+  handoffCard: {
+    borderRadius: themeRadius.lg,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border) / 0.6)',
+    backgroundColor: 'hsl(var(--muted) / 0.4)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    textAlign: 'center',
+  },
+  handoffCardLabel: {
+    fontSize: '11px',
+    textTransform: 'uppercase',
+    letterSpacing: '0.12em',
+    color: 'hsl(var(--muted-foreground) / 0.8)',
+  },
+  handoffAccount: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  errorCard: {
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--destructive) / 0.3)',
+    backgroundColor: 'hsl(var(--destructive) / 0.05)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.destructive,
+  },
+  errorDetail: {
+    display: 'block',
+    marginTop: themeSpace[1],
+    userSelect: 'text',
+    wordBreak: 'break-all',
+    fontSize: '11px',
+    opacity: 0.8,
   },
 });

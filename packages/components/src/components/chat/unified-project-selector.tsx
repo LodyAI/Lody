@@ -1,7 +1,17 @@
+import { compareUnifiedProjectOptions } from './chat-landing-derived';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
-import type { LocalProjectId, MachineId } from '@lody/shared';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  remoteRepoKey,
+  type GitHostRepositorySummary,
+  type GitLabRepoRef,
+  type LocalProjectId,
+  type MachineId,
+} from '@lody/shared';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   ArrowUpRight,
+  Folders,
   ChevronDown,
   CircleSlash2,
   FolderOpen,
@@ -12,11 +22,16 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
+import { popup } from '@lody/ui/popup/popup.tokens.stylex';
+import { space } from '@lody/ui/tokens/scales.stylex';
 import { toast } from '@/lib/toast';
 
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
+import { composerSurface } from '@/components/shared/composer-surface';
 import { getSessionSharingDescription, ProjectShareDialog } from '@/components/session-sharing';
 import { getGitHubOwnerAvatarUrl } from '@/lib/github-avatar';
 import {
@@ -26,28 +41,306 @@ import {
 } from '@/lib/session-sharing';
 import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
 import type { VisibleLocalProjectIndex } from '@/lib/visible-local-project-index';
-import { cn } from '@/lib/utils';
-import { withClassName } from '@/lib/stylex';
 import { contextPill } from './context-pill-class';
 import { Menu, MenuSearchInput } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
+import { Button } from '@lody/ui/button';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 
-function GitHubOwnerAvatarIcon({ repoFullName }: { repoFullName: string }) {
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  ownerFrame: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: space[4],
+    height: space[4],
+    flexShrink: 0,
+  },
+  ownerAvatarOverlay: { position: 'absolute', inset: 0 },
+  ownerAvatarPending: { opacity: 0 },
+  editAction: {
+    opacity: {
+      default: 0,
+      ':focus-visible': 1,
+      ':where([data-project-option][data-highlighted] *)': 1,
+      '@media (hover: hover)': { default: null, ':where([data-project-option]:hover *)': 1 },
+    },
+  },
+  content: { width: 'min(20rem, calc(100vw - 2rem))' },
+  search: {
+    marginBottom: 'calc(var(--spacing) * 1)',
+    height: 'calc(var(--spacing) * 8)',
+    borderRadius: 'var(--radius-md)',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 50%, transparent)',
+    backgroundColor: 'hsl(var(--input-field) / 1)',
+    paddingBlock: 'calc(var(--spacing) * 0)',
+  },
+  option: { gap: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' },
+  optionStart: { alignItems: 'flex-start' },
+  optionCenter: { alignItems: 'center' },
+  triggerGlyphMuted: { color: colors.tertiaryLabel },
+  triggerGlyphOpaque: { color: 'currentColor', opacity: 1 },
+  projectPathTooltip: { [tooltip.maxWidth]: '22rem', wordBreak: 'break-all' },
+  tooltipPadding: {
+    [tooltip.maxWidth]: 'calc(var(--spacing) * 72)',
+    [tooltip.paddingX]: 'calc(var(--spacing) * 2.5)',
+    [tooltip.paddingY]: 'calc(var(--spacing) * 2)',
+  },
+  groupGlyph: {
+    width: 'calc(var(--spacing) * 4)',
+    height: 'calc(var(--spacing) * 4)',
+    color: popup.hint,
+  },
+  groupOwnerGlyph: { flexShrink: 0 },
+  /* The owner mark beside a project name. */
+  ownerGlyph: { width: themeSpace[4], height: themeSpace[4], flexShrink: 0, color: popup.hint },
+  ownerAvatar: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    flexShrink: 0,
+    borderRadius: themeRadius.sm,
+    objectFit: 'cover',
+  },
+  folderGlyph: { width: themeSpace[4], height: themeSpace[4], color: popup.hint },
+  lockGlyph: { width: themeSpace[3], height: themeSpace[3] },
+
+  /* The access badge: "Private", and the action that shares the project. */
+  accessStatus: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    color: 'hsl(var(--foreground) / 0.75)',
+  },
+  accessStatusTrigger: {
+    height: themeSpace[6],
+    borderTopRightRadius: themeRadius.md,
+    borderBottomRightRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+    fontSize: '0.8em',
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  accessStatusOption: { fontSize: '0.8em' },
+  accessStatusAction: {
+    cursor: 'pointer',
+    color: { default: 'hsl(var(--foreground) / 0.75)', ':hover': themeColors.foreground },
+  },
+  /**
+   * The focus state: the badge comes forward so its own ring is not clipped.
+   * The focus ring itself is a Tailwind `focus-visible:ring-*`, which paints
+   * nothing (the app zeroes Tailwind's ring shadow on focus), so it is not
+   * restated here.
+   */
+  accessStatusFocus: {
+    position: { default: 'static', ':focus-visible': 'relative' },
+    zIndex: { default: 'auto', ':focus-visible': 20 },
+  },
+  accessTitle: { fontWeight: themeFontWeight.medium },
+  accessDescription: {
+    marginTop: themeSpace[0.5],
+    fontSize: '0.8em',
+    color: themeColors.mutedForeground,
+  },
+
+  /* The selector's own row. */
+  row: { position: 'relative', display: 'flex', minWidth: 0, alignItems: 'center' },
+  rowFull: { width: '100%' },
+  clear: {
+    position: 'absolute',
+    left: themeSpace[2],
+    zIndex: 10,
+    display: 'flex',
+    height: themeSpace[4],
+    width: themeSpace[4],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.full,
+    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
+    backgroundColor: { default: 'transparent', ':hover': themeColors.hover },
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-unified-project-row]):hover')]: 1,
+      },
+      [stylex.when.ancestor(':is([data-unified-project-row]):focus-within')]: 1,
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  clearGlyph: { width: themeSpace[3], height: themeSpace[3] },
+
+  /* The trigger's own face. */
+  triggerPropertyRow: {
+    display: 'flex',
+    height: themeSpace[8],
+    width: '100%',
+    minWidth: 0,
+    maxWidth: 'none',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+    fontSize: '1em',
+    fontWeight: themeFontWeight.normal,
+    color: themeColors.foreground,
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  /** The first property-row face: the pointer's fill, and the same while open. */
+  triggerPropertyRowHover: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+      ':is([data-state="open"])': themeColors.hover,
+    },
+  },
+  /**
+   * The second property-row face: a faint ink wash instead of the pointer's
+   * fill. In a dark scope it uses the existing faint white ink wash.
+   */
+  triggerPropertyRowInk: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': {
+        default: 'hsl(var(--foreground) / 0.05)',
+        [DARK_SCOPE]: {
+          '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
+        },
+      },
+      ':is([data-state="open"])': {
+        default: 'hsl(var(--foreground) / 0.05)',
+        [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
+      },
+    },
+  },
+  triggerChip: {
+    display: 'flex',
+    height: themeSpace[6],
+    minWidth: 0,
+    maxWidth: '18rem',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  /** The chip shares the badge's half, so it loses its right corners. */
+  triggerChipShared: { borderTopRightRadius: 0, borderBottomRightRadius: 0 },
+  triggerEmpty: { color: themeColors.mutedForeground },
+  triggerGlyph: {
+    display: 'flex',
+    height: themeSpace[4],
+    width: themeSpace[4],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  triggerGlyphFade: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-unified-project-row]):hover')]: 0,
+      },
+      [stylex.when.ancestor(':is([data-unified-project-row]):focus-within')]: 0,
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  triggerLabel: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'left',
+  },
+  triggerChevron: { width: themeSpace[3.5], height: themeSpace[3.5], flexShrink: 0, opacity: 0.5 },
+
+  /* The list the trigger opens. */
+  list: { maxHeight: 'min(50vh, 13rem)', overflowY: 'auto' },
+  optionLabel: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  optionLabelSelected: { fontWeight: themeFontWeight.medium },
+  optionIcon: { flexShrink: 0 },
+  optionIconWithDescription: { marginTop: '0.5px' },
+  optionBody: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+  },
+  optionDescription: {
+    overflow: 'hidden',
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    fontSize: '0.8em',
+    lineHeight: '1.375',
+    color: themeColors.mutedForeground,
+  },
+  empty: {
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[5],
+    textAlign: 'center',
+    fontSize: '0.9em',
+    color: themeColors.mutedForeground,
+  },
+});
+
+export function GitHubOwnerAvatarIcon({
+  repoFullName,
+  glyphStyle,
+}: {
+  repoFullName: string;
+  glyphStyle?: stylex.StyleXStyles;
+}) {
   const ownerHandle = (repoFullName.split('/')[0] ?? '').trim();
-  const [failed, setFailed] = useState(false);
+  const [loadedOwner, setLoadedOwner] = useState<string | null>(null);
+  const [failedOwner, setFailedOwner] = useState<string | null>(null);
 
-  if (!ownerHandle || failed) {
-    return <Github className="h-4 w-4 shrink-0 opacity-70" />;
+  if (!ownerHandle || failedOwner === ownerHandle) {
+    return <Github {...stylex.props(styles.ownerGlyph, glyphStyle)} />;
   }
 
   return (
-    <CachedAvatarImg
-      src={getGitHubOwnerAvatarUrl(ownerHandle)}
-      alt=""
-      aria-hidden="true"
-      className="h-4 w-4 shrink-0 rounded-sm object-cover"
-      onError={() => setFailed(true)}
-    />
+    <span {...stylex.props(styles.ownerFrame)}>
+      {loadedOwner !== ownerHandle && <Github {...stylex.props(styles.ownerGlyph, glyphStyle)} />}
+      <CachedAvatarImg
+        key={ownerHandle}
+        src={getGitHubOwnerAvatarUrl(ownerHandle)}
+        alt=""
+        aria-hidden="true"
+        {...stylex.props(
+          styles.ownerAvatar,
+          styles.ownerAvatarOverlay,
+          loadedOwner !== ownerHandle && styles.ownerAvatarPending
+        )}
+        onLoad={() => setLoadedOwner(ownerHandle)}
+        onError={() => setFailedOwner(ownerHandle)}
+      />
+    </span>
   );
 }
 
@@ -59,7 +352,22 @@ export interface LocalProjectSelection {
 export type UnifiedProjectSelection =
   | { kind: 'none' }
   | ({ kind: 'local' } & LocalProjectSelection)
-  | { kind: 'github'; repoFullName: string };
+  | { kind: 'github'; repoFullName: string }
+  | { kind: 'gitlab'; machineId: MachineId; remoteRepo: GitLabRepoRef; defaultBranch?: string }
+  | { kind: 'group'; projectId: string };
+
+/** A Project group offered beside single projects. */
+export type UnifiedProjectGroupOption = {
+  projectId: string;
+  name: string;
+  /** Number of repositories, shown as the option's description. */
+  memberCount: number;
+  lastUsedAt?: number;
+  /** Why this group cannot start a conversation on the selected machine. */
+  disabledReason?: string;
+  /** What the selected machine lacks, e.g. "2 cloned on start". */
+  availability?: string;
+};
 
 type UnifiedProjectOption = {
   value: string;
@@ -69,6 +377,7 @@ type UnifiedProjectOption = {
   selection: Exclude<UnifiedProjectSelection, { kind: 'none' }>;
   lastUsedAt?: number;
   sharing?: SessionSharingState;
+  disabledReason?: string;
 };
 
 export const UNIFIED_PROJECT_OPTION_RENDER_LIMIT = 20;
@@ -83,20 +392,7 @@ export type UnifiedLocalProjectOption = {
   sharing?: SessionSharingState;
 };
 
-export function compareUnifiedProjectOptions(
-  left: Pick<UnifiedProjectOption, 'label' | 'value' | 'lastUsedAt'>,
-  right: Pick<UnifiedProjectOption, 'label' | 'value' | 'lastUsedAt'>
-): number {
-  if (left.lastUsedAt !== undefined && right.lastUsedAt !== undefined) {
-    if (left.lastUsedAt !== right.lastUsedAt) return right.lastUsedAt - left.lastUsedAt;
-  } else if (left.lastUsedAt !== undefined) {
-    return -1;
-  } else if (right.lastUsedAt !== undefined) {
-    return 1;
-  }
-  const labelComparison = left.label.localeCompare(right.label);
-  return labelComparison !== 0 ? labelComparison : left.value.localeCompare(right.value);
-}
+export { compareUnifiedProjectOptions } from './chat-landing-derived';
 
 function selectUnifiedProjectOptionsForRender<
   TOption extends Pick<UnifiedProjectOption, 'label' | 'description' | 'selection'>,
@@ -227,6 +523,13 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   'selectedMachineId' | 'latestMessageAtByLocalProject' | 'projectSharing'
 > {
   localProjects: ReadonlyArray<UnifiedLocalProjectOption>;
+  /** Machine-local GitLab repositories fetched via `machine/git-host-control`. */
+  gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
+  gitlabMachineId?: MachineId | null;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  onAddGitLabProject?: () => void;
+  /** Project groups; omitted by surfaces that cannot start multi-repository work. */
+  projectGroups?: ReadonlyArray<UnifiedProjectGroupOption>;
   onShareLocalProjectWithTeam?: (selection: LocalProjectSelection) => Promise<void>;
   getShareErrorMessage?: (error: unknown, fallback: string) => string;
   /**
@@ -244,11 +547,16 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   /** Extra classes for the portaled menu (e.g. Tasks cooler menu surface). */
   contentClassName?: string;
   contentStyle?: React.CSSProperties;
+  folderIconXstyle?: stylex.StyleXStyles;
   /**
    * Maximum rendered options. The default view reserves a slot for every
    * available source, while search still evaluates the complete option list.
    */
   renderLimit?: number;
+  /** Opens the project creator; omitted by surfaces that cannot start multi-repository work. */
+  onCreateProject?: () => void;
+  /** Opens a project group in the editor; the group rows offer it on hover. */
+  onEditProjectGroup?: (projectId: string) => void;
 }
 
 function ProjectAccessStatus({
@@ -270,21 +578,24 @@ function ProjectAccessStatus({
   const title = t('sessions.sharing.privateToYou', 'Private to you');
   const description = getSessionSharingDescription(t, state);
   const isAction = variant === 'trigger' && Boolean(onShare);
-  const sharedClassName = cn(
-    'inline-flex shrink-0 select-none items-center gap-1 text-muted-foreground',
-    variant === 'trigger' && ['h-6 rounded-r-md px-2 text-[0.8em] font-medium transition-colors'],
-    variant === 'option' && 'text-[0.8em] font-medium',
-    'text-foreground/75',
-    isAction && 'cursor-pointer hover:text-foreground',
-    variant === 'trigger' &&
-      'outline-hidden focus-visible:relative focus-visible:z-20 focus-visible:ring-2 focus-visible:ring-ring/50'
-  );
+  // The badge's own face. The focus ring is a Tailwind `focus-visible:ring-*`,
+  // which paints nothing, so it is not restated; the focus state that raises
+  // the badge is.
+  const accessTrigger = variant === 'trigger' && styles.accessStatusTrigger;
+  const accessOption = variant === 'option' && styles.accessStatusOption;
+  const accessFocus = variant === 'trigger' && styles.accessStatusFocus;
+  const accessAction = isAction && styles.accessStatusAction;
   const content = isAction ? (
     <button
       type="button"
-      {...withClassName(
-        stylex.props(contextPill.surface, contextPill.interactive),
-        sharedClassName
+      {...stylex.props(
+        contextPill.surface,
+        contextPill.interactive,
+        styles.accessStatus,
+        accessTrigger,
+        accessOption,
+        accessAction,
+        accessFocus
       )}
       aria-label={`${title}: ${description}. ${t(
         'workspace.projects.shareProjectAction',
@@ -292,18 +603,22 @@ function ProjectAccessStatus({
       )}`}
       onClick={onShare}
     >
-      <LockKeyhole className="h-3 w-3" aria-hidden="true" />
+      <LockKeyhole {...stylex.props(styles.lockGlyph)} aria-hidden="true" />
       <span>{label}</span>
     </button>
   ) : (
     <span
       tabIndex={variant === 'trigger' ? 0 : undefined}
-      {...withClassName(
-        stylex.props(variant === 'trigger' && contextPill.surface),
-        sharedClassName
+      {...stylex.props(
+        variant === 'trigger' && contextPill.surface,
+        styles.accessStatus,
+        accessTrigger,
+        accessOption,
+        accessAction,
+        accessFocus
       )}
     >
-      <LockKeyhole className="h-3 w-3" aria-hidden="true" />
+      <LockKeyhole {...stylex.props(styles.lockGlyph)} aria-hidden="true" />
       <span>{label}</span>
     </span>
   );
@@ -313,25 +628,79 @@ function ProjectAccessStatus({
       <Tooltip.Trigger delay={300} render={content} />
       <Tooltip.Content
         side={variant === 'trigger' ? 'top' : 'right'}
-        className="max-w-72 px-2.5 py-2"
+        className={stylex.props(styles.tooltipPadding).className}
       >
-        <div className="font-medium">{title}</div>
-        <div className="mt-0.5 text-[0.8em] text-muted-foreground">{description}</div>
+        <div {...stylex.props(styles.accessTitle)}>{title}</div>
+        <div {...stylex.props(styles.accessDescription)}>{description}</div>
       </Tooltip.Content>
     </Tooltip.Root>
   );
 }
 
-function getSelectionValue(selection: UnifiedProjectSelection): string | null {
+export function getUnifiedProjectSelectionValue(selection: UnifiedProjectSelection): string | null {
   switch (selection.kind) {
     case 'local':
       return `local:${selection.machineId}:${selection.localProjectId}`;
     case 'github':
       return `github:${selection.repoFullName}`;
+    case 'gitlab':
+      return `gitlab:${selection.machineId}:${remoteRepoKey(selection.remoteRepo)}`;
+    case 'group':
+      return `group:${selection.projectId}`;
     case 'none':
       return null;
   }
   return null;
+}
+
+export interface UnifiedGitLabProjectOptionBase {
+  value: string;
+  label: string;
+  description?: string;
+  searchText: string;
+  lastUsedAt?: number;
+  selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }>;
+}
+
+export function buildUnifiedGitLabProjectOptions(input: {
+  machineId?: MachineId | null;
+  repositories?: ReadonlyArray<GitHostRepositorySummary>;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  query?: string;
+}): UnifiedGitLabProjectOptionBase[] {
+  if (!input.machineId || !input.repositories?.length) return [];
+  const term = input.query?.trim().toLocaleLowerCase() ?? '';
+  const options: UnifiedGitLabProjectOptionBase[] = [];
+  for (const repo of input.repositories) {
+    const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
+    if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
+    const selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }> = {
+      kind: 'gitlab',
+      machineId: input.machineId,
+      remoteRepo: repo.remoteRepo,
+      defaultBranch: repo.defaultBranch ?? undefined,
+    };
+    const repoKey = remoteRepoKey(repo.remoteRepo);
+    const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
+    const activityRecency = repo.lastActivityAt
+      ? Date.parse(repo.lastActivityAt) || undefined
+      : undefined;
+    options.push({
+      value: getUnifiedProjectSelectionValue(selection)!,
+      label: repo.remoteRepo.repoPath,
+      description:
+        repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
+          ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
+          : undefined,
+      searchText,
+      lastUsedAt:
+        sessionRecency !== undefined && activityRecency !== undefined
+          ? Math.max(sessionRecency, activityRecency)
+          : (sessionRecency ?? activityRecency),
+      selection,
+    });
+  }
+  return options;
 }
 
 export function UnifiedProjectSelector({
@@ -379,6 +748,11 @@ export function UnifiedProjectSelectorView({
   value,
   onChange,
   localProjects,
+  gitlabRepositories,
+  gitlabMachineId,
+  latestMessageAtByGitLabRepo,
+  onAddGitLabProject,
+  projectGroups,
   repositories,
   className,
   latestMessageAtByRepo,
@@ -390,7 +764,10 @@ export function UnifiedProjectSelectorView({
   triggerVariant = 'chip',
   contentClassName,
   contentStyle,
+  folderIconXstyle,
   renderLimit,
+  onCreateProject,
+  onEditProjectGroup,
 }: UnifiedProjectSelectorViewProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -401,12 +778,34 @@ export function UnifiedProjectSelectorView({
 
   const options = useMemo<UnifiedProjectOption[]>(() => {
     const combined: UnifiedProjectOption[] = [];
+    for (const group of projectGroups ?? []) {
+      combined.push({
+        value: `group:${group.projectId}`,
+        label: group.name,
+        description:
+          group.disabledReason ??
+          [
+            t('chat.projectPicker.groupMembers', '{{count}} repositories', {
+              count: group.memberCount,
+            }),
+            group.availability,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        icon: (
+          <Folders {...stylex.props(styles.groupGlyph, styles.groupOwnerGlyph, folderIconXstyle)} />
+        ),
+        selection: { kind: 'group', projectId: group.projectId },
+        lastUsedAt: group.lastUsedAt,
+        disabledReason: group.disabledReason,
+      });
+    }
     for (const project of localProjects) {
       combined.push({
         value: `local:${project.machineId}:${project.localProjectId}`,
         label: project.name,
         description: project.rootPath,
-        icon: <FolderOpen className="h-4 w-4 shrink-0 opacity-70" />,
+        icon: <FolderOpen {...stylex.props(styles.ownerGlyph)} />,
         selection: {
           kind: 'local',
           machineId: project.machineId,
@@ -426,13 +825,41 @@ export function UnifiedProjectSelectorView({
         lastUsedAt: latestMessageAtByRepo?.get(repository.fullName),
       });
     }
+    for (const option of buildUnifiedGitLabProjectOptions({
+      machineId: gitlabMachineId,
+      repositories: gitlabRepositories,
+      latestMessageAtByGitLabRepo,
+    })) {
+      combined.push({
+        ...option,
+        icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
+      });
+    }
     return combined.sort(compareUnifiedProjectOptions);
-  }, [latestMessageAtByRepo, localProjects, repositories]);
+  }, [
+    folderIconXstyle,
+    gitlabMachineId,
+    gitlabRepositories,
+    latestMessageAtByGitLabRepo,
+    latestMessageAtByRepo,
+    localProjects,
+    projectGroups,
+    repositories,
+    t,
+  ]);
 
-  const selectedValue = getSelectionValue(value);
+  const selectedValue = getUnifiedProjectSelectionValue(value);
   const selectedOption = useMemo(
-    () => options.find((option) => option.value === selectedValue),
-    [options, selectedValue]
+    () =>
+      options.find((option) => option.value === selectedValue) ??
+      (value.kind === 'gitlab' && !value.machineId
+        ? options.find(
+            (option) =>
+              option.selection.kind === 'gitlab' &&
+              remoteRepoKey(option.selection.remoteRepo) === remoteRepoKey(value.remoteRepo)
+          )
+        : undefined),
+    [options, selectedValue, value]
   );
   const filteredOptions = useMemo(() => {
     return selectUnifiedProjectOptionsForRender(options, deferredQuery, renderLimit);
@@ -440,20 +867,41 @@ export function UnifiedProjectSelectorView({
 
   const clearLabel = t('chat.projectPicker.clear', "Don't work in a project");
   const placeholder = t('chat.projectPicker.placeholder', 'Select a project');
+  const triggerGlyphStyle =
+    triggerVariant === 'property-row' ? styles.triggerGlyphMuted : styles.triggerGlyphOpaque;
   const triggerIcon =
-    selectedOption?.icon ??
-    (value.kind === 'github' ? (
-      <GitHubOwnerAvatarIcon repoFullName={value.repoFullName} />
+    value.kind === 'github' ? (
+      <GitHubOwnerAvatarIcon repoFullName={value.repoFullName} glyphStyle={triggerGlyphStyle} />
+    ) : value.kind === 'gitlab' ? (
+      <GitLabIcon {...stylex.props(styles.ownerGlyph, triggerGlyphStyle)} />
+    ) : value.kind === 'group' ? (
+      <Folders
+        {...stylex.props(
+          styles.groupGlyph,
+          styles.groupOwnerGlyph,
+          triggerGlyphStyle,
+          folderIconXstyle
+        )}
+      />
     ) : (
-      <FolderOpen className="h-4 w-4 opacity-70" />
-    ));
+      <FolderOpen
+        {...stylex.props(
+          value.kind === 'none' ? styles.folderGlyph : styles.ownerGlyph,
+          triggerGlyphStyle
+        )}
+      />
+    );
   const triggerLabel =
     selectedOption?.label ??
     (value.kind === 'github'
       ? value.repoFullName
-      : value.kind === 'local'
-        ? value.localProjectId
-        : placeholder);
+      : value.kind === 'gitlab'
+        ? value.remoteRepo.repoPath
+        : value.kind === 'local'
+          ? value.localProjectId
+          : value.kind === 'group'
+            ? t('chat.projectPicker.removedGroup', 'Removed project group')
+            : placeholder);
   const selectedSharing =
     selectedOption?.selection.kind === 'local' ? selectedOption.sharing : undefined;
   const selectedPrivateSharing = shouldShowPrivateSharingStatus(selectedSharing)
@@ -470,7 +918,8 @@ export function UnifiedProjectSelectorView({
 
   return (
     <div
-      className={cn('group/project relative flex min-w-0 items-center', isPropertyRow && 'w-full')}
+      data-unified-project-row=""
+      {...stylex.props(stylex.defaultMarker(), styles.row, isPropertyRow && styles.rowFull)}
     >
       {value.kind !== 'none' && !isPropertyRow ? (
         <button
@@ -480,13 +929,9 @@ export function UnifiedProjectSelectorView({
             setOpen(false);
           }}
           aria-label={clearLabel}
-          className={cn(
-            'absolute left-2 z-10 flex h-4 w-4 items-center justify-center rounded-full',
-            'text-muted-foreground opacity-0 transition-opacity hover:bg-hover hover:text-foreground',
-            'group-hover/project:opacity-100 group-focus-within/project:opacity-100'
-          )}
+          {...stylex.props(styles.clear)}
         >
-          <X className="h-3 w-3" />
+          <X {...stylex.props(styles.clearGlyph)} />
         </button>
       ) : null}
       <Menu.Root
@@ -500,87 +945,65 @@ export function UnifiedProjectSelectorView({
           render={
             <button
               type="button"
-              {...withClassName(
+              className={[
                 stylex.props(
                   !isPropertyRow && contextPill.surface,
+                  !isPropertyRow && composerSurface.contextLabel,
                   !isPropertyRow && contextPill.interactive,
-                  !isPropertyRow && open && contextPill.open
-                ),
-                cn(
-                  isPropertyRow
-                    ? [
-                        'flex h-8 w-full min-w-0 max-w-none items-center gap-2 rounded-md px-2',
-                        'text-[1em] font-normal transition-colors',
-                        'bg-transparent text-foreground hover:bg-hover',
-                        'data-[state=open]:bg-hover',
-                        '[&_svg]:text-current [&_svg]:opacity-70',
-                        value.kind === 'none' && 'text-muted-foreground',
-                      ]
-                    : [
-                        'flex h-6 min-w-0 max-w-[18rem] items-center gap-1.5 rounded-md px-2',
-                        'text-[0.9em] font-normal text-foreground/80 transition-colors [&_svg]:text-current [&_svg]:opacity-100',
-                        'hover:text-foreground',
-                        selectedPrivateSharing && 'rounded-r-none',
-                      ],
-                  className
-                )
-              )}
+                  !isPropertyRow && open && contextPill.open,
+                  isPropertyRow && styles.triggerPropertyRow,
+                  isPropertyRow && styles.triggerPropertyRowHover,
+                  !isPropertyRow && styles.triggerChip,
+                  !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
+                  value.kind === 'none' && styles.triggerEmpty
+                ).className,
+                className,
+              ]
+                .filter(Boolean)
+                .join(' ')}
             >
               <span
-                className={cn(
-                  'flex h-4 w-4 shrink-0 items-center justify-center',
-                  !isPropertyRow &&
-                    value.kind !== 'none' &&
-                    'transition-opacity group-hover/project:opacity-0 group-focus-within/project:opacity-0'
+                {...stylex.props(
+                  styles.triggerGlyph,
+                  !isPropertyRow && value.kind !== 'none' && styles.triggerGlyphFade
                 )}
               >
                 {triggerIcon}
               </span>
-              <span className="min-w-0 flex-1 truncate text-left">{triggerLabel}</span>
+              <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
             </button>
           }
         >
           <button
             type="button"
-            {...withClassName(
+            className={[
               stylex.props(
                 !isPropertyRow && contextPill.surface,
+                !isPropertyRow && composerSurface.contextLabel,
                 !isPropertyRow && contextPill.interactive,
-                !isPropertyRow && open && contextPill.open
-              ),
-              cn(
-                isPropertyRow
-                  ? [
-                      'flex h-8 w-full min-w-0 max-w-none items-center gap-2 rounded-md px-2',
-                      'text-[1em] font-normal transition-colors',
-                      'bg-transparent text-foreground hover:bg-foreground/[0.05] dark:hover:bg-white/[0.08]',
-                      'data-[state=open]:bg-foreground/[0.05] dark:data-[state=open]:bg-white/[0.08]',
-                      '[&_svg]:text-current [&_svg]:opacity-70',
-                      value.kind === 'none' && 'text-muted-foreground',
-                    ]
-                  : [
-                      'flex h-6 min-w-0 max-w-[18rem] items-center gap-1.5 rounded-md px-2',
-                      'text-[0.9em] font-normal text-foreground/80 transition-colors [&_svg]:text-current [&_svg]:opacity-100',
-                      'hover:text-foreground',
-                      selectedPrivateSharing && 'rounded-r-none',
-                    ],
-                className
-              )
-            )}
+                !isPropertyRow && open && contextPill.open,
+                isPropertyRow && styles.triggerPropertyRow,
+                isPropertyRow && styles.triggerPropertyRowInk,
+                !isPropertyRow && styles.triggerChip,
+                !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
+                value.kind === 'none' && styles.triggerEmpty
+              ).className,
+              className,
+            ]
+              .filter(Boolean)
+              .join(' ')}
           >
             <span
-              className={cn(
-                'flex h-4 w-4 shrink-0 items-center justify-center',
-                !isPropertyRow &&
-                  value.kind !== 'none' &&
-                  'transition-opacity group-hover/project:opacity-0 group-focus-within/project:opacity-0'
+              {...stylex.props(
+                styles.triggerGlyph,
+                !isPropertyRow && value.kind !== 'none' && styles.triggerGlyphFade
               )}
             >
               {triggerIcon}
             </span>
-            <span className="min-w-0 flex-1 truncate text-left">{triggerLabel}</span>
+            <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
             {isPropertyRow ? (
-              <ChevronDown className="size-3.5 shrink-0 !opacity-50" aria-hidden="true" />
+              <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
             ) : null}
           </button>
         </Menu.Trigger>
@@ -592,16 +1015,21 @@ export function UnifiedProjectSelectorView({
               ? undefined
               : { side: 'none', align: 'none', fallbackAxisSide: 'none' }
           }
-          className={cn('w-[min(20rem,calc(100vw-2rem))]', contentClassName)}
+          xstyle={styles.content}
+          className={contentClassName}
           style={contentStyle}
         >
           <MenuSearchInput
             value={query}
             onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-            className="mb-1 h-8 rounded-md border border-border/50 bg-input-field py-0"
+            xstyle={styles.search}
           />
-          <div className="scrollbar-pro max-h-[min(50vh,13rem)] overflow-y-auto">
+          <div
+            className={['scrollbar-pro', stylex.props(styles.list).className]
+              .filter(Boolean)
+              .join(' ')}
+          >
             {filteredOptions.length > 0 ? (
               <Menu.RadioGroup
                 value={selectedValue ?? ''}
@@ -611,15 +1039,24 @@ export function UnifiedProjectSelectorView({
                 }}
               >
                 {filteredOptions.map((option) => {
-                  // Local projects show only the name; the path lives in a hover
-                  // tooltip. GitHub repos keep their inline description line.
+                  // Local and GitHub projects show only the name; local paths
+                  // live in a hover tooltip. Groups keep their member summary.
                   const localPath =
                     option.selection.kind === 'local' ? option.description : undefined;
                   const inlineDescription =
-                    option.selection.kind === 'github' ? option.description : undefined;
+                    option.selection.kind === 'group' || option.selection.kind === 'gitlab'
+                      ? option.description
+                      : undefined;
+                  const editProjectId =
+                    option.selection.kind === 'group' && onEditProjectGroup
+                      ? option.selection.projectId
+                      : undefined;
                   const labelNode = (
                     <span
-                      className={cn('truncate', option.value === selectedValue && 'font-medium')}
+                      {...stylex.props(
+                        styles.optionLabel,
+                        option.value === selectedValue && styles.optionLabelSelected
+                      )}
                     >
                       {option.label}
                     </span>
@@ -628,21 +1065,46 @@ export function UnifiedProjectSelectorView({
                     <Menu.RadioItem
                       key={option.value}
                       value={option.value}
+                      disabled={option.disabledReason !== undefined}
                       indicator="check"
                       indicatorSide="end"
-                      className={cn(
-                        'gap-2 py-1.5',
-                        inlineDescription ? 'items-start' : 'items-center'
-                      )}
+                      data-project-option=""
+                      xstyle={[styles.option, styles.optionCenter]}
+                      endContent={
+                        editProjectId !== undefined ? (
+                          <Button
+                            variant="ghost"
+                            size="mini"
+                            tabIndex={-1}
+                            aria-label={t('chat.projectPicker.editGroup', 'Edit {{name}}', {
+                              name: option.label,
+                            })}
+                            xstyle={styles.editAction}
+                            // The row selects on press; the button only edits.
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onMouseUp={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setOpen(false);
+                              onEditProjectGroup?.(editProjectId);
+                            }}
+                          >
+                            {t('common.edit', 'Edit')}
+                          </Button>
+                        ) : null
+                      }
                     >
-                      <span className={cn('shrink-0', inlineDescription && 'mt-0.5')}>
-                        {option.icon}
-                      </span>
-                      <span className="flex min-w-0 flex-1 flex-col">
+                      <span {...stylex.props(styles.optionIcon)}>{option.icon}</span>
+                      <span {...stylex.props(styles.optionBody)}>
                         {localPath ? (
                           <Tooltip.Root>
                             <Tooltip.Trigger render={labelNode} />
-                            <Tooltip.Content side="right" className="max-w-[22rem] break-all">
+                            <Tooltip.Content
+                              side="right"
+                              className={stylex.props(styles.projectPathTooltip).className}
+                            >
                               {localPath}
                             </Tooltip.Content>
                           </Tooltip.Root>
@@ -650,7 +1112,7 @@ export function UnifiedProjectSelectorView({
                           labelNode
                         )}
                         {inlineDescription ? (
-                          <span className="line-clamp-2 text-[0.8em] leading-snug text-muted-foreground">
+                          <span {...stylex.props(styles.optionDescription)}>
                             {inlineDescription}
                           </span>
                         ) : null}
@@ -663,7 +1125,7 @@ export function UnifiedProjectSelectorView({
                 })}
               </Menu.RadioGroup>
             ) : (
-              <div className="px-2.5 py-5 text-center text-[0.9em] text-muted-foreground">
+              <div {...stylex.props(styles.empty)}>
                 {t('chat.projectPicker.emptyText', 'No projects found')}
               </div>
             )}
@@ -672,12 +1134,22 @@ export function UnifiedProjectSelectorView({
           <Menu.Item icon={CircleSlash2} onClick={() => onChange({ kind: 'none' })}>
             {clearLabel}
           </Menu.Item>
+          {onCreateProject ? (
+            <Menu.Item icon={Folders} onClick={onCreateProject}>
+              {t('chat.projectPicker.createProject', 'Create project')}
+            </Menu.Item>
+          ) : null}
           <Menu.Item icon={FolderPlus} onClick={onAddLocalProject}>
             {t('chat.contextSwitch.addProject', 'Add a folder')}
           </Menu.Item>
           <Menu.Item icon={ArrowUpRight} onClick={onConnectGitRepo}>
             {t('repos.connectMore', 'Connect more GitHub projects')}
           </Menu.Item>
+          {onAddGitLabProject ? (
+            <Menu.Item icon={ArrowUpRight} onClick={onAddGitLabProject}>
+              {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+            </Menu.Item>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
       {selectedPrivateSharing ? (

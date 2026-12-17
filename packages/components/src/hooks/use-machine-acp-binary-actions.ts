@@ -1,12 +1,25 @@
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { MachineId, WorkspaceId } from '@lody/shared';
+import type {
+  MachineAcpBinaryStatusRequest,
+  MachineAcpBinaryStatusResponse,
+  MachineId,
+  WorkspaceId,
+} from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 
-export type MachineAcpBinaryActionArgs = {
-  machineId: MachineId;
-  agentType: string;
-};
+export type MachineAcpBinaryStatusArgs = Pick<
+  MachineAcpBinaryStatusRequest,
+  'machineId' | 'agentType' | 'includeRuntimeUpdate'
+>;
+export type MachineAcpBinaryActionArgs = Pick<
+  MachineAcpBinaryStatusArgs,
+  'machineId' | 'agentType'
+>;
+export type BinaryStatus = Pick<
+  MachineAcpBinaryStatusResponse,
+  'status' | 'version' | 'runtimeUpdate' | 'current' | 'required' | 'command'
+>;
 
 const installRequestsByRuntime = new WeakMap<WorkspaceRuntime, Map<string, Promise<void>>>();
 
@@ -43,37 +56,30 @@ export function useMachineAcpBinaryActions(
   const { t } = useTranslation();
 
   const checkBinaryStatus = useCallback(
-    async ({ machineId, agentType }: MachineAcpBinaryActionArgs) => {
+    async (args: MachineAcpBinaryStatusArgs): Promise<BinaryStatus> => {
       if (!runtime || workspaceId == null) {
         throw new Error(t('chat.validation.missingContext', 'Missing workspace context'));
       }
-      const responsePromise = runtime.waitForMachineAcpBinaryStatusResponse(machineId, agentType, {
-        timeoutMs: 30000,
-      });
-      runtime.sendControl({ type: 'machine/acp-binary-status', machineId, workspaceId, agentType });
+      const responsePromise = runtime.waitForMachineAcpBinaryStatusResponse(
+        args.machineId,
+        args.agentType,
+        {
+          timeoutMs: 30000,
+        }
+      );
+      runtime.sendControl({ ...args, type: 'machine/acp-binary-status', workspaceId });
       const response = await responsePromise;
       if (!response) {
         throw new Error(
           t('agents.acpBinary.statusTimeout', 'Could not check the agent download, try again')
         );
       }
-      if (!response.success) {
+      if (!response.success || response.status === 'error') {
         throw new Error(
           response.error || t('agents.acpBinary.statusError', 'Could not check the agent download')
         );
       }
-      if (response.status === 'error') {
-        throw new Error(
-          response.error || t('agents.acpBinary.statusError', 'Could not check the agent download')
-        );
-      }
-      return {
-        status: response.status,
-        command: response.command,
-        version: response.version,
-        current: response.current,
-        required: response.required,
-      };
+      return response;
     },
     [runtime, t, workspaceId]
   );

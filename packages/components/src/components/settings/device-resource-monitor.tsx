@@ -55,6 +55,7 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
+  noticeActions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: space[2] },
   noticeMeta: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -285,6 +286,7 @@ export function DeviceResourceMonitor({
   agentConfigs = [],
   onOpenSession,
   onTerminateSession,
+  offlineActions,
 }: {
   snapshot: MachineMonitorSnapshot | null;
   state: MachineMonitorViewState;
@@ -296,6 +298,7 @@ export function DeviceResourceMonitor({
   agentConfigs?: readonly AgentConfigMeta[];
   onOpenSession?: (session: AcpSessionMonitorSnapshot, meta?: SessionPresentationMeta) => void;
   onTerminateSession?: (session: AcpSessionMonitorSnapshot) => Promise<void>;
+  offlineActions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const versionLabel = cliVersion ? `v${cliVersion}` : null;
@@ -312,8 +315,11 @@ export function DeviceResourceMonitor({
         )}
         {t(
           'settings.devices.monitor.offline',
-          'Resource monitoring is available while the device is online.'
+          'Resource monitoring is available while the machine is online.'
         )}
+        {offlineActions ? (
+          <div {...stylex.props(styles.noticeActions)}>{offlineActions}</div>
+        ) : null}
       </div>
     );
   }
@@ -351,7 +357,7 @@ export function DeviceResourceMonitor({
             <div {...stylex.props(styles.metricHeader)}>
               <Gauge {...stylex.props(styles.metricIcon)} />
               <span {...stylex.props(styles.truncate)}>
-                {t('settings.devices.resources.deviceInfo', 'Device info')}
+                {t('settings.devices.resources.deviceInfo', 'Machine info')}
               </span>
               {os && <span {...stylex.props(styles.truncate, styles.hint)}>· {os}</span>}
             </div>

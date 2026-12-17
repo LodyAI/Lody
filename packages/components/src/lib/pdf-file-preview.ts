@@ -1,4 +1,4 @@
-import { PDFDataRangeTransport } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import type { LocalPdfRangeTransport } from './pdf-range-transport';
 
 export const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
 
@@ -8,9 +8,10 @@ interface PdfRangeTransportOptions {
   readonly url: string;
   readonly signal: AbortSignal;
   readonly fetchImpl?: typeof fetch;
+  readonly onError: (error: unknown) => void;
 }
 
-interface PdfRangeResult {
+export interface PdfRangeResult {
   readonly bytes: Uint8Array;
   readonly length: number;
 }
@@ -19,42 +20,39 @@ export async function createLocalPdfRangeTransport({
   url,
   signal,
   fetchImpl = fetch,
-}: PdfRangeTransportOptions): Promise<PDFDataRangeTransport> {
+  onError,
+}: PdfRangeTransportOptions): Promise<LocalPdfRangeTransport> {
+  // `pdfjs-dist` is loaded lazily: this module stays on the eager file-viewer
+  // path for `isPdfFilePath`, so the transport implementation is imported
+  // only when a PDF preview actually runs. The dynamic import resolves to
+  // an already-loaded module once the preview bundle is up.
+  const { LocalPdfRangeTransport } = await import('./pdf-range-transport');
   const initial = await readPdfRange(fetchImpl, url, 0, PDF_RANGE_CHUNK_BYTES, signal);
-  return new LocalPdfRangeTransport(url, initial, fetchImpl, signal);
+  return new LocalPdfRangeTransport(
+    initial,
+    signal,
+    async (begin, end, rangeSignal, length) => {
+      const read = (start: number, stop: number) =>
+        readPdfRange(fetchImpl, url, start, stop, rangeSignal, length);
+      if (end - begin <= PDF_RANGE_CHUNK_BYTES) return read(begin, end);
+      if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 || end > length)
+        throw new Error('Invalid PDF byte range.');
+
+      // PDF.js groups adjacent missing chunks into one reader, which accepts exactly one response.
+      const bytes = new Uint8Array(end - begin);
+      for (let start = begin; start < end; start += PDF_RANGE_CHUNK_BYTES) {
+        rangeSignal.throwIfAborted();
+        const chunk = await read(start, Math.min(start + PDF_RANGE_CHUNK_BYTES, end));
+        bytes.set(chunk.bytes, start - begin);
+      }
+      return { bytes, length };
+    },
+    onError
+  );
 }
 
-class LocalPdfRangeTransport extends PDFDataRangeTransport {
-  private readonly controller = new AbortController();
-
-  constructor(
-    private readonly url: string,
-    initial: PdfRangeResult,
-    private readonly fetchImpl: typeof fetch,
-    signal: AbortSignal
-  ) {
-    super(initial.length, initial.bytes);
-    if (signal.aborted) {
-      this.abort();
-    } else {
-      signal.addEventListener('abort', () => this.abort(), { once: true });
-    }
-  }
-
-  override requestDataRange(begin: number, end: number): void {
-    void readPdfRange(this.fetchImpl, this.url, begin, end, this.controller.signal, this.length)
-      .then(({ bytes }) => this.onDataRange(begin, bytes))
-      .catch(() => {
-        if (!this.controller.signal.aborted) {
-          this.onDataRange(begin, new Uint8Array());
-          this.abort();
-        }
-      });
-  }
-
-  override abort(): void {
-    this.controller.abort();
-  }
+export interface PdfRangeReader {
+  (begin: number, end: number, signal: AbortSignal, knownLength: number): Promise<PdfRangeResult>;
 }
 
 async function readPdfRange(

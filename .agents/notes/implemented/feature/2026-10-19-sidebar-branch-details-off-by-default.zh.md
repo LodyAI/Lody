@@ -12,7 +12,7 @@ Translation: current
 ## 决定
 
 - `sidebarShowBranchNamesAtom` 保持原存储键，默认值改为 `false`。
-- `LoroSidebar`、`SidebarFilterPopover` 的直接属性默认值及对应 Storybook 示例也改为隐藏分支详情。
+- `LoroSidebar`、`SidebarFilterMenu` 的直接属性默认值及对应 Storybook 示例也改为隐藏分支详情。
 - 不迁移或覆盖已保存的 `true`/`false`；此改动只影响尚无显式偏好的情况。
 - 该偏好继续控制 Updated 模式的分支段，以及 Workspace 模式合并显示的分支/时间行。
 
@@ -25,6 +25,6 @@ Translation: current
 
 ## 验证与限制
 
-- 不包含 `LoroSidebar.stories.tsx` 时，对实现文件、测试和 `SidebarFilterPopover` Story 运行的 `oxlint` 通过，另有 21 条无关警告。包含 `LoroSidebar.stories.tsx` 时，第 1144 行会报告一处无关的 hook 依赖错误。
+- 不包含 `LoroSidebar.stories.tsx` 时，对实现文件、测试和 `SidebarFilterMenu` Story 运行的 `oxlint` 通过，另有 21 条无关警告。包含 `LoroSidebar.stories.tsx` 时，第 1144 行会报告一处无关的 hook 依赖错误。
 - 未运行测试。组件类型检查仍在 `loro-sidebar.tsx` 和 `home-week-usage.ts` 报错，这些错误不属于本次偏好变更。
 - 文档检查仍报告工作区其他位置的 `subagent-events` 断链和超长 `AGENTS.md`。

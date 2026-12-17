@@ -139,3 +139,60 @@ Decisions behind this structure: the owning note
 [2026-10-16 e2ee-core service architecture](../../../.agents/notes/implemented/architecture/2026-10-16-e2ee-core-service-architecture.md).
 Earlier protocol and durability decisions:
 [current decisions](../../../.agents/notes/implemented/architecture/2026-10-15-e2ee-current-decisions.md).
+
+## Browser curves and ownership
+
+The opt-in browser adapter supplies independent Ed25519 signing and X-Wing (`0x647A`)
+encryption capabilities matching ledger v1 and the fixed epoch HPKE suite/domain/AAD.
+Ed25519 uses the pinned noble backend; epoch HPKE uses the Rust→WASM X-Wing module
+(`wasm/xwing-hpke`, `hpke 0.15` + `XWingRejectNonContrib`) exclusively, with no
+pure-JS fallback (clients without WebAssembly, such as iOS Lockdown Mode, fail
+closed with guidance; `isWebAssemblyCryptoAvailable()` reports availability).
+Without WASM, only explicit native Ed25519 non-support (or absent
+SubtleCrypto) selects the fixed strict JS verifier for public-data signature
+verification; a false signature or other backend failure never selects another
+acceptance rule. The WASM verifier and its differential evidence are recorded in the
+[WASM Ed25519 decision](../../../.agents/notes/implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md).
+
+Raw private key material must not escape behind the `CryptoKeyPair` type.
+Core keeps each X-Wing seed in a private WeakMap and exposes frozen metadata handles.
+A borrowed HPKE lease keeps the owner's secret alive
+through actual crypto settlement, including interruption. Close fences new leases
+and signing before waiting for the bounded set of admitted operations, then wipes
+both secrets. Cloned, mixed and closed handles fail.
+These handles do not provide native non-extractability or protection against trusted
+application code. The platform still owns persistent KEK protection and admission.
+
+All supported Node versions provide global WebCrypto;
+missing browser WebCrypto fails instead of importing Node.
+`test:browser-crypto` builds for Safari 16.4 with no external imports and executes
+in Chromium/WebKit both with native curves disabled (WASM enabled, verifying
+end-to-end X-Wing HPKE) and with WebAssembly disabled (verifying fail-closed
+rejection while public-data Ed25519 verification still succeeds). Its separate CI job
+installs both engines; normal unit tests need no browser. This is desktop engine
+compatibility evidence, not minimum-OS real-device or custody acceptance.
+
+## IndexedDB ownership
+
+The opt-in IDB adapter owns one scoped connection and short native transactions,
+not a second verification cache. The account/workspace/genesis database survives
+identity replacement; local pairing slots add the device/installation binding.
+Retained origins are opaque until the existing ledger workflow qualifies them.
+Strict durability is requested, while completion is the observable commit boundary.
+Close fences new calls before draining the actual transaction promises, and late
+open callbacks cannot revive a closed owner. No transaction waits on crypto or
+network. The [service guide](services.md#browser-ledger-and-original-stores)
+explains routing, CAS and original retention; the owning architecture note records
+the rejected per-device database reset.
+
+## Browser persistent protection
+
+The optional browser-custody Layer provides a scope-wide finite writer, persistent
+nonextractable AES-GCM protection and read-only identity originals. The host enters
+exclusion before allocation and releases it before network waits; closing drains
+actual admitted calls, including native work that outlives cancellation. Short IDB
+callbacks retain intent/nonce before crypto and exact ciphertext after it. Two
+stable database layouts separate ledger/originals from installation, KEK metadata,
+key and snapshot journals without erasing either on replacement. These are local
+concurrency/recovery evidence, never another ledger or approval cache.
+See [custody and installation](services.md#browser-custody-and-installation).

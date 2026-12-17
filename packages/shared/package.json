@@ -8,10 +8,33 @@
     "./src/visual-annotation-inspector-global.ts"
   ],
   "exports": {
+    "./commands/host-commands": "./src/commands/host-commands.ts",
+    "./plugins/*": "./src/plugins/*.ts",
+    "./automations": {
+      "types": "./src/automations/index.ts",
+      "import": "./src/automations/index.ts"
+    },
+    "./agent-domain": {
+      "types": "./src/agent-domain/index.ts",
+      "import": "./src/agent-domain/index.ts"
+    },
+    "./node/e2ee-clock": "./src/node/e2ee-clock.ts",
+    "./node/e2ee-identity": "./src/node/e2ee-identity.ts",
+    "./e2ee-device-notes": "./src/e2ee-device-notes.ts",
+    "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
+    "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
+    "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
+    "./streams-crdt-factory": "./src/streams-crdt-factory.ts",
+    "./streams-transport-diagnostics": "./src/streams-transport-diagnostics.ts",
     "./workspace-streams-content": "./src/workspace-streams-content.ts",
+    "./roost-stream-format": "./src/roost-stream-format.ts",
     "./notifications": {
       "types": "./src/notifications/index.ts",
       "import": "./src/notifications/index.ts"
+    },
+    "./loro-wasm-budget": {
+      "types": "./src/loro-wasm-budget.ts",
+      "import": "./src/loro-wasm-budget.ts"
     },
     "./loro-sync-errors": {
       "types": "./src/loro-sync-errors/index.ts",
@@ -25,6 +48,10 @@
       "types": "./src/session-link.ts",
       "import": "./src/session-link.ts"
     },
+    "./transient-gateway": {
+      "types": "./src/transient-gateway.ts",
+      "import": "./src/transient-gateway.ts"
+    },
     "./streams-snapshot-codec": {
       "types": "./src/streams-snapshot-codec.ts",
       "import": "./src/streams-snapshot-codec.ts"
@@ -36,6 +63,10 @@
     "./prompt-shortcuts/*": {
       "types": "./src/prompt-shortcuts/*.ts",
       "import": "./src/prompt-shortcuts/*.ts"
+    },
+    "./status-view": {
+      "types": "./src/status-view/index.ts",
+      "import": "./src/status-view/index.ts"
     },
     "./session-sharing": {
       "types": "./src/session-sharing.ts",
@@ -57,6 +88,10 @@
       "types": "./src/acp-startup-budget.ts",
       "import": "./src/acp-startup-budget.ts"
     },
+    "./app-server-wire": {
+      "types": "./src/app-server-wire.ts",
+      "import": "./src/app-server-wire.ts"
+    },
     "./visual-annotation-inspector": {
       "types": "./src/visual-annotation-inspector.ts",
       "import": "./src/visual-annotation-inspector.ts"
@@ -73,9 +108,26 @@
       "types": "./src/visual-annotation-inspector-global.ts",
       "import": "./src/visual-annotation-inspector-global.ts"
     },
+    "./path-launchers": "./src/path-launchers.ts",
+    "./workspace-bundle-control": {
+      "types": "./src/workspace-bundle-control.ts",
+      "import": "./src/workspace-bundle-control.ts",
+      "default": "./src/workspace-bundle-control.ts"
+    },
     "./electron-ipc": {
       "types": "./src/electron-ipc.ts",
-      "import": "./src/electron-ipc.ts"
+      "import": "./src/electron-ipc.ts",
+      "default": "./src/electron-ipc.ts"
+    },
+    "./boundary-decode": {
+      "types": "./src/boundary-decode.ts",
+      "import": "./src/boundary-decode.ts",
+      "default": "./src/boundary-decode.ts"
+    },
+    "./language": {
+      "types": "./src/language.ts",
+      "import": "./src/language.ts",
+      "default": "./src/language.ts"
     },
     "./devbar": {
       "types": "./src/devbar.ts",
@@ -88,6 +140,14 @@
     "./browser-url": {
       "types": "./src/browser-url.ts",
       "import": "./src/browser-url.ts"
+    },
+    "./schedule-repository": {
+      "types": "./src/schedule-repository.ts",
+      "import": "./src/schedule-repository.ts"
+    },
+    "./session-doc-schemas": {
+      "types": "./src/session-doc-schemas.ts",
+      "import": "./src/session-doc-schemas.ts"
     },
     "./local-loro-data-plane": {
       "types": "./src/local-loro-data-plane.ts",
@@ -113,6 +173,11 @@
       "types": "./src/local-file-preview.ts",
       "import": "./src/local-file-preview.ts"
     },
+    "./plugins/instabox": {
+      "types": "./src/plugins/instabox.ts",
+      "import": "./src/plugins/instabox.ts"
+    },
+    "./code-collab": "./src/code-collab.ts",
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"
@@ -140,6 +205,10 @@
     "./platform-kind": {
       "types": "./src/platform-kind.ts",
       "import": "./src/platform-kind.ts"
+    },
+    "./sync-diagnostics": {
+      "types": "./src/sync-diagnostics.ts",
+      "import": "./src/sync-diagnostics.ts"
     },
     "./deepseek-harness": {
       "types": "./src/deepseek-harness.ts",
@@ -169,6 +238,22 @@
       "types": "./src/layout.ts",
       "import": "./src/layout.ts"
     },
+    "./session-visibility": {
+      "types": "./src/session-visibility.ts",
+      "import": "./src/session-visibility.ts"
+    },
+    "./native-flock-bundle": {
+      "types": "./src/native-flock-bundle.ts",
+      "import": "./src/native-flock-bundle.ts"
+    },
+    "./native-legacy-backlog": {
+      "types": "./src/native-legacy-backlog.ts",
+      "import": "./src/native-legacy-backlog.ts"
+    },
+    "./native-workspace-meta-ipc": {
+      "types": "./src/native-workspace-meta-ipc.ts",
+      "import": "./src/native-workspace-meta-ipc.ts"
+    },
     "./node/*": {
       "types": "./src/node/*.ts",
       "import": "./src/node/*.ts",
@@ -181,6 +266,40 @@
     "./local-loro-writer/legacy": {
       "types": "./src/local-loro-writer/legacy.ts",
       "import": "./src/local-loro-writer/legacy.ts"
+    },
+    "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
+    "./e2ee-device-signature": "./src/e2ee-device-signature.ts",
+    "./e2ee-rpc": "./src/e2ee-rpc.ts",
+    "./ios-simulator": "./src/ios-simulator.ts",
+    "./android-emulator": "./src/android-emulator.ts",
+    "./e2ee-execution-intent": "./src/e2ee-execution-intent.ts",
+    "./session-mirror": {
+      "types": "./src/session-mirror.ts",
+      "import": "./src/session-mirror.ts"
+    },
+    "./session-control-plane": {
+      "types": "./src/session-control-plane.ts",
+      "import": "./src/session-control-plane.ts"
+    },
+    "./history-writer": {
+      "types": "./src/history-writer.ts",
+      "import": "./src/history-writer.ts"
+    },
+    "./schedule-schema": {
+      "types": "./src/schedule-schema.ts",
+      "import": "./src/schedule-schema.ts"
+    },
+    "./schedule-authorization": {
+      "types": "./src/schedule-authorization.ts",
+      "import": "./src/schedule-authorization.ts"
+    },
+    "./preview-comment-schema": {
+      "types": "./src/preview-comment-schema.ts",
+      "import": "./src/preview-comment-schema.ts"
+    },
+    "./prompt-suggestions": {
+      "types": "./src/prompt-suggestions.ts",
+      "import": "./src/prompt-suggestions.ts"
     }
   },
   "scripts": {
@@ -189,17 +308,20 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@types/semver": "^7.8.0",
+    "semver": "^7.7.4",
     "mdast-util-from-markdown": "^2.0.2",
     "immer": "^10.2.0",
     "fzstd": "0.1.1",
-    "@bokuweb/zstd-wasm": "^0.0.27",
     "@loro-dev/streams-crdt": "catalog:",
     "acp-extension-dsh": "workspace:*",
     "better-auth": "catalog:",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.1",
     "dockerode": "^4.0.9",
     "effect": "catalog:",
     "loro-mirror": "catalog:",
+    "@loro-dev/loro-repo-client": "catalog:",
+    "@loro-dev/roost": "catalog:",
     "@agentclientprotocol/sdk": "catalog:",
     "acp-extension-core": "workspace:*",
     "zod": "catalog:",
@@ -211,12 +333,16 @@
     "loro-repo": "catalog:"
   },
   "devDependencies": {
+    "@loro-dev/sqlite-riverrun": "0.5.0",
     "@effect/vitest": "catalog:",
+    "esbuild": "0.27.0",
     "@types/cross-spawn": "^6.0.6",
     "@types/dockerode": "^3.3.47",
     "@types/node": "catalog:",
     "loro-repo": "catalog:",
+    "@loro-dev/loro-repo-engine": "catalog:",
     "typescript": "catalog:",
-    "vitest": "5.0.2"
+    "vitest": "catalog:",
+    "@loro-dev/flock-wasm": "catalog:"
   }
 }

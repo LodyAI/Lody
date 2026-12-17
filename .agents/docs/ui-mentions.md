@@ -8,7 +8,7 @@ lives in its `README.md`.
 ## One mention, five stages
 
 1. **Trigger and menu.** `@` opens the two-level menu; `$`, `￥`, or `¥` opens skills and `/` or `、`
-   opens commands/shortcuts. The [skill trigger Spec](../../specs/skill-mention-triggers.md)
+   opens commands/shortcuts. The [skill trigger note](../notes/implemented/feature/2026-10-02-yuan-skill-trigger.md)
    defines canonical insertion and unselected-text behavior. `#` remains hydration-only. `enableAtMentions` decides what `@` can reach, and it
    gates both trigger registration and whether `<Mention>` mounts at all — a
    source missing from that list silently degrades the composer to a plain
@@ -27,14 +27,24 @@ lives in its `README.md`.
 5. **Before send.** One hook rewrites the ranges that need rewriting, and the
    resulting spans are frozen into the message.
 
+## Scheduled task prompts
+
+`ScheduleMentionForm` connects the shared mention input to `ScheduleForm`'s prompt
+slot. Its sources follow the task's project (or destination chat's project) and
+selected Agent. Saving runs `useMentionPromptExpansion` before handing the prompt
+to the schedule repository, so the stored string contains durable Session links,
+Role instructions and Skill paths instead of display tokens. Reopening shows that
+stored text; schedule documents do not persist composer ranges or transcript spans.
+
 ## Menu placement
 
-The main desktop chat composer follows the textarea's laid-out caret and
+The main desktop chat composer follows the editor's laid-out caret and
 prefers the space above it. Its height is capped to that upper space while a
 heading and option fit; otherwise it may open below. The dialog composer and
 inline editor follow the caret but prefer below and flip at viewport edges.
 Soft wraps, internal scrolling, and scaled editor containers move these
-popups with the insertion point. The virtual element retains the textarea as
+popups with the insertion point. The caret is measured from a DOM range on the
+editor and snapped to its line grid; the virtual element retains the editor as
 its observation target so layout shifts also update the menu. All stay within
 the input's usable width and scroll when their contents exceed visible room.
 An explicit `positionAnchor="composer"` caller instead anchors to the whole
@@ -49,7 +59,7 @@ records the frame-level evidence.
 
 The mobile composer uses a separate docked strip. Its boundary is the whole
 `data-mention-frame` (input, controls, and attachments), so the strip cannot
-cover content above the textarea. Its height is limited by the actual room
+cover content above the editor. Its height is limited by the actual room
 above that frame, including the top inset. Inline edit-and-resend opts out of
 the dock and keeps the floating caret menu. The
 [placement Spec](../../specs/composer-mention-menu-placement.md) owns these
@@ -61,14 +71,46 @@ registered rows survive; only the pane and layout styles change. The
 [scroll continuity decision](../notes/implemented/bug-fix/2026-10-08-mention-detail-scroll-continuity.md)
 records the reproduction and verification.
 
-Row selection saves the textarea selection, restores focus and that selection,
-then starts insertion/preparation. WebKit touch taps can blur the textarea and
+Row selection saves the editor selection, restores focus and that selection,
+then starts insertion/preparation. WebKit touch taps can blur the editor and
 expose a temporary zero caret during refocus; starting an asynchronous Shortcut
 before that focus cycle lets the empty-query handler cancel it. Preparation keeps
 the menu open for loading and retry feedback. See the
 [touch focus note](../notes/implemented/bug-fix/2026-10-07-shortcut-touch-focus.md).
 
+Committed mentions are atomic caret ranges. Left and Right Arrow cross a mention
+without placing the caret inside it. On macOS, the default Emacs text-navigation
+bindings Control+B and Control+F use that same movement at a mention edge; away
+from mentions, the browser retains its normal shortcut behavior. Other macOS
+Emacs bindings such as Control+A/E and Control+P/N move by line, so this
+character-movement rule leaves them with the browser. See the
+[caret navigation decision](../notes/implemented/bug-fix/2026-10-27-mention-emacs-caret-navigation.md).
+
+The composer input is one Lexical contenteditable
+(`ui/mention/mention-input.tsx`). It edits and paints prose, chips, selection,
+the caret and IME preedit itself, so the caret cannot fall onto a different line
+than the glyphs being edited. That had happened with the previous textarea under
+a character-aligned mirror whenever the two laid out differently, as with a
+scrollbar narrowing only the textarea
+([decision](../notes/implemented/architecture/2026-11-10-composer-lexical-editor.md)).
+A committed mention is an inline decorator node that renders the chip through
+`getMentionChip`. Icons and labels use normal layout; canonical label delimiters
+never occupy invisible character boxes. Chips paint one selected surface while
+text uses the native range selection, and pointer drags or Shift-click do not
+activate their preview. The owner still holds a plain string and UTF-16 ranges;
+`ui/mention/composer-document.ts` converts between that model and the editor's
+single paragraph. Callers read and write text and caret only through
+`ui/mention/composer-input.ts`. A composer without mention sources keeps a plain
+`@lody/ui` textarea, which that API serves too.
+
 ## Ranking
+
+Typed `@` searches merge the capped source results into one list. Selectable
+matches come first, Agent Roles take priority, and fuzzy scores order the
+remaining matches across sources. Equal scores retain source order. Each row
+shows its source, with matching category links after the results; source loading
+and error messages remain visible. Bare `@` and namespaced searches retain their
+category navigation and source-specific ordering.
 
 File menus use `useMentionFileSearch`: a Worker owns the file/directory index,
 path metadata, and matching. The registry reads only the bounded current result.
@@ -86,6 +128,15 @@ groups stay visible even before they have candidates. Draft token hydration rema
 a separate synchronous path; this worker does not perform file discovery or I/O.
 
 Issues and PRs rank their own cached slices so one kind cannot starve the other.
+Local projects often carry a GitHub remote URL that has not been linked to the
+current Lody workspace, so callers pass `githubRepoFullName` into `mentionSource`
+only when `getWorkspaceRepositories` confirms the workspace link, and
+`useRepoIssuesAndPRs` treats `repo_not_linked`, `installation_not_found`,
+`repo_not_authorized`, and missing `githubIntegration` capabilities as
+`unavailable` rather than surfacing duplicate alert rows in aggregate `@`
+searches. Non-row list blocks (`groupLabel`, `message`, `notice`, `emptyState`)
+also set `flexShrink: 0` inside the capped menu scroller so multi-line messages
+scroll cleanly instead of compressing over adjacent headings.
 Files, sessions, roles, issues and PRs retain VS Code non-contiguous matching, with
 consecutive, separator, path, case, and camel-case bonuses. Skills keep their
 own ranking. A typed `/` or `、` query ranks Prompt Shortcuts and Agent Commands
@@ -182,9 +233,8 @@ so showing a stale Role never creates a new dispatch instruction.
 A Role mention borrows the session mention's shape with a different payload. The
 emoji replaces the category glyph because the category header already says these
 are Agent Roles, so a second generic glyph only crowds out the Role's own mark;
-the emoji is boxed and clipped because the icon slot covers one character of real
-text and an emoji glyph is wider than a latin one. The committed range carries
-only the Role id, and only the composer holds the live catalog, which is why the
+the emoji uses the same layout box as other mention icons. The committed range
+carries only the Role id, and only the composer holds the live catalog, which is why the
 composer wraps the caller's chip resolver.
 
 The transcript freezes the mark with the span so renaming or re-marking a Role
@@ -204,3 +254,9 @@ instruction — so the neutral rows were a second description that had already
 drifted (printing stored ids raw, labelling the permission mode "Reasoning"). That
 pane is desktop-only: the docked mobile strip is too narrow and has no hover to
 preview with.
+
+## Inline Attachments
+
+When the internal `inline-attachments` client extension is active (`composer.inlineAttachments.configure`), attached draft images and files can be referenced inline as `kind: 'attachment'` ranges (`\u2007[name]\u2007`). Deleting an inline chip leaves the attachment in the top strip as an unpositioned attachment; removing a top-strip card removes all inline chips targeting it. Bare `@` optionally pins up to four current draft attachments at the top (prioritizing unreferenced items) before categories, and dragging a top-strip card onto the editor inserts a chip at `$domPointToOffset`.
+
+Before send, pure-attachment drafts (only attachment chips and whitespace) collapse to an empty text block so attachment-only sends stay prose-free. Drafts with prose rewrite each chip to `[Image #N: name]` or `[File #N: name]` and emit a `kind: 'attachment'` span whose `target` is the 0-based turn attachment index (`"0"`, `"1"`, …), surviving pending uploads and `local → r2` backfill ID rewrites. Pre-capability remote daemons (`!machineSupportsInlineAttachments`) receive the rewritten text with `attachment` spans stripped so strict Zod input validation never drops attachments. On the daemon, `buildAcpPromptBlocks` keeps unpositioned attachments up front, interleaves positioned attachments immediately after each span's text slice, and emits only `resource_link` on repeat references so base64 `image` blocks are never duplicated.

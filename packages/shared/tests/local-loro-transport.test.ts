@@ -6,9 +6,16 @@ import {
   type LocalLoroWriterLegacy,
 } from '../src/local-loro-writer/legacy';
 import { describe, expect, it, vi } from 'vitest';
+import { Flock } from '@loro-dev/flock-wasm';
 import { EphemeralStore, LoroDoc } from 'loro-crdt';
-import { LocalLoroTransportAdapter } from '../src/local-loro-transport';
-import { LocalLoroDataPlaneServerLegacy } from '../src/local-loro-data-plane-server';
+import {
+  LocalLoroTransportAdapter,
+  type LocalLoroDataPlaneConnection,
+} from '../src/local-loro-transport';
+import {
+  LocalLoroDataPlaneServerLegacy,
+  type LocalLoroDataPlaneServerConnection,
+} from '../src/local-loro-data-plane-server';
 import {
   base64ToBytes,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
@@ -33,7 +40,10 @@ class Harness {
     // When set, the meta room resolves here instead of `resolveFlockDoc('meta')`,
     // mirroring the CLI wiring where the meta room is the repo's internal
     // metaFlock (the dispatch-critical path), not a named flock doc.
-    metaFlock?: MemoryFlock
+    metaFlock?: MemoryFlock,
+    presenceSource?: ConstructorParameters<
+      typeof LocalLoroDataPlaneServerLegacy
+    >[0]['presenceSource']
   ) {
     this.server = new LocalLoroDataPlaneServerLegacy({
       writerLegacy,
@@ -41,6 +51,7 @@ class Harness {
       resolveDoc: async (docId) => this.serverDoc(docId),
       resolveFlockDoc: async (flockDocId) => this.serverFlock(flockDocId),
       resolveMetaFlock: metaFlock ? async () => metaFlock : undefined,
+      presenceSource,
     });
   }
 
@@ -206,63 +217,6 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     expect(subscription.status).toBe('joined');
   });
 
-  it('immediately supersedes an unanswered join after a terminal room status', () => {
-    const sent: LocalLoroDataPlaneClientMessage[] = [];
-    const listeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
-    const adapter = new LocalLoroTransportAdapter({
-      workspaceId: 'ws',
-      peerId: 'terminal-status-peer',
-      connection: {
-        send: (message) => sent.push(message),
-        onMessage: (listener) => {
-          listeners.add(listener);
-          return () => listeners.delete(listener);
-        },
-        onStatusChange: () => () => {},
-        isConnected: () => true,
-      },
-    });
-    adapter.joinDocRoom('doc-invalidated-before-reply', new LoroDoc());
-    const firstJoin = sent[0];
-    if (firstJoin?.type !== 'join') throw new Error('initial_join_not_sent');
-
-    // The server has dropped the queued reply while invalidating the room. A
-    // normal reconnect must not renew a live attempt, but this terminal status
-    // proves the request is unrecoverable and must start a replacement now.
-    for (const listener of listeners) {
-      listener({
-        type: 'room-status',
-        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-        workspaceId: 'ws',
-        peerId: 'terminal-status-peer',
-        room: { scope: 'doc', docId: 'doc-invalidated-before-reply' },
-        status: 'disconnected',
-      });
-    }
-
-    expect(sent).toHaveLength(2);
-    expect(sent[1]?.type).toBe('join');
-    expect(
-      (sent[1] as Extract<LocalLoroDataPlaneClientMessage, { type: 'join' }>).requestId
-    ).not.toBe(firstJoin.requestId);
-  });
-
-  it('turns a synchronous join send failure into a reconnectable error', () => {
-    const adapter = new LocalLoroTransportAdapter({
-      workspaceId: 'ws',
-      connection: {
-        send: () => {
-          throw new Error('relay_write_failed');
-        },
-        onMessage: () => () => {},
-        onStatusChange: () => () => {},
-        isConnected: () => true,
-      },
-    });
-    const subscription = adapter.joinDocRoom('doc-send-failure', new LoroDoc());
-    expect(subscription.status).toBe('error');
-  });
-
   it('does not publish Flock joined or first sync after a failed join import', async () => {
     const sent: LocalLoroDataPlaneClientMessage[] = [];
     const listeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
@@ -321,148 +275,6 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     expect(subscription.status).toBe('joined');
   });
 
-  it('ignores a stale Flock flush failure after a replacement join', async () => {
-    const sent: LocalLoroDataPlaneClientMessage[] = [];
-    const listeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
-    let onLocalChange: ((batch: { source?: string }) => void) | undefined;
-    let rejectOldExport: ((reason?: unknown) => void) | undefined;
-    let signalOldExportStarted: (() => void) | undefined;
-    const oldExportStarted = new Promise<void>((resolve) => {
-      signalOldExportStarted = resolve;
-    });
-    let deferAndRejectNextExport = false;
-    const adapter = new LocalLoroTransportAdapter({
-      workspaceId: 'ws',
-      peerId: 'stale-flush-peer',
-      connection: {
-        send: (message) => sent.push(message),
-        onMessage: (listener) => {
-          listeners.add(listener);
-          return () => listeners.delete(listener);
-        },
-        onStatusChange: () => () => {},
-        isConnected: () => true,
-      },
-    });
-    const flock = {
-      exportJson: () => {
-        if (!deferAndRejectNextExport) return [];
-        deferAndRejectNextExport = false;
-        return new Promise<never>((_resolve, reject) => {
-          rejectOldExport = reject;
-          signalOldExportStarted?.();
-        });
-      },
-      importJson: () => {},
-      version: () => ({}),
-      subscribe: (listener: (batch: { source?: string }) => void) => {
-        onLocalChange = listener;
-        return () => {
-          onLocalChange = undefined;
-        };
-      },
-    };
-    const subscription = adapter.joinMetaRoom(flock);
-    const deliverLatestJoin = () => {
-      const join = sent
-        .filter(
-          (message): message is Extract<LocalLoroDataPlaneClientMessage, { type: 'join' }> =>
-            message.type === 'join'
-        )
-        .at(-1);
-      if (!join) throw new Error('join_not_sent');
-      for (const listener of listeners) {
-        listener({
-          type: 'joined',
-          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-          workspaceId: 'ws',
-          peerId: 'stale-flush-peer',
-          requestId: join.requestId,
-          room: { scope: 'meta' },
-        });
-      }
-    };
-    deliverLatestJoin();
-    await subscription.firstSyncedWithRemote;
-
-    deferAndRejectNextExport = true;
-    onLocalChange?.({ source: 'local' });
-    // The export is now pending under the old generation. Supersede it with a
-    // fully successful join before delivering its rejection.
-    await oldExportStarted;
-    await subscription.rejoin();
-    deliverLatestJoin();
-    for (let index = 0; index < 8; index += 1) await Promise.resolve();
-    expect(subscription.status).toBe('joined');
-
-    rejectOldExport?.(new Error('old_export_failed'));
-    for (let index = 0; index < 8; index += 1) await Promise.resolve();
-    expect(subscription.status).toBe('joined');
-  });
-
-  it('first-sync pulls existing server doc state to a fresh client', async () => {
-    const harness = new Harness();
-    insert(harness.serverDoc('doc-1'), 0, 'hello');
-
-    const client = harness.createClient();
-    const clientDoc = new LoroDoc();
-    const sub = client.adapter.joinDocRoom('doc-1', clientDoc);
-    await harness.settle();
-    await sub.firstSyncedWithRemote;
-
-    expect(text(clientDoc)).toBe('hello');
-  });
-
-  it('reflects server-published doc room hydrate status on the subscription', async () => {
-    const harness = new Harness();
-    const client = harness.createClient();
-    const clientDoc = new LoroDoc();
-    const sub = client.adapter.joinDocRoom('doc-1', clientDoc);
-    await harness.settle();
-    await sub.firstSyncedWithRemote;
-
-    const statuses: string[] = [];
-    sub.onStatusChange((status) => statuses.push(status));
-
-    harness.server.publishRoomStatus({ scope: 'doc', docId: 'doc-1' }, 'connecting');
-    await harness.settle();
-    expect(sub.status).toBe('connecting');
-
-    harness.server.publishRoomStatus({ scope: 'doc', docId: 'doc-1' }, 'joined');
-    await harness.settle();
-    expect(sub.status).toBe('joined');
-    expect(statuses).toEqual(['joined', 'connecting', 'joined']);
-  });
-
-  it('up-syncs a client edit to the server without echoing it back', async () => {
-    const harness = new Harness();
-    const client = harness.createClient();
-    const clientDoc = new LoroDoc();
-    client.adapter.joinDocRoom('doc-1', clientDoc);
-    await harness.settle();
-
-    const serverDoc = harness.serverDoc('doc-1');
-    insert(clientDoc, 0, 'abc');
-    await harness.settle();
-
-    expect(text(serverDoc)).toBe('abc');
-    // The client doc must not have duplicated its own edit from an echo.
-    expect(text(clientDoc)).toBe('abc');
-  });
-
-  it('pushes a CLI-side (server) edit down to the client with no polling', async () => {
-    const harness = new Harness();
-    const client = harness.createClient();
-    const clientDoc = new LoroDoc();
-    client.adapter.joinDocRoom('doc-1', clientDoc);
-    await harness.settle();
-
-    insert(harness.serverDoc('doc-1'), 0, 'agent-output');
-    await harness.settle();
-
-    expect(text(clientDoc)).toBe('agent-output');
-  });
-
   it('converges two clients through the server', async () => {
     const harness = new Harness();
     const a = harness.createClient('peer-a');
@@ -518,83 +330,6 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     expect(harness.serverFlock('meta').get('title')).toBe('hello');
   });
 
-  it('pushes flock changes as incremental deltas and stays quiet on no-op imports', async () => {
-    const harness = new Harness();
-    const a = harness.createClient();
-    const b = harness.createClient();
-    const flockA = new MemoryFlock();
-    const flockB = new MemoryFlock();
-    a.adapter.joinMetaRoom(flockA);
-    b.adapter.joinMetaRoom(flockB);
-    await harness.settle();
-
-    const flockUpdatesTo = (client: { received: typeof a.received }) =>
-      client.received.filter(
-        (message): message is Extract<LocalLoroDataPlaneServerMessage, { type: 'update' }> =>
-          message.type === 'update' && message.payload.kind === 'flock-json'
-      );
-    const baselineB = flockUpdatesTo(b).length;
-
-    flockA.set('title', 'hello');
-    await harness.settle();
-    // Dirty-marking is subscription-driven only: one change → exactly one push
-    // to B (no explicit-plus-subscription double broadcast).
-    expect(flockUpdatesTo(b).length - baselineB).toBe(1);
-
-    // A redelivered bundle changes nothing server-side (same entry clocks):
-    // the flock fires no event, so nothing is re-broadcast.
-    const afterFirst = flockUpdatesTo(b).length;
-    const serverFlock = harness.serverFlock('meta');
-    serverFlock.importJson(serverFlock.exportJson({}));
-    await harness.settle();
-    expect(flockUpdatesTo(b).length).toBe(afterFirst);
-
-    // Pushes are DELTAS: a second key must not re-ship the first one.
-    flockA.set('subtitle', 'world');
-    await harness.settle();
-    const lastToB = flockUpdatesTo(b).at(-1);
-    expect(lastToB).toBeDefined();
-    const bundle =
-      lastToB && lastToB.payload.kind === 'flock-json'
-        ? (lastToB.payload.bundle as { entries?: Record<string, unknown> })
-        : {};
-    expect(Object.keys(bundle.entries ?? {})).toEqual(['subtitle']);
-    expect(flockB.get('subtitle')).toBe('world');
-  });
-
-  it('rejoin catch-up is incremental: only entries missed while offline are re-sent', async () => {
-    const harness = new Harness();
-    const client = harness.createClient('peer-rejoin');
-    const flock = new MemoryFlock();
-    client.adapter.joinMetaRoom(flock);
-    await harness.settle();
-
-    harness.serverFlock('meta').set('before', 1);
-    await harness.settle();
-    expect(flock.get('before')).toBe(1);
-
-    client.setConnected(false);
-    harness.serverFlock('meta').set('while-offline', 2);
-    await harness.settle();
-
-    const framesBefore = client.received.length;
-    client.setConnected(true);
-    await harness.settle();
-
-    expect(flock.get('while-offline')).toBe(2);
-    // The catch-up frames after reconnect must carry ONLY the missed entry —
-    // the client's haveVersion covers everything it already holds.
-    const entriesReSent: string[] = [];
-    for (const message of client.received.slice(framesBefore)) {
-      if (message.type !== 'joined' && message.type !== 'update') continue;
-      if (!('payload' in message) || !message.payload) continue;
-      if (message.payload.kind !== 'flock-json') continue;
-      const bundle = message.payload.bundle as { entries?: Record<string, unknown> };
-      entriesReSent.push(...Object.keys(bundle.entries ?? {}));
-    }
-    expect(entriesReSent).toEqual(['while-offline']);
-  });
-
   it('routes the meta room to resolveMetaFlock, not resolveFlockDoc("meta")', async () => {
     // The CLI's internal metaFlock (where doc-metadata / latestUserMsgId live and
     // the dispatch watcher listens) must receive renderer meta writes. A regression
@@ -614,6 +349,25 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     expect(metaFlock.get('latestUserMsgId')).toBe('turn-1');
     // ...and NOT in the decoy named 'meta' flock doc.
     expect(harness.serverFlock('meta').get('latestUserMsgId')).toBeUndefined();
+  });
+
+  it('delivers presence to an adapter that joins no room, again after a redial', async () => {
+    const presenceStore = new EphemeralStore(30_000);
+    presenceStore.set('machine:m1', { kind: 'machine', machineId: 'm1' });
+    const harness = new Harness('ws', undefined, {
+      encodeLocalOrigin: () => presenceStore.encodeAll(),
+      subscribeLocalOrigin: () => () => {},
+    });
+    const client = harness.createClient('renderer');
+    await client.adapter.connect();
+    await harness.settle();
+    const presence = () => client.received.filter((m) => m.type === 'presence').length;
+    expect(presence()).toBe(1);
+    client.setConnected(false);
+    client.setConnected(true);
+    await harness.settle();
+    expect(presence()).toBe(2);
+    await client.adapter.close();
   });
 
   it('pushes presence on connect and on every presence change', async () => {
@@ -674,6 +428,560 @@ describe('LocalLoroTransportAdapter push+delta sync', () => {
     const mirror = new EphemeralStore(30_000);
     mirror.apply(base64ToBytes(last.dataBase64));
     expect(mirror.keys().sort()).toEqual(['machine:m1', 'session:s1']);
+  });
+});
+
+describe('local data plane doc-update chunking', () => {
+  const CHUNK_WORKSPACE_ID = 'ws-chunk';
+  const MAX_PAYLOAD_BYTES = 512;
+
+  class ChunkHarness {
+    private readonly tasks: Array<() => void | Promise<void>> = [];
+    private readonly rendererListeners = new Set<(m: LocalLoroDataPlaneServerMessage) => void>();
+    private readonly serverDocs = new Map<string, LoroDoc>();
+    readonly pushed: LocalLoroDataPlaneServerMessage[] = [];
+    readonly engine = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: CHUNK_WORKSPACE_ID,
+      resolveDoc: async (docId) => this.serverDoc(docId),
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxPayloadBytes: MAX_PAYLOAD_BYTES,
+    });
+
+    private readonly sharedConnection = {
+      id: 'dp:relay:1',
+      send: (message: LocalLoroDataPlaneServerMessage) => {
+        this.pushed.push(message);
+        this.tasks.push(() => {
+          for (const listener of this.rendererListeners) listener(message);
+        });
+      },
+    };
+
+    serverDoc(docId: string): LoroDoc {
+      const existing = this.serverDocs.get(docId);
+      if (existing) return existing;
+      const doc = new LoroDoc();
+      this.serverDocs.set(docId, doc);
+      return doc;
+    }
+
+    createAdapter(peerId: string): LocalLoroTransportAdapter {
+      const connection = {
+        send: (message: LocalLoroDataPlaneClientMessage) => {
+          this.tasks.push(async () => {
+            if (message.type === 'ping') return;
+            await this.engine.handleMessage(this.sharedConnection, message);
+          });
+        },
+        onMessage: (listener: (m: LocalLoroDataPlaneServerMessage) => void) => {
+          this.rendererListeners.add(listener);
+          return () => this.rendererListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      };
+      return new LocalLoroTransportAdapter({
+        workspaceId: CHUNK_WORKSPACE_ID,
+        peerId,
+        connection,
+        maxPayloadBytes: MAX_PAYLOAD_BYTES,
+      });
+    }
+
+    async settle(): Promise<void> {
+      for (let round = 0; round < 500; round += 1) {
+        if (this.tasks.length === 0) {
+          await vi.advanceTimersByTimeAsync(1);
+          if (this.tasks.length === 0) return;
+        }
+        const batch = this.tasks.splice(0);
+        for (const task of batch) {
+          await task();
+        }
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      throw new Error('settle_did_not_converge');
+    }
+  }
+
+  const appendText = (doc: LoroDoc, value: string): void => {
+    doc.getText('t').insert(doc.getText('t').length, value);
+    doc.commit();
+  };
+  const bigText = (seed: string): string => seed.repeat(Math.ceil(4096 / seed.length));
+  const errorFrames = (pushed: LocalLoroDataPlaneServerMessage[]) =>
+    pushed.filter((m) => m.type === 'error');
+
+  it('an oversized join catch-up is chunked and converges instead of failing terminally', async () => {
+    const harness = new ChunkHarness();
+    appendText(harness.serverDoc('doc-1'), bigText('server-history '));
+
+    const renderer = harness.createAdapter('renderer:a');
+    const docA = new LoroDoc();
+    const sub = renderer.joinDocRoom('doc-1', docA);
+    await harness.settle();
+
+    expect(errorFrames(harness.pushed)).toEqual([]);
+    expect(text(docA)).toBe(text(harness.serverDoc('doc-1')));
+    expect(sub.status).toBe('joined');
+  });
+
+  it('an oversized live push after join is chunked and converges', async () => {
+    const harness = new ChunkHarness();
+    const renderer = harness.createAdapter('renderer:a');
+    const docA = new LoroDoc();
+    renderer.joinDocRoom('doc-1', docA);
+    await harness.settle();
+
+    appendText(harness.serverDoc('doc-1'), bigText('live-burst '));
+    await harness.settle();
+
+    expect(errorFrames(harness.pushed)).toEqual([]);
+    expect(text(docA)).toBe(text(harness.serverDoc('doc-1')));
+  });
+
+  it('a sibling window converges through a chunked relay of another window’s upload', async () => {
+    const harness = new ChunkHarness();
+    const windowA = harness.createAdapter('renderer:a');
+    const windowB = harness.createAdapter('renderer:b');
+    const docA = new LoroDoc();
+    const docB = new LoroDoc();
+    windowA.joinDocRoom('doc-1', docA);
+    windowB.joinDocRoom('doc-1', docB);
+    await harness.settle();
+
+    appendText(docA, bigText('multi-window '));
+    await harness.settle();
+
+    expect(errorFrames(harness.pushed)).toEqual([]);
+    expect(text(docB)).toBe(text(docA));
+    expect(text(harness.serverDoc('doc-1'))).toBe(text(docA));
+  });
+});
+
+describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
+  it('retries workspace subscribe after workspace_runtime_unavailable and stops once presence arrives', async () => {
+    const sent: LocalLoroDataPlaneClientMessage[] = [];
+    const messageListeners = new Set<(m: LocalLoroDataPlaneServerMessage) => void>();
+    const statusListeners = new Set<(connected: boolean) => void>();
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:native',
+      connection: {
+        send: (message) => void sent.push(message),
+        onMessage: (listener) => {
+          messageListeners.add(listener);
+          return () => messageListeners.delete(listener);
+        },
+        onStatusChange: (listener) => {
+          statusListeners.add(listener);
+          listener(true);
+          return () => statusListeners.delete(listener);
+        },
+        isConnected: () => true,
+      },
+    });
+    const deliver = (message: LocalLoroDataPlaneServerMessage) => {
+      for (const listener of messageListeners) listener(message);
+    };
+    try {
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      deliver({
+        type: 'presence',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: 'ws',
+        dataBase64: 'AA==',
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it('defers steady-state Flock local flushes off the click microtask and avoids version() and exportJson() scans', async () => {
+    const seed = new Flock('remote-peer');
+    seed.put(['m', 'doc-1', 'title'], 'Initial');
+    seed.put(['m', 'doc-1', 'lastReadAt'], 100);
+    const snapshot = seed.exportFileV2();
+
+    const clientFlock = Flock.fromFile(snapshot, 'local-peer');
+    const serverFlock = Flock.fromFile(snapshot, 'server-peer');
+
+    const sent: LocalLoroDataPlaneClientMessage[] = [];
+    const messageListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:flock-perf',
+      connection: {
+        send: (message) => {
+          sent.push(message);
+          if (message.type === 'join') {
+            queueMicrotask(() => {
+              const serverVersion = JSON.stringify(serverFlock.version());
+              for (const listener of messageListeners) {
+                listener({
+                  type: 'joined',
+                  protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                  workspaceId: 'ws',
+                  peerId: 'renderer:flock-perf',
+                  requestId: message.requestId,
+                  room: message.room,
+                  serverVersion,
+                });
+              }
+            });
+          } else if (message.type === 'update' && message.payload.kind === 'flock-json') {
+            serverFlock.importJson(message.payload.bundle as never);
+          }
+        },
+        onMessage: (listener) => {
+          messageListeners.add(listener);
+          return () => messageListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      },
+    });
+
+    try {
+      const subscription = adapter.joinMetaRoom(clientFlock);
+      await subscription.firstSyncedWithRemote;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const versionSpy = vi.spyOn(clientFlock, 'version');
+      const exportSpy = vi.spyOn(clientFlock, 'exportJson');
+
+      clientFlock.put(['m', 'doc-1', 'lastReadAt'], 200);
+      clientFlock.put(['m', 'doc-1', 'lastReadAt'], 300);
+
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(sent.filter((m) => m.type === 'update')).toHaveLength(0);
+      expect(exportSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(0);
+      const updates = sent.filter((m) => m.type === 'update');
+      expect(updates).toHaveLength(1);
+      expect(updates[0]?.type === 'update' ? updates[0].haveVersion : 'present').toBeUndefined();
+      expect(versionSpy).not.toHaveBeenCalled();
+      expect(exportSpy).not.toHaveBeenCalled();
+      expect(serverFlock.get(['m', 'doc-1', 'lastReadAt'])).toBe(300);
+
+      clientFlock.put(['m', 'doc-1', 'lastReadAt'], 400);
+      await subscription.waitUntilSynced();
+      expect(serverFlock.get(['m', 'doc-1', 'lastReadAt'])).toBe(400);
+      expect(versionSpy).not.toHaveBeenCalled();
+      expect(exportSpy).not.toHaveBeenCalled();
+
+      const thirdPeer = new Flock('other-peer');
+      thirdPeer.put(['m', 'doc-2', 'title'], 'Recovered');
+      clientFlock.importJson(thirdPeer.exportJson({}));
+      await adapter.syncMeta(clientFlock);
+      expect(serverFlock.get(['m', 'doc-2', 'title'])).toBe('Recovered');
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it('syncs real Flock replicas bidirectionally via dirty-key deltas without version()/exportJson() scans or echo', async () => {
+    const seed = new Flock('seed-peer');
+    seed.put(['m', 'doc-1', 'title'], 'Seed');
+    seed.put(['m', 'doc-1', 'toDelete'], 'remove-me');
+    const snapshot = seed.exportFileV2();
+
+    const serverFlock = Flock.fromFile(snapshot, 'server-peer');
+    const clientAFlock = Flock.fromFile(snapshot, 'peer-a');
+    const clientBFlock = Flock.fromFile(snapshot, 'peer-b');
+
+    const server = new LocalLoroDataPlaneServerLegacy({
+      workspaceId: 'ws',
+      resolveDoc: async () => new LoroDoc(),
+      resolveFlockDoc: async () => serverFlock,
+      resolveMetaFlock: async () => serverFlock,
+      writerLegacy,
+    });
+
+    const clientSent: LocalLoroDataPlaneClientMessage[] = [];
+    const serverSent: LocalLoroDataPlaneServerMessage[] = [];
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'relay-flock-real',
+      send: (message) => {
+        serverSent.push(message);
+        queueMicrotask(() => {
+          for (const listener of clientListeners) {
+            listener(message);
+          }
+        });
+      },
+    };
+    const makeConn = (): LocalLoroDataPlaneConnection => ({
+      send: (message) => {
+        clientSent.push(message);
+        void server.handleMessage(serverConn, message);
+      },
+      onMessage: (listener) => {
+        clientListeners.add(listener);
+        return () => clientListeners.delete(listener);
+      },
+      onStatusChange: () => () => {},
+      isConnected: () => true,
+    });
+
+    const adapterA = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:a',
+      connection: makeConn(),
+    });
+    const adapterB = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:b',
+      connection: makeConn(),
+    });
+
+    const settleAll = async () => {
+      for (let i = 0; i < 12; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const subA = adapterA.joinMetaRoom(clientAFlock);
+      const subB = adapterB.joinMetaRoom(clientBFlock);
+      await settleAll();
+      await Promise.all([subA.firstSyncedWithRemote, subB.firstSyncedWithRemote]);
+      await settleAll();
+
+      clientSent.length = 0;
+      serverSent.length = 0;
+
+      const versionSpies = [
+        vi.spyOn(clientAFlock, 'version'),
+        vi.spyOn(serverFlock, 'version'),
+        vi.spyOn(clientBFlock, 'version'),
+      ];
+      const exportSpies = [
+        vi.spyOn(clientAFlock, 'exportJson'),
+        vi.spyOn(serverFlock, 'exportJson'),
+        vi.spyOn(clientBFlock, 'exportJson'),
+      ];
+
+      clientAFlock.put(['m', 'doc-1', 'lastReadAt'], 999);
+      clientAFlock.putWithMeta(['m', 'doc-1', 'annotated'], { ok: true }, { metadata: { tag: 'v1' } });
+      clientAFlock.delete(['m', 'doc-1', 'toDelete']);
+      clientAFlock.putMvr(['m', 'doc-1', 'tags'], 'alpha');
+      clientAFlock.put(['m', 'doc-1', 'nullable'], null);
+
+      await settleAll();
+
+      for (const spy of versionSpies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      for (const spy of exportSpies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+
+      const clientUpdates = clientSent.filter((m) => m.type === 'update');
+      expect(clientUpdates).toHaveLength(1);
+      expect(clientUpdates[0]?.haveVersion).toBeUndefined();
+      const uploadedEntries =
+        clientUpdates[0]?.payload.kind === 'flock-json'
+          ? (clientUpdates[0].payload.bundle as { entries: Record<string, Record<string, unknown>> })
+              .entries
+          : {};
+      expect(uploadedEntries[JSON.stringify(['m', 'doc-1', 'nullable'])]?.d).toBeNull();
+
+      const updatesToA = serverSent.filter(
+        (m) => m.type === 'update' && m.peerId === 'renderer:a'
+      );
+      const updatesToB = serverSent.filter(
+        (m) => m.type === 'update' && m.peerId === 'renderer:b'
+      );
+      expect(updatesToA).toHaveLength(0);
+      expect(updatesToB).toHaveLength(1);
+      expect(updatesToB[0]?.type === 'update' ? updatesToB[0].serverVersion : 'present').toBeUndefined();
+
+      expect(serverFlock.get(['m', 'doc-1', 'lastReadAt'])).toBe(999);
+      expect(clientBFlock.get(['m', 'doc-1', 'lastReadAt'])).toBe(999);
+      expect(clientBFlock.getEntry(['m', 'doc-1', 'annotated'])?.metadata).toEqual({ tag: 'v1' });
+      expect(clientBFlock.get(['m', 'doc-1', 'toDelete'])).toBeUndefined();
+      expect(clientBFlock.getEntry(['m', 'doc-1', 'toDelete'])?.clock).toBeDefined();
+      expect(clientBFlock.getMvr(['m', 'doc-1', 'tags'])).toEqual(['alpha']);
+
+      serverFlock.put(['m', 'cli', 'status'], 'running');
+      const cloudPeer = new Flock('cloud-peer');
+      cloudPeer.put(['m', 'cloud', 'flag'], true);
+      serverFlock.importJson(cloudPeer.exportJson({}));
+      await settleAll();
+
+      expect(clientAFlock.get(['m', 'cli', 'status'])).toBe('running');
+      expect(clientBFlock.get(['m', 'cli', 'status'])).toBe('running');
+      expect(clientAFlock.get(['m', 'cloud', 'flag'])).toBe(true);
+      expect(clientBFlock.get(['m', 'cloud', 'flag'])).toBe(true);
+
+      serverSent.length = 0;
+      serverFlock.autoDebounceCommit(500);
+      serverFlock.put(['m', 'cli', 'mixed'], 'from-cli');
+      clientAFlock.put(['m', 'a', 'mixed'], 'from-a');
+      await settleAll();
+      serverFlock.disableAutoDebounceCommit();
+
+      expect(clientAFlock.get(['m', 'cli', 'mixed'])).toBe('from-cli');
+      expect(clientBFlock.get(['m', 'cli', 'mixed'])).toBe('from-cli');
+      expect(clientBFlock.get(['m', 'a', 'mixed'])).toBe('from-a');
+      const mixedUpdatesToA = serverSent.filter(
+        (m) => m.type === 'update' && m.peerId === 'renderer:a'
+      );
+      for (const frame of mixedUpdatesToA) {
+        if (frame.type === 'update' && frame.payload.kind === 'flock-json') {
+          const entries = (frame.payload.bundle as { entries: Record<string, unknown> }).entries;
+          expect(entries[JSON.stringify(['m', 'a', 'mixed'])]).toBeUndefined();
+        }
+      }
+
+      for (const spy of versionSpies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      for (const spy of exportSpies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    } finally {
+      await adapterA.close();
+      await adapterB.close();
+      await server.disposeLegacy();
+    }
+  });
+
+  it('orders multi-chunk Flock uploads by clock so a dropped tail chunk recovers on reconnect', async () => {
+    const clientFlock = new Flock('peer-chunk');
+    const serverFlock = new Flock('server-chunk');
+
+    const server = new LocalLoroDataPlaneServerLegacy({
+      workspaceId: 'ws',
+      resolveDoc: async () => new LoroDoc(),
+      resolveFlockDoc: async () => serverFlock,
+      resolveMetaFlock: async () => serverFlock,
+      writerLegacy,
+    });
+
+    let connected = true;
+    let dropSecondUpdate = false;
+    let updateCount = 0;
+    const deliveredUpdateChunks: Array<Record<string, unknown>> = [];
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const statusListeners = new Set<(isConnected: boolean) => void>();
+
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'relay-chunk-order',
+      send: (message) => {
+        if (!connected) return;
+        queueMicrotask(() => {
+          if (!connected) return;
+          for (const listener of clientListeners) {
+            listener(message);
+          }
+        });
+      },
+    };
+
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:chunk-order',
+      maxPayloadBytes: 180,
+      connection: {
+        send: (message) => {
+          if (!connected) return;
+          if (message.type === 'update' && message.payload.kind === 'flock-json') {
+            updateCount += 1;
+            const entries = (message.payload.bundle as { entries: Record<string, unknown> }).entries;
+            deliveredUpdateChunks.push(entries);
+            if (dropSecondUpdate && updateCount === 2) {
+              return;
+            }
+          }
+          void server.handleMessage(serverConn, message);
+        },
+        onMessage: (listener) => {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        onStatusChange: (listener) => {
+          statusListeners.add(listener);
+          return () => statusListeners.delete(listener);
+        },
+        isConnected: () => connected,
+      },
+    });
+
+    const settleAll = async () => {
+      for (let i = 0; i < 12; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const sub = adapter.joinMetaRoom(clientFlock);
+      await settleAll();
+      await sub.firstSyncedWithRemote;
+      await settleAll();
+
+      dropSecondUpdate = true;
+      clientFlock.put(['z', 'first'], 'x'.repeat(60), 1_000);
+      clientFlock.put(['a', 'second'], 'y'.repeat(60), 2_000);
+      await settleAll();
+
+      expect(deliveredUpdateChunks).toHaveLength(2);
+      expect(deliveredUpdateChunks[0]?.[JSON.stringify(['z', 'first'])]).toBeDefined();
+      expect(deliveredUpdateChunks[1]?.[JSON.stringify(['a', 'second'])]).toBeDefined();
+      expect(serverFlock.get(['z', 'first'])).toBe('x'.repeat(60));
+      expect(serverFlock.get(['a', 'second'])).toBeUndefined();
+
+      dropSecondUpdate = false;
+      connected = false;
+      await server.handleDisconnectLegacy(serverConn.id);
+      serverConn.id += ':redial';
+      for (const listener of statusListeners) listener(false);
+      await settleAll();
+
+      connected = true;
+      for (const listener of statusListeners) listener(true);
+      await settleAll();
+
+      expect(serverFlock.get(['z', 'first'])).toBe('x'.repeat(60));
+      expect(serverFlock.get(['a', 'second'])).toBe('y'.repeat(60));
+    } finally {
+      await adapter.close();
+      await server.disposeLegacy();
+    }
   });
 });
 

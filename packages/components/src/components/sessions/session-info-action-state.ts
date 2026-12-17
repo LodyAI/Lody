@@ -1,7 +1,6 @@
 import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
-  SessionPullRequestReadiness,
   PrStatus,
 } from '@lody/shared';
 
@@ -12,7 +11,9 @@ export type SessionInfoBarGitHubActionId =
   | 'fix-ci-errors'
   | 'resolve-conflicts'
   | 'ready-for-review'
-  | 'merge';
+  | 'merge'
+  | 'merge-when-ready'
+  | 'auto-deliver';
 
 const SESSION_TURN_GITHUB_ACTION_IDS = new Set<SessionInfoBarGitHubActionId>([
   'create-pr',
@@ -40,10 +41,19 @@ export function resolveSessionInfoBarGitHubActionIds({
   isAgentBusy,
   prCiState,
   prMergeState,
-  prReadiness,
   prStatus,
+  prMergeQueueEnabled = false,
+  prQueuedForMerge = false,
+  prAutoMergeEnabled = false,
+  canEnableAutoMerge = false,
+  canAutoDeliver = false,
 }: {
   canShowGitHubActions: boolean;
+  /**
+   * Auto delivery can be started here: the Session's automation settings are
+   * reachable, the workspace observes PRs, and it is not already on.
+   */
+  canAutoDeliver?: boolean;
   /** Direct GitHub mutation API is available, independently of summary observation. */
   canMutatePr: boolean;
   hasExistingPr: boolean;
@@ -59,8 +69,15 @@ export function resolveSessionInfoBarGitHubActionIds({
   isAgentBusy: boolean;
   prCiState?: SessionPullRequestCiState | null;
   prMergeState?: SessionPullRequestMergeState | null;
-  prReadiness?: SessionPullRequestReadiness | null;
   prStatus?: PrStatus | null;
+  /** Target base branch has a GitHub merge queue enabled. */
+  prMergeQueueEnabled?: boolean;
+  /** PR is already in a GitHub merge queue. */
+  prQueuedForMerge?: boolean;
+  /** PR already has GitHub auto-merge ("Merge when ready") enabled. */
+  prAutoMergeEnabled?: boolean;
+  /** Viewer can enable GitHub auto-merge ("Merge when ready") on this PR. */
+  canEnableAutoMerge?: boolean;
 }): SessionInfoBarGitHubActionId[] {
   if (!canShowGitHubActions || isAgentBusy) return [];
 
@@ -97,9 +114,19 @@ export function resolveSessionInfoBarGitHubActionIds({
     if (prCiState === 'f' || prCiState === 'e') {
       actions.push('fix-ci-errors');
     }
-    if (canMutatePr && prReadiness === 'y') {
-      actions.push('merge');
+    // Offer Merge whenever GitHub would accept it: clean, or unstable (checks
+    // still running or failing but not required). When blocked or behind, offer
+    // Merge when ready if the viewer can enable GitHub auto-merge. Skip both
+    // once the PR is already queued or armed for auto-merge.
+    if (canMutatePr && !prQueuedForMerge && !prAutoMergeEnabled) {
+      if (prMergeState === 'c' || prMergeState === 'u' || (prMergeQueueEnabled && prMergeState === 'h')) {
+        actions.push('merge');
+      } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
+        actions.push('merge-when-ready');
+      }
     }
+    // Last: handing the remaining steps to Lody never outranks doing one now.
+    if (canAutoDeliver) actions.push('auto-deliver');
     return actions;
   }
 
@@ -117,5 +144,6 @@ export function resolveSessionInfoBarGitHubActionIds({
   if (workspaceDirty) {
     actions.push('commit-and-push');
   }
+  if (hasChanges && canAutoDeliver) actions.push('auto-deliver');
   return actions;
 }

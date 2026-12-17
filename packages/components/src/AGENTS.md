@@ -22,11 +22,23 @@ bound, so the windowed path avoids mirroring it into memory as an array. Everyth
 `getState()` has no `history` key and `setState` receives a draft without one,
 so the ordinary spellings of a second path do not compile. What types cannot
 close is a deliberate escape — a cast that puts the key back, or reaching past
-the store into the raw `LoroDoc` — and
-`tests/no-materialized-history-in-components.test.ts` fails on those. No component reads the raw history list; composition injects the shared reader.
+the store into the raw `LoroDoc`. Do not bypass these boundaries. No component
+reads the raw history list; composition injects the shared reader.
 
 Full-history actions use the authoritative consistent full-read operation.
 Performance comparisons must use the current full-Mirror baseline.
+
+## Image previews
+
+Pending local images use only scoped host previews. Published `r2` images retain local-first previews and authenticated cloud fallback when unavailable. Follow [rendering](components/ai-gui/session-files-rendering.md) for image publication and cache behavior. Sends, schedules, and replay preserve image identity without capability preflights. Plaintext desktop sends prepare known matching targets locally; protected sends and schedules always use encrypted transfer for unprepared attachments.
+
+## Conversation exports
+
+Conversation Markdown/PNG exports use `usePlaintextCopy` before capture and
+repeat runtime admission and its source guard before output. Unknown cloud mode
+cannot authorize a copy; encrypted copies require a fresh explicit choice.
+Cancellation retains selection and cannot remove a user destination.
+[Ownership](hooks/README.md#explicit-plaintext-copies).
 
 ## Lightweight hosted entries
 
@@ -42,11 +54,11 @@ Performance comparisons must use the current full-Mirror baseline.
 
 ## Soft-keyboard viewport handling
 
-- Non-iOS side drawers without snap points use `ui/drawer.tsx`'s live
-  viewport bottom inset on native shells or explicit `repositionInputs={true}`.
-  Never cache a keyboard-shrunken drawer height or infer keyboard visibility from focus:
-  Android-compatible shells can resize the WebView and retain input focus on hide.
-  Preserve the separate iOS native keyboard offset and bottom-sheet handling.
+- Side drawers without snap points keep CSS sizing on native shells or explicit
+  `repositionInputs={true}`. `ui/drawer.tsx` disables Vaul's cached height there:
+  iOS surfaces own their native keyboard offset; other hosts use its live viewport
+  bottom inset. Never cache a focused drawer's height across folds/rotation or infer
+  keyboard visibility from focus. Preserve separate bottom-sheet handling.
   `repositionInputs={false}` explicitly opts out of both Vaul repositioning and
   this inset; callers using it own their keyboard layout.
 
@@ -99,31 +111,31 @@ Performance comparisons must use the current full-Mirror baseline.
   focus/visibility restoration reconciles too. Keep the timer independent of count
   changes and mount it only in the ready workspace's elected window.
 
-- Authenticated workspace switches keep `MainLayout` mounted: the sidebar and
-  workspace identity are stable chrome, while the content pane shows a scoped
-  placeholder until route, runtime, and doc-meta ownership agree. Pending scope
-  still fails closed — never retain the previous workspace's rows or `<Outlet />`
-  content — and passes `workspaceReady={false}` so workspace-owned background work
-  and the mobile workspace stack do not start early. The workspace identity's
-  syncing state follows that same scoped readiness, not the coarser connection
-  state; an online transport does not imply that workspace data is ready.
-  A cold start (no workspace ready yet in this page) has no layout to keep: it
-  continues the boot shell, and only a real switch says "Switching workspace"
+- Authenticated workspace switches keep `MainLayout`, sidebar and workspace
+  identity mounted. Show a scoped pane placeholder until route, runtime and
+  doc-meta ownership agree. Pending scope fails closed. Never retain the previous
+  workspace's rows or `<Outlet />` content. Pass `workspaceReady={false}` to defer
+  workspace background work and the mobile stack. Workspace syncing follows this
+  scope even when transport is online. Cold starts retain the boot shell until
+  the first workspace is ready.
+  Only a real switch says "Switching workspace"
   ([decision](../../../.agents/notes/implemented/bug-fix/2026-10-16-cold-start-workspace-wait.md)).
+
+- Only required startup imports may request host recovery. Retire requests with
+  their consumers and end recovery on the first ready layout commit.
 
 ## Billing data
 
 - After auth/workspace resolution, preload billing overview into the session-scoped
-  cache for latency only. Permissions, quotas, destructive guards, and Stripe invoice
+  cache for latency only. A rejected preload stays inside its leaf and never reaches
+  the route error boundary. Permissions, quotas, destructive guards, and Stripe invoice
   history remain live/on-demand.
 
 ## ACP selectors
 
-- Built-in Codex reasoning selectors normalize cached options against exact model support
-  in `components/shared/acp-selector-options.ts`: GPT-6 Astra/Sol and GPT-5.6 Sol/Terra
-  expose Max/Ultra; GPT-6 Luna and GPT-5.6 Luna expose Max only. Keep this aligned with
-  the ACP model catalog; a model version threshold cannot represent per-model differences,
-  and cached efforts may belong to a different selected model.
+- Effort ladders follow the selected model: its recorded options, then the adapter's
+  per-model declaration, then `modelReasoningEfforts` (`components/shared/acp-selector-options.ts`).
+  Never hard-code a provider's per-model tiers; cached efforts may belong to another model.
 
 ## ACP authentication
 

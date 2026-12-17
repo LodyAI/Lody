@@ -1,3 +1,4 @@
+import { projectGroupDirectory } from '@/session/worktree/project-worktrees';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,8 +9,8 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import {
-  deriveRepoIdFromGitHubRepo,
   deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -88,6 +89,11 @@ async function resolveTerminalWorkdirForSession(
   const isDirectory = options.isDirectory ?? defaultIsDirectory;
   const homeDir = options.homeDir ?? os.homedir();
   const project = meta.project;
+  if (meta.projectRun)
+    return requireExistingDirectory(
+      path.join(projectGroupDirectory(meta.projectRun), 'worktrees', sessionId),
+      isDirectory
+    );
 
   if (project?.kind === 'local') {
     const rootPath = await options.resolveLocalProjectRootPath(project.localProjectId);
@@ -104,10 +110,17 @@ async function resolveTerminalWorkdirForSession(
     return requireExistingDirectory(rootPath, isDirectory);
   }
 
-  if (meta.repoFullName) {
-    const repoId = deriveRepoIdFromGitHubRepo(meta.repoFullName);
+  const managedRepoId = deriveWorktreeRepoId({
+    project,
+    repoFullName: meta.repoFullName,
+  });
+  if (managedRepoId) {
     return requireExistingDirectory(
-      getWorktreeHostPathFromDotlodyPath(repoId, sessionId, getLodyDataDir(undefined, homeDir)),
+      getWorktreeHostPathFromDotlodyPath(
+        managedRepoId,
+        sessionId,
+        getLodyDataDir(undefined, homeDir)
+      ),
       isDirectory
     );
   }

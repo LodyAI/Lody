@@ -18,7 +18,7 @@ export type MachineFlockFreshness = { confirmed: true } | { confirmed: false; er
 
 // Bind to the CLI's Repo constructors, not the shared package's pnpm peer instance.
 // Unknown failures must not acquire retryability merely because a cache is missing.
-function getSyncRetryability(
+export function getSyncRetryability(
   error: unknown,
   seen = new Set<unknown>(),
   depth = 0
@@ -45,6 +45,16 @@ function getSyncRetryability(
   }
   if (error instanceof Error) return getSyncRetryability(error.cause, path, depth + 1);
   return undefined;
+}
+
+/** Deterministic ACP run-config mismatch against a present, confirmed capability snapshot. */
+export class SessionRunConfigValidationError extends Error {
+  readonly category: 'permission' | 'agent_config';
+  constructor(message: string, category: 'permission' | 'agent_config' = 'agent_config') {
+    super(message);
+    this.name = 'SessionRunConfigValidationError';
+    this.category = category;
+  }
 }
 
 /** Freshness failed and the local replica cannot establish whether a selection is valid. */

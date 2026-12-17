@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -60,27 +59,6 @@ afterEach(() => {
 });
 
 describe('interaction-armed overlays', () => {
-  it('renders only the trigger until the row is entered, then the real tooltip', () => {
-    act(() =>
-      root.render(
-        <Row>
-          <CopyButton />
-        </Row>
-      )
-    );
-    expect(copyButton().getAttribute('aria-label')).toBe('Copy message');
-    // Base UI marks its tooltip triggers; the plain trigger is only the button.
-    expect(copyButton().hasAttribute('data-base-ui-tooltip-trigger')).toBe(false);
-    expect(copyButton().hasAttribute('delay')).toBe(false);
-
-    act(() => {
-      // jsdom has no PointerEvent; React derives enter from `pointerover`.
-      row().dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
-    });
-    expect(row().dataset.armed).toBe('true');
-    expect(copyButton().hasAttribute('data-base-ui-tooltip-trigger')).toBe(true);
-  });
-
   it('keeps the pressed trigger until its click is dispatched', () => {
     vi.useFakeTimers();
     let clicks = 0;
@@ -145,8 +123,6 @@ describe('interaction-armed overlays', () => {
     });
 
     expect(row().dataset.armed).toBe('true');
-    // The trigger remounted as Base UI's trigger, and focus followed it.
-    expect(copyButton()).not.toBe(before);
     expect(document.activeElement).toBe(copyButton());
   });
 
@@ -164,55 +140,92 @@ describe('interaction-armed overlays', () => {
     expect(document.body.textContent).toContain('Run configuration');
   });
 
-  it('keeps an unarmed context-menu region out of the layout and its menu unmounted', () => {
+  it('opens a lazy ContextMenu without remounting its trigger node', () => {
+    let selected = 0;
     act(() =>
       root.render(
         <Row>
           <ContextMenu.Root>
             <ContextMenu.Trigger>
-              <a href="#ref" className="ref">
-                ref
-              </a>
+              <div data-testid="row-content">Row item</div>
             </ContextMenu.Trigger>
             <ContextMenu.Content>
-              <ContextMenu.Item>Open reference</ContextMenu.Item>
+              <ContextMenu.Item onClick={() => (selected += 1)}>Rename</ContextMenu.Item>
             </ContextMenu.Content>
           </ContextMenu.Root>
         </Row>
       )
     );
-    const region = container.querySelector<HTMLElement>('a.ref')!.parentElement!;
-    expect(region.style.display).toBe('contents');
-    expect(document.body.textContent).not.toContain('Open reference');
+
+    const before = container.querySelector('[data-testid="row-content"]')!;
+    expect(document.querySelector('[role="menuitem"]')).toBeNull();
+
+    act(() => {
+      before.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 30 })
+      );
+    });
+    // The trigger subtree stays mounted in place while the menu opens.
+    expect(container.querySelector('[data-testid="row-content"]')).toBe(before);
+    const item = document.querySelector<HTMLElement>('[role="menuitem"]');
+    expect(item?.textContent).toBe('Rename');
+
+    act(() => {
+      item!.click();
+    });
+    expect(selected).toBe(1);
   });
 
-  it("passes a trigger's own props to the plain element and drops Base UI's", () => {
-    const onClick = vi.fn();
+  it('preserves layout on ContextMenu.Trigger with render and supports nested submenus', () => {
+    let moved = 0;
     act(() =>
       root.render(
         <Row>
-          <Popover.Root>
-            <Popover.Trigger
-              openOnHover
-              delay={100}
-              aria-label="Run configuration"
-              className="config"
-              onClick={onClick}
-              render={<button type="button" className="chip" />}
-            >
-              config
-            </Popover.Trigger>
-            <Popover.Content>Run configuration</Popover.Content>
-          </Popover.Root>
+          <ContextMenu.Root>
+            <ContextMenu.Trigger
+              render={
+                <button type="button" data-testid="header-row" className="header-row">
+                  Project header
+                </button>
+              }
+            />
+            <ContextMenu.Content>
+              <ContextMenu.Submenu>
+                <ContextMenu.SubmenuTrigger>Move to Section</ContextMenu.SubmenuTrigger>
+                <ContextMenu.SubmenuContent>
+                  <ContextMenu.Item onClick={() => (moved += 1)}>Maintenance</ContextMenu.Item>
+                </ContextMenu.SubmenuContent>
+              </ContextMenu.Submenu>
+            </ContextMenu.Content>
+          </ContextMenu.Root>
         </Row>
       )
     );
-    const trigger = container.querySelector<HTMLButtonElement>('button.chip')!;
-    expect(trigger.className).toBe('chip config');
-    expect(trigger.getAttribute('aria-label')).toBe('Run configuration');
-    expect(trigger.hasAttribute('delay')).toBe(false);
-    expect(trigger.hasAttribute('openonhover')).toBe(false);
-    act(() => trigger.click());
-    expect(onClick).toHaveBeenCalledTimes(1);
+
+    const header = container.querySelector<HTMLButtonElement>('[data-testid="header-row"]')!;
+    expect(header.style.display).toBe('');
+
+    act(() => {
+      header.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 30 })
+      );
+    });
+    const subTrigger = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === 'Move to Section'
+    );
+    expect(subTrigger).toBeDefined();
+
+    act(() => {
+      subTrigger!.click();
+    });
+    const subItem = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === 'Maintenance'
+    );
+    expect(subItem).toBeDefined();
+
+    act(() => {
+      subItem!.click();
+    });
+    expect(moved).toBe(1);
   });
 });

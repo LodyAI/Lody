@@ -1,9 +1,8 @@
 import { RoleMemoryPicker } from './memory-setting';
-import { useEffect, useMemo, useState } from 'react';
-import * as stylex from '@stylexjs/stylex';
-import { Plus } from 'lucide-react';
+import type { SettingsTabId } from '@/components/settings/settings-tabs';
+import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import {
   getServerNow,
@@ -20,6 +19,7 @@ import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-option
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useWorkspaceAgentRoleActions } from '@/hooks/use-workspace-agent-roles';
 import {
   applyAgentRoleRunConfigDefaults,
@@ -36,17 +36,13 @@ import {
   type AgentRoleFormValue,
 } from '@/lib/agent-role-form';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
-import { Tabs } from '@lody/ui/tabs';
 import { Button } from '@lody/ui/button';
+import { Menu } from '@lody/ui/menu';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
-import { Dialog } from '@/ui/dialog';
-import { AgentRoleForm } from './agent-role-form';
+import { AlertDialog, Dialog } from '@/ui/dialog';
+import { AgentRoleForm, MachineStatusDot, type AddMachineItemProps } from './agent-role-form';
 import { useSettingsPane } from './settings-page-header';
-import {
-  SETTINGS_EDITOR_DIALOG_LAYOUT,
-  SETTINGS_EDITOR_DIALOG_WIDTH,
-  settingsCatalog as catalog,
-} from './surface';
+import { settingsEditorDialogStyles, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
 
 /**
  * A `create` carries its id from the moment the form opens.
@@ -108,6 +104,7 @@ export function AgentRoleEditorDialog({
   source: 'settings' | 'chat_landing' | 'session_composer';
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const postHog = usePostHog();
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
@@ -119,19 +116,30 @@ export function AgentRoleEditorDialog({
   // panel fades out with its form rather than emptying first.
   const { shown: editor, onOpenChangeComplete } = useDialogExitSnapshot(openEditor);
 
-  const [tab, setTab] = useState<'configuration' | 'team'>('configuration');
-  const editorId = openEditor?.mode === 'edit' ? openEditor.role.id : openEditor?.roleId;
-  useEffect(() => {
-    setTab('configuration');
-  }, [editorId]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
+  const [pendingLeave, setPendingLeave] = useState<{
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
+    machineId: MachineId;
+  } | null>(null);
+  const openEditorKey = openEditor
+    ? `${openEditor.mode}:${openEditor.mode === 'edit' ? openEditor.role.id : openEditor.roleId}`
+    : null;
+  // Dirtiness is a user-write flag, not a diff: every onChange path in the form
+  // and memory picker is user-driven (capability defaults are derived, never
+  // written back), and keying the flag by the editor instance resets it when a
+  // different editor opens without an effect.
+  const [dirtyEditorKey, setDirtyEditorKey] = useState<string | null>(null);
+  const dirty = openEditorKey !== null && dirtyEditorKey === openEditorKey;
+  const markDirty = () => {
+    if (openEditorKey) setDirtyEditorKey(openEditorKey);
+  };
 
   const targetMachineIds = editor?.value.targets.map((target) => target.machineId) ?? [];
   const targetMachineKey = targetMachineIds.join('\0');
   // The Role's own machines lead, in authoring order, then every other machine
-  // it could be added to. A target on a machine this user cannot see stays as a
-  // tab so it is never dropped from the Role by saving.
+  // it could be added to. A target on a machine this user cannot see stays
+  // listed so it is never dropped from the Role by saving.
   const machineOptions = useMemo(() => {
     const own = targetMachineKey ? (targetMachineKey.split('\0') as MachineId[]) : [];
     const option = (machineId: MachineId) => {
@@ -221,13 +229,57 @@ export function AgentRoleEditorDialog({
     [editorTarget, selectedAgentConfig, selectorOptions]
   );
 
-  // What "Add to this machine" starts from: the first target with an agent.
+  // What "Add machine" starts from: the first target with an agent.
   const sourceTarget = editorValue?.targets.find((target) => target.agentConfigId);
   const sourceConfig = agentConfigs.find((config) => config.id === sourceTarget?.agentConfigId);
+  const addMachineItem = useMemo(
+    () =>
+      function SuggestedAddMachineItem(props: AddMachineItemProps) {
+        return (
+          <AddAgentRoleTargetItem
+            {...props}
+            source={sourceTarget}
+            sourceConfig={sourceConfig}
+            machineConfigs={agentConfigs.filter(
+              (config) => config.machineId === props.machine.machineId
+            )}
+          />
+        );
+      },
+    [agentConfigs, sourceConfig, sourceTarget]
+  );
+  const targetAgentLabels = useMemo(
+    () =>
+      Object.fromEntries(
+        (editorValue?.targets ?? []).flatMap((target) => {
+          const config = agentConfigs.find((candidate) => candidate.id === target.agentConfigId);
+          return config ? [[target.machineId, config.name]] : [];
+        })
+      ),
+    [agentConfigs, editorValue?.targets]
+  );
 
   const close = () => {
     setError(undefined);
+    setPendingLeave(null);
+    setDirtyEditorKey(null);
     onClose();
+  };
+
+  const leaveForSettings = (leave: {
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
+    machineId: MachineId;
+  }) => {
+    close();
+    openSettings(leave.kind, { machineId: leave.machineId });
+  };
+  const requestLeaveForSettings = (
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>,
+    machineId: MachineId
+  ) => {
+    const leave = { kind, machineId };
+    if (dirty) setPendingLeave(leave);
+    else leaveForSettings(leave);
   };
 
   const save = async () => {
@@ -276,7 +328,7 @@ export function AgentRoleEditorDialog({
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
         style={{ height: 'min(680px, 88dvh)' }}
       >
         <Dialog.Header>
@@ -287,16 +339,11 @@ export function AgentRoleEditorDialog({
           </Dialog.Title>
           <Dialog.Description>{t('settings.agentRoles.dialogDescription')}</Dialog.Description>
         </Dialog.Header>
-        <Tabs.Root value={tab} onValueChange={(value) => setTab(value as 'configuration' | 'team')}>
-          <Tabs.List>
-            <Tabs.Tab value="configuration">{t('settings.agentRoles.configurationTab')}</Tabs.Tab>
-            <Tabs.Tab value="team">{t('settings.agentRoles.teamTab')}</Tabs.Tab>
-          </Tabs.List>
-        </Tabs.Root>
         {editor && editorValue ? (
           <AgentRoleForm
-            tab={tab}
             value={editorValue}
+            targetAgentLabels={targetAgentLabels}
+            addMachineItem={addMachineItem}
             memoryPicker={
               editorTarget ? (
                 <RoleMemoryPicker
@@ -304,40 +351,22 @@ export function AgentRoleEditorDialog({
                   machineId={editorTarget.machineId}
                   value={editorTarget.memory}
                   onChange={(memory) => {
-                    if (openEditor)
+                    if (openEditor) {
+                      markDirty();
                       onChange({
                         ...openEditor,
                         value: putAgentRoleFormTarget(editorValue, { ...editorTarget, memory }),
                       });
+                    }
                   }}
-                />
-              ) : undefined
-            }
-            addTargetPanel={
-              activeMachineId && !editorTarget ? (
-                <AddAgentRoleTargetPanel
-                  key={activeMachineId}
-                  machineId={activeMachineId}
-                  machineLabel={
-                    machineOptions.find((option) => option.machineId === activeMachineId)?.label ??
-                    ''
-                  }
-                  source={sourceTarget}
-                  sourceConfig={sourceConfig}
-                  machineConfigs={machineAgentConfigs}
-                  onAdd={(target) => {
-                    if (openEditor)
-                      onChange({
-                        ...openEditor,
-                        value: putAgentRoleFormTarget(editorValue, target),
-                      });
-                  }}
+                  onAddMemory={() => requestLeaveForSettings('memory', editorTarget.machineId)}
                 />
               ) : undefined
             }
             // A panel fading out is not edited: a change there would reopen it.
             onChange={(value) => {
               if (!openEditor) return;
+              markDirty();
               const nextTarget = getAgentRoleFormTarget(value);
               const modelChanged =
                 nextTarget !== undefined &&
@@ -378,61 +407,78 @@ export function AgentRoleEditorDialog({
             isEditing={editor.mode === 'edit'}
             onSubmit={() => void save()}
             onCancel={close}
+            onAddAgent={(machineId) => requestLeaveForSettings('agents', machineId)}
           />
         ) : null}
+        <AlertDialog.Root
+          open={pendingLeave !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingLeave(null);
+          }}
+        >
+          <AlertDialog.Content>
+            <AlertDialog.Header>
+              <AlertDialog.Title>
+                {t('settings.agentRoles.leaveTitle', 'Leave without saving?')}
+              </AlertDialog.Title>
+              <AlertDialog.Description>
+                {t(
+                  'settings.agentRoles.leaveDescription',
+                  'Your changes to this role will be lost.'
+                )}
+              </AlertDialog.Description>
+            </AlertDialog.Header>
+            <AlertDialog.Footer>
+              <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  if (pendingLeave) leaveForSettings(pendingLeave);
+                }}
+              >
+                {t('settings.agentRoles.leaveConfirm', 'Leave')}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Content>
+        </AlertDialog.Root>
       </Dialog.Content>
     </Dialog.Root>
   );
 }
 
-const styles = stylex.create({
-  addPanel: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '8px' },
-  icon: { width: '14px', height: '14px' },
-});
-
 /**
- * A machine tab the Role does not run on yet: one action that adds it, with the
- * same agent preselected when this machine has one, and what that will be.
+ * One "Add machine" entry: it adds the Role to that machine in one step,
+ * starting from the same agent and settings when the machine has that agent.
+ * Unsupported values are kept and shown as issues on the new row, never dropped.
  */
-function AddAgentRoleTargetPanel({
-  machineId,
-  machineLabel,
+function AddAgentRoleTargetItem({
+  machine,
+  onAdd,
   source,
   sourceConfig,
   machineConfigs,
-  onAdd,
-}: {
-  machineId: MachineId;
-  machineLabel: string;
+}: AddMachineItemProps & {
   source: AgentRoleTargetFormValue | undefined;
   sourceConfig: AgentConfigMeta | undefined;
   machineConfigs: readonly AgentConfigMeta[];
-  onAdd: (target: AgentRoleTargetFormValue) => void;
 }) {
-  const { t } = useTranslation();
-  const { entries } = useMemoryAssociations(machineId);
-  const suggestion = suggestAgentRoleTarget({
-    machineId,
-    source,
-    sourceConfig,
-    machineConfigs,
-    memories: entries,
-  });
-  const suggestedConfig = machineConfigs.find((config) => config.id === suggestion.agentConfigId);
+  const { entries } = useMemoryAssociations(machine.machineId);
   return (
-    <div {...stylex.props(styles.addPanel)}>
-      <p {...stylex.props(catalog.meta)}>
-        {suggestedConfig
-          ? t('settings.agentRoles.form.addToMachineMatched', {
-              machine: machineLabel,
-              agent: suggestedConfig.name,
-            })
-          : t('settings.agentRoles.form.addToMachineHint', { machine: machineLabel })}
-      </p>
-      <Button type="button" size="small" variant="secondary" onClick={() => onAdd(suggestion)}>
-        <Plus aria-hidden="true" {...stylex.props(styles.icon)} />
-        {t('settings.agentRoles.form.addToMachine')}
-      </Button>
-    </div>
+    <Menu.Item
+      icon={<MachineStatusDot online={machine.online} />}
+      onClick={() =>
+        onAdd(
+          suggestAgentRoleTarget({
+            machineId: machine.machineId,
+            source,
+            sourceConfig,
+            machineConfigs,
+            memories: entries,
+          })
+        )
+      }
+    >
+      {machine.label}
+    </Menu.Item>
   );
 }

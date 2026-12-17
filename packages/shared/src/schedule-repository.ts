@@ -1,3 +1,4 @@
+import { readScheduleAuthorization, recordScheduleAuthorization } from './schedule-authorization';
 import type { LoroDoc } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
 
@@ -10,15 +11,28 @@ import {
   getScheduleRoomId,
   readScheduleRegistryRows,
   scheduleRegistryKeys,
+  manualScheduleRunKey,
+  scheduleDefinitionFingerprint,
 } from './schedule-registry';
 import {
   DEFAULT_SCHEDULE_DESTINATION,
+  SCHEDULED_MESSAGE_RETENTION_MS,
   ScheduleActivitySchema,
   ScheduleDefinitionSchema,
+  ScheduleRuntimeRowSchema,
+  ScheduleTriggerSchema,
+  ScheduledMessageSchema,
+  scheduledMessagePrompt,
   ScheduleTombstoneSchema,
   type ScheduleDefinition,
   type ScheduleDocument,
 } from './schedule-types';
+
+export class ScheduleChangedError extends Error {
+  constructor() {
+    super('Schedule changed since removal was requested');
+  }
+}
 
 export type ScheduleDraft = Pick<
   ScheduleDefinition,
@@ -29,8 +43,13 @@ export type ScheduleDraft = Pick<
   | 'overlapPolicy'
   | 'agent'
   | 'project'
+  | 'mcpServerIds'
   | 'retryPolicy'
-> & { prompt: string; destination?: ScheduleDefinition['destination'] };
+> & {
+  prompt: string;
+  message?: ScheduleDocument['message'];
+  destination?: ScheduleDefinition['destination'];
+};
 
 export type ScheduleRepositoryPort = {
   openPersistedDoc: (id: string) => Promise<{ doc: unknown }>;
@@ -39,9 +58,12 @@ export type ScheduleRepositoryPort = {
       scan: () => Iterable<{ key: readonly unknown[]; value?: unknown }>;
       get: (key: string[]) => unknown;
       set: (key: string[], value: never) => unknown;
+      delete?: (key: string[]) => unknown;
     };
   }>;
   flush: () => Promise<void>;
+  /** Permanent local document removal; available on the owning CLI repo. */
+  purgeDoc?: (id: string) => Promise<void>;
 };
 
 /**
@@ -57,15 +79,37 @@ export type ScheduleRepositoryPort = {
  * objects before parsing drops it; every Mirror read of a Schedule goes here.
  */
 export function scheduleDocumentFromMirrorState(
-  state: { definition?: unknown; prompt: string; timeline: ScheduleDocument['timeline'] },
+  state: {
+    definition?: unknown;
+    prompt: string;
+    message?: { payload?: unknown };
+    timeline: ScheduleDocument['timeline'];
+  },
   scheduleId: string
 ): ScheduleDocument | null {
   const parsed = ScheduleDefinitionSchema.safeParse(withoutContainerIds(state.definition));
   if (!parsed.success || parsed.data.scheduleId !== scheduleId) return null;
+  const message =
+    state.message?.payload === undefined
+      ? undefined
+      : ScheduledMessageSchema.safeParse(withoutContainerIds(state.message.payload));
+  if ((message && !message.success) || (parsed.data.messageVersion === 1 && !message?.success))
+    return null;
+  const timeline = withoutContainerIds(state.timeline) as ScheduleDocument['timeline'];
+  const activities = new Set<string>();
   return {
     definition: parsed.data,
-    prompt: state.prompt,
-    timeline: withoutContainerIds(state.timeline) as ScheduleDocument['timeline'],
+    // Complete messages are an atomic payload, not collaboratively appended text.
+    // Concurrent creation can concatenate the legacy LoroText projection.
+    prompt: message?.success ? scheduledMessagePrompt(message.data) : state.prompt,
+    ...(message?.success ? { message: message.data } : {}),
+    timeline: message?.success
+      ? timeline.filter((entry) => {
+          if (activities.has(entry.id)) return false;
+          activities.add(entry.id);
+          return true;
+        })
+      : timeline,
   };
 }
 
@@ -84,7 +128,15 @@ const CID_KEY = '$cid';
 export class ScheduleRepository {
   constructor(
     readonly repo: ScheduleRepositoryPort,
-    readonly workspaceId: WorkspaceId
+    readonly workspaceId: WorkspaceId,
+    private readonly options: {
+      protectedContent?: boolean;
+      /** Encrypted only: this device's signed declaration for a definition or manual run. */
+      signDeclaration?: (
+        document: Pick<ScheduleDocument, 'definition' | 'prompt' | 'message'>,
+        manualRunKey?: string
+      ) => Promise<string>;
+    } = {}
   ) {}
 
   async list() {
@@ -108,8 +160,22 @@ export class ScheduleRepository {
     }
   }
 
-  private async write(document: ScheduleDocument): Promise<void> {
+  /** Encrypted declarations are signed before anything is written. */
+  private async declaration(document: ScheduleDocument, manualRunKey?: string) {
+    if (!this.options.protectedContent) return undefined;
+    if (!this.options.signDeclaration) throw new Error('e2ee_signature_unavailable');
+    return await this.options.signDeclaration(document, manualRunKey);
+  }
+
+  private async write(
+    document: ScheduleDocument,
+    pause = false,
+    assertCurrent?: () => void
+  ): Promise<void> {
+    if (pause && document.definition.enabled)
+      throw new Error('Schedule pause must disable execution');
     const row = buildScheduleRegistryRow(document);
+    const e2eeIntent = pause ? undefined : await this.declaration(document);
     const handle = await this.repo.openPersistedDoc(getScheduleRoomId(row.scheduleId));
     const mirror = new Mirror({
       doc: handle.doc as LoroDoc,
@@ -117,16 +183,26 @@ export class ScheduleRepository {
       ignoreUnknownProperties: true,
     });
     try {
+      assertCurrent?.();
       mirror.setState({
         ...document,
-        // Spread `project` explicitly: it is optional on the definition but a
-        // present (possibly undefined) key in the mirrored map.
-        definition: { ...document.definition, project: document.definition.project },
+        message: { payload: document.message },
+        // Spread optional keys explicitly: they are optional on the definition
+        // but present (possibly undefined) keys in the mirrored map so resetting
+        // back to undefined clears the stored LoroMap entry.
+        definition: {
+          ...document.definition,
+          project: document.definition.project,
+          mcpServerIds: document.definition.mcpServerIds,
+          messageVersion: document.definition.messageVersion,
+        },
         timeline: document.timeline.map((entry) => ({
           ...entry,
           requesterSessionId: entry.requesterSessionId,
         })),
       });
+      if (this.options.protectedContent && !pause)
+        recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, e2eeIntent);
       await this.repo.flush();
       // This publication is the execution gate. An interrupted first flush
       // leaves an orphan definition; no discovery/repair may enable it.
@@ -140,6 +216,7 @@ export class ScheduleRepository {
       ) {
         throw new Error('Schedule was deleted');
       }
+      assertCurrent?.();
       registry.flock.set(scheduleRegistryKeys.schedule(row.scheduleId), row as never);
       await this.repo.flush();
     } finally {
@@ -147,7 +224,7 @@ export class ScheduleRepository {
     }
   }
 
-  private async owned(scheduleId: string, actorId: string): Promise<ScheduleDocument> {
+  async owned(scheduleId: string, actorId: string): Promise<ScheduleDocument> {
     const row = (await this.list()).find((entry) => entry.scheduleId === scheduleId);
     const document = await this.read(scheduleId);
     if (!row || !document) throw new Error('Schedule not found');
@@ -164,7 +241,13 @@ export class ScheduleRepository {
     activationId: string;
     activityId: string;
     create?: boolean;
+    /** Creation only; omitted preserves the ordinary enabled-by-default contract. */
+    initialEnabled?: boolean;
+    assertCurrent?: () => void;
   }): Promise<ScheduleDocument> {
+    args.assertCurrent?.();
+    if (args.initialEnabled !== undefined && !args.create)
+      throw new Error('initialEnabled is only valid when creating a Schedule');
     const previous = args.create
       ? await this.read(args.scheduleId)
       : await this.owned(args.scheduleId, args.actorId);
@@ -172,8 +255,20 @@ export class ScheduleRepository {
     // idempotency comparison must see the same shape on both sides.
     const incoming: ScheduleDraft = {
       ...args.draft,
+      title: args.draft.title.trim(),
+      trigger: ScheduleTriggerSchema.parse(args.draft.trigger),
+      ...(args.draft.mcpServerIds !== undefined
+        ? {
+            mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(
+              args.draft.mcpServerIds
+            ),
+          }
+        : {}),
+      ...(args.draft.message ? { message: ScheduledMessageSchema.parse(args.draft.message) } : {}),
       destination: args.draft.destination ?? DEFAULT_SCHEDULE_DESTINATION,
     };
+    if (previous?.message && !incoming.message)
+      throw new Error('A scheduled message cannot lose its payload');
     const prior = previous?.timeline.find((entry) => entry.id === args.activityId);
     if (prior) {
       const {
@@ -184,6 +279,7 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
       } = previous!.definition;
@@ -195,30 +291,38 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
         prompt: previous!.prompt,
+        ...(previous!.message ? { message: previous!.message } : {}),
       };
       if (
         prior.actorId !== args.actorId ||
         previous!.definition.ownerId !== args.actorId ||
         prior.kind !== (args.create ? 'created' : 'edited') ||
+        (args.initialEnabled !== undefined &&
+          previous!.definition.enabled !== args.initialEnabled) ||
         canonicalScheduleJson(draft) !== canonicalScheduleJson(incoming)
       )
         throw new Error('Idempotency key conflict');
       // Explicit replay completes a doc-first write; discovery never publishes it.
-      await this.write(previous!);
+      await this.write(previous!, false, args.assertCurrent);
       return previous!;
     }
     if (args.create && previous) throw new Error('Schedule id already exists');
-    const { prompt, ...draft } = incoming;
+    const { prompt, message, ...draft } = incoming;
     const definition = ScheduleDefinitionSchema.parse({
       ...draft,
+      ...(message ? { messageVersion: 1 } : {}),
       scheduleId: args.scheduleId,
       ownerId: args.actorId,
-      enabled: previous?.definition.enabled ?? true,
+      enabled: previous?.definition.enabled ?? args.initialEnabled ?? true,
       activationId: args.activationId,
-      activeFrom: args.now,
+      // The one-time slot is also its deterministic activation floor. Devices
+      // creating the same reservation must not fingerprint their local clocks.
+      activeFrom:
+        message && draft.trigger.kind === 'once' ? Date.parse(draft.trigger.at) : args.now,
       createdAt: previous?.definition.createdAt ?? args.now,
       createdBy: previous?.definition.createdBy ?? args.actorId,
       updatedAt: args.now,
@@ -229,8 +333,13 @@ export class ScheduleRepository {
       actorId: args.actorId,
       createdAt: args.now,
     });
-    const document = { definition, prompt, timeline: [...(previous?.timeline ?? []), activity] };
-    await this.write(document);
+    const document = {
+      definition,
+      prompt,
+      ...(message ? { message } : {}),
+      timeline: [...(previous?.timeline ?? []), activity],
+    };
+    await this.write(document, false, args.assertCurrent);
     return document;
   }
 
@@ -253,14 +362,17 @@ export class ScheduleRepository {
         prior.requesterSessionId !== args.requesterSessionId
       )
         throw new Error('Idempotency key conflict');
-      await this.write(document);
+      // An old pause retry must never undo a later human resume.
+      if (!args.enabled && document.definition.enabled) return;
+      await this.write(document, !args.enabled);
       return;
     }
     document.definition = {
       ...document.definition,
       enabled: args.enabled,
       updatedAt: args.now,
-      ...(args.enabled ? { activationId: args.activationId, activeFrom: args.now } : {}),
+      activationId: args.activationId,
+      ...(args.enabled ? { activeFrom: args.now } : {}),
     };
     document.timeline.push(
       ScheduleActivitySchema.parse({
@@ -271,10 +383,85 @@ export class ScheduleRepository {
         createdAt: args.now,
       })
     );
-    await this.write(document);
+    await this.write(document, !args.enabled);
   }
 
-  async delete(scheduleId: string, actorId: string, now: number): Promise<void> {
+  /**
+   * Purge terminal one-time message definitions after their quiet period.
+   *
+   * Retention starts at the owner's terminal runtime projection, not creation,
+   * so editing or a delayed restart cannot shorten the visible history. The
+   * document is removed before its Registry row so a busy or failed purge is
+   * retried on the next evaluation instead of hiding the only retry handle.
+   */
+  async pruneExpiredMessages(args: {
+    now: number;
+    ownerId: string;
+    machineId: string;
+    includeAllMachineOwners?: boolean;
+    retentionMs?: number;
+  }): Promise<string[]> {
+    const purgeDoc = this.repo.purgeDoc?.bind(this.repo);
+    if (!purgeDoc) return [];
+    const registry = await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
+    if (!registry.flock.delete) return [];
+    const remove = (key: string[]) => registry.flock.delete?.(key);
+    const retentionMs = args.retentionMs ?? SCHEDULED_MESSAGE_RETENTION_MS;
+    if (!Number.isFinite(retentionMs) || retentionMs < 0)
+      throw new Error('Invalid scheduled message retention');
+    const purged: string[] = [];
+    for (const row of readScheduleRegistryRows(registry.flock.scan())) {
+      if (
+        !row.scheduledMessage ||
+        row.machineId !== args.machineId ||
+        (!args.includeAllMachineOwners && row.ownerId !== args.ownerId)
+      )
+        continue;
+      const runtime = ScheduleRuntimeRowSchema.safeParse(
+        registry.flock.get(scheduleRegistryKeys.runtime(row.scheduleId, row.machineId))
+      );
+      if (!runtime.success || runtime.data.activationId !== row.activationId) continue;
+      if (
+        runtime.data.messageState !== 'sent' &&
+        runtime.data.messageState !== 'cancelled' &&
+        runtime.data.messageState !== 'failed'
+      )
+        continue;
+      if (args.now - runtime.data.updatedAt < retentionMs) continue;
+      try {
+        await purgeDoc(getScheduleRoomId(row.scheduleId));
+      } catch {
+        // A live detail view or in-flight sync keeps the doc leased. Keep the
+        // row and retry after the lease clears.
+        continue;
+      }
+      registry.flock.set(scheduleRegistryKeys.tombstone(row.scheduleId), {
+        deletedAt: args.now,
+        actorId: args.ownerId,
+      } as never);
+      remove(scheduleRegistryKeys.schedule(row.scheduleId));
+      for (const entry of registry.flock.scan()) {
+        if (
+          (entry.key[0] === 'runtime' || entry.key[0] === 'manual') &&
+          entry.key[1] === row.scheduleId
+        )
+          remove(entry.key.map(String));
+      }
+      await this.repo.flush();
+      purged.push(row.scheduleId);
+    }
+    return purged;
+  }
+
+  async delete(
+    scheduleId: string,
+    actorId: string,
+    now: number,
+    options?: {
+      expected?: Pick<ScheduleDocument, 'definition' | 'prompt'>;
+      assertCurrent?: () => void;
+    }
+  ): Promise<void> {
     const registry = await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
     const tombstone = ScheduleTombstoneSchema.safeParse(
       registry.flock.get(scheduleRegistryKeys.tombstone(scheduleId))
@@ -285,6 +472,27 @@ export class ScheduleRepository {
       return;
     }
     await this.owned(scheduleId, actorId);
+    if (options?.expected) {
+      const handle = await this.repo.openPersistedDoc(getScheduleRoomId(scheduleId));
+      const mirror = new Mirror({
+        doc: handle.doc as LoroDoc,
+        schema: scheduleDocSchema,
+        ignoreUnknownProperties: true,
+      });
+      try {
+        const current = scheduleDocumentFromMirrorState(mirror.getState(), scheduleId);
+        if (
+          !current ||
+          current.definition.ownerId !== actorId ||
+          canonicalScheduleJson({ definition: current.definition, prompt: current.prompt }) !==
+            canonicalScheduleJson(options.expected)
+        )
+          throw new ScheduleChangedError();
+      } finally {
+        mirror.dispose();
+      }
+    }
+    options?.assertCurrent?.();
     registry.flock.set(scheduleRegistryKeys.tombstone(scheduleId), {
       deletedAt: now,
       actorId,
@@ -320,6 +528,25 @@ export class ScheduleRepository {
       )
         throw new Error('Idempotency key conflict');
       return;
+    }
+    if (this.options.protectedContent) {
+      const manualRunKey = manualScheduleRunKey(args.scheduleId, args.manualRunId);
+      const handle = await this.repo.openPersistedDoc(getScheduleRoomId(args.scheduleId));
+      const latest = readScheduleAuthorization(handle.doc as LoroDoc)?.value as
+        | { definitionFingerprint?: unknown }
+        | undefined;
+      // Pause retains its old declaration. A deliberate manual run endorses the
+      // current paused definition without enabling automatic scheduling.
+      const definitionIntent =
+        latest?.definitionFingerprint !== scheduleDefinitionFingerprint(document)
+          ? await this.declaration(document)
+          : undefined;
+      const e2eeIntent = await this.declaration(document, manualRunKey);
+      // Obtain both signatures before appending either declaration.
+      if (definitionIntent !== undefined)
+        recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, definitionIntent);
+      recordScheduleAuthorization(handle.doc as LoroDoc, document, manualRunKey, e2eeIntent);
+      await this.repo.flush();
     }
     registry.flock.set(key, request as never);
     await this.repo.flush();

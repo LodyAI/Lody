@@ -1,12 +1,15 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { describe, expect, it } from 'vitest';
 import { Result } from 'effect';
+import { ClientCustodyError } from '@lody/e2ee-core/services';
+import { PersonalHostError } from '@lody/e2ee-client';
 import {
+  RECORD_SIGNATURE_CONTEXT,
   encodeCbor,
   hashRecordBytes,
-  recordSigningBytes,
   type CborValue,
 } from '@lody/e2ee-core/protocol';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import {
@@ -16,19 +19,18 @@ import {
 } from '../src/lib/e2ee-ledger-history';
 import {
   createPreparedE2eeWorkspace,
-  e2eeCreationChoice,
   e2eeCreationErrorCode,
   isE2eeCreationNotEnabled,
 } from '../src/lib/create-e2ee-workspace';
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readPendingE2eeWorkspace,
   readWorkspaceModeProof,
   repairUnreadableE2eeCaches,
   resetObservedLedgerProgress,
-  retainObservedLedgerCheckpoint,
+  retainObservedLedgerTip,
   retainWorkspaceModeProof,
   saveE2eeGenesisPin,
   savePendingE2eeWorkspace,
@@ -37,6 +39,9 @@ import {
   classifyE2eeControlFailure,
   e2eeControlDiagnostics,
 } from '../src/lib/e2ee-control-failure';
+import { decodeE2eeIpcError, encodeE2eeIpcError } from '@lody/shared/e2ee-ipc-error';
+import { withAccountPairingCode } from '../src/lib/e2ee-account-pairing-ipc';
+import { requestFailureCode } from '../src/lib/e2ee-actionable-failure';
 import { createCloudE2eeWorkspaces } from '../src/providers/cloud-e2ee-workspaces';
 
 class MemoryStorage implements Storage {
@@ -63,27 +68,32 @@ class MemoryStorage implements Storage {
 
 const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
 function historyFixture(commitment = 6) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.from(fill(32, 1)),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = new Uint8Array(
-    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
+  // A synthetic owner device; ledger v2 records name it by deviceId and carry its
+  // composite control signature (formats-v1 §4.1).
+  const owner = testDevice(1);
+  const publicKey = owner.deviceId.toBytes();
   const signed = (body: CborValue) => {
     const bytes = Result.getOrThrow(encodeCbor(body));
-    return Result.getOrThrow(
-      encodeCbor([body, new Uint8Array(sign(null, recordSigningBytes(bytes), privateKey))])
-    );
+    return Result.getOrThrow(encodeCbor([body, owner.control(RECORD_SIGNATURE_CONTEXT, bytes)]));
   };
-  const genesis = signed([1, publicKey, fill(32, 2), fill(16, 3), fill(32, 4), fill(32, 5)]);
+  const genesis = signed([
+    2,
+    1,
+    [
+      owner.bundle.controlPublicKey,
+      owner.bundle.signingPublicKey,
+      owner.bundle.encryptionPublicKey,
+      owner.bundle.transportPublicKey,
+    ],
+    fill(32, 2),
+    fill(16, 3),
+    fill(32, 5),
+  ]);
   const genesisHash = bytesToHex(hashRecordBytes(genesis).toBytes());
+  // Every ledger declares [1, 2] at position 1 (formats-v1 §4.5).
+  const initial = signed([hashRecordBytes(genesis).toBytes(), publicKey, [9, [1, 2]]]);
   const second = signed([
-    hashRecordBytes(genesis).toBytes(),
+    hashRecordBytes(initial).toBytes(),
     publicKey,
     [7, 1, fill(32, commitment), fill(72, 7)],
   ]);
@@ -93,8 +103,8 @@ function historyFixture(commitment = 6) {
     [7, 2, fill(32, 10), fill(72, 11)],
   ]);
   // A genuine Owner capability declaration that this client version cannot verify past.
-  const declaration = signed([hashRecordBytes(second).toBytes(), publicKey, [9, [1]]]);
-  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 2 };
+  const declaration = signed([hashRecordBytes(second).toBytes(), publicKey, [9, [3]]]);
+  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 3 };
   const firstPage: E2eeWorkspaceHistoryPage = {
     workspaceId: 'workspace-1',
     genesisHash,
@@ -107,7 +117,7 @@ function historyFixture(commitment = 6) {
   const secondPage: E2eeWorkspaceHistoryPage = {
     ...firstPage,
     startIndex: 1,
-    recordsHex: [bytesToHex(second)],
+    recordsHex: [bytesToHex(initial), bytesToHex(second)],
     nextCursor: null,
   };
   return {
@@ -127,10 +137,10 @@ describe('encrypted workspace history', () => {
     expect(prefix.records[0]?.body.type).toBe('genesis');
     expect(prefix.locallyPinned).toBe(true);
     const complete = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-    expect(complete.view.length).toBe(2);
+    expect(complete.view.length).toBe(3);
     expect(complete.page.nextCursor).toBeNull();
     expect(complete.view.inspectState().epoch.number).toBe(1);
-    expect(ledgerRecordFields(complete.records[1]!.body)).toMatchObject({
+    expect(ledgerRecordFields(complete.records[2]!.body)).toMatchObject({
       epoch: 1,
       commitment: bytesToHex(fill(32, 6)),
     });
@@ -161,7 +171,7 @@ describe('encrypted workspace history', () => {
     expect(() =>
       appendLedgerHistory(
         prefix,
-        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 3 } },
+        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 4 } },
         fixture.expected
       )
     ).toThrow();
@@ -188,11 +198,11 @@ describe('encrypted workspace history', () => {
     const fixture = historyFixture();
     const storage = new MemoryStorage();
     const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', prefix);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(1);
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', prefix);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(1);
     const complete = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', complete);
-    const observed = readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')!;
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', complete);
+    const observed = readObservedLedgerTip(storage, 'account', 'workspace-1')!;
     const expected = { ...fixture.expected, observed };
     expect(() =>
       appendLedgerHistory(
@@ -209,19 +219,17 @@ describe('encrypted workspace history', () => {
     const forkPrefix = appendLedgerHistory(null, fork.firstPage, expected);
     expect(forkPrefix.continuityPending).toBe(true);
     expect(() => appendLedgerHistory(forkPrefix, fork.secondPage, expected)).toThrow('changed');
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toEqual(observed);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')).toEqual(observed);
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()),
-      length: 3,
+      length: 4,
     };
     const refreshedPrefix = appendLedgerHistory(
       null,
       { ...fixture.firstPage, checkpoint },
       expected
     );
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
-      false
-    );
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(false);
     const longer = appendLedgerHistory(
       refreshedPrefix,
       {
@@ -231,12 +239,10 @@ describe('encrypted workspace history', () => {
       },
       expected
     );
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', longer)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
-      false
-    );
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', longer)).toBe(true);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(false);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
   });
 });
 
@@ -263,8 +269,10 @@ describe('encrypted workspace creation recovery', () => {
       prepareCreation: async (input) => ({
         ...input,
         genesisRecordHex: 'ab',
+        deviceCredentialHash: 'cc'.repeat(32),
         genesisHashHex: genesisHash,
       }),
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create,
       describe: async () => result,
       history: async () => {
@@ -381,13 +389,35 @@ const failureOf = (run: () => unknown) => {
   }
   throw new Error('expected a failure');
 };
+it('a portable host halted after upgrade-required asks for an update, as desktop does', () => {
+  expect(classifyE2eeControlFailure(new PersonalHostError({ code: 'upgrade-required' }))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_upgrade-required'))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+});
+it('does not infer custody recovery from an error message or unwrap a mixed runtime failure', () => {
+  expect(classifyE2eeControlFailure(new Error('LOCKED indeterminate'))).toMatchObject({
+    kind: 'network',
+  });
+  expect(
+    classifyE2eeControlFailure({
+      _tag: 'PersonalRuntimeFailure',
+      code: 'runtime-failed',
+      cause: { reasons: [new ClientCustodyError({ reason: 'locked' }), new Error('close failed')] },
+    })
+  ).toMatchObject({ kind: 'network' });
+});
 
 describe('encrypted workspace recovery classification', () => {
   it('shows the verified prefix and stops at a capability declaration instead of reporting corruption', () => {
     const fixture = historyFixture();
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.declaration).toBytes()),
-      length: 3,
+      length: 4,
     };
     const single = appendLedgerHistory(
       null,
@@ -403,12 +433,12 @@ describe('encrypted workspace recovery classification', () => {
       },
       fixture.expected
     );
-    expect(single.upgradeRequiredAt).toBe(2);
-    expect(single.view.length).toBe(2);
-    expect(single.records.map((record) => record.index)).toEqual([0, 1]);
+    expect(single.upgradeRequiredAt).toBe(3);
+    expect(single.view.length).toBe(3);
+    expect(single.records.map((record) => record.index)).toEqual([0, 1, 2]);
     const storage = new MemoryStorage();
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', single)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(2);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', single)).toBe(true);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(3);
 
     const first = appendLedgerHistory(
       null,
@@ -424,18 +454,46 @@ describe('encrypted workspace recovery classification', () => {
       {
         ...fixture.secondPage,
         checkpoint,
-        startIndex: 2,
+        startIndex: 3,
         recordsHex: [bytesToHex(fixture.declaration)],
       },
       fixture.expected
     );
-    expect(paged.upgradeRequiredAt).toBe(2);
-    expect(paged.records).toHaveLength(2);
+    expect(paged.upgradeRequiredAt).toBe(3);
+    expect(paged.records).toHaveLength(3);
     expect(paged.view).toBe(first.view);
+  });
+
+  it('treats a briefly unavailable ledger store as unreachable, not as records that failed verification', () => {
+    // Seen on a local stack whose storage database went down: the members tab said the
+    // records did not match. The workspace is only unreachable for now.
+    const convexError = Object.assign(new Error('[CONVEX] Uncaught ConvexError'), {
+      data: { code: 'e2ee_ledger_unavailable' },
+    });
+    expect(classifyE2eeControlFailure(convexError)).toEqual({
+      kind: 'network',
+      code: 'e2ee_ledger_unavailable',
+    });
+    expect(classifyE2eeControlFailure(new Error('e2ee_ledger_unavailable'))).toEqual({
+      kind: 'network',
+      code: 'e2ee_ledger_unavailable',
+    });
+    // Records that genuinely fail verification still stop management.
+    expect(
+      classifyE2eeControlFailure(
+        Object.assign(new Error('[CONVEX] Uncaught ConvexError'), {
+          data: { code: 'e2ee_invalid_record' },
+        })
+      )
+    ).toEqual({ kind: 'server', code: 'e2ee_invalid_record' });
   });
 
   it('separates identity conflicts, rollbacks and invalid server history', () => {
     const fixture = historyFixture();
+    expect(classifyE2eeControlFailure(new Error('e2ee_conflict'))).toEqual({
+      kind: 'identity-conflict',
+      code: 'pin-mismatch',
+    });
     expect(
       failureOf(() =>
         appendLedgerHistory(null, fixture.firstPage, {
@@ -518,15 +576,15 @@ describe('encrypted workspace recovery classification', () => {
     const fixture = historyFixture();
     const storage = new MemoryStorage();
     const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', prefix);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-2', {
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', prefix);
+    retainObservedLedgerTip(storage, 'account', 'workspace-2', {
       ...prefix,
       page: { ...prefix.page, workspaceId: 'workspace-2' },
     });
     saveE2eeGenesisPin(storage, 'account', 'workspace-1', fixture.genesisHash);
     expect(resetObservedLedgerProgress(storage, 'account', 'workspace-1')).toBe(1);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toBeNull();
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-2')?.length).toBe(1);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')).toBeNull();
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-2')?.length).toBe(1);
     expect(readE2eeGenesisPin(storage, 'account', 'workspace-1')).toBe(fixture.genesisHash);
   });
 
@@ -560,6 +618,7 @@ describe('encrypted workspace recovery classification', () => {
           user: { id: 'account', email: 'a@example.invalid', name: 'A', image: null },
         }),
         remote: {
+          deleteWorkspace: unexpectedE2eeWorkspaceOperation,
           create: () => Promise.reject(new Error('unused')),
           describe: () => Promise.resolve(descriptor as never),
           history: () => Promise.reject(new Error('unused')),
@@ -601,66 +660,6 @@ describe('encrypted workspace recovery classification', () => {
   });
 });
 
-describe('encrypted workspace creation gate', () => {
-  it('requires both developer toggles for new creation but keeps a saved request resumable', () => {
-    expect(
-      e2eeCreationChoice({
-        featureEnabled: false,
-        selected: true,
-        resumable: false,
-        savedRequests: 0,
-      })
-    ).toEqual({
-      showOption: false,
-      encrypt: false,
-    });
-    expect(
-      e2eeCreationChoice({
-        featureEnabled: true,
-        selected: false,
-        resumable: false,
-        savedRequests: 0,
-      })
-    ).toEqual({
-      showOption: true,
-      encrypt: false,
-    });
-    expect(
-      e2eeCreationChoice({
-        featureEnabled: true,
-        selected: true,
-        resumable: false,
-        savedRequests: 0,
-      })
-    ).toEqual({
-      showOption: true,
-      encrypt: true,
-    });
-    expect(
-      e2eeCreationChoice({
-        featureEnabled: false,
-        selected: false,
-        resumable: true,
-        savedRequests: 1,
-      })
-    ).toEqual({
-      showOption: true,
-      encrypt: true,
-    });
-    expect(
-      e2eeCreationChoice({
-        featureEnabled: false,
-        selected: false,
-        resumable: false,
-        savedRequests: 1,
-      })
-    ).toEqual({
-      showOption: true,
-      encrypt: false,
-    });
-  });
-});
-
 describe('saved creation requests after a server refusal', () => {
   const pending = { accountId: 'account', requestId: 'request-1', name: 'n', slug: 's' };
   const refusing = (failure: unknown) =>
@@ -668,8 +667,10 @@ describe('saved creation requests after a server refusal', () => {
       prepareCreation: async () => ({
         ...pending,
         genesisRecordHex: 'aa',
+        deviceCredentialHash: 'cc'.repeat(32),
         genesisHashHex: 'bb'.repeat(32),
       }),
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw failure;
       },
@@ -686,6 +687,7 @@ describe('saved creation requests after a server refusal', () => {
     'e2ee_creation_not_enabled',
     'e2ee_creation_deleted',
     'e2ee_genesis_already_bound',
+    'e2ee_account_identity_conflict',
     'workspace_slug_taken',
   ])(
     'removes a request the server proved unreserved (%s) and rethrows the refusal',
@@ -716,5 +718,191 @@ describe('saved creation requests after a server refusal', () => {
       failure
     );
     expect(readPendingE2eeWorkspace(storage, 'account')).toEqual(pending);
+  });
+});
+
+it('keeps the prepared credential hash immutable before invoking the cloud creation boundary', async () => {
+  const request = {
+    accountId: 'account',
+    requestId: 'credential-request',
+    name: 'Synthetic',
+    slug: 'synthetic',
+  };
+  const received: unknown[] = [];
+  const port = createCloudE2eeWorkspaces({
+    session: () => ({
+      status: 'authenticated',
+      user: { id: 'account', email: 'a@example.invalid', name: 'A', image: null },
+    }),
+    prepareCreation: async (input) => ({
+      ...input,
+      genesisRecordHex: 'ab',
+      genesisHashHex: '12'.repeat(32),
+      deviceCredentialHash: 'cc'.repeat(32),
+    }),
+    remote: {
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
+      create: async (input) => {
+        received.push(input);
+        throw new Error('synthetic temporary outage');
+      },
+      describe: async () => {
+        throw new Error('unused');
+      },
+      history: async () => {
+        throw new Error('unused');
+      },
+    },
+    refreshWorkspaces: async () => {},
+  });
+  const prepared = await port.prepareCreation!(request);
+  await expect(
+    port.create({
+      ...request,
+      genesisRecordHex: prepared.genesisRecordHex,
+      deviceCredentialHash: 'dd'.repeat(32),
+      developerMode: true,
+    })
+  ).rejects.toThrow('e2ee_preparation_required');
+  expect(received).toEqual([]);
+  const original = {
+    ...request,
+    genesisRecordHex: prepared.genesisRecordHex,
+    deviceCredentialHash: prepared.deviceCredentialHash,
+    developerMode: true as const,
+  };
+  await expect(port.create(original)).rejects.toThrow('synthetic temporary outage');
+  await expect(port.create(original)).rejects.toThrow('synthetic temporary outage');
+  expect(received).toEqual([original, original]);
+});
+
+it('checks observed checkpoints against the verified view when native originals are sparse', () => {
+  const fixture = historyFixture();
+  const storage = new MemoryStorage();
+  const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
+  const before = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
+  retainObservedLedgerTip(storage, 'account', 'workspace-1', before);
+  const extended = appendLedgerHistory(
+    null,
+    {
+      ...fixture.firstPage,
+      recordsHex: [
+        ...fixture.firstPage.recordsHex,
+        ...fixture.secondPage.recordsHex,
+        bytesToHex(fixture.third),
+      ],
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()) },
+      nextCursor: null,
+    },
+    fixture.expected
+  );
+  // Native snapshot origins intentionally omit raw records; the genuine view
+  // still proves the same prefix after qualification from signed originals.
+  expect(
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...extended, records: [] })
+  ).toBe(true);
+  expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
+  const fork = historyFixture(8);
+  const forked = appendLedgerHistory(
+    null,
+    {
+      ...fork.firstPage,
+      recordsHex: [
+        ...fork.firstPage.recordsHex,
+        ...fork.secondPage.recordsHex,
+        bytesToHex(fork.third),
+      ],
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fork.third).toBytes()) },
+      nextCursor: null,
+    },
+    fork.expected
+  );
+  expect(() =>
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...forked, records: [] })
+  ).toThrow('Ledger history changed');
+  expect(() =>
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...prefix, records: [] })
+  ).toThrow('Ledger history rolled back');
+  resetObservedLedgerProgress(storage, 'account', 'workspace-1');
+  expect(
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...extended, records: [] })
+  ).toBe(true);
+  expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
+});
+
+it('shows a portable continuity conflict as stopped verification rather than a network failure', () => {
+  expect(classifyE2eeControlFailure(new PersonalHostError({ code: 'history-conflict' }))).toEqual({
+    kind: 'progress-conflict',
+    code: 'history-conflict',
+  });
+});
+it.each([
+  ['invalid-input', 'server', 'invalid-input'],
+  ['corrupt', 'local-identity', 'e2ee_corrupt'],
+  ['storage', 'local-identity', 'e2ee_storage'],
+  ['unsupported', 'upgrade', 'unsupported'],
+  ['unauthorized', 'auth', 'unauthorized'],
+  ['revoked', 'approval-required', 'revoked'],
+  // Only a host failure that says so is an availability problem.
+  ['network', 'network', undefined],
+  ['closed', 'network', undefined],
+  ['wasm-unavailable', 'wasm-unavailable', 'e2ee_wasm_unavailable'],
+] as const)(
+  'shows a portable %s failure as %s, never as offline unless it is',
+  (code, kind, shown) => {
+    expect(classifyE2eeControlFailure(new PersonalHostError({ code }))).toMatchObject({
+      kind,
+      ...(shown ? { code: shown } : {}),
+    });
+  }
+);
+
+it('round-trips structured E2EE IPC errors and classifies desktop storage/custody-locked failures', async () => {
+  expect(classifyE2eeControlFailure(new Error('e2ee_storage'))).toEqual({
+    kind: 'local-identity',
+    code: 'e2ee_storage',
+  });
+  expect(
+    classifyE2eeControlFailure(
+      new Error("Error invoking remote method 'e2ee.open': Error: e2ee_custody_locked")
+    )
+  ).toEqual({ kind: 'custody-locked', code: 'e2ee_custody_locked' });
+  const rateLimited = encodeE2eeIpcError({
+    kind: 'self-service-rate-limited',
+    code: 'self_service_rate_limited',
+    retryAt: 1_800_000_000_000,
+  });
+  expect(requestFailureCode(new Error(`Error invoking remote: Error: ${rateLimited}`))).toBe(
+    'e2ee_self_service_rate_limited'
+  );
+  expect(decodeE2eeIpcError(rateLimited)).toEqual({
+    kind: 'self-service-rate-limited',
+    code: 'self_service_rate_limited',
+    retryAt: 1_800_000_000_000,
+  });
+  const mismatch = encodeE2eeIpcError({ kind: 'code', code: 'pairing-code-mismatch' });
+  const err = await withAccountPairingCode(
+    Promise.reject(new Error(`Error invoking remote: Error: ${mismatch}`))
+  ).catch((cause: unknown) => cause);
+  expect(err).toMatchObject({ code: 'pairing-code-mismatch' });
+  expect(classifyE2eeControlFailure(new Error('e2ee_wasm_unavailable'))).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(classifyE2eeControlFailure({ _tag: 'ContentError', code: 'wasm-unavailable' })).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'NodeE2eeCustodyError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
   });
 });

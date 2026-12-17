@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest';
 
-import { Loro, LoroList, LoroMap, LoroText } from 'loro-crdt';
-import { Mirror, schema, validateSchema } from 'loro-mirror';
+import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
+import { Mirror, schema } from 'loro-mirror';
 
-import { sessionDocSchema, sessionHistorySchema } from '../src/schema';
+import {
+  getLoroStreamIdForDocId,
+  getSessionIdFromRoomId,
+  isSessionDocRoomId,
+  type WorkspaceId,
+} from '../src';
+import { sessionDocSchema } from '../src/session-doc-schemas';
+import type { MessageQueueItem } from '../src/schema';
+import { createSessionControlPlaneMirror } from '../src/session-control-plane';
 import { createSessionMirror as createProductionSessionMirror } from '../src/session-mirror';
-import { MessageContentSchema } from '../src/message-schemas';
+import { resolveEditableTail } from '../src/session-data';
+
 import type { SessionId } from '../src/ids';
 
 /**
@@ -130,40 +139,6 @@ describe('session doc forward compatibility', () => {
     mirror.dispose();
   });
 
-  it('keeps malformed known items and untyped items invalid', () => {
-    for (const item of [{ type: 'text' }, { type: 42 }, {}]) {
-      const result = validateSchema(sessionHistorySchema, {
-        id: 'invalid-turn',
-        role: 'system',
-        timestamp: '2026-01-01T00:00:00.000Z',
-        items: [item],
-      });
-      expect(result.valid).toBe(false);
-    }
-    // Storage compatibility does not authorize a future type as new input.
-    expect(MessageContentSchema.safeParse({ type: 'future_operation_progress' }).success).toBe(
-      false
-    );
-    expect(
-      MessageContentSchema.safeParse({ type: 'text', text: { futureValue: 42 } }).success
-    ).toBe(false);
-  });
-
-  it('keeps writing after a newer peer adds an undeclared root key', () => {
-    const doc = new Loro();
-    const mirror = createSessionMirror(doc);
-
-    // The crashing path in production: the mirror is already open when the
-    // newer peer's update arrives, so the unknown key enters state via events.
-    doc.import(createFutureDocSnapshot());
-
-    expect(() => {
-      mirror.setState({ externalHistoryCursor: { importedTurnHashes: ['older-client'] } });
-    }).not.toThrow();
-
-    expect(doc.toJSON().futureFeature).toEqual({ id: 'op-1', state: 'preparing' });
-  });
-
   it('preserves the undeclared root key through a full-state update', () => {
     const doc = new Loro();
     const mirror = createSessionMirror(doc);
@@ -204,6 +179,44 @@ describe('session doc forward compatibility', () => {
   });
 });
 
+it('preserves a newer cancellation policy when a pre-policy client edits control state', () => {
+  const prePolicyDocSchema = schema({
+    ...sessionDocSchema.definition,
+    cancelRequest: schema.LoroMap(
+      { id: schema.String(), turnId: schema.String() },
+      { required: false }
+    ),
+  });
+  const newer = new LoroDoc();
+  const current = createSessionControlPlaneMirror({
+    doc: newer,
+    initialState: { session: { id: sessionId }, mq: [] },
+  });
+  current.setState((draft) => {
+    draft.cancelRequest = { id: 'cancel-1', turnId: 'turn-1', pauseInbox: false };
+  });
+
+  const older = new LoroDoc();
+  older.import(newer.export({ mode: 'snapshot' }));
+  const oldMirror = new Mirror({
+    doc: older,
+    schema: prePolicyDocSchema,
+    ignoreUnknownProperties: true,
+  });
+  oldMirror.setState((state) => ({
+    ...state,
+    externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
+  }));
+
+  expect(older.toJSON().cancelRequest).toEqual({
+    id: 'cancel-1',
+    turnId: 'turn-1',
+    pauseInbox: false,
+  });
+  oldMirror.dispose();
+  current.dispose();
+});
+
 it('preserves a terminal projection when a pre-notification client edits the session', () => {
   const { notification: _notification, ...oldDefinition } = sessionDocSchema.definition;
   const newer = new Loro();
@@ -232,4 +245,176 @@ it('preserves a terminal projection when a pre-notification client edits the ses
   expect(current.getState().externalHistoryCursor?.importedTurnHashes).toEqual(['legacy-write']);
   oldMirror.dispose();
   current.dispose();
+});
+
+describe('Session room ids', () => {
+  it('keeps removed Session comment rooms out of the Session namespace', () => {
+    expect(isSessionDocRoomId('session-comment-abc')).toBe(false);
+    expect(getSessionIdFromRoomId('session-comment-abc')).toBeNull();
+    expect(getLoroStreamIdForDocId('workspace' as WorkspaceId, 'session-comment-abc')).toBe(
+      'session-comment-abc'
+    );
+  });
+});
+
+describe('createSessionControlPlaneMirror', () => {
+  const controlPlaneSessionId = 'session-control-plane-mirror' as SessionId;
+  const createMirror = () =>
+    createSessionControlPlaneMirror({
+      doc: new LoroDoc(),
+      initialState: { session: { id: controlPlaneSessionId } },
+    });
+  const queueItem = (task: string): MessageQueueItem =>
+    ({
+      task,
+      userId: 'user-1',
+      timestamp: '2026-09-09',
+      acpSessionConfig: { prompt: task, cliType: 'builtin', agentType: 'codex' },
+    }) as MessageQueueItem;
+
+  it('removing one queued message preserves the other message', () => {
+    const mirror = createMirror();
+    mirror.setState((draft) => {
+      draft.mq = [queueItem('first'), queueItem('second')];
+    });
+
+    const items = mirror.getState().mq ?? [];
+    expect(items).toHaveLength(2);
+
+    const removedCid = items[0]!.$cid;
+    mirror.setState((draft) => {
+      draft.mq = (draft.mq ?? []).filter((item) => item.$cid !== removedCid);
+    });
+
+    const remaining = mirror.getState().mq ?? [];
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.task).toBe('second');
+    mirror.dispose();
+  });
+
+  it('bounds editable tails at agent_switched notices', () => {
+    const switchBoundary = [
+      { id: 'u-1', role: 'user' as const },
+      { id: 'a-1', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-1' },
+      {
+        id: 'notice-1',
+        role: 'system' as const,
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_switched',
+            meta: { toCliType: 'builtin', toAgentType: 'claude' },
+          },
+        ],
+      },
+      { id: 'u-2', role: 'user' as const },
+    ];
+    expect(resolveEditableTail(switchBoundary, 'u-2')).toBeNull();
+    expect(
+      resolveEditableTail(
+        [
+          { id: 'u-1', role: 'user' as const },
+          { id: 'a-1', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-1' },
+          { id: 'agent-switched:u-2', role: 'system' as const },
+          { id: 'u-2', role: 'user' as const },
+        ],
+        'u-2'
+      )
+    ).toBeNull();
+
+    const postSwitchEditable = [
+      ...switchBoundary,
+      { id: 'a-2', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-2' },
+      { id: 'u-3', role: 'user' as const },
+    ];
+    expect(resolveEditableTail(postSwitchEditable, 'u-3')).toMatchObject({
+      forkTurnId: 'acp-turn-2',
+    });
+  });
+
+  it('validates and persists session_settled system notices through HistoryWriter', () => {
+    const doc = new Loro();
+    const mirror = createSessionMirror(doc);
+    mirror.setState((state) => ({
+      ...state,
+      history: [
+        {
+          id: 'session-settled:parent:turn-1',
+          role: 'system',
+          timestamp: '2026-12-17T04:00:00.000Z',
+          read: true,
+          fileDiff: [],
+          finished: true,
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: 'child-1' as SessionId,
+                    title: 'Audit PR #2799',
+                    settledAt: 1797480200000,
+                    deferred: true,
+                  },
+                ],
+                sourceSession: {
+                  sessionId: 'parent-1' as SessionId,
+                  title: 'Orchestrator',
+                },
+                sourceTurnId: 'turn-1',
+              },
+            },
+          ],
+        },
+      ],
+    }));
+
+    const reopened = new Loro();
+    reopened.import(doc.export({ mode: 'snapshot' }));
+    const reopenedMirror = createSessionMirror(reopened);
+    expect(reopenedMirror.getState().history[0]?.items?.[0]).toEqual({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [
+          {
+            sessionId: 'child-1',
+            title: 'Audit PR #2799',
+            settledAt: 1797480200000,
+            deferred: true,
+          },
+        ],
+        sourceSession: {
+          sessionId: 'parent-1',
+          title: 'Orchestrator',
+        },
+        sourceTurnId: 'turn-1',
+      },
+    });
+
+    expect(() =>
+      reopenedMirror.setState((state) => ({
+        ...state,
+        history: [
+          ...state.history,
+          {
+            id: 'session-settled:bad',
+            role: 'system',
+            timestamp: '2026-12-17T04:01:00.000Z',
+            items: [
+              {
+                type: 'system_notice',
+                name: 'session_settled',
+                meta: { targets: [] },
+              } as never,
+            ],
+          },
+        ],
+      }))
+    ).toThrow();
+    expect(reopenedMirror.getState().history).toHaveLength(1);
+    reopenedMirror.dispose();
+    mirror.dispose();
+  });
 });

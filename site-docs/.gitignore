@@ -3,13 +3,15 @@
 out
 src/routeTree.gen.ts
 public/sitemap.xml
+public/sitemap-*.xml
 public/docs-search.json
 public/llms.txt
 public/llms-full.txt
 public/rss.xml
-public/rss-zh.xml
+public/rss-*.xml
 lib/blog-reading-time.generated.ts
 lib/docs-faq.generated.ts
+lib/views-i18n.generated.ts
 
 # Local review recordings / stills — never commit
 review-assets/

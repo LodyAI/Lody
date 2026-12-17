@@ -2,7 +2,7 @@ import { startProcessLegacy } from '@lody/shared/node/process'
 import { appendFileSync, existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, net } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import { loadSparkleBridge, type SparkleBridge } from 'electron-sparkle-updater'
 import type {
@@ -12,6 +12,7 @@ import type {
 } from '@lody/shared/electron-ipc'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import { formatUnknownError } from '../utils'
+import { quitAndRelaunch } from '../relaunch-intent'
 import { setAppQuitting } from '../window-state'
 import {
   resolveLinuxDebInstallPlan,
@@ -21,6 +22,7 @@ import {
 import { readUpdaterReleaseMetadata } from './app-updater-metadata'
 import { sparkleEventToStatePatch } from './app-updater-sparkle-events'
 import {
+  findLatestSparkleFeedVersion,
   resolveSparkleAddonPath,
   resolveSparkleAppcastUrl,
   shouldUseSparkleUpdater,
@@ -28,6 +30,7 @@ import {
 } from './app-updater-sparkle-policy'
 
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
+const SPARKLE_CHECK_TIMEOUT_MS = 60_000
 const LODY_UPDATER_STATE_EVENT = IPC_PUSH_CHANNELS.updaterState
 
 function readNonEmptyString(value: unknown): string | undefined {
@@ -87,11 +90,16 @@ export class AppUpdaterService {
   private listenersAttached = false
   private checkInFlight = false
   private intervalRef: NodeJS.Timeout | null = null
+  private sparkleCheckTimer: NodeJS.Timeout | undefined
   private sparkleBridge: SparkleBridge | null = null
   /** Package electron-updater has on disk, cleared when a newer one supersedes it. */
   private downloadedFile: string | undefined
   private errorCount = 0
   private installInFlight = false
+  /** A Sparkle install this service started still holds the app-quitting flag. */
+  private sparkleInstallRequested = false
+  private sparkleFeedPollInFlight = false
+  private lastSparkleSupersededKey: string | undefined
 
   constructor(private readonly options: { enabled?: boolean } = {}) {}
 
@@ -110,12 +118,21 @@ export class AppUpdaterService {
       })
       return
     }
+    if (this.sparkleBridge) {
+      this.startSparkleParkedUpdatePoll()
+      return
+    }
 
     const sparkleBridge = this.tryLoadSparkleBridge()
     if (sparkleBridge) {
       this.sparkleBridge = sparkleBridge
       this.attachSparkleEventHandler(sparkleBridge)
+      // Once a quit starts, the quit barrier owns the app-quitting flag.
+      app.on('before-quit', () => {
+        this.sparkleInstallRequested = false
+      })
       sparkleBridge.setAutomaticChecks(true)
+      this.startSparkleParkedUpdatePoll()
       return
     }
 
@@ -146,7 +163,9 @@ export class AppUpdaterService {
     }, UPDATE_CHECK_INTERVAL_MS)
   }
 
+  /** Stop periodic checks; a recovered quit calls `start()` again to resume them. */
   stop(): void {
+    this.started = false
     if (this.intervalRef) {
       clearInterval(this.intervalRef)
       this.intervalRef = null
@@ -161,9 +180,17 @@ export class AppUpdaterService {
       }
     }
     if (this.sparkleBridge) {
+      if (this.state.phase === 'checking' || this.state.phase === 'downloading') {
+        return {
+          started: false,
+          error: 'check_in_progress'
+        }
+      }
       try {
         this.setState({
           phase: 'checking',
+          availableVersion: undefined,
+          downloadedVersion: undefined,
           error: undefined,
           checkedAtMs: Date.now(),
           percent: undefined,
@@ -218,9 +245,11 @@ export class AppUpdaterService {
     if (this.sparkleBridge) {
       try {
         setAppQuitting(true)
+        this.sparkleInstallRequested = true
         this.sparkleBridge.installUpdateNow()
         return { ok: true }
       } catch (error) {
+        this.sparkleInstallRequested = false
         setAppQuitting(false)
         const message = formatUnknownError(error)
         this.setState({
@@ -324,9 +353,9 @@ export class AppUpdaterService {
     }
 
     // Close handlers must not hide windows and block the updater-driven quit.
+    // The relaunch is armed only once the quit can no longer be cancelled.
     setAppQuitting(true)
-    app.relaunch()
-    app.quit()
+    void quitAndRelaunch()
     return { ok: true }
   }
 
@@ -409,11 +438,69 @@ export class AppUpdaterService {
     bridge.setEventHandler((event) => {
       try {
         const patch = sparkleEventToStatePatch(event, Date.now())
-        if (patch) this.setState(patch)
+        if (!patch) return
+        // A failed install leaves the app running, so close-to-hide must apply again.
+        if (patch.phase === 'error' && this.sparkleInstallRequested) {
+          this.sparkleInstallRequested = false
+          setAppQuitting(false)
+        }
+        this.setState(patch)
       } catch (error) {
         console.log(`[sparkle] event handler failed: ${formatUnknownError(error)}`)
       }
     })
+  }
+
+  private startSparkleParkedUpdatePoll(): void {
+    if (this.intervalRef) return
+    this.intervalRef = setInterval(() => {
+      void this.checkForSupersedingSparkleUpdate()
+    }, UPDATE_CHECK_INTERVAL_MS)
+  }
+
+  private async checkForSupersedingSparkleUpdate(): Promise<void> {
+    if (!this.sparkleBridge || this.sparkleFeedPollInFlight || this.sparkleInstallRequested) return
+    if (this.state.phase !== 'downloaded') return
+    const downloadedVersion = readNonEmptyString(this.state.downloadedVersion)
+    if (!downloadedVersion) return
+
+    const feedUrl =
+      typeof this.sparkleBridge.getFeedUrl === 'function'
+        ? readNonEmptyString(this.sparkleBridge.getFeedUrl())
+        : undefined
+    if (!feedUrl) return
+
+    this.sparkleFeedPollInFlight = true
+    try {
+      const response = await net.fetch(feedUrl, {
+        signal: AbortSignal.timeout(15_000)
+      })
+      if (!response.ok) return
+      const xml = await response.text()
+      const latestVersion = findLatestSparkleFeedVersion(xml, { arch: process.arch })
+      if (
+        !latestVersion ||
+        latestVersion === downloadedVersion ||
+        latestVersion === this.state.currentVersion
+      ) {
+        return
+      }
+      if (
+        this.state.phase !== 'downloaded' ||
+        this.state.downloadedVersion !== downloadedVersion ||
+        this.sparkleInstallRequested
+      ) {
+        return
+      }
+      const supersedeKey = `${downloadedVersion}->${latestVersion}`
+      if (this.lastSparkleSupersededKey === supersedeKey) return
+      this.lastSparkleSupersededKey = supersedeKey
+      await this.checkForUpdates()
+    } catch {
+      return
+    } finally {
+      this.sparkleFeedPollInFlight = false
+    }
   }
 
   private isUpdaterEnabled(): boolean {
@@ -518,6 +605,16 @@ export class AppUpdaterService {
       ...this.state,
       ...nextPartialState,
       currentVersion: app.getVersion()
+    }
+    if (this.sparkleBridge && this.state.phase === 'checking') {
+      this.sparkleCheckTimer ??= setTimeout(() => {
+        const message = 'Sparkle update check timed out'
+        createUpdaterLogger().warn(message)
+        this.recordError(message)
+      }, SPARKLE_CHECK_TIMEOUT_MS)
+    } else if (this.sparkleCheckTimer) {
+      clearTimeout(this.sparkleCheckTimer)
+      this.sparkleCheckTimer = undefined
     }
     this.emitState()
   }

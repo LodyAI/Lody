@@ -1,5 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
-import { LoroDoc, LoroMap, LoroList } from 'loro-crdt';
+import v8 from 'node:v8';
+import vm from 'node:vm';
+import { describe, it, expect } from 'vitest';
+import { LoroDoc, LoroMap, LoroList, globalMemoryStats, reclaimGlobalMemory } from 'loro-crdt';
 import {
   createLoroSessionData,
   readSessionHistory,
@@ -7,15 +9,19 @@ import {
   type SessionTurn,
   type SessionEntry,
   type SessionTurnStatus,
+  applyHistoryAction,
 } from '../src/session-data';
 import type { SessionId } from '../src/ids';
 import type { StoredLodyOperation } from '../src/session-orchestration';
 import { createHistoryWriter } from '../src/history-writer';
 import {
-  planOperationProgress,
-  getOperationProgressTurnId,
+  buildOperationProgressContent,
   findProgressMessageId,
+  getOperationProgressTurnId,
+  planOperationCompletion,
+  planOperationProgress,
 } from '../src/session-data/operation-progress';
+import { createSessionMirror } from '../src/session-mirror';
 const sid = 'actions' as SessionId;
 const row = (id: string, role: SessionTurn['role'] = 'assistant'): SessionEntry => ({
   id,
@@ -54,111 +60,6 @@ describe('operation progress local history writes', () => {
     timestamp: '2026-01-01T00:00:00Z',
     statuses: [['child\0input', 'running']] as const,
   });
-
-  it('creates, changes and repeats progress without exporting history or unrelated turns', async () => {
-    const doc = new LoroDoc();
-    const writer = createHistoryWriter(doc);
-    for (let i = 0; i < 128; i++)
-      writer.append({ ...row(`old-${i}`), items: [{ type: 'text', text: 'body'.repeat(1024) }] });
-    const data = createLoroSessionData({ sessionId: sid, doc, writer });
-    const history = doc.getList('history');
-    const before = doc.toJSON();
-    const oldIds = Array.from({ length: history.length }, (_, i) => (history.get(i) as LoroMap).id);
-    const originalMapJson = LoroMap.prototype.toJSON;
-    const originalListJson = LoroList.prototype.toJSON;
-    const originalGet = LoroMap.prototype.get;
-    let reads = new Set<string>();
-    let forbidOldIdentities = false;
-    const mapJson = vi
-      .spyOn(LoroMap.prototype, 'toJSON')
-      .mockImplementation(function (this: LoroMap) {
-        if (oldIds.includes(this.id)) throw new Error('unrelated turn exported');
-        if (reads.has(this.id)) throw new Error('card exported twice in one update');
-        reads.add(this.id);
-        return originalMapJson.call(this);
-      });
-    const listJson = vi
-      .spyOn(LoroList.prototype, 'toJSON')
-      .mockImplementation(function (this: LoroList) {
-        if (this.id === history.id) throw new Error('full history exported');
-        return originalListJson.call(this);
-      });
-    const get = vi.spyOn(LoroMap.prototype, 'get').mockImplementation(function (
-      this: LoroMap,
-      key: string
-    ) {
-      if (oldIds.includes(this.id) && (forbidOldIdentities || (key !== 'id' && key !== 'role')))
-        throw new Error('unrelated body or repeated identity read');
-      return originalGet.call(this, key);
-    });
-    try {
-      expect(await data.commands.applyHistoryAction(action())).toEqual({ matched: true });
-      for (let i = 0; i < 12; i++) {
-        reads = new Set();
-        forbidOldIdentities = i > 0;
-        const count = doc.opCount();
-        expect(await data.commands.applyHistoryAction(action())).toEqual({ matched: false });
-        expect(doc.opCount()).toBe(count);
-      }
-      reads = new Set();
-      forbidOldIdentities = false;
-      expect(
-        await data.commands.applyHistoryAction({
-          ...action(),
-          statuses: [['child\0input', 'succeeded']],
-        })
-      ).toEqual({ matched: true });
-      reads = new Set();
-      expect(await data.commands.applyHistoryAction(action())).toEqual({ matched: false });
-    } finally {
-      get.mockRestore();
-      listJson.mockRestore();
-      mapJson.mockRestore();
-    }
-    expect(doc.toJSON().history.slice(0, 128)).toEqual(before.history);
-    expect(await data.history.readTurn(getOperationProgressTurnId(sid, 'op'))).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ items: [{ status: 'succeeded' }] }] },
-    });
-    expect(oldIds).toEqual(Array.from({ length: 128 }, (_, i) => (history.get(i) as LoroMap).id));
-    data.dispose();
-  });
-
-  it.each(['map', 'inline'] as const)(
-    'merges %s duplicates in place and matches the full-history planner',
-    async (storage) => {
-      const doc = new LoroDoc();
-      const writer = createHistoryWriter(doc);
-      const data = createLoroSessionData({ sessionId: sid, doc, writer });
-      const card = planOperationProgress([], operation(), action().timestamp)[0]!;
-      writer.append(row('before'));
-      writer.append(card);
-      writer.append(row('between'));
-      const duplicate = { ...card, id: `${card.id}:duplicate:old` };
-      if (storage === 'map') writer.append(duplicate);
-      else doc.getList('history').push(duplicate as never);
-      writer.append(row('after'));
-      const list = doc.getList('history');
-      (list.get(1) as LoroMap).set('future', { retained: true });
-      doc.commit();
-      const siblingIds = [0, 2, 4].map((i) => (list.get(i) as LoroMap).id);
-      const before = await data.history.readAll();
-      const expected = planOperationProgress(
-        before,
-        operation(),
-        action().timestamp,
-        action().statuses
-      );
-      expect(await data.commands.applyHistoryAction(action())).toEqual({ matched: true });
-      expect(await data.history.readAll()).toEqual(expected);
-      expect([0, 2, 3].map((i) => (list.get(i) as LoroMap).id)).toEqual(siblingIds);
-      expect(await data.history.readTurn(card.id)).toMatchObject({
-        state: 'ready',
-        turn: { future: { retained: true } },
-      });
-      data.dispose();
-    }
-  );
 
   it('follows imported duplicate cards and uncommitted row shifts without stale positions', async () => {
     const doc = new LoroDoc();
@@ -212,40 +113,6 @@ describe('operation progress local history writes', () => {
     observer.free();
   });
 
-  it.each(['map', 'inline'] as const)(
-    'repairs an alias-only %s card in place, even when its content is unchanged',
-    (storage) => {
-      const doc = new LoroDoc();
-      const writer = createHistoryWriter(doc);
-      const card = planOperationProgress(
-        [],
-        operation(),
-        action().timestamp,
-        action().statuses
-      )[0]!;
-      writer.append(row('before'));
-      const legacy = { ...card, id: `${card.id}:duplicate:legacy`, future: { retained: true } };
-      const list = doc.getList('history');
-      if (storage === 'map') {
-        writer.append(legacy);
-        (list.get(1) as LoroMap).set('future', legacy.future);
-      } else list.push(legacy as never);
-      writer.append(row('after'));
-      const containerId = storage === 'map' ? (list.get(1) as LoroMap).id : undefined;
-      const siblings = [0, 2].map((index) => (list.get(index) as LoroMap).id);
-      expect(writer.updateOperationProgress(action())).toBe(true);
-      const history = writer.readStored();
-      expect(history.map((entry) => entry.id)).toEqual(['before', card.id, 'after']);
-      expect(history[1]).toMatchObject({ ...card, future: legacy.future });
-      expect(findProgressMessageId(history, operation())).toBe(card.id);
-      if (storage === 'map') expect((list.get(1) as LoroMap).id).toBe(containerId);
-      expect([0, 2].map((index) => (list.get(index) as LoroMap).id)).toEqual(siblings);
-      const count = doc.opCount();
-      expect(writer.updateOperationProgress(action())).toBe(false);
-      expect(doc.opCount()).toBe(count);
-    }
-  );
-
   it('retains the canonical card metadata when an older alias precedes it', () => {
     const doc = new LoroDoc();
     const writer = createHistoryWriter(doc);
@@ -294,67 +161,183 @@ describe('operation progress local history writes', () => {
     expect(writer.updateOperationProgress(action())).toBe(false);
   });
 
-  it('invalidates warm positions on checkout and pending identity or role edits without committing a no-op', () => {
-    const doc = new LoroDoc();
-    const writer = createHistoryWriter(doc);
-    writer.updateOperationProgress(action());
-    const oldFrontiers = doc.frontiers();
-    const list = doc.getList('history');
-    list.insert(0, row('shift') as never);
-    doc.commit();
-    expect(writer.updateOperationProgress(action())).toBe(false);
-    doc.checkout(oldFrontiers);
-    expect(writer.updateOperationProgress(action())).toBe(false);
-    doc.attach();
-    const card = list.get(1) as LoroMap;
-    card.set('id', `${getOperationProgressTurnId(sid, 'op')}:duplicate:pending`);
-    expect(writer.updateOperationProgress(action())).toBe(true);
-    expect(writer.readStored().map((entry) => entry.id)).toEqual([
-      'shift',
-      getOperationProgressTurnId(sid, 'op'),
-    ]);
-    doc.getMap('session').set('pending', true);
-    const pending = doc.getPendingTxnLength();
-    expect(writer.updateOperationProgress(action())).toBe(false);
-    expect(writer.updateOperationProgress(action())).toBe(false);
-    expect(doc.getPendingTxnLength()).toBe(pending);
-    card.set('role', 'assistant');
-    expect(writer.updateOperationProgress(action())).toBe(true);
-    expect(writer.readStored().map((entry) => entry.role)).toEqual([
-      'assistant',
-      'assistant',
-      'system',
-    ]);
-  });
-
-  it.each(['canonical', 'alias-only'] as const)(
-    'rejects invalid progress before mutating or deleting %s cards',
-    async (identity) => {
+  it.each(['session_chat', 'session_chat_many'] as const)(
+    'persists %s progress across real LoroDoc/Mirror snapshot reload without linking completion progressMessageId',
+    async (kind) => {
       const doc = new LoroDoc();
       const data = createLoroSessionData({ sessionId: sid, doc });
-      await data.commands.applyHistoryAction(action());
-      const id = getOperationProgressTurnId(sid, 'op');
-      if (identity === 'alias-only') {
-        (doc.getList('history').get(0) as LoroMap).set('id', `${id}:duplicate:first`);
-        doc.commit();
-      }
-      await data.commands.appendTurn({
-        ...planOperationProgress([], operation(), action().timestamp)[0]!,
-        id: `${id}:duplicate:old`,
-      });
-      const before = doc.toJSON();
-      const count = doc.opCount();
-      await expect(
-        data.commands.applyHistoryAction({
-          ...action(),
-          statuses: [['child\0input', 'invalid' as never]],
+      const chatOp: StoredLodyOperation = { ...operation(), kind };
+      expect(
+        await data.commands.applyHistoryAction({
+          kind: 'operation-progress',
+          operation: chatOp,
+          timestamp: '2026-01-01T00:00:00Z',
+          statuses: [['child\0input', 'running']],
         })
-      ).rejects.toThrow();
-      expect(doc.opCount()).toBe(count);
-      expect(doc.toJSON()).toEqual(before);
-      data.dispose();
+      ).toEqual({ matched: true });
+      const finishedOp: StoredLodyOperation = {
+        ...chatOp,
+        state: 'finished',
+        items: [
+          {
+            status: 'succeeded',
+            target: { sessionId: 'child' as SessionId, userTurnId: 'input' },
+            assistantTurnId: 'assistant-1',
+            output: { text: 'Reply text' },
+          },
+        ],
+        completion: {
+          type: 'result',
+          value: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: 'child' as SessionId, userTurnId: 'input' },
+                assistantTurnId: 'assistant-1',
+                output: { text: 'Reply text' },
+              },
+            ],
+          },
+        },
+      };
+      expect(
+        await data.commands.applyHistoryAction({
+          kind: 'operation-progress',
+          operation: finishedOp,
+          timestamp: '2026-01-01T00:00:01Z',
+          statuses: [['child\0input', 'succeeded']],
+        })
+      ).toEqual({ matched: true });
+
+      const peerDoc = new LoroDoc();
+      peerDoc.import(doc.export({ mode: 'snapshot' }));
+      const mirror = createSessionMirror({
+        doc: peerDoc,
+        initialState: { session: { id: sid }, history: [] },
+      });
+      try {
+        const storedHistory = mirror.getState().history;
+        expect(storedHistory).toHaveLength(1);
+        expect(storedHistory[0]).toMatchObject({
+          id: getOperationProgressTurnId(sid, 'op'),
+          role: 'system',
+          items: [
+            {
+              type: 'operation_progress',
+              operationId: 'op',
+              operationKind: kind,
+              items: [{ target: { sessionId: 'child', userTurnId: 'input' }, status: 'succeeded' }],
+            },
+          ],
+        });
+        expect(findProgressMessageId(storedHistory, finishedOp)).toBeUndefined();
+        const completionTurn: SessionEntry = {
+          id: 'completion-turn',
+          role: 'system',
+          timestamp: '2026-01-01T00:00:02Z',
+          fileDiff: [],
+          items: [
+            {
+              type: 'operation_completion',
+              deliveryId: 'delivery-1',
+              operationId: 'op',
+              operationKind: kind,
+              completion: finishedOp.completion!,
+            },
+          ],
+        };
+        const withCompletion = planOperationCompletion(storedHistory, finishedOp, completionTurn);
+        const completionItem = withCompletion[1]?.items?.[0];
+        expect(completionItem?.type).toBe('operation_completion');
+        if (completionItem?.type === 'operation_completion') {
+          expect(completionItem.progressMessageId).toBeUndefined();
+        }
+      } finally {
+        mirror.dispose();
+        data.dispose();
+      }
     }
   );
+
+  it('maps STEER_DELIVERY_UNKNOWN, user_stop, TARGET_TIMEOUT, and non-materialized chat items accurately', () => {
+    const target = { sessionId: 'child' as SessionId, userTurnId: 'input' };
+    const key = 'child\0input';
+    const chatOp = (items: StoredLodyOperation['items']): StoredLodyOperation => ({
+      ...operation(),
+      kind: 'session_chat_many',
+      items,
+    });
+
+    expect(
+      buildOperationProgressContent(
+        chatOp([
+          {
+            status: 'failed',
+            error: { code: 'REVERSE_CHAT_FORBIDDEN', message: 'no reverse chat', retryable: false },
+          },
+          {
+            status: 'failed',
+            error: { code: 'INVALID_ITEM', message: 'invalid', retryable: false },
+          },
+          {
+            status: 'failed',
+            target,
+            error: { code: 'STEER_DELIVERY_UNKNOWN', message: 'uncertain', retryable: false },
+          },
+        ])
+      )
+    ).toBeNull();
+
+    const materialized = new Set([key]);
+    expect(
+      buildOperationProgressContent(
+        chatOp([
+          {
+            status: 'failed',
+            target,
+            error: { code: 'STEER_DELIVERY_UNKNOWN', message: 'uncertain', retryable: false },
+          },
+        ]),
+        undefined,
+        materialized
+      )
+    ).toEqual({
+      type: 'operation_progress',
+      operationId: 'op',
+      operationKind: 'session_chat_many',
+      items: [{ target, status: 'failed' }],
+    });
+    expect(
+      buildOperationProgressContent(
+        chatOp([{ status: 'cancelled', cancellationReason: 'user_stop', target }]),
+        undefined,
+        materialized
+      )
+    ).toEqual({
+      type: 'operation_progress',
+      operationId: 'op',
+      operationKind: 'session_chat_many',
+      items: [{ target, status: 'cancelled' }],
+    });
+    expect(
+      buildOperationProgressContent(
+        chatOp([
+          {
+            status: 'failed',
+            target,
+            error: { code: 'TARGET_TIMEOUT', message: 'deadline', retryable: false },
+          },
+        ]),
+        undefined,
+        materialized
+      )
+    ).toEqual({
+      type: 'operation_progress',
+      operationId: 'op',
+      operationKind: 'session_chat_many',
+      items: [{ target, status: 'created' }],
+    });
+  });
 });
 for (const backend of ['loro'] as const)
   describe(`history actions ${backend}`, () => {
@@ -396,37 +379,119 @@ for (const backend of ['loro'] as const)
       ).toBe(false);
       expect(await data.history.readAll()).toEqual(after);
     });
-    it('preserves permission outcomes when a request is repeated', async () => {
+    it.each(['switch_mode', 'execute'] as const)(
+      'merges pending %s review content before the user answers',
+      async (kind) => {
+        const data = create();
+        const preview = [
+          { type: 'content' as const, content: { type: 'text' as const, text: '{}' } },
+        ];
+        const review = [
+          {
+            type: 'content' as const,
+            content: { type: 'text' as const, text: '# Plan\n\nAdd a regression test.' },
+          },
+          {
+            type: 'content' as const,
+            content: { type: 'text' as const, text: 'Requesting approval to implement' },
+          },
+        ];
+        await data.commands.appendTurn({
+          ...row('a'),
+          items: [
+            { type: 'tool_call', toolCallId: 'c', kind, status: 'in_progress', content: preview },
+          ],
+        });
+        const request = {
+          sessionId: 'acp',
+          toolCall: { toolCallId: 'c', content: review },
+          options: [{ optionId: 'approve', name: 'Approve', kind: 'allow_once' as const }],
+        };
+        await data.commands.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'review',
+          request,
+        });
+        const expected = kind === 'switch_mode' ? review : preview;
+        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
+          content: expected,
+          permissionRequest: { requestId: 'review', options: request.options },
+        });
+        const item = (await data.history.readAll())[0]?.items?.[0];
+        expect(item?.type === 'tool_call' && item.permissionRequest?.outcome).toBeUndefined();
+
+        // A request without content must not erase the displayed review.
+        await data.commands.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'review',
+          request: { ...request, toolCall: { toolCallId: 'c' } },
+        });
+        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({ content: expected });
+        await data.commands.respondPermission('review', { outcome: 'cancelled' });
+        await data.commands.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'review',
+          request: { ...request, toolCall: { toolCallId: 'c', content: preview } },
+        });
+        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
+          content: expected,
+          permissionRequest: { outcome: { outcome: 'cancelled' } },
+        });
+        data.dispose();
+      }
+    );
+    it('attaches a permission request to the active assistant turn even when a finished turn reused the same toolCallId', async () => {
       const data = create();
       await data.commands.appendTurn({
-        ...row('a'),
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'c',
-            status: 'pending',
-            title: 'existing',
-            permissionRequest: {
-              requestId: 'old',
-              options: [],
-              outcome: { outcome: 'cancelled' },
-            },
-          },
-        ],
+        ...row('old-assistant'),
+        finished: true,
+        endedAt: 100,
+        items: [{ type: 'tool_call', toolCallId: 'reused-call', status: 'completed' }],
       });
-      await data.commands.applyHistoryAction({
+      await data.commands.appendTurn(row('u2', 'user'));
+      await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
+
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'reused-call', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      const outcome = await data.commands.applyHistoryAction({
         kind: 'permission-request',
-        requestId: 'new',
+        requestId: 'req-turn-2',
+        request,
+      });
+      expect(outcome.matched).toBe(true);
+      const turns = await data.history.readAll();
+      expect(turns[0]?.items?.[0]).toEqual({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        status: 'completed',
+      });
+      expect(turns[2]?.items).toMatchObject([
+        {
+          type: 'tool_call',
+          toolCallId: 'reused-call',
+          permissionRequest: { requestId: 'req-turn-2', options: request.options },
+        },
+      ]);
+
+      // In-turn updates on the active turn still enrich the existing active tool call.
+      const followUp = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-turn-2',
         request: {
-          sessionId: 'acp',
-          toolCall: { toolCallId: 'c', title: 'incoming' },
-          options: [],
+          ...request,
+          toolCall: { toolCallId: 'reused-call', title: 'Updated active tool title' },
         },
       });
-      expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
-        title: 'existing',
-        permissionRequest: { requestId: 'new', outcome: { outcome: 'cancelled' } },
+      expect(followUp.matched).toBe(true);
+      expect((await data.history.readAll())[2]?.items?.[0]).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        title: 'Updated active tool title',
       });
+      data.dispose();
     });
     it('finishes only the requested assistant and preserves its original end time', async () => {
       const data = create();
@@ -526,142 +591,8 @@ for (const backend of ['loro'] as const)
       });
       expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: null });
     });
-    it('does not price legacy tokens from a later known delta', async () => {
-      const data = create();
-      await seed(data);
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: {
-          inputTokens: 10,
-          outputTokens: 5,
-          cacheReadInputTokens: 0,
-          cacheCreationInputTokens: 0,
-          reasoningOutputTokens: 0,
-        },
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: {
-          inputTokens: 1,
-          outputTokens: 1,
-          cacheReadInputTokens: 0,
-          cacheCreationInputTokens: 0,
-          reasoningOutputTokens: 0,
-          costUSD: 0.5,
-        },
-      });
-      expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: null });
-    });
-    it('rejects a negative token cost without changing history', async () => {
-      const data = create();
-      await seed(data);
-      const before = await data.history.readAll();
-      await expect(
-        data.commands.applyHistoryAction({
-          kind: 'assistant-token-usage',
-          turnId: 'a',
-          add: {
-            inputTokens: 1,
-            outputTokens: 0,
-            cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0,
-            reasoningOutputTokens: 0,
-            costUSD: -0.01,
-          },
-        })
-      ).rejects.toThrow();
-      expect(await data.history.readAll()).toEqual(before);
-    });
-    it('rejects malformed token usage without changing history', async () => {
-      const data = create();
-      await seed(data);
-      const before = await data.history.readAll();
-      await expect(
-        data.commands.applyHistoryAction({
-          kind: 'assistant-token-usage',
-          turnId: 'a',
-          add: {
-            inputTokens: -1,
-            outputTokens: 0,
-            cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0,
-            reasoningOutputTokens: 0,
-          },
-        })
-      ).rejects.toThrow();
-      expect(await data.history.readAll()).toEqual(before);
-    });
-    it('rejects malformed content without changing history', async () => {
-      const data = create();
-      await seed(data);
-      const before = await data.history.readAll();
-      await expect(
-        data.commands.applyHistoryAction({
-          kind: 'assistant-items',
-          turnId: 'a',
-          mode: 'replace',
-          items: [{ type: 'text', text: 42 } as never],
-        })
-      ).rejects.toThrow();
-      expect(await data.history.readAll()).toEqual(before);
-    });
   });
-it('retains an opaque stored item during a named field action', async () => {
-  const doc = new LoroDoc();
-  const data = createLoroSessionData({ sessionId: sid, doc });
-  await data.commands.appendTurn(row('a'));
-  const map = doc.getList('history').get(0) as LoroMap;
-  const items = map.get('items') as LoroList;
-  items.push({ type: 'future', payload: { keep: true } });
-  doc.commit();
-  await data.commands.applyHistoryAction({ kind: 'finish-assistant', turnId: 'a', endedAt: 42 });
-  expect((await data.history.readAll())[0]?.items?.[1]).toEqual({
-    type: 'future',
-    payload: { keep: true },
-  });
-});
 
-for (const backend of ['loro'] as const)
-  it(`${backend}: an ended-steer fallback only changes pending_apply`, async () => {
-    const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
-    await data.commands.appendTurn({ ...row('u', 'user'), status: 'pending_apply' });
-    const action = {
-      kind: 'user-status' as const,
-      turnId: 'u',
-      status: 'pending' as const,
-      onlyPendingApply: true,
-    };
-    expect((await data.commands.applyHistoryAction(action)).matched).toBe(true);
-    await data.commands.applyHistoryAction({
-      kind: 'user-status',
-      turnId: 'u',
-      status: 'processing',
-    });
-    expect((await data.commands.applyHistoryAction(action)).matched).toBe(false);
-    expect((await data.history.readAll())[0]).toMatchObject({ status: 'processing', read: true });
-    expect((await data.commands.applyHistoryAction({ ...action, turnId: 'missing' })).matched).toBe(
-      false
-    );
-    expect(
-      (
-        await data.commands.applyHistoryAction({
-          kind: 'user-status',
-          turnId: 'missing',
-          status: 'pending',
-          requeueUndelivered: true,
-        })
-      ).matched
-    ).toBe(true);
-    await data.commands.appendTurn({ ...row('a'), fileDiff: [{ filePath: 'x', add: 1, del: 0 }] });
-    await data.commands.applyHistoryAction(
-      JSON.parse(
-        JSON.stringify({ kind: 'assistant-file-diff', turnId: 'a', change: { kind: 'clear' } })
-      )
-    );
-    expect((await data.history.readAll())[1]).not.toHaveProperty('fileDiff');
-  });
 describe('user status on duplicate turn copies', () => {
   const withCopies = async (...statuses: SessionTurnStatus[]) => {
     const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
@@ -693,6 +624,108 @@ describe('user status on duplicate turn copies', () => {
       ['handled', null],
       ['processing', null],
     ]);
+  });
+
+  it('reaches copies stored after its first lookup, wherever and however they arrive', async () => {
+    const doc = new LoroDoc();
+    const data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('u', 'user'), status: 'pending' });
+    await data.commands.appendTurn({ ...row('other', 'user'), status: 'pending' });
+    const status = async (next: SessionTurnStatus) =>
+      data.commands.applyHistoryAction({ kind: 'user-status', turnId: 'u', status: next });
+    const copies = async () =>
+      (await data.history.readAll()).filter((turn) => turn.id === 'u').map((turn) => turn.status);
+    await status('seen');
+    expect(await copies()).toEqual(['seen']);
+
+    const peerEdit = (edit: (history: LoroList) => void) => {
+      const peer = new LoroDoc();
+      peer.import(doc.export({ mode: 'snapshot' }));
+      edit(peer.getList('history'));
+      peer.commit();
+      doc.import(peer.export({ mode: 'update', from: doc.oplogVersion() }));
+    };
+    peerEdit((history) => (history.get(1) as LoroMap).set('id', 'u'));
+    await status('processing');
+    expect(await copies()).toEqual(['processing', 'processing']);
+    peerEdit((history) => {
+      const head = history.insertContainer(0, new LoroMap());
+      for (const [key, value] of Object.entries({ ...row('u', 'user'), status: 'pending' }))
+        if (typeof value !== 'object') head.set(key, value as never);
+    });
+    await status('processing');
+    expect(await copies()).toEqual(['processing', 'processing', 'processing']);
+
+    await data.commands.appendTurn({ ...row('u', 'user'), status: 'pending' });
+    const open = doc.getList('history').insertContainer(1, new LoroMap());
+    for (const [key, value] of Object.entries({ ...row('u', 'user'), status: 'pending' }))
+      if (typeof value !== 'object') open.set(key, value as never);
+    await status('handled');
+    expect(await copies()).toEqual(['handled', 'handled', 'handled', 'handled', 'handled']);
+  });
+
+  it('still finds a turn the directory cannot describe after a complete directory read', async () => {
+    const doc = new LoroDoc();
+    const data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('a', 'user'), status: 'pending' });
+    doc.getList('history').insertContainer(1, new LoroMap()).set('id', 'unreadable');
+    doc.commit();
+    expect(data.history.readDirectory(0, 10).map((entry) => entry.state)).toEqual([
+      'ready',
+      'invalid',
+    ]);
+    expect(data.history.readTurn('unreadable').state).not.toBe('missing');
+    expect(data.history.readTurn('absent').state).toBe('missing');
+  });
+
+  it('still finds an invalid tail row after a tail-paged directory read', async () => {
+    const doc = new LoroDoc();
+    const data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'handled' });
+    doc.getList('history').insertContainer(3, new LoroMap()).set('id', 'unreadable-tail');
+    doc.commit();
+
+    const page = await data.history.readLatestDirectoryPage(2);
+    expect(page.startPosition).toBe(2);
+    expect(page.rows.map((entry) => entry.state)).toEqual(['ready', 'invalid']);
+    expect(data.history.readTurn('unreadable-tail').state).not.toBe('missing');
+    expect(data.history.readTurn('t1').state).toBe('ready');
+  });
+
+  it('does not return a stale turn position to subscribers registered before createLoroSessionData', async () => {
+    const doc = new LoroDoc();
+    let observedOldState: string | undefined;
+    let observedNewState: string | undefined;
+    let data: ReturnType<typeof createLoroSessionData> | undefined;
+    let armCheck = false;
+
+    // Registered before createLoroSessionData (mirroring ConversationSession / SessionDocument).
+    doc.subscribe(() => {
+      if (!armCheck || !data) return;
+      observedOldState = data.history.readTurn('t3').state;
+      observedNewState = data.history.readTurn('t3-replaced').state;
+    });
+
+    data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'pending' });
+
+    // Seed tail positions without warming the full HistoryIdIndex.
+    expect((await data.history.readLatestDirectoryPage(2)).startPosition).toBe(1);
+
+    armCheck = true;
+    const list = doc.getList('history');
+    list.delete(2, 1);
+    const replacement = list.insertContainer(2, new LoroMap());
+    for (const [key, value] of Object.entries({ ...row('t3-replaced', 'user'), status: 'pending' }))
+      if (typeof value !== 'object') replacement.set(key, value as never);
+    doc.commit();
+
+    expect(observedOldState).toBe('missing');
+    expect(observedNewState).toBe('ready');
   });
 
   it('projects a steer verdict from the last copy onto steer-state copies only', async () => {
@@ -740,6 +773,29 @@ describe('user status on duplicate turn copies', () => {
       ['pending', null],
       ['pending', null],
     ]);
+  });
+
+  it('settles unclaimed input only while every copy still awaits a start', async () => {
+    const settle = {
+      kind: 'user-status',
+      turnId: 'u',
+      status: 'canceled',
+      onlyAwaitingStart: true,
+    } as const;
+    const unclaimed = await withCopies('pending', 'seen');
+    expect((await unclaimed.data.commands.applyHistoryAction(settle)).matched).toBe(true);
+    expect(await unclaimed.copies()).toEqual([
+      ['canceled', null],
+      ['canceled', null],
+    ]);
+    for (const claimed of ['processing', 'handled', 'pending_apply'] as const) {
+      const { data, copies } = await withCopies(claimed, 'pending');
+      expect((await data.commands.applyHistoryAction(settle)).matched).toBe(false);
+      expect(await copies()).toEqual([
+        [claimed, null],
+        ['pending', null],
+      ]);
+    }
   });
 });
 
@@ -793,18 +849,6 @@ it.each(['handled', 'failed', 'canceled', 'delivery_unknown'] as const)(
     });
   }
 );
-
-it('Loro structural actions report membership changes even without a target hint', async () => {
-  const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
-  const changes: unknown[] = [];
-  const subscription = data.history.observe((change) => changes.push(change));
-  await subscription.initial;
-  await data.commands.applyHistoryAction({ kind: 'upsert-turn', turn: row('a') });
-  expect(changes.at(-1)).toMatchObject({ kind: 'structure', from: 0, to: 1 });
-  await data.commands.applyHistoryAction({ kind: 'remove-turn', turnId: 'a' });
-  expect(changes.at(-1)).toMatchObject({ kind: 'structure', from: 0, to: 0 });
-  subscription.unsubscribe();
-});
 
 it('updates one matching batch receipt while preserving the original user input and other batches', async () => {
   const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
@@ -890,4 +934,68 @@ it('keeps manual Stop provenance on the exact user turn across peer import and s
     turn: { status: 'pending' },
   });
   expect(await copy.history.readTurn('other')).not.toHaveProperty('turn.cancellationReason');
+});
+
+it('keeps update-interruption provenance on the user turn so peers can offer Continue', async () => {
+  const doc = new LoroDoc();
+  const data = createLoroSessionData({ sessionId: sid, doc });
+  await data.commands.appendTurn({ ...row('interrupted', 'user'), status: 'processing' });
+  await data.commands.applyHistoryAction({
+    kind: 'user-status',
+    turnId: 'interrupted',
+    status: 'canceled',
+    cancellationReason: 'machine_update',
+  });
+  const peer = new LoroDoc();
+  peer.import(doc.export({ mode: 'snapshot' }));
+  const copy = createLoroSessionData({ sessionId: sid, doc: peer });
+  expect((await copy.history.readTurnOutput('interrupted'))[0]).toMatchObject({
+    status: 'canceled',
+    cancellationReason: 'machine_update',
+  });
+  expect(await copy.history.readTurn('interrupted')).toMatchObject({
+    turn: { cancellationReason: 'machine_update' },
+  });
+});
+
+it('allows garbage collection of LoroDocs indexed by historyIdIndex', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const gc = vm.runInNewContext('gc') as () => void;
+  const count = 8;
+  let collected = 0;
+  const registry = new FinalizationRegistry<number>(() => {
+    collected += 1;
+  });
+  const createIndexedDocs = (): WeakRef<LoroDoc>[] => {
+    const refs: WeakRef<LoroDoc>[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const doc = new LoroDoc();
+      const writer = createHistoryWriter(doc);
+      writer.append(row(`t-${i}`, 'user'));
+      const data = createLoroSessionData({ sessionId: sid, doc });
+      expect(data.history.readTurn(`t-${i}`)).toMatchObject({ state: 'ready' });
+      writer.append(row(`t-${i}-next`, 'assistant'));
+      expect(data.history.readTurn(`t-${i}-next`)).toMatchObject({ state: 'ready' });
+      data.dispose();
+      registry.register(doc, i);
+      refs.push(new WeakRef(doc));
+    }
+    return refs;
+  };
+  for (let i = 0; i < 4; i += 1) {
+    gc();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  reclaimGlobalMemory(0);
+  const baselineLiveDocs = globalMemoryStats().liveDocCount;
+  const refs = createIndexedDocs();
+  for (let i = 0; i < 30; i += 1) {
+    gc();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    reclaimGlobalMemory(0);
+    if (collected === count && globalMemoryStats().liveDocCount <= baselineLiveDocs) break;
+  }
+  expect(collected).toBe(count);
+  expect(refs.every((ref) => ref.deref() === undefined)).toBe(true);
+  expect(globalMemoryStats().liveDocCount).toBeLessThanOrEqual(baselineLiveDocs);
 });

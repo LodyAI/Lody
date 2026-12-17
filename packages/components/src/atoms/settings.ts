@@ -1,9 +1,19 @@
 import { atom } from 'jotai';
 import { atomWithStorage } from 'jotai/utils';
+
 import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
+
+/** Automatically load external HTTPS images in GitHub review content on this device. */
+export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
+  'lody-pr-remote-images-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
 
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
 
@@ -186,8 +196,58 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 // Optional resource targets used by Account shortcuts. Routes keep the same
 // values in search params on mobile; the desktop modal keeps them here while
 // switching between its Account, Agents, Projects, and machine-detail views.
+export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
+export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+/** The part of Settings > Encryption to show first. */
+export type EncryptionSettingsSection = 'devices' | 'recovery' | 'security';
+export const parseEncryptionSettingsSection = (
+  value: unknown
+): EncryptionSettingsSection | undefined =>
+  value === 'devices' || value === 'recovery' || value === 'security' ? value : undefined;
+export const settingsEncryptionSectionAtom = atom<EncryptionSettingsSection | null>(null);
+
+/**
+ * The ONLY writer for settings navigation context: machine, project key, owner
+ * filter and encryption section are always replaced together (absent means null), so no stale
+ * context can leak into the next target. Any new settings context atom must be
+ * added here, nowhere else.
+ */
+export const settingsContextAtom = atom(
+  null,
+  (
+    _get,
+    set,
+    next: {
+      machineId?: MachineId | null;
+      projectKey?: string | null;
+      machineOwnerUserId?: string | null;
+      encryptionSection?: EncryptionSettingsSection | null;
+    }
+  ) => {
+    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
+    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
+    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+    set(settingsEncryptionSectionAtom, next.encryptionSection ?? null);
+  }
+);
+
+export type SettingsActionIntent = {
+  id: number;
+  action: Extract<AppActionLink, { kind: 'settings' }>;
+};
+
+let nextSettingsActionIntentId = 0;
+
+export function nextSettingsActionIntent(
+  action: Extract<AppActionLink, { kind: 'settings' }>
+): SettingsActionIntent {
+  nextSettingsActionIntentId += 1;
+  return { id: nextSettingsActionIntentId, action };
+}
+
+export const settingsActionIntentAtom = atom<SettingsActionIntent | null>(null);
 
 // Notification prompt dismissed state - persisted to localStorage
 // When true, the notification permission prompt will not be shown again
@@ -202,6 +262,13 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
+// Desktop app, per computer: while this window is focused, the Host that finishes
+// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
+  'lody-electron-suppress-mobile-push-when-focused',
+  true
+);
+
 // File viewer (Monaco) line-wrap toggle. Defaults on so a long single line
 // (e.g. an unwrapped Markdown paragraph) stays readable without horizontal
 // scrolling — especially on mobile. Shared by every SessionMonacoTextViewer
@@ -211,7 +278,7 @@ export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer
 // Mobile composer keyboard return key behavior.
 export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.
@@ -257,6 +324,11 @@ export const queuedMessageBehaviorAtom = atom(
   }
 );
 
+export const steerForceInterruptAtom = atomWithStorage<boolean>(
+  'lody-steer-force-interrupt',
+  false
+);
+
 /** localStorage keys for developer-only beta gates — keep in sync with the atoms below. */
 export const DEVELOPER_MODE_STORAGE_KEY = 'lody-developer-mode-enabled';
 export const INBOX_BETA_STORAGE_KEY = 'lody-inbox-beta-enabled';
@@ -295,6 +367,16 @@ export const e2eeWorkspaceCreationEnabledAtom = atomWithStorage<boolean>(
 export const e2eeWorkspaceCreationFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(e2eeWorkspaceCreationEnabledAtom)
 );
+
+/** Account recovery vault controls, enabled by default. Main independently honors LODY_E2EE_RECOVERY_VAULT=off as a kill switch. */
+export const e2eeRecoveryVaultEnabledAtom = atomWithStorage<boolean>(
+  'lody-e2ee-recovery-vault-v2-enabled',
+  true,
+  undefined,
+  { getOnInit: true }
+);
+
+export const e2eeRecoveryVaultFeatureEnabledAtom = atom((get) => get(e2eeRecoveryVaultEnabledAtom));
 
 export const semanticShortcutsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-semantic-shortcuts-beta-enabled',
@@ -338,3 +420,55 @@ export const roostHistoryExperimentEnabledAtom = atomWithStorage<boolean>(
 export const roostHistoryFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(roostHistoryExperimentEnabledAtom)
 );
+
+export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-agent-beta-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const lodyAgentFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
+
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+
+export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
+  LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-internal-extensions-beta-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(internalExtensionsBetaEnabledAtom)
+);
+
+export const CLOUD_MACHINES_BETA_STORAGE_KEY = 'lody-cloud-machines-beta-enabled';
+
+export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
+  CLOUD_MACHINES_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const cloudMachinesDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export type MachinePairingDialogRequest =
+  | boolean
+  | {
+      defaultTab?: 'cli' | 'desktop' | 'cloud';
+    };
+
+export const requestMachinePairingDialogAtom = atom<MachinePairingDialogRequest>(false);

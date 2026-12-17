@@ -1,29 +1,44 @@
+import {
+  captureStoredHistory,
+  prepareReplacement,
+  prepareStoredHistoryCopy,
+} from '@lody/shared/history-writer';
+import { isMissingHistoryUserTurn } from '@lody/shared';
 import { createHash, randomBytes } from 'node:crypto';
+import { z } from 'zod';
 import { readRoostHistoryPatches } from './roost-history-patches';
+import { readRoostSelectedEntries, roostTranscriptShape } from './roost-selected-fields';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Effect, Semaphore } from 'effect';
 import {
-  applyMessageContentsBatch,
-  applyNotificationOnHistory,
+  planAgentHistoryMutation,
+  targetLocalHistoryTargets,
+  type AgentHistoryTextAppend,
+  type AgentHistoryMutationPath,
+  inheritHistoryStreamText,
   type SessionPlanEntry,
   type SessionHistoryInput,
-  captureStoredHistory,
-  prepareStoredHistoryCopy,
-  matchesRollbackReceipt,
-  prepareReplacement,
+  type SessionGoalMessage,
   HistoryEntryWriteSchema,
   HistoryWriteError,
   parseHistoryWrite,
   PermissionOutcomeSchema,
   isSessionHistoryStatusAwaitingStart,
+  createReplayPromptBuilder,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  type SessionHistoryChanges,
+  type SessionHistoryInspectionQuery,
+  type SessionHistoryReadResponse,
+  type PermissionOutcome,
 } from '@lody/shared';
 import {
-  applyHistoryAction as applyDomainHistoryAction,
+  planHistoryAction as planDomainHistoryAction,
   historyActionTarget,
   applyMarkTurnSeen,
   applyOpenAssistantTurn,
+  applyRespondPermission,
   createAssistantTurn,
   markTurnSeenBlocked,
   type RoostHistoryChange,
@@ -41,11 +56,28 @@ import {
   type SessionTurn,
   type SessionTurnRead,
   createRoostDirectoryRow,
-  projectRoostSegments,
+  isValidEncryptedProposalOutcomeUpdate,
+  isValidRoostDispatchScalars,
+  isValidRoostPrimaryContent,
+  preservesImmutableEncryptedUserFields,
+  sanitizeInheritedInvalidRoostFields,
+  selectAuthoritativeRoostPrimary,
+  jsonStringifyRoostSafe,
+  stripMutableUserTurnFields,
   selectTurnOutput,
+  selectHistoryActionRows,
+  selectAgentHistoryRows,
+  type HistoryAction,
+  type HistoryQueryRow,
+  selectTranscriptHistoryPositions,
   ROOST_CLEAR_FIELDS_KEY,
-  readLatestTurn,
   type SessionInputAcceptanceResult,
+  applyRoostPermissionResponses,
+  collectPendingPermissionRequestIds,
+  normalizeRoostSessionEntry,
+  parseRoostPermissionResponse,
+  projectRoostEntry,
+  type RoostPermissionResponseRecord,
 } from '@lody/shared/session-data';
 import {
   createImportCursor,
@@ -57,14 +89,20 @@ import {
 import { isSessionHistoryPendingForDispatch } from '@lody/shared';
 import {
   NodeLodyHistory,
-  type ActiveBranchPageCursor,
-  type ActiveBranchPageRead,
+  isPrimarySegmentId,
+  stateSegmentId,
   toApplicationJson,
   type HistoryProjectedMessage,
-  type HistoryBatchCommand,
+  type VisibleMessageEntry,
+  type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import { Identity, decodeJson } from '@loro-dev/roost';
-import { RoostNativeClient, type Write, type IndexPut } from '@loro-dev/roost-node';
+import { Identity, StoreError, type ParentRef } from '@loro-dev/roost';
+import {
+  RoostNativeClient,
+  type Write,
+  type IndexPut,
+  type RoostNodeStream,
+} from '@loro-dev/roost-node';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { SessionAgentWrites } from '@/lib/loro/session-agent-writes';
 import { latestSessionModel } from '@/lib/loro/session-model-summary';
@@ -75,18 +113,56 @@ import {
 } from './roost-session-backend';
 import {
   adaptRoostProjectedMessage,
-  adaptRoostProjectedMessages,
   encodeRoostContent,
+  encodeRoostContentText,
 } from './roost-history-port';
-import { registerSessionBackendFactory } from './session-backend';
+import {
+  readInlineRoostHistory,
+  RoostHistoryCatchup,
+  type RoostCatchupQuery,
+} from './roost-history-catchup';
+import { registerSessionBackendFactory, type SessionBackendFactory } from './session-backend';
 import { RoostHistoryGeneration } from './roost-history-generation';
-import { createRoostHistoryChanges } from './roost-history-changes';
-import { roostContentPatches, agentReceiptPut } from './roost-content-patches';
-import { createRoostMessageState, projectRoostMessageState } from './roost-message-state';
+import { closeRoostNativeClient } from './roost-native-client-close';
+import { RoostHistoryHead } from './roost-history-head';
+import {
+  RoostDispatchIndex,
+  RoostDispatchIndexCorrupt,
+  inspectHistoryEntry,
+  type RoostDispatchRow,
+  type RoostDispatchUpdate,
+  type RoostDispatchCheckpoint,
+} from './roost-dispatch-index';
+import {
+  dispatchEntry,
+  type SessionDispatchEntry,
+  type SessionDispatchSelection,
+  type SessionDispatchSelector,
+} from './session-dispatch-history';
+import {
+  createRoostHistoryChanges,
+  roostCheckpointCursor,
+  ROOST_HISTORY_RECEIPT_PAGE_SIZE,
+} from './roost-history-changes';
+import {
+  roostContentPatches,
+  agentReceiptPut,
+  stageRoostContent,
+  coalesceAgentTextAppends,
+  type AgentReceiptIdentity,
+  type TextAppendHints,
+} from './roost-content-patches';
+import {
+  createRoostMessageState,
+  planRoostMessageState,
+  roostMessageStatePatches,
+} from './roost-message-state';
 import { reportRoostHistoryFailure } from './roost-history-diagnostics';
 import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
 import {
   projectLatestGoal,
+  projectChangedGoal,
+  goalProjectionPut,
   readGoalProjection,
   writeGoalProjection,
   type RoostGoalProjection,
@@ -95,56 +171,82 @@ import {
 type RoostNativeOptions = {
   readonly dbPath?: string;
   readonly seed?: Uint8Array;
+  readonly allowedOwners?: 'any' | 'owner-only';
   readonly maxQueuedRequests?: number;
   readonly maxQueuedBytes?: number;
 };
 
-type OwnerLease = {
-  readonly client: RoostNativeClient;
+export type RoostNativeClientLike = Pick<RoostNativeClient, 'stream' | 'onChanges'>;
+
+export type RoostOwnerLease = {
+  readonly client: RoostNativeClientLike;
   readonly owner: Uint8Array;
   readonly projectionLanes: Semaphore.Semaphore;
+  readonly isSyncedToCloud?: () => boolean | Promise<boolean>;
   release(): Promise<void>;
 };
 
-const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
+type OwnerLease = RoostOwnerLease & {
+  readonly client: RoostNativeClient;
+};
 
-const defaultDatabase = (): string =>
+type AgentReceiptSpec = {
+  readonly identity: AgentReceiptIdentity;
+  readonly digest: string;
+};
+
+const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
+const HEX_32 = /^[0-9a-f]{32}$/;
+
+export const defaultRoostDatabasePath = (): string =>
   process.env.LODY_ROOST_DB_PATH?.trim() ||
   join(getLodyDataDir(undefined, homedir()), 'roost-history.sqlite3');
 
-let ownerPool:
-  | {
-      key: string;
-      client: RoostNativeClient;
-      owner: Uint8Array;
-      projectionLanes: Semaphore.Semaphore;
-      refs: number;
-      closePromise?: Promise<void>;
-    }
-  | undefined;
+const defaultDatabase = defaultRoostDatabasePath;
+
+type OwnerPool = {
+  client: RoostNativeClient;
+  owner: Uint8Array;
+  projectionLanes: Semaphore.Semaphore;
+  refs: number;
+};
+const ownerPools = new Map<string, OwnerPool>();
 
 const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerLease> => {
   const dbPath = resolve(options.dbPath ?? defaultDatabase());
   const seed = await loadRoostOwnerSeedLegacy(dbPath, options.seed);
   const owner = Identity.fromSeed(seed).owner();
-  const key = `${dbPath}:${bytesHex(owner)}`;
-  if (ownerPool?.key === key && !ownerPool.closePromise) {
-    ownerPool.refs += 1;
+  const key = dbPath;
+  const makeLease = (
+    client: RoostNativeClient,
+    ownerBytes: Uint8Array,
+    projectionLanes: Semaphore.Semaphore
+  ): OwnerLease => {
+    let releasePromise: Promise<void> | undefined;
     return {
-      client: ownerPool.client,
-      owner: ownerPool.owner.slice(),
-      projectionLanes: ownerPool.projectionLanes,
-      release: async () => releaseOwner(key),
+      client,
+      owner: ownerBytes.slice(),
+      projectionLanes,
+      release: () => {
+        releasePromise ??= releaseOwner(key);
+        return releasePromise;
+      },
     };
+  };
+  const ownerPool = ownerPools.get(key);
+  if (ownerPool) {
+    if (bytesHex(ownerPool.owner) !== bytesHex(owner))
+      throw new Error('Roost owner identity changed while open');
+    ownerPool.refs += 1;
+    return makeLease(ownerPool.client, ownerPool.owner, ownerPool.projectionLanes);
   }
-  if (ownerPool) await releaseOwnerUnlocked(ownerPool.key, true);
   await mkdir(dirname(dbPath), { recursive: true });
   const client = new RoostNativeClient({
     dbPath,
     seed,
-    allowedOwners: [owner],
+    allowedOwners: options.allowedOwners === 'owner-only' ? [owner] : 'any',
     maxQueuedRequests: options.maxQueuedRequests ?? 32,
-    maxQueuedBytes: options.maxQueuedBytes ?? 8 * 1024 * 1024,
+    maxQueuedBytes: options.maxQueuedBytes ?? 40 * 1024 * 1024,
   });
   void client.exited.then(({ code }) => {
     if (client.failure) {
@@ -153,6 +255,18 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   });
   try {
     await client.ready;
+    if (
+      !client.capabilities.includes('commit-metadata-v1') ||
+      !client.capabilities.includes('derived-indexes-v1') ||
+      !client.capabilities.includes('receipt-checks-v1') ||
+      !client.capabilities.includes('commit-observation-v1') ||
+      !client.capabilities.includes('any-owner-v1') ||
+      !client.capabilities.includes('explicit-sync-v1') ||
+      !client.capabilities.includes('purge-stream-v1')
+    )
+      throw new Error(
+        'Roost Native atomic publication and explicit sync support are required; update the CLI package'
+      );
   } catch (error) {
     reportRoostHistoryFailure(error, { stage: 'initialize' });
     await client.close().catch(() => undefined);
@@ -161,13 +275,8 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   const projectionLanes = Effect.runSync(
     Semaphore.make(Math.max(1, Math.min(8, Math.floor((options.maxQueuedRequests ?? 32) / 2))))
   );
-  ownerPool = { key, client, owner, projectionLanes, refs: 1 };
-  return {
-    client,
-    owner: owner.slice(),
-    projectionLanes,
-    release: async () => releaseOwner(key),
-  };
+  ownerPools.set(key, { client, owner, projectionLanes, refs: 1 });
+  return makeLease(client, owner, projectionLanes);
 };
 
 let ownerTransitionSerial: Promise<void> = Promise.resolve();
@@ -184,23 +293,27 @@ const acquireOwner = (options: RoostNativeOptions): Promise<OwnerLease> => {
   return serializeOwnerTransition(() => acquireOwnerUnlocked(options));
 };
 
-const releaseOwnerUnlocked = async (key: string, force = false): Promise<void> => {
-  if (!ownerPool || ownerPool.key !== key) return;
-  if (!force) ownerPool.refs = Math.max(0, ownerPool.refs - 1);
-  if (!force && ownerPool.refs > 0) return;
-  const current = ownerPool;
-  ownerPool = undefined;
-  current.closePromise ??= current.client.close();
-  try {
-    await current.closePromise;
-  } catch (error) {
-    reportRoostHistoryFailure(error, { stage: 'close' });
-    throw error;
-  }
-};
+let installedNativeOptions: RoostNativeOptions = {};
 
-const releaseOwner = (key: string, force = false): Promise<void> =>
-  serializeOwnerTransition(() => releaseOwnerUnlocked(key, force));
+export async function acquireRoostStreamsSyncOwner(options?: RoostNativeOptions) {
+  const lease = await acquireOwner(options ?? installedNativeOptions);
+  return {
+    client: lease.client,
+    owner: lease.owner,
+    release: lease.release,
+  };
+}
+
+const releaseOwner = (key: string): Promise<void> =>
+  serializeOwnerTransition(async () => {
+    const pool = ownerPools.get(key);
+    if (!pool || --pool.refs > 0) return;
+    try {
+      await closeRoostNativeClient(pool.client);
+    } finally {
+      ownerPools.delete(key);
+    }
+  });
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -234,34 +347,44 @@ const record = (value: unknown): value is Record<string, unknown> =>
 const identityKey = (identity: { businessId: string; segmentId: string }): string =>
   `${identity.businessId}\u0000${identity.segmentId}`;
 
+const historyCatchup = new RoostHistoryCatchup();
+
 const createNodeServicesForLease = async (
   sessionDoc: SessionDocument,
-  lease: OwnerLease
+  lease: RoostOwnerLease,
+  options?: { readonly remotePeerWrite?: boolean; readonly disableAutoRead?: boolean }
 ): Promise<RoostSessionBackendServices> => {
+  const remotePeerWrite = options?.remotePeerWrite === true;
+  const catchupOwner = Symbol();
+  const ownerHex = bytesHex(lease.owner);
   const historyGeneration = new RoostHistoryGeneration(
     lease.client,
     lease.owner,
-    sessionDoc.sessionId
+    sessionDoc.sessionId,
+    sessionDoc.workspaceId,
+    lease.isSyncedToCloud ? { isSyncedToCloud: lease.isSyncedToCloud } : undefined
   );
   await historyGeneration.resolve();
   let historyHost = historyGeneration.host;
+  if (!historyHost.fieldReads || !historyHost.exclusiveBatches)
+    throw new Error(
+      'Roost selective history requires matching field-reads-v1 and exclusive-batch-v1 SDK/Native builds'
+    );
+  let historyScope = historyGeneration.observationScope;
   let roostHistory = historyGeneration.history;
   await roostHistory.catchUpIndex();
-  await roostHistory.recoverPendingBatches();
 
   const viewId = sessionDoc.sessionId;
   let disposed = false;
   let closing = false;
-  let rows: RoostHistorySegment[] = [];
+  let visibleWindow: VisiblePrimaryPage | undefined;
+  let loadedSegments: RoostHistorySegment[] = [];
   let entries: SessionEntry[] = [];
   let directory: SessionDirectoryRow[] = [];
-  let activeBranch: ActiveBranchPageRead | undefined;
   let windowHistory: NodeLodyHistory | undefined;
   let reloadPromise: Promise<RoostHistoryChange | undefined> | undefined;
   let loadedStartPosition = 0;
   let totalHistoryCount = 0;
-  const branchCursors = new Map<string, ActiveBranchPageCursor>();
-  let pageSequence = 0;
   const branchPageSize = 40;
   const projectedByIdentity = new Map<string, HistoryProjectedMessage>();
   const positionById = new Map<string, number>();
@@ -280,112 +403,334 @@ const createNodeServicesForLease = async (
   let goalProjection: RoostGoalProjection | undefined;
   let goalCoveredStart = 0;
   let needsRefresh = false;
-  const stateCache = new Map<string, Promise<HistoryProjectedMessage | undefined>>();
-  const permissionCache = new Map<string, Promise<Record<string, unknown> | undefined>>();
+  let disposePromise: Promise<void> | undefined;
+  const publication = new RoostHistoryHead(
+    () => historyHost,
+    () => historyScope
+  );
+  let refreshCommitSubscription = () => {};
+  const dispatchIndexes = new WeakMap<RoostNodeStream, RoostDispatchIndex>();
+  const dispatchIndex = () => {
+    let index = dispatchIndexes.get(historyHost);
+    if (!index) {
+      index = new RoostDispatchIndex(historyHost);
+      dispatchIndexes.set(historyHost, index);
+    }
+    return index;
+  };
+  const pendingDispatchUpdates = new Map<string, RoostDispatchUpdate>();
+  let dispatchMembershipKnown = true;
+  const rememberDispatch = (update: RoostDispatchUpdate) => {
+    const previous = pendingDispatchUpdates.get(update.after.id);
+    pendingDispatchUpdates.set(update.after.id, {
+      ...update,
+      before: previous ? previous.before : update.before,
+      position: update.position ?? previous?.position,
+      segments: update.segments ?? previous?.segments,
+    });
+  };
+  const decodedContents = new WeakMap<HistoryProjectedMessage, unknown>();
+  const permissionCache = new Map<
+    string,
+    { cursor: bigint; promise: Promise<RoostPermissionResponseRecord[]> }
+  >();
 
   const historyChanges = createRoostHistoryChanges(
     () => historyHost,
-    () => historyGeneration.observationScope
+    () => historyScope
   );
   const pendingChangedIds = new Set<string>();
+  const pendingRemovedIds = new Set<string>();
   let pendingStructuralFrom: number | undefined;
-  const readRecord = async (identity: Parameters<NodeLodyHistory['lookup']>[0]) => {
-    const found = await roostHistory.lookup(identity);
-    if (found?.kind !== 'found') return undefined;
-    const value = await roostHistory.read(found.turn.turnId);
-    if (value.kind !== 'found') throw new Error('Roost state record is incomplete');
-    return {
-      ...identity,
-      turnId: found.turn.turnId,
-      nextSeq: found.turn.nextSeq,
-      sealed: found.turn.sealed !== null,
-      sealedHash: found.turn.sealed,
-      parents: [],
-      content: decodeJson(new TextEncoder().encode(value.turn.contentJson)),
-    };
+
+  const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean =>
+    left.length === right.length && left.every((value, index) => value === right[index]);
+
+  const isOwnedByLocal = (message: HistoryProjectedMessage): boolean =>
+    bytesHex(message.owner) === ownerHex;
+
+  const isEncryptedExecutionSession = Boolean(
+    sessionDoc.encryptedRepositoryDirectory && !remotePeerWrite
+  );
+
+  const decodedContent = (message: HistoryProjectedMessage): unknown => {
+    const cached = decodedContents.get(message);
+    if (cached !== undefined) return cached;
+    const key = identityKey(message);
+    if (projectedByIdentity.get(key) === message) {
+      const row = loadedSegments.find(
+        (candidate) =>
+          candidate.businessId === message.businessId && candidate.segmentId === message.segmentId
+      );
+      if (row) return row.content;
+    }
+    const content = toApplicationJson(message.content);
+    decodedContents.set(message, content);
+    return content;
   };
-  const stateIdentity = (primary: HistoryProjectedMessage) => ({
-    kind: 'message' as const,
-    businessId: primary.businessId,
-    segmentId: `state:${bytesHex(primary.turnId)}`,
-  });
-  const readState = (primary: HistoryProjectedMessage) => {
-    const identity = stateIdentity(primary);
-    const key = identityKey(identity);
-    let promise = stateCache.get(key);
-    if (!promise) {
-      promise = readRecord(identity);
-      stateCache.set(key, promise);
-      while (stateCache.size > 500) stateCache.delete(stateCache.keys().next().value!);
+
+  const isValidPrimary = (primary: HistoryProjectedMessage): boolean => {
+    const content = decodedContent(primary);
+    if (!isValidRoostPrimaryContent(content, primary.businessId)) return false;
+    if (isEncryptedExecutionSession && !isOwnedByLocal(primary)) {
+      return primary.sealed && record(content) && content.role === 'user';
+    }
+    return true;
+  };
+
+  const isAuthoritativeExecutionPrimary = (primary: HistoryProjectedMessage): boolean => {
+    if (!isEncryptedExecutionSession) return true;
+    if (!isOwnedByLocal(primary)) return false;
+    const content = decodedContent(primary);
+    return record(content) && content.role !== 'user';
+  };
+
+  const isAssistantPrimary = (primary: HistoryProjectedMessage): boolean => {
+    const content = decodedContent(primary);
+    return record(content) && content.role === 'assistant';
+  };
+
+  const effectiveStatesForEntry = (entry: VisibleMessageEntry): HistoryProjectedMessage[] => {
+    if (!entry.primary.sealed) {
+      return entry.states.filter((state) => bytesEqual(state.owner, entry.primary.owner));
+    }
+    if (!sessionDoc.encryptedRepositoryDirectory) {
+      return entry.states;
+    }
+    const content = decodedContent(entry.primary);
+    const role = record(content) ? content.role : undefined;
+    if (role === 'assistant') {
+      return entry.states.filter((state) => bytesEqual(state.owner, entry.primary.owner));
+    }
+    if (role === 'user' && !remotePeerWrite) {
+      const localStates = entry.states.filter(isOwnedByLocal);
+      if (localStates.length > 0) return localStates;
+      return entry.states.filter((state) => bytesEqual(state.owner, entry.primary.owner));
+    }
+    return entry.states;
+  };
+
+  let cachedSessionMachineId: string | undefined;
+
+  const choosePreferredPrimaryMessage = (
+    candidates: readonly HistoryProjectedMessage[]
+  ): HistoryProjectedMessage | undefined =>
+    selectAuthoritativeRoostPrimary(candidates, {
+      encrypted: Boolean(sessionDoc.encryptedRepositoryDirectory),
+      getContent: decodedContent,
+      getBusinessId: (candidate) => candidate.businessId,
+      isLocalOwner: isOwnedByLocal,
+      preferLocalAssistant: !remotePeerWrite,
+      ...(sessionDoc.verifyEncryptedUserPrimary
+        ? {
+            isVerifiedUserPrimary: (candidate, content) =>
+              sessionDoc.verifyEncryptedUserPrimary!({
+                sessionId: sessionDoc.sessionId,
+                businessId: candidate.businessId,
+                content,
+                ...(cachedSessionMachineId ? { targetMachineId: cachedSessionMachineId } : {}),
+              }),
+          }
+        : {}),
+    });
+
+  const hasCommittedLocalExecutionState = (
+    primary: HistoryProjectedMessage,
+    states: readonly HistoryProjectedMessage[]
+  ): boolean => {
+    const localStates = states.filter(isOwnedByLocal);
+    if (localStates.length === 0) return false;
+    const projected = projectRoostEntry(
+      decodedContent(primary),
+      bytesHex(primary.turnId),
+      localStates.map((state) => decodedContent(state)),
+      undefined,
+      {
+        businessId: primary.businessId,
+        strictState: false,
+        encrypted: true,
+        isPrimaryOwnerState: (index) => bytesEqual(localStates[index]!.owner, primary.owner),
+      }
+    );
+    return (
+      record(projected) &&
+      (projected.status === 'processing' ||
+        projected.status === 'handled' ||
+        projected.status === 'canceled')
+    );
+  };
+
+  const choosePreferredVisibleEntry = (
+    candidates: readonly VisibleMessageEntry[]
+  ): VisibleMessageEntry | undefined => {
+    const valid = candidates.filter((item) => isValidPrimary(item.primary));
+    if (valid.length === 0) return undefined;
+    if (valid.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+      return valid.at(-1);
+    }
+    let pool = valid;
+    if (isEncryptedExecutionSession && !valid.some((item) => isOwnedByLocal(item.primary))) {
+      const localAnchored = valid.filter((item) =>
+        hasCommittedLocalExecutionState(item.primary, effectiveStatesForEntry(item))
+      );
+      if (localAnchored.length > 0) pool = localAnchored;
+    }
+    const winner = choosePreferredPrimaryMessage(pool.map((item) => item.primary));
+    return winner ? pool.find((item) => item.primary === winner) : pool.at(-1);
+  };
+
+  const selectPreferredPrimaryTurnIds = async (
+    source: NodeLodyHistory,
+    idsByBusiness: ReadonlyMap<string, readonly Uint8Array[]>,
+    knownItems?: readonly VisibleMessageEntry[]
+  ): Promise<Map<string, Uint8Array>> => {
+    const selected = new Map<string, Uint8Array>();
+    const knownByHex = new Map<string, HistoryProjectedMessage>();
+    const knownEntryByHex = new Map<string, VisibleMessageEntry>();
+    if (knownItems) {
+      for (const item of knownItems) {
+        const key = bytesHex(item.primary.turnId);
+        knownByHex.set(key, item.primary);
+        knownEntryByHex.set(key, item);
+      }
+    }
+    const groups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
+    const missingTurnIds: Uint8Array[] = [];
+    const missingSeen = new Set<string>();
+    for (const [businessId, turnIds] of idsByBusiness) {
+      if (turnIds.length === 0) continue;
+      groups.push({ businessId, turnIds });
+      for (const turnId of turnIds) {
+        const key = bytesHex(turnId);
+        if (!knownByHex.has(key) && !missingSeen.has(key)) {
+          missingSeen.add(key);
+          missingTurnIds.push(turnId);
+        }
+      }
+    }
+    const byHex = new Map(knownByHex);
+    for (let offset = 0; offset < missingTurnIds.length; offset += 256) {
+      const hydrated = await source.readVisibleMessagesByTurnIds(
+        missingTurnIds.slice(offset, offset + 256)
+      );
+      for (const message of hydrated) {
+        byHex.set(bytesHex(message.turnId), message);
+      }
+    }
+    for (const { businessId, turnIds } of groups) {
+      const primaries = turnIds
+        .map((turnId) => byHex.get(bytesHex(turnId)))
+        .filter(
+          (message): message is HistoryProjectedMessage =>
+            message !== undefined && isValidPrimary(message)
+        );
+      let pool = primaries;
+      if (isEncryptedExecutionSession && primaries.length > 1 && !primaries.some(isOwnedByLocal)) {
+        const localAnchored: HistoryProjectedMessage[] = [];
+        for (const message of primaries) {
+          const knownEntry = knownEntryByHex.get(bytesHex(message.turnId));
+          const states = knownEntry
+            ? effectiveStatesForEntry(knownEntry)
+            : await source.listStateSegments(message.turnId);
+          if (hasCommittedLocalExecutionState(message, states)) localAnchored.push(message);
+        }
+        if (localAnchored.length > 0) pool = localAnchored;
+      }
+      const winner = choosePreferredPrimaryMessage(pool);
+      if (winner) selected.set(businessId, winner.turnId);
+    }
+    return selected;
+  };
+
+  const readPermissionResponses = (
+    source: NodeLodyHistory,
+    requestId: string,
+    cache = true,
+    cacheCursor?: bigint
+  ): Promise<RoostPermissionResponseRecord[]> => {
+    const canCache = cache && source === roostHistory && cacheCursor !== undefined;
+    if (canCache) {
+      const existing = permissionCache.get(requestId);
+      if (existing && existing.cursor === cacheCursor) return existing.promise;
+    }
+    const promise = source.listPermissionResponses(requestId).then((messages) => {
+      const parsed: RoostPermissionResponseRecord[] = [];
+      for (const message of messages) {
+        const recordItem = parseRoostPermissionResponse(
+          requestId,
+          toApplicationJson(message.content),
+          message.sealed
+        );
+        if (recordItem) parsed.push(recordItem);
+      }
+      return parsed;
+    });
+    if (canCache) {
+      const entry = { cursor: cacheCursor, promise };
+      permissionCache.set(requestId, entry);
+      void promise.catch(() => {
+        if (permissionCache.get(requestId) === entry) permissionCache.delete(requestId);
+      });
+      while (permissionCache.size > 500)
+        permissionCache.delete(permissionCache.keys().next().value!);
     }
     return promise;
   };
-  const projectMessages = async (
-    messages: readonly HistoryProjectedMessage[]
+
+  const projectVisibleEntryWithoutPermissions = (entry: VisibleMessageEntry): SessionEntry => {
+    const primaryContent = decodedContent(entry.primary);
+    const states = effectiveStatesForEntry(entry);
+    const stateContents = states.map((state) => decodedContent(state));
+    const projected = projectRoostEntry(
+      primaryContent,
+      bytesHex(entry.primary.turnId),
+      stateContents,
+      undefined,
+      {
+        businessId: entry.primary.businessId,
+        strictState: false,
+        encrypted: Boolean(sessionDoc.encryptedRepositoryDirectory),
+        isPrimaryOwnerState: (index) => bytesEqual(states[index]!.owner, entry.primary.owner),
+      }
+    );
+    return normalizeRoostSessionEntry(entry.primary.businessId, projected);
+  };
+
+  const projectVisibleEntries = async (
+    source: NodeLodyHistory,
+    visible: readonly VisibleMessageEntry[],
+    detach = true,
+    cache = true,
+    cacheCursor?: bigint
   ): Promise<SessionEntry[]> => {
-    const decoded = adaptRoostProjectedMessages(messages);
-    const projected = projectRoostSegments(decoded) as SessionEntry[];
-    const primaryContent = new Map(
-      decoded
-        .filter((row) => row.segmentId === 'primary')
-        .map((row) => [row.businessId, row.content])
-    );
-    const primaries = new Map(
-      messages.filter((row) => row.segmentId === 'primary').map((row) => [row.businessId, row])
-    );
+    const validVisible = visible.filter((item) => isValidPrimary(item.primary));
     const result: SessionEntry[] = [];
-    // Each lane has at most one native read in flight, regardless of the
-    // page's number of permissions. Preserve row order while avoiding one
-    // worker round trip at a time for every historical state lookup.
-    const project = async (entry: SessionEntry): Promise<SessionEntry> => {
-      const primary = primaries.get(entry.id);
-      const state = primary ? await readState(primary) : undefined;
-      let turn =
-        state && primary
-          ? (projectRoostMessageState(
-              primaryContent.get(entry.id),
-              bytesHex(primary.turnId),
-              toApplicationJson(state.content)
-            ) as SessionEntry)
-          : entry;
-      if (turn.id !== entry.id) throw new Error('Roost state record identity mismatch');
-      const items = [...(turn.items ?? [])];
-      for (const [index, item] of items.entries()) {
-        if (item.type !== 'tool_call' || !item.permissionRequest) continue;
-        const requestId = item.permissionRequest.requestId;
-        let promise = permissionCache.get(requestId);
-        if (!promise) {
-          promise = readRecord({
-            kind: 'permission_response',
-            businessId: requestId,
-            segmentId: 'response',
-          }).then((response) =>
-            response?.sealed
-              ? (toApplicationJson(response.content) as Record<string, unknown>)
-              : undefined
-          );
-          permissionCache.set(requestId, promise);
-          while (permissionCache.size > 500)
-            permissionCache.delete(permissionCache.keys().next().value!);
-        }
-        const response = await promise;
-        if (response?.assistantBusinessId === turn.id) {
-          const outcome = parseHistoryWrite(PermissionOutcomeSchema, response.outcome);
-          items[index] = { ...item, permissionRequest: { ...item.permissionRequest, outcome } };
+    const projectOne = async (item: VisibleMessageEntry): Promise<SessionEntry> => {
+      let turn = projectVisibleEntryWithoutPermissions(item);
+      if (!sessionDoc.encryptedRepositoryDirectory) {
+        const pendingRequestIds = collectPendingPermissionRequestIds(turn);
+        if (pendingRequestIds.length) {
+          const responses = (
+            await Promise.all(
+              pendingRequestIds.map((requestId) =>
+                readPermissionResponses(source, requestId, cache, cacheCursor)
+              )
+            )
+          ).flat();
+          if (responses.length) {
+            turn = applyRoostPermissionResponses(turn, responses);
+          }
         }
       }
-      turn = { ...turn, items };
-      return clone(turn);
+      return detach ? clone(turn) : turn;
     };
-    for (let start = 0; start < projected.length; start += 8) {
+    for (let start = 0; start < validVisible.length; start += 8) {
       result.push(
         ...(await Promise.all(
-          projected.slice(start, start + 8).map(async (entry) => {
-            // Share permits across all sessions borrowing this Worker, leaving
-            // queue capacity for foreground history commands and branch reads.
+          validVisible.slice(start, start + 8).map(async (item) => {
             await Effect.runPromise(Semaphore.take(lease.projectionLanes, 1));
             try {
-              return await project(entry);
+              return await projectOne(item);
             } finally {
               Effect.runSync(Semaphore.release(lease.projectionLanes, 1));
             }
@@ -395,18 +740,35 @@ const createNodeServicesForLease = async (
     }
     return result;
   };
-  // Directory pages already carry bodies; retain a bounded cache for hydration.
+
   const pageEntries = new Map<string, { position: number; turn: SessionEntry }>();
   const pageIdsByPosition = new Map<number, string>();
   const pageBodyLimit = 500;
 
-  const readFullBranch = () => roostHistory.readActiveBranch(viewId);
+  const projectAuthoritativeGoalPage = (
+    projected: readonly SessionEntry[],
+    start: number,
+    visibleEntries?: readonly VisibleMessageEntry[]
+  ): RoostGoalProjection => {
+    if (!isEncryptedExecutionSession || !visibleEntries) {
+      return projectLatestGoal(projected, start);
+    }
+    const eligible = projected.map((entry, idx) => {
+      const primary = visibleEntries[idx]?.primary;
+      return primary && entry.role !== 'user' && isAuthoritativeExecutionPrimary(primary)
+        ? entry
+        : { id: entry.id };
+    });
+    return projectLatestGoal(eligible, start);
+  };
+
   const rememberGoalPage = async (
     source: NodeLodyHistory,
     host: typeof historyHost,
     cursor: bigint,
     projected: readonly SessionEntry[],
-    start: number
+    start: number,
+    visibleEntries?: readonly VisibleMessageEntry[]
   ): Promise<void> => {
     if (
       source !== roostHistory ||
@@ -417,49 +779,77 @@ const createNodeServicesForLease = async (
       return;
     goalCoveredStart = start;
     if (goalProjection === undefined) {
-      const latest = projectLatestGoal(projected, start);
+      const latest = projectAuthoritativeGoalPage(projected, start, visibleEntries);
       if (latest || start === 0) goalProjection = latest;
     }
-    // During an owned write the caller still has to account for all mutations;
-    // only persist once that command completes and publishes its final cursor.
     if (goalProjection !== undefined && operationCursor === undefined)
       await writeGoalProjection(host, cursor, goalProjection).catch(() => {});
   };
-  const storeBranchCursor = (cursor: ActiveBranchPageCursor | null): string | null => {
-    if (!cursor) return null;
-    const token = `${cursor.revision}:${cursor.position}:${pageSequence++}:${randomBytes(6).toString('hex')}`;
-    branchCursors.set(token, cursor);
-    while (branchCursors.size > 128) {
-      const oldest = branchCursors.keys().next().value;
-      if (oldest === undefined) break;
-      branchCursors.delete(oldest);
-    }
-    return token;
-  };
-  const currentBranch = (): ActiveBranchPageRead => {
-    if (!activeBranch) throw new Error(`Roost active branch for ${viewId} is not initialized`);
-    return activeBranch;
+
+  const currentWindow = (): VisiblePrimaryPage => {
+    if (!visibleWindow) throw new Error(`Roost visible window for ${viewId} is not initialized`);
+    return visibleWindow;
   };
 
+  const windowPrimaries = (): HistoryProjectedMessage[] =>
+    visibleWindow ? visibleWindow.entries.map((item) => item.primary) : [];
+
+  const sanitizePublishedChange = (change: RoostHistoryChange): RoostHistoryChange =>
+    change.kind === 'changed'
+      ? { kind: 'changed', businessIds: [...change.businessIds] }
+      : {
+          kind: 'structure',
+          ...(change.from !== undefined && change.to !== undefined
+            ? {
+                from: Math.min(change.from, change.to),
+                to: Math.max(change.from, change.to),
+              }
+            : {
+                ...(change.from !== undefined ? { from: change.from } : {}),
+                ...(change.to !== undefined ? { to: change.to } : {}),
+              }),
+          ...(change.ids !== undefined ? { ids: [...change.ids] } : {}),
+        };
+
   const recordChange = (change: RoostHistoryChange): void => {
-    if (change.kind === 'changed') for (const id of change.businessIds) pendingChangedIds.add(id);
-    else pendingStructuralFrom = Math.min(pendingStructuralFrom ?? change.from, change.from);
+    if (change.kind === 'changed') {
+      for (const id of change.businessIds) {
+        pendingChangedIds.add(id);
+        pendingRemovedIds.delete(id);
+      }
+    } else {
+      const from = change.from ?? 0;
+      pendingStructuralFrom = Math.min(pendingStructuralFrom ?? from, from);
+      for (const id of change.removedIds ?? []) {
+        pendingRemovedIds.add(id);
+        pendingChangedIds.delete(id);
+      }
+      for (const id of change.ids ?? []) {
+        pendingChangedIds.add(id);
+        pendingRemovedIds.delete(id);
+      }
+    }
+    const published = sanitizePublishedChange(change);
     if (!pendingChange) {
-      pendingChange = change;
+      pendingChange = published;
       return;
     }
-    if (pendingChange.kind === 'structure' && change.kind === 'structure') {
-      pendingChange = {
-        kind: 'structure',
-        from: Math.min(pendingChange.from, change.from),
-        to: Math.max(pendingChange.to, change.to),
-      };
+    if (pendingChange.kind === 'structure' && published.kind === 'structure') {
+      const from =
+        pendingChange.from !== undefined && published.from !== undefined
+          ? Math.min(pendingChange.from, published.from)
+          : 0;
+      const to =
+        pendingChange.to !== undefined && published.to !== undefined
+          ? Math.max(pendingChange.to, published.to)
+          : totalHistoryCount;
+      pendingChange = { kind: 'structure', from, to };
       return;
     }
-    if (pendingChange.kind === 'changed' && change.kind === 'changed') {
+    if (pendingChange.kind === 'changed' && published.kind === 'changed') {
       pendingChange = {
         kind: 'changed',
-        businessIds: [...new Set([...pendingChange.businessIds, ...change.businessIds])],
+        businessIds: [...new Set([...pendingChange.businessIds, ...published.businessIds])],
       };
       return;
     }
@@ -472,6 +862,10 @@ const createNodeServicesForLease = async (
     for (let position = directory.length - 1; position >= 0; position -= 1) {
       const row = directory[position];
       if (!row?.turnId || row.state !== 'ready') continue;
+      if (isEncryptedExecutionSession) {
+        const primary = visibleWindow?.entries[position]?.primary;
+        if (!primary || !isOwnedByLocal(primary)) continue;
+      }
       if (!latestAssistantId && row.scalars?.role === 'assistant') latestAssistantId = row.turnId;
       if (
         !latestModelTurnId &&
@@ -483,10 +877,14 @@ const createNodeServicesForLease = async (
     }
   };
 
-  const rebuildLogicalProjection = (projected: SessionEntry[]): void => {
+  const rebuildLogicalProjection = (page: VisiblePrimaryPage, projected: SessionEntry[]): void => {
     entries = projected;
-    directory = entries.map((entry, position) =>
-      createRoostDirectoryRow(loadedStartPosition + position, entry)
+    directory = entries.map((entry, idx) =>
+      createRoostDirectoryRow(
+        undefined,
+        entry,
+        page.entries[idx] ? bytesHex(page.entries[idx]!.primary.turnId) : undefined
+      )
     );
     positionById.clear();
     entries.forEach((entry, position) => positionById.set(entry.id, position));
@@ -495,13 +893,39 @@ const createNodeServicesForLease = async (
 
   const rebuildSegmentIndexes = (messages: readonly HistoryProjectedMessage[]): void => {
     projectedByIdentity.clear();
-    for (let index = 0; index < messages.length; index += 1) {
-      const message = messages[index]!;
-      const segment = adaptRoostProjectedMessage(message);
-      const key = identityKey(segment);
-      projectedByIdentity.set(key, message);
+    for (const message of messages) {
+      projectedByIdentity.set(identityKey(message), message);
     }
   };
+
+  const decodeMessages = (
+    messages: readonly HistoryProjectedMessage[]
+  ): readonly RoostHistorySegment[] =>
+    messages.map((message) => {
+      const known =
+        windowHistory === roostHistory ? projectedByIdentity.get(identityKey(message)) : undefined;
+      if (
+        message.sealed &&
+        known?.sealed &&
+        message.sealedHash &&
+        known.sealedHash &&
+        message.nextSeq === known.nextSeq &&
+        bytesHex(message.turnId) === bytesHex(known.turnId) &&
+        bytesHex(message.sealedHash) === bytesHex(known.sealedHash) &&
+        message.parents.length === known.parents.length &&
+        message.parents.every(
+          (parent, i) =>
+            bytesHex(parent.id) === bytesHex(known.parents[i]!.id) &&
+            bytesHex(parent.hash) === bytesHex(known.parents[i]!.hash)
+        )
+      ) {
+        const row = loadedSegments.find(
+          (candidate) => identityKey(candidate) === identityKey(message)
+        );
+        if (row) return row;
+      }
+      return adaptRoostProjectedMessage(message);
+    });
 
   const changeBetween = (
     previous: readonly RoostHistorySegment[],
@@ -551,109 +975,503 @@ const createNodeServicesForLease = async (
     }
   };
 
-  const projectBranchPage = async (branch: ActiveBranchPageRead): Promise<SessionEntry[]> => {
-    if (!branch.complete) {
-      throw new Error(`Roost active branch for ${viewId} is incomplete`);
+  const decodePageCursor = async (source: NodeLodyHistory, cursor: string): Promise<Uint8Array> => {
+    if (HEX_32.test(cursor)) return Uint8Array.from(Buffer.from(cursor, 'hex'));
+    if (cursor.startsWith('id:')) {
+      const businessId = cursor.slice(3);
+      if (businessId) {
+        const found = await source.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
+        const selected = await selectPreferredPrimaryTurnIds(source, found);
+        const turnId = selected.get(businessId);
+        if (turnId) return turnId;
+      }
     }
-    const projected = await projectMessages(branch.messages);
-    const primaryIds = branch.messages
-      .filter((message) => message.segmentId === 'primary')
-      .map((message) => message.businessId);
-    if (
-      projected.length !== primaryIds.length ||
-      new Set(primaryIds).size !== primaryIds.length ||
-      !Number.isSafeInteger(branch.totalCount) ||
-      !Number.isSafeInteger(branch.startPosition) ||
-      branch.startPosition < 0 ||
-      branch.startPosition + projected.length > branch.totalCount ||
-      (projected.length === 0 && branch.totalCount !== 0) ||
-      branch.hasMoreOlder !== branch.startPosition > 0 ||
-      branch.hasMoreOlder !== (branch.cursor !== null) ||
-      (branch.cursor && branch.cursor.position !== branch.startPosition - 1)
-    ) {
-      throw new Error(`Roost active branch page for ${viewId} has incomplete logical projection`);
-    }
-    return projected;
+    throw new Error('Roost history page cursor is stale or unknown');
   };
 
-  const directoryPageFromBranch = async (
-    branch: ActiveBranchPageRead,
-    prepared?: readonly SessionEntry[]
-  ): Promise<SessionHistoryDirectoryPage> => {
-    const projected = prepared ?? (await projectBranchPage(branch));
+  const directoryPageFromVisible = (
+    page: VisiblePrimaryPage,
+    projected: readonly SessionEntry[],
+    mode: 'backward' | 'forward',
+    hasPreviousCursor = false
+  ): SessionHistoryDirectoryPage => {
+    const olderCursor =
+      (mode === 'backward' ? page.hasMore : hasPreviousCursor) && page.oldestTurnId
+        ? bytesHex(page.oldestTurnId)
+        : null;
+    const forwardCursor =
+      mode === 'forward' && page.hasMore && page.newestTurnId ? bytesHex(page.newestTurnId) : null;
     return {
-      startPosition: branch.startPosition,
-      totalCount: branch.totalCount,
-      rows: projected.map((entry, index) =>
-        createRoostDirectoryRow(branch.startPosition + index, entry)
+      rows: projected.map((entry, idx) =>
+        createRoostDirectoryRow(
+          undefined,
+          entry,
+          page.entries[idx] ? bytesHex(page.entries[idx]!.primary.turnId) : undefined
+        )
       ),
-      hasMoreOlder: branch.hasMoreOlder,
-      cursor: storeBranchCursor(branch.cursor),
+      hasMoreOlder: olderCursor !== null,
+      cursor: olderCursor,
+      ...(mode === 'forward'
+        ? {
+            hasMoreNewer: forwardCursor !== null,
+            forwardCursor,
+          }
+        : {}),
     };
   };
 
-  const installBranchWindow = (
-    branch: ActiveBranchPageRead,
+  const dedupeVisibleEntries = (items: readonly VisibleMessageEntry[]): VisibleMessageEntry[] => {
+    const validItems = items.filter((item) => isValidPrimary(item.primary));
+    if (!sessionDoc.encryptedRepositoryDirectory) {
+      const seen = new Set<string>();
+      const kept: VisibleMessageEntry[] = [];
+      for (let i = validItems.length - 1; i >= 0; i -= 1) {
+        const item = validItems[i]!;
+        const id = item.primary.businessId;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        kept.push(item);
+      }
+      kept.reverse();
+      return kept;
+    }
+    const groups = new Map<string, VisibleMessageEntry[]>();
+    for (const item of validItems) {
+      const id = item.primary.businessId;
+      const group = groups.get(id);
+      if (group) group.push(item);
+      else groups.set(id, [item]);
+    }
+    const winners = new Map<string, VisibleMessageEntry>();
+    for (const [id, group] of groups) {
+      const winner = choosePreferredVisibleEntry(group);
+      if (winner) winners.set(id, winner);
+    }
+    return validItems.filter((item) => winners.get(item.primary.businessId) === item);
+  };
+  const filterLatestVisibleEntries = async (
+    source: NodeLodyHistory,
+    items: readonly VisibleMessageEntry[],
+    duplicateBusinessIds?: Set<string>
+  ): Promise<VisibleMessageEntry[]> => {
+    const validItems = items.filter((item) => isValidPrimary(item.primary));
+    const businessIds = [...new Set(validItems.map((item) => item.primary.businessId))];
+    if (businessIds.length === 0) return [];
+    const idsByBusiness = new Map<string, readonly Uint8Array[]>();
+    for (let offset = 0; offset < businessIds.length; offset += 256) {
+      const batch = await source.readVisiblePrimaryTurnIdsByBusinessIds(
+        businessIds.slice(offset, offset + 256)
+      );
+      for (const [businessId, turnIds] of batch) {
+        idsByBusiness.set(businessId, turnIds);
+        if (duplicateBusinessIds && turnIds.length > 1) {
+          duplicateBusinessIds.add(businessId);
+        }
+      }
+    }
+    const latestByBusinessId = await selectPreferredPrimaryTurnIds(
+      source,
+      idsByBusiness,
+      validItems
+    );
+    return validItems.filter((item) => {
+      const latest = latestByBusinessId.get(item.primary.businessId);
+      return latest !== undefined && bytesHex(latest) === bytesHex(item.primary.turnId);
+    });
+  };
+  const readLogicalVisiblePrimaryPage = async (
+    source: NodeLodyHistory,
+    input: Parameters<NodeLodyHistory['readVisiblePrimaryPage']>[0],
+    mode: 'backward' | 'forward',
+    limit: number,
+    options?: { readonly alwaysFilterExternal?: boolean }
+  ): Promise<{
+    readonly page: VisiblePrimaryPage;
+    readonly rawEntries: readonly VisibleMessageEntry[];
+    readonly rawPagesCount: number;
+    readonly exhaustedStream: boolean;
+    readonly totalLogicalIfExhausted?: number;
+    readonly checkedAllDuplicates: boolean;
+    readonly checkedExternalDuplicates: ReadonlySet<string>;
+  }> => {
+    const checkedExternalDuplicates = new Set<string>();
+    const rawPages: VisibleMessageEntry[][] = [];
+    const logicalPages: VisibleMessageEntry[][] = [];
+    let logicalCount = 0;
+    let rawPagesCount = 0;
+    let checkedAllDuplicates = false;
+    let rawPage = await source.readVisiblePrimaryPage({ ...input, limit });
+    for (;;) {
+      if (disposed) throw new Error('Roost session backend is disposed');
+      rawPagesCount += 1;
+      rawPages.push([...rawPage.entries]);
+      let batchLogical = dedupeVisibleEntries(rawPage.entries);
+      const nextBoundary = mode === 'backward' ? rawPage.oldestTurnId : rawPage.newestTurnId;
+      const willContinue =
+        logicalCount + batchLogical.length < limit && rawPage.hasMore && Boolean(nextBoundary);
+      const needsExternalFilter =
+        options?.alwaysFilterExternal === true ||
+        rawPagesCount > 1 ||
+        willContinue ||
+        (Boolean(sessionDoc.encryptedRepositoryDirectory) &&
+          (batchLogical.length < rawPage.entries.length ||
+            batchLogical.some((item) => !isOwnedByLocal(item.primary))));
+      if (needsExternalFilter) {
+        checkedAllDuplicates = true;
+        batchLogical = await filterLatestVisibleEntries(
+          source,
+          rawPage.entries,
+          checkedExternalDuplicates
+        );
+      }
+      if (batchLogical.length > 0) {
+        logicalPages.push(batchLogical);
+        logicalCount += batchLogical.length;
+      }
+      if (logicalCount >= limit || !rawPage.hasMore || !nextBoundary) {
+        break;
+      }
+      rawPage = await source.readVisiblePrimaryPage(
+        mode === 'backward' ? { before: nextBoundary, limit } : { after: nextBoundary, limit }
+      );
+    }
+
+    const rawEntries: VisibleMessageEntry[] = [];
+    const mergedLogical: VisibleMessageEntry[] = [];
+    if (mode === 'backward') {
+      for (let i = rawPages.length - 1; i >= 0; i -= 1) rawEntries.push(...rawPages[i]!);
+      for (let i = logicalPages.length - 1; i >= 0; i -= 1) mergedLogical.push(...logicalPages[i]!);
+    } else {
+      for (const pageEntries of rawPages) rawEntries.push(...pageEntries);
+      for (const pageEntries of logicalPages) mergedLogical.push(...pageEntries);
+    }
+    const uniqueLogical = rawPagesCount > 1 ? dedupeVisibleEntries(mergedLogical) : mergedLogical;
+    const trimmed = uniqueLogical.length > limit;
+    const entriesSlice = trimmed
+      ? mode === 'backward'
+        ? uniqueLogical.slice(uniqueLogical.length - limit)
+        : uniqueLogical.slice(0, limit)
+      : uniqueLogical;
+    const hasMore = trimmed || rawPage.hasMore;
+    const oldestTurnId =
+      mode === 'backward'
+        ? trimmed
+          ? entriesSlice[0]?.primary.turnId
+          : (rawPage.oldestTurnId ?? entriesSlice[0]?.primary.turnId)
+        : entriesSlice[0]?.primary.turnId;
+    const newestTurnId =
+      mode === 'forward'
+        ? trimmed
+          ? entriesSlice[entriesSlice.length - 1]?.primary.turnId
+          : (rawPage.newestTurnId ?? entriesSlice[entriesSlice.length - 1]?.primary.turnId)
+        : entriesSlice[entriesSlice.length - 1]?.primary.turnId;
+    return {
+      page: {
+        entries: entriesSlice,
+        hasMore,
+        oldestTurnId: oldestTurnId ?? null,
+        newestTurnId: newestTurnId ?? null,
+      },
+      rawEntries,
+      rawPagesCount,
+      exhaustedStream: !rawPage.hasMore,
+      ...(rawPage.hasMore ? {} : { totalLogicalIfExhausted: uniqueLogical.length }),
+      checkedAllDuplicates,
+      checkedExternalDuplicates,
+    };
+  };
+
+  let dedupedCursorCount: { host: RoostNodeStream; cursor: bigint; count: number } | undefined;
+  let knownExcludedPrimaryCount: { host: RoostNodeStream; excluded: number } | undefined;
+  let previousRawWindowState:
+    | {
+        host: RoostNodeStream;
+        cursor: bigint;
+        rawCount: number;
+        supersededSignature: string;
+        rawTurnIds: ReadonlySet<string>;
+        excludedTurnIds: ReadonlySet<string>;
+      }
+    | undefined;
+  const hasOnlySafeIncrementalEvents = async (
+    host: RoostNodeStream,
+    fromCursor: bigint,
+    toCursor: bigint,
+    windowTurnIds: ReadonlySet<string>
+  ): Promise<boolean> => {
+    if (toCursor === fromCursor) return true;
+    const count = toCursor - fromCursor;
+    if (count < 0n || count > 256n) return false;
+    const events = await host.eventsAfter(fromCursor, count);
+    if (BigInt(events.length) !== count) return false;
+    let expected = fromCursor;
+    for (const record of events) {
+      expected += 1n;
+      if (record.cursor !== expected) return false;
+      if (record.event.kind === 'changed') {
+        if (
+          record.event.update.seq > 0n &&
+          !windowTurnIds.has(bytesHex(record.event.update.turnId))
+        ) {
+          return false;
+        }
+        continue;
+      }
+      if (record.event.kind !== 'indexChanged') return false;
+    }
+    return true;
+  };
+  const readSupersededSignature = async (source: NodeLodyHistory): Promise<string> => {
+    let count = 0;
+    let after: Uint8Array | undefined;
+    let lastHex = '';
+    for (;;) {
+      const page = await source.listSuperseded(after, 256);
+      if (page.length === 0) break;
+      count += page.length;
+      const last = page[page.length - 1]!.targetTurnId;
+      lastHex = bytesHex(last);
+      if (page.length < 256) break;
+      after = last;
+    }
+    return `${count}:${lastHex}`;
+  };
+
+  const countLogicalVisiblePrimaries = async (
+    source: NodeLodyHistory
+  ): Promise<{ rawCount: number; logicalCount: number }> => {
+    const rawPagesNewestFirst: VisibleMessageEntry[][] = [];
+    let rawCount = 0;
+    let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
+    for (;;) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      if (!page.entries.length) break;
+      rawPagesNewestFirst.push([...page.entries]);
+      rawCount += page.entries.length;
+      if (!page.hasMore || !page.oldestTurnId) break;
+      page = await source.readVisiblePrimaryPage({
+        before: page.oldestTurnId,
+        limit: branchPageSize,
+      });
+    }
+    const rawVisible: VisibleMessageEntry[] = [];
+    for (let i = rawPagesNewestFirst.length - 1; i >= 0; i -= 1) {
+      rawVisible.push(...rawPagesNewestFirst[i]!);
+    }
+    return { rawCount, logicalCount: dedupeVisibleEntries(rawVisible).length };
+  };
+
+  const installWindow = (
+    page: VisiblePrimaryPage,
+    count: number,
     projected: SessionEntry[],
-    notify = false
+    decoded: readonly RoostHistorySegment[]
   ): void => {
-    const previous = rows;
-    const previousStart = loadedStartPosition;
-    activeBranch = branch;
+    visibleWindow = page;
     windowHistory = roostHistory;
-    loadedStartPosition = branch.startPosition;
-    totalHistoryCount = branch.totalCount;
-    rows = adaptRoostProjectedMessages(branch.messages).map((row) => ({ ...row }));
-    rebuildSegmentIndexes(branch.messages);
-    rebuildLogicalProjection(projected);
+    totalHistoryCount = count;
+    loadedStartPosition = Math.max(0, count - projected.length);
+    loadedSegments = decoded.map((row) => ({ ...row }));
+    rebuildSegmentIndexes(page.entries.map((item) => item.primary));
+    rebuildLogicalProjection(page, projected);
     readGeneration += 1;
     pageEntries.clear();
     pageIdsByPosition.clear();
     fullEntriesCache = undefined;
-    if (notify && previous.length > 0) {
-      const change = changeBetween(previous, rows);
-      if (change) {
-        const adjusted =
-          change.kind === 'structure'
-            ? {
-                kind: 'structure' as const,
-                from:
-                  previousStart === loadedStartPosition
-                    ? loadedStartPosition + change.from
-                    : Math.min(previousStart, loadedStartPosition),
-                to: loadedStartPosition + change.to,
-              }
-            : change;
-        recordChange(adjusted);
-        notifyHistoryChange(adjusted);
-      }
-    }
   };
 
-  const performBranchReload = async (): Promise<RoostHistoryChange | undefined> => {
+  const performBranchReload = async (
+    preserveDispatchMembership = false
+  ): Promise<RoostHistoryChange | undefined> => {
+    if (operationCursor !== undefined && !preserveDispatchMembership) {
+      dispatchMembershipKnown = false;
+    }
     const preservedGoal = operationCursor === undefined ? undefined : goalProjection;
     if (await historyGeneration.resolve()) {
-      branchCursors.clear();
+      historyCatchup.release(catchupOwner);
     }
     roostHistory = historyGeneration.history;
     historyHost = historyGeneration.host;
-    stateCache.clear();
+    historyScope = historyGeneration.observationScope;
+    refreshCommitSubscription();
     permissionCache.clear();
     readGeneration += 1;
     pageEntries.clear();
     pageIdsByPosition.clear();
     fullEntriesCache = undefined;
-    const previous = rows;
+    const previous = loadedSegments;
     const previousEntries = entries;
     const previousStart = loadedStartPosition;
+    const previousCursor = knownCursor;
+    if (
+      sessionDoc.encryptedRepositoryDirectory &&
+      sessionDoc.verifyEncryptedUserPrimary &&
+      !cachedSessionMachineId
+    ) {
+      const meta = await sessionDoc.getMetaState?.().catch(() => undefined);
+      if (typeof meta?.machineId === 'string' && meta.machineId) {
+        cachedSessionMachineId = meta.machineId;
+      }
+    }
+    await roostHistory.catchUpIndex();
     const cursor = await roostHistory.observedEventCursor();
-    const nextBranch = await roostHistory.readActiveBranchPage(viewId, {
-      latest: true,
-      limit: branchPageSize,
-    });
+    await publication.read();
+    const [logicalPageResult, rawNextCount] = await Promise.all([
+      readLogicalVisiblePrimaryPage(roostHistory, { latest: true }, 'backward', branchPageSize),
+      roostHistory.countVisiblePrimaries(),
+    ]);
     if (disposed) throw new Error('Roost session backend is disposed');
-    const projected = await projectBranchPage(nextBranch);
-    const nextRows = adaptRoostProjectedMessages(nextBranch.messages);
+    const dedupedPageEntries = logicalPageResult.page.entries;
+    const checkedExternalDuplicates = logicalPageResult.checkedExternalDuplicates;
+    const checkedAllWindowDuplicates = logicalPageResult.checkedAllDuplicates;
+    const rawPagesCount = logicalPageResult.rawPagesCount;
+    let nextPage: VisiblePrimaryPage = logicalPageResult.page;
+    const rawTurnIds = new Set(
+      logicalPageResult.rawEntries.map((item) => bytesHex(item.primary.turnId))
+    );
+    const dedupedTurnIds = new Set(dedupedPageEntries.map((item) => bytesHex(item.primary.turnId)));
+    const excludedTurnIds = new Set<string>();
+    for (const hex of rawTurnIds) {
+      if (!dedupedTurnIds.has(hex)) excludedTurnIds.add(hex);
+    }
+    const prevWindow =
+      previousRawWindowState?.host === historyHost ? previousRawWindowState : undefined;
+    let nextCount: number;
+    let supersededSignatureForWindow: string | undefined;
+    if (dedupedCursorCount?.host === historyHost && dedupedCursorCount.cursor === cursor) {
+      nextCount = dedupedCursorCount.count;
+    } else if (
+      logicalPageResult.exhaustedStream &&
+      logicalPageResult.totalLogicalIfExhausted !== undefined
+    ) {
+      nextCount = logicalPageResult.totalLogicalIfExhausted;
+      if (cursor === (await roostHistory.observedEventCursor())) {
+        knownExcludedPrimaryCount = {
+          host: historyHost,
+          excluded: Math.max(0, rawNextCount - nextCount),
+        };
+        dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+      }
+    } else {
+      const dispatch = dispatchIndex();
+      const currentDispatch = dispatch.current();
+      const dispatchCheckpoint =
+        currentDispatch?.header.cursor === cursor.toString()
+          ? currentDispatch
+          : await dispatch.checkpointAtCursor(cursor).catch(() => undefined);
+      if (
+        dispatchCheckpoint?.header.cursor === cursor.toString() &&
+        dispatchCheckpoint.header.count >= dedupedPageEntries.length &&
+        dispatchCheckpoint.header.count <= rawNextCount
+      ) {
+        nextCount = dispatchCheckpoint.header.count;
+        knownExcludedPrimaryCount = {
+          host: historyHost,
+          excluded: Math.max(0, rawNextCount - nextCount),
+        };
+        dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+      } else {
+        const supersededSignature = await readSupersededSignature(roostHistory);
+        supersededSignatureForWindow = supersededSignature;
+        let incrementalCount: number | undefined;
+        if (
+          rawPagesCount === 1 &&
+          knownExcludedPrimaryCount?.host === historyHost &&
+          prevWindow &&
+          prevWindow.supersededSignature === supersededSignature
+        ) {
+          const delta = rawNextCount - prevWindow.rawCount;
+          if (delta >= 0 && delta <= branchPageSize) {
+            const newRawEntries = logicalPageResult.rawEntries.filter(
+              (item) => !prevWindow.rawTurnIds.has(bytesHex(item.primary.turnId))
+            );
+            const existingInclusionUnchanged = logicalPageResult.rawEntries.every((item) => {
+              const hex = bytesHex(item.primary.turnId);
+              if (!prevWindow.rawTurnIds.has(hex)) return true;
+              return prevWindow.excludedTurnIds.has(hex) === excludedTurnIds.has(hex);
+            });
+            if (
+              newRawEntries.length === delta &&
+              existingInclusionUnchanged &&
+              newRawEntries.every((item) => dedupedTurnIds.has(bytesHex(item.primary.turnId))) &&
+              (await hasOnlySafeIncrementalEvents(
+                historyHost,
+                prevWindow.cursor,
+                cursor,
+                rawTurnIds
+              ))
+            ) {
+              let hasExternalDup = newRawEntries.some((item) =>
+                checkedExternalDuplicates.has(item.primary.businessId)
+              );
+              if (!hasExternalDup && !checkedAllWindowDuplicates && newRawEntries.length > 0) {
+                const newIds = [...new Set(newRawEntries.map((item) => item.primary.businessId))];
+                const batch = await roostHistory.readVisiblePrimaryTurnIdsByBusinessIds(newIds);
+                for (const turnIds of batch.values()) {
+                  if (turnIds.length > 1) {
+                    hasExternalDup = true;
+                    break;
+                  }
+                }
+              }
+              if (!hasExternalDup) {
+                incrementalCount = Math.max(
+                  dedupedPageEntries.length,
+                  rawNextCount - knownExcludedPrimaryCount.excluded
+                );
+              }
+            }
+          }
+        }
+        if (incrementalCount !== undefined) {
+          nextCount = incrementalCount;
+          if (cursor === (await roostHistory.observedEventCursor())) {
+            dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+          }
+        } else {
+          const exact = await countLogicalVisiblePrimaries(roostHistory);
+          nextCount = Math.max(dedupedPageEntries.length, exact.logicalCount);
+          if (cursor === (await roostHistory.observedEventCursor())) {
+            knownExcludedPrimaryCount = {
+              host: historyHost,
+              excluded: Math.max(0, rawNextCount - nextCount),
+            };
+            dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+          }
+        }
+      }
+    }
+    if (nextPage.hasMore && nextPage.entries.length >= nextCount) {
+      nextPage = {
+        ...nextPage,
+        hasMore: false,
+        ...(nextPage.entries[0]?.primary.turnId
+          ? { oldestTurnId: nextPage.entries[0]!.primary.turnId }
+          : {}),
+      };
+    }
+    if (rawPagesCount === 1 && cursor === (await roostHistory.observedEventCursor())) {
+      previousRawWindowState = {
+        host: historyHost,
+        cursor,
+        rawCount: rawNextCount,
+        supersededSignature:
+          supersededSignatureForWindow ?? (await readSupersededSignature(roostHistory)),
+        rawTurnIds,
+        excludedTurnIds,
+      };
+    } else {
+      previousRawWindowState = undefined;
+    }
+    const primaries = nextPage.entries.map((item) => item.primary);
+    const nextRows = decodeMessages(primaries);
+    const projected = await projectVisibleEntries(
+      roostHistory,
+      nextPage.entries,
+      true,
+      true,
+      cursor
+    );
     let change =
       previous.length === 0 && nextRows.length === 0
         ? undefined
@@ -666,34 +1484,76 @@ const createNodeServicesForLease = async (
       }
       if (changed.size) change = { kind: 'changed', businessIds: [...changed] };
     }
-    installBranchWindow(nextBranch, projected);
+    installWindow(nextPage, nextCount, projected, nextRows);
     knownCursor = cursor;
+    if (operationCursor === undefined)
+      await publication.publish(
+        cursor,
+        totalHistoryCount,
+        { kind: 'structure', from: 0, to: totalHistoryCount },
+        []
+      );
+    else if (!publication.current()) await publication.read();
     goalCoveredStart = totalHistoryCount;
     goalProjection =
       preservedGoal === undefined
         ? await readGoalProjection(historyHost, cursor, totalHistoryCount).catch(() => undefined)
         : preservedGoal;
-    await rememberGoalPage(roostHistory, historyHost, cursor, projected, loadedStartPosition);
+    await rememberGoalPage(
+      roostHistory,
+      historyHost,
+      cursor,
+      projected,
+      loadedStartPosition,
+      nextPage.entries
+    );
     if (change?.kind === 'structure') {
       const movedStart = previousStart !== loadedStartPosition;
       const from = movedStart
         ? Math.min(previousStart, loadedStartPosition)
-        : loadedStartPosition + change.from;
+        : loadedStartPosition + (change.from ?? 0);
       change = {
         kind: 'structure',
         from,
-        to: loadedStartPosition + change.to,
+        to: loadedStartPosition + (change.to ?? projected.length),
       };
     }
     if (change) {
       notifyHistoryChange(change);
       pendingModelSummary = true;
+    } else if (
+      sessionDoc.encryptedRepositoryDirectory &&
+      previousCursor !== undefined &&
+      cursor !== previousCursor
+    ) {
+      notifyHistoryChange({ kind: 'structure', from: 0, to: totalHistoryCount });
+    }
+    if (change || (previousCursor !== undefined && cursor !== previousCursor)) {
+      for (const wake of checkpointObservers) wake();
     }
     return change;
   };
 
-  const reloadBranch = async (options: { readonly publish?: boolean } = {}) => {
-    const next = reloadPromise ?? performBranchReload();
+  const reloadBranch = async (
+    options: { readonly publish?: boolean; readonly preserveDispatchMembership?: boolean } = {}
+  ) => {
+    const next =
+      reloadPromise ??
+      (async () => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await performBranchReload(options.preserveDispatchMembership === true);
+          } catch (error) {
+            if (
+              attempt >= 2 ||
+              !(error instanceof Error) ||
+              !('code' in error) ||
+              error.code !== 'stale'
+            )
+              throw error;
+          }
+        }
+      })();
     reloadPromise = next;
     try {
       const change = await next;
@@ -704,120 +1564,103 @@ const createNodeServicesForLease = async (
     }
   };
 
-  const refreshProjectedMessage = async (
-    turnId: Uint8Array,
-    mutation?: Awaited<ReturnType<typeof roostHistory.acceptToView>>
-  ): Promise<void> => {
-    const generation = readGeneration;
-    const branch = currentBranch();
-    const known = branch.messages.find((row) =>
-      Buffer.from(row.turnId).equals(Buffer.from(turnId))
-    );
-    const position = known ? positionById.get(known.businessId) : undefined;
-    // This identity already belongs to the active window. Editing its unsealed
-    // primary cannot change membership; hydrate just that physical message.
-    if (!mutation && known?.segmentId === 'primary' && !known.sealed && position !== undefined) {
-      const [fresh] = await roostHistory.readProjectedMessagesById([turnId]);
-      if (disposed) throw new Error('Roost session backend is disposed');
-      if (!fresh || identityKey(fresh) !== identityKey(known)) {
-        throw new Error(`Roost changed message ${known.businessId} is unavailable`);
-      }
-      if (generation === readGeneration && activeBranch === branch && !fresh.sealed) {
-        const segment = adaptRoostProjectedMessage(fresh);
-        const [entry] = await projectMessages([fresh]);
-        if (!entry) throw new Error(`Roost changed message ${known.businessId} has no projection`);
-        activeBranch = {
-          ...branch,
-          messages: branch.messages.map((row) => (row === known ? fresh : row)),
-        };
-        rows = rows.map((row) => (identityKey(row) === identityKey(fresh) ? segment : row));
-        projectedByIdentity.set(identityKey(fresh), fresh);
-        entries[position] = clone(entry);
-        directory[position] = createRoostDirectoryRow(loadedStartPosition + position, entry);
-        const cached = pageEntries.get(fresh.businessId);
-        if (cached) pageIdsByPosition.delete(cached.position);
-        pageEntries.delete(fresh.businessId);
-        fullEntriesCache = undefined;
-        readGeneration += 1;
-        updateLatestSummaryTargets();
-        pendingModelSummary = true;
-        recordChange({ kind: 'changed', businessIds: [fresh.businessId] });
-        return;
-      }
-    }
-    const businessId =
-      mutation?.newHead.businessId ??
-      [...projectedByIdentity.values()].find((row) =>
-        Buffer.from(row.turnId).equals(Buffer.from(turnId))
-      )?.businessId;
-    // Re-read the bounded latest window after membership/seal changes. This keeps a
-    // sealed successor for an older business id from being appended to the
-    // current renderer window as if it were a new logical turn, and keeps the
-    // owner window bounded when new turns are appended.
-    const change = await reloadBranch({ publish: true });
-    if (businessId && !positionById.has(businessId) && change?.kind !== 'structure') {
-      const contentChange = { kind: 'changed' as const, businessIds: [businessId] };
-      recordChange(contentChange);
-      notifyHistoryChange(contentChange);
-    }
-  };
-
   await reloadBranch();
 
-  const storedCursor = await sessionDoc.getRoostHistoryCursor();
-  if (!Number.isSafeInteger(storedCursor?.historyRevision)) {
-    const observedCursor = await roostHistory.observedEventCursor();
-    await sessionDoc.setRoostHistoryCursor({
-      cursor: storedCursor?.cursor ?? observedCursor.toString(),
-      ...(storedCursor?.operationId ? { operationId: storedCursor.operationId } : {}),
-      historyRevision: 0,
-      historyCount: totalHistoryCount,
-      historyChangeJson: 'null',
-    });
-  }
-  let observedHistoryRevision = Number.isSafeInteger(storedCursor?.historyRevision)
-    ? storedCursor!.historyRevision!
-    : 0;
-
-  // Ignore unrelated control writes and refresh only for another history owner.
-  // Queue refreshes with writes so a pending branch read cannot install an old
-  // window after a newer local mutation has published its projection.
-  const unsubscribeControl = sessionDoc.subscribeRoostHistoryCursor(() => {
-    if (disposed) return;
+  let commitSubscriptionArmed = false;
+  let watchedStream: string | undefined;
+  let unsubscribeCommits = () => {};
+  let pendingCommitHint:
+    | { stream: string; cursor: bigint | null; indexChange: boolean }
+    | undefined;
+  let commitRefreshQueued = false;
+  const queueCommitRefresh = () => {
+    if (commitRefreshQueued || !pendingCommitHint || closing || disposed) return;
+    commitRefreshQueued = true;
     const next = writeSerial.then(async () => {
-      if (disposed) return;
-      const cursor = await sessionDoc.getRoostHistoryCursor();
+      const hint = pendingCommitHint;
+      pendingCommitHint = undefined;
+      if (!hint || disposed || closing || watchedStream !== hint.stream) return;
+      const generationChanged = hint.indexChange && (await historyGeneration.resolve());
+      const before = publication.current();
       if (
-        disposed ||
-        cursor?.historyRevision === undefined ||
-        cursor.historyRevision <= observedHistoryRevision
-      ) {
+        !generationChanged &&
+        hint.cursor !== null &&
+        before &&
+        BigInt(before.cursor) >= hint.cursor &&
+        !needsRefresh
+      )
         return;
-      }
       await reloadBranch();
-      observedHistoryRevision = cursor.historyRevision;
+      needsRefresh = false;
+      const after = publication.current();
+      const completeHint =
+        before &&
+        after?.scope === before.scope &&
+        after.historyRevision === before.historyRevision + 1
+          ? after.change
+          : undefined;
+      notifyHistoryChange(completeHint ?? { kind: 'structure', from: 0, to: totalHistoryCount });
+      for (const wake of checkpointObservers) wake();
       if (pendingModelSummary) {
         await syncModelSummary?.();
         pendingModelSummary = false;
       }
     });
-    writeSerial = next.catch((error) => {
+    const settled = next.catch((error) => {
+      needsRefresh = true;
+      for (const wake of checkpointObservers) wake();
       console.error(`Roost session history refresh failed for ${viewId}`, error);
     });
-  });
+    writeSerial = settled;
+    void settled.then(() => {
+      commitRefreshQueued = false;
+      if (!closing && !disposed) queueCommitRefresh();
+    });
+  };
+  refreshCommitSubscription = () => {
+    if (!commitSubscriptionArmed || closing || disposed) return;
+    const stream = historyGeneration.observationStream;
+    if (watchedStream === stream) return;
+    unsubscribeCommits();
+    pendingCommitHint = undefined;
+    watchedStream = stream;
+    unsubscribeCommits = lease.client.onChanges(
+      stream,
+      (cursor, indexChange) => {
+        if (disposed || closing || watchedStream !== stream) return;
+        if (!remotePeerWrite) sessionDoc.onRoostHistoryCommit?.(stream);
+        if (!pendingCommitHint) pendingCommitHint = { stream, cursor, indexChange };
+        else {
+          pendingCommitHint.indexChange ||= indexChange;
+          pendingCommitHint.cursor =
+            pendingCommitHint.cursor === null || cursor === null
+              ? null
+              : pendingCommitHint.cursor > cursor
+                ? pendingCommitHint.cursor
+                : cursor;
+        }
+        queueCommitRefresh();
+      },
+      { indexKeys: historyGeneration.observationIndexKeys }
+    );
+  };
 
-  const readyTurn = (turn: SessionEntry): SessionTurnRead => ({
+  const readyTurn = (turn: SessionEntry): Extract<SessionTurnRead, { state: 'ready' }> => ({
     state: 'ready',
     turn: clone(turn) as SessionTurn,
   });
   const staleRead = () =>
-    Object.assign(new Error(`Roost active branch for ${viewId} changed during a read`), {
+    Object.assign(new Error(`Roost history for ${viewId} changed during a read`), {
       code: 'stale',
     });
   const publishedNativeCursor = async (): Promise<bigint> => {
     const cursor = await roostHistory.observedEventCursor();
-    const published = await sessionDoc.getRoostHistoryCursor();
-    if (published?.cursor !== cursor.toString()) {
+    const published = await publication.read();
+    if (
+      published?.cursor !== cursor.toString() ||
+      knownCursor !== cursor ||
+      published.historyCount !== totalHistoryCount
+    ) {
       if (operationCursor === undefined) {
         needsRefresh = true;
         recordChange({ kind: 'structure', from: 0, to: totalHistoryCount });
@@ -843,6 +1686,7 @@ const createNodeServicesForLease = async (
         const stale =
           generation !== readGeneration ||
           (error instanceof Error && 'code' in error && error.code === 'stale');
+        if (stale) dispatchIndex().forget();
         if (disposed || !stale || attempt >= 2) throw error;
       }
     }
@@ -851,199 +1695,507 @@ const createNodeServicesForLease = async (
     readStable(async () => {
       if (fullEntriesCache) return fullEntriesCache.map((entry) => clone(entry));
       const generation = readGeneration;
-      const full = await readFullBranch();
-      if (!full.complete) throw new Error(`Roost active branch for ${viewId} is incomplete`);
-      const projected = await projectMessages(full.messages);
+      const cursor = await roostHistory.observedEventCursor();
+      const visible = dedupeVisibleEntries(await roostHistory.readVisiblePrimaries());
+      const projected = await projectVisibleEntries(roostHistory, visible, true, true, cursor);
       if (generation === readGeneration) fullEntriesCache = projected.map((entry) => clone(entry));
       return projected.map((entry) => clone(entry));
     });
-  const readPage = async (input: Parameters<typeof roostHistory.readActiveBranchPage>[1]) => {
-    const generation = readGeneration;
-    const source = roostHistory;
-    const host = historyHost;
+  const readCertifiedGoal = async (cursor: bigint, count: number) => {
+    let latest =
+      operationCursor === undefined && cursor === knownCursor ? goalProjection : undefined;
+    if (latest === undefined)
+      latest = await readGoalProjection(historyHost, cursor, count).catch(() => undefined);
+    return latest;
+  };
+  const readGoalAtInspection: InspectionQuery<SessionGoalMessage | null> = async (
+    index,
+    checkpoint,
+    source
+  ) => {
+    const cursor = BigInt(checkpoint.header.cursor);
+    let latest = await readCertifiedGoal(cursor, checkpoint.header.count);
+    if (latest === undefined) {
+      latest = null;
+      for (let end = checkpoint.header.count; end > 0; end -= 500) {
+        const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
+        const goalCandidates = rows.filter((row) =>
+          Boolean(projectLatestGoal([{ id: row.entry.id, items: index.inspection(row).goals }]))
+        );
+        if (!goalCandidates.length) continue;
+        const eligibleCandidates = isEncryptedExecutionSession
+          ? await filterLocalOwnedDispatchRows(source, goalCandidates)
+          : goalCandidates;
+        for (let position = eligibleCandidates.length - 1; position >= 0; position--) {
+          const row = eligibleCandidates[position]!;
+          const complete = await readIndexedEntries(source, [row]);
+          latest = projectLatestGoal(complete, row.position);
+          if (latest) break;
+        }
+        if (latest) break;
+      }
+    }
+    if (operationCursor === undefined && cursor === knownCursor) {
+      goalProjection = latest;
+      goalCoveredStart = latest?.position ?? 0;
+    }
+    return latest ? clone(latest.goal) : null;
+  };
+  const rememberPageEntries = (start: number, projected: readonly SessionEntry[]): void => {
+    for (const [offset, turn] of projected.entries()) {
+      const position = start + offset;
+      const prior = pageEntries.get(turn.id);
+      if (prior) pageIdsByPosition.delete(prior.position);
+      pageEntries.delete(turn.id);
+      pageEntries.set(turn.id, { position, turn });
+      pageIdsByPosition.set(position, turn.id);
+    }
+    while (pageEntries.size > pageBodyLimit) {
+      const oldest = pageEntries.keys().next().value;
+      if (oldest === undefined) break;
+      const prior = pageEntries.get(oldest);
+      if (prior) pageIdsByPosition.delete(prior.position);
+      pageEntries.delete(oldest);
+    }
+  };
+
+  const hydrateVisibleByTurnIds = async (
+    source: NodeLodyHistory,
+    turnIds: readonly Uint8Array[]
+  ): Promise<VisibleMessageEntry[]> => {
+    if (!turnIds.length) return [];
+    const primaries = await source.readVisibleMessagesByTurnIds(turnIds);
+    const byHex = new Map(primaries.map((primary) => [bytesHex(primary.turnId), primary]));
+    const orderedPrimaries = turnIds
+      .map((id) => byHex.get(bytesHex(id)))
+      .filter((primary): primary is HistoryProjectedMessage => primary !== undefined);
+    const results: VisibleMessageEntry[] = [];
+    for (let start = 0; start < orderedPrimaries.length; start += 8) {
+      const slice = orderedPrimaries.slice(start, start + 8);
+      results.push(
+        ...(await Promise.all(
+          slice.map(async (primary) => ({
+            primary,
+            states: await source.listStateSegments(primary.turnId),
+          }))
+        ))
+      );
+    }
+    return results;
+  };
+
+  const filterLocalOwnedDispatchRows = async <
+    T extends { readonly segments: RoostDispatchRow['segments'] },
+  >(
+    source: NodeLodyHistory,
+    dispatchRows: readonly T[]
+  ): Promise<T[]> => {
+    if (!isEncryptedExecutionSession || !dispatchRows.length) return [...dispatchRows];
+    const primaryHexByRow = dispatchRows.map(
+      (row) => row.segments.find((segment) => isPrimarySegmentId(segment.segmentId))?.turnId
+    );
+    const uniqueHex = [...new Set(primaryHexByRow.filter((id): id is string => Boolean(id)))];
+    const localHex = new Set<string>();
+    for (let offset = 0; offset < uniqueHex.length; offset += 256) {
+      const chunk = uniqueHex
+        .slice(offset, offset + 256)
+        .map((id) => Uint8Array.from(Buffer.from(id, 'hex')));
+      const primaries = await source.readVisibleMessagesByTurnIds(chunk);
+      for (const primary of primaries) {
+        if (isAuthoritativeExecutionPrimary(primary)) localHex.add(bytesHex(primary.turnId));
+      }
+    }
+    return dispatchRows.filter((_, index) => {
+      const id = primaryHexByRow[index];
+      return id !== undefined && localHex.has(id);
+    });
+  };
+
+  const readIndexedEntries = async (
+    source: NodeLodyHistory,
+    dispatchRows: readonly {
+      entry: Pick<SessionDispatchEntry, 'id'>;
+      segments: RoostDispatchRow['segments'];
+    }[]
+  ): Promise<SessionEntry[]> => {
+    if (!dispatchRows.length) return [];
+    const primaryTurnIds = dispatchRows.map((row) => {
+      const primary = row.segments.find((segment) => isPrimarySegmentId(segment.segmentId));
+      if (!primary) throw new Error('Roost indexed history is missing primary turn');
+      return Uint8Array.from(Buffer.from(primary.turnId, 'hex'));
+    });
+    const visible = await hydrateVisibleByTurnIds(source, primaryTurnIds);
+    if (visible.length !== dispatchRows.length)
+      throw new Error('Roost indexed history is incomplete');
+    const projected = await projectVisibleEntries(source, visible);
+    if (
+      projected.length !== dispatchRows.length ||
+      projected.some((entry, i) => entry.id !== dispatchRows[i]?.entry.id)
+    )
+      throw new Error('Roost indexed logical history is incomplete');
+    return projected;
+  };
+
+  const readVisibleDirectoryPage = async (
+    input: Parameters<NodeLodyHistory['readVisiblePrimaryPage']>[0],
+    mode: 'backward' | 'forward',
+    hasPreviousCursor = false
+  ): Promise<SessionHistoryDirectoryPage> => {
+    const source = roostHistory,
+      host = historyHost,
+      generation = readGeneration;
     const cursor = await source.observedEventCursor();
-    const branch = await roostHistory.readActiveBranchPage(viewId, input);
-    if (generation !== readGeneration || disposed) throw staleRead();
-    const projected = await projectBranchPage(branch);
-    if (cursor === (await source.observedEventCursor()))
-      await rememberGoalPage(source, host, cursor, projected, branch.startPosition);
-    if (input?.latest && branch.startPosition + projected.length !== branch.totalCount) {
-      throw new Error(`Roost latest page for ${viewId} does not reach the active head`);
+    const limit = Math.min(input?.limit ?? branchPageSize, SESSION_HISTORY_READ_MAX_PAGE);
+    const { page } = await readLogicalVisiblePrimaryPage(source, input, mode, limit, {
+      alwaysFilterExternal: true,
+    });
+    const projected = await projectVisibleEntries(source, page.entries, true, true, cursor);
+    await historyGeneration.resolve();
+    if (
+      source !== historyGeneration.history ||
+      host !== historyGeneration.host ||
+      generation !== readGeneration ||
+      cursor !== (await source.observedEventCursor())
+    ) {
+      needsRefresh = true;
+      throw staleRead();
     }
-    if (branch.state.revision === currentBranch().state.revision) {
-      for (const [index, turn] of projected.entries()) {
-        const position = branch.startPosition + index;
-        const prior = pageEntries.get(turn.id);
-        if (prior) pageIdsByPosition.delete(prior.position);
-        pageEntries.delete(turn.id);
-        pageEntries.set(turn.id, { position, turn });
-        pageIdsByPosition.set(position, turn.id);
-      }
-      while (pageEntries.size > pageBodyLimit) {
-        const oldest = pageEntries.keys().next().value;
-        if (oldest === undefined) break;
-        const prior = pageEntries.get(oldest);
-        if (prior) pageIdsByPosition.delete(prior.position);
-        pageEntries.delete(oldest);
-      }
-    }
-    return { branch, projected };
+    return directoryPageFromVisible(page, projected, mode, hasPreviousCursor);
   };
-  const cachedEntryAt = (position: number): SessionEntry | undefined => {
-    if (position >= loadedStartPosition && position < loadedStartPosition + entries.length) {
-      return entries[position - loadedStartPosition];
-    }
-    const id = pageIdsByPosition.get(position);
-    return id ? pageEntries.get(id)?.turn : undefined;
-  };
-  const scanPages = async (
-    visit: (page: Awaited<ReturnType<typeof readPage>>) => boolean
-  ): Promise<void> => {
-    let page = await readPage({ latest: true, limit: branchPageSize });
-    const revision = page.branch.state.revision;
-    const totalCount = page.branch.totalCount;
-    while (!visit(page) && page.branch.cursor) {
-      const newerStart = page.branch.startPosition;
-      page = await readPage({ before: page.branch.cursor, limit: branchPageSize });
-      if (page.branch.state.revision !== revision || page.branch.totalCount !== totalCount) {
+
+  const readLatestDirectoryPageOnOwner = (limit: number): Promise<SessionHistoryDirectoryPage> =>
+    readStable(async () =>
+      limit === branchPageSize && visibleWindow
+        ? directoryPageFromVisible(visibleWindow, entries, 'backward')
+        : readVisibleDirectoryPage({ latest: true, limit }, 'backward')
+    );
+
+  const readLatestDirectoryPage = (limit: number): Promise<SessionHistoryDirectoryPage> =>
+    onOwner(() => readLatestDirectoryPageOnOwner(limit));
+
+  const readBodyRangeOnOwner = (from: number, to: number): Promise<SessionEntry[]> =>
+    readStable(async () => {
+      const source = roostHistory,
+        host = historyHost,
+        generation = readGeneration;
+      const cursor = await source.observedEventCursor();
+      const start = Math.max(0, Math.min(from, totalHistoryCount)),
+        end = Math.max(start, Math.min(to, totalHistoryCount));
+      if (start === end) return [];
+      if (
+        cursor === knownCursor &&
+        start >= loadedStartPosition &&
+        end <= loadedStartPosition + entries.length
+      ) {
+        return entries
+          .slice(start - loadedStartPosition, end - loadedStartPosition)
+          .map((entry) => clone(entry));
+      }
+      const index = dispatchIndex();
+      const checkpoint = await index.checkpoint(cursor, totalHistoryCount);
+      const result: SessionEntry[] = [];
+      let useIndex = Boolean(checkpoint);
+      for (let position = start; position < end; position += 500) {
+        const stop = Math.min(end, position + 500);
+        let selected: SessionEntry[] | undefined;
+        if (useIndex && checkpoint) {
+          try {
+            selected = await readIndexedEntries(
+              source,
+              await index.range(checkpoint, position, stop)
+            );
+          } catch (error) {
+            if (
+              !(error instanceof z.ZodError) &&
+              !(error instanceof SyntaxError) &&
+              !(error instanceof RoostDispatchIndexCorrupt)
+            )
+              throw error;
+            index.forget();
+            useIndex = false;
+          }
+        }
+        if (!selected) {
+          const rawAll = await source.readVisiblePrimaries();
+          const all = dedupeVisibleEntries(rawAll);
+          if (all.length !== totalHistoryCount) {
+            if (source === historyGeneration.history && host === historyGeneration.host) {
+              const rawIndexCount = await source.countVisiblePrimaries();
+              if (cursor === (await source.observedEventCursor())) {
+                const confirmedComplete =
+                  rawAll.length === rawIndexCount ||
+                  ((await countLogicalVisiblePrimaries(source)).logicalCount === all.length &&
+                    cursor === (await source.observedEventCursor()));
+                if (confirmedComplete) {
+                  dedupedCursorCount = { host, cursor, count: all.length };
+                  knownExcludedPrimaryCount = {
+                    host,
+                    excluded: Math.max(0, rawIndexCount - all.length),
+                  };
+                }
+              }
+            }
+            needsRefresh = true;
+            throw staleRead();
+          }
+          selected = await projectVisibleEntries(source, all.slice(position, stop), false, false);
+        }
+        result.push(...selected);
+      }
+      if (useIndex && checkpoint) await index.validate(checkpoint);
+      await historyGeneration.resolve();
+      if (
+        source !== historyGeneration.history ||
+        host !== historyGeneration.host ||
+        generation !== readGeneration ||
+        cursor !== (await source.observedEventCursor())
+      ) {
+        needsRefresh = true;
         throw staleRead();
       }
-      if (page.branch.startPosition + page.projected.length !== newerStart) {
-        throw new Error(`Roost active branch pages for ${viewId} are not contiguous`);
-      }
+      rememberPageEntries(start, result);
+      return result;
+    });
+
+  const readBodyRange = (from: number, to: number) => onOwner(() => readBodyRangeOnOwner(from, to));
+
+  const getHistoryPublication = (signal?: AbortSignal) =>
+    readStable(async () => {
+      signal?.throwIfAborted();
+      const cursor = await publishedNativeCursor();
+      const head = publication.current();
+      if (head?.cursor !== cursor.toString()) throw staleRead();
+      return {
+        checkpoint: await historyChanges.checkpoint(cursor, signal),
+        historyRevision: head.historyRevision,
+        historyCount: head.historyCount,
+        historyChange:
+          head.change === null
+            ? null
+            : head.change.kind === 'changed'
+              ? { kind: 'changed' as const, ids: [...head.change.businessIds] }
+              : {
+                  kind: 'structure' as const,
+                  from: head.change.from ?? 0,
+                  to: Math.max(head.change.from ?? 0, head.change.to ?? head.historyCount),
+                },
+      };
+    });
+
+  const withHistoryPatches = async (
+    changes: SessionHistoryChanges,
+    checkpoint: string,
+    through: bigint,
+    signal?: AbortSignal
+  ): Promise<SessionHistoryChanges> => {
+    if (
+      changes.state !== 'ready' ||
+      changes.from !== undefined ||
+      changes.structure ||
+      !changes.ids.length
+    )
+      return changes;
+    const win = currentWindow();
+    for (const item of win.entries) {
+      signal?.throwIfAborted();
+      if (
+        !item.primary.sealed &&
+        changes.ids.includes(item.primary.businessId) &&
+        effectiveStatesForEntry(item).length > 0
+      )
+        return changes;
     }
+    const patches = await readRoostHistoryPatches(
+      historyHost,
+      windowPrimaries(),
+      changes,
+      checkpoint,
+      through
+    );
+    return patches ? { ...changes, patches } : changes;
   };
-  const readRangeEntries = (from: number, to: number): Promise<SessionEntry[]> =>
+
+  const readBodyTurns = (turnIds: readonly string[]) =>
     readStable(async () => {
-      const start = Math.max(0, Math.min(from, totalHistoryCount));
-      const end = Math.max(start, Math.min(to, totalHistoryCount));
-      const cached: SessionEntry[] = [];
-      for (let position = start; position < end; position += 1) {
-        const entry = cachedEntryAt(position);
-        if (!entry) break;
-        cached.push(entry);
+      const result = new Map<string, ReturnType<typeof readyTurn>>();
+      if (!turnIds.length) return result;
+      const source = roostHistory,
+        host = historyHost,
+        generation = readGeneration;
+      const cursor = await source.observedEventCursor();
+      const uncached: string[] = [];
+      for (const turnId of turnIds) {
+        const position = positionById.get(turnId);
+        const cached = position === undefined ? pageEntries.get(turnId)?.turn : entries[position];
+        if (cached && cursor === knownCursor) result.set(turnId, readyTurn(cached));
+        else uncached.push(turnId);
       }
-      if (cached.length === end - start) return cached;
-      const selected = new Map<number, SessionEntry>();
-      await scanPages(({ branch, projected }) => {
-        for (const [offset, entry] of projected.entries()) {
-          const position = branch.startPosition + offset;
-          if (position >= start && position < end) selected.set(position, entry);
+      if (!uncached.length) return result;
+      const idsByBusiness = new Map<string, readonly Uint8Array[]>();
+      for (let offset = 0; offset < uncached.length; offset += 256) {
+        const chunk = uncached.slice(offset, offset + 256);
+        const found = await source.readVisiblePrimaryTurnIdsByBusinessIds(chunk);
+        for (const [businessId, list] of found) {
+          idsByBusiness.set(businessId, list);
         }
-        return branch.startPosition <= start;
-      });
-      return [...selected].sort(([left], [right]) => left - right).map(([, entry]) => entry);
+      }
+      const preferredByBusiness = await selectPreferredPrimaryTurnIds(source, idsByBusiness);
+      const selectedTurnIds: Uint8Array[] = [];
+      for (const businessId of uncached) {
+        const turnId = preferredByBusiness.get(businessId);
+        if (turnId) selectedTurnIds.push(turnId);
+      }
+      const visible = await hydrateVisibleByTurnIds(source, selectedTurnIds);
+      for (const entry of await projectVisibleEntries(source, visible, true, true, cursor)) {
+        result.set(entry.id, readyTurn(entry));
+      }
+      await historyGeneration.resolve();
+      if (
+        source !== historyGeneration.history ||
+        host !== historyGeneration.host ||
+        generation !== readGeneration ||
+        cursor !== (await source.observedEventCursor())
+      ) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+      return result;
     });
-  const readLatestDirectoryPage = (limit: number): Promise<SessionHistoryDirectoryPage> =>
-    readStable(async () => {
-      if (limit === branchPageSize) return directoryPageFromBranch(currentBranch(), entries);
-      const page = await readPage({ latest: true, limit });
-      return directoryPageFromBranch(page.branch, page.projected);
-    });
+
   const history: SessionHistoryReader = {
-    waitForChanges: async (checkpoint, waitMs, signal) => {
-      if (closing || disposed || signal?.aborted) throw new Error('History observer closed');
+    waitForChanges: async (checkpoint, signal) => {
+      if (closing || disposed || signal.aborted) throw new Error('History observer closed');
       let wake!: () => void;
       const changed = new Promise<void>((observed) => {
         wake = observed;
       });
       checkpointObservers.add(wake);
-      const timer = setTimeout(wake, Math.min(15_000, Math.max(0, waitMs)));
-      signal?.addEventListener('abort', wake, { once: true });
+      signal.addEventListener('abort', wake, { once: true });
       try {
         if ((await history.getCheckpoint!()) === checkpoint) await changed;
-        if (closing || disposed || signal?.aborted) throw new Error('History observer closed');
+        if (closing || disposed || signal.aborted) throw new Error('History observer closed');
       } finally {
-        clearTimeout(timer);
         checkpointObservers.delete(wake);
-        signal?.removeEventListener('abort', wake);
+        signal.removeEventListener('abort', wake);
       }
     },
+    getPublication: getHistoryPublication,
     getCheckpoint: () =>
       readStable(async () => historyChanges.checkpoint(await publishedNativeCursor())),
     readChanges: (checkpoint, options) =>
       readStable(async () => {
         const through = await publishedNativeCursor();
         const changes = await historyChanges.read(checkpoint, through);
-        if (changes.state !== 'ready' || !options?.withPatches) return changes;
-        for (const row of currentBranch().messages) {
-          if (
-            row.segmentId === 'primary' &&
-            !row.sealed &&
-            changes.ids.includes(row.businessId) &&
-            (await readState(row))
-          )
-            return changes;
-        }
-        const patches = await readRoostHistoryPatches(
-          historyHost,
-          currentBranch().messages,
-          changes,
-          checkpoint,
-          through
-        );
-        return patches ? { ...changes, patches } : changes;
+        return options?.withPatches ? withHistoryPatches(changes, checkpoint, through) : changes;
       }),
     count: () => readStable(async () => totalHistoryCount),
-    readAt: (position) =>
-      readStable(async () => {
-        if (position < 0 || position >= totalHistoryCount) return { state: 'missing' };
-        const [turn] = await readRangeEntries(position, position + 1);
-        return turn ? readyTurn(turn) : { state: 'missing' };
-      }),
-    readTurn: (turnId) =>
-      readStable(async () => {
-        const position = positionById.get(turnId);
-        const turn = position === undefined ? pageEntries.get(turnId)?.turn : entries[position];
-        if (turn) return readyTurn(turn);
-        if (
-          !(await roostHistory.lookup({
-            kind: 'message',
-            businessId: turnId,
-            segmentId: 'primary',
-          }))
-        ) {
-          return { state: 'missing' };
-        }
-        let found: SessionEntry | undefined;
-        await scanPages(({ projected }) => {
-          found = projected.find((entry) => entry.id === turnId);
-          return found !== undefined;
-        });
-        return found ? readyTurn(found) : { state: 'missing' };
-      }),
-    readRange: async (from, to) => (await readRangeEntries(from, to)).map(readyTurn),
+    readAt: async (position) => {
+      const [entry] = await readBodyRange(position, position + 1);
+      return entry ? readyTurn(entry) : { state: 'missing' };
+    },
+    readTurn: async (turnId) => (await readBodyTurns([turnId])).get(turnId) ?? { state: 'missing' },
+    readTurns: async (turnIds) => {
+      const reads = await readBodyTurns(turnIds);
+      return turnIds.map((id) => reads.get(id) ?? { state: 'missing' });
+    },
+    readRange: async (from, to) => (await readBodyRange(from, to)).map(readyTurn),
     readDirectory: (from, to) =>
-      readStable(async () => {
-        const start = Math.max(0, Math.min(from, totalHistoryCount));
-        return (await readRangeEntries(from, to)).map((entry, index) =>
-          createRoostDirectoryRow(start + index, entry)
-        );
+      inspectHistory(async (index, checkpoint) => {
+        const start = Math.max(0, Math.min(from, checkpoint.header.count));
+        const end = Math.max(start, Math.min(to, checkpoint.header.count));
+        const result: SessionDirectoryRow[] = [];
+        for (let position = start; position < end; position += 500) {
+          for (const row of await index.range(
+            checkpoint,
+            position,
+            Math.min(end, position + 500)
+          )) {
+            const fields = index.inspection(row);
+            const primarySegment = row.segments.find((s) => isPrimarySegmentId(s.segmentId));
+            result.push({
+              metadataVersion: 1,
+              position: row.position,
+              ...(primarySegment ? { cursor: primarySegment.turnId } : {}),
+              state: 'ready',
+              turnId: row.entry.id,
+              scalars: fields.scalars,
+              ...(row.entry.role === 'user' ? { inputConfig: fields.inputConfig } : {}),
+              ...(fields.itemCount !== undefined ? { itemCount: fields.itemCount } : {}),
+              ...(fields.planCount !== undefined ? { planCount: fields.planCount } : {}),
+              ...(fields.userId !== undefined ? { userId: fields.userId } : {}),
+              ...(fields.scheduleRun !== undefined ? { scheduleRun: fields.scheduleRun } : {}),
+            });
+          }
+        }
+        return result;
       }),
     readLatestDirectoryPage,
     readOlderDirectoryPage: (cursor, limit) =>
+      onOwner(() =>
+        readStable(async () => {
+          const before = await decodePageCursor(roostHistory, cursor);
+          return readVisibleDirectoryPage({ before, limit }, 'backward');
+        })
+      ),
+    readOldestDirectoryPage: (limit) =>
+      onOwner(() =>
+        readStable(() => readVisibleDirectoryPage({ oldest: true, limit }, 'forward', false))
+      ),
+    readNewerDirectoryPage: (cursor, limit) =>
+      onOwner(() =>
+        readStable(async () => {
+          const after = await decodePageCursor(roostHistory, cursor);
+          return readVisibleDirectoryPage({ after, limit }, 'forward', true);
+        })
+      ),
+    compareTurnOrder: (leftTurnId, rightTurnId) =>
       readStable(async () => {
-        const decoded = branchCursors.get(cursor);
-        if (!decoded) throw new Error('Roost history page cursor is stale or unknown');
-        const page = await readPage({ before: decoded, limit });
-        return directoryPageFromBranch(page.branch, page.projected);
+        const found = await roostHistory.readVisiblePrimaryTurnIdsByBusinessIds([
+          leftTurnId,
+          rightTurnId,
+        ]);
+        const selected = await selectPreferredPrimaryTurnIds(roostHistory, found);
+        const left = selected.get(leftTurnId);
+        const right = selected.get(rightTurnId);
+        if (!left || !right) return null;
+        return Buffer.compare(Buffer.from(left), Buffer.from(right));
       }),
     readAll: async () => (await readCompleteEntries()).map((entry) => clone(entry)),
-    readTurnOutput: async (userTurnId) => {
-      const complete = await readCompleteEntries();
-      const completeDirectory = complete.map((entry, position) =>
-        createRoostDirectoryRow(position, entry)
-      );
-      return selectTurnOutput(
-        complete.length,
-        userTurnId,
-        (position) => completeDirectory[position]?.scalars,
-        (position) => {
-          const entry = complete[position];
-          return entry ? clone(entry) : undefined;
-        }
-      );
-    },
+    readTurnOutput: (userTurnId) =>
+      inspectHistory(async (index, checkpoint, source) => {
+        const user = await index.row(userTurnId, checkpoint);
+        if (!user || user.entry.role !== 'user') return [];
+        const rawOutputs = isEncryptedExecutionSession
+          ? await index.owners(checkpoint, 'output', userTurnId, user.position + 1)
+          : await index.owners(checkpoint, 'output', userTurnId, user.position + 1, 1);
+        const outputs = isEncryptedExecutionSession
+          ? (await filterLocalOwnedDispatchRows(source, rawOutputs)).slice(0, 1)
+          : rawOutputs;
+        const rawSystems =
+          user.entry.status === 'failed'
+            ? await index.owners(checkpoint, 'system', '', user.position + 1)
+            : [];
+        const systems = isEncryptedExecutionSession
+          ? await filterLocalOwnedDispatchRows(source, rawSystems)
+          : rawSystems;
+        const selected = [user, ...outputs, ...systems].sort(
+          (left, right) => left.position - right.position
+        );
+        const bodies = new Map(
+          (
+            await readIndexedEntries(
+              source,
+              selected.filter((row) => row !== user)
+            )
+          ).map((entry) => [entry.id, entry])
+        );
+        return selectTurnOutput(
+          selected.length,
+          userTurnId,
+          (position) => index.inspection(selected[position]!).scalars,
+          (position) => bodies.get(selected[position]!.entry.id)
+        );
+      }),
     observe(listener): SessionObservation {
       if (disposed) {
         return {
@@ -1066,76 +2218,497 @@ const createNodeServicesForLease = async (
     },
   };
 
-  const { createRoostSessionData } = await import('@lody/shared/session-data');
-  syncModelSummary = async () => {
-    const read = latestModelTurnId
-      ? await history.readTurn(latestModelTurnId)
-      : { state: 'missing' as const };
-    const turn = read.state === 'ready' ? [read.turn] : [];
-    await sessionDoc.setLastModel(latestSessionModel(turn));
+  const rebuildDispatchIndex = async (index: RoostDispatchIndex, cursor: bigint) => {
+    const count = totalHistoryCount;
+    const source = roostHistory;
+    const host = historyHost;
+    const generation = readGeneration;
+    const verify = async () => {
+      await historyGeneration.resolve();
+      if (
+        source !== historyGeneration.history ||
+        host !== historyGeneration.host ||
+        generation !== readGeneration ||
+        cursor !== (await source.observedEventCursor())
+      ) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+    };
+    const duplicatePrimarySentinel = Symbol('duplicate-primary');
+    const pages = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
+      let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
+      let end = count;
+      const seen = new Set<string>();
+      for (;;) {
+        if (closing || disposed) throw new Error('Roost session backend is disposed');
+        if (!page.entries.length) {
+          if (end !== 0) {
+            if (cursor === (await source.observedEventCursor())) throw duplicatePrimarySentinel;
+            throw staleRead();
+          }
+          break;
+        }
+        if (page.entries.some((item) => !isValidPrimary(item.primary))) {
+          throw duplicatePrimarySentinel;
+        }
+        const projected = await projectVisibleEntries(source, page.entries, false, false);
+        const start = end - projected.length;
+        if (start < 0) throw duplicatePrimarySentinel;
+        const selected = projected.map((entry, offset): RoostDispatchRow => {
+          if (seen.has(entry.id)) throw duplicatePrimarySentinel;
+          seen.add(entry.id);
+          const primary = page.entries[offset]!.primary;
+          return {
+            position: start + offset,
+            entry: dispatchEntry(entry),
+            inspection: inspectHistoryEntry(entry),
+            segments: [
+              {
+                turnId: bytesHex(primary.turnId),
+                segmentId: 'primary',
+                ...(primary.segmentId !== 'primary'
+                  ? { physicalSegmentId: primary.segmentId }
+                  : {}),
+              },
+            ],
+          };
+        });
+        yield selected;
+        end = start;
+        if (end === 0) {
+          if (page.hasMore) throw duplicatePrimarySentinel;
+          break;
+        }
+        if (!page.hasMore || !page.oldestTurnId) {
+          if (cursor === (await source.observedEventCursor())) throw duplicatePrimarySentinel;
+          throw staleRead();
+        }
+        page = await source.readVisiblePrimaryPage({
+          before: page.oldestTurnId,
+          limit: branchPageSize,
+        });
+      }
+    };
+    try {
+      await index.rebuild(cursor, count, pages(), verify);
+    } catch (error) {
+      if (error !== duplicatePrimarySentinel) throw error;
+      const rawCount = await source.countVisiblePrimaries();
+      const rawPagesNewestFirst: VisibleMessageEntry[][] = [];
+      let rawSeen = 0;
+      let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
+      for (;;) {
+        if (closing || disposed) throw new Error('Roost session backend is disposed');
+        if (!page.entries.length) break;
+        rawPagesNewestFirst.push([...page.entries]);
+        rawSeen += page.entries.length;
+        if (!page.hasMore || !page.oldestTurnId) break;
+        page = await source.readVisiblePrimaryPage({
+          before: page.oldestTurnId,
+          limit: branchPageSize,
+        });
+      }
+      if (cursor !== (await source.observedEventCursor())) throw staleRead();
+      const rawVisible: VisibleMessageEntry[] = [];
+      for (let i = rawPagesNewestFirst.length - 1; i >= 0; i -= 1) {
+        rawVisible.push(...rawPagesNewestFirst[i]!);
+      }
+      const dedupedVisible = dedupeVisibleEntries(rawVisible);
+      const projected = await projectVisibleEntries(source, dedupedVisible, false, false);
+      const dedupedRows: RoostDispatchRow[] = projected.map((entry, position) => {
+        const primary = dedupedVisible[position]!.primary;
+        return {
+          position,
+          entry: dispatchEntry(entry),
+          inspection: inspectHistoryEntry(entry),
+          segments: [
+            {
+              turnId: bytesHex(primary.turnId),
+              segmentId: 'primary',
+              ...(primary.segmentId !== 'primary' ? { physicalSegmentId: primary.segmentId } : {}),
+            },
+          ],
+        };
+      });
+      const singleStream = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
+        for (let offset = 0; offset < dedupedRows.length; offset += branchPageSize) {
+          yield dedupedRows.slice(offset, offset + branchPageSize);
+        }
+      };
+      await index.rebuild(cursor, dedupedRows.length, singleStream(), verify);
+      totalHistoryCount = dedupedRows.length;
+      dedupedCursorCount = { host, cursor, count: dedupedRows.length };
+      knownExcludedPrimaryCount = { host, excluded: Math.max(0, rawCount - dedupedRows.length) };
+      if (previousRawWindowState?.host === host && previousRawWindowState.rawCount !== rawCount) {
+        previousRawWindowState = undefined;
+      }
+      loadedStartPosition = Math.max(0, dedupedRows.length - entries.length);
+      pageEntries.clear();
+      pageIdsByPosition.clear();
+      fullEntriesCache = undefined;
+      if (
+        operationCursor === undefined &&
+        publication.current()?.historyCount !== dedupedRows.length
+      ) {
+        await publication.publish(
+          cursor,
+          dedupedRows.length,
+          { kind: 'structure', from: 0, to: dedupedRows.length },
+          []
+        );
+      }
+    }
   };
+
+  const inspectionCheckpoint = async (index: RoostDispatchIndex, cursor: bigint) => {
+    let checkpoint = await index.checkpoint(cursor, totalHistoryCount);
+    if (checkpoint?.header.inspectionVersion !== 2) {
+      await rebuildDispatchIndex(index, cursor);
+      checkpoint = await index.checkpoint(cursor, totalHistoryCount);
+    }
+    if (!checkpoint || checkpoint.header.inspectionVersion !== 2) throw staleRead();
+    return checkpoint;
+  };
+  const validateInspection = async (
+    index: RoostDispatchIndex,
+    checkpoint: RoostDispatchCheckpoint,
+    source: NodeLodyHistory,
+    host: RoostNodeStream,
+    generation: number
+  ) => {
+    await index.validate(checkpoint);
+    await historyGeneration.resolve();
+    if (
+      source !== historyGeneration.history ||
+      host !== historyGeneration.host ||
+      generation !== readGeneration ||
+      checkpoint.header.cursor !== (await source.observedEventCursor()).toString()
+    ) {
+      needsRefresh = true;
+      throw staleRead();
+    }
+  };
+  type InspectionQuery<T> = (
+    index: RoostDispatchIndex,
+    checkpoint: RoostDispatchCheckpoint,
+    source: NodeLodyHistory
+  ) => Promise<T>;
+  const inspectAtCursor = async <T>(cursor: bigint, query: InspectionQuery<T>): Promise<T> => {
+    if (knownCursor !== cursor) await reloadBranch({ publish: true });
+    const source = roostHistory,
+      host = historyHost,
+      generation = readGeneration;
+    const index = dispatchIndex();
+    let checkpoint = await inspectionCheckpoint(index, cursor);
+    let result: T;
+    try {
+      result = await query(index, checkpoint, source);
+    } catch (error) {
+      if (
+        !(error instanceof z.ZodError) &&
+        !(error instanceof SyntaxError) &&
+        !(error instanceof RoostDispatchIndexCorrupt)
+      )
+        throw error;
+      await rebuildDispatchIndex(index, cursor);
+      checkpoint = await inspectionCheckpoint(index, cursor);
+      result = await query(index, checkpoint, source);
+    }
+    await validateInspection(index, checkpoint, source, host, generation);
+    return result;
+  };
+  const onOwner = <T>(query: () => Promise<T>): Promise<T> => {
+    const next = writeSerial.then(query);
+    writeSerial = next.then(
+      () => {},
+      () => {}
+    );
+    return next;
+  };
+  const inspectHistory = <T>(query: InspectionQuery<T>): Promise<T> =>
+    onOwner(() =>
+      readStable(async () => inspectAtCursor(await roostHistory.observedEventCursor(), query))
+    );
+  const inspectionRows = async (
+    index: RoostDispatchIndex,
+    checkpoint: RoostDispatchCheckpoint,
+    options?: { from?: number; to?: number }
+  ) => {
+    const from = Math.max(0, Math.min(options?.from ?? 0, checkpoint.header.count));
+    const end = Math.max(
+      from,
+      Math.min(options?.to ?? checkpoint.header.count, checkpoint.header.count)
+    );
+    const rows: RoostDispatchRow[] = [];
+    for (let start = from; start < end; start += 500)
+      rows.push(...(await index.range(checkpoint, start, Math.min(end, start + 500))));
+    return rows;
+  };
+  const inspectionToken = (rows: readonly HistoryQueryRow[]) =>
+    createHash('sha256').update(jsonStringifyRoostSafe(rows)).digest('hex');
+  const readGoalDirect = async () => {
+    const cursor = await roostHistory.observedEventCursor();
+    if (cursor !== knownCursor) {
+      needsRefresh = true;
+      throw staleRead();
+    }
+    const latest = await readCertifiedGoal(cursor, totalHistoryCount);
+    if (latest === undefined) return inspectAtCursor(cursor, readGoalAtInspection);
+    goalProjection = latest;
+    goalCoveredStart = latest?.position ?? 0;
+    return latest ? clone(latest.goal) : null;
+  };
+  const foldMemberHistory = async <T>(
+    source: NodeLodyHistory,
+    create: () => T,
+    visit: (state: T, entry: SessionHistoryInput) => void,
+    excludeTurnId?: string
+  ): Promise<T> => {
+    const state = create();
+    let page = await source.readVisiblePrimaryPage({ oldest: true, limit: branchPageSize });
+    for (;;) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      const keepEntries = await filterLatestVisibleEntries(source, page.entries);
+      const projected = await projectVisibleEntries(source, keepEntries, false, false);
+      for (const entry of projected) {
+        if (closing || disposed) throw new Error('Roost session backend is disposed');
+        if (entry.id === excludeTurnId) continue;
+        visit(state, entry as SessionHistoryInput);
+      }
+      if (!page.hasMore || !page.newestTurnId) break;
+      page = await source.readVisiblePrimaryPage({
+        after: page.newestTurnId,
+        limit: branchPageSize,
+      });
+    }
+    return state;
+  };
+  const readReplayFromMembers = async (source: NodeLodyHistory, excludeTurnId?: string) =>
+    (
+      await foldMemberHistory(
+        source,
+        () => createReplayPromptBuilder({ excludeTurnId }),
+        (builder, entry) => builder.add(entry),
+        excludeTurnId
+      )
+    ).finish();
+  const readObservedHistory = <T>(read: () => Promise<T>) =>
+    onOwner(() =>
+      readStable(async () => {
+        const source = roostHistory,
+          host = historyHost,
+          generation = readGeneration,
+          cursor = await source.observedEventCursor();
+        if (cursor !== knownCursor) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        const result = await read();
+        await historyGeneration.resolve();
+        if (
+          source !== historyGeneration.history ||
+          host !== historyGeneration.host ||
+          generation !== readGeneration ||
+          cursor !== (await source.observedEventCursor())
+        ) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        return result;
+      })
+    );
+  const readLatestGoal = () => readObservedHistory(readGoalDirect);
+  const readLatestUserId = () =>
+    inspectHistory(async (index, checkpoint) => {
+      for (let end = checkpoint.header.count; end > 0; end -= 500) {
+        const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
+        for (let position = rows.length - 1; position >= 0; position--) {
+          const row = rows[position]!;
+          if (row.entry.role !== 'user') continue;
+          const userId = index.inspection(row).userId;
+          if (userId?.trim()) return userId;
+        }
+      }
+      return undefined;
+    });
+
+  const readDispatch = (
+    includeTurnIds: readonly string[],
+    select?: SessionDispatchSelector
+  ): Promise<SessionDispatchSelection> => {
+    if (closing || disposed) return Promise.reject(new Error('Roost session backend is disposed'));
+    const requested = [...includeTurnIds];
+    const next = writeSerial.then(() =>
+      readStable(async () => {
+        const cursor = await roostHistory.observedEventCursor();
+        if (knownCursor !== cursor) await reloadBranch({ publish: true });
+        const index = dispatchIndex();
+        let checkpoint = await index.checkpoint(cursor, totalHistoryCount);
+        if (!checkpoint) {
+          await rebuildDispatchIndex(index, cursor);
+          checkpoint = await index.checkpoint(cursor, totalHistoryCount);
+        }
+        if (!checkpoint) throw staleRead();
+        let result: SessionDispatchEntry[];
+        try {
+          result = await index.read(checkpoint, requested);
+        } catch (error) {
+          if (
+            !(error instanceof z.ZodError) &&
+            !(error instanceof SyntaxError) &&
+            !(error instanceof RoostDispatchIndexCorrupt)
+          ) {
+            index.forget();
+            throw error;
+          }
+          await rebuildDispatchIndex(index, cursor);
+          const repaired = await index.checkpoint(cursor, totalHistoryCount);
+          if (!repaired) throw staleRead();
+          checkpoint = repaired;
+          result = await index.read(repaired, requested);
+        }
+        const turnId = select?.(result);
+        const selected = turnId === undefined ? undefined : await index.row(turnId, checkpoint);
+        const [body] = selected ? await readIndexedEntries(roostHistory, [selected]) : [];
+        const turn =
+          turnId === undefined ? undefined : body ? readyTurn(body) : { state: 'missing' as const };
+        await index.validate(checkpoint);
+        if (cursor !== (await roostHistory.observedEventCursor())) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        return { history: result, turnId, turn };
+      })
+    );
+    writeSerial = next.then(
+      () => {},
+      () => {}
+    );
+    return next;
+  };
+
+  if (totalHistoryCount === 0) {
+    if (knownCursor !== (await roostHistory.observedEventCursor())) needsRefresh = true;
+    await readStable(async () => {
+      if (totalHistoryCount !== 0) return;
+      const cursor = await roostHistory.observedEventCursor();
+      if (knownCursor !== cursor) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+      if (!(await dispatchIndex().checkpoint(cursor, 0))) {
+        await rebuildDispatchIndex(dispatchIndex(), cursor);
+      }
+    });
+  }
+
+  const { createRoostSessionData } = await import('@lody/shared/session-data');
+  syncModelSummary = remotePeerWrite
+    ? async () => {}
+    : async () => {
+        if (!latestModelTurnId && totalHistoryCount > directory.length) return;
+        const position = latestModelTurnId ? positionById.get(latestModelTurnId) : undefined;
+        const cached = position === undefined ? undefined : entries[position];
+        const read = cached
+          ? { state: 'ready' as const, turn: cached }
+          : latestModelTurnId
+            ? operationCursor !== undefined
+              ? await readPrivateTurn(latestModelTurnId)
+              : await history.readTurn(latestModelTurnId)
+            : { state: 'missing' as const };
+        const turn = read.state === 'ready' ? [read.turn] : [];
+        await sessionDoc.setLastModel(clone(latestSessionModel(turn)));
+      };
   await syncModelSummary();
 
   const pendingSeen = new Map<string, Promise<void>>();
 
+  let committedGoal:
+    | { host: RoostNodeStream; cursor: bigint; latest: RoostGoalProjection }
+    | undefined;
   const publishCursor = async (
-    operationId: string,
     commandStartCursor: bigint,
-    verifyGoalCursor?: (cursor: bigint) => Promise<boolean>
+    verifyGoalCursor?: (cursor: bigint) => Promise<boolean>,
+    metadataCovered?: (cursor: bigint) => boolean
   ): Promise<void> => {
-    const cursor = await roostHistory.observedEventCursor();
+    const settled = historyGeneration.settledWriteCursor();
+    const cursor =
+      settled !== undefined && publication.current()?.cursor === settled.toString()
+        ? settled
+        : await roostHistory.observedEventCursor();
     const owned = verifyGoalCursor && (await verifyGoalCursor(cursor).catch(() => false));
     if (verifyGoalCursor && !owned) {
-      // Do not label an externally changed window as current merely because
-      // its event cursor was observed while publishing our own command.
       needsRefresh = true;
       goalProjection = undefined;
       await reloadBranch({ publish: true });
     }
+    const dispatch = dispatchIndex();
+    const dispatchBase = dispatch.current();
+    if (
+      owned &&
+      dispatchMembershipKnown &&
+      dispatchBase &&
+      BigInt(dispatchBase.header.cursor) >= commandStartCursor &&
+      BigInt(dispatchBase.header.cursor) < cursor &&
+      (pendingStructuralFrom === undefined || pendingStructuralFrom >= dispatchBase.header.count)
+    ) {
+      try {
+        const plan = await dispatch.plan(dispatchBase, cursor, totalHistoryCount, [
+          ...pendingDispatchUpdates.values(),
+        ]);
+        const added = plan.changed.filter((row) => row.position >= dispatchBase.header.count);
+        if (totalHistoryCount !== dispatchBase.header.count + added.length) throw staleRead();
+        await dispatch.commit(plan);
+      } catch (error) {
+        dispatch.forget();
+        console.error(`Roost dispatch projection needs repair for ${viewId}`, error);
+      }
+    }
     if (goalProjection !== undefined) {
-      if (owned) {
+      if (
+        owned &&
+        !(
+          committedGoal?.host === historyHost &&
+          committedGoal.cursor === cursor &&
+          equal(committedGoal.latest, goalProjection)
+        )
+      ) {
         await writeGoalProjection(historyHost, cursor, goalProjection).catch(() => {
           goalProjection = undefined;
           needsRefresh = true;
         });
-      } else {
+      } else if (!owned) {
         goalProjection = undefined;
       }
     }
     const change = pendingChange;
-    await historyChanges.record(
-      commandStartCursor,
-      cursor,
-      pendingStructuralFrom === undefined
-        ? undefined
-        : { kind: 'structure', from: pendingStructuralFrom, to: totalHistoryCount },
-      Boolean(owned),
-      [...pendingChangedIds]
-    );
-    const previous = await sessionDoc.getRoostHistoryCursor();
-    const historyRevision = (previous?.historyRevision ?? 0) + 1;
-    if (!Number.isSafeInteger(historyRevision)) {
-      throw new Error(`Roost history revision overflow for ${viewId}`);
-    }
-    await sessionDoc.setRoostHistoryCursor({
-      cursor: cursor.toString(),
-      operationId,
-      historyRevision,
-      historyCount: totalHistoryCount,
-      historyChangeJson: JSON.stringify(
-        change
-          ? change.kind === 'changed'
-            ? { kind: 'changed', ids: change.businessIds }
-            : change
-          : null
-      ),
-    });
+    if (!owned || !metadataCovered?.(cursor))
+      await historyChanges.record(
+        commandStartCursor,
+        cursor,
+        pendingStructuralFrom === undefined
+          ? undefined
+          : {
+              kind: 'structure',
+              from: Math.min(pendingStructuralFrom, totalHistoryCount),
+              to: Math.max(pendingStructuralFrom, totalHistoryCount),
+              ...(pendingRemovedIds.size > 0 ? { removedIds: [...pendingRemovedIds] } : {}),
+            },
+        Boolean(owned),
+        [...pendingChangedIds]
+      );
+    if (
+      publication.current()?.cursor !== cursor.toString() ||
+      publication.current()?.historyCount !== totalHistoryCount
+    )
+      await publication.publish(cursor, totalHistoryCount, change, []);
     knownCursor = cursor;
     for (const wake of checkpointObservers) wake();
-    observedHistoryRevision = Math.max(observedHistoryRevision, historyRevision);
     if (pendingChange === change) {
       pendingChange = undefined;
       pendingChangedIds.clear();
+      pendingRemovedIds.clear();
       pendingStructuralFrom = undefined;
     }
     if (change) notifyHistoryChange(change);
@@ -1147,40 +2720,87 @@ const createNodeServicesForLease = async (
 
   const withWrites = async (
     operationId: string,
-    operation: () => Promise<boolean | void>
+    operation: () => Promise<boolean | void>,
+    idempotent?: { optimistic: boolean }
   ): Promise<void> => {
     if (closing || disposed) throw new Error('Roost session backend is disposed');
     const next = writeSerial.then(async () => {
       for (let attempt = 0; ; attempt += 1) {
         let evidence: ReturnType<RoostHistoryGeneration['trackWrites']> | undefined;
+        let operationCompleted = false;
         try {
-          await historyGeneration.resolve();
+          pendingDispatchUpdates.clear();
+          const warm = Boolean(
+            idempotent?.optimistic &&
+            !needsRefresh &&
+            !reloadPromise &&
+            windowHistory === historyGeneration.history &&
+            knownCursor !== undefined &&
+            publication.current()?.cursor === knownCursor.toString()
+          );
+          if (!warm) await historyGeneration.resolve();
           if (needsRefresh || reloadPromise || windowHistory !== historyGeneration.history) {
             await reloadBranch({ publish: true });
             needsRefresh = false;
           }
-          let cursor = await roostHistory.observedEventCursor();
+          let cursor = warm ? knownCursor! : await roostHistory.observedEventCursor();
           if (knownCursor !== undefined && knownCursor !== cursor) {
             await reloadBranch({ publish: true });
             cursor = await roostHistory.observedEventCursor();
           }
           operationCursor = cursor;
+          dispatchMembershipKnown = true;
+          await dispatchIndex().checkpoint(cursor, totalHistoryCount);
           evidence = historyGeneration.trackWrites(cursor);
           goalProjection =
             totalHistoryCount === 0
               ? null
-              : await readGoalProjection(historyHost, cursor, totalHistoryCount).catch(
-                  () => undefined
-                );
+              : committedGoal?.host === historyHost && committedGoal.cursor === cursor
+                ? clone(committedGoal.latest)
+                : await readGoalProjection(historyHost, cursor, totalHistoryCount).catch(
+                    () => undefined
+                  );
           const changed = await operation();
-          if (changed !== false || pendingChange || pendingModelSummary)
-            await publishCursor(operationId, cursor, evidence.verify);
+          operationCompleted = true;
+          if (changed !== false || pendingChange || pendingModelSummary) {
+            for (let publicationAttempt = 0; ; publicationAttempt++) {
+              try {
+                await publishCursor(cursor, evidence.verify, evidence.metadataCovered);
+                break;
+              } catch (error) {
+                if (
+                  !(error instanceof Error) ||
+                  !('code' in error) ||
+                  error.code !== 'stale' ||
+                  publicationAttempt >= 2
+                )
+                  throw error;
+                needsRefresh = true;
+                goalProjection = undefined;
+                await reloadBranch({ publish: true });
+              }
+            }
+          }
           return;
-        } catch (error) {
+        } catch (failure) {
+          const committed = operationCompleted || Boolean(evidence?.hasCommitted());
+          const error =
+            committed && failure instanceof Error && 'code' in failure && failure.code === 'stale'
+              ? Object.assign(
+                  new Error('Roost history observation could not safely retry after durable work', {
+                    cause: failure,
+                  }),
+                  { code: operationCompleted ? 'publication_stale' : 'write_stale' }
+                )
+              : failure;
+          committedGoal = undefined;
+          dispatchIndex().forget();
           operationCursor = undefined;
           needsRefresh = true;
           const stale = error instanceof Error && 'code' in error && error.code === 'stale';
+          if (idempotent) idempotent.optimistic = false;
           if (!stale || attempt >= 2) {
+            for (const wake of checkpointObservers) wake();
             reportRoostHistoryFailure(error, {
               stage: 'write',
               sessionId: viewId,
@@ -1188,73 +2808,17 @@ const createNodeServicesForLease = async (
             });
             throw error;
           }
-          const cursor = await sessionDoc.getRoostHistoryCursor();
-          if (Number.isSafeInteger(cursor?.historyRevision)) {
-            observedHistoryRevision = Math.max(observedHistoryRevision, cursor!.historyRevision!);
-          }
           await reloadBranch({ publish: true });
           needsRefresh = false;
         } finally {
           evidence?.stop();
           operationCursor = undefined;
+          pendingDispatchUpdates.clear();
         }
       }
     });
     writeSerial = next.catch(() => {});
     await next;
-  };
-
-  const headRow = async (branch: ActiveBranchPageRead) => {
-    const head = branch.state.head;
-    if (!head) return undefined;
-    const cached = projectedByIdentity.get(identityKey(head));
-    if (cached) return cached;
-    // A late successor may be the physical head of an older logical turn
-    // outside the display window. It is still the next append's sealed parent.
-    const read = await roostHistory.lookup(head);
-    if (read?.kind !== 'found') throw new Error(`Roost active head for ${viewId} is incomplete`);
-    return {
-      ...head,
-      turnId: read.turn.turnId,
-      nextSeq: read.turn.nextSeq,
-      sealed: read.turn.sealed !== null,
-      sealedHash: read.turn.sealed,
-    };
-  };
-
-  const ensureHeadSealed = async (): Promise<ActiveBranchPageRead> => {
-    let branch = currentBranch();
-    const row = await headRow(branch);
-    if (row && !row.sealed) {
-      await roostHistory.finish(row.turnId, row.nextSeq);
-      await refreshProjectedMessage(row.turnId);
-      branch = currentBranch();
-    }
-    return branch;
-  };
-
-  const parentForHead = async (
-    branch: ActiveBranchPageRead
-  ): Promise<{ id: Uint8Array; hash: Uint8Array }[]> => {
-    const row = await headRow(branch);
-    if (!row) return [];
-    if (!row.sealedHash)
-      throw new Error(`Roost active head ${row.businessId}/${row.segmentId} is not sealed`);
-    return [{ id: row.turnId.slice(), hash: row.sealedHash.slice() }];
-  };
-
-  const finishIfNeeded = async (turnId: Uint8Array): Promise<void> => {
-    const result = await historyHost.readTurnHeader(turnId);
-    const turn =
-      result.kind === 'found'
-        ? result.turn
-        : result.kind === 'incomplete'
-          ? result.prefix
-          : undefined;
-    if (turn && !turn.sealed) {
-      await roostHistory.finish(turnId, turn.nextSeq);
-      await refreshProjectedMessage(turnId);
-    }
   };
 
   const prepareTurn = (
@@ -1270,121 +2834,431 @@ const createNodeServicesForLease = async (
     ) as SessionHistoryInput;
   };
 
-  const rememberGoal = (entry: SessionHistoryInput, position: number | undefined): void => {
-    const latest = projectLatestGoal([entry], position ?? 0);
-    if (position === undefined) {
-      if (latest || goalProjection?.turnId === entry.id) {
-        goalProjection = undefined;
-        goalCoveredStart = totalHistoryCount;
+  const rememberGoal = (
+    entry: SessionHistoryInput,
+    position: number | undefined,
+    localOwned = true
+  ): void => {
+    if (isEncryptedExecutionSession && (!localOwned || entry.role === 'user')) return;
+    const next = projectChangedGoal(goalProjection, entry, position, totalHistoryCount);
+    goalProjection = next.latest;
+    if (next.invalidated) goalCoveredStart = totalHistoryCount;
+  };
+
+  const lookupVisibleEntry = async (
+    businessId: string
+  ): Promise<VisibleMessageEntry | undefined> => {
+    const windowEntries = visibleWindow?.entries;
+    if (windowEntries) {
+      for (let i = windowEntries.length - 1; i >= 0; i -= 1) {
+        const item = windowEntries[i]!;
+        if (item.primary.businessId === businessId) {
+          if (sessionDoc.encryptedRepositoryDirectory && !isOwnedByLocal(item.primary)) {
+            break;
+          }
+          return item;
+        }
       }
-      return;
     }
-    if (latest) {
-      if (
-        goalProjection === null ||
-        (goalProjection !== undefined && position >= goalProjection.position) ||
-        position === totalHistoryCount - 1
-      )
-        goalProjection = latest;
-    } else if (goalProjection?.turnId === entry.id) {
-      goalProjection = undefined;
-      goalCoveredStart = totalHistoryCount;
+    const found = await roostHistory.readVisibleByBusinessId(businessId);
+    return choosePreferredVisibleEntry(found);
+  };
+
+  const lookupAllVisibleEntries = async (businessId: string): Promise<VisibleMessageEntry[]> =>
+    roostHistory.readVisibleByBusinessId(businessId);
+
+  const nextStateSuffix = (states: readonly HistoryProjectedMessage[]): string | undefined => {
+    const ownStates = states.filter(isOwnedByLocal);
+    if (!ownStates.length) return undefined;
+    const used = new Set(ownStates.map((s) => s.segmentId));
+    for (let n = ownStates.length; ; n += 1) {
+      const suffix = String(n);
+      if (![...used].some((seg) => seg.endsWith(`:${suffix}`))) return suffix;
     }
   };
 
-  const planTurnWrite = async (
-    before: SessionHistoryInput,
-    after: SessionHistoryInput
-  ): Promise<HistoryBatchCommand[]> => {
-    if (equal(before, after)) return [];
-    const primary =
-      currentBranch().messages.find(
-        (row) => row.businessId === after.id && row.segmentId === 'primary'
-      ) ?? (await readRecord({ kind: 'message', businessId: after.id, segmentId: 'primary' }));
-    if (!primary) throw new Error(`Roost turn ${after.id} not found`);
-    const state = await readState(primary);
-    if (state || primary.sealed) {
-      const identity = stateIdentity(primary);
-      const content = encodeRoostContent(
-        createRoostMessageState(toApplicationJson(primary.content), bytesHex(primary.turnId), after)
-      );
-      return [
-        state
-          ? {
-              type: 'setContent',
-              identity,
-              expectedNextSeq: state.nextSeq,
-              content,
-            }
-          : {
-              type: 'accept',
-              identity,
-              parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
-              content,
+  const resolveParentsForNewTurn = async (entry: SessionHistoryInput): Promise<ParentRef[]> => {
+    if (entry.role === 'assistant') {
+      if (entry.userTurnId) {
+        const userEntry = await lookupVisibleEntry(entry.userTurnId);
+        if (userEntry?.primary.sealedHash) {
+          return [
+            {
+              id: userEntry.primary.turnId.slice(),
+              hash: userEntry.primary.sealedHash.slice(),
             },
-      ];
+          ];
+        }
+      }
+      return [];
     }
-    const identity = { kind: 'message' as const, businessId: after.id, segmentId: 'primary' };
-    return [
-      {
-        type: 'setContent',
-        identity,
-        expectedNextSeq: primary.nextSeq,
-        content: encodeRoostContent(after),
-      },
-      ...(after.finished === true
-        ? [{ type: 'finish' as const, identity, expectedNextSeq: primary.nextSeq + 1n }]
-        : []),
-    ];
+    const latest = await roostHistory.latestSealedTurn();
+    return latest ? [latest] : [];
   };
 
-  // A content/state transaction does not change branch membership. Refresh only
-  // affected primary bodies; older hydrated bodies are invalidated on demand.
-  const refreshTurnProjections = async (changed: readonly string[]): Promise<void> => {
+  const choosePrimarySegmentId = async (
+    businessId: string,
+    operationId: string,
+    prepared: SessionHistoryInput
+  ): Promise<string> => {
+    const existing = await roostHistory.listSegments('message', businessId);
+    const used = new Set(existing.map((seg) => seg.segmentId));
+    if (!used.has('primary')) return 'primary';
+    const base = `primary:${operationDigest([operationId, prepared])}`;
+    if (!used.has(base)) return base;
+    for (let attempt = 1; ; attempt += 1) {
+      const candidate = `${base}:${attempt}`;
+      if (!used.has(candidate)) return candidate;
+    }
+  };
+
+  const lodyMessageBindingKey = (businessId: string, segmentId: string): Uint8Array =>
+    Buffer.from(JSON.stringify(['message', businessId, segmentId]), 'utf8');
+
+  const lodyMessageEnvelopeJson = (
+    businessId: string,
+    segmentId: string,
+    content: unknown
+  ): string =>
+    encodeRoostContentText({
+      lodyHistory: {
+        version: '1',
+        kind: 'message',
+        businessId,
+        segmentId,
+      },
+      content,
+      attachments: [],
+    });
+
+  const refreshTurnProjections = async (
+    changed: readonly string[],
+    staged?: ReadonlyMap<
+      string,
+      {
+        message: HistoryProjectedMessage;
+        row: RoostHistorySegment;
+        entry?: SessionEntry;
+        states: HistoryProjectedMessage[];
+      }
+    >
+  ): Promise<void> => {
     if (!changed.length) return;
     const ids = new Set(changed);
-    for (const key of stateCache.keys()) {
-      if (ids.has(key.slice(0, key.indexOf('\u0000')))) stateCache.delete(key);
-    }
     for (const id of ids) {
       const cached = pageEntries.get(id);
       if (cached) pageIdsByPosition.delete(cached.position);
       pageEntries.delete(id);
     }
     fullEntriesCache = undefined;
-    const branch = currentBranch();
-    const primaryIds = branch.messages
-      .filter((row) => row.segmentId === 'primary' && ids.has(row.businessId))
-      .map((row) => row.turnId);
-    const fresh = await roostHistory.readProjectedMessagesById(primaryIds);
-    if (fresh.length !== primaryIds.length || fresh.some((row) => !row || !ids.has(row.businessId)))
-      throw new Error('Roost changed history is incomplete');
-    const byPhysicalId = new Map(fresh.map((row) => [bytesHex(row.turnId), row]));
-    const messages = branch.messages.map((row) => byPhysicalId.get(bytesHex(row.turnId)) ?? row);
-    const projected = await projectMessages(messages.filter((row) => ids.has(row.businessId)));
-    for (const entry of projected) {
+    const win = currentWindow();
+    const retainedRows = new Map(
+      win.entries.map((item, index) => [item.primary, loadedSegments[index]])
+    );
+    const affectedEntries = win.entries.filter((item) => ids.has(item.primary.businessId));
+    if (!affectedEntries.length) {
+      readGeneration += 1;
+      return;
+    }
+    const freshByHex = new Map<string, VisibleMessageEntry>();
+    if (staged) {
+      for (const item of affectedEntries) {
+        const value = staged.get(bytesHex(item.primary.turnId));
+        if (!value) throw new Error('Roost staged projection is missing');
+        freshByHex.set(bytesHex(item.primary.turnId), {
+          primary: value.message,
+          states: value.states,
+        });
+      }
+    } else {
+      const refreshed = await hydrateVisibleByTurnIds(
+        roostHistory,
+        affectedEntries.map((item) => item.primary.turnId)
+      );
+      for (const item of refreshed) {
+        freshByHex.set(bytesHex(item.primary.turnId), item);
+      }
+    }
+    const nextWindowEntries = win.entries.map(
+      (item) => freshByHex.get(bytesHex(item.primary.turnId)) ?? item
+    );
+    const changedVisible = affectedEntries.map((item) => {
+      const fresh = freshByHex.get(bytesHex(item.primary.turnId));
+      if (!fresh) throw new Error('Roost changed history is incomplete');
+      return fresh;
+    });
+    const projected = await projectVisibleEntries(roostHistory, changedVisible, !staged);
+    for (const [idx, entry] of projected.entries()) {
       const position = positionById.get(entry.id);
       if (position === undefined) throw new Error('Roost changed history has no position');
-      entries[position] = clone(entry);
-      directory[position] = createRoostDirectoryRow(loadedStartPosition + position, entry);
+      const physical = changedVisible[idx]!.primary;
+      const source = staged?.get(bytesHex(physical.turnId))?.entry;
+      for (const [index, item] of (entry.items ?? []).entries())
+        inheritHistoryStreamText(source?.items?.[index], item);
+      entries[position] = staged ? entry : clone(entry);
+      directory[position] = createRoostDirectoryRow(undefined, entry, bytesHex(physical.turnId));
     }
-    activeBranch = { ...branch, messages };
-    rows = [...adaptRoostProjectedMessages(messages)];
-    rebuildSegmentIndexes(messages);
+    visibleWindow = { ...win, entries: nextWindowEntries };
+    loadedSegments = nextWindowEntries.map(
+      (item) =>
+        retainedRows.get(item.primary) ??
+        staged?.get(bytesHex(item.primary.turnId))?.row ??
+        adaptRoostProjectedMessage(item.primary)
+    );
+    rebuildSegmentIndexes(nextWindowEntries.map((item) => item.primary));
     readGeneration += 1;
     updateLatestSummaryTargets();
     pendingModelSummary = true;
   };
 
+  const querySnapshot = (cursor = operationCursor!) =>
+    inspectAtCursor(cursor, async (index, checkpoint) => {
+      const rows: RoostDispatchRow[] = [];
+      for (let from = 0; from < checkpoint.header.count; from += 500)
+        rows.push(
+          ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
+        );
+      return {
+        cursor,
+        rows,
+        query: rows.map((row) => index.inspection(row).query as HistoryQueryRow),
+      };
+    });
+  const historyQueryRows = async (
+    rows: readonly RoostDispatchRow[],
+    index: RoostDispatchIndex,
+    source: NodeLodyHistory,
+    visibility?: boolean
+  ): Promise<HistoryQueryRow[]> => {
+    if (!visibility) return rows.map((row) => index.inspection(row).query as HistoryQueryRow);
+    const checkpoint = index.current();
+    if (!checkpoint) throw staleRead();
+    const cached = await index
+      .readTranscriptItems(checkpoint, rows)
+      .catch(() => rows.map(() => undefined));
+    const missing = rows.filter((_row, position) => cached[position] === undefined);
+    const refreshed = new Map<string, HistoryQueryRow>();
+    for (let from = 0; from < missing.length; from += 40) {
+      const page = missing.slice(from, from + 40);
+      const members = page.flatMap((row) =>
+        row.segments.map((segment) => ({
+          ...segment,
+          businessId: row.entry.id,
+          turnId: Buffer.from(segment.turnId, 'hex'),
+        }))
+      );
+      const selected = await readRoostSelectedEntries(
+        historyHost,
+        source,
+        members,
+        roostTranscriptShape,
+        {
+          encrypted: Boolean(sessionDoc.encryptedRepositoryDirectory),
+          ...(remotePeerWrite ? {} : { localOwner: lease.owner }),
+        }
+      );
+      for (const entry of selected)
+        refreshed.set(entry.id, inspectHistoryEntry(entry, true).query as HistoryQueryRow);
+    }
+    await index
+      .rememberTranscriptItems(
+        checkpoint,
+        [...refreshed].map(([id, row]) => ({ id, items: row.items ?? [] }))
+      )
+      .catch(() => {});
+    return rows.map((row, position) => {
+      const query = refreshed.get(row.entry.id);
+      if (query) return query;
+      const items = cached[position];
+      if (!items) throw staleRead();
+      return { ...index.inspection(row).query, items } as HistoryQueryRow;
+    });
+  };
+  type QuerySnapshot = Awaited<ReturnType<typeof querySnapshot>>;
+
+  const verifyPendingAgentReceipts = async (
+    receipts: readonly AgentReceiptSpec[]
+  ): Promise<'pending' | 'replayed'> => {
+    if (!receipts.length) return 'pending';
+    let matchedCount = 0;
+    for (const spec of receipts) {
+      const prior = await historyGeneration.lookupOperation(spec.identity);
+      if (prior === undefined) continue;
+      if (!record(prior) || prior.digest !== spec.digest) {
+        throw Object.assign(new Error('Agent operation identity conflict'), { code: 'conflict' });
+      }
+      matchedCount += 1;
+    }
+    if (matchedCount === 0) return 'pending';
+    if (matchedCount === receipts.length) return 'replayed';
+    throw staleRead();
+  };
+
+  const commitAgentReceipts = async (receipts: readonly AgentReceiptSpec[]): Promise<boolean> => {
+    if (!receipts.length) return false;
+    const puts = receipts.map((r) => agentReceiptPut(r.identity, r.digest));
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const commit = await historyHost.writeBatch([], {
+          indexPuts: puts,
+          receiptChecks: puts.map(({ table, key, value }) => ({ table, key, value })),
+          expectedIndexes: puts.map(({ table, key }) => ({ table, key, value: null })),
+        });
+        return commit.replayed?.some(Boolean) ?? false;
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'conflict') {
+          throw Object.assign(new Error('Agent operation identity conflict', { cause: error }), {
+            code: 'conflict',
+          });
+        }
+        if (attempt < 7 && error instanceof Error && 'code' in error && error.code === 'stale') {
+          if (
+            sessionDoc.encryptedRepositoryDirectory &&
+            sessionDoc.verifyEncryptedUserPrimary &&
+            !cachedSessionMachineId
+          ) {
+            const meta = await sessionDoc.getMetaState?.().catch(() => undefined);
+            if (typeof meta?.machineId === 'string' && meta.machineId) {
+              cachedSessionMachineId = meta.machineId;
+            }
+          }
+          await roostHistory.catchUpIndex();
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw staleRead();
+  };
+
+  const buildAtomicTurnEditWrites = (
+    entry: SessionHistoryInput,
+    visible: NonNullable<Awaited<ReturnType<typeof lookupVisibleEntry>>>
+  ): Write[] => {
+    const writes: Write[] = [];
+    const { primary, states } = visible;
+    const latestState = effectiveStatesForEntry(visible).at(-1);
+    if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
+      const stateContent = createRoostMessageState(
+        decodedContent(primary),
+        bytesHex(primary.turnId),
+        entry
+      );
+      const ops = roostMessageStatePatches(decodedContent(latestState), stateContent);
+      if (ops.length) {
+        writes.push({
+          kind: 'edit',
+          turnId: latestState.turnId,
+          expectedNextSeq: latestState.nextSeq,
+          ops,
+        });
+      }
+    } else if (!latestState && !primary.sealed && isOwnedByLocal(primary)) {
+      const ops = roostContentPatches(decodedContent(primary), entry);
+      if (ops.length) {
+        writes.push({
+          kind: 'edit',
+          turnId: primary.turnId,
+          expectedNextSeq: primary.nextSeq,
+          ops,
+        });
+      }
+      if (entry.finished === true) {
+        writes.push({
+          kind: 'seal',
+          turnId: primary.turnId,
+          expectedNextSeq: primary.nextSeq + BigInt(ops.length),
+        });
+      }
+    } else {
+      const suffix = nextStateSuffix(states);
+      const segmentId = stateSegmentId(primary.turnId, lease.owner, suffix);
+      const stateContent = createRoostMessageState(
+        decodedContent(primary),
+        bytesHex(primary.turnId),
+        entry
+      );
+      writes.push({
+        kind: 'createOnce',
+        key: lodyMessageBindingKey(entry.id, segmentId),
+        parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
+        contentJson: lodyMessageEnvelopeJson(entry.id, segmentId, stateContent),
+      });
+    }
+    return writes;
+  };
+
+  const commitAtomicAgentWrites = async (
+    writes: Write[],
+    receiptPuts: ReturnType<typeof agentReceiptPut>[],
+    changedIds: string[],
+    structuralFrom?: number
+  ): Promise<void> => {
+    if (!writes.length && !receiptPuts.length) return;
+    const commit = await historyGeneration
+      .commitPatches(writes, receiptPuts, operationCursor, changedIds, [], [], structuralFrom)
+      .catch((error) => {
+        if (
+          receiptPuts.length &&
+          error instanceof Error &&
+          'code' in error &&
+          error.code === 'conflict'
+        )
+          throw Object.assign(new Error('Agent operation identity conflict', { cause: error }), {
+            code: 'conflict',
+          });
+        throw error;
+      });
+    if (commit.replayed?.some(Boolean)) throw staleRead();
+    if (
+      sessionDoc.encryptedRepositoryDirectory &&
+      sessionDoc.verifyEncryptedUserPrimary &&
+      !cachedSessionMachineId
+    ) {
+      const meta = await sessionDoc.getMetaState?.().catch(() => undefined);
+      if (typeof meta?.machineId === 'string' && meta.machineId) {
+        cachedSessionMachineId = meta.machineId;
+      }
+    }
+    await roostHistory.catchUpIndex();
+  };
+
+  const replaceUnsealedForeignHistory = async (
+    updatesById: Map<string, SessionHistoryInput>,
+    appended: readonly SessionHistoryInput[],
+    operationId: string,
+    extra: readonly AgentReceiptSpec[]
+  ): Promise<void> => {
+    if (await historyGeneration.isSyncedToCloud()) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
+    }
+    const fullBefore = await readAll();
+    const fullNext = [...fullBefore.map((row) => updatesById.get(row.id) ?? row), ...appended];
+    const receiptPuts = extra.map((r) => agentReceiptPut(r.identity, r.digest));
+    await historyGeneration.replace(fullNext, operationId, operationCursor, {
+      receipts: receiptPuts,
+    });
+    await reloadBranch({ publish: true });
+    goalProjection = projectLatestGoal(fullNext);
+    recordChange({
+      kind: 'structure',
+      from: 0,
+      to: fullNext.length,
+      ids: [...updatesById.keys(), ...appended.map((entry) => entry.id)],
+    });
+    pendingModelSummary = true;
+  };
+
   const commitTurnChanges = async (
     before: readonly SessionHistoryInput[],
-    next: readonly SessionHistoryInput[],
+    nextTurns: readonly SessionHistoryInput[],
     operationId: string,
-    extra: readonly HistoryBatchCommand[] = []
+    extra: readonly AgentReceiptSpec[] = [],
+    textAppends?: readonly AgentHistoryTextAppend[],
+    changes?: readonly AgentHistoryMutationPath[]
   ): Promise<boolean> => {
     const oldById = new Map(before.map((entry) => [entry.id, entry]));
-    // Preflight every authored change before creating a receipt or editing a turn.
-    const prepared = next.map((entry) => prepareTurn(oldById.get(entry.id), entry));
+    const prepared = nextTurns.map((entry) => prepareTurn(oldById.get(entry.id), entry));
     const positions = new Map(
       prepared.map((entry) => {
         const position = positionById.get(entry.id);
@@ -1396,113 +3270,1020 @@ const createNodeServicesForLease = async (
         ];
       })
     );
-    // Existing published turns can be patched atomically through the public
-    // Native API. Compact per-item receipts share that transaction, so retry
-    // recovery needs no duplicate content or SDK snapshot batch Turns.
     const patchWrites: Write[] = [];
-    const patchReceipts: IndexPut[] = [];
+    const patchReceipts: IndexPut[] = extra.map((r) => agentReceiptPut(r.identity, r.digest));
     const patchIds: string[] = [];
+    const patchTargets = new Map<
+      string,
+      {
+        visible: VisibleMessageEntry;
+        primary: HistoryProjectedMessage;
+        target: HistoryProjectedMessage;
+        state: boolean;
+        appends?: TextAppendHints;
+      }
+    >();
+    const resolvedEntries = new Map<string, VisibleMessageEntry>();
     let canPatch = true;
-    for (const command of extra) {
-      const content = command.type === 'accept' ? toApplicationJson(command.content) : undefined;
-      if (
-        command.type !== 'accept' ||
-        command.identity.kind !== 'publication' ||
-        command.parents.length ||
-        !record(content) ||
-        typeof content.digest !== 'string'
-      ) {
+    for (const entry of prepared) {
+      const old = oldById.get(entry.id);
+      if (!old) throw new Error('A structural history change requires creating a new turn');
+      if (equal(old, entry)) continue;
+      const visible = await lookupVisibleEntry(entry.id);
+      if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
+      resolvedEntries.set(entry.id, visible);
+      const { primary } = visible;
+      if (sessionDoc.encryptedRepositoryDirectory) {
+        const primaryRaw = decodedContent(primary);
+        const isOwnPrimary = isOwnedByLocal(primary);
+        if (!primary.sealed && !isOwnPrimary) {
+          throw new Error(`Cannot modify unsealed foreign encrypted Roost turn ${entry.id}`);
+        }
+        const primaryRole = record(primaryRaw) ? primaryRaw.role : undefined;
+        if (primaryRole !== entry.role) {
+          throw new Error(`Cannot change Roost turn role for ${entry.id}`);
+        }
+        if (entry.role === 'assistant' && !isOwnPrimary) {
+          throw new Error(`Cannot modify foreign encrypted assistant turn ${entry.id}`);
+        }
+        if (entry.role === 'user') {
+          if (remotePeerWrite && !isOwnPrimary) {
+            throw new Error(`Cannot modify foreign encrypted user turn ${entry.id}`);
+          }
+          const sanitized = sanitizeInheritedInvalidRoostFields(
+            primaryRaw,
+            entry as unknown as Record<string, unknown>
+          );
+          if (!isValidRoostDispatchScalars(sanitized)) {
+            throw new Error(`Invalid Roost turn scalar fields for ${entry.id}`);
+          }
+          if (!preservesImmutableEncryptedUserFields(primaryRaw, sanitized)) {
+            throw new Error(`Cannot modify immutable encrypted user fields for ${entry.id}`);
+          }
+        } else if (entry.role === 'system' && !isOwnPrimary) {
+          const sanitized = sanitizeInheritedInvalidRoostFields(
+            primaryRaw,
+            entry as unknown as Record<string, unknown>
+          );
+          if (!isValidEncryptedProposalOutcomeUpdate(primaryRaw, sanitized)) {
+            throw new Error(`Cannot modify immutable encrypted system fields for ${entry.id}`);
+          }
+        }
+      }
+      const latestState = effectiveStatesForEntry(visible).at(-1);
+      const target = latestState ?? primary;
+      if (target.sealed || !isOwnedByLocal(target)) {
         canPatch = false;
-        break;
+        continue;
       }
-      patchReceipts.push(agentReceiptPut(command.identity, content.digest));
-    }
-    if (canPatch)
-      for (const entry of prepared) {
-        const old = oldById.get(entry.id);
-        if (!old) throw new Error('A structural history change requires a generation');
-        if (equal(old, entry)) continue;
-        const primary =
-          currentBranch().messages.find(
-            (row) => row.businessId === entry.id && row.segmentId === 'primary'
-          ) ?? (await readRecord({ kind: 'message', businessId: entry.id, segmentId: 'primary' }));
-        if (!primary) throw new Error(`Roost turn ${entry.id} not found`);
-        const state = await readState(primary);
-        const target = state ?? primary;
-        if (
-          target.sealed ||
-          (!state &&
-            currentBranch().messages.some(
-              (row) => row.businessId === entry.id && row.segmentId !== 'primary'
-            ))
-        ) {
-          canPatch = false;
-          break;
-        }
-        const content = state
-          ? createRoostMessageState(
-              toApplicationJson(primary.content),
-              bytesHex(primary.turnId),
-              entry
-            )
-          : entry;
-        const ops = roostContentPatches(toApplicationJson(target.content), content);
-        if (ops.length) {
+      if (!canPatch) continue;
+      const fieldChanges = changes?.filter((change) => change.turnId === entry.id);
+      const appends = textAppends ? coalesceAgentTextAppends(textAppends, entry.id) : undefined;
+      const statePlan = latestState
+        ? planRoostMessageState(
+            decodedContent(primary),
+            bytesHex(primary.turnId),
+            decodedContent(latestState),
+            old,
+            entry,
+            appends,
+            fieldChanges
+          )
+        : undefined;
+      const content = statePlan?.content ?? entry;
+      const hints = latestState ? statePlan?.appends : appends;
+      const ops = latestState
+        ? roostMessageStatePatches(decodedContent(target), content, hints)
+        : roostContentPatches(decodedContent(target), content, hints, fieldChanges);
+      patchTargets.set(bytesHex(target.turnId), {
+        visible,
+        primary,
+        target,
+        state: Boolean(latestState),
+        appends: hints,
+      });
+      if (ops.length) {
+        patchWrites.push({
+          kind: 'edit',
+          turnId: target.turnId,
+          expectedNextSeq: target.nextSeq,
+          ops,
+        });
+        if (!latestState && entry.finished === true)
           patchWrites.push({
-            kind: 'edit',
+            kind: 'seal',
             turnId: target.turnId,
-            expectedNextSeq: target.nextSeq,
-            ops,
+            expectedNextSeq: target.nextSeq + BigInt(ops.length),
           });
-          if (!state && entry.finished === true)
-            patchWrites.push({
-              kind: 'seal',
-              turnId: target.turnId,
-              // Each native content operation consumes one sequence slot.
-              expectedNextSeq: target.nextSeq + BigInt(ops.length),
-            });
-          patchIds.push(entry.id);
-        }
+        patchIds.push(entry.id);
       }
+    }
     if (canPatch && patchWrites.length <= 64) {
       if (!patchWrites.length && !patchReceipts.length) return false;
-      await historyGeneration.commitPatches(patchWrites, patchReceipts, operationCursor);
-      await refreshTurnProjections(patchIds);
-      for (const entry of prepared) rememberGoal(entry, positions.get(entry.id));
+      const win = currentWindow();
+      const generation = readGeneration;
+      const staged = new Map<
+        string,
+        {
+          message: HistoryProjectedMessage;
+          row: RoostHistorySegment;
+          entry?: SessionEntry;
+          states: HistoryProjectedMessage[];
+        }
+      >();
+      const seals: { key: string; turnId: Uint8Array; nextSeq: bigint; isState: boolean }[] = [];
+      let stagedWrites = 0;
+      for (const write of patchWrites) {
+        if (write.kind === 'seal') {
+          const writeTurnHex = bytesHex(write.turnId);
+          const found = [...staged].find(
+            ([, value]) =>
+              bytesHex(value.message.turnId) === writeTurnHex ||
+              value.states.some((state) => bytesHex(state.turnId) === writeTurnHex)
+          );
+          if (!found) break;
+          const [key, value] = found;
+          const stateIndex = value.states.findIndex(
+            (state) => bytesHex(state.turnId) === writeTurnHex
+          );
+          const isState = stateIndex >= 0;
+          const target = isState ? value.states[stateIndex]! : value.message;
+          if (target.nextSeq !== write.expectedNextSeq) break;
+          const sealed: HistoryProjectedMessage = {
+            ...target,
+            nextSeq: target.nextSeq + 1n,
+            sealed: true,
+            sealedHash: null,
+          };
+          const content = decodedContents.get(target);
+          if (content !== undefined) decodedContents.set(sealed, content);
+          staged.set(
+            key,
+            isState
+              ? {
+                  ...value,
+                  states: value.states.map((state, idx) => (idx === stateIndex ? sealed : state)),
+                }
+              : {
+                  ...value,
+                  message: sealed,
+                  row: { ...value.row, nextSeq: sealed.nextSeq, sealed: true },
+                }
+          );
+          seals.push({ key, turnId: write.turnId, nextSeq: sealed.nextSeq, isState });
+          stagedWrites++;
+          continue;
+        }
+        if (write.kind !== 'edit') break;
+        const plan = patchTargets.get(bytesHex(write.turnId));
+        if (!plan) break;
+        const index = win.entries.findIndex(
+          (item) => bytesHex(item.primary.turnId) === bytesHex(plan.primary.turnId)
+        );
+        const winItem = win.entries[index];
+        const row = loadedSegments[index];
+        if (!winItem || !row || plan.target.sealed || plan.target.nextSeq !== write.expectedNextSeq)
+          break;
+        const content = stageRoostContent(plan.target.content, write.ops, plan.appends, 'sdk');
+        const decoded = plan.state
+          ? row.content
+          : stageRoostContent(row.content, write.ops, plan.appends);
+        if (content === undefined || decoded === undefined) break;
+        const target: HistoryProjectedMessage = {
+          ...plan.target,
+          content,
+          nextSeq: plan.target.nextSeq + BigInt(write.ops.length),
+        };
+        const decodedTarget = plan.state
+          ? stageRoostContent(decodedContent(plan.target), write.ops, plan.appends)
+          : decoded;
+        if (decodedTarget === undefined) break;
+        decodedContents.set(target, decodedTarget);
+        const stagedPrimary = plan.state ? winItem.primary : target;
+        const stagedStates = plan.state
+          ? winItem.states.map((state) =>
+              bytesHex(state.turnId) === bytesHex(plan.target.turnId) ? target : state
+            )
+          : winItem.states;
+        const stagedEntry = projectVisibleEntryWithoutPermissions({
+          primary: stagedPrimary,
+          states: stagedStates,
+        });
+        const sourceEntry = prepared.find((entry) => entry.id === winItem.primary.businessId);
+        for (const [itemIndex, item] of (stagedEntry.items ?? []).entries()) {
+          inheritHistoryStreamText(sourceEntry?.items?.[itemIndex], item);
+        }
+        staged.set(bytesHex(winItem.primary.turnId), {
+          message: stagedPrimary,
+          row: plan.state ? row : { ...row, content: decoded, nextSeq: target.nextSeq },
+          entry: stagedEntry,
+          states: stagedStates,
+        });
+        stagedWrites++;
+      }
+      const stagedById = new Map<string, SessionEntry>();
+      for (const value of staged.values()) {
+        if (value.entry) stagedById.set(value.entry.id, value.entry);
+      }
+      const stagedPrepared = prepared.map((entry) => stagedById.get(entry.id) ?? entry);
+      let nextGoal = goalProjection;
+      for (const entry of stagedPrepared) {
+        const resolved = resolvedEntries.get(entry.id);
+        if (
+          isEncryptedExecutionSession &&
+          (entry.role === 'user' || !resolved || !isAuthoritativeExecutionPrimary(resolved.primary))
+        ) {
+          continue;
+        }
+        nextGoal = projectChangedGoal(
+          nextGoal,
+          entry,
+          positions.get(entry.id),
+          totalHistoryCount
+        ).latest;
+      }
+      const stagedGoal = clone(nextGoal);
+      const commitHost = historyGeneration.host;
+      const through =
+        operationCursor === undefined
+          ? undefined
+          : operationCursor +
+            patchWrites.reduce(
+              (count, write) => count + (write.kind === 'edit' ? BigInt(write.ops.length) : 1n),
+              0n
+            );
+      const dispatch = dispatchIndex();
+      const dispatchBase =
+        operationCursor === undefined
+          ? undefined
+          : await dispatch.checkpoint(operationCursor, totalHistoryCount);
+      const dispatchUpdates = stagedPrepared.map((entry) => ({
+        before: oldById.get(entry.id),
+        after: dispatchEntry(entry),
+        inspection: inspectHistoryEntry(entry),
+        position: positions.get(entry.id),
+      }));
+      const dispatchPlan =
+        dispatchBase && through !== undefined
+          ? await dispatch.plan(dispatchBase, through, totalHistoryCount, dispatchUpdates)
+          : undefined;
+      const dispatchPuts = dispatchPlan ? dispatch.derivedPuts(dispatchPlan) : undefined;
+      const publicationChange =
+        pendingChange?.kind === 'structure'
+          ? pendingChange
+          : {
+              kind: 'changed' as const,
+              businessIds: [...new Set([...(pendingChange?.businessIds ?? []), ...patchIds])],
+            };
+      const headPlan =
+        through === undefined
+          ? undefined
+          : publication.plan(
+              through,
+              totalHistoryCount,
+              publicationChange.kind === 'changed' && !publicationChange.businessIds.length
+                ? undefined
+                : publicationChange
+            );
+      const commit = await historyGeneration
+        .commitPatches(
+          patchWrites,
+          patchReceipts,
+          operationCursor,
+          patchIds,
+          [
+            ...(stagedGoal !== undefined && through !== undefined
+              ? [goalProjectionPut(through, stagedGoal)]
+              : []),
+            ...(dispatchPuts ?? []),
+            ...(headPlan ? [headPlan.put] : []),
+          ],
+          [
+            ...(dispatchPlan && dispatchPuts ? [dispatch.expected(dispatchPlan)] : []),
+            ...(headPlan ? [headPlan.expected] : []),
+          ]
+        )
+        .catch((error) => {
+          if (
+            patchReceipts.length &&
+            error instanceof Error &&
+            'code' in error &&
+            error.code === 'conflict'
+          )
+            throw Object.assign(new Error('Agent operation identity conflict', { cause: error }), {
+              code: 'conflict',
+            });
+          throw error;
+        });
+      if (commit.replayed?.some(Boolean)) throw staleRead();
+      if (
+        headPlan &&
+        commit.derivedIndexesApplied &&
+        commit.before === operationCursor &&
+        commit.through === through
+      )
+        publication.accept(headPlan);
+      if (
+        dispatchPlan &&
+        dispatchPuts &&
+        commit.derivedIndexesApplied &&
+        commit.before === operationCursor &&
+        commit.through === through
+      )
+        dispatch.accept(dispatchPlan);
+      if (
+        stagedGoal !== undefined &&
+        commit.derivedIndexesApplied &&
+        commit.before === operationCursor &&
+        commit.through === through &&
+        through !== undefined
+      )
+        committedGoal = { host: commitHost, cursor: through, latest: stagedGoal };
+      let stagedReady =
+        commit.metadataAttached &&
+        commit.before === operationCursor &&
+        currentWindow() === win &&
+        readGeneration === generation &&
+        stagedWrites === patchWrites.length &&
+        (![...staged.values()].some(
+          (value) =>
+            effectiveStatesForEntry({ primary: value.message, states: value.states }).length > 0
+        ) ||
+          commit.derivedIndexesApplied);
+      if (stagedReady) {
+        for (const seal of seals) {
+          const header = await historyHost.readTurnHeader(seal.turnId);
+          if (
+            header.kind !== 'found' ||
+            !header.turn.sealed ||
+            header.turn.nextSeq !== seal.nextSeq
+          ) {
+            stagedReady = false;
+            break;
+          }
+          const value = staged.get(seal.key);
+          if (!value) {
+            stagedReady = false;
+            break;
+          }
+          const sealTurnHex = bytesHex(seal.turnId);
+          const stateIndex = seal.isState
+            ? value.states.findIndex((state) => bytesHex(state.turnId) === sealTurnHex)
+            : -1;
+          const target = seal.isState ? value.states[stateIndex] : value.message;
+          if (!target) {
+            stagedReady = false;
+            break;
+          }
+          const sealed: HistoryProjectedMessage = {
+            ...target,
+            sealedHash: header.turn.sealed.slice(),
+          };
+          staged.set(
+            seal.key,
+            seal.isState
+              ? {
+                  ...value,
+                  states: value.states.map((state, idx) => (idx === stateIndex ? sealed : state)),
+                }
+              : { ...value, message: sealed }
+          );
+        }
+      }
+      await refreshTurnProjections(
+        patchIds,
+        stagedReady && currentWindow() === win && readGeneration === generation ? staged : undefined
+      );
+      for (const update of dispatchUpdates) rememberDispatch(update);
+      for (const entry of stagedPrepared) {
+        const resolved = resolvedEntries.get(entry.id);
+        rememberGoal(
+          entry,
+          positions.get(entry.id),
+          !isEncryptedExecutionSession || Boolean(resolved && isOwnedByLocal(resolved.primary))
+        );
+      }
       if (patchIds.length) recordChange({ kind: 'changed', businessIds: patchIds });
       if (patchIds.length) pendingModelSummary = true;
       return patchIds.length > 0;
     }
-    const commands: HistoryBatchCommand[] = [...extra];
-    const changed: string[] = [];
+
+    const stripContentRoot = <
+      T extends {
+        readonly path: readonly ({ readonly key: string } | { readonly index: bigint })[];
+      },
+    >(
+      ops: readonly T[]
+    ): T[] =>
+      ops.map((op) => {
+        const head = op.path[0];
+        return head && 'key' in head && head.key === 'content'
+          ? { ...op, path: op.path.slice(1) }
+          : op;
+      });
+
+    // Multi-writer / post-seal fallback: create writer-scoped state segments or
+    // apply edits turn-by-turn via NodeLodyHistory. If any modified target is an
+    // unsealed foreign primary (SDK `acceptState` requires a sealed primary),
+    // fall back to a generation replacement.
+    const pendingEdits: {
+      entry: SessionHistoryInput;
+      visible: NonNullable<Awaited<ReturnType<typeof lookupVisibleEntry>>>;
+    }[] = [];
+    let hasUnsealedForeignPrimary = false;
     for (const entry of prepared) {
       const old = oldById.get(entry.id);
-      if (!old) throw new Error('A structural history change requires a generation');
-      const writes = await planTurnWrite(old, entry);
-      if (writes.length) {
-        commands.push(...writes);
+      if (!old) throw new Error('A structural history change requires creating a new turn');
+      if (equal(old, entry)) continue;
+      const visible = resolvedEntries.get(entry.id) ?? (await lookupVisibleEntry(entry.id));
+      if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
+      if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+        hasUnsealedForeignPrimary = true;
+      }
+      pendingEdits.push({ entry, visible });
+    }
+    if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
+    if (hasUnsealedForeignPrimary) {
+      await replaceUnsealedForeignHistory(
+        new Map(pendingEdits.map(({ entry }) => [entry.id, entry])),
+        [],
+        operationId,
+        extra
+      );
+      return true;
+    }
+
+    const changed: string[] = [];
+    if (extra.length > 0) {
+      const atomicFallbackWrites: Write[] = [];
+      for (const { entry, visible } of pendingEdits) {
+        atomicFallbackWrites.push(...buildAtomicTurnEditWrites(entry, visible));
         changed.push(entry.id);
       }
-    }
-    if (!commands.length) return false;
-    if (commands.length > 64) {
-      const replacements = new Map(prepared.map((entry) => [entry.id, entry]));
-      const nextHistory = (await readAll()).map((entry) => replacements.get(entry.id) ?? entry);
-      await historyGeneration.replace(nextHistory, operationId, operationCursor, {
-        commands: extra,
-      });
-      await reloadBranch({ publish: true });
-      goalProjection = projectLatestGoal(nextHistory);
+      await commitAtomicAgentWrites(atomicFallbackWrites, patchReceipts, changed);
     } else {
-      await roostHistory.commitHistoryBatch(
-        `${operationId}:${randomBytes(8).toString('hex')}`,
-        commands,
-        { recovery: 'local' }
+      for (const { entry, visible } of pendingEdits) {
+        changed.push(entry.id);
+        const { primary, states } = visible;
+        const latestState = effectiveStatesForEntry(visible).at(-1);
+        if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
+          const stateContent = createRoostMessageState(
+            decodedContent(primary),
+            bytesHex(primary.turnId),
+            entry
+          );
+          const ops = roostMessageStatePatches(decodedContent(latestState), stateContent);
+          if (ops.length) {
+            await roostHistory.append(
+              latestState.turnId,
+              latestState.nextSeq,
+              stripContentRoot(ops)
+            );
+          }
+        } else if (!latestState && !primary.sealed && isOwnedByLocal(primary)) {
+          const ops = roostContentPatches(decodedContent(primary), entry);
+          if (ops.length) {
+            await roostHistory.append(primary.turnId, primary.nextSeq, stripContentRoot(ops));
+          }
+          if (entry.finished === true) {
+            await roostHistory.finish(primary.turnId, primary.nextSeq + BigInt(ops.length));
+          }
+        } else {
+          const suffix = nextStateSuffix(states);
+          const stateContent = createRoostMessageState(
+            decodedContent(primary),
+            bytesHex(primary.turnId),
+            entry
+          );
+          await roostHistory.acceptState({
+            businessId: entry.id,
+            primaryTurnId: primary.turnId,
+            content: encodeRoostContent(stateContent),
+            ...(suffix ? { suffix } : {}),
+            parents: primary.sealedHash ? [{ id: primary.turnId, hash: primary.sealedHash }] : [],
+            seal: false,
+          });
+        }
+      }
+    }
+    if (!changed.length && !extra.length) return false;
+    await refreshTurnProjections(changed);
+    for (const entry of prepared) {
+      if (!changed.includes(entry.id)) continue;
+      const pos = positionById.get(entry.id);
+      let projectedEntry: SessionEntry | undefined = pos !== undefined ? entries[pos] : undefined;
+      if (!projectedEntry) {
+        const fresh = await lookupVisibleEntry(entry.id);
+        projectedEntry = fresh ? projectVisibleEntryWithoutPermissions(fresh) : entry;
+      }
+      rememberDispatch({
+        before: oldById.get(entry.id),
+        after: dispatchEntry(projectedEntry),
+        inspection: inspectHistoryEntry(projectedEntry),
+        position: positions.get(entry.id),
+      });
+      const resolved = resolvedEntries.get(entry.id);
+      rememberGoal(
+        projectedEntry,
+        positions.get(entry.id),
+        !isEncryptedExecutionSession || Boolean(resolved && isOwnedByLocal(resolved.primary))
       );
-      await refreshTurnProjections(changed);
-      for (const entry of prepared) rememberGoal(entry, positions.get(entry.id));
     }
     if (changed.length) recordChange({ kind: 'changed', businessIds: changed });
+    pendingModelSummary = true;
+    return changed.length > 0;
+  };
+
+  const commitSparseHistory = async (
+    snapshot: QuerySnapshot,
+    next: readonly SessionHistoryInput[],
+    bodies: ReadonlyMap<string, SessionHistoryInput>,
+    operationId: string,
+    extra: readonly AgentReceiptSpec[] = [],
+    storedCopy = false
+  ): Promise<boolean> => {
+    if (snapshot.cursor !== operationCursor) throw staleRead();
+    const oldById = new Map(
+      snapshot.rows.map((row, index) => [row.entry.id, { row, query: snapshot.query[index]! }])
+    );
+    const ids = new Set<string>();
+    for (const entry of next) {
+      if (ids.has(entry.id))
+        throw new HistoryWriteError([{ path: ['history'], code: 'duplicate_id' }]);
+      ids.add(entry.id);
+    }
+    const isPrefix =
+      next.length >= snapshot.rows.length &&
+      snapshot.rows.every((row, i) => row.entry.id === next[i]?.id);
+    if (isPrefix) {
+      const modifiedBefore: SessionHistoryInput[] = [];
+      const modifiedAfter: SessionHistoryInput[] = [];
+      for (let i = 0; i < snapshot.rows.length; i += 1) {
+        const entry = next[i]!;
+        const old = oldById.get(entry.id)!;
+        const before = bodies.get(entry.id);
+        if (equal(before ?? old.query, entry)) continue;
+        if (!before)
+          throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+        modifiedBefore.push(before);
+        modifiedAfter.push(storedCopy ? entry : prepareTurn(before, entry));
+      }
+      const appended = next
+        .slice(snapshot.rows.length)
+        .map((entry) => (storedCopy ? entry : prepareTurn(undefined, entry)));
+      if (!modifiedAfter.length && !appended.length && !extra.length) return false;
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
+      const appendedAccepted: {
+        entry: SessionHistoryInput;
+        turnId: Uint8Array;
+        segmentId: string;
+      }[] = [];
+      if (extra.length > 0) {
+        const atomicWrites: Write[] = [];
+        const atomicChangedIds: string[] = [];
+        let hasUnsealedForeignInPrefix = false;
+        const resolvedModified: {
+          before: SessionHistoryInput;
+          entry: SessionHistoryInput;
+          visible: NonNullable<Awaited<ReturnType<typeof lookupVisibleEntry>>>;
+        }[] = [];
+        for (let i = 0; i < modifiedAfter.length; i += 1) {
+          const before = modifiedBefore[i]!;
+          const entry = modifiedAfter[i]!;
+          const visible = await lookupVisibleEntry(entry.id);
+          if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
+          if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+            hasUnsealedForeignInPrefix = true;
+          }
+          resolvedModified.push({ before, entry, visible });
+        }
+        if (hasUnsealedForeignInPrefix) {
+          await replaceUnsealedForeignHistory(
+            new Map(modifiedAfter.map((entry) => [entry.id, entry])),
+            appended,
+            operationId,
+            extra
+          );
+          return true;
+        }
+        for (const { entry, visible } of resolvedModified) {
+          atomicWrites.push(...buildAtomicTurnEditWrites(entry, visible));
+          atomicChangedIds.push(entry.id);
+        }
+        const appendedMeta: { entry: SessionHistoryInput; segmentId: string }[] = [];
+        for (const entry of appended) {
+          const segmentId = await choosePrimarySegmentId(entry.id, operationId, entry);
+          const parents = await resolveParentsForNewTurn(entry);
+          const seal = entry.role !== 'assistant' || entry.finished === true;
+          const key = lodyMessageBindingKey(entry.id, segmentId);
+          atomicWrites.push({
+            kind: 'createOnce',
+            key,
+            parents,
+            contentJson: lodyMessageEnvelopeJson(entry.id, segmentId, entry),
+          });
+          if (seal) {
+            atomicWrites.push({ kind: 'sealOnce', key, expectedNextSeq: 1n });
+          }
+          appendedMeta.push({ entry, segmentId });
+          atomicChangedIds.push(entry.id);
+        }
+        await commitAtomicAgentWrites(
+          atomicWrites,
+          extra.map((r) => agentReceiptPut(r.identity, r.digest)),
+          atomicChangedIds,
+          appended.length > 0 ? Math.max(0, snapshot.rows.length) : undefined
+        );
+        if (resolvedModified.length) {
+          const modifiedIds = resolvedModified.map(({ entry }) => entry.id);
+          await refreshTurnProjections(modifiedIds);
+          for (const { before, entry, visible } of resolvedModified) {
+            const pos = positionById.get(entry.id);
+            rememberDispatch({
+              before,
+              after: dispatchEntry(entry),
+              inspection: inspectHistoryEntry(entry),
+              position:
+                pos === undefined ? pageEntries.get(entry.id)?.position : loadedStartPosition + pos,
+            });
+            rememberGoal(
+              entry,
+              pos === undefined ? pageEntries.get(entry.id)?.position : loadedStartPosition + pos,
+              !isEncryptedExecutionSession || isOwnedByLocal(visible.primary)
+            );
+          }
+          recordChange({ kind: 'changed', businessIds: modifiedIds });
+          pendingModelSummary = true;
+        }
+        for (const { entry, segmentId } of appendedMeta) {
+          const visible = choosePreferredVisibleEntry(
+            await roostHistory.readVisibleByBusinessId(entry.id)
+          );
+          if (visible) {
+            appendedAccepted.push({ entry, turnId: visible.primary.turnId, segmentId });
+          }
+        }
+      } else {
+        if (modifiedAfter.length) {
+          await commitTurnChanges(modifiedBefore, modifiedAfter, operationId);
+        }
+        for (const entry of appended) {
+          const segmentId = await choosePrimarySegmentId(entry.id, operationId, entry);
+          const parents = await resolveParentsForNewTurn(entry);
+          const seal = entry.role !== 'assistant' || entry.finished === true;
+          const accepted = await roostHistory.accept(
+            {
+              kind: 'message',
+              businessId: entry.id,
+              segmentId,
+              parents,
+              content: encodeRoostContent(entry),
+            },
+            { seal }
+          );
+          appendedAccepted.push({ entry, turnId: accepted.turnId, segmentId });
+        }
+      }
+      if (appendedAccepted.length) {
+        const from = snapshot.rows.length;
+        await reloadBranch({ publish: false, preserveDispatchMembership: true });
+        for (const [offset, { entry, turnId, segmentId }] of appendedAccepted.entries()) {
+          rememberDispatch({
+            after: dispatchEntry(entry),
+            inspection: inspectHistoryEntry(entry as SessionEntry),
+            position: from + offset,
+            segments: [
+              {
+                turnId: bytesHex(turnId),
+                segmentId: 'primary',
+                ...(segmentId !== 'primary' ? { physicalSegmentId: segmentId } : {}),
+              },
+            ],
+          });
+          rememberGoal(entry, from + offset);
+        }
+        recordChange({
+          kind: 'structure',
+          from: Math.min(from, totalHistoryCount),
+          to: Math.max(from, totalHistoryCount),
+        });
+        pendingModelSummary = true;
+      }
+      return true;
+    }
+
+    // Check if this is an in-order subset removal (e.g. `remove-turn`), which
+    // Roost 0.4.0 commits in place via `supersede` without replacing the stream.
+    let orderCursor = 0;
+    let isInOrderSubset = next.length < snapshot.rows.length;
+    if (isInOrderSubset) {
+      for (const entry of next) {
+        while (
+          orderCursor < snapshot.rows.length &&
+          snapshot.rows[orderCursor]!.entry.id !== entry.id
+        ) {
+          orderCursor += 1;
+        }
+        if (orderCursor >= snapshot.rows.length) {
+          isInOrderSubset = false;
+          break;
+        }
+        orderCursor += 1;
+      }
+    }
+    let hasUnsealedForeign = false;
+    if (isInOrderSubset) {
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
+      const keptIds = new Set(next.map((entry) => entry.id));
+      const removedRows = snapshot.rows.filter((row) => !keptIds.has(row.entry.id));
+      const removedPrimaries: {
+        turnId: Uint8Array;
+        sealed: boolean;
+        nextSeq: bigint;
+        owned: boolean;
+      }[] = [];
+      let canSupersedeAll = removedRows.length > 0;
+      for (const row of removedRows) {
+        const allVisible = await lookupAllVisibleEntries(row.entry.id);
+        if (!allVisible.length) {
+          canSupersedeAll = false;
+          break;
+        }
+        for (const item of allVisible) {
+          const primary = item.primary;
+          const owned = isOwnedByLocal(primary);
+          if (
+            isEncryptedExecutionSession &&
+            !primary.sealed &&
+            !owned &&
+            !isValidPrimary(primary)
+          ) {
+            continue;
+          }
+          if (!primary.sealed && !owned) {
+            hasUnsealedForeign = true;
+            canSupersedeAll = false;
+            break;
+          }
+          removedPrimaries.push({
+            turnId: primary.turnId,
+            sealed: primary.sealed,
+            nextSeq: primary.nextSeq,
+            owned,
+          });
+        }
+        if (!canSupersedeAll) break;
+      }
+      const modifiedBefore: SessionHistoryInput[] = [];
+      const modifiedAfter: SessionHistoryInput[] = [];
+      if (canSupersedeAll) {
+        for (const entry of next) {
+          const old = oldById.get(entry.id)!;
+          const before = bodies.get(entry.id);
+          if (equal(before ?? old.query, entry)) continue;
+          if (!before)
+            throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+          const visible = await lookupVisibleEntry(entry.id);
+          if (!visible) {
+            canSupersedeAll = false;
+            break;
+          }
+          if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+            hasUnsealedForeign = true;
+            canSupersedeAll = false;
+            break;
+          }
+          modifiedBefore.push(before);
+          modifiedAfter.push(storedCopy ? entry : prepareTurn(before, entry));
+        }
+      }
+      if (canSupersedeAll) {
+        if (modifiedAfter.length) {
+          await commitTurnChanges(modifiedBefore, modifiedAfter, operationId);
+        }
+        for (const target of removedPrimaries) {
+          if (!target.sealed && target.owned) {
+            await roostHistory.finish(target.turnId, target.nextSeq);
+          }
+        }
+        const targetTurnIds = removedPrimaries.map((target) => target.turnId);
+        const supersedeOpId = `${operationId}:${operationDigest(targetTurnIds.map(bytesHex).sort())}`;
+        await roostHistory.supersede({
+          operationId: supersedeOpId,
+          supersedes: targetTurnIds,
+        });
+        await commitAgentReceipts(extra);
+        const firstRemovedIndex = snapshot.rows.findIndex((row) => !keptIds.has(row.entry.id));
+        await reloadBranch({ publish: true });
+        goalProjection = undefined;
+        recordChange({
+          kind: 'structure',
+          from: firstRemovedIndex >= 0 ? firstRemovedIndex : 0,
+          to: Math.max(snapshot.rows.length, totalHistoryCount),
+          removedIds: removedRows.map((row) => row.entry.id),
+        });
+        pendingModelSummary = true;
+        return true;
+      }
+    }
+
+    // Check if this is a bounded suffix rewrite (e.g. `upsert-turn` with
+    // `beforeLastUser` / `beforeTurnId`), which Roost 0.4.0 commits in place
+    // via `supersedeAndAppend` without rotating the synced stream generation.
+    let firstDiff = 0;
+    while (
+      firstDiff < snapshot.rows.length &&
+      firstDiff < next.length &&
+      snapshot.rows[firstDiff]!.entry.id === next[firstDiff]!.id
+    ) {
+      firstDiff += 1;
+    }
+    const removedTailRows = snapshot.rows.slice(firstDiff);
+    const replacementTailRaw = next.slice(firstDiff);
+    if (
+      removedTailRows.length > 0 &&
+      replacementTailRaw.length > 0 &&
+      replacementTailRaw.length <= 64
+    ) {
+      if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
+      const removedTailPrimaries: {
+        turnId: Uint8Array;
+        sealed: boolean;
+        nextSeq: bigint;
+        owned: boolean;
+      }[] = [];
+      let canRewriteTailInPlace = true;
+      for (const row of removedTailRows) {
+        const allVisible = await lookupAllVisibleEntries(row.entry.id);
+        if (!allVisible.length) {
+          canRewriteTailInPlace = false;
+          break;
+        }
+        for (const item of allVisible) {
+          const primary = item.primary;
+          const owned = isOwnedByLocal(primary);
+          if (
+            isEncryptedExecutionSession &&
+            !primary.sealed &&
+            !owned &&
+            !isValidPrimary(primary)
+          ) {
+            continue;
+          }
+          if (!primary.sealed && !owned) {
+            hasUnsealedForeign = true;
+            canRewriteTailInPlace = false;
+            break;
+          }
+          removedTailPrimaries.push({
+            turnId: primary.turnId,
+            sealed: primary.sealed,
+            nextSeq: primary.nextSeq,
+            owned,
+          });
+        }
+        if (!canRewriteTailInPlace) break;
+      }
+      const prefixModifiedBefore: SessionHistoryInput[] = [];
+      const prefixModifiedAfter: SessionHistoryInput[] = [];
+      if (canRewriteTailInPlace) {
+        for (let i = 0; i < firstDiff; i += 1) {
+          const entry = next[i]!;
+          const old = oldById.get(entry.id)!;
+          const before = bodies.get(entry.id);
+          if (equal(before ?? old.query, entry)) continue;
+          if (!before)
+            throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+          const visible = await lookupVisibleEntry(entry.id);
+          if (!visible) {
+            canRewriteTailInPlace = false;
+            break;
+          }
+          if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+            hasUnsealedForeign = true;
+            canRewriteTailInPlace = false;
+            break;
+          }
+          prefixModifiedBefore.push(before);
+          prefixModifiedAfter.push(storedCopy ? entry : prepareTurn(before, entry));
+        }
+      }
+      if (canRewriteTailInPlace) {
+        const existingTailById = new Map(
+          (await readIndexedEntries(roostHistory, removedTailRows)).map((entry) => [
+            entry.id,
+            entry as SessionHistoryInput,
+          ])
+        );
+        const preparedReplacements = replacementTailRaw.map((entry) => {
+          const old = oldById.get(entry.id);
+          const before = bodies.get(entry.id);
+          if (old && equal(before ?? old.query, entry)) {
+            const full = before ?? existingTailById.get(entry.id);
+            if (full) return full;
+          }
+          const existing = before ?? existingTailById.get(entry.id);
+          if (existing && equal(existing, entry)) return existing;
+          return storedCopy ? entry : prepareTurn(existing, entry);
+        });
+        if (prefixModifiedAfter.length) {
+          await commitTurnChanges(prefixModifiedBefore, prefixModifiedAfter, operationId);
+        }
+        for (const target of removedTailPrimaries) {
+          if (!target.sealed && target.owned) {
+            await roostHistory.finish(target.turnId, target.nextSeq);
+          }
+        }
+        let anchorParents: ParentRef[] = [];
+        if (firstDiff > 0) {
+          const prevRow = snapshot.rows[firstDiff - 1];
+          const prevVisible = prevRow ? await lookupVisibleEntry(prevRow.entry.id) : undefined;
+          if (prevVisible?.primary.sealedHash) {
+            anchorParents = [
+              {
+                id: prevVisible.primary.turnId.slice(),
+                hash: prevVisible.primary.sealedHash.slice(),
+              },
+            ];
+          }
+        }
+        const replacementSpecs: {
+          businessId: string;
+          segmentId: string;
+          parents: ParentRef[];
+          content: ReturnType<typeof encodeRoostContent>;
+          seal: boolean;
+        }[] = [];
+        for (const [idx, rep] of preparedReplacements.entries()) {
+          const segmentId = await choosePrimarySegmentId(rep.id, `${operationId}:${idx}`, rep);
+          replacementSpecs.push({
+            businessId: rep.id,
+            segmentId,
+            parents: anchorParents,
+            content: encodeRoostContent(rep),
+            seal: rep.role !== 'assistant' || rep.finished === true,
+          });
+        }
+        const targetTurnIds = removedTailPrimaries.map((target) => target.turnId);
+        const supersedeOpId = `${operationId}:${operationDigest(targetTurnIds.map(bytesHex).sort())}`;
+        await roostHistory.supersedeAndAppend({
+          operationId: supersedeOpId,
+          supersedes: targetTurnIds,
+          replacements: replacementSpecs,
+        });
+        await commitAgentReceipts(extra);
+        await reloadBranch({ publish: true });
+        goalProjection = undefined;
+        const replacedIdSet = new Set(preparedReplacements.map((rep) => rep.id));
+        const removedIds = removedTailRows
+          .map((row) => row.entry.id)
+          .filter((id) => !replacedIdSet.has(id));
+        recordChange({
+          kind: 'structure',
+          from: Math.min(firstDiff, totalHistoryCount),
+          to: Math.max(snapshot.rows.length, totalHistoryCount),
+          ids: preparedReplacements.map((rep) => rep.id),
+          ...(removedIds.length ? { removedIds } : {}),
+        });
+        pendingModelSummary = true;
+        return true;
+      }
+    }
+
+    if (hasUnsealedForeign && (await historyGeneration.isSyncedToCloud())) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
+    }
+    if (await historyGeneration.isSyncedToCloud()) {
+      throw new HistoryWriteError([
+        { path: ['history'], code: 'synced_generation_rotation_unsupported' },
+      ]);
+    }
+
+    // Non-prefix structural change (reordering or non-supersede rewrite): replace via new generation stream.
+    const fullBefore = await readAll();
+    const byId = new Map(fullBefore.map((entry) => [entry.id, entry]));
+    const fullNext = next.map((entry) => {
+      const old = oldById.get(entry.id);
+      const before = bodies.get(entry.id);
+      if (old && equal(before ?? old.query, entry)) {
+        const full = before ?? byId.get(entry.id);
+        if (full) return full;
+      }
+      const existing = before ?? byId.get(entry.id);
+      if (existing && equal(existing, entry)) return existing;
+      return storedCopy ? entry : prepareTurn(existing, entry);
+    });
+    const receiptPuts = extra.map((r) => agentReceiptPut(r.identity, r.digest));
+    await historyGeneration.replace(fullNext, operationId, operationCursor, {
+      receipts: receiptPuts,
+    });
+    await reloadBranch({ publish: true });
+    goalProjection = projectLatestGoal(fullNext);
+    recordChange({
+      kind: 'structure',
+      from: 0,
+      to: Math.max(snapshot.rows.length, fullNext.length),
+    });
     pendingModelSummary = true;
     return true;
   };
@@ -1510,88 +4291,86 @@ const createNodeServicesForLease = async (
   const updateTurn = async (
     before: SessionHistoryInput | undefined,
     after: SessionHistoryInput,
-    operationId: string
+    operationId: string,
+    options?: { readonly ignoreForeignDuplicate?: boolean }
   ): Promise<boolean> => {
     const prepared = prepareTurn(before, after);
     if (before) return commitTurnChanges([before], [prepared], operationId);
-    const existing = await history.readTurn(prepared.id);
-    if (existing.state === 'ready') {
-      if (equal(existing.turn, prepared)) return false;
-      throw new HistoryWriteError([{ path: ['id'], code: 'duplicate_id' }]);
-    }
-    const archived = await roostHistory.lookup({
-      kind: 'message',
-      businessId: prepared.id,
-      segmentId: 'primary',
-    });
-    if (archived) {
-      // SDK identities survive an internal branch replacement. Reusing a
-      // removed business id is still allowed by the shared history contract;
-      // stage only this uncommon collision through a fresh storage generation.
-      const current = await readAll();
-      const sameId = current.find((entry) => entry.id === prepared.id);
-      if (sameId) {
-        if (equal(sameId, prepared)) return false;
+    if (!options?.ignoreForeignDuplicate) {
+      const existing = await readPrivateTurn(prepared.id);
+      if (existing.state === 'ready') {
+        if (equal(existing.turn, prepared)) return false;
         throw new HistoryWriteError([{ path: ['id'], code: 'duplicate_id' }]);
       }
-      const next = [...current, prepared];
-      await historyGeneration.replace(next, operationId, operationCursor);
-      await reloadBranch({ publish: true });
-      goalProjection = projectLatestGoal(next);
-      return true;
     }
-    let branch = await ensureHeadSealed();
-    const accepted = await roostHistory.acceptToView({
-      viewId,
-      expectedRevision: branch.state.revision,
-      expectedHead: branch.state.head,
-      operationId,
-      input: {
+    const segmentId = await choosePrimarySegmentId(prepared.id, operationId, prepared);
+    const parents = await resolveParentsForNewTurn(prepared);
+    const seal = prepared.role !== 'assistant' || prepared.finished === true;
+    const accepted = await roostHistory.accept(
+      {
         kind: 'message',
         businessId: prepared.id,
-        segmentId: 'primary',
-        parents: await parentForHead(branch),
+        segmentId,
+        parents,
         content: encodeRoostContent(prepared),
       },
-    });
-    await refreshProjectedMessage(accepted.turnId, accepted);
-    if (prepared.finished === true) await finishIfNeeded(accepted.turnId);
-    rememberGoal(prepared, totalHistoryCount - 1);
+      { seal }
+    );
+    const priorCount = totalHistoryCount;
+    const shadowedForeign = Boolean(options?.ignoreForeignDuplicate);
+    await reloadBranch({ publish: false, preserveDispatchMembership: !shadowedForeign });
+    const windowPosition = positionById.get(prepared.id);
+    const resolvedPosition =
+      windowPosition === undefined ? totalHistoryCount - 1 : loadedStartPosition + windowPosition;
+    if (accepted.created) {
+      if (!shadowedForeign) {
+        rememberDispatch({
+          after: dispatchEntry(prepared),
+          inspection: inspectHistoryEntry(prepared as SessionEntry),
+          position: resolvedPosition,
+          segments: [
+            {
+              turnId: bytesHex(accepted.turnId),
+              segmentId: 'primary',
+              ...(segmentId !== 'primary' ? { physicalSegmentId: segmentId } : {}),
+            },
+          ],
+        });
+      }
+      recordChange({
+        kind: 'structure',
+        from: shadowedForeign ? 0 : Math.min(priorCount, totalHistoryCount),
+        to: Math.max(priorCount, totalHistoryCount),
+      });
+      pendingModelSummary = true;
+    }
+    rememberGoal(prepared, resolvedPosition);
     return accepted.created;
   };
 
   const readAll = async (): Promise<SessionHistoryInput[]> => {
-    const all = (await history.readAll()) as SessionHistoryInput[];
-    goalProjection = projectLatestGoal(all);
-    return all;
-  };
-
-  const readEditableWindow = async () => {
-    const branch = currentBranch();
-    let selected = [...entries];
-    let start = loadedStartPosition;
-    let cursor = branch.cursor;
-    // Include the preceding user identity as well as the provider boundary.
-    // Work grows with the editable suffix, rather than the retained prefix.
-    while (cursor && selected.filter((entry) => entry.role === 'user').length < 2) {
-      const page = await readPage({ before: cursor, limit: branchPageSize });
-      if (
-        page.branch.totalCount !== branch.totalCount ||
-        page.branch.state.revision !== branch.state.revision ||
-        page.branch.startPosition + page.projected.length !== start
-      )
-        throw staleRead();
-      selected = [...page.projected, ...selected];
-      start = page.branch.startPosition;
-      cursor = page.branch.cursor;
+    if (!isEncryptedExecutionSession) {
+      const all = (await history.readAll()) as SessionHistoryInput[];
+      goalProjection = projectLatestGoal(all);
+      return all;
     }
-    return { selected, start };
+    const snapshot = await readStable(async () => {
+      const cursor = await roostHistory.observedEventCursor();
+      const visible = dedupeVisibleEntries(await roostHistory.readVisiblePrimaries());
+      const projected = await projectVisibleEntries(roostHistory, visible, true, true, cursor);
+      return {
+        all: projected.map((entry) => clone(entry)) as SessionHistoryInput[],
+        goal: projectAuthoritativeGoalPage(projected, 0, visible),
+      };
+    });
+    goalProjection = snapshot.goal;
+    return snapshot.all;
   };
 
   const replaceActiveHistory = async (
     next: readonly SessionHistoryInput[],
     operationId: string,
-    extra: readonly HistoryBatchCommand[] = [],
+    extra: readonly AgentReceiptSpec[] = [],
     options: { storedCopy?: boolean } = {}
   ): Promise<boolean> => {
     const current = await readAll();
@@ -1613,45 +4392,327 @@ const createNodeServicesForLease = async (
       return commitTurnChanges(current, prepared, operationId, extra);
     }
     if (
-      !options.storedCopy &&
       !extra.length &&
-      prepared.length === current.length + 1 &&
+      prepared.length >= current.length &&
       current.every((entry, index) => equal(entry, prepared[index]))
     ) {
-      const entry = prepared.at(-1)!;
-      if (
-        !(await roostHistory.lookup({
-          kind: 'message',
-          businessId: entry.id,
-          segmentId: 'primary',
-        }))
-      )
-        return updateTurn(undefined, entry, operationId);
+      const delta = prepared.slice(current.length);
+      if (delta.length === 1 && !options.storedCopy) {
+        const entry = delta[0]!;
+        if (!(await lookupVisibleEntry(entry.id))) return updateTurn(undefined, entry, operationId);
+      }
+      if (delta.length > 0) {
+        for (const [offset, entry] of delta.entries()) {
+          const segmentId = await choosePrimarySegmentId(
+            entry.id,
+            `${operationId}:${offset}`,
+            entry
+          );
+          const parents = await resolveParentsForNewTurn(entry);
+          const seal =
+            current.length + offset < prepared.length - 1 ||
+            entry.role !== 'assistant' ||
+            entry.finished === true;
+          await roostHistory.accept(
+            {
+              kind: 'message',
+              businessId: entry.id,
+              segmentId,
+              parents,
+              content: encodeRoostContent(entry),
+            },
+            { seal }
+          );
+        }
+        await reloadBranch({ publish: true });
+        if (isEncryptedExecutionSession) {
+          for (const [offset, entry] of delta.entries()) {
+            rememberGoal(entry, current.length + offset, true);
+          }
+        } else {
+          goalProjection = projectLatestGoal(prepared);
+        }
+        recordChange({ kind: 'structure', from: current.length, to: prepared.length });
+        return true;
+      }
     }
-    await historyGeneration.replace(prepared, operationId, operationCursor, { commands: extra });
+    if (await historyGeneration.isSyncedToCloud()) {
+      throw new HistoryWriteError([
+        { path: ['history'], code: 'synced_generation_rotation_unsupported' },
+      ]);
+    }
+    await historyGeneration.replace(prepared, operationId, operationCursor, {
+      receipts: extra.map((r) => agentReceiptPut(r.identity, r.digest)),
+    });
     await reloadBranch({ publish: true });
     goalProjection = projectLatestGoal(prepared);
     recordChange({ kind: 'structure', from: 0, to: Math.max(current.length, prepared.length) });
     return true;
   };
 
+  const readPrivateTurn = async (turnId: string) => {
+    const position = positionById.get(turnId);
+    const cached = position === undefined ? pageEntries.get(turnId)?.turn : entries[position];
+    if (cached) return { state: 'ready' as const, turn: cached };
+    const found = await roostHistory.readVisibleByBusinessId(turnId);
+    const visible = choosePreferredVisibleEntry(found);
+    if (!visible) return { state: 'missing' as const };
+    const [entry] = await projectVisibleEntries(roostHistory, [visible], false);
+    return entry ? { state: 'ready' as const, turn: entry } : { state: 'missing' as const };
+  };
+
+  const LOCAL_OWNED_TARGET_ACTIONS = new Set<HistoryAction['kind']>([
+    'finish-assistant',
+    'assistant-items',
+    'assistant-file-diff',
+    'assistant-token-usage',
+    'operation-batch-status',
+  ]);
+  const LOCAL_OWNED_SWEEP_ACTIONS = new Set<HistoryAction['kind']>([
+    'upsert-goal',
+    'clear-goal',
+    'finish-assistant',
+    'assistant-file-diff',
+    'operation-progress',
+    'operation-completion',
+    'image-backfilled',
+    'file-backfilled',
+  ]);
+
+  const adoptPermissionOutcome = async (
+    requestId: string,
+    outcome: PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean> => {
+    const validated = parseHistoryWrite(PermissionOutcomeSchema, outcome) as PermissionOutcome;
+    let persisted = false;
+    await withWrites(`adopt-permission:${requestId}`, async () => {
+      let targetTurnId = options?.turnId;
+      if (!targetTurnId) {
+        const found = await inspectAtCursor(operationCursor!, async (index, checkpoint, source) => {
+          if (isEncryptedExecutionSession) {
+            const owners = await index.owners(checkpoint, 'permission', requestId);
+            const localOwners = await filterLocalOwnedDispatchRows(source, owners);
+            const row =
+              localOwners.find(
+                (candidate) => index.inspection(candidate).scalars.role === 'assistant'
+              ) ?? localOwners[0];
+            return row?.entry.id;
+          }
+          const row = (await index.owners(checkpoint, 'permission', requestId, 0, 1))[0];
+          return row?.entry.id;
+        });
+        targetTurnId = found;
+      }
+      if (!targetTurnId) return false;
+      const visible = await lookupVisibleEntry(targetTurnId);
+      if (
+        !visible ||
+        (isEncryptedExecutionSession && !isAuthoritativeExecutionPrimary(visible.primary))
+      ) {
+        return false;
+      }
+      // Compare against the un-overlaid primary+state so we still persist an
+      // authoritative outcome even when a client `permission_response` exists.
+      const baseTurn = projectVisibleEntryWithoutPermissions(visible) as SessionHistoryInput;
+      if (baseTurn.role !== 'assistant') return false;
+      const draft = clone(baseTurn) as Record<string, unknown>;
+      if (!applyRespondPermission(draft, requestId, validated)) return false;
+      const changed = await commitTurnChanges(
+        [baseTurn],
+        [draft as SessionHistoryInput],
+        `adopt-permission:${requestId}`
+      );
+      permissionCache.delete(requestId);
+      persisted = changed;
+      return changed;
+    });
+    return persisted;
+  };
+
   const commands: SessionHistoryCommands = {
     async applyHistoryAction(action) {
       let matched = false;
       await withWrites(`action:${operationDigest(action)}`, async () => {
+        if (action.kind === 'permission-request') {
+          const before = await inspectAtCursor(
+            operationCursor!,
+            async (index, checkpoint, source) => {
+              const rawOwners = await index.owners(
+                checkpoint,
+                'tool',
+                action.request.toolCall.toolCallId
+              );
+              const owners = isEncryptedExecutionSession
+                ? await filterLocalOwnedDispatchRows(source, rawOwners)
+                : rawOwners;
+              const selected = owners.filter((row) => {
+                const scalars = index.inspection(row).scalars;
+                return scalars.finished !== true && typeof scalars.endedAt !== 'number';
+              });
+              if (!selected.length && totalHistoryCount) {
+                if (isEncryptedExecutionSession) {
+                  for (let end = totalHistoryCount; end > 0 && !selected.length; end -= 64) {
+                    const start = Math.max(0, end - 64);
+                    const slice = await index.range(checkpoint, start, end);
+                    const assistantRows = slice.filter(
+                      (row) => index.inspection(row).scalars.role === 'assistant'
+                    );
+                    if (!assistantRows.length) continue;
+                    const localAssistants = await filterLocalOwnedDispatchRows(
+                      source,
+                      assistantRows
+                    );
+                    const latestLocalAssistant = localAssistants.at(-1);
+                    if (!latestLocalAssistant) continue;
+                    const scalars = index.inspection(latestLocalAssistant).scalars;
+                    if (scalars.finished !== true && typeof scalars.endedAt !== 'number') {
+                      selected.push(latestLocalAssistant);
+                    }
+                    break;
+                  }
+                } else {
+                  const [last] = await index.range(
+                    checkpoint,
+                    totalHistoryCount - 1,
+                    totalHistoryCount
+                  );
+                  const scalars = index.inspection(last!).scalars;
+                  if (
+                    scalars.role === 'assistant' &&
+                    scalars.finished !== true &&
+                    typeof scalars.endedAt !== 'number'
+                  )
+                    selected.push(last!);
+                }
+              }
+              return readIndexedEntries(source, selected);
+            }
+          );
+          if (!before.length) return false;
+          const result = planDomainHistoryAction(before as never, action);
+          matched = result.matched;
+          return commitTurnChanges(
+            before,
+            result.turns as SessionHistoryInput[],
+            `action:${operationDigest(action)}`,
+            [],
+            undefined,
+            result.changes
+          );
+        }
         const target = historyActionTarget(action);
-        const selected = target ? await history.readTurn(target) : undefined;
-        const before = target
-          ? selected?.state === 'ready'
-            ? [selected.turn as SessionHistoryInput]
-            : []
-          : await readAll();
-        const result = applyDomainHistoryAction(clone(before) as never, action);
+        if (target !== undefined) {
+          if (isEncryptedExecutionSession && LOCAL_OWNED_TARGET_ACTIONS.has(action.kind)) {
+            const visible = await lookupVisibleEntry(target);
+            if (!visible || !isAuthoritativeExecutionPrimary(visible.primary)) return false;
+          }
+          const selected = await readPrivateTurn(target);
+          const before = selected.state === 'ready' ? [selected.turn as SessionHistoryInput] : [];
+          const result = planDomainHistoryAction(before as never, action);
+          matched = result.matched;
+          return commitTurnChanges(
+            before,
+            result.turns as SessionHistoryInput[],
+            `action:${operationDigest(action)}`,
+            [],
+            undefined,
+            result.changes
+          );
+        }
+        const snapshot = await querySnapshot();
+        if (isEncryptedExecutionSession && LOCAL_OWNED_SWEEP_ACTIONS.has(action.kind)) {
+          const localRows = await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows);
+          const localIdSet = new Set(localRows.map((row) => row.entry.id));
+          const indexMap: number[] = [];
+          const filteredQuery: HistoryQueryRow[] = [];
+          for (let i = 0; i < snapshot.rows.length; i += 1) {
+            if (localIdSet.has(snapshot.rows[i]!.entry.id)) {
+              indexMap.push(i);
+              filteredQuery.push(snapshot.query[i]!);
+            }
+          }
+          const selectedFiltered = selectHistoryActionRows(filteredQuery, action);
+          const bodyRows = selectedFiltered.map(
+            (filteredIndex) => snapshot.rows[indexMap[filteredIndex]!]!
+          );
+          const bodies = new Map(
+            (await readIndexedEntries(roostHistory, bodyRows)).map((entry) => [
+              entry.id,
+              entry as SessionHistoryInput,
+            ])
+          );
+          const filteredBefore = filteredQuery.map(
+            (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
+          );
+          const result = planDomainHistoryAction(filteredBefore as never, action);
+          matched = result.matched;
+          const filteredNext = result.turns as SessionHistoryInput[];
+          if (
+            filteredNext.length === filteredBefore.length &&
+            filteredNext.every((entry, i) => entry.id === filteredBefore[i]?.id)
+          ) {
+            const changed = filteredNext.flatMap((entry, i) =>
+              equal(entry, filteredBefore[i]) ? [] : [entry]
+            );
+            for (const entry of changed)
+              if (!bodies.has(entry.id))
+                throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+            return commitTurnChanges(
+              changed.map((entry) => bodies.get(entry.id)!),
+              changed,
+              `action:${operationDigest(action)}`,
+              [],
+              undefined,
+              result.changes
+            );
+          }
+          const filteredNextById = new Map(filteredNext.map((entry) => [entry.id, entry]));
+          const next: SessionHistoryInput[] = [];
+          for (let i = 0; i < snapshot.rows.length; i += 1) {
+            const row = snapshot.query[i]!;
+            const id = row.id as string;
+            if (!localIdSet.has(id)) {
+              next.push(bodies.get(id) ?? (row as SessionHistoryInput));
+            } else {
+              const updated = filteredNextById.get(id);
+              if (updated) next.push(updated);
+            }
+          }
+          for (const entry of filteredNext) {
+            if (!localIdSet.has(entry.id)) next.push(entry);
+          }
+          return commitSparseHistory(snapshot, next, bodies, `action:${operationDigest(action)}`);
+        }
+        const selected = selectHistoryActionRows(snapshot.query, action);
+        const bodyRows = selected.map((index) => snapshot.rows[index]!);
+        const bodies = new Map(
+          (await readIndexedEntries(roostHistory, bodyRows)).map((entry) => [
+            entry.id,
+            entry as SessionHistoryInput,
+          ])
+        );
+        const before = snapshot.query.map(
+          (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
+        );
+        const result = planDomainHistoryAction(before as never, action);
         matched = result.matched;
-        const turns = result.turns as unknown as SessionHistoryInput[];
-        return target
-          ? commitTurnChanges(before, turns, `action:${operationDigest(action)}`)
-          : replaceActiveHistory(turns, `action:${operationDigest(action)}`);
+        const next = result.turns as SessionHistoryInput[];
+        if (next.length === before.length && next.every((entry, i) => entry.id === before[i]?.id)) {
+          const changed = next.flatMap((entry, i) => (equal(entry, before[i]) ? [] : [entry]));
+          for (const entry of changed)
+            if (!bodies.has(entry.id))
+              throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+          return commitTurnChanges(
+            changed.map((entry) => bodies.get(entry.id)!),
+            changed,
+            `action:${operationDigest(action)}`,
+            [],
+            undefined,
+            result.changes
+          );
+        }
+        return commitSparseHistory(snapshot, next, bodies, `action:${operationDigest(action)}`);
       });
       return { matched };
     },
@@ -1663,7 +4724,7 @@ const createNodeServicesForLease = async (
     async replaceTurn(turnId, turn) {
       if (turn.id !== turnId) throw new Error(`Cannot change Roost turn id ${turnId}`);
       await withWrites(`replace:${turnId}`, async () => {
-        const read = await history.readTurn(turnId);
+        const read = await readPrivateTurn(turnId);
         const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
         if (!before) throw new Error(`Roost turn ${turnId} not found`);
         await updateTurn(before, turn as SessionHistoryInput, `replace:${turnId}`);
@@ -1673,190 +4734,219 @@ const createNodeServicesForLease = async (
       const validated = parseHistoryWrite(PermissionOutcomeSchema, outcome);
       let matched = false;
       await withWrites(`permission:${requestId}`, async () => {
-        let targetId = options?.turnId;
-        if (!targetId) {
-          targetId = (await readAll()).find(
-            (entry) =>
-              entry.role === 'assistant' &&
-              entry.items?.some(
-                (item) =>
-                  item.type === 'tool_call' && item.permissionRequest?.requestId === requestId
-              )
-          )?.id;
-        }
-        const read = targetId ? await history.readTurn(targetId) : { state: 'missing' as const };
-        if (read.state !== 'ready' || read.turn.role !== 'assistant') return false;
-        const request = read.turn.items?.find(
-          (item) =>
-            record(item) &&
-            item.type === 'tool_call' &&
-            record(item.permissionRequest) &&
-            item.permissionRequest.requestId === requestId
+        const turn = await inspectAtCursor(operationCursor!, async (index, checkpoint, source) => {
+          let row: RoostDispatchRow | undefined;
+          if (options?.turnId) {
+            const candidate = await index.row(options.turnId, checkpoint);
+            if (candidate) {
+              row = isEncryptedExecutionSession
+                ? (await filterLocalOwnedDispatchRows(source, [candidate]))[0]
+                : candidate;
+            }
+          } else if (isEncryptedExecutionSession) {
+            const owners = await index.owners(checkpoint, 'permission', requestId);
+            const localOwners = await filterLocalOwnedDispatchRows(source, owners);
+            row =
+              localOwners.find(
+                (candidate) => index.inspection(candidate).scalars.role === 'assistant'
+              ) ?? localOwners[0];
+          } else {
+            row = (await index.owners(checkpoint, 'permission', requestId, 0, 1))[0];
+          }
+          return (await readIndexedEntries(source, row ? [row] : []))[0];
+        });
+        if (!turn || turn.role !== 'assistant') return false;
+        const request = turn.items?.find(
+          (item) => item.type === 'tool_call' && item.permissionRequest?.requestId === requestId
         );
         if (
-          !record(request) ||
-          !record(request.permissionRequest) ||
+          !request ||
+          request.type !== 'tool_call' ||
+          !request.permissionRequest ||
           request.permissionRequest.outcome !== undefined
         )
           return false;
-        await roostHistory.commitHistoryBatch(
-          `permission:${operationDigest([requestId, validated])}`,
-          [
-            {
-              type: 'permission',
-              requestId,
-              assistantBusinessId: read.turn.id,
-              outcome: encodeRoostContent(validated),
-              parents: [],
-            },
-          ],
-          { recovery: 'local' }
-        );
+        await roostHistory.respondPermission({
+          requestId,
+          assistantBusinessId: turn.id,
+          outcome: encodeRoostContent(validated),
+          parents: [],
+        });
         permissionCache.delete(requestId);
-        await refreshTurnProjections([read.turn.id]);
-        recordChange({ kind: 'changed', businessIds: [read.turn.id] });
+        await refreshTurnProjections([turn.id]);
+        recordChange({ kind: 'changed', businessIds: [turn.id] });
         matched = true;
         return true;
       });
       return matched;
     },
     async replaceEditableTail(input): Promise<SessionEditableTailResult> {
-      const operationId = `fork:${input.expectedUserTurnId}:${operationDigest(input.replacement)}`;
-      let result: SessionEditableTailResult | undefined;
-      let writeAttempted = false;
+      const operationId = `supersede:${operationDigest([input.expectedUserTurnId, input.replacement])}`;
+      let result: SessionEditableTailResult | undefined,
+        writeAttempted = false;
       try {
         await withWrites(operationId, async () => {
-          const window =
-            goalProjection === undefined
-              ? { selected: await readAll(), start: 0 }
-              : await readEditableWindow();
-          const before = window.selected;
-          const plan = planEditableTailReplacement(before as never, {
-            ...input,
-            fallbackGoal: goalProjection?.goal ?? input.fallbackGoal,
-          });
-          const localStart = plan.turns.length - 1;
-          const start = window.start + localStart;
-          const removed = before.slice(localStart);
+          const snapshot = await querySnapshot();
+          const localGoalIds = isEncryptedExecutionSession
+            ? new Set(
+                (await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows)).map(
+                  (row) => row.entry.id
+                )
+              )
+            : undefined;
+          const stripForeignGoals = <T extends { readonly id?: unknown; readonly items?: unknown }>(
+            row: T
+          ): T => {
+            if (!localGoalIds || (typeof row.id === 'string' && localGoalIds.has(row.id))) {
+              return row;
+            }
+            if (!Array.isArray(row.items)) return row;
+            return {
+              ...row,
+              items: row.items.filter(
+                (item) =>
+                  !(
+                    item &&
+                    typeof item === 'object' &&
+                    (item as { type?: unknown }).type === 'goal'
+                  )
+              ),
+            };
+          };
+          const boundary = planEditableTailReplacement(
+            snapshot.query.map(stripForeignGoals) as never,
+            input
+          );
+          const selected = snapshot.rows.slice(boundary.turns.length - 1);
+          const bodies = new Map(
+            (await readIndexedEntries(roostHistory, selected)).map((entry) => [
+              entry.id,
+              entry as SessionHistoryInput,
+            ])
+          );
+          const before = snapshot.query.map(
+            (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
+          );
+          const plan = planEditableTailReplacement(before.map(stripForeignGoals) as never, input);
+          const next = plan.turns as SessionHistoryInput[];
+          if (new Set(next.map((entry) => entry.id)).size !== next.length)
+            throw new HistoryWriteError([{ path: ['history'], code: 'duplicate_id' }]);
+          const start = next.length - 1;
+          const removedRows = snapshot.rows.slice(start);
           const replacement = prepareTurn(undefined, input.replacement as SessionHistoryInput);
-          const previousHead = currentBranch().state.head;
-          const primary = await roostHistory.lookup({
-            kind: 'message',
-            businessId: input.expectedUserTurnId,
-            segmentId: 'primary',
-          });
-          const header =
-            primary?.kind === 'found'
-              ? await historyHost.readTurnHeader(primary.turn.turnId)
-              : undefined;
-          const parents = header?.kind === 'found' ? header.turn.parents : undefined;
-          const reusePrefix =
-            replacement.id !== input.expectedUserTurnId &&
-            parents !== undefined &&
-            parents.length === (start === 0 ? 0 : 1);
-          const expectedCursor = operationCursor;
-          if (expectedCursor === undefined) throw new Error('Roost write cursor is unavailable');
-          writeAttempted = true;
-          if (reusePrefix) {
-            const branch = currentBranch();
-            const accepted = await historyGeneration.fork(
-              {
-                viewId,
-                expectedRevision: branch.state.revision,
-                expectedHead: branch.state.head,
-                operationId,
-                baseTurn: parents[0]?.id ?? null,
-                supersedes: removed.map((entry) => ({
-                  kind: 'message',
-                  businessId: entry.id,
-                  segmentId: 'primary',
-                })),
-                input: {
-                  kind: 'message',
-                  businessId: replacement.id,
-                  segmentId: 'primary',
-                  parents,
-                  content: encodeRoostContent(replacement),
-                },
-              },
-              expectedCursor
-            );
-            roostHistory = historyGeneration.history;
-            historyHost = historyGeneration.host;
-            if (replacement.finished === true) await finishIfNeeded(accepted.turnId);
-            await reloadBranch({ publish: true });
-            if (goalProjection && goalProjection.position >= start) goalProjection = undefined;
-            rememberGoal(replacement, start);
-          } else {
-            const full = window.start === 0 ? before : await readAll();
-            await replaceActiveHistory([...full.slice(0, start), replacement], operationId);
+
+          // Pass 1: validate every target before mutating or sealing any turn.
+          const resolvedTargets: {
+            turnId: Uint8Array;
+            sealed: boolean;
+            nextSeq: bigint;
+          }[] = [];
+          for (const row of removedRows) {
+            const allVisible = await lookupAllVisibleEntries(row.entry.id);
+            if (!allVisible.length)
+              throw Object.assign(new Error('Editable tail target is missing'), {
+                code: 'stale_boundary',
+              });
+            for (const visible of allVisible) {
+              if (
+                isEncryptedExecutionSession &&
+                !visible.primary.sealed &&
+                !isOwnedByLocal(visible.primary) &&
+                !isValidPrimary(visible.primary)
+              ) {
+                continue;
+              }
+              if (!visible.primary.sealed && !isOwnedByLocal(visible.primary)) {
+                throw Object.assign(new Error('Cannot supersede unsealed foreign turn'), {
+                  code: 'stale_boundary',
+                });
+              }
+              resolvedTargets.push({
+                turnId: visible.primary.turnId.slice(),
+                sealed: visible.primary.sealed,
+                nextSeq: visible.primary.nextSeq,
+              });
+            }
           }
-          let rolledBack = false;
+
+          let parents: ParentRef[] = [];
+          if (start > 0) {
+            const prevRow = snapshot.rows[start - 1];
+            const prevVisible = prevRow ? await lookupVisibleEntry(prevRow.entry.id) : undefined;
+            if (prevVisible?.primary.sealedHash) {
+              parents = [
+                {
+                  id: prevVisible.primary.turnId.slice(),
+                  hash: prevVisible.primary.sealedHash.slice(),
+                },
+              ];
+            }
+          }
+          const supersedes = resolvedTargets.map((target) => target.turnId);
+          const supersedeOpId = `${operationId}:${operationDigest(supersedes.map(bytesHex).sort())}`;
+          const segmentId = await choosePrimarySegmentId(
+            replacement.id,
+            supersedeOpId,
+            replacement
+          );
+          writeAttempted = true;
+          for (const target of resolvedTargets) {
+            if (!target.sealed) {
+              await roostHistory.finish(target.turnId, target.nextSeq);
+            }
+          }
+          await roostHistory.supersedeAndAppend({
+            operationId: supersedeOpId,
+            supersedes,
+            replacements: [
+              {
+                businessId: replacement.id,
+                segmentId,
+                parents,
+                content: encodeRoostContent(replacement),
+                seal: true,
+              },
+            ],
+          });
+          await reloadBranch({ publish: true });
+          goalProjection = undefined;
+          goalCoveredStart = totalHistoryCount;
+          const supersededIds = removedRows
+            .map((row) => row.entry.id)
+            .filter((id) => id !== replacement.id);
+          recordChange({
+            kind: 'structure',
+            from: start,
+            to: Math.max(snapshot.rows.length, totalHistoryCount),
+            ids: [replacement.id],
+            ...(supersededIds.length ? { removedIds: supersededIds } : {}),
+          });
+          pendingModelSummary = true;
           result = {
             status: 'accepted',
             ...(plan.previousUserTurnId ? { previousUserTurnId: plan.previousUserTurnId } : {}),
             rollback: async () => {
-              if (rolledBack) return;
-              await withWrites(`${operationId}:rollback`, async () => {
-                const current = await readAll();
-                const index = current.findIndex((entry) => entry.id === replacement.id);
-                if (
-                  index !== start ||
-                  !matchesRollbackReceipt(removed, [replacement], current.slice(index, index + 1))
-                )
-                  throw new HistoryWriteError([{ path: ['history'], code: 'rollback_conflict' }]);
-                if (reusePrefix && current.length === index + 1) {
-                  const branch = currentBranch();
-                  const rollbackCursor = operationCursor;
-                  if (rollbackCursor === undefined)
-                    throw new Error('Roost write cursor is unavailable');
-                  await historyGeneration.restore(
-                    {
-                      viewId,
-                      expectedRevision: branch.state.revision,
-                      expectedHead: branch.state.head,
-                      restoreHead: previousHead,
-                      operationId: `${operationId}:rollback`,
-                    },
-                    rollbackCursor
-                  );
-                  await reloadBranch({ publish: true });
-                  goalProjection = projectLatestGoal([...current.slice(0, index), ...removed]);
-                } else {
-                  await replaceActiveHistory(
-                    [...current.slice(0, index), ...removed, ...current.slice(index + 1)],
-                    `${operationId}:rollback`,
-                    [],
-                    { storedCopy: true }
-                  );
-                }
-                rolledBack = true;
-                return true;
-              });
+              throw new HistoryWriteError([{ path: ['history'], code: 'rollback_unsupported' }]);
             },
           };
           return true;
         });
-        return (
-          result ?? {
-            status: 'indeterminate',
-            cause: new Error('Roost tail replacement returned no result'),
-          }
-        );
-      } catch (error) {
-        if (writeAttempted) return { status: 'indeterminate', cause: error };
-        if (error instanceof HistoryWriteError)
-          return { status: 'rejected', reason: { code: 'invalid_input', issues: error.issues } };
+      } catch (cause) {
         if (
-          error instanceof Error &&
-          'code' in error &&
-          (error.code === 'active_goal' ||
-            error.code === 'stale_boundary' ||
-            error.code === 'invalid_input')
+          !writeAttempted &&
+          cause instanceof Error &&
+          'code' in cause &&
+          ['active_goal', 'stale_boundary', 'invalid_input'].includes(String(cause.code))
         )
-          return { status: 'rejected', reason: { code: error.code } };
-        return { status: 'indeterminate', cause: error };
+          return {
+            status: 'rejected',
+            reason: { code: cause.code as 'active_goal' | 'stale_boundary' | 'invalid_input' },
+          };
+        if (!writeAttempted && cause instanceof HistoryWriteError)
+          return { status: 'rejected', reason: { code: 'invalid_input', issues: cause.issues } };
+        return { status: 'indeterminate', cause };
       }
+      return result ?? { status: 'rejected', reason: { code: 'stale_boundary' } };
     },
     async applyHistoryImport(input) {
       let appended = 0;
@@ -1887,6 +4977,48 @@ const createNodeServicesForLease = async (
             prepared,
             input.replay.hashVersion
           );
+          const isPureAppend =
+            prepared.length >= current.length &&
+            current.every((entry, index) => equal(entry, prepared[index]));
+          if (isPureAppend) {
+            const delta = prepared.slice(current.length);
+            if (delta.length > 0) {
+              writeAttempted = true;
+              for (const [offset, entry] of delta.entries()) {
+                const segmentId = await choosePrimarySegmentId(
+                  entry.id,
+                  `history-import:${input.replay.replayDigest}:${offset}`,
+                  entry
+                );
+                const parents = await resolveParentsForNewTurn(entry);
+                const seal = entry.role !== 'assistant' || entry.finished === true;
+                await roostHistory.accept(
+                  {
+                    kind: 'message',
+                    businessId: entry.id,
+                    segmentId,
+                    parents,
+                    content: encodeRoostContent(entry),
+                  },
+                  { seal }
+                );
+              }
+            }
+            appended = plan.appended;
+            await reloadBranch({ publish: true });
+            await sessionDoc.setExternalHistoryCursor(nextCursor);
+            recordChange({
+              kind: 'structure',
+              from: Math.min(current.length, totalHistoryCount),
+              to: Math.max(current.length, totalHistoryCount),
+            });
+            return true;
+          }
+          if (await historyGeneration.isSyncedToCloud()) {
+            throw new HistoryWriteError([
+              { path: ['history'], code: 'synced_generation_rotation_unsupported' },
+            ]);
+          }
           writeAttempted = true;
           await historyGeneration.replace(
             prepared,
@@ -1940,7 +5072,7 @@ const createNodeServicesForLease = async (
   const agentWrites: SessionAgentWrites = {
     async setTurnField(turnId, key, change) {
       await withWrites(`field:${turnId}:${String(key)}`, async () => {
-        const read = await history.readTurn(turnId);
+        const read = await readPrivateTurn(turnId);
         const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
         if (!before) throw new Error(`Roost turn ${turnId} not found`);
         const next = { ...before } as Record<string, unknown>;
@@ -1951,7 +5083,7 @@ const createNodeServicesForLease = async (
     },
     markTurnSeen(turnId) {
       const promise = withWrites(`seen:${turnId}`, async () => {
-        const read = await history.readTurn(turnId);
+        const read = await readPrivateTurn(turnId);
         const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
         if (!before || markTurnSeenBlocked(before as never)) return;
         const next = { ...before } as Record<string, unknown>;
@@ -1970,13 +5102,30 @@ const createNodeServicesForLease = async (
     },
     async openAssistantTurn(input) {
       await withWrites(`open:${input.turnId}`, async () => {
-        const read = await history.readTurn(input.turnId);
-        const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+        const encrypted = Boolean(sessionDoc.encryptedRepositoryDirectory);
+        let before: SessionHistoryInput | undefined;
+        let ignoreForeignDuplicate = false;
+        if (encrypted) {
+          const visible = await lookupAllVisibleEntries(input.turnId);
+          const localAssistant = visible
+            .filter((entry) => isAssistantPrimary(entry.primary) && isOwnedByLocal(entry.primary))
+            .at(-1);
+          if (localAssistant) {
+            const [projected] = await projectVisibleEntries(roostHistory, [localAssistant], false);
+            before = projected as SessionHistoryInput | undefined;
+          } else {
+            ignoreForeignDuplicate = visible.length > 0;
+          }
+        } else {
+          const read = await readPrivateTurn(input.turnId);
+          before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+        }
         if (!before) {
           await updateTurn(
             undefined,
             createAssistantTurn(input) as SessionHistoryInput,
-            `open:${input.turnId}`
+            `open:${input.turnId}`,
+            { ignoreForeignDuplicate }
           );
           return;
         }
@@ -2007,193 +5156,363 @@ const createNodeServicesForLease = async (
         digest: operationDigest([event, input.targetAssistantEntryId, input.model]),
       }));
       const operationId = `agent:${operationDigest(identified.map((event) => event.id))}`;
-      await withWrites(operationId, async () => {
-        // Each small chunk owns its output and per-item receipts in one native
-        // transaction. A retry can safely overlap an earlier committed chunk.
-        let anyChanged = false;
-        for (let offset = 0; offset < identified.length; offset += 30) {
-          const pending: typeof identified = [];
-          const receipts: HistoryBatchCommand[] = [];
-          let recovered = false;
-          for (const event of identified.slice(offset, offset + 30)) {
-            const identity = {
-              kind: 'publication' as const,
-              businessId: viewId,
-              segmentId: `agent:${operationDigest(event.id)}`,
-            };
-            const prior = await historyGeneration.lookupOperation(identity);
-            if (prior !== undefined) {
-              if (!record(prior) || prior.digest !== event.digest)
-                throw new Error('Agent operation identity conflict');
-              recovered = true;
-              continue;
+      const idempotent = {
+        optimistic: Boolean(
+          historyGeneration.generationStreams.length <= 1 &&
+          input.targetAssistantEntryId &&
+          (positionById.has(input.targetAssistantEntryId) ||
+            pageEntries.has(input.targetAssistantEntryId))
+        ),
+      };
+      await withWrites(
+        operationId,
+        async () => {
+          let anyChanged = false;
+          for (let offset = 0; offset < identified.length; offset += 30) {
+            const pending: typeof identified = [];
+            const receipts: AgentReceiptSpec[] = [];
+            let recovered = false;
+            for (const event of identified.slice(offset, offset + 30)) {
+              const identity: AgentReceiptIdentity = {
+                kind: 'publication',
+                businessId: viewId,
+                segmentId: `agent:${operationDigest(event.id)}`,
+              };
+              const prior = idempotent.optimistic
+                ? undefined
+                : await historyGeneration.lookupOperation(identity);
+              if (prior !== undefined) {
+                if (!record(prior) || prior.digest !== event.digest)
+                  throw new Error('Agent operation identity conflict');
+                recovered = true;
+                continue;
+              }
+              pending.push(event);
+              receipts.push({ identity, digest: event.digest });
             }
-            pending.push(event);
-            receipts.push({
-              type: 'accept',
-              identity,
-              parents: [],
-              content: encodeRoostContent({ digest: event.digest }),
-            });
-          }
-          if (recovered) {
-            await reloadBranch({ publish: true });
-            anyChanged = true;
-          }
-          if (!pending.length) continue;
-          const selected = input.targetAssistantEntryId
-            ? await history.readTurn(input.targetAssistantEntryId)
-            : undefined;
-          const before = input.targetAssistantEntryId
-            ? selected?.state === 'ready' && selected.turn.role === 'assistant'
-              ? [selected.turn as SessionHistoryInput]
-              : []
-            : await readAll();
-          let next = clone(before);
-          // Preserve transport order instead of deduplicating identical payloads.
-          for (const event of pending) {
-            if (event.kind === 'notification') {
-              next = applyNotificationOnHistory(next, [event.value], input.model, {
-                ...(input.createId ? { createId: input.createId } : {}),
-                ...(input.now ? { now: input.now } : {}),
-                ...(input.targetAssistantEntryId
-                  ? { targetAssistantEntryId: input.targetAssistantEntryId }
-                  : {}),
-              });
+            if (recovered) {
+              await reloadBranch({ publish: true });
+              anyChanged = true;
+            }
+            if (!pending.length) continue;
+            const position = input.targetAssistantEntryId
+              ? positionById.get(input.targetAssistantEntryId)
+              : undefined;
+            const cached =
+              position !== undefined
+                ? entries[position]
+                : input.targetAssistantEntryId
+                  ? pageEntries.get(input.targetAssistantEntryId)?.turn
+                  : undefined;
+            const selected = cached
+              ? { state: 'ready' as const, turn: cached }
+              : input.targetAssistantEntryId
+                ? await readPrivateTurn(input.targetAssistantEntryId)
+                : undefined;
+            let snapshot: QuerySnapshot | undefined;
+            let localBatchIdSet: Set<string> | undefined;
+            const bodies = new Map<string, SessionHistoryInput>();
+            let before: SessionHistoryInput[];
+            if (input.targetAssistantEntryId) {
+              before =
+                selected?.state === 'ready' && selected.turn.role === 'assistant'
+                  ? [selected.turn as SessionHistoryInput]
+                  : [];
+              for (const entry of before) bodies.set(entry.id, entry);
             } else {
-              next = applyMessageContentsBatch(next, [event.value], {
-                ...(input.createId ? { createId: input.createId } : {}),
-                ...(input.now ? { now: input.now } : {}),
-                ...(input.targetAssistantEntryId
-                  ? { targetAssistantEntryId: input.targetAssistantEntryId }
-                  : {}),
-                ...(input.model ? { model: input.model } : {}),
-              });
+              snapshot = await querySnapshot();
+              const pendingNotifications = pending.flatMap((event) =>
+                event.kind === 'notification' ? [event.value] : []
+              );
+              const dependencies = pendingNotifications.flatMap(
+                (notification) => targetLocalHistoryTargets([notification]) ?? []
+              );
+              const tools = new Set(dependencies.flatMap((target) => target.toolCallIds)),
+                tasks = new Set(dependencies.flatMap((target) => target.taskIds));
+              for (const event of pending) {
+                if (event.kind === 'notification') {
+                  const update = event.value.update;
+                  if (
+                    update.sessionUpdate === 'tool_call' ||
+                    update.sessionUpdate === 'tool_call_update'
+                  )
+                    tools.add(update.toolCallId);
+                } else {
+                  if (event.value.type === 'tool_call') tools.add(event.value.toolCallId);
+                  if (event.value.type === 'subagent_task') tasks.add(event.value.taskId);
+                }
+              }
+              if (isEncryptedExecutionSession) {
+                const localRows = await filterLocalOwnedDispatchRows(roostHistory, snapshot.rows);
+                localBatchIdSet = new Set(localRows.map((row) => row.entry.id));
+                const indexMap: number[] = [];
+                const filteredQuery: HistoryQueryRow[] = [];
+                for (let i = 0; i < snapshot.rows.length; i += 1) {
+                  if (localBatchIdSet.has(snapshot.rows[i]!.entry.id)) {
+                    indexMap.push(i);
+                    filteredQuery.push(snapshot.query[i]!);
+                  }
+                }
+                const positions = selectAgentHistoryRows(filteredQuery, {
+                  toolCallIds: tools,
+                  taskIds: tasks,
+                  runs: dependencies.flatMap((target) => target.runs),
+                });
+                const selectedBodies = await readIndexedEntries(
+                  roostHistory,
+                  positions.map((index) => snapshot!.rows[indexMap[index]!]!)
+                );
+                for (const entry of selectedBodies)
+                  bodies.set(entry.id, entry as SessionHistoryInput);
+                before = filteredQuery.map(
+                  (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
+                );
+              } else {
+                const positions = selectAgentHistoryRows(snapshot.query, {
+                  toolCallIds: tools,
+                  taskIds: tasks,
+                  runs: dependencies.flatMap((target) => target.runs),
+                });
+                const selectedBodies = await readIndexedEntries(
+                  roostHistory,
+                  positions.map((index) => snapshot!.rows[index]!)
+                );
+                for (const entry of selectedBodies)
+                  bodies.set(entry.id, entry as SessionHistoryInput);
+                before = snapshot.query.map(
+                  (row) => bodies.get(row.id as string) ?? (row as SessionHistoryInput)
+                );
+              }
             }
+            const planned = planAgentHistoryMutation(before, pending, input.model, {
+              ...(input.createId ? { createId: input.createId } : {}),
+              ...(input.now ? { now: input.now } : {}),
+              ...(input.targetAssistantEntryId
+                ? { targetAssistantEntryId: input.targetAssistantEntryId }
+                : {}),
+              stampToolTimings: true,
+            });
+            const next = planned.history;
+            if (
+              next.length === before.length &&
+              next.every((entry, index) => entry.id === before[index]?.id)
+            ) {
+              const changed = next.filter((entry, index) => !equal(entry, before[index]));
+              for (const entry of changed)
+                if (!bodies.has(entry.id))
+                  throw new HistoryWriteError([{ path: ['history'], code: 'unselected_change' }]);
+              await commitTurnChanges(
+                changed.map((entry) => bodies.get(entry.id)!),
+                changed,
+                operationId,
+                receipts,
+                planned.textAppends,
+                planned.changes
+              );
+            } else {
+              const current = snapshot ?? (await querySnapshot());
+              const replacements = new Map(next.map((entry) => [entry.id, entry]));
+              let combined: SessionHistoryInput[];
+              if (input.targetAssistantEntryId) {
+                combined = current.query.map(
+                  (row) => replacements.get(row.id as string) ?? (row as SessionHistoryInput)
+                );
+                for (const entry of next)
+                  if (!current.rows.some((row) => row.entry.id === entry.id)) combined.push(entry);
+              } else if (localBatchIdSet) {
+                combined = [];
+                for (let i = 0; i < current.rows.length; i += 1) {
+                  const row = current.query[i]!;
+                  const id = row.id as string;
+                  if (!localBatchIdSet.has(id)) {
+                    combined.push(bodies.get(id) ?? (row as SessionHistoryInput));
+                  } else {
+                    const updated = replacements.get(id);
+                    if (updated) combined.push(updated);
+                  }
+                }
+                for (const entry of next) {
+                  if (!localBatchIdSet.has(entry.id)) combined.push(entry);
+                }
+              } else {
+                combined = [...next];
+              }
+              await commitSparseHistory(current, combined, bodies, operationId, receipts);
+            }
+            anyChanged = true;
+            operationCursor =
+              historyGeneration.settledWriteCursor() ?? (await roostHistory.observedEventCursor());
           }
-          if (
-            next.length === before.length &&
-            next.every((entry, index) => entry.id === before[index]?.id)
-          ) {
-            await commitTurnChanges(before, next, operationId, receipts);
-          } else {
-            const all = await readAll();
-            const changed = new Map(next.map((entry) => [entry.id, entry]));
-            const combined = all.map((entry) => changed.get(entry.id) ?? entry);
-            for (const entry of next)
-              if (!all.some((old) => old.id === entry.id)) combined.push(entry);
-            await replaceActiveHistory(combined, operationId, receipts);
-          }
-          anyChanged = true;
-          operationCursor = await roostHistory.observedEventCursor();
-        }
-        return anyChanged;
-      });
+          return anyChanged;
+        },
+        idempotent
+      );
     },
   };
 
-  const inputIdentity = (entry: SessionTurn) => {
+  const validateUserInput = (entry: SessionTurn): SessionHistoryInput => {
     const prepared = prepareTurn(undefined, entry as SessionHistoryInput);
     if (prepared.role !== 'user' || !prepared.userId?.trim()) {
       throw new HistoryWriteError([{ path: ['role'], code: 'invalid_user_input' }]);
     }
-    return {
-      viewId,
-      operationId: `input:${prepared.id}`,
-      input: {
-        kind: 'message' as const,
-        businessId: prepared.id,
-        segmentId: 'primary',
-        content: encodeRoostContent(prepared),
-      },
-    };
+    return prepared;
   };
-  const inputIsActive = async (turnId: string): Promise<boolean> => {
-    const read = await history.readTurn(turnId);
-    if (read.state === 'ready') return true;
+  const verifyAcceptedInputActive = async (prepared: SessionTurn): Promise<boolean> => {
+    const read = await history.readTurn(prepared.id);
     if (read.state === 'missing') return false;
-    throw new Error('Accepted Roost input history is not readable');
+    if (read.state !== 'ready') throw new Error('Accepted Roost input history is not readable');
+    return equal(stripMutableUserTurnFields(read.turn), stripMutableUserTurnFields(prepared));
   };
   const acceptInput = async (
     entry: SessionTurn,
-    dispatch = false
+    dispatch = false,
+    assertCurrent?: () => void
   ): Promise<SessionInputAcceptanceResult> => {
-    const identity = inputIdentity(entry);
-    await withWrites(identity.operationId, async () => {
-      // Receipt identity is checked before authoring trusted human provenance.
-      const prior = await historyGeneration.lookupInputAcceptance(identity);
-      let created = false;
-      if (dispatch && prior) {
-        const current = await history.readTurn(entry.id);
-        if (
-          current.state === 'missing' ||
-          (current.state === 'ready' && !isSessionHistoryStatusAwaitingStart(current.turn.status))
-        )
-          return false;
-        if (current.state !== 'ready')
-          throw new Error('Accepted Roost input history is not readable');
-      }
-      if (dispatch) {
-        const userId = entry.userId?.trim();
-        if (!userId)
-          throw new HistoryWriteError([{ path: ['userId'], code: 'invalid_user_input' }]);
-        const existing = (await sessionDoc.getDocState())?.humanInputReceipts?.[entry.id];
-        if (existing && existing.userId !== userId)
-          throw new HistoryWriteError([{ path: ['userId'], code: 'input_identity_conflict' }]);
-        sessionDoc.recordHumanInputReceipt(entry.id, userId);
-      }
-      if (!prior) {
-        const branch = await ensureHeadSealed();
-        const accepted = await roostHistory.acceptInputToView({
-          ...identity,
-          expectedRevision: branch.state.revision,
-          expectedHead: branch.state.head,
-          input: { ...identity.input, parents: await parentForHead(branch) },
-        });
-        created = accepted.created;
-        await refreshProjectedMessage(accepted.turnId, accepted);
-        if (entry.finished === true) await finishIfNeeded(accepted.turnId);
-      }
-      if (dispatch) {
-        const current = await history.readTurn(entry.id);
-        if (current.state !== 'ready' && current.state !== 'missing')
-          throw new Error('Accepted Roost input history is not readable');
-        if (current.state === 'ready' && isSessionHistoryStatusAwaitingStart(current.turn.status)) {
-          const latest = await readLatestTurn(history, 'user');
-          const meta = await sessionDoc.getMetaState();
+    const prepared = validateUserInput(entry);
+    const operationId = `input:${prepared.id}`;
+    const matchesPrepared = (content: unknown) => equal(content, prepared);
+    await withWrites(
+      operationId,
+      async () => {
+        const priorMatch = await historyGeneration.findAcceptedInput(prepared.id, matchesPrepared);
+        if (priorMatch === 'conflict') {
+          throw new StoreError('conflict', 'Accepted user input identity conflict');
+        }
+        const prior = priorMatch !== undefined;
+        let created = false;
+        if (dispatch && prior) {
+          const current = await readPrivateTurn(prepared.id);
           if (
-            meta &&
-            !meta.isArchived &&
-            meta.lastMissingHistoryUserMsgId !== entry.id &&
-            meta.lastHandledUserMsgId !== entry.id
+            current.state === 'missing' ||
+            (current.state === 'ready' &&
+              (!isSessionHistoryStatusAwaitingStart(current.turn.status) ||
+                !equal(
+                  stripMutableUserTurnFields(current.turn),
+                  stripMutableUserTurnFields(prepared)
+                )))
+          )
+            return false;
+          if (current.state !== 'ready')
+            throw new Error('Accepted Roost input history is not readable');
+        }
+        if (dispatch) {
+          const userId = prepared.userId?.trim();
+          if (!userId)
+            throw new HistoryWriteError([{ path: ['userId'], code: 'invalid_user_input' }]);
+          const existing = (await sessionDoc.getDocState())?.humanInputReceipts?.[prepared.id];
+          if (existing && existing.userId !== userId)
+            throw new HistoryWriteError([{ path: ['userId'], code: 'input_identity_conflict' }]);
+          assertCurrent?.();
+          sessionDoc.recordHumanInputReceipt(prepared.id, userId);
+        }
+        if (!prior) {
+          const parents = await resolveParentsForNewTurn(prepared);
+          assertCurrent?.();
+          let accepted: { created: boolean; turnId: Uint8Array } | undefined;
+          try {
+            accepted = await roostHistory.accept(
+              {
+                kind: 'message',
+                businessId: prepared.id,
+                segmentId: 'primary',
+                parents,
+                content: encodeRoostContent(prepared),
+              },
+              { seal: true }
+            );
+          } catch (error) {
+            if (error instanceof StoreError && error.code === 'conflict') {
+              const racedMatch = await historyGeneration.findAcceptedInput(
+                prepared.id,
+                matchesPrepared
+              );
+              if (racedMatch && racedMatch !== 'conflict') {
+                accepted = undefined;
+              } else {
+                throw error;
+              }
+            } else {
+              throw error;
+            }
+          }
+          created = accepted?.created === true;
+          const priorCount = totalHistoryCount;
+          await reloadBranch({ publish: false, preserveDispatchMembership: true });
+          if (created && accepted) {
+            rememberDispatch({
+              after: dispatchEntry(prepared),
+              inspection: inspectHistoryEntry(prepared as SessionEntry),
+              position: totalHistoryCount - 1,
+              segments: [{ turnId: bytesHex(accepted.turnId), segmentId: 'primary' }],
+            });
+            recordChange({
+              kind: 'structure',
+              from: Math.min(priorCount, totalHistoryCount),
+              to: Math.max(priorCount, totalHistoryCount),
+            });
+            pendingModelSummary = true;
+          }
+          rememberGoal(prepared, totalHistoryCount - 1);
+        }
+        if (dispatch) {
+          const current = await readPrivateTurn(prepared.id);
+          if (current.state !== 'ready' && current.state !== 'missing')
+            throw new Error('Accepted Roost input history is not readable');
+          if (
+            current.state === 'ready' &&
+            isSessionHistoryStatusAwaitingStart(current.turn.status)
           ) {
-            // The existing writer queue orders this check and activation with
-            // every competing accept. A recovered older input cannot move it back.
-            if (latest?.id === entry.id && meta.latestUserMsgId !== entry.id)
-              await sessionDoc.publishUserTurnActivation(entry.id);
+            let latestUserId: string | undefined;
+            for (let i = entries.length - 1; i >= 0; i -= 1) {
+              if (entries[i]?.role === 'user') {
+                latestUserId = entries[i]!.id;
+                break;
+              }
+            }
+            const meta = await sessionDoc.getMetaState();
+            if (
+              meta &&
+              !meta.isArchived &&
+              !isMissingHistoryUserTurn(meta, prepared.id) &&
+              meta.lastHandledUserMsgId !== prepared.id
+            ) {
+              if (latestUserId === prepared.id && meta.latestUserMsgId !== prepared.id) {
+                assertCurrent?.();
+                await sessionDoc.publishUserTurnActivation(prepared.id);
+              }
+            }
           }
         }
-      }
-      return created;
-    });
-    return { status: 'accepted', turnId: entry.id, active: await inputIsActive(entry.id) };
+        return created;
+      },
+      { optimistic: false }
+    );
+    await writeSerial;
+    await historyGeneration.resolve();
+    const active = await verifyAcceptedInputActive(prepared);
+    return { status: 'accepted', turnId: prepared.id, active };
   };
   const inputAcceptance: import('@lody/shared/session-data').SessionInputAcceptance = {
     async lookup(entry) {
-      const identity = inputIdentity(entry);
+      const prepared = validateUserInput(entry);
       await writeSerial;
       await historyGeneration.resolve();
-      const prior = await historyGeneration.lookupInputAcceptance(identity);
-      return prior
+      const match = await historyGeneration.findAcceptedInput(prepared.id, (content) =>
+        equal(content, prepared)
+      );
+      if (match === 'conflict') {
+        throw new StoreError('conflict', 'Accepted user input identity conflict');
+      }
+      return match
         ? {
             status: 'accepted',
-            turnId: entry.id,
-            active: await inputIsActive(entry.id),
+            turnId: prepared.id,
+            active: await verifyAcceptedInputActive(prepared),
           }
         : { status: 'unobserved' };
     },
-    accept: (entry) => acceptInput(entry),
-    acceptAndDispatch: (entry) => acceptInput(entry, true),
+    accept: (entry, assertCurrent) => acceptInput(entry, false, assertCurrent),
+    acceptAndDispatch: (entry, assertCurrent) => acceptInput(entry, true, assertCurrent),
   };
 
   const sessionData: RoostSessionData = createRoostSessionData({
@@ -2209,57 +5528,406 @@ const createNodeServicesForLease = async (
     await writeSerial;
     await Promise.all([...pendingSeen.values()]);
     if (needsRefresh || pendingChange || pendingModelSummary) {
-      // Recover the projection of an already committed mutation, never replay
-      // the failed action. RPC reads must bind it to a durable control revision.
       await withWrites(`projection-recovery:${randomBytes(8).toString('hex')}`, async () => false);
     }
   };
 
+  try {
+    commitSubscriptionArmed = true;
+    refreshCommitSubscription();
+    const cursorAfterSubscribe = await roostHistory.observedEventCursor();
+    if (knownCursor !== cursorAfterSubscribe) {
+      if (!pendingCommitHint) {
+        pendingCommitHint = {
+          stream: historyGeneration.observationStream,
+          cursor: cursorAfterSubscribe,
+          indexChange: true,
+        };
+      } else {
+        pendingCommitHint.indexChange = true;
+        pendingCommitHint.cursor =
+          pendingCommitHint.cursor === null
+            ? null
+            : pendingCommitHint.cursor < cursorAfterSubscribe
+              ? cursorAfterSubscribe
+              : pendingCommitHint.cursor;
+      }
+      queueCommitRefresh();
+    }
+  } catch (error) {
+    closing = true;
+    historyCatchup.release(catchupOwner);
+    unsubscribeCommits();
+    await writeSerial.catch(() => undefined);
+    disposed = true;
+    throw error;
+  }
+  const readHistoryCatchup = async (query: RoostCatchupQuery, signal?: AbortSignal) => {
+    const assertAvailable = (readSignal?: AbortSignal) => {
+      readSignal?.throwIfAborted();
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+    };
+    assertAvailable(signal);
+    if (query.kind !== 'readChanges') return historyCatchup.read(catchupOwner, query);
+    const resumed = historyCatchup.resume(catchupOwner, query, signal);
+    if (resumed) return resumed;
+    const scan = async (checkpoint: string, readSignal?: AbortSignal) => {
+      assertAvailable(readSignal);
+      const before = await getHistoryPublication(readSignal);
+      const through = roostCheckpointCursor(before.checkpoint);
+      const changes = await historyChanges.read(checkpoint, through, readSignal);
+      assertAvailable(readSignal);
+      if (changes.checkpoint !== before.checkpoint) throw staleRead();
+      return { through, changes };
+    };
+    const extend = async (interval: Awaited<ReturnType<typeof scan>>, readSignal?: AbortSignal) => {
+      assertAvailable(readSignal);
+      const published = await getHistoryPublication(readSignal);
+      const through = roostCheckpointCursor(published.checkpoint);
+      if (published.checkpoint === interval.changes.checkpoint)
+        return { published, through, changes: interval.changes };
+      if (
+        interval.changes.state !== 'ready' ||
+        through <= interval.through ||
+        through - interval.through > ROOST_HISTORY_RECEIPT_PAGE_SIZE
+      )
+        throw staleRead();
+      const changes = await historyChanges.read(interval.changes, through, readSignal);
+      if (changes.state !== 'ready' || changes.checkpoint !== published.checkpoint)
+        throw staleRead();
+      return { published, through, changes };
+    };
+    const reply = (
+      published: Awaited<ReturnType<typeof getHistoryPublication>>,
+      result: SessionHistoryChanges
+    ) => ({
+      type: 'session/history-read_response' as const,
+      sessionId: sessionDoc.sessionId,
+      success: true,
+      result,
+      historyRevision: published.historyRevision,
+      historyCount: published.historyCount,
+      historyChange: published.historyChange,
+    });
+    const validate = async (
+      expected: { result: SessionHistoryChanges },
+      readSignal?: AbortSignal
+    ) => {
+      if ((await getHistoryPublication(readSignal)).checkpoint !== expected.result.checkpoint)
+        throw staleRead();
+      assertAvailable(readSignal);
+    };
+    const bodies = {
+      query,
+      readRange: async (from: number, to: number) =>
+        (await readBodyRangeOnOwner(from, to)).map(readyTurn),
+      readTurns: readBodyTurns,
+      readLatestPage: readLatestDirectoryPageOnOwner,
+      validate,
+      signal,
+    };
+    const wantsBodies = query.includeBodiesFrom !== undefined || query.includeBodies === true;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const interval = await scan(query.checkpoint, signal);
+        const finish = async () => {
+          const { published, through, changes: verified } = await extend(interval, signal);
+          let changes = verified;
+          if (query.withPatches)
+            changes = await withHistoryPatches(changes, query.checkpoint, through, signal);
+          const response = reply(published, changes);
+          const inline = await readInlineRoostHistory({ ...bodies, response });
+          if (inline) return inline;
+          await validate(response, signal);
+          return response;
+        };
+        const response = await (interval.changes.state === 'ready' && wantsBodies
+          ? onOwner(finish)
+          : finish());
+        const initial = response.result;
+        if (
+          initial.state !== 'ready' ||
+          initial.bodies ||
+          query.includeBodiesFrom === undefined ||
+          query.inlineOnly
+        )
+          return response;
+        const source = roostHistory;
+        const scope = historyScope;
+        return await historyCatchup.prepare({
+          ...bodies,
+          response,
+          owner: catchupOwner,
+          assertAvailable,
+          onOwner: (read, readSignal) =>
+            onOwner(async () => {
+              assertAvailable(readSignal);
+              const result = await read();
+              assertAvailable(readSignal);
+              if (roostHistory !== source || historyScope !== scope) throw staleRead();
+              return result;
+            }),
+          finish: async (capture, readSignal) => {
+            const scanned = await scan(initial.checkpoint, readSignal);
+            return onOwner(async () => {
+              const { published, changes: tail } = await extend(scanned, readSignal);
+              if (tail.state !== 'ready' || roostHistory !== source || historyScope !== scope)
+                throw staleRead();
+              if (tail.checkpoint === initial.checkpoint) return capture(response, tail);
+              const from = Math.min(initial.from ?? Infinity, tail.from ?? Infinity);
+              const mergedIds = new Set(initial.ids);
+              const mergedRemoved = new Set(initial.removedIds ?? []);
+              for (const id of tail.removedIds ?? []) {
+                mergedRemoved.add(id);
+                mergedIds.delete(id);
+              }
+              for (const id of tail.ids) {
+                mergedIds.add(id);
+                mergedRemoved.delete(id);
+              }
+              return capture(
+                reply(published, {
+                  state: 'ready',
+                  checkpoint: tail.checkpoint,
+                  ids: [...mergedIds],
+                  ...(from < Infinity ? { from, structure: true as const } : {}),
+                  ...(mergedRemoved.size > 0 ? { removedIds: [...mergedRemoved] } : {}),
+                }),
+                tail
+              );
+            });
+          },
+        });
+      } catch (error) {
+        assertAvailable(signal);
+        if (attempt >= 2 || !(error instanceof Error && 'code' in error && error.code === 'stale'))
+          throw error;
+      }
+    }
+  };
+
+  const readHistoryInspection = (
+    query: SessionHistoryInspectionQuery
+  ): Promise<SessionHistoryReadResponse> =>
+    onOwner(() =>
+      readStable(async () => {
+        const source = roostHistory,
+          host = historyHost,
+          generation = readGeneration,
+          cursor = await source.observedEventCursor();
+        if (cursor !== knownCursor) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        const result =
+          query.kind === 'readLatestGoal'
+            ? await readGoalDirect()
+            : query.kind === 'readReplayPrompt'
+              ? await readReplayFromMembers(source, query.excludeTurnId)
+              : await inspectAtCursor(cursor, async (index, checkpoint, selectedSource) => {
+                  const rows = await inspectionRows(
+                    index,
+                    checkpoint,
+                    query.kind === 'readQuerySnapshot' ? query : undefined
+                  );
+                  if (query.kind === 'readMetadata')
+                    return rows.map((row) => {
+                      const fields = index.inspection(row);
+                      return {
+                        ...fields.scalars,
+                        inputConfig: fields.inputConfig,
+                        ...(fields.userId === undefined ? {} : { userId: fields.userId }),
+                        ...(fields.scheduleRun === undefined
+                          ? {}
+                          : { scheduleRun: fields.scheduleRun }),
+                      };
+                    });
+                  if (query.kind === 'readTranscript') {
+                    const projected = await historyQueryRows(rows, index, selectedSource, true);
+                    const selected = selectTranscriptHistoryPositions(projected, query);
+                    return {
+                      ...selected,
+                      entries: await readIndexedEntries(
+                        selectedSource,
+                        selected.positions.map((position) => rows[position]!)
+                      ),
+                    };
+                  }
+                  const projected = await historyQueryRows(
+                    rows,
+                    index,
+                    selectedSource,
+                    query.transcriptVisibility
+                  );
+                  const token = inspectionToken(projected);
+                  if (query.kind === 'readQuerySnapshot') return { rows: projected, token };
+                  if (query.token !== token)
+                    throw Object.assign(new Error('History selection changed'), {
+                      code: 'superseded',
+                    });
+                  const positions = [...new Set(query.positions)];
+                  const selected = positions.map((position) => {
+                    const row = rows[position];
+                    if (!Number.isSafeInteger(position) || !row)
+                      throw new Error('Invalid history selection');
+                    return row;
+                  });
+                  const bodies = await readIndexedEntries(selectedSource, selected);
+                  const byPosition = new Map(
+                    positions.map((position, offset) => [position, bodies[offset]])
+                  );
+                  return query.positions.map((position) => {
+                    const entry = byPosition.get(position);
+                    if (!entry) throw new Error('Owner history selection is incomplete');
+                    return entry;
+                  });
+                });
+        if (!history.getPublication) throw new Error('Native history publication is unavailable');
+        const published = await history.getPublication();
+        await historyGeneration.resolve();
+        if (
+          source !== historyGeneration.history ||
+          host !== historyGeneration.host ||
+          generation !== readGeneration ||
+          cursor !== (await source.observedEventCursor())
+        ) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        return {
+          type: 'session/history-read_response',
+          sessionId: sessionDoc.sessionId,
+          success: true,
+          result,
+          historyRevision: published.historyRevision,
+          historyCount: published.historyCount,
+          historyChange: published.historyChange,
+        };
+      })
+    );
   return {
     sessionData,
+    readHistoryInspection,
+    readHistoryCatchup,
+    readHistoryReplay: (excludeTurnId) =>
+      readObservedHistory(() => readReplayFromMembers(roostHistory, excludeTurnId)),
+    readLatestGoal,
+    readLatestUserId,
+    foldHistory: (create, visit) =>
+      readObservedHistory(() => foldMemberHistory(roostHistory, create, visit)),
+    readHistoryQuery: (options) =>
+      inspectHistory(async (index, checkpoint, source) => {
+        const rows = await inspectionRows(index, checkpoint, options);
+        return historyQueryRows(rows, index, source, options?.transcriptVisibility);
+      }),
+    readHistorySelection: (select, options) =>
+      inspectHistory(async (index, checkpoint, source) => {
+        const rows: RoostDispatchRow[] = [];
+        for (let from = 0; from < checkpoint.header.count; from += 500)
+          rows.push(
+            ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
+          );
+        const selected = select(
+          await historyQueryRows(rows, index, source, options?.transcriptVisibility)
+        );
+        return readIndexedEntries(
+          source,
+          selected.map((position) => {
+            const row = rows[position];
+            if (!Number.isSafeInteger(position) || !row)
+              throw new Error('Invalid history selection');
+            return row;
+          })
+        );
+      }),
+    readDispatchHistory: async (ids) => (await readDispatch(ids)).history,
+    readDispatchSelection: readDispatch,
     agentWrites,
+    adoptPermissionOutcome,
+    readPermissionResponses: async (requestId, options) => {
+      const records = await readObservedHistory(() =>
+        readPermissionResponses(roostHistory, requestId, false)
+      );
+      return records
+        .filter((record) => !options?.turnId || record.assistantBusinessId === options.turnId)
+        .map((record) => clone(record.outcome));
+    },
     setPlan: async (planEntries: readonly SessionPlanEntry[]) => {
-      if (!latestAssistantId) return;
-      await agentWrites.setTurnField(latestAssistantId, 'plan', {
+      let targetId = latestAssistantId;
+      if (!targetId && isEncryptedExecutionSession && totalHistoryCount > directory.length) {
+        targetId = await inspectHistory(async (index, checkpoint, source) => {
+          for (let end = checkpoint.header.count; end > 0; end -= 64) {
+            const start = Math.max(0, end - 64);
+            const slice = await index.range(checkpoint, start, end);
+            const assistantRows = slice.filter(
+              (row) => index.inspection(row).scalars.role === 'assistant'
+            );
+            if (!assistantRows.length) continue;
+            const localAssistants = await filterLocalOwnedDispatchRows(source, assistantRows);
+            const latestLocal = localAssistants.at(-1);
+            if (latestLocal) return latestLocal.entry.id;
+          }
+          return undefined;
+        });
+      }
+      if (!targetId) return;
+      if (isEncryptedExecutionSession) {
+        const visible = await lookupVisibleEntry(targetId);
+        if (!visible || !isAuthoritativeExecutionPrimary(visible.primary)) return;
+      }
+      await agentWrites.setTurnField(targetId, 'plan', {
         kind: 'set',
         value: planEntries,
       });
     },
     initialize: async () => undefined,
+    ...(options?.disableAutoRead ? { disableAutoRead: true } : {}),
     flushLocalWrites: flushHistoryWrites,
-    // This owner is local SQLite today. The backend-level barrier combines
-    // this local durability with the Loro control-plane sync barrier; it does
-    // not claim that Roost history has reached a remote service.
-    waitUntilSynced: async () => {
+    waitUntilSynced: async (options) => {
       await flushHistoryWrites();
-      return true;
+      return (await sessionDoc.syncRoostHistory?.(options)) ?? true;
     },
-    dispose: async () => {
-      closing = true;
-      for (const wake of checkpointObservers) wake();
-      unsubscribeControl();
-      try {
-        await Promise.allSettled([...pendingSeen.values()]);
-        await writeSerial;
-      } finally {
-        disposed = true;
-        branchCursors.clear();
-        pageEntries.clear();
-        pageIdsByPosition.clear();
-        await lease.release();
-      }
+    dispose: () => {
+      disposePromise ??= (async () => {
+        closing = true;
+        historyCatchup.release(catchupOwner);
+        for (const wake of checkpointObservers) wake();
+        unsubscribeCommits();
+        try {
+          await Promise.allSettled([...pendingSeen.values()]);
+          await writeSerial;
+        } finally {
+          disposed = true;
+          pageEntries.clear();
+          pageIdsByPosition.clear();
+          await lease.release();
+        }
+      })();
+      return disposePromise;
     },
   } satisfies RoostSessionBackendServices;
 };
 
 const createNodeServices = async (
   sessionDoc: SessionDocument,
-  ownerOptions: RoostNativeOptions = {}
+  ownerOptions: RoostNativeOptions & { readonly overrideEncryptedDbPath?: boolean } = {}
 ) => {
   let lease: OwnerLease | undefined;
   try {
-    lease = await acquireOwner(ownerOptions);
-    return await createNodeServicesForLease(sessionDoc, lease);
+    if (sessionDoc.handle?.doc.getByPath('roostHistoryCursor/cursor') !== undefined)
+      throw new Error('Unsupported Roost control publication format; create a new test session');
+    lease = await acquireOwner(
+      ownerOptions.overrideEncryptedDbPath && ownerOptions.dbPath
+        ? ownerOptions
+        : sessionDoc.encryptedRepositoryDirectory
+          ? {
+              dbPath: join(sessionDoc.encryptedRepositoryDirectory, 'roost', 'history.sqlite3'),
+            }
+          : ownerOptions
+    );
+    return await createNodeServicesForLease(sessionDoc, lease, {
+      remotePeerWrite: ownerOptions.overrideEncryptedDbPath === true,
+    });
   } catch (error) {
     reportRoostHistoryFailure(error, { stage: 'initialize', sessionId: sessionDoc.sessionId });
     await lease?.release().catch(() => undefined);
@@ -2267,15 +5935,26 @@ const createNodeServices = async (
   }
 };
 
+/** Create Roost Node services over an existing `RoostOwnerLease` (e.g. native repo adapter). */
+export const createRoostNodeSessionServicesForLease = createNodeServicesForLease;
+
+/** Create Roost Node services targeting an explicit or default SQLite store. */
+export const createRoostNodeSessionServices = createNodeServices;
+
+/** Create a Roost Node SessionBackend factory targeting an explicit or default SQLite store. */
+export function createRoostNodeSessionBackendFactory(
+  options: RoostNativeOptions = {}
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory((sessionDoc) => createNodeServices(sessionDoc, options));
+}
+
 let installed = false;
 
 /** Install the local Node owner adapter once for the daemon process. */
 export function installRoostNodeSessionBackend(options: RoostNativeOptions = {}): void {
   if (installed) return;
-  registerSessionBackendFactory(
-    'roost',
-    createRoostSessionBackendFactory((sessionDoc) => createNodeServices(sessionDoc, options))
-  );
+  installedNativeOptions = options;
+  registerSessionBackendFactory('roost', createRoostNodeSessionBackendFactory(options));
   installed = true;
 }
 

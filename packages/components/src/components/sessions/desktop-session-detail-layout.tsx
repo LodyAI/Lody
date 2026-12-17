@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { motion, useReducedMotion } from 'framer-motion';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import type { ImperativePanelHandle } from 'react-resizable-panels';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/ui/resizable';
 import { FocusScope } from '@/ui/focus-scope';
@@ -50,6 +50,36 @@ export type DesktopSessionDetailLayoutProps = {
 const MAIN_COLUMN_MIN_WIDTH_PX = 500;
 
 const styles = stylex.create({
+  resizeIndicator: {
+    pointerEvents: 'none',
+    height: 'calc(var(--spacing) * 7)',
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: 'calc(infinity * 1px)',
+    backgroundColor: {
+      default: 'hsl(var(--foreground))',
+      [stylex.when.ancestor(':is([data-resize-handle-state="hover"]):not(:focus-visible)')]:
+        'color-mix(in oklab, hsl(var(--foreground)) 30%, transparent)',
+      [stylex.when.ancestor(':is([data-resize-handle-state="drag"]):not(:focus-visible)')]:
+        'color-mix(in oklab, hsl(var(--foreground)) 70%, transparent)',
+      [stylex.when.ancestor(':focus-visible')]:
+        'color-mix(in oklab, hsl(var(--foreground)) 50%, transparent)',
+    },
+    opacity: {
+      default: 0,
+      [stylex.when.ancestor(
+        ':is([data-resize-handle-state="hover"], [data-resize-handle-state="drag"], :focus-visible)'
+      )]: 1,
+    },
+    scale: {
+      default: null,
+      [stylex.when.ancestor(':is([data-resize-handle-state="drag"], :focus-visible)')]: '1 1.25',
+    },
+    transitionProperty: 'background-color, opacity, scale',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'var(--default-transition-timing-function, ease)',
+  },
+
   root: {
     position: 'relative',
     width: '100%',
@@ -105,6 +135,14 @@ const styles = stylex.create({
     visibility: 'hidden',
     pointerEvents: 'none',
   },
+  resizeHandle: {
+    backgroundColor: 'transparent',
+    transitionProperty: 'opacity',
+    transitionDuration: 'var(--default-transition-duration)',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  resizeHandleVisible: { opacity: 1 },
+  resizeHandleHidden: { opacity: 0, pointerEvents: 'none' },
 });
 
 export function DesktopSessionDetailLayout({
@@ -250,23 +288,22 @@ export function DesktopSessionDetailLayout({
 
         <ResizableHandle
           disabled={!splitSidebarOpen}
-          // Invisible at rest; hover/drag paints a 2px accent line that
-          // covers the side panel's left hairline (see desktopSecondaryPanel
-          // in session-detail.tsx).
+          // The seam is the side panel's own left hairline; the handle paints
+          // nothing at rest. Hover or keyboard focus reveals one small ink
+          // block centred on the seam — focus is taller and darker than hover,
+          // drag darkest — so the divider stays quiet until someone reaches
+          // for it. The 12px hit-area margins (not a wide element) own the
+          // pointer target, so the block never shifts panel geometry.
           hitAreaMargins={{ coarse: 15, fine: 12 }}
           onDragging={setIsResizing}
-          className={cn(
-            'bg-transparent transition-opacity',
-            splitSidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0',
-            'after:left-0 after:w-[2px] after:translate-x-0',
-            'after:inset-y-0 after:top-0 after:bottom-0',
-            'after:transition-colors after:duration-150',
-            'data-[resize-handle-state=hover]:after:bg-sidebar-ring/50',
-            'data-[resize-handle-state=hover]:after:delay-150',
-            'data-[resize-handle-state=drag]:after:bg-sidebar-ring/70'
-          )}
+          xstyle={[
+            styles.resizeHandle,
+            splitSidebarOpen ? styles.resizeHandleVisible : styles.resizeHandleHidden,
+          ]}
           style={{ transitionDuration }}
-        />
+        >
+          <span aria-hidden {...stylex.props(styles.resizeIndicator)} />
+        </ResizableHandle>
         <ResizablePanel
           ref={sidebarPanelRef}
           id="sidebar"
@@ -302,6 +339,7 @@ export function DesktopSessionDetailLayout({
               }
               initial={false}
               animate={{ x: splitSidebarOpen ? 0 : '100%' }}
+              inert={!splitSidebarOpen}
               aria-hidden={!splitSidebarOpen}
               transition={{
                 duration: animatesSidebar ? 0.22 : 0,

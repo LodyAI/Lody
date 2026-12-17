@@ -33,10 +33,16 @@ import {
   selectAgentRoleMentionCandidates,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  formatAttachmentMentionToken,
+  selectAttachmentMentionCandidates,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { AGENT_ROLE_UNAVAILABLE_REASON_KEYS } from '@/lib/composer-agent-roles';
 import type { AgentRoleDetailSubject } from '@/components/sessions/agent-role-detail-pane';
 import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
 import type { MentionKind } from '@/ui/mention/index';
+import { scoreMentionMatch } from './mention-rank';
 
 /** The shared category-menu trigger. Skills and commands also retain their
  * direct `$` and `/` entry points. */
@@ -47,6 +53,7 @@ export const AGGREGATE_LIMIT_PER_CATEGORY = 4;
 export const SLASH_MENU_LIMIT = 50;
 
 export type MentionCategoryId =
+  | 'attachment'
   | 'file'
   | 'issue'
   | 'pr'
@@ -57,6 +64,7 @@ export type MentionCategoryId =
   | 'agent_role';
 
 export type MentionIcon =
+  | 'attachment'
   | 'file'
   | 'dir'
   | 'issue'
@@ -122,6 +130,8 @@ export type MentionCandidate = {
   slashRank?: SlashMatchRank;
   /** A second line under the title, such as why a Role cannot be picked. */
   subtitle?: string;
+  /** A problem the user can fix, not a passing state such as a machine being offline. */
+  subtitleTone?: 'warning';
   trailing?: string;
   /**
    * When the thing was last touched, for a row whose recency is what tells two
@@ -137,6 +147,8 @@ export type MentionCandidate = {
    * what the category header already did.
    */
   iconEmoji?: string;
+  /** Optional rounded thumbnail preview for image draft attachments. */
+  iconThumbnailUrl?: string;
   /** Rendered in the desktop side panel while this candidate is highlighted. */
   detail?: MentionCandidateDetail;
 };
@@ -193,6 +205,8 @@ export type MentionCategory = {
   header?: MentionCategoryHeader;
   /** Optional actionable empty state supplied by the category. */
   emptyState?: MentionCategoryEmptyState;
+  /** When true, bare `@` pins this in-memory category's top candidates above category rows. */
+  pinOnRoot?: boolean;
   /**
    * Candidates for a term inside this category. Lazy on purpose: ranking the
    * file index is the expensive one, and a query aimed at another category
@@ -208,17 +222,27 @@ export type MentionCandidateGroup = {
   candidates: MentionCandidate[];
 };
 
+export type MentionPinnedRootGroup = {
+  category: MentionCategory;
+  candidates: MentionCandidate[];
+  hasMore: boolean;
+};
+
 export type MentionMenuView =
   /** `@` — first level, nothing typed yet. */
-  | { level: 'categories'; categories: MentionCategory[] }
+  | {
+      level: 'categories';
+      categories: MentionCategory[];
+      pinnedGroups?: MentionPinnedRootGroup[];
+    }
   /** `@foo` — one query answered across every category. */
   | {
       level: 'aggregate';
       term: string;
-      /** Categories whose own name matches, offered above the results. */
+      /** Categories whose own name matches, offered after ranked results. */
       categories: MentionCategory[];
       groups: MentionCandidateGroup[];
-      /** Direct / and 、 searches are one relevance-ordered list across sources. */
+      /** Typed @, / and 、 searches share one ordered list across sources. */
       rankedCandidates?: Array<{ category: MentionCategory; candidate: MentionCandidate }>;
       /** Direct grouped triggers activate only their own sources, even while empty. */
       queriedCategories?: readonly MentionCategory[];
@@ -239,6 +263,9 @@ export function getCategoryNavigateText(category: Pick<MentionCategory, 'namespa
 /** Every candidate the view is currently showing, in display order. */
 export function getMentionViewCandidates(view: MentionMenuView | null): MentionCandidate[] {
   if (!view) return [];
+  if (view.level === 'categories') {
+    return view.pinnedGroups ? view.pinnedGroups.flatMap((group) => group.candidates) : [];
+  }
   if (view.level === 'category') return view.candidates;
   if (view.level === 'aggregate') {
     return view.rankedCandidates
@@ -301,7 +328,22 @@ export function selectMentionMenuView(
   }
 
   if (!search) {
-    return { level: 'categories', categories: [...categories] };
+    const pinnedGroups: MentionPinnedRootGroup[] = [];
+    const fullyPinnedCategoryIds = new Set<MentionCategoryId>();
+    for (const category of categories) {
+      if (!category.pinOnRoot || category.status !== 'ready') continue;
+      const all = category.getCandidates('');
+      if (all.length === 0) continue;
+      const candidates = all.slice(0, AGGREGATE_LIMIT_PER_CATEGORY);
+      const hasMore = all.length > candidates.length;
+      pinnedGroups.push({ category, candidates, hasMore });
+      if (!hasMore) fullyPinnedCategoryIds.add(category.id);
+    }
+    return {
+      level: 'categories',
+      categories: categories.filter((category) => !fullyPinnedCategoryIds.has(category.id)),
+      ...(pinnedGroups.length > 0 ? { pinnedGroups } : {}),
+    };
   }
 
   const limit = options?.aggregateLimitPerCategory ?? AGGREGATE_LIMIT_PER_CATEGORY;
@@ -321,6 +363,25 @@ export function selectMentionMenuView(
     term: search,
     categories: categories.filter((category) => matchesCategoryName(category, search)),
     groups,
+    rankedCandidates: groups
+      .flatMap(({ category, candidates }) =>
+        candidates.map((candidate) => ({
+          category,
+          candidate,
+          score: Math.max(
+            ...[candidate.label, candidate.title, candidate.detail?.agentRole?.role.name].map(
+              (field) => (field ? (scoreMentionMatch(search, field) ?? 0) : 0)
+            )
+          ),
+        }))
+      )
+      .sort(
+        (left, right) =>
+          Number(Boolean(left.candidate.disabled)) - Number(Boolean(right.candidate.disabled)) ||
+          Number(right.category.id === 'agent_role') - Number(left.category.id === 'agent_role') ||
+          right.score - left.score
+      )
+      .map(({ category, candidate }) => ({ category, candidate })),
   };
 }
 
@@ -393,10 +454,6 @@ export function selectMentionMenuViewForTrigger(
     candidates: direct.status === 'disabled' ? [] : direct.getCandidates(search),
   };
 }
-
-// ============================================================================
-// Candidate builders
-// ============================================================================
 
 /** Cut a ranked list down before it is mapped into candidate objects. */
 function applyLimit<T>(ranked: T[], limit: number | undefined): T[] {
@@ -496,9 +553,9 @@ export function toSkillCandidate(
     insertText: `${SKILL_MENTION_TRIGGER}${item.token}`,
     kind: 'skill',
     icon: 'skill',
-    title: item.token,
+    title: skill.displayName ?? item.token,
     detail: {
-      title: skill.name,
+      title: skill.displayName ?? skill.name,
       meta: [
         labels.scope[item.scope],
         ...(skill.version ? [`v${skill.version}`] : []),
@@ -575,6 +632,10 @@ export function toAgentRoleCandidate(
   // already says these are Agent Roles, so a second generic glyph only crowds
   // out the Role's own mark. Every Role has one, defaulted, so rows stay aligned.
   const emoji = getAgentRoleEmoji(role);
+  const { availability } = item;
+  const needsEdit =
+    availability.kind === 'unavailable' &&
+    (availability.reason === 'model_unavailable' || availability.reason === 'mode_unavailable');
   return {
     // The range payload is the stable Role id; the text only carries the token
     // derived from the name, which its owner may rename at any time.
@@ -590,6 +651,7 @@ export function toAgentRoleCandidate(
     hint: [item.agentConfig?.name, item.machine?.name].filter(Boolean).join(' · ') || undefined,
     disabled: item.availability.kind !== 'available',
     subtitle: availabilityText,
+    ...(needsEdit ? { subtitleTone: 'warning' as const } : {}),
     detail: {
       // No `title` and no meta: the pane heads itself with the Role's own
       // mark and name, and visibility is deliberately absent — every Role the menu
@@ -603,6 +665,7 @@ export function toAgentRoleCandidate(
         // every machine the user may reach, so which one a Role binds to is
         // part of what accepting it authorizes.
         machineLabel: item.machine?.name,
+        availability,
       },
     },
   };
@@ -650,10 +713,6 @@ export function buildCommandCandidates(
   ).map(({ item, rank }) => toCommandCandidate(item, rank));
 }
 
-// ============================================================================
-// Hook
-// ============================================================================
-
 type SourceState = {
   enabled: boolean;
   status?: MentionCategoryStatus;
@@ -679,6 +738,11 @@ function sourceCategoryFields(sourceKey: MentionSourceKey, source: SourceState) 
 }
 
 export type MentionCategorySources = {
+  attachment?: SourceState & {
+    items: readonly ComposerAttachmentMentionItem[];
+    referencedIds: ReadonlySet<string>;
+    pinOnRoot?: boolean;
+  };
   file?: SourceState & {
     getCandidates: MentionCategory['getCandidates'];
     notice?: string;
@@ -714,7 +778,8 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { file, issuePr, skill, command, promptShortcut, session, agentRole } = sources;
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } =
+    sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
   // `getCandidates` would walk the whole list twice on every keystroke.
@@ -734,6 +799,34 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
   );
   return React.useMemo(() => {
     const categories: MentionCategory[] = [];
+
+    if (attachment?.enabled && attachment.items.length > 0) {
+      categories.push({
+        id: 'attachment',
+        namespace: 'attachment',
+        label: t('mention.category.attachment.label', 'Current attachments'),
+        icon: 'attachment',
+        pinOnRoot: attachment.pinOnRoot,
+        ...sourceCategoryFields('attachment', attachment),
+        getCandidates: (term, limit) =>
+          selectAttachmentMentionCandidates({
+            items: attachment.items,
+            referencedIds: attachment.referencedIds,
+            term,
+            limit,
+          }).map(({ item }) => ({
+            value: item.id,
+            label: item.name,
+            insertText: formatAttachmentMentionToken(item.name),
+            kind: 'attachment',
+            icon: item.kind === 'file' ? 'file' : 'attachment',
+            iconPath: item.kind === 'file' ? item.name : undefined,
+            iconThumbnailUrl: item.kind === 'image' ? item.previewUrl : undefined,
+            title: item.name,
+            trailing: item.sizeLabel,
+          })),
+      });
+    }
 
     if (file?.enabled) {
       categories.push({
@@ -839,7 +932,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         id: 'prompt_shortcut',
         namespace: 'shortcut',
         directTrigger: '/',
-        label: t('mention.category.promptShortcut.label', 'Prompt Shortcuts'),
+        label: t('mention.category.promptShortcut.label', 'Prompts'),
         icon: 'prompt_shortcut',
         ...sourceCategoryFields('promptShortcut', promptShortcut),
         getCandidates: promptShortcut.getCandidates,
@@ -860,6 +953,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
 
     return categories;
   }, [
+    attachment,
     agentRole,
     command,
     promptShortcut,

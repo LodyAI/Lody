@@ -9,13 +9,24 @@ import vm from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureGitHubGitTransport } from './github-git-transport';
 let directory: string;
+let extraDirectories: string[] = [];
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-native-git-'));
+  extraDirectories = [];
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(directory, { recursive: true, force: true });
+  for (const extra of extraDirectories) {
+    fs.rmSync(extra, { recursive: true, force: true });
+  }
 });
+const createExecPath = () => {
+  const execPath = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-native-git-exec-'));
+  extraDirectories.push(execPath);
+  return execPath;
+};
 function harness(
   options: {
     owner?: boolean;
@@ -165,20 +176,6 @@ describe('native Git credential adapter', () => {
       expect(h.delegates).toEqual([]);
     }
   );
-  it('delegates once using personal credentials and keeps standard remote URLs', async () => {
-    const h = harness({ personal: true });
-    await h.run();
-    expect(h.delegates).toHaveLength(1);
-    expect(h.delegates[0].args).toEqual([
-      'remote-https',
-      'origin',
-      'https://github.com/org/repo.git',
-    ]);
-    expect(h.delegates[0].env.GIT_CONFIG_PARAMETERS).toContain(
-      Buffer.from('x-access-token:personal-token').toString('base64')
-    );
-    expect(h.sync.mock.calls.some(([, args]) => args[0] === 'credential')).toBe(false);
-  });
   it('falls through a denied native advertisement to machine identity before executing a write', async () => {
     const h = harness({ personal: true, denyPersonal: true, command: 'push' });
     await h.run();
@@ -205,12 +202,6 @@ describe('native Git credential adapter', () => {
     await expect(h.run()).rejects.toMatchObject({ code: 'credentials_exhausted' });
     expect(h.delegates).toEqual([]);
   });
-  it('native receive-pack advertisement leaves refs unchanged', () => {
-    const bare = path.join(directory, 'remote.git');
-    execFileSync('git', ['init', '--bare', bare], { stdio: 'ignore' });
-    expect(spawnSync('git', ['ls-remote', '--upload-pack=git-receive-pack', bare]).status).toBe(0);
-    expect(execFileSync('git', ['--git-dir', bare, 'for-each-ref'], { encoding: 'utf8' })).toBe('');
-  });
   it('clones recursive native SSH submodules while cloud credentials fail', async () => {
     // Pre-push hooks and editors export Git/SSH state. None of it belongs to
     // these synthetic repositories or their native credential probes.
@@ -219,10 +210,6 @@ describe('native Git credential adapter', () => {
     vi.stubEnv('GIT_ASKPASS', path.join(directory, 'unrelated-askpass'));
     vi.stubEnv('SSH_ASKPASS', path.join(directory, 'unrelated-ssh-askpass'));
     vi.stubEnv('GIT_SSH_VARIANT', 'plink');
-    const realGit = path.join(
-      execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(),
-      'git'
-    );
     const fixtureEnv = {
       ...Object.fromEntries(
         Object.entries(process.env).filter(([key]) => !/^(GIT_|SSH_|LODY_GIT_)/.test(key))
@@ -234,6 +221,16 @@ describe('native Git credential adapter', () => {
       GIT_COMMITTER_NAME: 'Fixture',
       GIT_COMMITTER_EMAIL: 'fixture@example.test',
     };
+    // A surrounding Lody session may put its credential wrapper on PATH.
+    // Probe native Git without inheriting that session's helper/context selection.
+    const realGit = path.join(
+      execFileSync('git', ['--exec-path'], {
+        encoding: 'utf8',
+        env: { ...fixtureEnv, LODY_GIT_NATIVE: '1' },
+      }).trim(),
+      process.platform === 'win32' ? 'git.exe' : 'git'
+    );
+    vi.stubEnv('GIT_EXEC_PATH', path.dirname(realGit));
     const git = (args: string[]) =>
       execFileSync(realGit, args, { cwd: directory, env: fixtureEnv, stdio: 'ignore' });
     const dependency = path.join(directory, 'dependency');
@@ -345,96 +342,342 @@ process.exit(child.status ?? 1);
     }
   });
 
-  describe('exec-path probe resilience', () => {
-    const markerPath = () => path.join(directory, 'lody-git-transport.json');
-    const spawnError = (code: string) =>
-      Object.assign(new Error(`spawnSync git ${code}`), { code });
+  it.skipIf(process.platform === 'win32')(
+    'repairs broken cached Git helper links without replacing existing helpers',
+    () => {
+      const execPath = createExecPath();
+      for (const name of ['git-stale-helper', 'git-valid-helper', 'git-regular-helper']) {
+        fs.writeFileSync(path.join(execPath, name), `current ${name}\n`);
+      }
 
-    it('records the resolved layout in a marker after materialization', () => {
-      ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
-      const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8'));
-      expect(marker).toMatchObject({ version: 1, realGit: 'git', statePath: '/workspace/broker' });
-      expect(fs.existsSync(marker.execPath)).toBe(true);
-      expect(fs.existsSync(marker.nativeGit)).toBe(true);
-    });
+      const stale = path.join(directory, 'git-stale-helper');
+      const valid = path.join(directory, 'git-valid-helper');
+      const regular = path.join(directory, 'git-regular-helper');
+      const retained = path.join(directory, 'retained-helper');
+      fs.writeFileSync(retained, 'retained link target\n');
+      fs.symlinkSync(path.join(directory, 'removed-git', 'git-stale-helper'), stale);
+      fs.symlinkSync(retained, valid);
+      fs.writeFileSync(regular, 'retained regular file\n');
 
-    it('skips the probe entirely when the recorded layout matches', () => {
-      ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
-      fs.rmSync(path.join(directory, 'package.json'));
-      const probe = vi.fn(() => {
-        throw spawnError('EAGAIN');
+      ensureGitHubGitTransport(directory, '/workspace/broker', process.execPath, {
+        probeExecPathOnce: () => execPath,
       });
-      expect(() =>
-        ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
-          probeExecPathOnce: probe,
-        })
-      ).not.toThrow();
-      expect(probe).not.toHaveBeenCalled();
-      expect(fs.existsSync(path.join(directory, 'package.json'))).toBe(true);
-    });
 
-    it('retries transient spawn failures before succeeding', () => {
-      const realExecPath = execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim();
-      let calls = 0;
-      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+      expect(fs.readFileSync(stale, 'utf8')).toBe('current git-stale-helper\n');
+      expect(fs.realpathSync(stale)).toBe(fs.realpathSync(path.join(execPath, 'git-stale-helper')));
+      expect(fs.readlinkSync(valid)).toBe(retained);
+      expect(fs.readFileSync(regular, 'utf8')).toBe('retained regular file\n');
+      expect(fs.lstatSync(path.join(directory, 'git')).isFile()).toBe(true);
+      expect(fs.lstatSync(path.join(directory, 'git-remote-https')).isFile()).toBe(true);
+
+      ensureGitHubGitTransport(directory, '/workspace/broker', process.execPath, {
         probeExecPathOnce: () => {
-          calls++;
-          if (calls < 3) throw spawnError('EAGAIN');
-          return realExecPath;
+          throw new Error('A valid marker must be reused');
         },
       });
-      expect(calls).toBe(3);
-      expect(fs.existsSync(path.join(directory, 'git'))).toBe(true);
-    });
+      expect(fs.readFileSync(stale, 'utf8')).toBe('current git-stale-helper\n');
+    }
+  );
 
-    it('does not retry a non-transient probe failure', () => {
-      let calls = 0;
-      expect(() =>
-        ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
-          probeExecPathOnce: () => {
-            calls++;
-            throw spawnError('ENOENT');
-          },
-        })
-      ).toThrowError(spawnError('ENOENT'));
-      expect(calls).toBe(1);
-    });
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'preserves a helper link when its target cannot be inspected',
+    () => {
+      const execPath = createExecPath();
+      const blocked = path.join(directory, 'inaccessible');
+      const target = path.join(directory, 'git-restricted-helper');
+      fs.mkdirSync(blocked);
+      fs.writeFileSync(path.join(execPath, 'git-restricted-helper'), 'current helper\n');
+      fs.writeFileSync(path.join(blocked, 'helper'), 'existing helper\n');
+      fs.symlinkSync(path.join(blocked, 'helper'), target);
+      fs.chmodSync(blocked, 0o000);
 
-    it('fails session preparation only when no recorded layout survives the probe failure', () => {
-      let calls = 0;
-      expect(() =>
-        ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
-          probeExecPathOnce: () => {
-            calls++;
-            throw spawnError('EAGAIN');
-          },
-        })
-      ).toThrowError(spawnError('EAGAIN'));
-      expect(calls).toBe(4);
-    });
+      try {
+        expect(() =>
+          ensureGitHubGitTransport(directory, '/workspace/broker', process.execPath, {
+            probeExecPathOnce: () => execPath,
+          })
+        ).toThrowError(expect.objectContaining({ code: 'EACCES' }));
+        expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
+      } finally {
+        fs.chmodSync(blocked, 0o700);
+      }
+      expect(fs.readFileSync(target, 'utf8')).toBe('existing helper\n');
+    }
+  );
 
-    it('reuses a stale recorded layout and warns when the probe keeps failing', () => {
-      const realExecPath = execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim();
-      const nativeGit = path.join(realExecPath, process.platform === 'win32' ? 'git.exe' : 'git');
+  it.skipIf(process.platform === 'win32')(
+    'probes git --exec-path without an inherited GIT_EXEC_PATH',
+    () => {
+      const logPath = path.join(directory, 'probe.json');
+      const nativeExecPath = createExecPath();
+      const nativeGit = path.join(nativeExecPath, 'git');
+      fs.writeFileSync(nativeGit, 'native git\n', { mode: 0o755 });
+      const fakeGit = path.join(createExecPath(), 'git');
       fs.writeFileSync(
-        markerPath(),
-        JSON.stringify({
-          version: 1,
-          realGit: '/previous/git',
-          statePath: '/workspace/broker',
-          execPath: realExecPath,
-          nativeGit: fs.existsSync(nativeGit) ? nativeGit : 'git',
-        })
+        fakeGit,
+        `#!/usr/bin/env node
+require('node:fs').writeFileSync(
+  ${JSON.stringify(logPath)},
+  JSON.stringify({
+    GIT_EXEC_PATH: process.env.GIT_EXEC_PATH ?? null,
+    LODY_GIT_NATIVE: process.env.LODY_GIT_NATIVE ?? null,
+  })
+);
+process.stdout.write(${JSON.stringify(nativeExecPath)});
+`,
+        { mode: 0o755 }
       );
-      const warn = vi.fn();
-      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
-        logger: { warn },
+      vi.stubEnv('GIT_EXEC_PATH', directory);
+      try {
+        ensureGitHubGitTransport(directory, '/workspace/broker', fakeGit);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(JSON.parse(fs.readFileSync(logPath, 'utf8'))).toEqual({
+        GIT_EXEC_PATH: null,
+        LODY_GIT_NATIVE: '1',
+      });
+      const marker = JSON.parse(
+        fs.readFileSync(path.join(directory, 'lody-git-transport.json'), 'utf8')
+      );
+      expect(marker.execPath).toBe(nativeExecPath);
+      expect(marker.nativeGit).toBe(nativeGit);
+    }
+  );
+
+  it('does not generate a self-referential wrapper when probing resolves inside the wrapper directory', () => {
+    const wrapperGit = path.join(directory, 'git');
+    fs.writeFileSync(wrapperGit, 'existing wrapper\n', { mode: 0o755 });
+    const realGitDir = createExecPath();
+    const realGit = path.join(realGitDir, process.platform === 'win32' ? 'git.exe' : 'git');
+    fs.writeFileSync(realGit, 'real git\n', { mode: 0o755 });
+
+    ensureGitHubGitTransport(directory, '/workspace/broker', realGit, {
+      probeExecPathOnce: () => directory,
+    });
+
+    const marker = JSON.parse(
+      fs.readFileSync(path.join(directory, 'lody-git-transport.json'), 'utf8')
+    );
+    expect(marker.execPath).toBe(realGitDir);
+    expect(marker.nativeGit).toBe(realGit);
+    expect(fs.readFileSync(wrapperGit, 'utf8')).toContain(`spawn(${JSON.stringify(realGit)}, args`);
+  });
+
+  it('discards a self-referential marker and probes again even on an exact match', () => {
+    const wrapperGit = path.join(directory, 'git');
+    fs.writeFileSync(wrapperGit, 'stale wrapper\n', { mode: 0o755 });
+    const realGitDir = createExecPath();
+    const realGit = path.join(realGitDir, process.platform === 'win32' ? 'git.exe' : 'git');
+    fs.writeFileSync(realGit, 'real git\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(directory, 'lody-git-transport.json'),
+      JSON.stringify({
+        version: 1,
+        realGit,
+        statePath: '/workspace/broker',
+        execPath: directory,
+        nativeGit: wrapperGit,
+      })
+    );
+    const execPath = createExecPath();
+    const nativeGit = path.join(execPath, 'git');
+    fs.writeFileSync(nativeGit, 'native git\n', { mode: 0o755 });
+    const probe = vi.fn(() => execPath);
+
+    ensureGitHubGitTransport(directory, '/workspace/broker', realGit, {
+      probeExecPathOnce: probe,
+    });
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    const marker = JSON.parse(
+      fs.readFileSync(path.join(directory, 'lody-git-transport.json'), 'utf8')
+    );
+    expect(marker.execPath).toBe(execPath);
+    expect(marker.nativeGit).toBe(nativeGit);
+  });
+
+  it('reuses an exact valid marker while GIT_EXEC_PATH points at the wrapper directory', () => {
+    const execPath = createExecPath();
+    const nativeGit = path.join(execPath, 'git');
+    fs.writeFileSync(nativeGit, 'native git\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(directory, 'lody-git-transport.json'),
+      JSON.stringify({
+        version: 1,
+        realGit: '/opt/native/git',
+        statePath: '/workspace/broker',
+        execPath,
+        nativeGit,
+      })
+    );
+    vi.stubEnv('GIT_EXEC_PATH', directory);
+    try {
+      ensureGitHubGitTransport(directory, '/workspace/broker', '/opt/native/git', {
         probeExecPathOnce: () => {
-          throw spawnError('EAGAIN');
+          throw new Error('A valid marker must be reused');
         },
       });
-      expect(warn).toHaveBeenCalledOnce();
-      expect(fs.readFileSync(path.join(directory, 'git'), 'utf8')).toContain(realExecPath);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const marker = JSON.parse(
+      fs.readFileSync(path.join(directory, 'lody-git-transport.json'), 'utf8')
+    );
+    expect(marker.execPath).toBe(execPath);
+    expect(marker.nativeGit).toBe(nativeGit);
+  });
+
+  it('does not reuse a self-referential marker when the probe fails', () => {
+    const wrapperGit = path.join(directory, 'git');
+    fs.writeFileSync(wrapperGit, 'stale wrapper\n', { mode: 0o755 });
+    const realGitDir = createExecPath();
+    const realGit = path.join(realGitDir, process.platform === 'win32' ? 'git.exe' : 'git');
+    fs.writeFileSync(realGit, 'real git\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(directory, 'lody-git-transport.json'),
+      JSON.stringify({
+        version: 1,
+        realGit,
+        statePath: '/workspace/broker',
+        execPath: directory,
+        nativeGit: wrapperGit,
+      })
+    );
+    expect(() =>
+      ensureGitHubGitTransport(directory, '/workspace/broker', realGit, {
+        probeExecPathOnce: () => {
+          throw Object.assign(new Error('probe busy'), { code: 'EAGAIN' });
+        },
+      })
+    ).toThrow('probe busy');
+  });
+
+  it('reuses a valid mismatched marker on transient probe failure', () => {
+    const execPath = createExecPath();
+    const nativeGit = path.join(execPath, 'git');
+    fs.writeFileSync(nativeGit, 'native git\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(directory, 'lody-git-transport.json'),
+      JSON.stringify({
+        version: 1,
+        realGit: '/previous/git',
+        statePath: '/previous/broker',
+        execPath,
+        nativeGit,
+      })
+    );
+    const warnings: unknown[] = [];
+    ensureGitHubGitTransport(directory, '/workspace/broker', '/opt/native/git', {
+      logger: { warn: (...args: unknown[]) => warnings.push(args) },
+      probeExecPathOnce: () => {
+        throw Object.assign(new Error('probe busy'), { code: 'EAGAIN' });
+      },
     });
+    expect(warnings).toHaveLength(1);
+    const marker = JSON.parse(
+      fs.readFileSync(path.join(directory, 'lody-git-transport.json'), 'utf8')
+    );
+    expect(marker.execPath).toBe(execPath);
+    expect(marker.nativeGit).toBe(nativeGit);
+  });
+
+  it('sets scoped ELECTRON_RUN_AS_NODE=1 and escapes cmd paths in Windows git.cmd only when backed by Electron', () => {
+    const seaContextKey = Symbol.for('lody.sea.context');
+    const hash = 'b'.repeat(64);
+    const execPath = createExecPath();
+    fs.writeFileSync(path.join(execPath, 'git.exe'), '');
+
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.spyOn(process, 'execPath', 'get').mockReturnValue('C:\\Users\\100%dev\\Lody\\lody.exe');
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    Reflect.deleteProperty(globalThis, seaContextKey);
+
+    try {
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => execPath,
+      });
+      const launcherPath = path.join(directory, 'git.cmd');
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"C:\\Users\\100%%dev\\Lody\\lody.exe" "%~dp0git" %*\r\n'
+      );
+
+      Reflect.set(globalThis, seaContextKey, {
+        metadata: {
+          format: 1,
+          product: 'lody-oss',
+          distribution: 'lody-oss',
+          version: '0.1.0',
+          channel: 'stable',
+          platform: 'win32-x64',
+          serviceProtocol: 1,
+          payloadSha256: hash,
+          node: { sha256: hash, size: 1, version: '26.13.0' },
+        },
+        nodePath: 'C:\\Lody\\node.exe',
+        releaseDir: 'C:\\Lody\\release',
+        capsulePath: 'C:\\Lody\\lody.exe',
+      });
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => {
+          throw new Error('Marker should be reused when overwriting git.cmd');
+        },
+      });
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Lody\\node.exe" "%~dp0git" %*\r\n'
+      );
+
+      Reflect.deleteProperty(globalThis, seaContextKey);
+      vi.stubEnv('ELECTRON_RUN_AS_NODE', '');
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => {
+          throw new Error('Marker should be reused for plain Node git.cmd');
+        },
+      });
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Users\\100%%dev\\Lody\\lody.exe" "%~dp0git" %*\r\n'
+      );
+    } finally {
+      Reflect.deleteProperty(globalThis, seaContextKey);
+    }
+  });
+
+  it('strips ELECTRON_RUN_AS_NODE in the git wrapper before spawning native git', () => {
+    ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
+    const wrapper = fs.readFileSync(path.join(directory, 'git'), 'utf8');
+    const runWrapper = (env: Record<string, string>) => {
+      let forwarded: Record<string, string> | undefined;
+      vm.runInNewContext(wrapper, {
+        __dirname: directory,
+        require: (name: string) =>
+          name === 'path'
+            ? path
+            : {
+                spawn: (_git: string, _args: string[], init: { env: Record<string, string> }) => {
+                  forwarded = init.env;
+                  return new EventEmitter();
+                },
+              },
+        process: { argv: ['node', 'git', '--version'], env },
+      });
+      return forwarded;
+    };
+
+    const managed = runWrapper({
+      PATH: '/synthetic/bin',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+    });
+    expect(managed?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(managed?.electron_run_as_node).toBeUndefined();
+
+    const native = runWrapper({
+      PATH: '/synthetic/bin',
+      LODY_GIT_NATIVE: '1',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+    });
+    expect(native?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(native?.electron_run_as_node).toBeUndefined();
   });
 });

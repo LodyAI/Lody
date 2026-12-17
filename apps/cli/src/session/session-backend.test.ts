@@ -7,14 +7,24 @@ import type {
 } from '@lody/shared';
 import { LoroDoc } from 'loro-crdt';
 import { LoroRepo } from 'loro-repo';
-import { subscribeSessionChanges } from '@/lib/loro/doc';
+
 import { SessionDocument } from '@/lib/loro/doc';
 import {
+  readSessionTranscript,
+  selectSessionTranscriptEntries,
+  toSessionTranscriptEntries,
+} from '@/commands/session';
+import {
   createSessionBackend,
+  disposeSessionBackend,
+  readHistoryEntry,
   registerSessionBackendFactory,
   SessionBackendUnavailableError,
   resolveSessionBackendKind,
   type SessionBackend,
+  type SessionControlPort,
+  type SessionHistoryReadPort,
+  type SessionHistoryWritePort,
 } from './session-backend';
 import {
   defineSessionBackendContract,
@@ -244,33 +254,87 @@ defineSessionBackendContract('Loro', async (options) => {
 
 defineSessionBackendContract('Loro with real CRDT history', createRealLoroBackendFixture);
 
-describe('session backend selection', () => {
-  it('routes document subscriptions through the bound backend history port', () => {
-    const listener = vi.fn();
-    const unsubscribeControl = vi.fn();
-    const unsubscribeHistory = vi.fn();
-    const backend = {
-      subscribeHistory: vi.fn(() => unsubscribeHistory),
-    } as unknown as Pick<SessionBackend, 'subscribeHistory'>;
-    const sessionDoc = {
-      backend,
-      subscribeAll: vi.fn(),
-      subscribeControl: vi.fn(() => unsubscribeControl),
-      getSessionBackend() {
-        return this.backend;
+it('round-trips UTF-8 plugin result boundaries and collects only replaced references', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { getSessionRoomId } = await import('@lody/shared');
+  const { persistPluginToolResult, readPluginToolResult, collectReplacedPluginResults } =
+    await import('../plugins/tool-result-history');
+  const root = await mkdtemp(join(tmpdir(), 'plugin-results-'));
+  const repo = await LoroRepo.create({});
+  const sessionId = 'result-session' as SessionId;
+  const doc = new SessionDocument(repo, sessionId, async () => undefined);
+  try {
+    await doc.initOffline(undefined, { historyBackend: 'loro' });
+    await repo.upsertDocMeta(getSessionRoomId(sessionId), { id: sessionId });
+    const history = await createSessionBackend(doc, { historyBackend: 'loro' });
+    let allowed = true;
+    const custody = {
+      documents: { pluginResultRepository: root },
+      sessionId,
+      history,
+      turnId: 'one',
+      toolCallId: 'inline',
+      signal: new AbortController().signal,
+      authorize: async () => {
+        if (!allowed) throw Error('revoked');
       },
-    } as unknown as SessionDocument;
+    };
+    const timestamp = '2026-01-01T00:00:00Z';
+    for (const turnId of ['one', 'two']) await history.openAssistantTurn({ turnId, timestamp });
+    const inline = 'é'.repeat(8191),
+      spill = inline + 'x';
+    expect(await persistPluginToolResult(custody, inline)).toBe(JSON.stringify(inline));
+    expect(await history.readTurn('one')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'text', text: JSON.stringify(inline) }] },
+    });
+    const first = { ...custody, toolCallId: 'a' },
+      second = { ...custody, turnId: 'two', toolCallId: 'b' };
+    const { sha256, bytes } = JSON.parse(await persistPluginToolResult(first, spill));
+    expect(bytes).toBe(16385);
+    expect(JSON.parse(await persistPluginToolResult(second, spill)).sha256).toBe(sha256);
+    await history.applyAgentBatch({
+      targetAssistantEntryId: 'one',
+      entryBound: true,
+      contents: [{ type: 'text', text: 'continued' }],
+    });
+    expect(await readPluginToolResult(first, sha256)).toBe(JSON.stringify(spill));
+    const before = await history.readTurn('one');
+    await expect(
+      persistPluginToolResult({ ...first, toolCallId: 'too-large' }, 'é'.repeat(1048576))
+    ).rejects.toMatchObject({ code: 'validation_failed' });
+    allowed = false;
+    await expect(readPluginToolResult(first, sha256)).rejects.toThrow('revoked');
+    await expect(persistPluginToolResult(first, 'late')).rejects.toThrow('revoked');
+    expect(await history.readTurn('one')).toEqual(before);
+    allowed = true;
+    await history.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: { id: 'one', role: 'assistant', timestamp, items: [] },
+    });
+    await history.flushLocalWrites();
+    await collectReplacedPluginResults(root, sessionId, history);
+    await expect(readPluginToolResult(first, sha256)).rejects.toMatchObject({ code: 'forbidden' });
+    expect(await readPluginToolResult(second, sha256)).toBe(JSON.stringify(spill));
+    const db = new DatabaseSync(join(root, 'plugin-turn-results.sqlite'), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT turn,call FROM results').all()).toEqual([
+        { turn: 'two', call: 'b' },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await doc.destroy({ preserveStatus: true });
+    await repo.destroy();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
-    const unsubscribe = subscribeSessionChanges(sessionDoc, listener);
-
-    expect(sessionDoc.subscribeAll).not.toHaveBeenCalled();
-    expect(sessionDoc.subscribeControl).toHaveBeenCalledWith(listener);
-    expect(backend.subscribeHistory).toHaveBeenCalledWith(listener);
-    unsubscribe();
-    expect(unsubscribeControl).toHaveBeenCalledOnce();
-    expect(unsubscribeHistory).toHaveBeenCalledOnce();
-  });
-
+describe('session backend selection', () => {
   it('defaults legacy metadata to Loro and keeps one backend per opened document', async () => {
     const { sessionDoc } = createBackendHarness();
     const first = await createSessionBackend(sessionDoc);
@@ -384,6 +448,72 @@ describe('session backend selection', () => {
       await sessionDoc.destroy({ preserveStatus: true });
     }
   });
+
+  it('retains the backend binding across failed disposal so retry releases it without opening a second writer', async () => {
+    const { sessionDoc } = createBackendHarness();
+    let disposeAttempts = 0;
+    let disposed = false;
+    const backend = {
+      kind: 'roost',
+      dispose: async () => {
+        disposeAttempts += 1;
+        if (disposeAttempts === 1) throw new Error('unconfirmed handle release');
+        disposed = true;
+      },
+    } as unknown as SessionBackend;
+    let factoryCalls = 0;
+    const unregister = registerSessionBackendFactory('roost', async () => {
+      factoryCalls += 1;
+      return backend;
+    });
+    try {
+      const opened = await createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      expect(opened).toBe(backend);
+      await expect(disposeSessionBackend(sessionDoc)).rejects.toThrow('unconfirmed handle release');
+      expect(disposed).toBe(false);
+      expect(await createSessionBackend(sessionDoc, { historyBackend: 'roost' })).toBe(backend);
+      expect(factoryCalls).toBe(1);
+      await disposeSessionBackend(sessionDoc);
+      expect(disposed).toBe(true);
+      expect(disposeAttempts).toBe(2);
+      await createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      expect(factoryCalls).toBe(2);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('retains the backend binding when destruction races creation and auto-disposal fails', async () => {
+    const { sessionDoc } = createBackendHarness();
+    const mutableDoc = sessionDoc as unknown as { isDestroyed?: boolean };
+    const createdGate = Promise.withResolvers<void>();
+    let disposeAttempts = 0;
+    let disposed = false;
+    const backend = {
+      kind: 'roost',
+      dispose: async () => {
+        disposeAttempts += 1;
+        if (disposeAttempts === 1) throw new Error('drain incomplete');
+        disposed = true;
+      },
+    } as unknown as SessionBackend;
+    const unregister = registerSessionBackendFactory('roost', async () => {
+      await createdGate.promise;
+      return backend;
+    });
+    try {
+      const pending = createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      mutableDoc.isDestroyed = true;
+      createdGate.resolve();
+      await expect(pending).rejects.toThrow('drain incomplete');
+      expect(disposed).toBe(false);
+      await disposeSessionBackend(sessionDoc);
+      expect(disposed).toBe(true);
+      expect(disposeAttempts).toBe(2);
+    } finally {
+      unregister();
+    }
+  });
 });
 
 describe('Loro queue promotion', () => {
@@ -450,5 +580,70 @@ describe('Loro queue promotion', () => {
     });
 
     await expect(backend.getMessageQueue()).resolves.toEqual([otherQueueItem]);
+  });
+});
+
+// A failed release must keep the original backend reachable for the next attempt.
+it('retries the same backend after release failure without creating a second writer', async () => {
+  let held = true;
+  let fail = true;
+  const backend = {
+    kind: 'roost',
+    initialize: async () => undefined,
+    dispose: async () => {
+      if (fail) throw new Error('retained writer');
+      held = false;
+    },
+  } as unknown as SessionBackend;
+  const doc = { sessionId: 'release-retry' } as SessionDocument;
+  const unregister = registerSessionBackendFactory('roost', async () => backend);
+  try {
+    expect(await createSessionBackend(doc, { historyBackend: 'roost' })).toBe(backend);
+    await expect(disposeSessionBackend(doc)).rejects.toThrow('retained writer');
+    expect(held).toBe(true);
+    expect(await createSessionBackend(doc, { historyBackend: 'roost' })).toBe(backend);
+    fail = false;
+    await disposeSessionBackend(doc);
+    expect(held).toBe(false);
+  } finally {
+    unregister();
+  }
+});
+
+describe('Loro transcript reads', () => {
+  it('reads the latest visible turns of a local Session with their total, as before the engine', async () => {
+    const repo = await LoroRepo.create({});
+    const sessionDoc = new SessionDocument(
+      repo,
+      'loro-transcript' as SessionId,
+      async () => undefined
+    );
+    await sessionDoc.initOffline(undefined, { historyBackend: 'loro' });
+    const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+    const controlPort: SessionControlPort = backend;
+    const readPort: SessionHistoryReadPort = backend;
+    const writePort: SessionHistoryWritePort = backend;
+    const { commands } = sessionDoc.sessionData;
+    try {
+      for (let i = 0; i < 400; i++)
+        await commands.appendTurn({
+          id: `turn-${i}`,
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          items: [{ type: 'text', text: i % 5 === 0 ? '  ' : `body ${i}` }],
+          ...(i % 2 === 0 ? {} : { userTurnId: `turn-${i - 1}` }),
+        } as never);
+      const every = toSessionTranscriptEntries(await readPort.readHistory());
+      expect(await readSessionTranscript(readPort, { limit: 50 })).toEqual({
+        total: every.length,
+        hasMore: true,
+        entries: every.slice(-50),
+      });
+      expect((await readHistoryEntry(readPort, 'turn-1'))?.id).toBe('turn-1');
+      expect(await controlPort.getMessageQueue()).toEqual([]);
+      await writePort.flushLocalWrites();
+    } finally {
+      await repo.destroy();
+    }
   });
 });

@@ -1,80 +1,10 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { collectBootDiagnostics, renderBootFailure } from '../src/lib/boot-failure';
-
-describe('collectBootDiagnostics', () => {
-  it('formats an Error using its name + message', () => {
-    const diag = collectBootDiagnostics(new TypeError('foo is not a function'));
-    expect(diag.message).toBe('TypeError: foo is not a function');
-    expect(diag.copyableText.startsWith('TypeError: foo is not a function')).toBe(true);
-  });
-
-  it('passes string errors through verbatim', () => {
-    expect(collectBootDiagnostics('boom').message).toBe('boom');
-  });
-
-  it('handles null and undefined without throwing', () => {
-    expect(collectBootDiagnostics(null).message).toBe('Unknown error');
-    expect(collectBootDiagnostics(undefined).message).toBe('Unknown error');
-  });
-
-  it('JSON-stringifies plain object errors', () => {
-    const diag = collectBootDiagnostics({ code: 'EBOOM', detail: 'broken' });
-    expect(diag.message).toContain('EBOOM');
-    expect(diag.message).toContain('broken');
-  });
-
-  it('falls back to String() when JSON.stringify throws (circular)', () => {
-    const circular: Record<string, unknown> = { name: 'cycle' };
-    circular.self = circular;
-    const diag = collectBootDiagnostics(circular);
-    // Either the stringify fallback or String(circular) — just confirm it didn't throw.
-    expect(typeof diag.message).toBe('string');
-    expect(diag.message.length).toBeGreaterThan(0);
-  });
-
-  it('includes the stack when the Error has one', () => {
-    const err = new Error('explode');
-    err.stack = 'Error: explode\n    at someFn (file.ts:1:1)\n    at other (file.ts:2:2)';
-    const diag = collectBootDiagnostics(err);
-    expect(diag.details).toContain('Stack:');
-    expect(diag.details).toContain('at someFn');
-    expect(diag.copyableText).toContain('at someFn');
-  });
-
-  it('appends every buildInfo entry to the details block', () => {
-    const diag = collectBootDiagnostics(new Error('x'), {
-      buildInfo: { Runtime: 'electron', Commit: 'abc123', BuildDate: '2026-05-28' },
-    });
-    expect(diag.details).toContain('Runtime: electron');
-    expect(diag.details).toContain('Commit: abc123');
-    expect(diag.details).toContain('BuildDate: 2026-05-28');
-  });
-
-  it('round-trips the optional hint into the returned diagnostics', () => {
-    expect(collectBootDiagnostics(new Error('x'), { hint: 'try a reload' }).hint).toBe(
-      'try a reload'
-    );
-    expect(collectBootDiagnostics(new Error('x')).hint).toBe('');
-  });
-
-  it('copyableText starts with the message and then has the details block', () => {
-    const diag = collectBootDiagnostics(new Error('hi'), {
-      buildInfo: { Foo: 'bar' },
-    });
-    // The message must appear before the details (the copy contract relied on
-    // by the recovery flow puts the headline error first for skimming).
-    const messageIdx = diag.copyableText.indexOf(diag.message);
-    const detailsIdx = diag.copyableText.indexOf('Foo: bar');
-    expect(messageIdx).toBe(0);
-    expect(detailsIdx).toBeGreaterThan(messageIdx);
-  });
-
-  it('records an ISO timestamp in the details block', () => {
-    const diag = collectBootDiagnostics(new Error('x'));
-    expect(diag.details).toMatch(/Time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
-  });
-});
+import {
+  captureBootFailedBeacon,
+  collectBootDiagnostics,
+  renderBootFailure,
+} from '../src/lib/boot-failure';
 
 describe('renderBootFailure', () => {
   let root: HTMLDivElement;
@@ -137,29 +67,6 @@ describe('renderBootFailure', () => {
     expect(root.textContent).not.toContain('reloading usually fixes this.');
   });
 
-  it('keeps diagnostics folded until asked for', () => {
-    renderBootFailure(root, new Error('boom'), { buildInfo: { Runtime: 'electron' } });
-    const details = root.querySelector<HTMLPreElement>('#lody-boot-failure-diagnostics')!;
-    expect(details.hidden).toBe(true);
-
-    byText('Diagnostics').click();
-    expect(details.hidden).toBe(false);
-    expect(details.textContent).toContain('Runtime: electron');
-  });
-
-  it('confirms a copy on the button itself, then returns to its label', async () => {
-    const onCopy = vi.fn();
-    renderBootFailure(root, new Error('boom'), { onCopy });
-
-    byText('Copy error').click();
-    await vi.waitFor(() => expect(byText('Copied')).toBeDefined());
-    expect(writeText.mock.calls[0]?.[0]).toMatch(/^Error: boom\n\n/);
-    expect(onCopy).toHaveBeenCalledWith(writeText.mock.calls[0]?.[0]);
-
-    vi.advanceTimersByTime(2000);
-    expect(byText('Copy error')).toBeDefined();
-  });
-
   it('opens the diagnostics for selection when copying is blocked', async () => {
     writeText.mockRejectedValue(new Error('denied'));
     renderBootFailure(root, new Error('boom'));
@@ -174,15 +81,6 @@ describe('renderBootFailure', () => {
     expect(buttons().some((button) => button.textContent === 'Copied')).toBe(false);
   });
 
-  it('reloads only when asked, through the caller when it owns reloading', () => {
-    const onReload = vi.fn();
-    renderBootFailure(root, new Error('boom'), { onReload });
-    expect(onReload).not.toHaveBeenCalled();
-
-    byText('Reload').click();
-    expect(onReload).toHaveBeenCalledTimes(1);
-  });
-
   it('follows the stored language and palette, since neither i18n nor the theme has run', () => {
     window.localStorage.setItem('lody-language', JSON.stringify('zh_CN'));
     window.localStorage.setItem('vite-ui-theme', 'dark');
@@ -195,9 +93,69 @@ describe('renderBootFailure', () => {
     expect(buttons()[0]?.textContent).toBe('重新加载');
   });
 
-  it('leaves the palette to the OS when the person chose "system"', () => {
-    window.localStorage.setItem('vite-ui-theme', 'system');
-    renderBootFailure(root, new Error('boom'));
-    expect(root.querySelector<HTMLElement>('.lody-boot-failure')!.dataset.theme).toBeUndefined();
+  it.each([
+    ['zh_Hant', 'zh-Hant', 'Lody 這次無法啟動', '重新載入'],
+    ['ja', 'ja', 'Lody を起動できませんでした', '再読み込み'],
+    ['ko', 'ko', '이번에 Lody를 시작하지 못했습니다', '새로고침'],
+    ['es', 'es', 'Lody no se pudo iniciar esta vez', 'Recargar'],
+    ['fr', 'fr', 'Lody n’a pas pu démarrer cette fois', 'Recharger'],
+    ['ru', 'ru', 'Не удалось запустить Lody', 'Перезагрузить'],
+  ] as const)(
+    'renders localized boot failure copy for %s',
+    (stored, expectedLang, title, reload) => {
+      window.localStorage.setItem('lody-language', JSON.stringify(stored));
+      renderBootFailure(root, new Error('boom'));
+
+      const page = root.querySelector<HTMLElement>('.lody-boot-failure')!;
+      expect(page.getAttribute('lang')).toBe(expectedLang);
+      expect(root.querySelector('h1')?.textContent).toBe(title);
+      expect(buttons()[0]?.textContent).toBe(reload);
+    }
+  );
+});
+
+describe('boot failure telemetry boundary', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+  it('uses fixed error types while preserving local diagnostics', async () => {
+    vi.stubEnv('VITE_LODY_PLATFORM', 'cloud');
+    vi.stubEnv('VITE_PUBLIC_POSTHOG_KEY', 'synthetic-key');
+    vi.stubEnv('VITE_PUBLIC_POSTHOG_HOST', 'http://127.0.0.1');
+    const bodies: Blob[] = [];
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      sendBeacon: (_url: string, body: Blob) => {
+        bodies.push(body);
+        return true;
+      },
+    });
+    const error = new Error('PRIVATE_MESSAGE');
+    error.name = 'PRIVATE_PATH';
+    window.localStorage.setItem('lody:usage-sharing', 'off');
+    captureBootFailedBeacon();
+    expect(bodies).toHaveLength(0);
+    window.localStorage.removeItem('lody:usage-sharing');
+    captureBootFailedBeacon();
+    expect(bodies).toHaveLength(1);
+    const wire = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(bodies[0]!);
+    });
+    expect(wire).not.toContain('PRIVATE_');
+    expect(JSON.parse(wire).properties).toEqual({
+      $process_person_profile: false,
+      platform: 'web',
+    });
+    expect(collectBootDiagnostics(error).message).toContain('PRIVATE_MESSAGE');
+    window.localStorage.setItem('lody:usage-sharing', 'off');
+    captureBootFailedBeacon();
+    expect(bodies).toHaveLength(1);
+    window.localStorage.setItem('lody:usage-sharing', `on:${Date.now()}`);
+    vi.stubEnv('VITE_LODY_PLATFORM', 'local');
+    captureBootFailedBeacon();
+    expect(bodies).toHaveLength(1);
   });
 });

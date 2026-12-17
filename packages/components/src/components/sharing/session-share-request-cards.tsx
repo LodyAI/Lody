@@ -3,7 +3,7 @@ import { useAtomValue } from 'jotai';
 import { AlertCircle, AlertTriangle, Share2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudMutation, useCloudQueryState } from '@lody/platform/react';
 import type { SessionShareRequest } from '@lody/cloud-api';
 import type { SessionMeta, WorkspaceId } from '@lody/shared';
 import { userAtom } from '@/atoms';
@@ -17,6 +17,7 @@ import { useSessionShareManagement } from '@/hooks/use-session-share-management'
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { shareSurface } from './surface';
+import { SessionSharePlaintextConfirmation } from './session-share-plaintext-confirmation';
 
 const styles = stylex.create({
   unavailable: {
@@ -138,10 +139,17 @@ function RequestCards({
   workspaceId: WorkspaceId;
   session: SessionMeta;
 }) {
-  const requests = useCloudQuery(cloudOperations.sessionSharing.listRequests, {
+  const {
+    data: requests,
+    error,
+    retry,
+  } = useCloudQueryState(cloudOperations.sessionSharing.listRequests, {
     workspaceId,
     sourceSessionId: session.id,
   });
+  if (error) {
+    return <RequestsUnavailable onRetry={retry} />;
+  }
   return (
     <>
       {requests
@@ -192,6 +200,12 @@ function RequestCard({
       setDismissing(false);
     }
   };
+  if (management.plaintextConfirmation)
+    return (
+      <div {...stylex.props(styles.card)}>
+        <SessionSharePlaintextConfirmation management={management} />
+      </div>
+    );
   return (
     <SessionShareConsent
       request={request}

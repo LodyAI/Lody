@@ -24,7 +24,7 @@ presence 阶段与图片回调保护，将隐藏改为显示该阶段。历史�
 现有[问题收尾决策](2026-09-12-turn-question-finalization.zh.md)仍适用：必要清理由
 所属轮次负责。
 
-行为意图：[Spec](../../../../specs/session-finalization-status.zh.md)。
+行为意图：Spec。
 
 ## 验证边界
 

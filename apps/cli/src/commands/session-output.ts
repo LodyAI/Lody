@@ -1,11 +1,12 @@
 import type { MessageContent, SessionHistoryInput, SessionId } from '@lody/shared';
+import { readChatFailureNotice } from '@lody/shared';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryReadPort } from '@/session/session-backend';
 
 export type StructuredSessionOutputMode = 'json' | 'jsonl';
 
 type SessionDocForOutput = Pick<SessionDocument, 'sessionId'>;
-type SessionOutputBackend = Pick<SessionBackend, 'readTurnOutput' | 'subscribeHistory'>;
+type SessionOutputBackend = Pick<SessionHistoryReadPort, 'readTurnOutput' | 'subscribeHistory'>;
 
 export type SessionTurnOutputEvent =
   | {
@@ -104,33 +105,8 @@ const findChatFailureMessage = (
   userTurnId: string
 ): string | undefined => {
   const userTurnIndex = findUserTurnIndex(history, userTurnId);
-  if (userTurnIndex < 0) {
-    return undefined;
-  }
-
-  for (let index = history.length - 1; index > userTurnIndex; index -= 1) {
-    const entry = history[index];
-    if (entry?.role !== 'system' || !Array.isArray(entry.items)) {
-      continue;
-    }
-
-    for (const item of entry.items as MessageContent[]) {
-      const noticeMeta = item.type === 'system_notice' ? item.meta : undefined;
-      if (
-        item.type === 'system_notice' &&
-        item.name === 'chat_failed' &&
-        noticeMeta &&
-        typeof noticeMeta === 'object' &&
-        'message' in noticeMeta &&
-        typeof noticeMeta.message === 'string' &&
-        noticeMeta.message.trim()
-      ) {
-        return noticeMeta.message.trim();
-      }
-    }
-  }
-
-  return undefined;
+  if (userTurnIndex < 0) return undefined;
+  return readChatFailureNotice(history.slice(userTurnIndex + 1))?.message;
 };
 
 export function calculateTurnDurationMs(
@@ -308,4 +284,19 @@ export async function waitForTurnCompletion(options: {
 
     refresh();
   });
+}
+
+/** Summary activity time; creation timestamps remain untouched for ordering/duration. */
+export function sessionHistoryActivityAt(
+  entry: Pick<SessionHistoryInput, 'role' | 'timestamp' | 'finished' | 'endedAt'> | undefined
+): string | undefined {
+  if (
+    entry?.role === 'assistant' &&
+    entry.finished === true &&
+    typeof entry.endedAt === 'number' &&
+    Number.isFinite(entry.endedAt) &&
+    Math.abs(entry.endedAt) <= 8_640_000_000_000_000
+  )
+    return new Date(entry.endedAt).toISOString();
+  return entry?.timestamp;
 }

@@ -1,10 +1,12 @@
+import { encodeSessionFilePath, type SessionFileRoot } from '@lody/shared';
+import { resolveProjectFileTarget } from '@/session/worktree/project-member-access';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import type { ContentBlock } from '@agentclientprotocol/sdk';
+import type { ContentBlock } from '@/agent/drivers/protocol-driver';
 import type {
   AcpSessionNotification,
   MessageContent,
@@ -24,10 +26,7 @@ import { v4 as uuidV4 } from 'uuid';
 
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import {
-  resolveContainedUploadPath,
-  sanitizeAttachmentFileName,
-} from '@/lib/session-file-attachments';
+import { sanitizeAttachmentFileName } from '@/lib/session-file-attachments';
 
 type UploadedACPAgentSessionImage = NonNullable<SessionImageUploadResponse['images']>[number];
 type UploadedACPAgentSessionFile = SessionFilePayload & { downloadUrl: string };
@@ -54,6 +53,7 @@ type MaterializeACPAgentRichContentOptions = {
   sessionId: SessionId;
   notification: AcpSessionNotification;
   logger: Pick<Logger, 'debug' | 'warn'>;
+  resolveSessionFileRoots?: (sessionId: SessionId) => Promise<readonly SessionFileRoot[]>;
   resolveSessionWorkspaceRoot: (sessionId: SessionId) => string | null;
   validateSessionImageUploadPath: (filePath: string) => Promise<ACPAgentUploadableImageFile>;
   uploadSessionImageFile: (args: {
@@ -63,7 +63,7 @@ type MaterializeACPAgentRichContentOptions = {
   }) => Promise<UploadedACPAgentSessionImage>;
   validateSessionFileUploadPath: (
     filePath: string,
-    options?: { containWithin?: string }
+    options?: { baseDir?: string }
   ) => Promise<ACPAgentValidatedUploadFile>;
   uploadValidatedSessionFile: (args: {
     workspaceId: WorkspaceId;
@@ -368,16 +368,27 @@ const materializeACPResourceLinkContent = async (
   }
 
   const workspaceRoot = options.resolveSessionWorkspaceRoot(options.sessionId);
-  if (!workspaceRoot) {
-    throw new Error('Session workspace is not available on this machine');
+  let fileRoots: readonly SessionFileRoot[] = [];
+  if (workspaceRoot) {
+    try {
+      fileRoots = (await options.resolveSessionFileRoots?.(options.sessionId)) ?? [
+        { id: 'main', absolutePath: workspaceRoot },
+      ];
+    } catch {
+      fileRoots = [{ id: 'main', absolutePath: workspaceRoot }];
+    }
   }
-
-  const containedPath = await resolveContainedUploadPath(localPath, workspaceRoot);
+  const target = fileRoots.length > 0 ? resolveProjectFileTarget(fileRoots, localPath) : undefined;
+  const resolvedPath =
+    target?.absolutePath ??
+    (!path.isAbsolute(localPath) && workspaceRoot
+      ? path.resolve(workspaceRoot, localPath)
+      : path.resolve(localPath));
   const mimeType = normalizeACPMimeType(content.mimeType);
 
-  if (shouldTreatACPPathAsImage(containedPath, mimeType)) {
+  if (shouldTreatACPPathAsImage(resolvedPath, mimeType)) {
     try {
-      const image = await options.validateSessionImageUploadPath(containedPath);
+      const image = await options.validateSessionImageUploadPath(resolvedPath);
       const uploaded = await options.uploadSessionImageFile({
         workspaceId: options.workspaceId,
         sessionId: options.sessionId,
@@ -391,15 +402,42 @@ const materializeACPResourceLinkContent = async (
     }
   }
 
-  const file = await options.validateSessionFileUploadPath(containedPath, {
-    containWithin: workspaceRoot,
-  });
+  const file = await options.validateSessionFileUploadPath(
+    resolvedPath,
+    workspaceRoot ? { baseDir: workspaceRoot } : undefined
+  );
   const uploaded = await options.uploadValidatedSessionFile({
     workspaceId: options.workspaceId,
     sessionId: options.sessionId,
     file,
   });
-  return [toFileMessageContent(uploaded)];
+  let verifiedTarget = target;
+  if (verifiedTarget && fileRoots.length > 0) {
+    try {
+      const realFile = await fs.promises.realpath(file.absolutePath);
+      const realRoots = (
+        await Promise.all(
+          fileRoots.map(async (root) => {
+            try {
+              return { ...root, absolutePath: await fs.promises.realpath(root.absolutePath) };
+            } catch {
+              return null;
+            }
+          })
+        )
+      ).filter((root): root is SessionFileRoot => root !== null);
+      if (!resolveProjectFileTarget(realRoots, realFile)) {
+        verifiedTarget = undefined;
+      }
+    } catch {
+      verifiedTarget = undefined;
+    }
+  }
+  return [
+    toFileMessageContent(
+      verifiedTarget ? { ...uploaded, sourcePath: encodeSessionFilePath(verifiedTarget) } : uploaded
+    ),
+  ];
 };
 
 const materializeACPEmbeddedResourceContent = async (

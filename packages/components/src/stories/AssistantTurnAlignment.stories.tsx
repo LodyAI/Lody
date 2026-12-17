@@ -9,22 +9,94 @@
  */
 import type { Meta, StoryObj } from '@storybook/react';
 import { Provider, createStore, useAtomValue } from 'jotai';
-import { expect, waitFor } from 'storybook/test';
+import { expect, userEvent, waitFor } from 'storybook/test';
 import { useState, type ReactNode } from 'react';
-import type { MessageContent, SessionHistoryParsed, SessionId } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type MessageContent,
+  type SessionHistoryParsed,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import type { ChatStreamItem, SessionChatStreamViewProps } from '@/components/ai-gui/view';
-import { MessageRowView, SessionChatStreamView } from '@/components/ai-gui/view';
+import {
+  AssistantTurnFooter,
+  MessageRowView,
+  SessionChatStreamView,
+} from '@/components/ai-gui/view';
 import { runtimeAtom } from '@/atoms';
-import { CONVERSATION_CONTENT_WIDTH_CLASS } from '@/lib/conversation-layout';
-import { cn } from '@/lib/utils';
+import { conversationColumnStyles } from '@/lib/conversation-layout';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { conversation } from '../components/ai-gui/conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationFontSizeAtom } from '@/atoms/settings';
 import { InterfaceFontController } from '@/components/interface-font-controller';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import { SessionPinContext } from '@/components/sessions/session-pin-context';
 import { createConversationViewFromHistory, type ConversationView } from '@/lib/conversation-view';
+const alignmentSceneStyles = stylex.create({
+  viewport: {
+    position: 'relative',
+    height: 900,
+    width: '100%',
+    backgroundColor: 'hsl(var(--background) / 1)',
+  },
+  fill: { height: '100%' },
+  guide: { position: 'relative', height: '100%' },
+  outcome: (height: string) => ({
+    position: 'relative',
+    width: '100%',
+    backgroundColor: 'hsl(var(--background) / 1)',
+    height,
+  }),
+});
+
+const storyLayout = stylex.create({
+  frame: {
+    height: '520px',
+    width: '100%',
+    'background-color': 'hsl(var(--background) / 1)',
+  },
+  frame2: {
+    position: 'relative',
+    height: '520px',
+    width: '100%',
+    'background-color': 'hsl(var(--background) / 1)',
+  },
+  overlay: {
+    'pointer-events': 'none',
+    position: 'absolute',
+    inset: 'calc(var(--spacing) * 0)',
+    'z-index': '10',
+  },
+  overlay2: {
+    position: 'absolute',
+    'inset-block': 'calc(var(--spacing) * 0)',
+    left: 'calc(var(--spacing) * 4)',
+    width: '1px',
+    'background-color': 'color-mix(in oklab, hsl(var(--status-danger) / 1) 70%, transparent)',
+  },
+  frame3: {
+    position: 'relative',
+    height: '1100px',
+    width: '100%',
+    'background-color': 'hsl(var(--background) / 1)',
+  },
+  frame4: {
+    position: 'relative',
+    height: '380px',
+    width: '100%',
+    'background-color': 'hsl(var(--background) / 1)',
+  },
+  frame5: {
+    position: 'relative',
+    height: '900px',
+    width: '100%',
+    'background-color': 'hsl(var(--background) / 1)',
+  },
+});
 
 /**
  * `usePermissionResponse` reports `isReady: !!runtime`, and a NOT-ready card
@@ -170,6 +242,68 @@ const mobileRhythmItems: ChatStreamItem[] = rhythmItems.map((item) =>
 export const ConversationRhythm: Story = {
   args: { sessionId, items: rhythmItems, renderMessageRow },
   render: () => <ConversationRhythmScene />,
+};
+
+const backgroundTaskItems: ChatStreamItem[] = [
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 0,
+    message: {
+      id: 'background-task-user',
+      role: 'user',
+      timestamp: '2026-10-01T08:00:00.000Z',
+      read: true,
+      items: [{ type: 'text', text: 'Run a background build and answer before it finishes.' }],
+    },
+  },
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 1,
+    message: {
+      id: 'background-task-assistant',
+      role: 'assistant',
+      timestamp: '2026-10-01T08:00:01.000Z',
+      finished: true,
+      read: true,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'background-build-call',
+          kind: 'execute',
+          title: 'pnpm build',
+          status: 'completed',
+        },
+        { type: 'text', text: 'The answer is ready; the build is still running.' },
+        {
+          type: 'subagent_task',
+          taskId: 'background-build',
+          taskKind: 'background',
+          actor: 'Bash',
+          status: 'in_progress',
+          description: 'pnpm build',
+          isBackgrounded: true,
+        },
+        {
+          type: 'subagent_task',
+          taskId: 'background-check',
+          taskKind: 'background',
+          actor: 'Bash',
+          status: 'completed',
+          description: 'Check generated files',
+          isBackgrounded: true,
+        },
+      ],
+    },
+  },
+];
+
+export const FinishedAnswerWithRunningBackgroundTasks: Story = {
+  ...ConversationRhythm,
+  name: 'Finished answer with a running background task',
+  args: { ...ConversationRhythm.args, items: backgroundTaskItems },
+  render: () => <ConversationRhythmScene items={backgroundTaskItems} />,
 };
 
 /**
@@ -579,7 +713,7 @@ export const DesktopStreamingTurn: Story = {
   args: { sessionId, items, renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame)}>
       <SessionChatStreamView
         items={items}
         sessionId={sessionId}
@@ -672,11 +806,11 @@ export const DesktopScrollToLatestWorking: Story = {
   args: { sessionId, items: scrollToLatestItems, renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="relative h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame2)}>
       <SessionChatStreamView
         items={scrollToLatestItems}
         sessionId={sessionId}
-        className="h-full"
+        xstyle={alignmentSceneStyles.fill}
         renderMessageRow={renderMessageRow}
         lastAssistantMessageId={scrollToLatestTurn.id}
         agentActivityLabel="Working"
@@ -687,11 +821,15 @@ export const DesktopScrollToLatestWorking: Story = {
   ),
   play: async ({ canvasElement }) => {
     const { button, viewport } = await releaseScrollToLatest(canvasElement);
-    await expect(button.querySelector('.animate-spin')).not.toBeNull();
+    await expect(
+      button.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
+    ).not.toBeNull();
     await button.click();
     await expectAtRealBottom(viewport);
     const visibleButton = await leaveScrollToLatestVisible(canvasElement, viewport);
-    await expect(visibleButton.querySelector('.animate-spin')).not.toBeNull();
+    await expect(
+      visibleButton.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
+    ).not.toBeNull();
   },
 };
 
@@ -699,11 +837,11 @@ export const DesktopScrollToLatestWaiting: Story = {
   args: { sessionId, items: scrollToLatestItems, renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="relative h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame2)}>
       <SessionChatStreamView
         items={scrollToLatestItems}
         sessionId={sessionId}
-        className="h-full"
+        xstyle={alignmentSceneStyles.fill}
         renderMessageRow={renderMessageRow}
         lastAssistantMessageId={scrollToLatestTurn.id}
         agentActivityLabel="Waiting for permission"
@@ -726,7 +864,7 @@ export const DesktopFinishedTurn: Story = {
   args: { sessionId, items: finishedItems, renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame)}>
       <SessionChatStreamView
         items={finishedItems}
         sessionId={sessionId}
@@ -736,6 +874,34 @@ export const DesktopFinishedTurn: Story = {
       />
     </div>
   ),
+};
+
+const footerFixtureStyles = stylex.create({ frame: { padding: 24, minHeight: 300 } });
+
+function InteractiveFinishedFooter() {
+  const [hovered, setHovered] = useState(false);
+  return (
+    <div
+      data-finished-footer-fixture
+      data-hovered={hovered}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      {...stylex.props(footerFixtureStyles.frame)}
+    >
+      <AssistantTurnFooter
+        message={finishedTurn}
+        sessionId={sessionId}
+        showDuration
+        isTurnHovered={hovered}
+        isLatestTurn
+      />
+    </div>
+  );
+}
+
+export const InteractiveFinishedFooterActions: Story = {
+  args: { sessionId, items: finishedItems, renderMessageRow },
+  render: () => <InteractiveFinishedFooter />,
 };
 
 /**
@@ -821,7 +987,7 @@ export const DesktopTurnTimingLive: Story = {
     // Live sync opened well before the last update, so that update counts.
     const [historyLive] = useState(() => ({ sync: 'live' as const, since: Date.now() - 600_000 }));
     return (
-      <div className="h-[520px] w-full bg-background">
+      <div {...stylex.props(storyLayout.frame)}>
         <SessionChatStreamView
           items={[{ type: 'message', sessionId, message: silentLiveTurn, turnIndex: 0 }]}
           sessionId={sessionId}
@@ -856,7 +1022,7 @@ export const DesktopTurnTimingFinished: Story = {
   args: { sessionId, items: [], renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame)}>
       <SessionChatStreamView
         items={[{ type: 'message', sessionId, message: timedFinishedTurn, turnIndex: 0 }]}
         sessionId={sessionId}
@@ -877,7 +1043,7 @@ export const DesktopForkingTurn: Story = {
   args: { sessionId, items: finishedItems, renderMessageRow },
   globals: { theme: 'dark' },
   render: () => (
-    <div className="h-[520px] w-full bg-background">
+    <div {...stylex.props(storyLayout.frame)}>
       <SessionChatStreamView
         items={finishedItems}
         sessionId={sessionId}
@@ -1087,10 +1253,18 @@ const planModeItems: ChatStreamItem[] = [
 
 /** Story-only guide at the column's content edge. */
 const RailGuide = () => (
-  <div aria-hidden className="pointer-events-none absolute inset-0 z-10">
-    <div className={cn(CONVERSATION_CONTENT_WIDTH_CLASS, 'relative h-full')}>
+  <div aria-hidden {...stylex.props(storyLayout.overlay)}>
+    <div
+      className={cn(
+        stylex.props(
+          conversationColumnStyles.base,
+          conversationColumnStyles.capped,
+          alignmentSceneStyles.guide
+        ).className
+      )}
+    >
       {/* `left-4` == the `sm:px-4` gutter, i.e. where every top-level row starts. */}
-      <div className="absolute inset-y-0 left-4 w-px bg-status-danger/70" />
+      <div {...stylex.props(storyLayout.overlay2)} />
     </div>
   </div>
 );
@@ -1123,16 +1297,21 @@ const planExitOutcomeTurn = (
       toolCallId: `${id}-plan-exit`,
       title: 'Ready to code?',
       kind: 'switch_mode',
-      status: 'completed',
-      /* CLAUDE's shape: `ExitPlanMode` carries the plan as a `content` text
-         block, so the card renders it above the outcome and there is no
-         separate `proposed_plan` item. */
+      status:
+        outcome.outcome === 'selected' && outcome.optionId === 'reject' ? 'failed' : 'completed',
+      // Claude retains the plan input when rejection replaces the tool content.
+      rawInput: {
+        plan: '**Plan**\n\n1. Drop the per-shell horizontal pads.\n2. Re-measure against the rail guide.',
+      },
       content: [
         {
           type: 'content',
           content: {
             type: 'text',
-            text: '**Plan**\n\n1. Drop the per-shell horizontal pads.\n2. Re-measure against the rail guide.',
+            text:
+              outcome.outcome === 'selected' && outcome.optionId === 'reject'
+                ? "The user doesn't want to proceed with this tool use."
+                : '**Plan**\n\n1. Drop the per-shell horizontal pads.\n2. Re-measure against the rail guide.',
           },
         },
       ],
@@ -1140,7 +1319,7 @@ const planExitOutcomeTurn = (
         requestId: `${id}-permission`,
         options: [
           { optionId: 'approve', name: 'Yes, implement the plan', kind: 'allow_once' },
-          { optionId: 'reject', name: 'No, and tell Codex what to change', kind: 'reject_once' },
+          { optionId: 'reject', name: 'No, keep planning', kind: 'reject_once' },
         ],
         outcome,
       },
@@ -1149,7 +1328,7 @@ const planExitOutcomeTurn = (
   ],
 });
 
-const outcomeStory = (message: SessionHistoryParsed, height = 'h-[320px]'): Story => ({
+const outcomeStory = (message: SessionHistoryParsed, height = '320px'): Story => ({
   args: {
     sessionId,
     items: [{ type: 'message', sessionId, message, turnIndex: 0 } as const],
@@ -1158,7 +1337,7 @@ const outcomeStory = (message: SessionHistoryParsed, height = 'h-[320px]'): Stor
   globals: { theme: 'dark' },
   render: () => (
     <WithRuntime>
-      <div className={cn('relative w-full bg-background', height)}>
+      <div {...stylex.props(alignmentSceneStyles.outcome(height))}>
         <SessionChatStreamView
           items={[{ type: 'message', sessionId, message, turnIndex: 0 } as const]}
           sessionId={sessionId}
@@ -1325,7 +1504,7 @@ export const DesktopPlanAdapterParity: Story = {
   globals: { theme: 'dark' },
   render: () => (
     <WithRuntime>
-      <div className="relative h-[1100px] w-full bg-background">
+      <div {...stylex.props(storyLayout.frame3)}>
         <SessionChatStreamView
           items={parityTurns.map(
             (message, turnIndex) => ({ type: 'message', sessionId, message, turnIndex }) as const
@@ -1339,10 +1518,7 @@ export const DesktopPlanAdapterParity: Story = {
   ),
 };
 
-export const DesktopPlanAwaitingDecision: Story = outcomeStory(
-  planAwaitingDecisionTurn,
-  'h-[760px]'
-);
+export const DesktopPlanAwaitingDecision: Story = outcomeStory(planAwaitingDecisionTurn, '760px');
 
 export const DesktopPlanDenied: Story = outcomeStory(
   planExitOutcomeTurn('alignment-plan-denied', { outcome: 'selected', optionId: 'reject' })
@@ -1428,7 +1604,7 @@ export const DesktopCommandSteps: Story = {
   globals: { theme: 'dark' },
   render: () => (
     <WithRuntime>
-      <div className="relative h-[380px] w-full bg-background">
+      <div {...stylex.props(storyLayout.frame4)}>
         <SessionChatStreamView
           items={[{ type: 'message', sessionId, message: commandStepsTurn, turnIndex: 0 } as const]}
           sessionId={sessionId}
@@ -1446,7 +1622,7 @@ export const DesktopPlanModeTurn: Story = {
   globals: { theme: 'dark' },
   render: () => (
     <WithRuntime>
-      <div className="relative h-[900px] w-full bg-background">
+      <div {...stylex.props(storyLayout.frame5)}>
         <SessionChatStreamView
           items={planModeItems}
           sessionId={sessionId}
@@ -1458,4 +1634,222 @@ export const DesktopPlanModeTurn: Story = {
       </div>
     </WithRuntime>
   ),
+};
+
+const dshStore = createStore();
+dshStore.set(runtimeAtom, stubRuntime as never);
+dshStore.set(sessionMetaCacheAtom, {
+  [getSessionRoomId(sessionId)]: { cliType: 'builtin', agentType: 'deepseek' } as SessionMeta,
+});
+const dshMessage: SessionHistoryParsed = {
+  id: 'dsh-independent-prose',
+  role: 'assistant',
+  read: true,
+  timestamp: '2026-10-22T08:00:00.000Z',
+  finished: true,
+  items: [
+    { type: 'thought', text: '先检查输入边界，再执行测试。' },
+    {
+      type: 'tool_call',
+      toolCallId: 'dsh-command',
+      kind: 'execute',
+      status: 'completed',
+      title: 'pnpm test',
+      content: [{ type: 'content', content: { type: 'text', text: 'Synthetic command output' } }],
+    },
+    { type: 'thought', text: '命令完成，先核对输出。' },
+    { type: 'text', text: '测试已经返回，继续核对结果。' },
+    { type: 'thought', text: '命令完成后，这段思考仍然独立可读。' },
+    { type: 'text', text: '检查完成。' },
+  ],
+};
+const dshItems: ChatStreamItem[] = [
+  { type: 'message', sessionId, message: dshMessage, turnIndex: 0 },
+];
+
+/** Completed DSH work folds together; expanded prose retains answer typography. */
+export const DeepSeekIndependentProse: Story = {
+  play: async ({ canvasElement }) => {
+    const workedButton = () =>
+      canvasElement.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    await waitFor(async () => {
+      await expect(workedButton()).not.toBeNull();
+      await expect(canvasElement.textContent).toContain('检查完成。');
+      await expect(canvasElement.textContent).not.toContain('先检查输入边界，再执行测试。');
+      await expect(canvasElement.textContent).not.toContain('测试已经返回，继续核对结果。');
+    });
+    await userEvent.click(workedButton());
+    await waitFor(async () => {
+      await expect(canvasElement.textContent).not.toContain('先检查输入边界，再执行测试。');
+      await expect(
+        canvasElement.querySelectorAll('button[data-conversation-disclosure="group"]').length
+      ).toBe(3);
+    });
+    await userEvent.click(
+      canvasElement.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')[1]!
+    );
+    await waitFor(async () => {
+      const paragraphs = Array.from(canvasElement.querySelectorAll('p'));
+      const thought = paragraphs.find(
+        (node) => node.textContent === '先检查输入边界，再执行测试。'
+      );
+      const answer = paragraphs.find((node) => node.textContent === '检查完成。');
+      await expect(thought).toBeDefined();
+      await expect(answer).toBeDefined();
+      const thoughtStyle = getComputedStyle(thought!);
+      const answerStyle = getComputedStyle(answer!);
+      for (const property of ['font-family', 'font-size', 'font-weight', 'line-height']) {
+        await expect(thoughtStyle.getPropertyValue(property)).toBe(
+          answerStyle.getPropertyValue(property)
+        );
+      }
+      await expect(thoughtStyle.color).not.toBe(answerStyle.color);
+      await expect(
+        Math.abs(thought!.getBoundingClientRect().left - answer!.getBoundingClientRect().left)
+      ).toBeLessThan(1);
+      await expect(canvasElement.textContent).toContain('命令完成，先核对输出。');
+      await expect(canvasElement.textContent).not.toContain('Synthetic command output');
+      await expect(canvasElement.textContent).toContain('测试已经返回，继续核对结果。');
+    });
+    await userEvent.click(workedButton());
+    await waitFor(async () => {
+      await expect(canvasElement.textContent).not.toContain('先检查输入边界，再执行测试。');
+      await expect(canvasElement.textContent).toContain('检查完成。');
+    });
+  },
+  args: { sessionId, items: dshItems, renderMessageRow },
+  render: () => (
+    <Provider store={dshStore}>
+      <ConversationRhythmScene items={dshItems} />
+    </Provider>
+  ),
+};
+
+/** A streaming DSH turn with the same rail guide as the plan examples. */
+export const DeepSeekThinking: Story = {
+  args: { sessionId, items: dshItems, renderMessageRow },
+  globals: { theme: 'dark' },
+  render: () => {
+    const message: SessionHistoryParsed = {
+      ...dshMessage,
+      id: 'dsh-thinking-preview',
+      finished: false,
+      items: [
+        {
+          type: 'thought',
+          text: [
+            'First, trace the message from the provider to the conversation view. The output can contain **structured Markdown**, not just plain paragraphs.',
+            '',
+            '| Content | Expected behavior | Check |',
+            '| --- | --- | --- |',
+            '| Paragraph | Align with the thought label | Inspect the left edge |',
+            '| Table | Keep columns readable | Scroll if the viewport is narrow |',
+            '| Code block | Preserve syntax highlighting | Compare both edges with the answer |',
+            '',
+            'Next, verify the rendering path:',
+            '',
+            '1. Find the `thought` item and preserve its original text.',
+            '2. Render Markdown while the response is streaming.',
+            '3. Check the finished state and search highlighting.',
+            '',
+            '```ts',
+            'const visibleItems = message.items.filter((item) =>',
+            "  item.type === 'thought' || item.type === 'text'",
+            ');',
+            '',
+            'for (const item of visibleItems) {',
+            '  renderMarkdown(item.text);',
+            '}',
+            '```',
+            '',
+            '> Keep the original order when a tool call arrives between thoughts.',
+          ].join('\n'),
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'preview-read',
+          title: 'Read conversation layout',
+          kind: 'read',
+          status: 'completed',
+        },
+        { type: 'text', text: 'The layout uses a shared left edge for the conversation.' },
+        {
+          type: 'thought',
+          text: 'The tool returned successfully. Check the remaining cases:\n\n- A long line should wrap without moving the whole conversation.\n- Inline `code` and **emphasis** should remain readable.\n- A [link](https://example.com) should keep its usual treatment.',
+        },
+        { type: 'text', text: 'The updated display is ready for review.\n\n```sh\npnpm test\n```' },
+      ],
+    };
+    return (
+      <Provider store={dshStore}>
+        <div {...stylex.props(alignmentSceneStyles.viewport)}>
+          <SessionChatStreamView
+            sessionId={sessionId}
+            items={[{ type: 'message', sessionId, message, turnIndex: 0 }]}
+            lastAssistantMessageId={message.id}
+            renderMessageRow={renderMessageRow}
+          />
+          <RailGuide />
+        </div>
+      </Provider>
+    );
+  },
+};
+
+/** Alternating thoughts and commands share one disclosure while work streams. */
+export const AdjacentThoughtsAndTools: Story = {
+  args: { sessionId, items: [], renderMessageRow },
+  globals: { theme: 'dark', locale: 'zh_CN' },
+  render: () => {
+    const message: SessionHistoryParsed = {
+      ...dshMessage,
+      id: 'adjacent-thoughts-and-tools',
+      finished: false,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'adjacent-inspect',
+          kind: 'execute',
+          status: 'completed',
+          title: 'git diff --stat',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'adjacent-find',
+          kind: 'execute',
+          status: 'completed',
+          title: 'rg activity_group view.tsx',
+        },
+        { type: 'thought', text: '找到分组逻辑了，接下来检查展开状态。' },
+        {
+          type: 'tool_call',
+          toolCallId: 'adjacent-test',
+          kind: 'execute',
+          status: 'completed',
+          title: 'pnpm test chat-virtual-rows-identity',
+        },
+        { type: 'thought', text: '相邻思考和工具已合并，继续确认内容顺序。' },
+        {
+          type: 'tool_call',
+          toolCallId: 'adjacent-check',
+          kind: 'execute',
+          status: 'completed',
+          title: 'git diff --check',
+        },
+        { type: 'thought', text: '检查通过，展开后仍按原来的顺序显示。' },
+      ],
+    };
+    return (
+      <Provider store={dshStore}>
+        <div {...stylex.props(rhythmStyles.frame)}>
+          <SessionChatStreamView
+            sessionId={sessionId}
+            items={[{ type: 'message', sessionId, message, turnIndex: 0 }]}
+            lastAssistantMessageId={message.id}
+            renderMessageRow={renderMessageRow}
+          />
+        </div>
+      </Provider>
+    );
+  },
 };

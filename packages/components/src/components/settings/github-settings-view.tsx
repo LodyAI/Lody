@@ -1,9 +1,12 @@
+import { parseGithubProjectKey, getGithubProjectKey } from '@lody/shared/session-visibility';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowUpRight, Lock, Search } from 'lucide-react';
 import { Avatar } from '@lody/ui/avatar';
+import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
@@ -17,6 +20,8 @@ import type { GitHubPersonalIdentitySettingsCardProps } from './integrations-set
 import type { SettingsWorkspaceRepoWithStatus } from './settings-data-cache';
 import { settingsMaterial as material } from './material.stylex';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { useAtomValue } from 'jotai';
+import { settingsSelectedProjectKeyAtom } from '@/atoms';
 
 const INSTALLATIONS_URL = 'https://github.com/settings/installations';
 
@@ -24,6 +29,12 @@ const INSTALLATIONS_URL = 'https://github.com/settings/installations';
 const SEARCH_THRESHOLD = 5;
 
 const styles = stylex.create({
+  embedded: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: material.pageGap,
+    minWidth: 0,
+  },
   /** Private is a standing fact about every such row: a quiet glyph, not a pill per row. */
   private: { flexShrink: 0, width: '12px', height: '12px', color: colors.tertiaryLabel },
   /** Who Lody acts as, said in the helper line: the face and the handle. */
@@ -66,15 +77,18 @@ export interface GitHubSettingsViewProps {
   /** The workspace session is ready for authenticated writes. */
   workspaceReady: boolean;
   connecting: boolean;
+  installationNotice?: ReactNode;
   onConnect: () => void;
   identity: GitHubPersonalIdentitySettingsCardProps;
   repos: SettingsWorkspaceRepoWithStatus[];
   reposLoading: boolean;
   onToggleRepo: (repoFullName: string, enabled: boolean) => void;
+  /** True when rendered inside the unified Git integrations container (avoids nested container margins). */
+  embedded?: boolean;
 }
 
 /**
- * Settings > GitHub on desktop. Three questions, each answered by the surface
+ * Settings > Git integrations > GitHub on desktop. Three questions, each answered by the surface
  * that owns it: is the App installed and what can it reach (the App row states
  * it), who does Lody act as (the identity row names the account), and which
  * repositories may it use (one card per owner, each counting its own).
@@ -83,14 +97,31 @@ export function GitHubSettingsView({
   canManage,
   workspaceReady,
   connecting,
+  installationNotice,
   onConnect,
   identity,
   repos,
   reposLoading,
   onToggleRepo,
+  embedded = false,
 }: GitHubSettingsViewProps) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const requestedProjectKey = useAtomValue(settingsSelectedProjectKeyAtom);
   const [search, setSearch] = useState('');
+  const repoRowRefs = useRef(new Map<string, HTMLDivElement>());
+  const requestedRepoFullName = requestedProjectKey
+    ? parseGithubProjectKey(requestedProjectKey)
+    : null;
+  useEffect(() => {
+    if (requestedRepoFullName) setSearch(requestedRepoFullName);
+  }, [requestedRepoFullName]);
+  useEffect(() => {
+    if (!requestedRepoFullName) return;
+    repoRowRefs.current
+      .get(requestedRepoFullName)
+      ?.scrollIntoView({ block: 'center', behavior: 'auto' });
+  }, [requestedRepoFullName, repos]);
   const query = search.trim().toLowerCase();
   const enabledCount = useMemo(() => repos.filter((repo) => repo.enabled).length, [repos]);
   const owners = useMemo(() => groupByOwner(repos, query), [repos, query]);
@@ -110,7 +141,8 @@ export function GitHubSettingsView({
         );
 
   return (
-    <div {...stylex.props(surface.container)}>
+    <div {...stylex.props(embedded ? styles.embedded : surface.container)}>
+      {installationNotice}
       <CompactSection>
         <CompactRow
           label="GitHub App"
@@ -193,9 +225,31 @@ export function GitHubSettingsView({
                 }
               >
                 {owner.repos.map((repo) => (
-                  <div key={repo.repoFullName} {...stylex.props(styles.repo)}>
+                  <div
+                    key={repo.repoFullName}
+                    ref={(node) => {
+                      if (node) repoRowRefs.current.set(repo.repoFullName, node);
+                      else repoRowRefs.current.delete(repo.repoFullName);
+                    }}
+                    {...stylex.props(styles.repo)}
+                  >
                     <span {...stylex.props(styles.repoName)} title={repo.repoFullName}>
-                      {repoName(repo.repoFullName)}
+                      {repo.enabled ? (
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="small"
+                          onClick={() =>
+                            openSettings('projects', {
+                              projectKey: getGithubProjectKey(repo.repoFullName),
+                            })
+                          }
+                        >
+                          {repoName(repo.repoFullName)}
+                        </Button>
+                      ) : (
+                        repoName(repo.repoFullName)
+                      )}
                     </span>
                     {repo.private ? (
                       <Lock
@@ -275,7 +329,7 @@ function IdentityRow({
   ) : authorized ? (
     <span {...stylex.props(styles.identity)}>
       <Avatar.Root size="mini">
-        {avatarUrl ? <Avatar.Image src={avatarUrl} alt="" /> : null}
+        <CachedAvatarImage src={avatarUrl} alt="" />
         <Avatar.Fallback>{(profile?.login ?? '?').slice(0, 1).toUpperCase()}</Avatar.Fallback>
       </Avatar.Root>
       <span>
@@ -301,7 +355,7 @@ function IdentityRow({
       label={t('settings.integrations.github.personalIdentityRowLabel', 'Act as you')}
       helper={helper}
     >
-      {enabled && !authorized && canAuthorize ? (
+      {!authorized && canAuthorize ? (
         <Button
           variant="secondary"
           size="small"

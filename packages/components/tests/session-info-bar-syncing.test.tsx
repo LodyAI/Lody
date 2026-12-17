@@ -1,15 +1,24 @@
 // @vitest-environment jsdom
-
+import { Provider, createStore } from 'jotai';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SESSION_GOAL_COMMANDS, type SessionGoalMessage } from '@lody/shared';
+import {
+  getLodyMachinePresenceKey,
+  getServerNow,
+  SESSION_GOAL_COMMANDS,
+  type LodyPresenceInstanceId,
+  type RoostHistorySyncState,
+  type SessionGoalMessage,
+} from '@lody/shared';
+import { toastManager } from '../src/lib/toast';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '../src/components/sessions/session-machine-info';
+import { SessionStatusStrip } from '../src/components/sessions/session-status-strip';
+import { createTestI18n, withTestI18n } from './test-i18n';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (_key: string, fallback: string) => fallback }),
-}));
+const testI18n = createTestI18n();
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -56,78 +65,149 @@ describe('SessionInfoBar ambient information', () => {
     container.remove();
   });
 
-  it('renders the bar for syncing alone on a context-less session', () => {
-    act(() => {
-      root.render(<SessionInfoBar {...CONTEXT_LESS_PROPS} syncing />);
-    });
-
-    expect(container.textContent).toContain('Syncing');
-    // Sync-only mode: no staged item, no divider — the spinner keeps its
-    // right-edge pin via the ml-auto wrapper.
-    const wrapper = container.querySelector('.ml-auto');
-    expect(wrapper).not.toBeNull();
-    expect(wrapper?.textContent).toContain('Syncing');
+  it('shows Roost history status only when there is something to report', () => {
+    const renderSync = (historySync: RoostHistorySyncState) =>
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar {...CONTEXT_LESS_PROPS} historySync={historySync} />,
+            testI18n
+          )
+        )
+      );
+    for (const historySync of [
+      { source: 'machine', phase: 'idle' },
+      { source: 'streams', phase: 'ready' },
+    ] as const) {
+      renderSync(historySync);
+      expect(container.textContent).toBe('');
+      expect(container.querySelector('[role="status"]')).toBeNull();
+    }
+    renderSync({ source: 'machine', phase: 'pending' });
+    const pending = container.querySelector('[role="status"]')?.textContent;
+    expect(pending).toBe('Waiting for cloud publication');
+    renderSync({ source: 'streams', phase: 'ready', newerVersionPending: true });
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      'Showing the previous version'
+    );
+    expect(container.textContent).not.toContain('History from');
   });
 
-  it('says Updating while a cached conversation catches up, and hides for a null status', () => {
+  it.each([false, true])(
+    'opens zero-line changes by file count and keeps mixed text totals (compact=%s)',
+    (compact) => {
+      function Harness({ diff }: { diff: { add: number; del: number; files?: number } }) {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compact}
+              diffStat={diff}
+              onOpenAllChanges={() => setOpen(true)}
+            />
+            {open ? (
+              <div role="region" aria-label="Workspace changes">
+                image.bin
+              </div>
+            ) : null}
+          </>
+        );
+      }
+      act(() =>
+        root.render(withTestI18n(<Harness diff={{ add: 0, del: 0, files: 2 }} />, testI18n))
+      );
+      const entry = container.querySelector<HTMLButtonElement>('button[aria-label="All Changes"]');
+      expect(entry?.textContent).toBe('2 files');
+      expect(entry?.disabled).toBe(false);
+      act(() =>
+        root.render(withTestI18n(<Harness diff={{ add: 0, del: 0, files: 3 }} />, testI18n))
+      );
+      expect(container.querySelector('button[aria-label="All Changes"]')?.textContent).toBe(
+        '3 files'
+      );
+      act(() => entry!.click());
+      expect(container.querySelector('[aria-label="Workspace changes"]')?.textContent).toBe(
+        'image.bin'
+      );
+      act(() =>
+        root.render(withTestI18n(<Harness diff={{ add: 3, del: 1, files: 2 }} />, testI18n))
+      );
+      expect(container.querySelector('button[aria-label="All Changes"]')?.textContent).toBe('+3−1');
+      act(() =>
+        root.render(withTestI18n(<Harness diff={{ add: 3, del: 1, files: 0 }} />, testI18n))
+      );
+      expect(container.querySelector('button[aria-label="All Changes"]')).toBeNull();
+      act(() => root.render(withTestI18n(<Harness diff={{ add: 3, del: 1 }} />, testI18n)));
+      expect(container.querySelector('button[aria-label="All Changes"]')?.textContent).toBe('+3−1');
+    }
+  );
+
+  it('says Syncing while a cached conversation catches up, and hides for a null status', () => {
     act(() => {
-      root.render(<SessionInfoBar {...CONTEXT_LESS_PROPS} syncStatus="updating" />);
+      root.render(
+        withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} syncStatus="updating" />, testI18n)
+      );
     });
-    expect(container.querySelector('.ml-auto')?.textContent).toContain('Updating');
+    expect(container.querySelector('[data-sync-indicator]')?.textContent).toContain('Syncing');
 
     // An explicit null status wins over the legacy flag: nothing to announce.
     act(() => {
-      root.render(<SessionInfoBar {...CONTEXT_LESS_PROPS} syncing syncStatus={null} />);
-    });
-    expect(container.textContent).toBe('');
-  });
-
-  it('still hides the bar entirely with no items and no syncing', () => {
-    act(() => {
-      root.render(<SessionInfoBar {...CONTEXT_LESS_PROPS} />);
-    });
-
-    // No bar is shown: only the hidden spacer that keeps the composer's gap.
-    expect(container.textContent).toBe('');
-    expect(container.querySelector('button, [role]')).toBeNull();
-    expect(container.children).toHaveLength(1);
-    expect(container.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
-  });
-
-  it('renders a simulator-only action and keeps browser and simulator actions independent', () => {
-    function Actions({ withBrowser = false }: { withBrowser?: boolean }) {
-      const [opened, setOpened] = useState('');
-      return (
-        <>
-          <SessionInfoBar
-            {...CONTEXT_LESS_PROPS}
-            onOpenIosSimulator={() => setOpened('Simulator')}
-            onOpenBrowser={withBrowser ? () => setOpened('Browser') : undefined}
-          />
-          <output>{opened}</output>
-        </>
+      root.render(
+        withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} syncing syncStatus={null} />, testI18n)
       );
-    }
-    act(() => root.render(<Actions />));
-    const action = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="iOS Simulator"]'
-    )!;
-    expect(action).not.toBeNull();
-    act(() => action.click());
-    expect(container.querySelector('output')?.textContent).toBe('Simulator');
-    expect(container.querySelector('button[aria-label="Open preview"]')).toBeNull();
-    act(() => root.render(<Actions withBrowser />));
-    act(() =>
-      container.querySelector<HTMLButtonElement>('button[aria-label="Open preview"]')!.click()
-    );
-    expect(container.querySelector('output')?.textContent).toBe('Browser');
-    act(() => action.click());
-    expect(container.querySelector('output')?.textContent).toBe('Simulator');
+    });
+    expect(container.textContent).toBe('');
   });
+
+  it.each([false, true])(
+    'chooses either simulator from one popover (compact=%s)',
+    (compactMachineInfo) => {
+      const openIos = vi.fn();
+      const openAndroid = vi.fn();
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compactMachineInfo}
+              onOpenIosSimulator={openIos}
+              onOpenAndroidEmulator={openAndroid}
+            />,
+            testI18n
+          )
+        )
+      );
+      const trigger = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="iOS Simulator / Android Emulator"]'
+      );
+      expect(trigger).not.toBeNull();
+      expect(container.querySelectorAll('button')).toHaveLength(1);
+      for (const label of ['Android Emulator', 'iOS Simulator']) {
+        act(() => trigger!.click());
+        const dialog = document.body.querySelector('[role="dialog"]');
+        expect(dialog).not.toBeNull();
+        const option = Array.from(dialog!.querySelectorAll('button')).find(
+          (button) => button.textContent === label
+        );
+        expect(option).toBeDefined();
+        act(() => option!.click());
+        expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+        expect(openAndroid).toHaveBeenCalledTimes(1);
+        expect(openIos).toHaveBeenCalledTimes(label === 'iOS Simulator' ? 1 : 0);
+      }
+    }
+  );
 
   it('shows the execution target alone while keeping owner details out of the resting bar', () => {
-    act(() => root.render(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} />));
+    act(() =>
+      root.render(
+        withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} />, testI18n)
+      )
+    );
     expect(container.textContent).toBe(MACHINE.name);
+    const surface = container.querySelector('[data-info-bar-surface]');
+    expect(surface).not.toBeNull();
     expect(container.querySelector('img')).toBeNull();
     expect(document.body.textContent).not.toContain('Maya Chen');
     act(() => container.querySelector<HTMLButtonElement>('button')!.click());
@@ -140,11 +220,14 @@ describe('SessionInfoBar ambient information', () => {
   it('opens full machine details from the mobile icon without guessing the local device', () => {
     act(() =>
       root.render(
-        <SessionInfoBar
-          {...CONTEXT_LESS_PROPS}
-          machine={{ ...MACHINE, isCurrent: undefined }}
-          compactMachineInfo
-        />
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            machine={{ ...MACHINE, isCurrent: undefined }}
+            compactMachineInfo
+          />,
+          testI18n
+        )
       )
     );
     const trigger = container.querySelector<HTMLButtonElement>(
@@ -162,77 +245,35 @@ describe('SessionInfoBar ambient information', () => {
     expect(card.textContent).not.toContain('Another device');
   });
 
-  it('keeps mobile privacy and repository actions independent of machine details', () => {
-    function PrivateSession() {
-      const [opened, setOpened] = useState('');
-      return (
-        <>
-          <SessionInfoBar
-            {...CONTEXT_LESS_PROPS}
-            machine={MACHINE}
-            compactMachineInfo
-            projectName="LodyAI/Lody"
-            diffStat={{ add: 128, del: 42 }}
-            privateAccessStatus={{
-              label: 'Private · Only you',
-              description: 'Only you can access this private session',
-              onAction: () => setOpened('Sharing'),
-            }}
-            contextActions={[
-              { id: 'create-pr', label: 'Create PR', onClick: () => setOpened('Create PR') },
-            ]}
-          />
-          <output>{opened}</output>
-        </>
-      );
-    }
-    act(() => root.render(<PrivateSession />));
-    act(() =>
-      container
-        .querySelector<HTMLButtonElement>(
-          'button[aria-label="Only you can access this private session"]'
-        )!
-        .click()
-    );
-    expect(container.querySelector('output')?.textContent).toBe('Sharing');
-    const createPr = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
-      (button) => button.textContent === 'Create PR'
-    )!;
-    expect(createPr).toBeDefined();
-    act(() => createPr.click());
-    expect(container.querySelector('output')?.textContent).toBe('Create PR');
-    act(() =>
-      container
-        .querySelector<HTMLButtonElement>(`button[aria-label="Machine details: ${MACHINE.name}"]`)!
-        .click()
-    );
-    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(MACHINE.name);
-    expect(container.querySelector('output')?.textContent).toBe('Create PR');
-  });
-
   it.each([
     { layout: 'desktop', compact: false },
     { layout: 'mobile', compact: true },
   ])('keeps the machine accessible as other items take the stage on $layout', ({ compact }) => {
     act(() =>
       root.render(
-        <SessionInfoBar
-          status={null}
-          machine={MACHINE}
-          compactMachineInfo={compact}
-          projectName="LodyAI/Lody"
-        />
+        withTestI18n(
+          <SessionInfoBar
+            status={null}
+            machine={MACHINE}
+            compactMachineInfo={compact}
+            projectName="LodyAI/Lody"
+          />,
+          testI18n
+        )
       )
     );
     act(() =>
       root.render(
-        <SessionInfoBar
-          status={null}
-          machine={MACHINE}
-          compactMachineInfo={compact}
-          projectName="LodyAI/Lody"
-          goal={ACTIVE_GOAL}
-        />
+        withTestI18n(
+          <SessionInfoBar
+            status={null}
+            machine={MACHINE}
+            compactMachineInfo={compact}
+            projectName="LodyAI/Lody"
+            goal={ACTIVE_GOAL}
+          />,
+          testI18n
+        )
       )
     );
     expect(
@@ -259,10 +300,13 @@ describe('SessionInfoBar ambient information', () => {
     (onlineStatus) => {
       act(() =>
         root.render(
-          <SessionInfoBar
-            {...CONTEXT_LESS_PROPS}
-            machine={{ ...MACHINE, ownerName: null, onlineStatus }}
-          />
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              machine={{ ...MACHINE, ownerName: null, onlineStatus }}
+            />,
+            testI18n
+          )
         )
       );
       expect(container.textContent).toBe(MACHINE.name);
@@ -283,24 +327,34 @@ describe('SessionInfoBar ambient information', () => {
     ({ compact }) => {
       act(() =>
         root.render(
-          <SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} compactMachineInfo={compact} />
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              machine={MACHINE}
+              compactMachineInfo={compact}
+            />,
+            testI18n
+          )
         )
       );
       act(() => container.querySelector<HTMLButtonElement>('button')!.click());
       expect(document.body.textContent).toContain('Maya Chen');
       act(() =>
         root.render(
-          <SessionInfoBar
-            {...CONTEXT_LESS_PROPS}
-            compactMachineInfo={compact}
-            machine={{
-              ...MACHINE,
-              machineId: 'machine-2' as SessionMachineInfo['machineId'],
-              name: 'Build Server',
-              isOwn: true,
-              isCurrent: true,
-            }}
-          />
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compact}
+              machine={{
+                ...MACHINE,
+                machineId: 'machine-2' as SessionMachineInfo['machineId'],
+                name: 'Build Server',
+                isOwn: true,
+                isCurrent: true,
+              }}
+            />,
+            testI18n
+          )
         )
       );
       expect(container.textContent).toBe(compact ? '' : 'Build Server');
@@ -313,7 +367,10 @@ describe('SessionInfoBar ambient information', () => {
       expect(document.body.textContent).toContain('This device');
       act(() =>
         root.render(
-          <SessionInfoBar {...CONTEXT_LESS_PROPS} machine={null} compactMachineInfo={compact} />
+          withTestI18n(
+            <SessionInfoBar {...CONTEXT_LESS_PROPS} machine={null} compactMachineInfo={compact} />,
+            testI18n
+          )
         )
       );
       expect(container.textContent).toBe('');
@@ -322,24 +379,18 @@ describe('SessionInfoBar ambient information', () => {
     }
   );
 
-  it('renders the indicator alongside context when items are present', () => {
-    act(() => {
-      root.render(<SessionInfoBar status={null} projectName="loro-dev/lody" syncing />);
-    });
-
-    expect(container.textContent).toContain('loro-dev/lody');
-    expect(container.textContent).toContain('Syncing');
-  });
-
   it('keeps a neutral goal read-only when no commands are supported', () => {
     act(() => {
       root.render(
-        <SessionInfoBar
-          {...CONTEXT_LESS_PROPS}
-          goal={ACTIVE_GOAL}
-          goalCommands={[]}
-          onGoalCommand={vi.fn()}
-        />
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            goal={ACTIVE_GOAL}
+            goalCommands={[]}
+            onGoalCommand={vi.fn()}
+          />,
+          testI18n
+        )
       );
     });
 
@@ -349,41 +400,20 @@ describe('SessionInfoBar ambient information', () => {
     expect(document.body.textContent).not.toContain('Clear');
   });
 
-  it('shows and dispatches Codex prompt-bridge goal commands', () => {
-    const onGoalCommand = vi.fn();
-    act(() => {
-      root.render(
-        <SessionInfoBar
-          {...CONTEXT_LESS_PROPS}
-          goal={ACTIVE_GOAL}
-          goalCommands={SESSION_GOAL_COMMANDS}
-          onGoalCommand={onGoalCommand}
-        />
-      );
-    });
-
-    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Goal"]')?.click());
-    const pauseButton = Array.from(document.body.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Pause'
-    );
-    expect(pauseButton).toBeDefined();
-    expect(document.body.textContent).toContain('Clear');
-
-    act(() => pauseButton?.click());
-    expect(onGoalCommand).toHaveBeenCalledWith('pause', ACTIVE_GOAL);
-  });
-
   it('shows and dispatches Resume for a blocked Codex goal', () => {
     const blockedGoal: SessionGoalMessage = { ...ACTIVE_GOAL, status: 'blocked' };
     const onGoalCommand = vi.fn();
     act(() => {
       root.render(
-        <SessionInfoBar
-          {...CONTEXT_LESS_PROPS}
-          goal={blockedGoal}
-          goalCommands={SESSION_GOAL_COMMANDS}
-          onGoalCommand={onGoalCommand}
-        />
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            goal={blockedGoal}
+            goalCommands={SESSION_GOAL_COMMANDS}
+            onGoalCommand={onGoalCommand}
+          />,
+          testI18n
+        )
       );
     });
 
@@ -395,5 +425,440 @@ describe('SessionInfoBar ambient information', () => {
 
     act(() => resumeButton?.click());
     expect(onGoalCommand).toHaveBeenCalledWith('resume', blockedGoal);
+  });
+
+  it.each([false, true])(
+    'shows CPU, memory, and disk usage inside the opened machine card (compact=%s)',
+    (compact) => {
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compact}
+              machine={{
+                ...MACHINE,
+                resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
+              }}
+            />,
+            testI18n
+          )
+        )
+      );
+
+      expect(container.textContent).not.toContain('24%');
+      expect(container.textContent).not.toContain('51%');
+      expect(container.textContent).not.toContain('412G free');
+
+      act(() =>
+        container
+          .querySelector<HTMLButtonElement>(`button[aria-label="Machine details: ${MACHINE.name}"]`)!
+          .click()
+      );
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).not.toBeNull();
+      expect(card.querySelector('[aria-label="CPU usage 340% across 14 cores"]')?.textContent).toBe(
+        '24%'
+      );
+      expect(card.querySelector('[aria-label="Memory used: 18.4/36G"]')?.textContent).toBe('51%');
+      expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+        '412G free'
+      );
+    }
+  );
+
+  it('renders CPU and memory cleanly when disk metrics are omitted', () => {
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            machine={{ ...MACHINE, resources: { cp: 200, cc: 8, mu: 90, mt: 160 } }}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[role="separator"]')).not.toBeNull();
+    expect(card.querySelector('[aria-label="CPU usage 200% across 8 cores"]')?.textContent).toBe(
+      '25%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 9/16G"]')?.textContent).toBe('56%');
+    expect(card.querySelector('[aria-label^="Disk available"]')).toBeNull();
+  });
+
+  it('hides machine resources when offline, unavailable, asleep cloud, or null', () => {
+    const resources = { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 };
+    const cases: SessionMachineInfo[] = [
+      { ...MACHINE, onlineStatus: 'offline', resources },
+      { ...MACHINE, onlineStatus: 'unknown', resources },
+      {
+        ...MACHINE,
+        onlineStatus: 'online',
+        cloud: {
+          shape: 'b-16',
+          region: 'ap-southeast-1',
+          displayState: 'asleep',
+          provisionStage: null,
+        },
+        resources,
+      },
+      { ...MACHINE, onlineStatus: 'online', resources: null },
+    ];
+
+    for (const machine of cases) {
+      act(() =>
+        root.render(
+          withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={machine} />, testI18n)
+        )
+      );
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).toBeNull();
+      expect(card.querySelector('[aria-label^="CPU usage"]')).toBeNull();
+      // Close before next iteration so each case opens cleanly.
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    }
+  });
+
+  it('reads live presence resources only while the machine card is open', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const instanceId = 'inst-live' as LodyPresenceInstanceId;
+    const cloudMachineId = 'cloud-machine-live' as SessionMachineInfo['machineId'];
+    const cloudInstanceId = 'inst-cloud' as LodyPresenceInstanceId;
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+        kind: 'machine',
+        machineId: MACHINE.machineId,
+        instanceId,
+        updatedAt: now,
+        r: { cp: 140, cc: 14, mu: 108, mt: 360, df: 5120, dt: 10240 },
+      },
+      [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+        kind: 'machine',
+        machineId: cloudMachineId,
+        instanceId: cloudInstanceId,
+        updatedAt: now,
+        r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+      },
+    });
+
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} />, testI18n)}
+        </Provider>
+      )
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Presence heartbeat updates while closed keep the popover content unmounted.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 1000,
+          r: { cp: 280, cc: 14, mu: 144, mt: 360, df: 4120, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 1000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[aria-label="CPU usage 280% across 14 cores"]')?.textContent).toBe(
+      '20%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 14.4/36G"]')?.textContent).toBe('40%');
+    expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+      '412G free'
+    );
+
+    // Live updates while open refresh the mounted card.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 2000,
+          r: { cp: 700, cc: 14, mu: 180, mt: 360, df: 3000, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 2000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(card.querySelector('[aria-label="CPU usage 700% across 14 cores"]')?.textContent).toBe(
+      '50%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 18/36G"]')?.textContent).toBe('50%');
+    expect(card.querySelector('[aria-label="Disk available: 300G/1T"]')?.textContent).toBe(
+      '300G free'
+    );
+
+    // Closing unmounts the popover portal again.
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Awake Cloud Machines also read live presence resources when opened.
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              machine={{
+                machineId: cloudMachineId,
+                name: 'Lody Cloud Machine',
+                isOwn: true,
+                onlineStatus: 'online',
+                cloud: {
+                  shape: 'b-16',
+                  region: 'ap-southeast-1',
+                  displayState: 'awake',
+                  provisionStage: null,
+                },
+              }}
+            />,
+            testI18n
+          )}
+        </Provider>
+      )
+    );
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const cloudCard = document.body.querySelector('[role="dialog"]')!;
+    expect(
+      cloudCard.querySelector('[aria-label="CPU usage 400% across 16 cores"]')?.textContent
+    ).toBe('25%');
+    expect(cloudCard.querySelector('[aria-label="Memory used: 16/32G"]')?.textContent).toBe('50%');
+    expect(cloudCard.querySelector('[aria-label="Disk available: 51.2G/1T"]')?.textContent).toBe(
+      '51.2G free'
+    );
+  });
+
+  it('offers manual Wake on sleeping cloud status chip and machine info popover and hides it when waking or awake', async () => {
+    const cloudMachineId = 'cloud-machine-wake' as SessionMachineInfo['machineId'];
+    const onWakeCloudMachine = vi.fn().mockResolvedValue(undefined);
+    const baseCloudMachine: SessionMachineInfo = {
+      machineId: cloudMachineId,
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'm-8',
+        region: 'us-east-1',
+        displayState: 'asleep',
+        provisionStage: null,
+      },
+    };
+
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            status={{
+              kind: 'cloud-machine-sleeping',
+              machineName: 'Lody Cloud Machine',
+              machineId: cloudMachineId,
+            }}
+            machine={baseCloudMachine}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    const statusWakeBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Wake"]');
+    expect(statusWakeBtn?.textContent).toBe('Wake');
+    act(() => statusWakeBtn!.click());
+    expect(onWakeCloudMachine).toHaveBeenCalledWith(cloudMachineId);
+
+    const machineTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Machine details"]'
+    )!;
+    act(() => machineTrigger.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    const popoverWakeBtn = Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Wake'
+    );
+    expect(popoverWakeBtn).toBeDefined();
+    await act(async () => {
+      popoverWakeBtn!.click();
+    });
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(2);
+    expect(onWakeCloudMachine).toHaveBeenLastCalledWith(cloudMachineId);
+    act(() => machineTrigger.click());
+
+    // Waking and awake hide the Wake action in both the status strip and machine popover.
+    for (const nextState of ['waking', 'awake'] as const) {
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              status={
+                nextState === 'waking'
+                  ? { kind: 'cloud-machine-waking', machineName: 'Lody Cloud Machine' }
+                  : null
+              }
+              machine={{
+                ...baseCloudMachine,
+                cloud: { ...baseCloudMachine.cloud!, displayState: nextState },
+              }}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />,
+            testI18n
+          )
+        )
+      );
+      expect(container.querySelector('button[aria-label="Wake"]')).toBeNull();
+      act(() =>
+        container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+      );
+      const openCard = document.body.querySelector('[role="dialog"]')!;
+      expect(
+        Array.from(openCard.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) => btn.textContent?.trim() === 'Wake'
+        )
+      ).toBeUndefined();
+      act(() =>
+        container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+      );
+    }
+  });
+
+  it('prevents duplicate clicks while wake is in flight and surfaces wake errors via toast across bar and standalone strip', async () => {
+    const cloudMachineId = 'cloud-machine-err' as SessionMachineInfo['machineId'];
+    const baseCloudMachine: SessionMachineInfo = {
+      machineId: cloudMachineId,
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'm-4',
+        region: 'iad',
+        displayState: 'asleep',
+        provisionStage: null,
+      },
+    };
+    const toastSpy = vi.spyOn(toastManager, 'add');
+
+    let resolveWake!: () => void;
+    let rejectWake!: (error: unknown) => void;
+    const onWakeCloudMachine = vi
+      .fn<(id: string) => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            resolveWake = resolve;
+            rejectWake = reject;
+          })
+      )
+      .mockImplementationOnce(() => {
+        throw new Error('machine_busy');
+      });
+
+    act(() =>
+      root.render(
+        withTestI18n(
+          <>
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              status={{
+                kind: 'cloud-machine-sleeping',
+                machineName: 'Lody Cloud Machine',
+                machineId: cloudMachineId,
+              }}
+              machine={baseCloudMachine}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />
+            <SessionStatusStrip
+              state={{
+                kind: 'cloud-machine-sleeping',
+                machineName: 'Lody Cloud Machine',
+                machineId: cloudMachineId,
+              }}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />
+          </>,
+          testI18n
+        )
+      )
+    );
+
+    const statusWakeBtns = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Wake"]');
+    expect(statusWakeBtns).toHaveLength(2);
+    const barWakeBtn = statusWakeBtns[0]!;
+    const stripWakeBtn = statusWakeBtns[1]!;
+
+    // First click puts the chip Wake button into disabled/pending state and dedupes repeat clicks.
+    act(() => barWakeBtn.click());
+    expect(barWakeBtn.disabled).toBe(true);
+    act(() => barWakeBtn.click());
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectWake(new Error('machine_busy'));
+    });
+    expect(barWakeBtn.disabled).toBe(false);
+    expect(toastSpy).toHaveBeenCalled();
+
+    // Synchronous throw in wake handler must also be caught cleanly and re-enable standalone strip button.
+    await act(async () => {
+      stripWakeBtn.click();
+    });
+    expect(stripWakeBtn.disabled).toBe(false);
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(2);
+    expect(toastSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Stopping cloud machine keeps manual Wake available in Machine details popover, but absent handler or machineId hides Wake.
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            status={{ kind: 'cloud-machine-sleeping', machineName: 'Lody Cloud Machine' }}
+            machine={{
+              ...baseCloudMachine,
+              cloud: { ...baseCloudMachine.cloud!, displayState: 'stopping' },
+            }}
+          />,
+          testI18n
+        )
+      )
+    );
+    expect(container.querySelector('button[aria-label="Wake"]')).toBeNull();
+    act(() =>
+      container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+    );
+    const openCard = document.body.querySelector('[role="dialog"]')!;
+    expect(
+      Array.from(openCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBeUndefined();
+    toastSpy.mockRestore();
+    void resolveWake;
   });
 });

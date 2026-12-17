@@ -4,7 +4,6 @@ import type { InboxBatch } from './model';
 export type SessionFenceState = {
   revision: number;
   paused: number;
-  blocked: number;
   active_execution: string | null;
   active_input: string | null;
 };
@@ -25,20 +24,36 @@ export const canFenceBatch = (
 ): boolean =>
   currentOwner &&
   !state.paused &&
-  !state.blocked &&
   (batch.kind === 'automatic' ? state.revision === batch.revision : !inputCanceled) &&
   state.active_input === batch.inputId &&
   state.active_execution === id &&
   count > 0 &&
   count === batch.memberCount;
 
-/** Preserve queryable cancellation, but user Stop is not an Agent continuation. */
+/**
+ * Preserve queryable records, but user Stop and fire-and-forget standalone
+ * creates do not send automatic Agent continuations back to the requester.
+ */
 export const operationInboxCompletion = (
   completion: LodyOperationCompletion
 ): LodyOperationCompletion | undefined => {
+  if (completion.type === 'cancelled') {
+    const partialItems = completion.partial?.items;
+    if (!partialItems) return completion;
+    const filtered = partialItems.filter(
+      (item) => !(item.status === 'succeeded' && item.standalone === true)
+    );
+    if (filtered.length === partialItems.length) return completion;
+    return {
+      ...completion,
+      partial: { ...completion.partial, items: filtered },
+    };
+  }
   if (completion.type !== 'result') return completion;
   const items = completion.value.items.filter(
-    (item) => item.status !== 'cancelled' || item.cancellationReason !== 'user_stop'
+    (item) =>
+      (item.status !== 'cancelled' || item.cancellationReason !== 'user_stop') &&
+      !(item.status === 'succeeded' && item.standalone === true)
   );
   if (items.length === completion.value.items.length) return completion;
   return items.length ? { ...completion, value: { ...completion.value, items } } : undefined;

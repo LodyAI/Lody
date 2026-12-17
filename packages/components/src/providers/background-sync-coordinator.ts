@@ -1,4 +1,5 @@
 import { getSessionRoomId, type SessionId, type SessionStatus } from '@lody/shared';
+import { CACHE_REJECTION_COOLDOWN_MS, FAILED_PREFETCH_COOLDOWN_MS } from './eager-sync-admission';
 import type { EagerSyncPolicy } from './eager-sync-policy';
 
 /**
@@ -33,7 +34,12 @@ export interface SessionActivitySnapshot {
   parentSessionId?: SessionId;
 }
 
-export type PrefetchOutcome = 'synced' | 'skipped' | 'failed';
+export type PrefetchOutcome =
+  | 'synced'
+  | 'skipped'
+  | 'failed'
+  | 'cache_rejected'
+  | 'apply_incomplete';
 
 /** The subset of the room-sync registry the coordinator depends on. */
 export interface CoordinatorRegistryView {
@@ -56,6 +62,7 @@ export interface BackgroundSyncCoordinatorDeps {
   };
   registry: CoordinatorRegistryView;
   prefetcher: {
+    getRetryAt?(sessionId: SessionId): number | undefined;
     /**
      * One-shot catch-up: hold a replica until caught up (or the signal aborts /
      * a timeout fires), persist and release. Resolves with the
@@ -93,8 +100,6 @@ export {
   DEFAULT_EAGER_SYNC_POLICY,
   DESKTOP_EAGER_SYNC_POLICY,
   EAGER_SYNC_CANDIDATE_WINDOW,
-  FULL_EAGER_SYNC_CANDIDATE_WINDOW,
-  FULL_EAGER_SYNC_POLICY,
   MOBILE_EAGER_SYNC_POLICY,
   WEB_EAGER_SYNC_CANDIDATE_WINDOW,
   WEB_EAGER_SYNC_POLICY,
@@ -133,12 +138,14 @@ export function createBackgroundSyncCoordinator(
   let drainScheduled = false;
   let startedInCurrentBatch = 0;
   let batchCooldownHandle: unknown | null = null;
+  let reseedPending = false;
 
   // Most recent snapshot per session — the trailing re-evaluation re-runs against
   // this so we don't miss the tail of a burst.
   const latest = new Map<SessionId, SessionActivitySnapshot>();
   // lastMessageAt value we have already caught up through (Linear's lastSyncId analog).
   const syncedThrough = new Map<SessionId, number>();
+  const cacheRejected = new Map<SessionId, { activity: number; until: number }>();
   // Sessions waiting to be prefetched, with the snapshot that qualified them.
   const queued = new Map<SessionId, SessionActivitySnapshot>();
   const inFlight = new Set<SessionId>();
@@ -224,6 +231,10 @@ export function createBackgroundSyncCoordinator(
   };
 
   const listCandidateSnapshots = (): SessionActivitySnapshot[] => {
+    const limit = getCandidateLimit();
+    if (limit === 0) {
+      return [];
+    }
     const snapshots = new Map<SessionId, SessionActivitySnapshot>();
     for (const snap of activitySource.list()) {
       snapshots.set(snap.sessionId, snap);
@@ -231,11 +242,58 @@ export function createBackgroundSyncCoordinator(
     for (const snap of latest.values()) {
       snapshots.set(snap.sessionId, snap);
     }
-    const candidates = Array.from(snapshots.values())
-      .filter((snap) => !snap.isArchived && snap.lastMessageAt != null)
-      .sort(comparePrefetchPriority);
-    const limit = getCandidateLimit();
-    return limit == null ? candidates : candidates.slice(0, limit);
+    type RankedCandidate = {
+      snap: SessionActivitySnapshot;
+      priority: number;
+      lastMessageAt: number;
+    };
+    const compareRanked = (left: RankedCandidate, right: RankedCandidate): number => {
+      const priorityDelta = right.priority - left.priority;
+      if (priorityDelta !== 0) return priorityDelta;
+      const activityDelta = right.lastMessageAt - left.lastMessageAt;
+      if (activityDelta !== 0) return activityDelta;
+      return String(left.snap.sessionId).localeCompare(String(right.snap.sessionId));
+    };
+
+    if (limit != null && limit <= 64) {
+      const top: RankedCandidate[] = [];
+      for (const snap of snapshots.values()) {
+        if (snap.isArchived || snap.lastMessageAt == null) continue;
+        const priority = priorityOf(snap);
+        const lastMessageAt = snap.lastMessageAt;
+        if (top.length === limit) {
+          const worst = top[top.length - 1]!;
+          if (
+            priority < worst.priority ||
+            (priority === worst.priority &&
+              (lastMessageAt < worst.lastMessageAt ||
+                (lastMessageAt === worst.lastMessageAt &&
+                  String(snap.sessionId).localeCompare(String(worst.snap.sessionId)) >= 0)))
+          ) {
+            continue;
+          }
+        }
+        const entry: RankedCandidate = { snap, priority, lastMessageAt };
+        let insertAt = top.length;
+        while (insertAt > 0 && compareRanked(entry, top[insertAt - 1]!) < 0) {
+          insertAt -= 1;
+        }
+        top.splice(insertAt, 0, entry);
+        if (top.length > limit) {
+          top.pop();
+        }
+      }
+      return top.map((entry) => entry.snap);
+    }
+
+    const ranked: RankedCandidate[] = [];
+    for (const snap of snapshots.values()) {
+      if (snap.isArchived || snap.lastMessageAt == null) continue;
+      ranked.push({ snap, priority: priorityOf(snap), lastMessageAt: snap.lastMessageAt });
+    }
+    ranked.sort(compareRanked);
+    const sliced = limit == null ? ranked : ranked.slice(0, limit);
+    return sliced.map((entry) => entry.snap);
   };
 
   const clearBatchCooldown = () => {
@@ -271,8 +329,7 @@ export function createBackgroundSyncCoordinator(
     if (!started || paused) {
       return;
     }
-    seedFromList();
-    scheduleDrain();
+    scheduleReseed();
   };
 
   const clearTrailing = (sessionId: SessionId) => {
@@ -305,6 +362,10 @@ export function createBackgroundSyncCoordinator(
     if (snap.lastMessageAt == null) {
       return false;
     }
+    const rejected = cacheRejected.get(snap.sessionId);
+    if (rejected && clock.now() < rejected.until) {
+      return false;
+    }
     const synced = getSyncedThrough(snap.sessionId);
     if (synced != null && snap.lastMessageAt <= synced) {
       return false;
@@ -319,7 +380,7 @@ export function createBackgroundSyncCoordinator(
     return true;
   };
 
-  const evaluate = (sessionId: SessionId) => {
+  const evaluate = (sessionId: SessionId, precomputedRecentlySynced?: ReadonlySet<string>) => {
     if (!started || paused) {
       return;
     }
@@ -331,8 +392,8 @@ export function createBackgroundSyncCoordinator(
       clearTrailing(sessionId);
       return;
     }
-    const now = clock.now();
-    const recentlySynced = registry.getRecentlySynced(now, policy.freshnessTtlMs);
+    const recentlySynced =
+      precomputedRecentlySynced ?? registry.getRecentlySynced(clock.now(), policy.freshnessTtlMs);
     if (recentlySynced.has(roomOf(sessionId))) {
       // Synced very recently; coalesce. Re-check after the window so we don't
       // miss the tail of a streaming burst.
@@ -369,7 +430,7 @@ export function createBackgroundSyncCoordinator(
     controllers.set(sessionId, controller);
 
     const timeoutHandle = scheduler.setTimeout(() => {
-      controller.abort();
+      controller.abort(new DOMException('Eager-sync task timed out', 'TimeoutError'));
     }, policy.prefetchTimeoutMs);
 
     void prefetcher
@@ -380,6 +441,23 @@ export function createBackgroundSyncCoordinator(
           // pre-queue index. The parent also checks the snapshot checkpoint
           // before it creates a worker.
           recordSyncedThrough(sessionId, lastMessageAt);
+        }
+        if (
+          outcome === 'cache_rejected' ||
+          outcome === 'failed' ||
+          outcome === 'apply_incomplete'
+        ) {
+          cacheRejected.delete(sessionId);
+          cacheRejected.set(sessionId, {
+            activity: lastMessageAt,
+            until:
+              prefetcher.getRetryAt?.(sessionId) ??
+              clock.now() +
+                (outcome === 'cache_rejected'
+                  ? CACHE_REJECTION_COOLDOWN_MS
+                  : FAILED_PREFETCH_COOLDOWN_MS),
+          });
+          if (cacheRejected.size > 1000) cacheRejected.delete(cacheRejected.keys().next().value!);
         }
         logger?.debug('[eager-sync] prefetch', sessionId, outcome);
       })
@@ -429,9 +507,9 @@ export function createBackgroundSyncCoordinator(
     }
   };
 
-  // Coalesce drains onto a microtask so a synchronous batch of enqueues (e.g.
-  // seeding) is prioritized together rather than each enqueue starting work in
-  // arrival order.
+  // Coalesce drains and candidate-window reseeds onto a microtask so a
+  // synchronous burst of activity updates is ranked and prioritized once rather
+  // than re-sorting the workspace session list per event.
   const scheduleDrain = () => {
     if (drainScheduled) {
       return;
@@ -439,15 +517,23 @@ export function createBackgroundSyncCoordinator(
     drainScheduled = true;
     queueMicrotask(() => {
       drainScheduled = false;
+      if (reseedPending && started && !paused) {
+        reseedPending = false;
+        seedFromList();
+      }
       drain();
     });
+  };
+
+  const scheduleReseed = () => {
+    reseedPending = true;
+    scheduleDrain();
   };
 
   const handleActivity = (snap: SessionActivitySnapshot) => {
     latest.set(snap.sessionId, snap);
     if (getCandidateLimit() != null) {
-      seedFromList();
-      scheduleDrain();
+      scheduleReseed();
       return;
     }
     evaluate(snap.sessionId);
@@ -468,9 +554,11 @@ export function createBackgroundSyncCoordinator(
         resetBatchWindow();
       }
     }
+    const recentlySynced =
+      started && !paused ? registry.getRecentlySynced(clock.now(), policy.freshnessTtlMs) : undefined;
     for (const snap of candidates) {
       latest.set(snap.sessionId, snap);
-      evaluate(snap.sessionId);
+      evaluate(snap.sessionId, recentlySynced);
     }
   };
 
@@ -484,14 +572,14 @@ export function createBackgroundSyncCoordinator(
     const active = env.isOnline() && env.isAppVisible();
     if (!active && !paused) {
       paused = true;
+      reseedPending = false;
       resetBatchWindow();
       abortAllInFlight();
       logger?.debug('[eager-sync] paused (offline/hidden)');
     } else if (active && paused) {
       paused = false;
       logger?.debug('[eager-sync] resumed');
-      seedFromList();
-      scheduleDrain();
+      scheduleReseed();
     }
   };
 
@@ -521,6 +609,7 @@ export function createBackgroundSyncCoordinator(
         return;
       }
       started = false;
+      reseedPending = false;
       for (const unsub of unsubscribers.splice(0)) {
         unsub();
       }
@@ -541,6 +630,10 @@ export function createBackgroundSyncCoordinator(
     requestPrefetch(sessionId: SessionId) {
       if (!started || paused) {
         return;
+      }
+      if (reseedPending) {
+        reseedPending = false;
+        seedFromList();
       }
       if (inFlight.has(sessionId) || registry.isJoined(roomOf(sessionId))) {
         return;

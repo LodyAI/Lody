@@ -1,47 +1,47 @@
 {
   "name": "claude-code",
-  "sdkVersion": "0.3.293",
-  "version": "2.1.293",
+  "sdkVersion": "0.3.341",
+  "version": "2.1.341",
   "artifacts": {
     "darwin-arm64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-darwin-arm64-0.3.293.tar.zst",
-      "sha256": "28872e16c5908e39b36a3bc74f7a1cc7a788b9f8c9daaebcea21de1c8e5d186b",
-      "size": 87597119
+      "fileName": "anthropic-ai-claude-agent-sdk-darwin-arm64-0.3.341.tar.zst",
+      "sha256": "cd8acd5ce83c89cec7b4e87df7d87ec4875729788e1848ffd1f1c9f11dfa785d",
+      "size": 123914262
     },
     "darwin-x64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-darwin-x64-0.3.293.tar.zst",
-      "sha256": "a5b3f41098df56cc8caa85c124cb7f2ac46a27c955402fce7bbbb1c728539358",
-      "size": 91594866
+      "fileName": "anthropic-ai-claude-agent-sdk-darwin-x64-0.3.341.tar.zst",
+      "sha256": "c41028367cfb5f1af4557d4d63166167be005f41a2cb28e19b1fa04231726314",
+      "size": 127727582
     },
     "linux-arm64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-linux-arm64-0.3.293.tar.zst",
-      "sha256": "348b52a26760003a54781b117fc1bad97ad7e8e9175d97bae386facd5a03ebe9",
-      "size": 97338855
+      "fileName": "anthropic-ai-claude-agent-sdk-linux-arm64-0.3.341.tar.zst",
+      "sha256": "b5a17cfc38a71c9a49f00efb97501606412111a58e06b331ac4f1d13d7ef526e",
+      "size": 133671461
     },
     "linux-x64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-linux-x64-0.3.293.tar.zst",
-      "sha256": "160af63ec1f05a335099c4027981d53a81c30062275066476023129c1af880e9",
-      "size": 97510062
+      "fileName": "anthropic-ai-claude-agent-sdk-linux-x64-0.3.341.tar.zst",
+      "sha256": "38bf2ea9569aba72a8a0b7d646e16aa5025fa97843e6ff07f65c2817201792e1",
+      "size": 134087464
     },
     "linux-arm64-musl": {
-      "fileName": "anthropic-ai-claude-agent-sdk-linux-arm64-musl-0.3.293.tar.zst",
-      "sha256": "3d7bce6bf8761f2cb265e6e93bfa1c417e604b62ff4b84e44131d0e0ca20486e",
-      "size": 95496792
+      "fileName": "anthropic-ai-claude-agent-sdk-linux-arm64-musl-0.3.341.tar.zst",
+      "sha256": "21397b2291ef15025e07f3a8de8795be953a21051a6e468532716d82f183f1d8",
+      "size": 131033838
     },
     "linux-x64-musl": {
-      "fileName": "anthropic-ai-claude-agent-sdk-linux-x64-musl-0.3.293.tar.zst",
-      "sha256": "de5adcf193958c1876318b1c0ecd006373a7f91d0410bb1dece1fbe772102e74",
-      "size": 95731089
+      "fileName": "anthropic-ai-claude-agent-sdk-linux-x64-musl-0.3.341.tar.zst",
+      "sha256": "9911216e05f98871c72f1c6db2a564d0deaff2f5120dc350bc5ca361d88c1815",
+      "size": 131525030
     },
     "win32-arm64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-win32-arm64-0.3.293.tar.zst",
-      "sha256": "d80406212107cebf6e074eec341d80339b1d36418a2660c076296c4200f0463f",
-      "size": 96739271
+      "fileName": "anthropic-ai-claude-agent-sdk-win32-arm64-0.3.341.tar.zst",
+      "sha256": "80e6f2248ae7b0d79fbe0175b9f4f388fc76c0f8f89c4118e2fabdd12cdee56f",
+      "size": 135701769
     },
     "win32-x64": {
-      "fileName": "anthropic-ai-claude-agent-sdk-win32-x64-0.3.293.tar.zst",
-      "sha256": "56e537775d277767db7ad129a85f51aa5f1425f87243d5b2f685c36946be4d4b",
-      "size": 100324245
+      "fileName": "anthropic-ai-claude-agent-sdk-win32-x64-0.3.341.tar.zst",
+      "sha256": "f085152f31186e26bd9e6e87adc13e0ae48a261f14f9fb43f4898e5d2d936cf9",
+      "size": 137086518
     }
   }
 }

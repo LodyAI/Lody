@@ -7,6 +7,10 @@ import {
   type ScheduleTrigger,
 } from './schedule-types';
 
+/** The last instant a JS Date (and the schedule `timestamp` schema) can hold. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const MAX_CRON_CANDIDATE_STEPS = 512;
+
 function cron(trigger: Extract<ScheduleTrigger, { kind: 'cron' }>): Cron {
   // Croner also accepts seconds, years and extensions. Our persisted protocol
   // deliberately accepts only portable, standard five-field expressions.
@@ -58,14 +62,25 @@ export function nextScheduleSlot(
   }
   if (trigger.kind === 'interval') {
     const anchor = Date.parse(trigger.anchorAt);
-    return anchor + Math.max(0, Math.ceil((lower - anchor) / trigger.everyMs)) * trigger.everyMs;
+    const next =
+      anchor + Math.max(0, Math.ceil((lower - anchor) / trigger.everyMs)) * trigger.everyMs;
+    // A slot past the last representable Date never comes; returning it would
+    // poison the ledger cursor and every formatter that renders it.
+    return next <= MAX_DATE_MS ? next : undefined;
   }
   const schedule = cron(trigger);
   let candidate = schedule.nextRun(new Date(lower - 1));
-  // Croner shifts nonexistent wall times forward. Reject those candidates
-  // using its matcher so the persisted policy is skip, not shift-to-03:30.
-  while (candidate && !schedule.match(candidate)) candidate = schedule.nextRun(candidate);
-  return candidate?.getTime();
+  // Croner shifts nonexistent wall times forward and can step back to an earlier
+  // fold instant (`< lower`) on DST fallback. Advance monotonically until `>= lower`.
+  let steps = 0;
+  while (candidate && (!schedule.match(candidate) || candidate.getTime() < lower)) {
+    if (++steps > MAX_CRON_CANDIDATE_STEPS) return undefined;
+    const next = schedule.nextRun(candidate);
+    if (!next || next.getTime() <= candidate.getTime()) return undefined;
+    candidate = next;
+  }
+  const nextMs = candidate?.getTime();
+  return nextMs !== undefined && nextMs >= lower && nextMs <= MAX_DATE_MS ? nextMs : undefined;
 }
 
 /** Latest due slot in one calculation, without walking every missed minute. */

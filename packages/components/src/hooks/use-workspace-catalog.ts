@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { workflowCatalogAtom } from '@/atoms/agents';
+import { useEffect, useState, useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   acquireWorkspaceCatalog,
   EMPTY_WORKSPACE_CATALOG,
+  peekWorkspaceCatalog,
   type WorkspaceCatalogSnapshot,
 } from '@/lib/workspace-catalog-room';
 
@@ -22,7 +24,10 @@ export function useWorkspaceCatalog(): WorkspaceCatalogSnapshot {
   const [state, setState] = useState<{
     runtime: WorkspaceRuntime | null;
     snapshot: WorkspaceCatalogSnapshot;
-  }>({ runtime: null, snapshot: EMPTY_WORKSPACE_CATALOG });
+  }>(() => ({
+    runtime,
+    snapshot: peekWorkspaceCatalog(runtime) ?? EMPTY_WORKSPACE_CATALOG,
+  }));
 
   useEffect(() => {
     if (!runtime) {
@@ -30,9 +35,25 @@ export function useWorkspaceCatalog(): WorkspaceCatalogSnapshot {
       return undefined;
     }
     const lease = acquireWorkspaceCatalog(runtime, (snapshot) => setState({ runtime, snapshot }));
-    setState({ runtime, snapshot: lease.snapshot });
+    setState((prev) =>
+      prev.runtime === runtime && prev.snapshot === lease.snapshot
+        ? prev
+        : { runtime, snapshot: lease.snapshot }
+    );
     return lease.release;
   }, [runtime]);
 
-  return runtime && state.runtime === runtime ? state.snapshot : EMPTY_WORKSPACE_CATALOG;
+  const extra = useAtomValue(workflowCatalogAtom),
+    base = runtime
+      ? state.runtime === runtime
+        ? state.snapshot
+        : (peekWorkspaceCatalog(runtime) ?? EMPTY_WORKSPACE_CATALOG)
+      : EMPTY_WORKSPACE_CATALOG;
+  return useMemo(
+    () =>
+      extra && runtime?.workspaceId === extra.workspaceId && extra.servers.length
+        ? { ...base, servers: [...base.servers, ...extra.servers] }
+        : base,
+    [extra, runtime, base]
+  );
 }

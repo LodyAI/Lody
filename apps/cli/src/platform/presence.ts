@@ -9,6 +9,8 @@ import {
 } from '@loro-dev/streams-crdt/effect';
 import {
   createLoroStreamUrl,
+  isLoroStreamsWebSocketEnabled,
+  loroStreamsWebSocketOptions,
   getLoroMetaStreamId,
   getLoroStreamsPresenceBaseUrl,
   getServerTimeOffset,
@@ -16,17 +18,36 @@ import {
   toLodyPresenceStreamUrl,
   type LodyPresenceInstanceId,
 } from '@lody/shared';
-import { PresenceHost, PresenceTransport } from '@/lib/loro/workspace-presence';
+import {
+  PresenceHost,
+  PresenceTransport,
+  PresenceUnavailable,
+} from '@/lib/loro/workspace-presence';
+import { MachinePresenceResourceSampler } from '@/monitor/machine-presence-resources';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import type { Logger } from '@/utils/logger';
+import { createPresenceWebSocketAuthLegacy } from '@/lib/loro/presence-legacy';
 import { formatSafeLogFields } from './logger';
 
+declare const __LODY_LORO_STREAMS_WS_DEFAULT__: boolean | undefined;
+
+export const resolveCliLoroStreamsWebSocketEnabled = (
+  explicit: boolean | undefined,
+  environment: string | undefined,
+  buildDefault: boolean = typeof __LODY_LORO_STREAMS_WS_DEFAULT__ === 'boolean'
+    ? __LODY_LORO_STREAMS_WS_DEFAULT__
+    : false
+): boolean =>
+  isLoroStreamsWebSocketEnabled(explicit, environment ?? (buildDefault ? '1' : undefined));
+
 /** Published SDK owns all network tasks; this layer only supplies capabilities and safe local logs. */
-export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetch({ logger })) =>
-  Layer.merge(
+export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetch({ logger })) => {
+  const resourceSampler = new MachinePresenceResourceSampler();
+  return Layer.merge(
     Layer.succeed(PresenceHost, {
       instanceId: () => uuid() as LodyPresenceInstanceId,
       serverOffsetMs: getServerTimeOffset,
+      machineResources: () => resourceSampler.read(),
       report: (workspaceId, event) => {
         const level =
           event.stage === 'heartbeat' || event.stage === 'barrier'
@@ -57,11 +78,19 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
             (Cause.isFailReason(reason) && reason.error instanceof EphemeralReleaseFailure) ||
             (Cause.isDieReason(reason) && reason.defect instanceof EphemeralReleaseFailure)
         ),
-      create: (workspaceId, store, options, generation) =>
-        makeEphemeralStream({
+      create: (workspaceId, store, options, generation) => {
+        if (
+          options.requireExplicitBucketId &&
+          (!options.bucketId ||
+            options.bucketId === LORO_STREAMS_BUCKET_ID ||
+            options.bucketId === 'default')
+        ) {
+          return Effect.fail(new PresenceUnavailable({ stage: 'configuration' }));
+        }
+        return makeEphemeralStream({
           streamUrl: toLodyPresenceStreamUrl(
             createLoroStreamUrl({
-              bucketId: LORO_STREAMS_BUCKET_ID,
+              bucketId: options.bucketId ?? LORO_STREAMS_BUCKET_ID,
               streamId: getLoroMetaStreamId(workspaceId),
               baseUrl: getLoroStreamsPresenceBaseUrl(
                 options.streamsBaseUrl,
@@ -69,6 +98,15 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
                 options.shardHostSuffix
               ),
             })
+          ),
+          ...loroStreamsWebSocketOptions(
+            resolveCliLoroStreamsWebSocketEnabled(
+              options.webSocketEnabled,
+              process.env.LODY_LORO_STREAMS_WS_ENABLED
+            ),
+            options.streamsBaseUrl,
+            workspaceId,
+            options.webSocketAuth ?? createPresenceWebSocketAuthLegacy(options.auth)
           ),
           adaptor: EphemeralStoreAdaptor(store),
           fetch: fetchImpl,
@@ -91,6 +129,8 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
                 );
               }),
           })
-        ),
+        );
+      },
     })
   );
+};

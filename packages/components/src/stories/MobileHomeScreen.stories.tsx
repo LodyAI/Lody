@@ -1,5 +1,6 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { fn } from 'storybook/test';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -7,6 +8,7 @@ import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 
 import type { FilterPill } from '@/components/mobile/mobile-filter-pill-bar';
 import { StuckConnectionBanner } from '@/components/stuck-connection-banner';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import {
   MobileHomeScreen,
   type MobileConversationItem,
@@ -17,6 +19,28 @@ import {
   type MobileInboxItem,
   type MobileProjectsSubTab,
 } from '@/components/mobile/mobile-home-screen';
+const phoneFrame = stylex.create({
+  frame: {
+    height: { default: '100dvh', '@media (min-width: 40rem)': '852px' },
+    width: { default: '100%', '@media (min-width: 40rem)': '393px' },
+    borderRadius: { default: null, '@media (min-width: 40rem)': '34px' },
+    backgroundColor: 'hsl(var(--background) / 1)',
+    boxShadow: '0 0 #0000, 0 0 #0000, 0 0 #0000, 0 0 #0000, 0 25px 50px -12px rgb(0 0 0 / 0.25)',
+    overflow: 'hidden',
+  },
+});
+
+const storyViewport = stylex.create({
+  canvas: {
+    display: 'flex',
+    minHeight: '100dvh',
+    alignItems: 'center',
+    justifyContent: 'center',
+    '--story-device-canvas-components': '92.3% 0.003 48.717',
+    backgroundColor: 'oklch(var(--story-device-canvas-components))',
+    padding: { default: '0px', '@media (min-width: 40rem)': 'calc(var(--spacing) * 6)' },
+  },
+});
 
 const meta = {
   title: 'Mobile/MobileHomeScreen',
@@ -202,6 +226,7 @@ function MobileHomeScreenStory({
   showInboxTab = false,
   inboxItems: inboxItemsProp = [],
   workspaceSwitcher = false,
+  projectActions = false,
 }: {
   theme: 'ios' | 'material';
   connectionUiState?: 'online' | 'loading' | 'offline' | 'reconnecting';
@@ -224,15 +249,19 @@ function MobileHomeScreenStory({
   showInboxTab?: boolean;
   inboxItems?: MobileInboxItem[];
   workspaceSwitcher?: boolean;
+  projectActions?: boolean;
 }) {
+  const [projectAction, setProjectAction] = useState('none');
   const [selectedTab, setSelectedTab] = useState<MobileHomeTab>(initialTab);
   const [selectedProjectsSubTab, setSelectedProjectsSubTab] =
     useState<MobileProjectsSubTab>('local');
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-stone-200 p-0 sm:p-6">
-      <div className="h-dvh w-full overflow-hidden bg-background shadow-2xl sm:h-[852px] sm:w-[393px] sm:rounded-[34px]">
+    <div {...stylex.props(storyViewport.canvas)}>
+      <div {...stylex.props(phoneFrame.frame)}>
         <MobileHomeScreen
+          onScanToJoin={fn()}
+          onTodayOpen={crowdedHeader ? fn() : undefined}
           theme={theme}
           workspace={{ id: 'lody', name: workspaceName }}
           workspaceOptions={[
@@ -282,7 +311,6 @@ function MobileHomeScreenStory({
             recentProjectsHeading: '最近常用',
             allLocalProjectsHeading: '全部项目',
             allGitHubReposHeading: '全部仓库',
-            allChatsHeading: '全部对话',
             emptyLocalProjects: '当前 workspace 没有已加入的本地项目',
             emptyGitHubProjects: '当前 workspace 没有已授权的 GitHub 仓库',
             emptyChats: '当前 workspace 还没有对话',
@@ -290,10 +318,10 @@ function MobileHomeScreenStory({
             onboarding: {
               title: 'Connect a machine to start',
               description: 'Agents run on a computer you own — this app is mission control.',
-              commandHeading: 'One command — on any machine',
-              command: 'npx lody daemon start',
+              commandHeading: 'One command — macOS / Linux',
+              command: buildDaemonInstallCommands().command,
               commandHint:
-                'Run it on a server, VM, or your own computer (Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x)). It signs the machine into your account — a machine without a browser prints a link you can open on this phone.',
+                'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.',
               copyCommandLabel: 'Copy command',
               shareCommandLabel: 'Send to computer',
               desktopHeading: 'Or on your computer',
@@ -310,6 +338,8 @@ function MobileHomeScreenStory({
           onWorkspaceSelect={fn()}
           onWorkspaceMenuOpen={workspaceSwitcher ? fn() : undefined}
           onTabSelect={setSelectedTab}
+          onAddLocalProject={projectActions ? () => setProjectAction('local') : undefined}
+          onAddGitHubRepository={projectActions ? () => setProjectAction('github') : undefined}
           onLocalProjectSelect={fn()}
           onGitHubRepositorySelect={fn()}
           onChatSelect={fn()}
@@ -317,6 +347,7 @@ function MobileHomeScreenStory({
           onNewChat={fn()}
           onboardingDownloadUrl="https://lody.ai/download"
         />
+        {projectActions ? <output data-project-action={projectAction} hidden /> : null}
       </div>
     </div>
   );
@@ -363,6 +394,25 @@ export const IOS: Story = {
     chats,
   },
   render: () => <MobileHomeScreenStory theme="ios" />,
+};
+
+export const OwnedHeaderControls: Story = {
+  args: IOS.args,
+  render: () => (
+    <div
+      data-owned-home-controls=""
+      className="dark-scope"
+      style={{ '--color-white': '#93c5fd' } as CSSProperties}
+    >
+      <MobileHomeScreenStory
+        theme="ios"
+        crowdedHeader
+        workspaceSwitcher
+        chats={chats.slice(1, 3)}
+        githubRepositories={[]}
+      />
+    </div>
+  ),
 };
 
 /** A synthetic, non-square logo makes both the cover fit and circular crop visible. */
@@ -452,6 +502,21 @@ export const TeamPrivateProjects: Story = {
         ...project,
         isPrivate: index < 2,
       }))}
+    />
+  ),
+};
+
+/** Real Add/Help sheet entrances; existing stories keep their omitted action callbacks. */
+export const SafeAreaSheets: Story = {
+  ...TeamPrivateProjects,
+  render: () => (
+    <MobileHomeScreenStory
+      theme="ios"
+      initialTab="projects"
+      showInboxTab
+      projectActions
+      machines={machines.map((machine, index) => ({ ...machine, isPrivate: index === 0 }))}
+      localProjects={localProjects.map((project, index) => ({ ...project, isPrivate: index < 2 }))}
     />
   ),
 };

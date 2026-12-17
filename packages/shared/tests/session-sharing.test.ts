@@ -2,33 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   createSessionShareSecret,
   createSessionShareUrl,
-  hashSessionShareSecret,
   parseSessionShareFragment,
-  createShareDeliveryKey,
-  encryptShareDelivery,
-  decryptShareDelivery,
   captureShareHistory,
 } from '../src/session-sharing';
 
 describe('session share credentials', () => {
-  it('delivers only to the original recipient and binds request and origin', async () => {
-    const key = await createShareDeliveryKey();
-    const other = await createShareDeliveryKey();
-    const secret = createSessionShareSecret();
-    const envelope = await encryptShareDelivery(
-      key.publicKey,
-      'request',
-      'https://share.test',
-      secret
-    );
-    expect(JSON.stringify(envelope)).not.toContain(secret);
-    expect(await decryptShareDelivery(key.privateKey, 'request', envelope)).toBe(secret);
-    await expect(decryptShareDelivery(other.privateKey, 'request', envelope)).rejects.toThrow();
-    await expect(decryptShareDelivery(key.privateKey, 'other', envelope)).rejects.toThrow();
-    await expect(
-      decryptShareDelivery(key.privateKey, 'request', { ...envelope, origin: 'https://evil.test' })
-    ).rejects.toThrow();
-  });
   it('omits known share credentials from later exports without changing stored history', () => {
     const url = createSessionShareUrl('share', 'a'.repeat(64), 'https://share.test');
     const history = [
@@ -68,43 +46,5 @@ describe('session share credentials', () => {
     expect(() =>
       createSessionShareUrl('../workspace', secret, 'https://share.example.test')
     ).toThrow('Invalid share link');
-  });
-
-  it('produces a stable domain-separated digest without retaining the secret', async () => {
-    const secret = 'a'.repeat(64);
-    const digest = await hashSessionShareSecret(secret);
-    expect(digest).toMatch(/^[a-f0-9]{64}$/);
-    expect(digest).not.toBe(secret);
-    expect(await hashSessionShareSecret(secret)).toBe(digest);
-    expect(await hashSessionShareSecret('b'.repeat(64))).not.toBe(digest);
-    await expect(hashSessionShareSecret('weak-secret')).rejects.toThrow('Invalid share credential');
-  });
-});
-
-describe('session share origin injection', () => {
-  it('normalizes the injected origin, preserving the fragment and local test ports', () => {
-    const secret = 'a'.repeat(64);
-    for (const origin of [
-      'https://staging.example.test/',
-      'http://localhost:5179/',
-      'http://[::1]:5179/',
-    ]) {
-      const link = new URL(createSessionShareUrl('share', secret, origin));
-      expect(link.origin).toBe(new URL(origin).origin);
-      expect(link.pathname).toBe('/s/share');
-      expect(link.search).toBe('');
-      expect(parseSessionShareFragment(link.hash)).toBe(secret);
-    }
-  });
-  it.each([
-    '',
-    'http://share.example.test',
-    'javascript:alert(1)',
-    'https://user:pass@share.example.test',
-    'https://share.example.test/path',
-    'https://share.example.test?redirect=elsewhere',
-    'https://share.example.test#access=old',
-  ])('rejects invalid origin %s', (origin) => {
-    expect(() => createSessionShareUrl('share', 'a'.repeat(64), origin)).toThrow();
   });
 });

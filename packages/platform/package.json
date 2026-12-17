@@ -14,6 +14,8 @@
       "types": "./src/react.ts",
       "import": "./src/react.ts"
     },
+    "./telemetry": "./src/telemetry.ts",
+    "./e2ee-passkey": "./src/e2ee-passkey.ts",
     "./host-keys": {
       "types": "./src/host-keys.ts",
       "import": "./src/host-keys.ts"
@@ -35,6 +37,6 @@
     "@types/react": "catalog:",
     "react": "catalog:",
     "typescript": "catalog:",
-    "vitest": "^3.2.4"
+    "vitest": "catalog:"
   }
 }

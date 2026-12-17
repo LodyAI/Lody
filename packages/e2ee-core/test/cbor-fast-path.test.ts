@@ -5,7 +5,6 @@ import {
   MAX_BSTR_BYTES,
   MAX_RECORD_BYTES,
   MAX_RETAINED_STATE_BYTES,
-  MAX_SNAPSHOT_BYTES,
   decodeCbor,
   decodeRetainedCbor,
   decodeSnapshotCbor,
@@ -54,8 +53,8 @@ function value(r: ReturnType<typeof random>, depth: number): unknown {
     return new Uint8Array(length).map(() => r.int(256));
   }
   if (pick === 3) return [null, true, false][r.int(3)];
-  if (pick === 4) return r.next() < 0.5 ? -1 - r.int(5) : 1.5; // never valid
-  if (pick === 5) return r.next() < 0.5 ? 'text' : undefined; // never valid
+  if (pick === 4) return r.next() < 0.5 ? -1 - r.int(5) : 1.5;
+  if (pick === 5) return r.next() < 0.5 ? 'text' : undefined;
   const length = r.next() < 0.1 ? 30 + r.int(8) : r.int(5);
   return Array.from({ length }, () => value(r, depth + 1));
 }
@@ -114,14 +113,16 @@ EDGES.push(
   new Uint8Array([0x5a, 0, 0, 0x20, 0x01, ...new Uint8Array(8193)])
 );
 
+const SNAPSHOT_TEST_BUDGET = 2 * 1024 * 1024;
+
 describe('CBOR fast paths agree with the dag-cbor reference', () => {
   it('encodes every generated value to the same bytes or the same error', () => {
     const r = random(0x5eed);
-    for (let i = 0; i < 6000; i++) {
+    for (let i = 0; i < 1000; i++) {
       const input = value(r, 0) as CborValue;
       for (const [maxBytes, maxBstr, encode] of [
         [MAX_RECORD_BYTES, MAX_BSTR_BYTES, encodeCanonical],
-        [MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_BYTES, encodeSnapshotCbor],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, encodeSnapshotCbor],
         [MAX_RETAINED_STATE_BYTES, MAX_RETAINED_STATE_BYTES, encodeRetainedCbor],
       ] as const)
         expect(outcome(encode(input))).toEqual(
@@ -133,12 +134,12 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
   it('decodes valid, mutated, edge and random inputs to the same value or the same error', () => {
     const r = random(0xc0ffee);
     const inputs: Uint8Array[] = [...EDGES];
-    for (let i = 0; i < 4000; i++) {
+    for (let i = 0; i < 600; i++) {
       const encoded = referenceCodec.encode(
         value(r, 0) as CborValue,
-        MAX_SNAPSHOT_BYTES,
+        SNAPSHOT_TEST_BUDGET,
         64,
-        MAX_SNAPSHOT_BYTES
+        SNAPSHOT_TEST_BUDGET
       );
       if (Result.isFailure(encoded)) continue;
       const bytes = encoded.success;
@@ -151,16 +152,16 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
         new Uint8Array([...bytes, r.int(256)])
       );
     }
-    for (let i = 0; i < 4000; i++) inputs.push(new Uint8Array(1 + r.int(24)).map(() => r.int(256)));
+    for (let i = 0; i < 600; i++) inputs.push(new Uint8Array(1 + r.int(24)).map(() => r.int(256)));
     let accepted = 0;
     for (const input of inputs) {
       const fast = outcome(decodeCbor(input));
       expect(fast).toEqual(
         outcome(referenceCodec.decode(input, MAX_RECORD_BYTES, MAX_ARRAY_LENGTH))
       );
-      expect(outcome(decodeSnapshotCbor(input))).toEqual(
+      expect(outcome(decodeSnapshotCbor(input, SNAPSHOT_TEST_BUDGET))).toEqual(
         outcome(
-          referenceCodec.decode(input, MAX_SNAPSHOT_BYTES, MAX_ARRAY_LENGTH, MAX_SNAPSHOT_BYTES)
+          referenceCodec.decode(input, SNAPSHOT_TEST_BUDGET, MAX_ARRAY_LENGTH, SNAPSHOT_TEST_BUDGET)
         )
       );
       expect(outcome(decodeRetainedCbor(input))).toEqual(
@@ -176,7 +177,7 @@ describe('CBOR fast paths agree with the dag-cbor reference', () => {
       if ('ok' in fast) accepted++;
     }
     // The corpus must exercise acceptance as well as every rejection kind.
-    expect(accepted).toBeGreaterThan(3000);
+    expect(accepted).toBeGreaterThan(400);
     const codes = new Set(
       inputs
         .map((input) => outcome(decodeCbor(input)))

@@ -10,12 +10,12 @@ import {
   writeBillingOverviewCache,
 } from '../src/components/settings/billing-overview-cache';
 
-const useCloudQuery = vi.fn();
+const useCloudQueryState = vi.fn();
 const useAppCapability = vi.fn();
 const useAuthenticatedConvex = vi.fn();
 
 vi.mock('@lody/platform/react', () => ({
-  useCloudQuery,
+  useCloudQueryState,
 }));
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
@@ -26,7 +26,8 @@ vi.mock('../src/lib/app-platform', () => ({
   useAppCapability,
 }));
 
-const { useBillingOverviewPreload } = await import('../src/hooks/use-billing-overview-preload');
+const { BillingOverviewPreload, useBillingOverviewPreload } =
+  await import('../src/hooks/use-billing-overview-preload');
 
 function Probe({ workspaceId }: { workspaceId: string | null }) {
   useBillingOverviewPreload(workspaceId);
@@ -40,12 +41,12 @@ describe('useBillingOverviewPreload', () => {
 
   beforeEach(() => {
     localStorage.clear();
-    useCloudQuery.mockReset();
+    useCloudQueryState.mockReset();
     useAppCapability.mockReset();
     useAuthenticatedConvex.mockReset();
     currentAuthSessionId = 'session-1';
     useAuthenticatedConvex.mockImplementation(() => ({ authSessionId: currentAuthSessionId }));
-    useCloudQuery.mockReturnValue(undefined);
+    useCloudQueryState.mockReturnValue({ data: undefined, error: null, retry: () => {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -112,5 +113,55 @@ describe('useBillingOverviewPreload', () => {
     });
 
     expect(readBillingOverviewCache('workspace-1', 'session-1')).toBeNull();
+  });
+
+  it('contains a rejected preload query and retries for the next workspace', async () => {
+    useAppCapability.mockReturnValue(true);
+    writeBillingOverviewCache('workspace-1', 'session-1', OPTIMISTIC_BILLING_OVERVIEW);
+    useCloudQueryState.mockImplementation((_operation: unknown, args: unknown) => {
+      if (args !== 'skip' && (args as { workspaceId: string }).workspaceId === 'workspace-1')
+        return { data: undefined, error: new Error('Forbidden'), retry: () => {} };
+      return {
+        data: { ...OPTIMISTIC_BILLING_OVERVIEW, effectivePlanTier: 'plus' },
+        error: null,
+        retry: () => {},
+      };
+    });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onError = (event: ErrorEvent) => event.preventDefault();
+    window.addEventListener('error', onError);
+
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(BillingOverviewPreload, { workspaceId: 'workspace-1' }),
+            'workspace content'
+          )
+        );
+      });
+      expect(container.textContent).toBe('workspace content');
+      expect(readBillingOverviewCache('workspace-1', 'session-1')).toBeNull();
+
+      await act(async () => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(BillingOverviewPreload, { workspaceId: 'workspace-2' }),
+            'workspace content'
+          )
+        );
+      });
+      expect(container.textContent).toBe('workspace content');
+      expect(readBillingOverviewCache('workspace-2', 'session-1')).toMatchObject({
+        effectivePlanTier: 'plus',
+      });
+    } finally {
+      window.removeEventListener('error', onError);
+      consoleError.mockRestore();
+    }
   });
 });

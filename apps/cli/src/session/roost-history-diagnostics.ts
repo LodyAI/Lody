@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { RepoRpcError } from '@loro-dev/loro-repo-client';
+import { StoreError } from '@loro-dev/roost';
 import { RoostHostError } from '@loro-dev/roost-node';
 import { version } from '@/pkg';
 import { getDesktopBuildDescription } from '@/utils/desktop-build';
@@ -61,6 +63,32 @@ function errorChain(error: unknown): Error[] {
   return chain;
 }
 
+function extractDiagnosticCode(entry: Error): string | undefined {
+  if (
+    entry instanceof RoostHostError ||
+    entry instanceof RoostIdentityError ||
+    entry instanceof StoreError
+  ) {
+    return codes.has(entry.code) ? entry.code : undefined;
+  }
+  if (
+    entry instanceof RepoRpcError ||
+    (entry.name === 'RepoRpcError' &&
+      typeof (entry as Error & { code?: unknown }).code === 'string')
+  ) {
+    const rpcCode = (entry as Error & { code: string }).code;
+    if (rpcCode === 'invalid_patch' || rpcCode === 'invalid_request') return 'invalid';
+    if (rpcCode === 'storage' || rpcCode === 'io') return 'storage';
+    if (rpcCode === 'unauthorized' || rpcCode === 'permission_denied') return 'unauthorized';
+    if (rpcCode === 'closed' || rpcCode === 'disconnected' || rpcCode === 'aborted')
+      return 'closed';
+    if (rpcCode === 'not_supported' || rpcCode === 'unsupported') return 'nativeUnavailable';
+    if (rpcCode === 'protocol') return 'protocol';
+    if (codes.has(rpcCode)) return rpcCode;
+  }
+  return undefined;
+}
+
 export function reportRoostHistoryFailure(
   error: unknown,
   context: FailureContext,
@@ -76,10 +104,8 @@ export function reportRoostHistoryFailure(
     failureStages.set(entry, stage);
   }
   const code =
-    chain
-      .filter((entry) => entry instanceof RoostHostError || entry instanceof RoostIdentityError)
-      .map((entry) => entry.code)
-      .find((value) => codes.has(value)) ?? 'historyFailure';
+    chain.map(extractDiagnosticCode).find((value): value is string => value !== undefined) ??
+    'historyFailure';
   const failure =
     error instanceof RoostHistoryFailure
       ? error
@@ -122,6 +148,9 @@ export function describeRoostHistoryFailure(
     !(error instanceof Error) ||
     (!(error instanceof RoostHostError) &&
       !(error instanceof RoostIdentityError) &&
+      !(error instanceof StoreError) &&
+      !(error instanceof RepoRpcError) &&
+      !(error.name === 'RepoRpcError' && typeof (error as { code?: unknown }).code === 'string') &&
       !(error instanceof RoostHistoryFailure) &&
       !diagnosticIds.has(error))
   )

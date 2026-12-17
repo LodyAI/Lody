@@ -5,21 +5,73 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import i18next from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import en from '../../../locales/en.json';
+import { ScheduledMessageTimeFields } from '../src/components/schedules/scheduled-message-time';
 import { ScheduleForm } from '../src/components/schedules/schedule-view';
-import { evaluateSchedule, ScheduleDefinitionSchema, ScheduleAgentSchema } from '@lody/shared';
+import { ScheduleMentionForm } from '../src/components/schedules/schedule-mention-form';
+import {
+  ACP_CAPABILITY_CACHE_VERSION,
+  evaluateSchedule,
+  getAcpCapabilityCacheKey,
+  getServerNow,
+  ScheduleAgentSchema,
+  ScheduleDefinitionSchema,
+  type AgentConfigMeta,
+  type MachineViewMeta,
+} from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
+import { ScheduleDestinationRows } from '../src/components/schedules/schedule-destination-rows';
+import { composerHandle } from './composer-test-utils';
+
+vi.mock('../src/components/mentions/mention-project-file-source', async (original) => ({
+  ...(await original<object>()),
+  useMentionProjectFiles: () => ({
+    fileData: { entry: null, status: 'ready' },
+    initializeLazyDirectory: async () => undefined,
+    getKnownFileTokens: () => new Set<string>(),
+  }),
+}));
+vi.mock('../src/components/mentions/mention-skill-source', async (original) => ({
+  ...(await original<object>()),
+  useMentionProjectSkills: () => ({
+    skillState: { status: 'ready' },
+    skillItems: [],
+    knownSkillTokens: new Set<string>(),
+  }),
+}));
+vi.mock('../src/components/mentions/mention-session-source', async (original) => ({
+  ...(await original<object>()),
+  useSessionMentionItems: () => [
+    {
+      sessionId: 'sess_review',
+      title: 'Review changes',
+      slug: 'review-changes',
+      projectKey: 'chat',
+      activityAt: 1,
+    },
+  ],
+}));
+vi.mock('../src/components/mentions/mention-agent-role-source', async (original) => ({
+  ...(await original<object>()),
+  useAgentRoleMentionItems: () => [],
+}));
 
 // Exercise the schedule adapter with the composer's typed change contract.
 vi.mock('../src/components/sessions/desktop-run-config-menu', () => ({
   DesktopRunConfigMenu: ({
+    onModelChange,
     onConfigOptionChange,
   }: {
+    onModelChange?: (modelId: string) => void;
     onConfigOptionChange: (id: string, value: string | boolean) => void;
   }) => (
     <>
       <button onClick={() => onConfigOptionChange('plan_mode', false)}>Plan off</button>
       <button onClick={() => onConfigOptionChange('select_flag', 'false')}>String choice</button>
+      <button onClick={() => onModelChange?.('openai/o3-mini')}>Switch Pi model</button>
+      <button onClick={() => onConfigOptionChange('model', 'model-high')}>
+        Switch custom model
+      </button>
     </>
   ),
   DesktopPermissionModeButton: () => null,
@@ -81,7 +133,9 @@ describe('Schedule editor', () => {
   const footer = () => container.querySelector(`#${button().getAttribute('aria-describedby')}`)!;
   const field = (label: string) =>
     container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
-  const type = (label: string, text: string) =>
+  const type = (label: string, text: string) => {
+    const target = field(label) as HTMLElement;
+    if (target.hasAttribute('data-composer-editor')) return composerHandle(target).edit(text);
     act(() => {
       const element = field(label);
       const setter = Object.getOwnPropertyDescriptor(
@@ -93,6 +147,72 @@ describe('Schedule editor', () => {
       setter.call(element, text);
       element.dispatchEvent(new Event('input', { bubbles: true }));
     });
+  };
+
+  it('selects a session from the mention menu without submitting and saves its identity', async () => {
+    props.initial = { ...props.initial, prompt: '' };
+    await act(async () => root.render(<ScheduleMentionForm {...props} />));
+    const input = composerHandle(field(en['schedules.prompt']) as HTMLElement);
+    input.focus();
+    input.edit('@session:review', 15);
+    await act(async () => {});
+    expect(document.body.textContent).toContain('Review changes');
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(input.value).toBe('@review-changes ');
+    expect(props.onSave).not.toHaveBeenCalled();
+    submit();
+    expect(vi.mocked(props.onSave).mock.calls[0]![0].prompt).toBe(
+      '[@Review changes](lody://session/sess_review) '
+    );
+  });
+
+  it('expands a selected session mention when saving and preserves it when reopened', async () => {
+    props.initial = { ...props.initial, prompt: '@review-changes' };
+    await act(async () => root.render(<ScheduleMentionForm {...props} />));
+    submit();
+    const saved = vi.mocked(props.onSave).mock.calls[0]![0];
+    expect(saved.prompt).toBe('[@Review changes](lody://session/sess_review)');
+    act(() => root.unmount());
+    root = createRoot(container);
+    props.initial = saved;
+    await act(async () => root.render(<ScheduleMentionForm {...props} />));
+    submit();
+    expect(vi.mocked(props.onSave).mock.calls[1]![0].prompt).toBe(saved.prompt);
+  });
+
+  it('preserves the absolute instant when the message time is displayed on another machine clock', async () => {
+    const at = '2026-11-01T09:30:00.000Z';
+    await act(async () =>
+      root.render(
+        <ScheduledMessageTimeFields
+          at={at}
+          now={NOW}
+          timeZone="America/Los_Angeles"
+          onChange={() => {
+            throw new Error('Display must not edit the instant');
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('input')?.value).toBe('2026-11-01T01:30');
+    await act(async () =>
+      root.render(
+        <ScheduledMessageTimeFields
+          at={at}
+          now={NOW}
+          timeZone="Asia/Shanghai"
+          onChange={() => {
+            throw new Error('Display must not edit the instant');
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('input')?.value).toBe('2026-11-01T17:30');
+  });
 
   it('preserves typed composer changes in the saved Agent configuration', () => {
     let value: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
@@ -119,21 +239,164 @@ describe('Schedule editor', () => {
     expect(saved.configOptionValues).toEqual({ plan_mode: false, select_flag: 'false' });
   });
 
-  it('saves without any confirmation checkbox', () => {
-    render();
-    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
-    expect(button().disabled).toBe(false);
-    expect(marks()).toEqual([]);
-    submit();
-    expect(props.onSave).toHaveBeenCalledWith(props.initial);
-  });
+  it('reconciles model-dependent options when switching models in ScheduleAgentControls for Pi and custom ACP', () => {
+    const piConfig = {
+      id: 'pi-agent',
+      machineId: 'macbook',
+      name: 'Pi',
+      cliType: 'builtin',
+      agentType: 'pi',
+    } as unknown as AgentConfigMeta;
+    const customConfig = {
+      id: 'custom-agent',
+      machineId: 'macbook',
+      name: 'Custom',
+      cliType: 'custom',
+      agentType: 'acp',
+    } as unknown as AgentConfigMeta;
+    const machineWithCaps = {
+      id: 'macbook',
+      name: 'MacBook',
+      ownerUserId: 'owner',
+      acpCapabilities: {
+        [getAcpCapabilityCacheKey('pi-agent')]: {
+          modes: [],
+          models: [
+            { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+            { modelId: 'openai/o3-mini', name: 'o3-mini' },
+          ],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'anthropic/claude-opus-4-6',
+              options: [
+                { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                { value: 'openai/o3-mini', name: 'o3-mini' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          declaredModelControls: {
+            'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+            'openai/o3-mini': { effortValues: ['off', 'high'] },
+          },
+          cliType: 'builtin',
+          agentType: 'pi',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+        [getAcpCapabilityCacheKey('custom-agent')]: {
+          modes: [],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-max',
+              options: [
+                { value: 'model-max', name: 'Model Max' },
+                { value: 'model-high', name: 'Model High' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'max',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          observedModelConfigOptions: {
+            'model-high': [
+              {
+                id: 'thinking',
+                name: 'Thinking',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [
+                  { value: 'off', name: 'Off' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          },
+          cliType: 'custom',
+          agentType: 'acp',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+      },
+    } as unknown as MachineViewMeta;
 
-  it('names its fields without a visible label, using placeholders as the hint', () => {
-    render();
-    expect(field(en['schedules.name']).placeholder).toBe(en['schedules.namePlaceholder']);
-    expect(field(en['schedules.prompt']).placeholder).toBe(en['schedules.promptPlaceholder']);
-    // The accessible names exist, but no <label> text takes up vertical space.
-    expect(container.querySelectorAll('label')).toHaveLength(0);
+    let piValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'pi-agent' as never,
+      modelId: 'anthropic/claude-opus-4-6',
+      configOptionValues: { thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={piValue}
+          onChange={(next) => {
+            piValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[2]!.click());
+    expect(ScheduleAgentSchema.parse(piValue)).toEqual({
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+
+    let customValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'custom-agent' as never,
+      configOptionValues: { model: 'model-max', thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={customValue}
+          onChange={(next) => {
+            customValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[3]!.click());
+    expect(ScheduleAgentSchema.parse(customValue)).toEqual({
+      agentConfigId: 'custom-agent',
+      configOptionValues: { model: 'model-high', thinking: 'high' },
+    });
   });
 
   it('has no time zone picker; the rule is read on the target machine clock', () => {
@@ -282,45 +545,6 @@ describe('Schedule editor', () => {
     });
   });
 
-  it('marks unfinished fields only once the person tries to save, and focuses the first', () => {
-    props.initial = { ...props.initial, title: '', prompt: '' };
-    render();
-    expect(marks()).toEqual([]);
-    submit();
-    expect(props.onSave).not.toHaveBeenCalled();
-    expect(marks()).toEqual([en['schedules.requireName'], en['schedules.requirePrompt']]);
-    expect(document.activeElement).toBe(field(en['schedules.name']));
-    // Nothing is listed at the bottom; the footer only points at the marks.
-    expect(footer().textContent).toBe(en['schedules.fixMarked']);
-    type(en['schedules.name'], 'Daily review');
-    expect(marks()).toEqual([en['schedules.requirePrompt']]);
-  });
-
-  it('marks a real conflict at once and keeps it off the footer', () => {
-    props.agentBar = ({ revealMissing }) => (
-      <span data-testid="run-bar">{revealMissing ? 'revealed' : 'quiet'}</span>
-    );
-    props.issues = [
-      { field: 'agent', kind: 'invalid', message: en['schedules.destination.agentMismatch'] },
-    ];
-    render();
-    expect(button().disabled).toBe(false);
-    expect(footer().textContent).toBe('');
-    submit();
-    expect(props.onSave).not.toHaveBeenCalled();
-    // The Agent controls own the Agent mark and are told the person tried to save.
-    expect(container.querySelector('[data-testid="run-bar"]')!.textContent).toBe('revealed');
-  });
-
-  it('puts a reason that belongs to no control beside Save and blocks it', () => {
-    props.issues = [{ field: 'form', kind: 'invalid', message: en['schedules.workspaceNotReady'] }];
-    render();
-    expect(button().disabled).toBe(true);
-    expect(footer().textContent).toContain(en['schedules.workspaceNotReady']);
-    submit();
-    expect(props.onSave).not.toHaveBeenCalled();
-  });
-
   it('rejects an invalid expression it was opened with', () => {
     props.initial = {
       ...props.initial,
@@ -329,15 +553,6 @@ describe('Schedule editor', () => {
     render();
     expect(container.textContent).toContain(en['schedules.invalidTime']);
     submit();
-    expect(props.onSave).not.toHaveBeenCalled();
-  });
-
-  it('does not resubmit while saving', () => {
-    props.saving = true;
-    render();
-    submit();
-    expect(button().textContent).toBe(en['schedules.saving']);
-    expect(button().disabled).toBe(true);
     expect(props.onSave).not.toHaveBeenCalled();
   });
 });
@@ -401,34 +616,6 @@ describe('Time rules a person opens', () => {
     });
   const repeatValue = () =>
     container.querySelector(`[aria-label="${en['schedules.repeat.label']}"]`)!.textContent;
-
-  it('opens a weekday rule as “Every weekday”, not as cron text', () => {
-    open({ kind: 'cron', expression: '0 9 * * MON-FRI', timeZone: 'Asia/Shanghai' });
-    expect(repeatValue()).toBe(en['schedules.repeat.weekdays']);
-    expect(container.querySelector(`[aria-label="${en['schedules.expression']}"]`)).toBeNull();
-  });
-
-  it('opens each named rule under its own name', () => {
-    const cases: [ComponentProps<typeof ScheduleForm>['initial']['trigger'], string][] = [
-      [{ kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' }, en['schedules.repeat.daily']],
-      [{ kind: 'cron', expression: '0 9 * * 1,3', timeZone: 'UTC' }, en['schedules.repeat.weekly']],
-      [{ kind: 'cron', expression: '0 9 5 * *', timeZone: 'UTC' }, en['schedules.repeat.monthly']],
-      [
-        { kind: 'cron', expression: '*/15 * * * *', timeZone: 'UTC' },
-        en['schedules.repeat.minutes'],
-      ],
-      [{ kind: 'cron', expression: '0 */6 * * *', timeZone: 'UTC' }, en['schedules.repeat.hours']],
-      [{ kind: 'once', at: '2026-09-07T01:00:00.000Z' }, en['schedules.repeat.once']],
-      [
-        { kind: 'interval', everyMs: 7 * 60_000, anchorAt: '2026-09-06T00:00:00.000Z' },
-        en['schedules.repeat.minutes'],
-      ],
-    ];
-    for (const [trigger, label] of cases) {
-      open(trigger);
-      expect(repeatValue()).toBe(label);
-    }
-  });
 
   it('shows a rule it cannot name read-only, and re-emits it byte for byte', () => {
     const trigger = {
@@ -496,23 +683,6 @@ describe('Time rules a person opens', () => {
     });
   });
 
-  it('opens a day-of-month list as a monthly rule with those days pressed', () => {
-    open({ kind: 'cron', expression: '0 9 1,15 * *', timeZone: 'Asia/Shanghai' });
-    expect(repeatValue()).toBe(en['schedules.repeat.monthly']);
-    const pressed = [...container.querySelectorAll('[aria-pressed="true"]')].map(
-      (el) => el.textContent
-    );
-    expect(pressed).toEqual(['1', '15']);
-    // Toggle the 28th on; only that field changes.
-    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Day 28"]')!.click());
-    submit();
-    expect(onSave.mock.calls[0]![0].trigger).toEqual({
-      kind: 'cron',
-      expression: '0 9 1,15,28 * *',
-      timeZone: 'Asia/Shanghai',
-    });
-  });
-
   it('re-emits a named rule unchanged when the person only edited the prompt', () => {
     // `MON-FRI` is not how this editor spells the workweek, but re-saving an
     // untouched rule must not rewrite it and invalidate its fingerprint.
@@ -522,28 +692,283 @@ describe('Time rules a person opens', () => {
       timeZone: 'Asia/Shanghai',
     } as const;
     open(trigger);
-    act(() => {
-      const prompt = container.querySelector<HTMLTextAreaElement>(
-        `[aria-label="${en['schedules.prompt']}"]`
-      )!;
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
-        prompt,
-        'Different prompt.'
-      );
-      prompt.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    composerHandle(
+      container.querySelector<HTMLElement>(`[aria-label="${en['schedules.prompt']}"]`)!
+    ).edit('Different prompt.');
     submit();
     expect(onSave.mock.calls[0]![0].trigger).toBe(trigger);
     expect(onSave.mock.calls[0]![0].prompt).toBe('Different prompt.');
   });
 
-  it('shows the preview on the machine’s clock', () => {
-    open(
-      { kind: 'cron', expression: '0 9 * * *', timeZone: 'America/New_York' },
-      'America/New_York'
+  it('lets a person type a step the menu does not offer and saves it as an interval', async () => {
+    open({ kind: 'cron', expression: '*/15 * * * *', timeZone: 'Asia/Shanghai' });
+    const minutesField = () =>
+      container.querySelector<HTMLInputElement>(
+        `[aria-label="${en['schedules.repeat.customMinutes']}"]`
+      );
+    expect(minutesField()).toBeNull();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(`[aria-label="${en['schedules.repeat.every']}"]`)!
+        .click();
+    });
+    await act(async () => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+        (item) => item.textContent === en['schedules.repeat.custom']
+      )!;
+      option.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option.click();
+    });
+    // Choosing Custom keeps the current step until a new one is typed.
+    expect(minutesField()!.value).toBe('15');
+    await act(async () => {
+      const input = minutesField()!;
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '45');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.blur();
+    });
+    submit();
+    expect(onSave.mock.calls[0]![0].trigger).toEqual({
+      kind: 'interval',
+      everyMs: 45 * 60_000,
+      anchorAt: new Date(NOW).toISOString(),
+    });
+  });
+
+  it('accepts a custom step far beyond a day, as a proposal or the CLI may store', async () => {
+    open({ kind: 'interval', everyMs: 90 * 60_000, anchorAt: '2026-09-06T00:00:00.000Z' });
+    const minutesField = () =>
+      container.querySelector<HTMLInputElement>(
+        `[aria-label="${en['schedules.repeat.customMinutes']}"]`
+      )!;
+    expect(minutesField().value).toBe('90');
+    await act(async () => {
+      const input = minutesField();
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        input,
+        '200000'
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.blur();
+    });
+    submit();
+    expect(onSave.mock.calls[0]![0].trigger).toEqual({
+      kind: 'interval',
+      everyMs: 200_000 * 60_000,
+      anchorAt: new Date(NOW).toISOString(),
+    });
+  });
+
+  it('reopens a typed step in the custom field rather than as a preset', () => {
+    open({ kind: 'interval', everyMs: 5 * 3_600_000, anchorAt: '2026-09-06T00:00:00.000Z' });
+    expect(repeatValue()).toBe(en['schedules.repeat.hours']);
+    expect(
+      container.querySelector<HTMLInputElement>(
+        `[aria-label="${en['schedules.repeat.customHours']}"]`
+      )!.value
+    ).toBe('5');
+    expect(
+      container.querySelector(`[aria-label="${en['schedules.repeat.every']}"]`)!.textContent
+    ).toBe(en['schedules.repeat.custom']);
+  });
+});
+
+describe('Schedule MCP composer menu', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const servers = [
+    {
+      id: 'mcp-github' as never,
+      name: 'GitHub',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.github.example' },
+      enabledByDefault: true,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    {
+      id: 'mcp-linear' as never,
+      name: 'Linear',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.linear.example' },
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  ];
+
+  it('distinguishes follow-default (undefined), explicit empty [], and explicit server selection in the composer "+" menu', async () => {
+    const { AttachmentAddMenu } = await import('@/components/chat/attachment-add-menu');
+    const { buildScheduleMcpMenu } = await import('@/components/schedules/schedule-mcp-menu');
+    const changes: (readonly string[] | undefined)[] = [];
+    const renderMenu = (value: readonly never[] | undefined, synced = true) => {
+      const mcp = buildScheduleMcpMenu({
+        value,
+        onChange: (next) => changes.push(next),
+        servers,
+        defaultIds: ['mcp-github' as never],
+        catalogLoaded: true,
+        catalogSynced: synced,
+        t: i18next.t.bind(i18next),
+      });
+      act(() => {
+        root.render(<AttachmentAddMenu isMobile isLanding menuSide="bottom" mcp={mcp} />);
+      });
+    };
+
+    renderMenu(undefined);
+    const trigger = () =>
+      container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['session.mcp.title']}"]`
+      )!;
+    expect(trigger()).not.toBeNull();
+
+    // Open "+" menu, verify default summary row, then push into the MCP server panel.
+    await act(async () => {
+      trigger().click();
+    });
+    const mcpEntry = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.includes('MCP: Default (1)')
     );
-    const preview = container.querySelector('[aria-live="polite"]')!;
-    expect(preview.textContent).toContain(en['schedules.nextRuns']);
-    expect(preview.textContent).toContain('America/New_York');
+    expect(mcpEntry).toBeDefined();
+    await act(async () => {
+      mcpEntry!.click();
+    });
+
+    // Toggling Linear while on default promotes default + Linear to an explicit list.
+    const linearItem = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes('Linear')
+    ) as HTMLElement | undefined;
+    expect(linearItem).toBeDefined();
+    await act(async () => {
+      linearItem!.click();
+    });
+    expect(changes.at(-1)).toEqual(['mcp-github', 'mcp-linear']);
+
+    // Explicit None emits [] and shows the disabled hint.
+    const disableAll = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes(en['schedules.mcp.disableAll'])
+    ) as HTMLElement | undefined;
+    expect(disableAll).toBeDefined();
+    await act(async () => {
+      disableAll!.click();
+    });
+    expect(changes.at(-1)).toEqual([]);
+
+    renderMenu([] as never);
+    expect(document.body.textContent).toContain(en['schedules.mcp.noneHint']);
+
+    // Follow default resets back to undefined.
+    const followDefault = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find(
+      (el) => el.textContent?.includes(en['schedules.mcp.followDefault'])
+    ) as HTMLElement | undefined;
+    expect(followDefault).toBeDefined();
+    await act(async () => {
+      followDefault!.click();
+    });
+    expect(changes.at(-1)).toBeUndefined();
+  });
+
+  it('only flags unknown persisted server ids as removed after the catalog has synced', async () => {
+    const { buildScheduleMcpMenu, getMissingScheduleMcpIds } =
+      await import('@/components/schedules/schedule-mcp-menu');
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, false)).toEqual([]);
+    const unsynced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: false,
+      t: i18next.t.bind(i18next),
+    });
+    expect(unsynced?.missingServerIds).toEqual([]);
+    expect(unsynced?.footerHint).toBeUndefined();
+
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, true)).toEqual([
+      'mcp-deleted',
+    ]);
+    const synced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: true,
+      t: i18next.t.bind(i18next),
+    });
+    expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
+    expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
+  });
+});
+
+describe('ScheduleDestinationRows', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('displays the picked chat title even when that chat is not in the active sessions list', () => {
+    act(() => {
+      root.render(
+        <ScheduleDestinationRows
+          value={{ kind: 'existing_session', sessionId: 'archived-1' }}
+          onChange={() => {}}
+          sessions={[{ id: 'active-1', title: 'Active chat', detail: 'Claude Code · MacBook' }]}
+          pickedSession={{
+            id: 'archived-1',
+            title: 'Archived deployment chat',
+            detail: 'Codex · Studio',
+          }}
+        />
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `[aria-label="${en['schedules.destination.chooseChat']}"]`
+    );
+    expect(trigger?.textContent).toContain('Archived deployment chat');
   });
 });

@@ -13,6 +13,8 @@ export type AcpModelControls = {
   effortValues?: string[];
   /** Whether the model has a Fast toggle; absent when not declared. */
   fastMode?: boolean;
+  /** Additional speed tiers the model supports (e.g. `['fast', 'ultrafast']`); absent when not declared. */
+  speedTiers?: string[];
 };
 
 export type AcpModelCapabilities = {
@@ -41,6 +43,15 @@ const parseModelControls = (value: unknown): AcpModelControls | undefined => {
     if (typeof value.fastMode !== 'boolean') return undefined;
     controls.fastMode = value.fastMode;
   }
+  if (value.speedTiers !== undefined) {
+    if (
+      !Array.isArray(value.speedTiers) ||
+      !value.speedTiers.every((tier) => typeof tier === 'string' && tier.length > 0)
+    ) {
+      return undefined;
+    }
+    controls.speedTiers = [...value.speedTiers];
+  }
   return controls;
 };
 
@@ -56,17 +67,24 @@ const parseModels = (value: unknown): Record<string, AcpModelControls> | undefin
 };
 
 /**
- * Reads the adapter's `_meta.lody.modelCapabilities` v1 declaration from a
- * session response. Unknown versions and malformed declarations are ignored
- * whole: a partial read would present a model's missing entry as "unsupported".
+ * Reads the adapter's `_meta.lody.modelCapabilities` (or V2
+ * `_meta['ai.lody/model_capabilities']`) v1 declaration from a session
+ * response. Unknown versions and malformed declarations are ignored whole: a
+ * partial read would present a model's missing entry as "unsupported".
  */
 export const readAcpModelCapabilitiesMeta = (
   sessionResponse: unknown
 ): Record<string, AcpModelControls> | undefined => {
   if (!isRecord(sessionResponse) || !isRecord(sessionResponse._meta)) return undefined;
+  const v2Declaration = sessionResponse._meta['ai.lody/model_capabilities'];
   const lody = sessionResponse._meta.lody;
-  if (!isRecord(lody) || !isRecord(lody.modelCapabilities)) return undefined;
-  const declaration = lody.modelCapabilities;
+  const declaration =
+    v2Declaration !== undefined
+      ? v2Declaration
+      : isRecord(lody)
+        ? lody.modelCapabilities
+        : undefined;
+  if (!isRecord(declaration)) return undefined;
   return declaration.version === 1 ? parseModels(declaration.models) : undefined;
 };
 
@@ -105,7 +123,7 @@ export type BuiltinModelControlBinding = {
   effortLabel: string;
   providerDefaultEffort?: string;
   omittedEffortMeansUnsupported: boolean;
-  fastConfigId: string;
+  fastConfigId?: string;
 };
 
 const BUILTIN_MODEL_CONTROL_BINDINGS: Record<string, BuiltinModelControlBinding> = {
@@ -121,6 +139,11 @@ const BUILTIN_MODEL_CONTROL_BINDINGS: Record<string, BuiltinModelControlBinding>
     effortLabel: 'Reasoning effort',
     omittedEffortMeansUnsupported: false,
     fastConfigId: 'fast-mode',
+  },
+  pi: {
+    effortConfigId: 'thinking',
+    effortLabel: 'Thinking',
+    omittedEffortMeansUnsupported: false,
   },
 };
 

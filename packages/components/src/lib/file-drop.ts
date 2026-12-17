@@ -10,9 +10,11 @@ type FileDropDataTransfer = {
   files?: ArrayLike<File> | Iterable<File>;
 };
 
-const supportedImageMimeTypes = new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
-const isSupportedImage = (file: File): boolean =>
-  supportedImageMimeTypes.has(file.type.trim().toLowerCase());
+let supportedImageMimeTypes: ReadonlySet<string> | undefined;
+const isSupportedImage = (file: File): boolean => {
+  supportedImageMimeTypes ??= new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
+  return supportedImageMimeTypes.has(file.type.trim().toLowerCase());
+};
 
 /**
  * What one OS drop carried, split by what the app can do with each part.

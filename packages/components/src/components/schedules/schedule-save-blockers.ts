@@ -1,10 +1,13 @@
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
+import { machineSupportsManagedCloudSchedules } from '@/lib/cloud-machines';
 import type { TFunction } from 'i18next';
 import {
+  machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   type AgentConfigMeta,
   type MachineLegacyMetaFields,
   type MachineMeta,
+  type McpServerId,
   type ProjectRef,
   type ScheduleDestination,
 } from '@lody/shared';
@@ -17,11 +20,15 @@ export type ScheduleSaveContext = {
   agent: AgentRunRef | null;
   agentConfig: AgentConfigMeta | null | undefined;
   machine: (MachineMeta & MachineLegacyMetaFields) | undefined;
+  machineIsReadyCloudMachine?: boolean;
+  machineIsCloudMachine?: boolean;
   /** `null` is a deliberate chat-only schedule, not an unfinished form. */
   project: ProjectRef | null;
   /** Local projects available on the agent's machine. */
   machineLocalProjectIds: ReadonlySet<string>;
   destination: ScheduleDestination;
+  /** Explicit per-schedule MCP selection (`undefined` inherits defaults). */
+  mcpServerIds?: readonly McpServerId[];
   /**
    * The chat runs will be appended to, once it exists: a picked chat, or an
    * owned chat after its first run. Its Agent and machine are then fixed.
@@ -35,7 +42,7 @@ export type ScheduleSaveContext = {
  * The one project problem (a local project not on the chosen machine) is a
  * `form` reason beside Save.
  */
-export type ScheduleIssueField = 'form' | 'machine' | 'agent' | 'destination';
+export type ScheduleIssueField = 'form' | 'machine' | 'agent' | 'destination' | 'mcp';
 
 export type ScheduleSaveIssue = {
   field: ScheduleIssueField;
@@ -84,7 +91,11 @@ export function collectScheduleSaveIssues(
             'The selected machine is unavailable. Start Lody on it and wait for it to sync, or choose another Agent.'
           )
         );
-      else if (context.userId && machine.ownerUserId !== context.userId)
+      else if (
+        context.userId &&
+        machine.ownerUserId !== context.userId &&
+        !context.machineIsReadyCloudMachine
+      )
         push(
           'machine',
           'invalid',
@@ -95,6 +106,15 @@ export function collectScheduleSaveIssues(
           'machine',
           'invalid',
           t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+        );
+      else if (
+        (context.machineIsReadyCloudMachine || context.machineIsCloudMachine) &&
+        !machineSupportsManagedCloudSchedules(machine)
+      )
+        push(
+          'machine',
+          'invalid',
+          t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
         );
     }
   }
@@ -128,6 +148,21 @@ export function collectScheduleSaveIssues(
       'destination',
       'invalid',
       t('schedules.destination.machineMismatch', 'The chat lives on a different machine.')
+    );
+  if (
+    !context.disabledReason &&
+    context.mcpServerIds !== undefined &&
+    machine &&
+    machineSupportsSchedulesProtocol(machine) &&
+    !machineSupportsScheduleMcpProtocol(machine)
+  )
+    push(
+      'mcp',
+      'invalid',
+      t(
+        'schedules.mcp.upgrade',
+        'Update the target machine’s CLI to choose MCP servers for schedules.'
+      )
     );
   return issues;
 }

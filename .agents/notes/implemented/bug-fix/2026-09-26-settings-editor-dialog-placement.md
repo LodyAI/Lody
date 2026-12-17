@@ -35,8 +35,10 @@ by the stylesheet, not by the caller.
 
 Only the inline axis is moved. The pane spans the settings panel's full height,
 and that panel is window-centred, so the block centres already agree. With no
-element — the composer's Role picker, the mobile settings routes — the panel
-stays window-centred.
+element — the composer's Role picker, the mobile settings routes, and the wide
+860px MCP add picker (`McpSetting` in `pick` mode, which matches the right
+pane's full width at max settings size) — the panel stays centred on the whole
+settings window.
 
 Alternatives considered:
 

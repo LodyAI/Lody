@@ -13,17 +13,31 @@ export const DiscoveryQuerySchema = z
     machineId: z.string().trim().min(1).optional(),
     kind: z.enum(['local', 'github']).optional(),
     onlineStatus: z.enum(['online', 'offline', 'unknown']).optional(),
+    /** Machines only: ask each listed online Machine for memory and disk. */
+    includeResources: z.boolean().optional(),
+    /** MCP only: the workspace's entries (default) or Lody's official catalog. */
+    source: z
+      .enum(['workspace', 'official'])
+      .optional()
+      .describe('mcp_servers only: workspace (default) or official catalog templates.'),
+    /** Machines only: include protocol capabilities. */
+    verbose: z.boolean().optional(),
   })
   .strict();
 export type DiscoveryQuery = z.input<typeof DiscoveryQuerySchema>;
 const pageKeys = { query: true, limit: true, cursor: true } as const;
 const machineScopedListSchema = DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true });
 export const ResourceListSchemas = {
-  machine: DiscoveryQuerySchema.pick({ ...pageKeys, onlineStatus: true }),
+  machine: DiscoveryQuerySchema.pick({
+    ...pageKeys,
+    onlineStatus: true,
+    includeResources: true,
+    verbose: true,
+  }),
   project: DiscoveryQuerySchema.pick({ ...pageKeys, machineId: true, kind: true }),
   agent_config: machineScopedListSchema,
   agent_role: machineScopedListSchema,
-  mcp: DiscoveryQuerySchema.pick(pageKeys),
+  mcp: DiscoveryQuerySchema.pick({ ...pageKeys, source: true }),
 };
 export type DiscoveryPage<T> = { items: T[]; hasMore: boolean; nextCursor?: string };
 

@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-当前公开消费者没有完成白皮书全部行为，也没有建立生产 E2EE。未定决定保留在已有 draft Spec 中，不在每张 PR 的 Note 里重复拟议字段；缺失的接线与需要人类批准的决定分开记录。[当前决策记录](../../implemented/architecture/2026-10-15-e2ee-current-decisions.zh.md) 不批准下面任何选项。
+当前公开消费者没有完成白皮书全部行为，也没有建立生产 E2EE。未定决定保留在已有 draft Spec 中，不在每张 PR 的 Note 里重复拟议字段；缺失的接线与需要人类批准的决定分开记录。[当前决策记录](../../implemented/architecture/2026-10-15-e2ee-current-decisions.zh.md) 不批准下面任何选项。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟以各加入路径锚定的账本检查点，取代下表“Snapshot 与 checkpoint 信任”一行中邀请人钉住的快照加入。
 
 ## 需要审议的决定
 
@@ -20,10 +20,6 @@ Translation: current
 | 其他产品/协议范围                                                           | Installed-history 产品启用、签名比较 notes 与严格期限 B 仍独立。Replay 已重执行原始输入，不增加 core 熵接口；首次 seal 的安全随机和普通容忍未变。                                                         |
 
 ## 尚未完成的集成
-
-[loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) 发布后，升级 Lab 的
-SQLite 依赖并删除 `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`。这个临时补丁直接修改
-已发布的 dist 文件，不作为永久分支维护。
 
 逐项去向归 [manifest](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/.agents/docs/e2ee-migration-manifest.json)。剩余是生产新鲜度／资格取得、有权限的历史保留读取、机器执行和其他产品消费者、实际 OS 钥匙串／平台验收与产品组装；桌面主进程保护器已实现但未启用。当前创建／宿主恢复、暂存发布、有限模型动作计划及原输入重放已实现，缺测明确为未测。教程只有 Spec，没有已迁应用源码。这些缺口并非全是新协议决定；已定工作可以推进，不能发明未定部分。
 

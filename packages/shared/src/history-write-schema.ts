@@ -1,5 +1,6 @@
 import { scheduleRunNotificationSourceSchema } from './notifications/presentation';
 import { z } from 'zod';
+import { E2EE_INTENT_RECORD_PATTERN } from './e2ee-execution-intent';
 import { MessageAuthorSchema } from './message-author';
 import {
   SessionHistoryInputConfigSchema,
@@ -35,7 +36,16 @@ export const HistoryEntryWriteSchema = z.object({
     ])
     .optional(),
   scheduleRun: scheduleRunNotificationSourceSchema.optional(),
-  cancellationReason: z.literal('user_stop').optional(),
+  derivedFrom: z
+    .object({
+      sessionId: z.string().trim().min(1).max(256),
+      userTurnId: z.string().trim().min(1).max(256),
+    })
+    .strict()
+    .optional(),
+  queuedInput: z.literal(true).optional(),
+  e2eeIntent: z.string().regex(E2EE_INTENT_RECORD_PATTERN).optional(),
+  cancellationReason: z.enum(['user_stop', 'machine_update']).optional(),
   inputConfig: z
     .preprocess(normalizeLegacyAcpSessionConfig, SessionHistoryInputConfigSchema)
     .optional(),

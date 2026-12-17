@@ -1,5 +1,17 @@
-import { getMachineFlockDocId, type MachineId, type WorkspaceId } from '@lody/shared';
-import type { LoroRepo, RepoTransportRoomStatus, TransportSubscription } from 'loro-repo';
+import {
+  getMachineFlockDocId,
+  getMachineFlockLocalProjects,
+  readMachineFlockRowsFromFlock,
+  type LocalProjectId,
+  type MachineId,
+  type WorkspaceId,
+} from '@lody/shared';
+import type {
+  LoroRepo,
+  RepoFlockDocHandle,
+  RepoTransportRoomStatus,
+  TransportSubscription,
+} from 'loro-repo';
 
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
@@ -22,6 +34,7 @@ type MachineFlockSyncState = {
   activeSync: Promise<boolean> | null;
   joinPromise: Promise<void> | null;
   roomSub: TransportSubscription | null;
+  flock?: RepoFlockDocHandle['flock'];
   // Detached-aware 'streams' binding view of `roomSub`; all status reads and
   // first-sync waits go through it, never the classic surface (which hides
   // 'detached' behind 'disconnected' and would rejoin-spin while offline).
@@ -68,6 +81,18 @@ export class MachineFlockSyncCoordinator {
     this.retryMaxDelayMs = options.retryMaxDelayMs;
   }
 
+  /** Borrow only an already-open catalog. Never acquire or sync on a query. */
+  peekLocalProjectRootPath(machineId: MachineId, localProjectId: LocalProjectId): string | null {
+    if (this.cleanedUp) return null;
+    const flock = this.states.get(machineId)?.flock;
+    if (!flock) return null;
+    return (
+      getMachineFlockLocalProjects(
+        readMachineFlockRowsFromFlock(flock, { families: ['localProject'] })
+      )[localProjectId]?.rootPath?.trim() || null
+    );
+  }
+
   ensureJoined(machineId: MachineId, options: { reason?: string } = {}): Promise<void> {
     const state = this.getState(machineId);
     return this.ensureStateJoined(state, options.reason ?? 'ensure-joined');
@@ -98,6 +123,22 @@ export class MachineFlockSyncCoordinator {
       reason,
       scheduleRetry: options.scheduleRetry ?? true,
     });
+  }
+
+  /**
+   * Mark dirty with the caller's bounded timeout and await confirmation up to `timeoutMs`.
+   * Caps the wait even when an earlier sync with a longer timeout is already in flight.
+   */
+  async markDirtyAndWait(
+    machineId: MachineId,
+    options: { readonly reason: string; readonly timeoutMs: number }
+  ): Promise<boolean> {
+    this.markDirty(machineId, { reason: options.reason, timeoutMs: options.timeoutMs });
+    return await withTimeout(
+      this.syncNow(machineId, { reason: options.reason, timeoutMs: options.timeoutMs }),
+      options.timeoutMs,
+      `Timeout waiting for machine Flock doc sync (machine=${machineId} reason=${options.reason})`
+    ).catch(() => false);
   }
 
   async syncNow(
@@ -253,6 +294,7 @@ export class MachineFlockSyncCoordinator {
         return;
       }
       const binding = streamsRoomBinding(sub);
+      state.flock = handle.flock;
       state.roomSub = sub;
       state.roomBinding = binding;
       state.detachRoomStatusListener = binding.onStatusChange((status) => {

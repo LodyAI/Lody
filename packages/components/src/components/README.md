@@ -13,6 +13,10 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 | Session controls    | [`shared/workdir-mode-selector.tsx`](shared/workdir-mode-selector.tsx), [`shared/session-relation-card.tsx`](shared/session-relation-card.tsx) | Selects workdir mode and navigates session provenance.           |
 | Conversation access | [`session-sharing.tsx`](session-sharing.tsx), [`sharing/`](sharing/)                                                                           | Presents team visibility and static sharing controls.            |
 
+## Workspace code warm-up
+
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+
 ## About notices
 
 [`settings/open-source-attributions-dialog.tsx`](settings/open-source-attributions-dialog.tsx)
@@ -33,8 +37,13 @@ The sidebar spans `loro-sidebar.tsx`, `loro-app-sidebar.tsx`, `session-list.tsx`
 `sidebar-*.tsx`. `sessions/session-list-rows.ts` resolves row relationships, while
 `lib/session-opened-by-tree.ts` builds the presentation tree.
 
-Header controls use the local `CuidaSidebarExpandOutline` SVG for the sidebar toggle
-and Lucide `ChevronLeft` / `ChevronRight` for history navigation, in 16px boxes.
+Opening a desktop session row's menu immediately dismisses its hover card.
+The card stays hidden while the menu or a submenu is open.
+
+Header controls (`sidebar-history-controls.tsx`) use the local `CuidaSidebarExpandOutline`
+SVG for the sidebar toggle and Lucide `ChevronLeft` / `ChevronRight` for history
+navigation, in 16px boxes. Every page header that offers to show a hidden sidebar
+(conversation, new chat, Today, Archive, Schedules) renders these same controls.
 Cuida's source and Apache-2.0 license are retained beside the icon component.
 
 The Add folder and view controls use Lucide `FolderPlus` and `SlidersHorizontal`
@@ -43,8 +52,11 @@ ghost Button: 24px square, 6px corner radius, and shared colors and hover treatm
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
 
-Section labels scroll with their rows, per the
-[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md).
+Section headers stick to the top while their rows scroll, with project folders and
+repositories pinned directly below them, and the next section's header pushes them out, per the
+[sidebar section scrolling Spec](../../../../specs/sidebar-section-scrolling.md);
+the [sticky header note](../../../../.agents/notes/implemented/feature/2026-12-02-sticky-sidebar-section-headers.md)
+explains why each header must be a direct child of its section's container.
 
 GitHub repository groups and local project folders both expose a desktop drag handle.
 Their orders are persisted per workspace; local project keys also include the owning
@@ -56,14 +68,37 @@ explains why exact opener navigation and root-row indentation use separate ids.
 A child Tab may open an independent Session: the row sits under the root, but its
 navigation must still return to the precise creating Tab.
 
-Updated organize mode is a mixed recency list. The sidebar view popover hosts a
-`Details` group under the View and Tasks groups with a switch per second-line
-segment: `Show Project` (folder / muted GitHub owner mark + project name) and
+Updated organize mode is a flat mixed-recency list; Status uses the same rows
+split into status groups. Unlike Workspace mode, neither includes per-repository
+collapse/reorder groups, project headers with rename/remove, per-group new-session
+buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+that structure select Workspace through the sidebar filter popover;
+`sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
+actions remain available in every mode: rename, pin, archive, copy URL, copy
+branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
+to the corresponding row lists.
+
+The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
+value beside their labels, and each second-line segment has a switch row —
+`Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
 interactive in every organize mode — each segment appears on the rows that
 carry it, and the Workspace branch/time line collapses entirely when the
-branch switch is off. A new or unset branch preference starts off; a previously
-saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
+branch switch is off. In the Project (Workspace) view a third switch, `Hide
+Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
+while that view is active: on, a project is listed only while it has Session
+rows after pinned-tree separation and opener placement, and an emptied machine
+section is hidden unless it still holds a multi-repository project with
+conversations; off, every registered project under each machine stays listed.
+The selection lives in `selectVisibleLocalProjectSections`
+(`lib/project-group-placement.ts`); multi-repository projects that run anywhere
+sit with the GitHub repositories and stay listed only while they have
+conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+closes the menu, writes a read receipt for every unread row in the current task
+scope across all organize modes (including local projects, woken snoozes, open
+child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+A new or unset branch preference
+starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
 60% opacity in every row state. Nested opened Sessions stay one title line so
 the tree trunk still meets. Workspace-mode Pinned omits the project line.
@@ -71,6 +106,40 @@ Decisions:
 [project context](../../../../.agents/notes/implemented/feature/2026-09-20-sidebar-updated-project-context.md),
 [display preference](../../../../.agents/notes/implemented/feature/2026-09-20-sidebar-updated-project-display-preference.md),
 and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sidebar-row-details-group.md).
+
+## Workspace sheets
+
+Mobile workspace creation and deletion use the Vaul-backed
+[`DrawerDescription`](../ui/drawer.tsx)'s optional physical `fontSize` to keep their
+0.78rem copy. Omitting it retains the description's original default; caller and
+slotted-child styles keep precedence. The sheet still owns validation, pending
+state and keyboard handling.
+
+In the Project (Workspace) view the Details group adds a third switch, `Hide
+Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
+is listed only while it has Session rows after pinned-tree separation and opener
+placement, and an emptied machine section is hidden unless it still holds a
+multi-repository project with conversations; off, every registered project under
+each machine stays listed. The
+selection lives in `selectVisibleLocalProjectSections`
+(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
+sit with the GitHub repositories and stay listed only while they have
+conversations, whatever the switch says.
+
+Status organize mode lists the same rows as Updated below the Pinned area, in the
+Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
+The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
+order and opened-by nesting and plans every Status and pin-section write;
+`buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
+renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
+tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+mounted while empty as a drop target, only Settled folds behind Show all, and tier
+collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
+write shared state (an encrypted workspace's Guest, a read-only membership) are not
+offered Status actions or section management (`hooks/use-status-view-writable.ts`). A
+drop the planner refuses because it would reorder conversations the member cannot manage
+snaps back with a notice rather than silently. `lib/status-view-state.ts` turns a drop slot
+into the neighbor the planner takes, for the sidebar and the Storybook playgrounds alike.
 
 ## Entry points and layout
 
@@ -81,6 +150,12 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
 
+- [Startup assets](startup-assets.tsx) reports a required layout import failure
+  only when its fallback commits. Desktop signals readiness in the workspace
+  shell. Mobile waits for its layout and, on stack routes, the visible stack.
+  [Recovery ownership](../../../../.agents/notes/implemented/architecture/2026-12-14-workspace-startup-imports.md)
+  explains why the same layout import can be optional during warm-up.
+
 - Entry and workspace-gate redirects use `BootNavigate` to hint target geometry;
   `PreloadedMainLayout` owns the boot-shell Suspense fallback. Inside `RootOutlet`'s
   error boundary, `BootShellBoundary` supplies live route/sidebar/viewport state and
@@ -90,7 +165,9 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   retains the last committed presentation. With no owners and navigation settled,
   the provider releases the frame and clears that memory so later session navigation
   cannot revive it. Static BootShell and `WorkspaceCard`
-  share frame geometry. `DocumentStyle` replaces the inline first-paint sheet
+  share frame geometry. Desktop web headers share the macOS row geometry across the
+  card rim; see [header alignment](../../../../.agents/notes/implemented/bug-fix/2026-10-29-web-header-alignment.md).
+  `DocumentStyle` replaces the inline first-paint sheet
   after commit and keeps live CSS mutable during updates; React's immutable
   `style href` resources cannot own it. The card's content `LoadingPlaceholder` retains the
   same mark while workspace data resolves. See [startup intent](../../../../specs/app-startup-landing.md),
@@ -110,7 +187,7 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   layout action; the mounted desktop Session publishes its right-panel controls.
 
 - Sidebar Search, immediately below New Chat, opens the shared command palette
-  through `lib/commands/palette-state.ts`; see the [Spec](../../../../specs/sidebar-search.md).
+  through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
   collapses its sidebar to an icon rail when the panel is at most 720px wide:
@@ -153,6 +230,11 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   beside the automatic navigation — a browser that refuses a custom-scheme
   navigation reports nothing back, so the link must already be on screen.
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-09-15-electron-browser-signin-account-choice.md).
+  The post-transfer Storybook states mount the real LoginPage in a same-origin
+  sandboxed iframe that blocks custom-protocol launch while the trusted fixture
+  keeps its sandbox intact. It is not an isolation boundary for hostile scripts.
+  Manual link activation is recorded without opening external software; these
+  states cover UI, not OS handoff.
 - Desktop update prompt: `sidebar-update-banner.tsx` and
   `update-changelog-dialog.tsx`, driven by the pure selectors in
   `lib/electron-update-banner.ts`.
@@ -161,6 +243,17 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   layout (`detectAppDeviceClass()` is `tablet`, viewport >= 768) with
   `viewport-fit=cover`, which is why desktop top/side padding also matters there.
   The composer owns its bottom edge; a global bottom inset would double-pad it.
+  [`workspace-layout-utils.ts`](workspace-layout-utils.ts) owns the shared StyleX
+  root/content classes and the element-local safe-area and native-keyboard readers.
+  The root helper defaults to the page surface; the main workspace explicitly
+  selects `surface: 'sidebar'`, choosing one background in the same StyleX
+  composition. Settings and existing default callers keep the page surface.
+  Its retained `h-svh` hook also serves the old-browser fallback and Electron devbar;
+  it is not an unused utility.
+  The persistent
+  [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
+  checks the real composer fixtures, local inset readers, natural keyboard-padding
+  transition, focus and draft retention against a running Storybook build.
 - Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, animates
   its transform and the adjacent content width together, and honors reduced motion.
   `SidebarVisibilityGate` pauses sidebar-only sources while hidden. Compact
@@ -171,6 +264,10 @@ and [details group](../../../../.agents/notes/implemented/feature/2026-10-18-sid
   presentation and settings navigation can still remount it: `LoroSidebar` saves
   its viewport offset by workspace in `atoms/sidebar-state.ts` and restores it
   before paint. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-09-26-sidebar-content-width-animation.md).
+- On wide mobile Web layouts, the workspace shows a centered 44 px grab target at
+  the sidebar seam. Dragging it or focusing the separator and using Left/Right
+  changes the saved width within 180–420 px. The desktop sidebar minimum is
+  240 px. The boot shell uses the same limits.
 
 ## Provider readiness
 
@@ -187,8 +284,7 @@ are recorded in the
 
 The [conversation drop overlay](shared/conversation-drop-overlay.tsx) paints a
 non-interactive mask over the active drop zone; the parent owns hit testing and
-drag state. The [DeepSeek delegation warning](shared/deepseek-delegation-warning.tsx)
-supplies the same linked warning contents to desktop and mobile run configuration.
+drag state.
 The [MCP transport icon](shared/mcp-transport.tsx) supplies the transport glyph to
 settings controls. Their visual rules are component-local StyleX, with the
 overlay's light/dark alpha tied to the app's explicit theme. See the
@@ -215,7 +311,10 @@ records the preservation boundary.
 visibility copy (`getSessionSharingLabel` / `getSessionSharingDescription`), the
 list-row `SessionSharingIndicator`, the `SessionArchivedBadge`, the team-share
 confirmation dialogs, and `SessionAccessControl` — the one header control
-carrying both team visibility and static publication.
+showing Private / Team read-only / Team can edit. Machine owners manage independent
+read grants through the platform `sessionAccess` port in both workspace modes;
+public publication remains a separate section. Read-only targets mount the
+independent history reader. See the draft [session access Spec](../../../../specs/session-access.md).
 
 Team visibility is resolved by `hooks/use-session-sharing.ts` over
 `lib/session-sharing.ts`. Static publication lives in `sharing/`, with
@@ -225,13 +324,14 @@ companion `useSessionShareStatus` answering the header's "already shared?".
 and the "…" menu open. Rationale:
 [header share control](../../../../.agents/notes/implemented/feature/2026-09-14-session-header-share-control.md).
 
-## PR auto-archive
+## Terminal
 
-`auto-archive-pr-watcher.tsx` keeps observed PR transitions separate from unfinished
-archive attempts. Its owning window retries the existing Session action with capped
-backoff and drops superseded work on scope changes. The action's automatic-only
-progress receipt records accepted targets; its cancellation check uses the
-authoritative snapshot before retry side effects, so restoring a partially archived
-Session or Tab supersedes the unfinished operation. Startup and restore still only
-establish the PR baseline.
-See the [retry decision](../../../../.agents/notes/implemented/bug-fix/2026-10-17-pr-auto-archive-retry.md).
+`terminal/terminal-theme.ts` resolves CSS colors synchronously through a disposable
+probe with transitions disabled, so the global reduced-motion rule cannot blank a
+terminal. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-09-09-terminal-reduced-motion-colors.md).
+
+In the bottom terminal panel, hold Cmd on macOS or Ctrl on Windows/Linux and
+left-click an HTTP(S) URL to open it. A text selection prevents the click from
+opening a URL. Plain-text links show a pointer and underline while the modifier
+is held. OSC 8 links keep the default xterm decoration and use the same click rule.
+Plain-text detection accepts ASCII URLs and joins wrapped rows.

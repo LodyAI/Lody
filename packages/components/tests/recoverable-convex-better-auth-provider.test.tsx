@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+/** @vitest-environment jsdom */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +30,22 @@ vi.mock('convex/react', () => ({
 
 import { RecoverableConvexBetterAuthProvider } from '../src/providers/recoverable-convex-better-auth-provider';
 
+function createSessionStore(read: () => unknown) {
+  const listeners = new Set<(value: unknown) => void>();
+  return {
+    store: {
+      get: read,
+      listen(listener: (value: unknown) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    publish() {
+      for (const listener of [...listeners]) listener(read());
+    },
+  };
+}
+
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
@@ -52,47 +69,6 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     providerMocks.auth = null;
   });
 
-  it('uses one fresh token request for a cold Convex auth bootstrap', async () => {
-    window.history.replaceState({}, '', '/');
-    const token = vi.fn(async () => ({ data: { token: 'jwt-1' } }));
-    const authClient = {
-      useSession: () => ({
-        data: { session: { id: 'session-1', token: 'better-auth-token' } },
-        isPending: false,
-      }),
-      convex: { token },
-      crossDomain: { oneTimeToken: { verify: vi.fn() } },
-      getSession: vi.fn(),
-      updateSession: vi.fn(),
-      signOut: vi.fn(),
-    } as unknown as LodyAuthClient;
-
-    await act(async () => {
-      root.render(
-        <RecoverableConvexBetterAuthProvider
-          authClient={authClient}
-          client={{} as ConvexReactClient}
-          recoveryGeneration={0}
-        >
-          <div />
-        </RecoverableConvexBetterAuthProvider>
-      );
-    });
-
-    await expect(providerMocks.auth!.fetchAccessToken()).resolves.toBeNull();
-    expect(token).not.toHaveBeenCalled();
-
-    await act(async () => {
-      await expect(providerMocks.auth!.fetchAccessToken({ forceRefreshToken: true })).resolves.toBe(
-        'jwt-1'
-      );
-    });
-    expect(token).toHaveBeenCalledTimes(1);
-
-    await expect(providerMocks.auth!.fetchAccessToken()).resolves.toBe('jwt-1');
-    expect(token).toHaveBeenCalledTimes(1);
-  });
-
   it('shares one JWT request between Convex refresh and GitHub token recovery', async () => {
     window.history.replaceState({}, '', '/');
     let sessionId = 'session-a';
@@ -102,11 +78,15 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
         resolveToken = resolve;
       })
     );
+    const authSession = createSessionStore(() => ({
+      data: { session: { id: sessionId, token: `better-auth-${sessionId}` } },
+      isPending: false,
+      isRefetching: false,
+      error: null,
+      refetch: vi.fn(),
+    }));
     const authClient = {
-      useSession: () => ({
-        data: { session: { id: sessionId, token: `better-auth-${sessionId}` } },
-        isPending: false,
-      }),
+      $store: { atoms: { session: authSession.store } },
       convex: { token },
       crossDomain: { oneTimeToken: { verify: vi.fn() } },
       getSession: vi.fn(),
@@ -144,6 +124,7 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     );
     const staleRecovery = requestCurrentConvexJwt(authClient);
     sessionId = 'session-b';
+    authSession.publish();
     await act(async () => {
       root.render(renderProvider());
     });
@@ -159,11 +140,15 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
         resolveToken = resolve;
       })
     );
+    const authSession = createSessionStore(() => ({
+      data: { session: { id: 'session-a', token: 'better-auth-session-a' } },
+      isPending: false,
+      isRefetching: false,
+      error: null,
+      refetch: vi.fn(),
+    }));
     const authClient = {
-      useSession: () => ({
-        data: { session: { id: 'session-a', token: 'better-auth-session-a' } },
-        isPending: false,
-      }),
+      $store: { atoms: { session: authSession.store } },
       convex: { token },
       crossDomain: { oneTimeToken: { verify: vi.fn() } },
       getSession: vi.fn(),
@@ -203,11 +188,15 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
       .fn()
       .mockReturnValueOnce(sessionAToken)
       .mockResolvedValueOnce({ data: { token: 'jwt-b' } });
+    const authSession = createSessionStore(() => ({
+      data: { session: { id: sessionId, token: `better-auth-${sessionId}` } },
+      isPending: false,
+      isRefetching: false,
+      error: null,
+      refetch: vi.fn(),
+    }));
     const authClient = {
-      useSession: () => ({
-        data: { session: { id: sessionId, token: `better-auth-${sessionId}` } },
-        isPending: false,
-      }),
+      $store: { atoms: { session: authSession.store } },
       convex: { token },
       crossDomain: { oneTimeToken: { verify: vi.fn() } },
       getSession: vi.fn(),
@@ -230,6 +219,7 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     const staleRequest = providerMocks.auth!.fetchAccessToken({ forceRefreshToken: true });
 
     sessionId = 'session-b';
+    authSession.publish();
     await act(async () => {
       root.render(renderProvider());
     });
@@ -254,11 +244,15 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     const tokenRequest = new Promise<{ data: { token: string } }>((resolve) => {
       resolveToken = resolve;
     });
+    const authSession = createSessionStore(() => ({
+      data: sessionId ? { session: { id: sessionId, token: 'better-auth-token' } } : null,
+      isPending: false,
+      isRefetching: false,
+      error: null,
+      refetch: vi.fn(),
+    }));
     const authClient = {
-      useSession: () => ({
-        data: sessionId ? { session: { id: sessionId, token: 'better-auth-token' } } : null,
-        isPending: false,
-      }),
+      $store: { atoms: { session: authSession.store } },
       convex: { token: vi.fn(() => tokenRequest) },
       crossDomain: { oneTimeToken: { verify: vi.fn() } },
       getSession: vi.fn(),
@@ -281,6 +275,7 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     const staleRequest = providerMocks.auth!.fetchAccessToken({ forceRefreshToken: true });
 
     sessionId = null;
+    authSession.publish();
     await act(async () => {
       root.render(renderProvider());
     });
@@ -302,11 +297,15 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
     const signOutRequest = new Promise<void>((resolve) => {
       resolveSignOut = resolve;
     });
+    const authSession = createSessionStore(() => ({
+      data: { session: { id: 'session-a', token: 'better-auth-token' } },
+      isPending: false,
+      isRefetching: false,
+      error: null,
+      refetch: vi.fn(),
+    }));
     const authClient = {
-      useSession: () => ({
-        data: { session: { id: 'session-a', token: 'better-auth-token' } },
-        isPending: false,
-      }),
+      $store: { atoms: { session: authSession.store } },
       convex: { token: vi.fn(() => tokenRequest) },
       crossDomain: { oneTimeToken: { verify: vi.fn() } },
       getSession: vi.fn(),
@@ -334,125 +333,5 @@ describe('RecoverableConvexBetterAuthProvider one-time token flow', () => {
 
     resolveSignOut();
     await logout;
-  });
-
-  it('does not return a pending token after the provider unmounts', async () => {
-    window.history.replaceState({}, '', '/');
-    let resolveToken!: (value: { data: { token: string } }) => void;
-    const tokenRequest = new Promise<{ data: { token: string } }>((resolve) => {
-      resolveToken = resolve;
-    });
-    const authClient = {
-      useSession: () => ({
-        data: { session: { id: 'session-a', token: 'better-auth-token' } },
-        isPending: false,
-      }),
-      convex: { token: vi.fn(() => tokenRequest) },
-      crossDomain: { oneTimeToken: { verify: vi.fn() } },
-      getSession: vi.fn(),
-      updateSession: vi.fn(),
-      signOut: vi.fn(),
-    } as unknown as LodyAuthClient;
-
-    await act(async () => {
-      root.render(
-        <RecoverableConvexBetterAuthProvider
-          authClient={authClient}
-          client={{} as ConvexReactClient}
-          recoveryGeneration={0}
-        >
-          <div />
-        </RecoverableConvexBetterAuthProvider>
-      );
-    });
-    const staleRequest = providerMocks.auth!.fetchAccessToken({ forceRefreshToken: true });
-
-    await act(async () => root.unmount());
-    resolveToken({ data: { token: 'jwt-a' } });
-    await expect(staleRequest).resolves.toBeNull();
-  });
-
-  it('handles a rejected session refresh instead of leaking an unhandled rejection', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const authClient = {
-      useSession: () => ({
-        data: { session: { id: 'session-1', token: 'better-auth-token' } },
-        isPending: false,
-      }),
-      convex: { token: vi.fn(async () => ({ data: { token: 'jwt-1' } })) },
-      crossDomain: {
-        oneTimeToken: {
-          verify: vi.fn(async () => ({ data: { session: { token: 'ott-session-token' } } })),
-        },
-      },
-      getSession: vi.fn(async () => ({})),
-      updateSession: vi.fn(async () => {
-        throw new Error('session refresh failed');
-      }),
-      signOut: vi.fn(),
-    } as unknown as LodyAuthClient;
-
-    await act(async () => {
-      root.render(
-        <RecoverableConvexBetterAuthProvider
-          authClient={authClient}
-          client={{} as ConvexReactClient}
-          recoveryGeneration={0}
-        >
-          <div />
-        </RecoverableConvexBetterAuthProvider>
-      );
-    });
-
-    // The refresh rejection must be caught and logged — vitest fails the run on
-    // any unhandled rejection, so reaching these assertions proves it was handled.
-    await vi.waitFor(() => expect(authClient.updateSession).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() =>
-      expect(warn).toHaveBeenCalledWith(
-        '[Auth] Failed to bootstrap session from one-time token',
-        expect.any(Error)
-      )
-    );
-    expect(authClient.getSession).toHaveBeenCalledTimes(1);
-  });
-
-  it('handles a client disconnect during one-time token verification', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const disconnectError = new Error('Client disconnected');
-    const authClient = {
-      useSession: () => ({ data: null, isPending: false }),
-      convex: { token: vi.fn(async () => ({ data: { token: null } })) },
-      crossDomain: {
-        oneTimeToken: {
-          verify: vi.fn(async () => {
-            throw disconnectError;
-          }),
-        },
-      },
-      getSession: vi.fn(),
-      updateSession: vi.fn(),
-      signOut: vi.fn(),
-    } as unknown as LodyAuthClient;
-
-    await act(async () => {
-      root.render(
-        <RecoverableConvexBetterAuthProvider
-          authClient={authClient}
-          client={{} as ConvexReactClient}
-          recoveryGeneration={0}
-        >
-          <div />
-        </RecoverableConvexBetterAuthProvider>
-      );
-    });
-
-    await vi.waitFor(() =>
-      expect(warn).toHaveBeenCalledWith(
-        '[Auth] Failed to bootstrap session from one-time token',
-        disconnectError
-      )
-    );
-    expect(authClient.getSession).not.toHaveBeenCalled();
-    expect(authClient.updateSession).not.toHaveBeenCalled();
   });
 });

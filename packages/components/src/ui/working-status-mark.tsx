@@ -1,9 +1,20 @@
 import { useEffect, useState } from 'react';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
+import * as stylex from '@stylexjs/stylex';
+import { themeSpace } from '../style/theme-scale.stylex';
 
 import { WorkingGrid } from './working-grid';
 import { WorkingGridCollapse } from './working-grid-collapse';
+
+const styles = stylex.create({
+  unread: {
+    height: themeSpace[2],
+    width: themeSpace[2],
+    borderRadius: 'calc(infinity * 1px)',
+    backgroundColor: 'currentColor',
+  },
+});
 
 export type WorkingStatusMarkProps = {
   /** The session's agent is running. */
@@ -12,6 +23,7 @@ export type WorkingStatusMarkProps = {
   unread: boolean;
   /** Text colour class for the grid, transition and dot. */
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 };
 
 /**
@@ -30,7 +42,7 @@ export type WorkingStatusMarkProps = {
  * render, so the transition lands in the same commit that removes the grid; keep
  * this component mounted across both states for it to see the change.
  */
-export function WorkingStatusMark({ working, unread, className }: WorkingStatusMarkProps) {
+export function WorkingStatusMark({ working, unread, className, xstyle }: WorkingStatusMarkProps) {
   const [wasWorking, setWasWorking] = useState(working);
   const [finishing, setFinishing] = useState(false);
   if (wasWorking !== working) {
@@ -39,24 +51,21 @@ export function WorkingStatusMark({ working, unread, className }: WorkingStatusM
   }
 
   if (working) {
-    return <WorkingGrid data-session-working-indicator="" className={className} />;
+    return <WorkingGrid data-session-working-indicator="" className={className} xstyle={xstyle} />;
   }
   if (unread && finishing) {
     return (
       <WorkingGridCollapse
         data-session-done-transition=""
         className={className}
+        xstyle={xstyle}
         onDone={() => setFinishing(false)}
       />
     );
   }
   if (unread) {
-    return (
-      <span
-        data-session-unread-dot=""
-        className={cn('h-2 w-2 rounded-full bg-current', className)}
-      />
-    );
+    const sx = stylex.props(styles.unread, xstyle);
+    return <span data-session-unread-dot="" {...sx} className={cn(sx.className, className)} />;
   }
   return null;
 }
@@ -76,13 +85,14 @@ export const WORKING_HAND_OVER_MS = 1_500;
  * When `unread` never comes (the user is reading the session) the hold simply
  * lapses after {@link WORKING_HAND_OVER_MS}. Call it where the row stays mounted.
  */
-export function useWorkingHandOver(working: boolean, unread: boolean): boolean {
+export function useWorkingHandOver(working: boolean, unread: boolean, failedTurn = false): boolean {
   const [wasWorking, setWasWorking] = useState(working);
   const [holding, setHolding] = useState(false);
+  const stopHold = unread || failedTurn;
   if (wasWorking !== working) {
     setWasWorking(working);
-    setHolding(wasWorking && !working && !unread);
-  } else if (holding && unread) {
+    setHolding(wasWorking && !working && !stopHold);
+  } else if (holding && stopHold) {
     setHolding(false);
   }
   useEffect(() => {
@@ -90,5 +100,5 @@ export function useWorkingHandOver(working: boolean, unread: boolean): boolean {
     const timer = setTimeout(() => setHolding(false), WORKING_HAND_OVER_MS);
     return () => clearTimeout(timer);
   }, [holding]);
-  return working || holding;
+  return working || (!failedTurn && holding);
 }

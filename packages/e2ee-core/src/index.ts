@@ -20,15 +20,21 @@
  * @module
  */
 export { E2eeWorkflows } from './workflows';
+export { EngineKeyringSync, type EngineKeyringReport } from './internal/keys/engine-keyring';
 
 // Ledger
-export { VerifiedLedger, VerifiedLedgerError } from './internal/ledger/verified-ledger';
+export {
+  VerifiedLedger,
+  VerifiedLedgerError,
+  upgradeHaltOf,
+} from './internal/ledger/verified-ledger';
 export {
   LedgerFeed,
   type LedgerFeedOptions,
   type LedgerFeedOrigin,
-  type SnapshotFeedOrigin,
+  type CheckpointFeedOrigin,
 } from './internal/ledger/ledger-feed';
+export { joinFromAnchor, rejoinFromAnchor, type LedgerJoin } from './internal/ledger/join';
 export { LedgerSubmission, SubmissionError, type SubmissionFailure } from './internal/submission';
 
 // Epoch keys
@@ -72,19 +78,25 @@ export {
   type LedgerFeedState,
   type LedgerReadPage,
 } from './internal/ledger/feed-page';
-export type { LedgerView, LedgerCheckpoint, LedgerState } from './internal/ledger';
-export type { DeviceSigner } from './internal/foundation/signing';
+export type { LedgerView, LedgerTip, LedgerState } from './internal/ledger';
 export type { EpochStagedGroup } from './internal/keys/staging';
 
 // Recovery
 export { RecoveryVaults } from './internal/recovery/vaults';
 export {
   makeWorkspaceRecovery,
+  abandonWorkspaceRecovery,
+  memoryRecoveryEpochKeys,
+  readWorkspaceRecoveryProgress,
   RecoveryVaultError,
+  type PasswordKdfParams,
   type RecoveryVault,
   type RecoveryEntryReference,
+  type RecoveryPasskeyReference,
+  type RecoveryPasswordReference,
   type RecoveryPrivatePackage,
   type WorkspaceRecoveryInput,
+  type RecoveryCredentialRegistration,
   type RecoverySubmitResult,
   type RecoveryEnvelope,
 } from './internal/recovery';
@@ -101,14 +113,10 @@ export {
   runWorkspaceKeyRound,
   WorkspaceKeyRoundCursors,
   WorkspaceKeyRoundError,
-  issueWorkspaceInvitation,
-  verifyWorkspaceInvitationSnapshot,
+  WorkspaceKeyRoundFailure,
   verifyRetainedWorkspaceGenesis,
   type E2eeWorkspaceHandle,
   type WorkspaceDocumentState,
-  type WorkspaceInvitation,
-  type WorkspaceInvitationMailbox,
-  type WorkspaceInvitationSnapshot,
   type WorkspaceModel,
   type WorkspacePorts,
   type WorkspaceRecoveryConfiguration,

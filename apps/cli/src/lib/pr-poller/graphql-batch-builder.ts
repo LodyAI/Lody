@@ -40,8 +40,12 @@ const PR_FIELDS = `      number
       isDraft
       updatedAt
       headRefName
+      headRefOid
+      headRepository { nameWithOwner }
       mergeable
       mergeStateStatus
+      isInMergeQueue
+      mergeQueueEntry { id }
       commits(last: 1) {
         nodes {
           commit {

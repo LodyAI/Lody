@@ -16,8 +16,11 @@ import {
 import {
   LODY_PRESENCE_HEARTBEAT_MS,
   LODY_PRESENCE_TTL_MS,
+  LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenShutdownFailed,
   type LoroStreamsTokenProvider,
+  type LoroStreamsWebSocketOptions,
+  type LodyMachinePresenceResources,
   type LodyPresenceInstanceId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -46,8 +49,12 @@ export interface PresenceStream {
   readonly stats: PresenceStats;
 }
 export interface PresenceRemoteOptions {
+  readonly webSocketEnabled?: boolean;
   readonly streamsBaseUrl: string;
+  readonly bucketId?: string;
+  readonly requireExplicitBucketId?: boolean;
   readonly shardHostSuffix?: string;
+  readonly webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   /** Borrowed from the workspace token owner. Remote detach never closes it. */
   readonly auth: (context?: {
     reason: string;
@@ -64,7 +71,7 @@ export class PresenceTransport extends Context.Service<
       store: EphemeralStore,
       options: PresenceRemoteOptions,
       generation: number
-    ) => Effect.Effect<PresenceStream, never, Scope.Scope>;
+    ) => Effect.Effect<PresenceStream, PresenceUnavailable, Scope.Scope>;
   }
 >()('lody/loro/PresenceTransport') {}
 export interface PresenceDiagnostic {
@@ -80,6 +87,7 @@ export class PresenceHost extends Context.Service<
   {
     readonly instanceId: () => LodyPresenceInstanceId;
     readonly serverOffsetMs: () => number;
+    readonly machineResources?: () => LodyMachinePresenceResources | undefined;
     readonly report: (workspaceId: WorkspaceId, event: PresenceDiagnostic) => void;
   }
 >()('lody/loro/PresenceHost') {}
@@ -135,7 +143,7 @@ const REJOIN_BACKOFF = [2_000, 5_000, 10_000, 30_000, 60_000];
 /** Workspace child owner. No execution runtime, Promise coordinator, or transport queue. */
 export const makeWorkspacePresence = Effect.fnUntraced(function* (
   workspaceId: WorkspaceId,
-  options: { releaseTimeoutMs?: number; bootstrapTimeoutMs?: number } = {}
+  options: { releaseTimeoutMs?: number; bootstrapTimeoutMs?: number; minimal?: boolean } = {}
 ): Effect.fn.Return<WorkspacePresence, never, PresenceTransport | PresenceHost | Scope.Scope> {
   const transport = yield* PresenceTransport;
   const host = yield* PresenceHost;
@@ -152,7 +160,10 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
     return yield* Effect.die(new RangeError('Invalid presence release budget'));
   const scope = yield* Scope.make();
   const gate = yield* Semaphore.make(1);
-  const replica = new PresenceReplica(host.instanceId());
+  const replica = new PresenceReplica(host.instanceId(), {
+    minimal: options.minimal,
+    machineResources: host.machineResources,
+  });
   let generation: Generation | undefined;
   let sequence = 0;
   let stopped = false;
@@ -326,7 +337,13 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
         if (generation.active) return undefined;
         return yield* Effect.fail(releaseError(generation));
       }
-      if (!remote.streamsBaseUrl)
+      if (
+        !remote.streamsBaseUrl ||
+        (remote.requireExplicitBucketId &&
+          (!remote.bucketId ||
+            remote.bucketId === LORO_STREAMS_BUCKET_ID ||
+            remote.bucketId === 'default'))
+      )
         return yield* Effect.fail(new PresenceUnavailable({ stage: 'configuration' }));
       const g: Generation = {
         id: ++sequence,
@@ -615,7 +632,8 @@ export class WorkspacePresenceOwners extends Context.Service<
   WorkspacePresenceOwners,
   {
     readonly create: (
-      workspaceId: WorkspaceId
+      workspaceId: WorkspaceId,
+      options?: { minimal?: boolean }
     ) => Effect.Effect<WorkspacePresence, PresenceReleaseFailed>;
   }
 >()('lody/loro/WorkspacePresenceOwners') {}
@@ -630,7 +648,7 @@ export const WorkspacePresenceOwnersLive = Layer.effect(
     const retired = new Set<WorkspacePresence>();
     const gate = yield* Semaphore.make(1);
     return WorkspacePresenceOwners.of({
-      create: (workspaceId) =>
+      create: (workspaceId, options) =>
         gate.withPermit(
           Effect.gen(function* () {
             const previous = owners.get(workspaceId);
@@ -654,7 +672,7 @@ export const WorkspacePresenceOwnersLive = Layer.effect(
               else yield* Effect.forkIn(Effect.ignoreCause(owner.retryCleanup), root);
             }
             const owner = yield* Scope.provide(
-              makeWorkspacePresence(workspaceId).pipe(Effect.provideContext(services)),
+              makeWorkspacePresence(workspaceId, options).pipe(Effect.provideContext(services)),
               root
             );
             owners.set(workspaceId, owner);

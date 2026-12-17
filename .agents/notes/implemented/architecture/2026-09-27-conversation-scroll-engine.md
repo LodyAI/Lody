@@ -7,13 +7,13 @@ Translation: current
 
 ## Abstract
 
-Opening a conversation can still leave the whole pane blank until the reader presses
+The former implementation could leave the whole pane blank until the reader pressed
 "scroll to latest", after seven earlier fixes to the same area. Two state machines,
 the Virtua fork and `use-sticky-scroll`, both write `scrollTop` and learn about each other
 only through asynchronous scroll events. Positions are stored as pixels, compensation is
 applied as deltas, and a fail-closed gate hides the pane until the two agree.
 
-This note proposes one conversation scroll engine:
+One conversation scroll engine replaces those overlapping writers:
 
 - It is the only programmatic writer, and it owns the scroll extent.
 - Its state is the reader's intent, expressed as a semantic reading anchor, and every
@@ -32,9 +32,11 @@ covered while opening, wheel-scrolling and switching 3,000-turn conversations.
 Unverified at ship time: the desktop app, iOS devices and long-conversation
 profiling.
 
-The accepted cost applies only to the private mobile app on iOS: a layout compensation
-during a fling ends the fling, on every shipped iOS version. The open-source desktop app
-runs on Chromium and is unaffected. Reviews were five rounds with Codex (GPT-6 Astra)
+The original iOS cost was that layout compensation during a fling ends it.
+Signed origin shifts now avoid compensation writes for growth and shrinkage during
+touch scrolling and overscroll on iOS hosts; only a shrink near the top retains
+immediate compensation (see the current behavior below). The
+open-source desktop app runs on Chromium and is unaffected. Reviews were five rounds with Codex (GPT-6 Astra)
 and three rounds with Claude session `dfd4a856`, all on 2026-09-27.
 
 ## Problem
@@ -102,7 +104,7 @@ the spacer is visible, Chromium may adjust `scrollTop` itself.
 Related fixes: #674, #695, #856, #888, #896, #940, #945.
 
 - **The hazard was named, but only for after reveal.** The
-  [keyed fork note](../../implemented/architecture/2026-09-24-virtua-keyed-fork.md) rejects
+  keyed fork note rejects
   a continuous second writer, because it "would undo a programmatic jump whose scroll
   event has not arrived". The pre-reveal reapplication from #896, carried into #940, is
   exactly that writer, and #945 did not revisit it. #940 and #945 merged on the same day.
@@ -181,7 +183,7 @@ Invariants are checked at the commit boundary, against the committed DOM.
   end: a downward scroll within 4px of the current bottom, or a downward scroll
   sequence that comes to rest (`scrollend`) at a bottom the range had while it ran.
 
-## Proposal
+## Decision
 
 ### Responsibilities
 
@@ -374,6 +376,31 @@ the event differs from `lastObserved`, and its cycle adopts and covers the new p
 How the compositor thread interacts with relative writes is a validation item on each
 supported platform, not an assumption.
 
+The WebKit DOM adapter releases native scrolling ownership around each relative
+correction: commit `overflow-y: hidden` with a layout read, apply the relative
+write, commit again, and restore the exact inline value and priority in `finally`.
+Content remains painted at the same origin. A synchronous CSSOM read-back alone
+does not acknowledge the native scrolling tree: in macOS Playwright WebKit 26.0, a
+synthetic leading-height change of +536 followed by -160 wheel inputs produced
+screen positions `0 → 696 → 320` instead of `0 → 160 → 320`. An empty non-passive
+wheel listener makes this crossing reproducible. Changing to absolute writes did
+not reliably prevent it. WebKit's [upstream async-scrolling reconciliation fix](https://github.com/WebKit/WebKit/commit/e8697834ad4b3d036032823f29b7d4329ffb45ec)
+describes the same class of crossed native/programmatic position updates; it does
+not establish which Safari releases contain that fix.
+
+The overflow handoff adds two synchronous layout reads per WebKit correction and
+may cancel an in-flight wheel input or touch momentum. This keeps the accepted
+interruption cost below explicit rather than deferring compensation or changing
+the coordinate origin. Other engines retain the ordinary relative write. The
+[adapter regression](../../../../packages/components/tests/engine-conversation-scroller.test.tsx)
+pins exception restoration; the
+[native wheel regression](../../../../packages/components/tests/e2e/conversation-scroll-engine.spec.ts)
+checks both input orderings, unchanged anchor geometry during each correction,
+monotonic reading motion, and continued native input after the handoff. It uses
+observed viewport progress: `mouse.wheel()` does not await native animation, and
+GTK and macOS need not finish the same distance within the same frame count.
+Physical iOS touch and momentum acceptance remains open.
+
 **No deferral in v1: an accepted iOS regression.**
 - **Current behavior on iOS.** The fork defers jumps while a scroll is active
   (`store.ts`: `applyJump` adds to `pendingJump` when `isIOSWebKit()`, and `getItemOffset`
@@ -386,7 +413,7 @@ supported platform, not an assumption.
 - **Why an unconditional deferral was rejected.** Its final position is not
   anchor-derived, and a review counterexample leaves the viewport with no mounted rows.
 
-**A designed extension, decided in P4: defer positive shifts only.** Content growing above
+**Original extension design: defer positive shifts only.** Content growing above
 the anchor during a fling is laid out with an origin shift `D > 0`, so the leading rows
 sit at negative physical positions. There is no visible hole, and the lemma holds in
 shifted coordinates. At `scrollend`, `D` is absorbed as `scrollTop + D`, which is always
@@ -595,7 +622,7 @@ moved into the engine in P2.
   shift opens a reachable blank hole and can require an unreachable offset (review round 2).
 - **Defer every compensation during momentum:** withdrawn. The deferred position is not
   anchor-derived, and a counterexample leaves the viewport with no mounted rows (round 3).
-- **Defer positive shifts only:** not rejected; designed above and decided in P4.
+- **Defer positive shifts only:** implemented for iOS hosts with native `scrollend`; see current behavior below.
 - **TanStack Virtual:** it compensates by delta and does not anchor insertions in the
   middle of the list (#945).
 - **Normal-flow virtualization with native `overflow-anchor`:** WebKit support is not
@@ -740,9 +767,10 @@ collected after release, through the diagnostics below.
   ResizeObserver deliveries in browser order). A small expansion self-heals. A
   fourteen-row expansion stays hidden with no on-screen row mounted until "scroll to
   latest".
-- **P0.5.** A CI job, *Conversation browser tests*. It runs the hydration spec and the
-  engine spec on one worker whenever the components test group runs. It is not part of
-  the required *Tests* check yet. The native-selection spec is left out: its test "finishing a
+- **P0.5.** *Conversation browser tests* now runs on manual dispatch through
+  `conversation-acceptance.yml`, outside the required *Tests* check; the
+  [PR validation decision](../testing/2026-11-05-pr-ci-specialist-acceptance.md)
+  replaces its original automatic execution policy. The native-selection spec is left out: its test "finishing a
   selected turn keeps its prose mounted" fails on unchanged `main` too (3 of 3 runs). A
   streaming spec is timing-sensitive under load.
 - **Contract fixes.**
@@ -960,7 +988,7 @@ reproduces "Maximum update depth exceeded" without the pause and passes with it.
     `src/react/Virtualizer.tsx`;
   - `packages/shared/src/session-data/history-actions.ts`;
   - `apps/electron/src/renderer/src/warm-window-reveal.ts`;
-  - `packages/components/src/tailwind/index.css` (`.chat-scrollbar`).
+  - `packages/components/src/style/index.css` (`.chat-scrollbar`).
 - Executed probes (fixed row heights; not browser reproductions):
   - The author session's (`5d8fa2ca`) store-level probe used 100px keyed rows and a 300px viewport at offset 500, with no
     overscan. A same-offset scroll leaves the range at `[8, 10]` while the viewport shows
@@ -1031,8 +1059,7 @@ completed with undelivered notifications" warning; its position assertions pass,
 and no other page errors occur. This probe uses injected event data and DOM offset
 steps; it does not generate native touchscreen movement or compositor momentum.
 
-At documentation head `a2429a57e`, GitHub CI's static checks, all test shards and
-Conversation browser tests pass. The original recording has no touch/scroll event
+The original recording has no touch/scroll event
 trace and no matched before/after capture on its phone. An available iOS simulator
 was booted, but no native touch experiment was completed: the Simulator UI is
 absent on this host and the current Lody panel could not be controlled. The original
@@ -1041,3 +1068,199 @@ establishes the delayed-input/follow overwrite fix, not a claim that every iOS
 scrolling vibration is gone.
 
 PR: [#1342](https://github.com/LodyAI/Lody/pull/1342).
+
+## Positive touch shifts (2026-10-31)
+
+This supersedes the original no-deferral trade-off and planned P4 extension above.
+iOS hosts with element `scrollend` opt in through `ScrollHost.setContentShift`.
+Growth above a confirmed touch reader leaves the physical offset unchanged and
+moves the rows container upward by that positive difference. Its negative top
+margin removes the same prefix from the scroll range, without leaving a tail gap.
+Snapshot `contentTop` carries the shift through internal anchor and range conversions.
+Consumer handle offsets, sizes and `onScroll` instead use unshifted coordinates
+(physical offset plus the pending shift); `contentOffset` exposes the unshifted
+row origin. The view subtracts that origin for hydration-window and outline
+lookups. It must not cache the shifted DOM rectangle on viewport resize. Logical
+offsets change on growth, triggering a range report without native movement,
+and stay stable on absorption. Native input qualification keeps physical offsets.
+
+When the gesture ends in bounds, on touch cancellation or on navigation, the engine
+restores the origin and compensates from its reading anchor. Shrinkage is deferred
+too, and the gesture end and top handling follow
+[touch shifts in both directions](#touch-shifts-in-both-directions-2026-12-01). Taps
+cannot opt in before actual conversation movement.
+A new single touch preserves an existing shift while catching a fling; confirming
+movement is required only to start a shift, not to keep one. A no-movement lift
+or cancellation absorbs it after the finger is released. Desktop hosts retain
+their existing compensation path.
+
+Model and React adapter regressions cover repeated growth without offset writes,
+anchor preservation, scroll-end absorption, top reachability, navigation,
+cancellation, hidden-tab restoration and shrinkage. A browser regression drives
+the production controller against real CSS layout: physical offsets, reading lines
+and scroll extent stay unchanged during growth, and the shifted top stays covered.
+The real React view regression reproduces an incorrect visible-turn range before
+the consumer-coordinate repair and passes afterward, including viewport resize
+while shifted and stable ranges across absorption. The 40 seeded sequences run
+both with and without the capability; enabled runs add touch, cancellation and
+scroll-end events. Anchor assertions distinguish a retained offset in a shortened
+row from the following row temporarily occupying its clamped boundary.
+These checks alone do not establish physical iPhone momentum acceptance.
+
+A temporary WKWebView shell on an iOS 26.5 iPhone 17 Pro simulator runs the bundled
+production controller and compensation helper with synthetic history and an
+XCTest native downward swipe. In the same shell with the origin-shift capability
+disabled, inserting a 536px history prefix during post-touch scrolling makes one
+compensation write and leaves 0px of subsequent native progress. With the final
+controller and the capability enabled, it makes zero compensation writes during
+momentum and continues 632px after growth. The XCTest assertion is RED with the
+capability disabled and GREEN enabled. This isolates native momentum in the
+scroll engine; it is not a full mobile product or physical-device acceptance.
+
+## Touch shifts in both directions (2026-12-01)
+
+Upward flings through long conversations on iOS stopped abruptly instead of
+decelerating. Unhydrated turns render as placeholders whose estimate
+(`estimatePlaceholderHeight`) exceeds many hydrated turns; a long user prompt, for
+example, is estimated at up to twelve lines but renders collapsed to seven behind
+"Show more". Turns above the reader therefore shrink as the fling hydrates them.
+Shrinkage still wrote through `scrollBy`, and the WebKit adapter's
+`overflow-y: hidden` commit ended the fling at each such write.
+
+**Decision.** The origin shift is signed. Shrinkage above a confirmed touch reader
+moves the rows container down by the shrink (a positive top margin) instead of
+writing the offset, and nets with growth in the same shift. `scrollend`,
+cancellation, navigation and hiding absorb it exactly as before. A negative shift
+leaves a gap between the content origin and the shifted first row; the engine keeps
+that gap at least one overscan (`ENGINE_OVERSCAN_PX`) above the viewport. A shrink
+whose gap would come closer is written immediately, absorbing any pending shift with
+it, and a scroll event that brings the reader within that distance absorbs the shift
+(`origin-boundary`). The only remaining fling interruption is therefore within one
+overscan of the loaded top. The viewport never shows the gap, and the coverage lemma
+holds in shifted coordinates.
+
+**Alternatives.** Three libraries surveyed defer corrections of both signs while an
+iOS scroll is active and flush them when it ends: Virtua 0.56 (`store.ts`,
+`pendingJump`), react-virtuoso 4.18 (`deviation` as the list's `marginTop`) and
+TanStack Virtual 3.19 (`_holdOffset`). Virtua and react-virtuoso accept the leading
+gap; TanStack writes the hold when the element reaches its top. The original
+rejection of unconditional deferral rested on a counterexample with no mounted rows
+in the viewport; the overscan guard excludes it because the gap never comes within
+reach of the mounted window. Correcting placeholder estimates alone was rejected as
+the fix: any estimate error, from fonts, images or viewport width included, would
+still end the fling. A better estimate only reduces how often the shift is needed.
+
+**Verification.** The model suite (`tests/conversation-scroll-engine.test.ts`)
+covers shrink deferral and scroll-end absorption, netting growth with shrinkage, an
+upward fling through over-estimated history that writes nothing until it nears the
+top and never shows the gap, absorption before the gap enters the overscan, and an
+immediate write for a shrink near the top. The React adapter regression
+(`tests/engine-conversation-scroller.test.tsx`) pins the positive margin, unshifted
+handle and `onScroll` coordinates, and scroll-end restoration. The browser
+regression (`tests/e2e/conversation-scroll-engine.spec.ts`) runs both directions
+against real CSS layout in Chromium and WebKit; its shrink case fails on the previous
+controller in both engines. On an iOS 26.5 iPhone 17 Pro simulator, a WKWebView
+shell running the previous production controller and compensation helper, driven by
+an XCUITest native fling, compensated a 300px to 200px shrink above the reader with
+one −100px write, after which native momentum moved 0px before `scrollend`. The same
+fling without the shrink continued 189px. With this controller the same shrink makes
+no momentum write; native momentum continues 182px (control 189px) on the upward
+fling and 219px (control 222px) toward older history, and the shift is absorbed with
+one write at `scrollend`. Physical-device momentum acceptance remains open.
+
+**Ported TanStack Virtual cases.** TanStack Virtual's virtual-core suites
+(`ios-deferral`, `ios-gesture`, `prepend-hold`, at `d4a079b`) pin cases the first
+version missed. Their scenarios now run against this engine, and the engine follows
+them:
+
+- Nothing is written while the element is overscrolled. WebKit discards such a write
+  and the bounce can stall, so a change during a bounce shifts the origin too, and a
+  gesture that ends overscrolled is absorbed by the first in-bounds scroll event.
+- Reaching physical zero during the gesture no longer absorbs the shift; a prepend
+  while bouncing at the top is held and written once when the gesture ends. Earlier
+  history above a growth shift is reachable after that write.
+- A follow intent keeps a pending shift instead of absorbing it mid-gesture.
+- Absorbing a shrink shift writes before removing the gap, because removing it
+  first shrinks the scroll range and clamps the offset under the write.
+- `touchcancel` after conversation movement ends the drag like `touchend`, since iOS
+  can end a drag with `touchcancel` alone. Touch listeners run in the capture phase,
+  so a row that stops propagation cannot hide the gesture.
+- Hosts without native `scrollend` now opt in. This replaces the earlier rule that
+  no idle timer may guess a fling's end, because those hosts otherwise ended every
+  fling at the first compensation. The adapter's touch tail ends the gesture 150ms
+  after the last scroll event if the element has also stopped moving. A drag whose
+  first fling frame arrives within 1s after the tail closed reopens it; a tap opens
+  no such window. The tail only ends input; it never retries layout.
+
+TanStack's command-during-fling handling (iOS 27, Android), its WebKit wheel hold and
+its desktop bounce hold are not ported. They depend on frame-delayed writes or on
+desktop hosts that do not shift the origin. The model cases are in
+`tests/conversation-scroll-engine.test.ts`, the adapter cases in
+`tests/engine-conversation-scroller.test.tsx`.
+
+PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).
+
+## Explicit touch and shift state machines (2026-12-05)
+
+**Failure.** On mobile Safari/WKWebView, scrolling upward through a growing
+conversation could stall at a mid-conversation position and refuse every further
+upward swipe. Growth above the reader accumulated a positive origin shift
+(`contentShift > 0`, `marginTop = -contentShift`), making logical offsets
+`[0, contentShift)` physically unreachable below `scrollTop = 0`. When a drag or
+fling reached `scrollTop = 0` on a host advertising `onscrollend`, lifting the
+finger with `touchScrolled = true` entered `momentum = true` without arming a
+watchdog. Because no scroll occurs at `scrollTop = 0` (or below touch slop, or on a
+zero-velocity lift), the browser never emits `scrollend`; every subsequent upward
+swipe re-entered `touchActive → momentum` at `scrollTop = 0`, permanently trapping
+the positive shift. Rapid upward swipes (< 150ms) also cancelled the non-`scrollend`
+tail before absorption.
+
+Four related defects lived in the same implicit state machine:
+
+- `isSettled()` checked `targetScrollTop()` in shifted coordinates without checking
+  whether a pending shift required absorption.
+- `writePhase` returned into `requestCoverageCommit(tx)` without refreshing
+  `tx.sampled` and `tx.logicalSampled`, allowing a supplementary commit to
+  double-apply a relative `scrollBy`.
+- On non-`scrollend` hosts, `lateFlingUntil` opened before `origin-settle` wrote,
+  allowing the engine's own absorption scroll event to re-arm `momentum = true`;
+  outside input and commands did not cancel the tail or late-fling window.
+- `decideOriginShift` checked shrink-gap proximity only against `logicalSampled`, not
+  `min(logicalSampled, target)`, allowing a `follow`-mode shrink write to enter the
+  leading gap while holding a negative shift.
+
+**Decision.** Replace the 13 loose input/tail fields across `controller.ts` and
+`engine-conversation-scroller.tsx` with explicit discriminated unions and pure
+transition functions in `packages/components/src/lib/conversation-scroll/input-state.ts`:
+
+- `InputState` (`idle | pointer | settling | discrete | touch-dragging | touch-momentum`)
+  replaces `pointerHeld`, `touchActive`, `momentum`, `readerInput`,
+  `readerInputFrame`, `gesture`, `momentumStats`, `compensationPendingCheck`, and
+  `scrolledSinceCompensation`.
+- `TouchAdapterState` (`idle | dragging | momentum-tail | late-fling-window`) and
+  total `stepTouchAdapter` replace `touchOrigin`, `touchScrolled`, `tail`, and
+  `lateFlingUntil`. The bounded watchdog runs on **all** hosts (150ms while awaiting
+  the first post-lift scroll or without native `scrollend`; 300ms safety net after
+  native scroll events on `scrollend` hosts), ignores own-write scroll echoes
+  (`controller.isExpectedScrollEvent()`), never opens `late-fling-window` when a
+  pending shift is about to be absorbed, and is cancelled by outside input, wheel,
+  key, pointer and handle commands.
+- `decideOriginShift` and `shouldAbsorbPendingShift` centralize shift absorption and
+  deferral: positive shifts are absorbed immediately when a new touch starts or an
+  active `touch-dragging` reaches physical zero in bounds (preserving momentum-bounce
+  `prepend-hold` zero-write semantics), shrink-gap checks guard `min(logicalSampled, target)`,
+  and `isSettled()` returns `false` whenever absorption is pending.
+
+**Verification.** An exhaustive explicit-state model checker in
+`tests/conversation-scroll-engine.test.ts` explores the coupled product automaton
+over the real production `stepTouchAdapter`, `decideOriginShift`, and
+`shouldAbsorbPendingShift` for both `nativeScrollEnd = true` and `false`. Across
+every reachable state it proves: (P1) adapter/controller coupling invariants;
+(P2) no visible leading gap in bounds (which caught the `follow`-mode shrink-gap
+bug during development); (P3) zero programmatic writes while overscrolled on keepable
+relative updates; (P4) bounded physical coordinates; (P5) own-write echoes never
+re-arm momentum; (P6) bounded-step quiescent liveness to `(idle, shift = 0)` even
+when `scrollend` is never delivered; and (P7) unconditional upward scroll progress
+from every reachable in-bounds state with `logicalPos > 0`, including rapid-fire
+swipes at physical zero. Model and React adapter regressions additionally pin each
+concrete failure mode. Physical-device iOS acceptance remains outside automated tests.

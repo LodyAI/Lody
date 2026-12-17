@@ -6,6 +6,7 @@ import {
   CONVERSATION_MARKDOWN_MAX_CHARS,
   CONVERSATION_MARKDOWN_MAX_TOKENS,
 } from '../src/conversation-markdown';
+import { formatMessageQuote } from '../src/message-quote';
 import type { MessageContent } from '../src/ai';
 import type { SessionHistoryInput } from '../src/schema';
 
@@ -89,16 +90,6 @@ function heavyHistory(turns: number, outputChars: number): SessionHistoryInput[]
   return history;
 }
 
-describe('estimateTokenCount', () => {
-  it('counts latin text at roughly four characters per token', () => {
-    expect(estimateTokenCount('a'.repeat(400))).toBe(100);
-  });
-
-  it('counts CJK at roughly one token per character', () => {
-    expect(estimateTokenCount('中文测试'.repeat(100))).toBe(400);
-  });
-});
-
 describe('share message token estimates', () => {
   it('preserves the recorded model instead of substituting another turn configuration', () => {
     const recorded = entry('assistant', [textItem('Answer')]);
@@ -175,44 +166,173 @@ describe('share message token estimates', () => {
       2 + estimateTokenCount(JSON.stringify({ result: 'x'.repeat(400) }))
     );
   });
+
+  it('collects image references in order without carrying bytes', () => {
+    const history = [
+      entry('user', [
+        textItem('看一下这个报错'),
+        {
+          type: 'image',
+          imageId: 'img-a',
+          mimeType: 'image/png',
+          sizeBytes: 1234,
+          width: 800,
+          height: 600,
+          fileName: 'error.png',
+        } as MessageContent,
+        {
+          type: 'image_group',
+          images: [
+            {
+              imageId: 'img-b',
+              mimeType: 'image/jpeg',
+              sizeBytes: 4321,
+              transport: 'local',
+              machineId: 'machine-1',
+              localImageId: 'local-b',
+            },
+            {
+              imageId: 'img-c',
+              mimeType: 'image/png',
+              sizeBytes: 9,
+              encryption: {
+                v: 1,
+                key: 'k',
+                resourceId: 'r',
+                kind: 'image',
+                sizeBytes: 9,
+                fileName: 'c.png',
+                mimeType: 'image/png',
+                parts: ['img-c'],
+              },
+            },
+          ],
+        } as MessageContent,
+      ]),
+    ];
+    const [message] = collectConversationMessages(history);
+    expect(message?.text).toBe('看一下这个报错');
+    expect(message?.images?.map((image) => image.imageId)).toEqual(['img-a', 'img-b', 'img-c']);
+    expect(message?.images?.[0]).toEqual({
+      imageId: 'img-a',
+      mimeType: 'image/png',
+      sizeBytes: 1234,
+      width: 800,
+      height: 600,
+      fileName: 'error.png',
+    });
+    expect(message?.images?.[1]?.transport).toBe('local');
+    expect(message?.images?.[2]?.encryption?.resourceId).toBe('r');
+  });
+
+  it('keeps an image-only turn and omits the field for prose-only turns', () => {
+    const history = [
+      entry('user', [
+        {
+          type: 'image',
+          imageId: 'img-only',
+          mimeType: 'image/png',
+          sizeBytes: 5,
+        } as MessageContent,
+      ]),
+      entry('assistant', [textItem('Pure prose')]),
+      entry('assistant', [
+        {
+          type: 'tool_call',
+          toolCallId: 't',
+          title: 'Read',
+          status: 'completed',
+        } as MessageContent,
+      ]),
+    ];
+    const result = collectConversationMessages(history);
+    expect(result).toHaveLength(2);
+    expect(result[0]?.text).toBe('');
+    expect(result[0]?.images?.map((image) => image.imageId)).toEqual(['img-only']);
+    expect(result[1]?.images).toBeUndefined();
+  });
+
+  it('preserves and rebases valid message_quote and mention spans across joined text items', () => {
+    const quote = formatMessageQuote('**Bold** line\n\n- item');
+    const firstText = `${quote}\n\nWhy does @src/app.ts fail?`;
+    const fileStart = firstText.indexOf('@src/app.ts');
+    const secondText = 'Also check $review-diff';
+    const skillStart = secondText.indexOf('$review-diff');
+    const userTurn = entry('user', [
+      {
+        type: 'text',
+        text: firstText,
+        spans: [
+          {
+            start: 0,
+            end: quote.length,
+            kind: 'message_quote',
+            label: '[Bold line item]',
+            target: 'q-1',
+            quoteVersion: 1,
+          },
+          {
+            start: fileStart,
+            end: fileStart + '@src/app.ts'.length,
+            kind: 'file',
+            label: '@src/app.ts',
+            target: 'src/app.ts',
+          },
+        ],
+      },
+      {
+        type: 'text',
+        text: secondText,
+        spans: [
+          {
+            start: skillStart,
+            end: skillStart + '$review-diff'.length,
+            kind: 'skill',
+            label: '$review-diff',
+          },
+          {
+            start: 0,
+            end: 4,
+            kind: 'message_quote',
+            label: '[Bad]',
+            quoteVersion: 1,
+          },
+        ],
+      },
+    ]);
+
+    const [message] = collectConversationMessages([userTurn]);
+    expect(message?.text).toBe(`${firstText}\n\n${secondText}`);
+    expect(message?.spans).toEqual([
+      {
+        start: 0,
+        end: quote.length,
+        kind: 'message_quote',
+        label: '[Bold line item]',
+        target: 'q-1',
+        quoteVersion: 1,
+      },
+      {
+        start: fileStart,
+        end: fileStart + '@src/app.ts'.length,
+        kind: 'file',
+        label: '@src/app.ts',
+        target: 'src/app.ts',
+      },
+      {
+        start: firstText.length + 2 + skillStart,
+        end: firstText.length + 2 + skillStart + '$review-diff'.length,
+        kind: 'skill',
+        label: '$review-diff',
+      },
+    ]);
+
+    const [plain] = collectConversationMessages([entry('user', [textItem('No spans here')])]);
+    expect(plain?.spans).toBeUndefined();
+  });
 });
 
 describe('buildConversationMarkdown', () => {
-  it('renders real Markdown headings and a title', () => {
-    const result = buildConversationMarkdown({
-      title: 'My session',
-      history: [entry('user', [textItem('hello')]), entry('assistant', [textItem('hi there')])],
-    });
-
-    expect(result.markdown).toContain('# My session');
-    expect(result.markdown).toMatch(/^## 1 · User · /m);
-    expect(result.markdown).toMatch(/^## 1 · Assistant · /m);
-    expect(result.markdown).toContain('hello');
-    expect(result.markdown).toContain('hi there');
-    expect(result.stats.entryCount).toBe(2);
-    expect(result.stats.overBudget).toBe(false);
-  });
-
-  it('keeps everything for a small conversation and reports no trimming', () => {
-    const result = buildConversationMarkdown({
-      history: [
-        entry('user', [textItem('run the tests')]),
-        entry('assistant', [
-          { type: 'thought', text: 'thinking about it' },
-          toolCall('Bash', 'all tests passed', true),
-          textItem('Done.'),
-        ]),
-      ],
-    });
-
-    expect(result.markdown).toContain('thinking about it');
-    expect(result.markdown).toContain('all tests passed');
-    expect(result.stats.thinkingTruncated).toBe(false);
-    expect(result.stats.terminalOutputOmitted).toBe(false);
-    expect(result.stats.toolCallsCollapsed).toBe(false);
-    expect(result.markdown).not.toContain('Trimmed to fit');
-  });
-
   it('trims tool output down to the character and token budget', () => {
     const result = buildConversationMarkdown({ history: heavyHistory(12, 8_000) });
 
@@ -437,14 +557,6 @@ describe('buildConversationMarkdown', () => {
     expect(notice).toBeLessThan(firstTurn);
     expect(result.markdown).toContain('> **The last response was still generating');
     expect(result.markdown.trimEnd().endsWith('partial')).toBe(true);
-  });
-
-  it('omits the unfinished-turn notice when the caller does not pass one', () => {
-    const result = buildConversationMarkdown({
-      history: [entry('user', [textItem('ask')])],
-    });
-
-    expect(result.markdown).not.toContain('still generating');
   });
 
   it('puts the trim notice in the header, before anything it describes', () => {

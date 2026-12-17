@@ -27,6 +27,21 @@ function skillDirs(
   return { projectDirs, globalDirs, systemDirs };
 }
 
+/** Antigravity CLI (`agy`) reads workspace skills from `.agents/skills` or `.agent/skills`,
+   user skills from the App-shared `~/.gemini/config/skills`, its CLI-only dirs, and
+   `~/.agents/skills` (added in `agy` 1.5.16 / App 2.36.0), and ships built-in skills under
+   `~/.gemini/antigravity-cli/builtin/skills`. */
+const ANTIGRAVITY_SKILL_DIRS = skillDirs(
+  [DEFAULT_PROJECT_SKILL_DIR, FACTORY_COMPAT_PROJECT_SKILL_DIR],
+  [
+    '~/.gemini/config/skills',
+    '~/.gemini/antigravity-cli/skills',
+    '~/.gemini/skills',
+    DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
+  ],
+  ['~/.gemini/antigravity-cli/builtin/skills']
+);
+
 export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> = {
   adal: skillDirs(['.adal/skills'], ['~/.adal/skills']),
   'aider-desk': skillDirs(['.aider-desk/skills'], ['~/.aider-desk/skills']),
@@ -38,8 +53,8 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
     [DEFAULT_PROJECT_SKILL_DIR, CLAUDE_PROJECT_SKILL_DIR],
     [DEFAULT_GLOBAL_SKILL_DIR, CLAUDE_GLOBAL_SKILL_DIR]
   ),
-  antigravity: skillDirs([DEFAULT_PROJECT_SKILL_DIR], ['~/.gemini/antigravity/skills']),
-  'antigravity-cli': skillDirs([DEFAULT_PROJECT_SKILL_DIR], ['~/.gemini/antigravity-cli/skills']),
+  antigravity: ANTIGRAVITY_SKILL_DIRS,
+  'antigravity-cli': ANTIGRAVITY_SKILL_DIRS,
   astrbot: skillDirs(['data/skills'], ['~/.astrbot/data/skills']),
   auggie: skillDirs(
     [DEFAULT_PROJECT_SKILL_DIR, '.augment/skills', CLAUDE_PROJECT_SKILL_DIR],
@@ -56,6 +71,14 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
   // user), exactly like the Agent Skills default.
   bub: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_AGENTS_GLOBAL_SKILL_DIR]),
   dimcode: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_AGENTS_GLOBAL_SKILL_DIR]),
+  minimax: skillDirs(
+    [DEFAULT_PROJECT_SKILL_DIR, '.minimax/skills'],
+    ['~/.minimax/skills', DEFAULT_AGENTS_GLOBAL_SKILL_DIR]
+  ),
+  'minimax-code': skillDirs(
+    [DEFAULT_PROJECT_SKILL_DIR, '.minimax/skills'],
+    ['~/.minimax/skills', DEFAULT_AGENTS_GLOBAL_SKILL_DIR]
+  ),
   claude: skillDirs([CLAUDE_PROJECT_SKILL_DIR], [CLAUDE_GLOBAL_SKILL_DIR]),
   'claude-acp': skillDirs([CLAUDE_PROJECT_SKILL_DIR], [CLAUDE_GLOBAL_SKILL_DIR]),
   'claude-code': skillDirs([CLAUDE_PROJECT_SKILL_DIR], [CLAUDE_GLOBAL_SKILL_DIR]),
@@ -198,6 +221,9 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
   replit: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_GLOBAL_SKILL_DIR]),
   roo: skillDirs(['.roo/skills'], ['~/.roo/skills']),
   rovodev: skillDirs(['.rovodev/skills'], ['~/.rovodev/skills']),
+  // Sorbet reads the shared Agent Skills roots: workspace `.agents/skills` and the
+  // user-level `~/.agents/skills`. Re-check when the harness changes its discovery.
+  sorbet: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_AGENTS_GLOBAL_SKILL_DIR]),
   tabnine: skillDirs(['.tabnine/agent/skills'], ['~/.tabnine/agent/skills']),
   'tabnine-cli': skillDirs(['.tabnine/agent/skills'], ['~/.tabnine/agent/skills']),
   terramind: skillDirs(['.terramind/skills'], ['~/.terramind/skills']),
@@ -223,8 +249,12 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    v9: home scan also surfaces agent built-in `system` skills (codex
    `~/.codex/skills/.system`) under the new `'system'` scope.
    v10: grok is registered, and pi/kimi global dirs match their engines
-   (`~/.agents/skills` for both, `.kimi-code` for kimi's brand dirs). */
-export const KNOWN_SKILL_DIRS_VERSION = 10;
+   (`~/.agents/skills` for both, `.kimi-code` for kimi's brand dirs).
+   v11: Sorbet is registered with its workspace and user skill dirs.
+   v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
+   and its built-in `system` dir.
+   v13: Antigravity adds `~/.agents/skills`. v14: optional display names. */
+export const KNOWN_SKILL_DIRS_VERSION = 14;
 
 export const DEFAULT_PROJECT_SKILLS_CONTENT_BUDGET_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_SKILLS_RESULT_MAX_SKILLS = 5_000;
@@ -273,6 +303,7 @@ export function compareProjectSkillScope(
 export type ProjectSkill = {
   id: string;
   name: string;
+  displayName?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -303,6 +334,11 @@ export type ProjectSkillGroup = {
 export type ProjectSkillsResult = {
   groups: ProjectSkillGroup[];
   contentFingerprint?: string;
+  /**
+   * The request's `knownFingerprint` still matches: `groups` is empty and the
+   * caller keeps the copy it already holds.
+   */
+  unchanged?: boolean;
 };
 
 const textEncoder = new TextEncoder();
@@ -364,6 +400,7 @@ export function applyProjectSkillsResultBudget(
 
 export type ProjectSkillFrontmatter = {
   name?: string;
+  display_name?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -453,6 +490,10 @@ function setFrontmatterValue(target: ProjectSkillFrontmatter, key: string, value
     target.name = normalizedValue;
     return;
   }
+  if (key === 'display_name') {
+    target.display_name = normalizedValue;
+    return;
+  }
   if (key === 'description') {
     target.description = normalizedValue;
     return;
@@ -538,15 +579,17 @@ export function parseSkillFrontmatter(markdown: string): ProjectSkillFrontmatter
 export function extractProjectSkillMetadata(
   markdown: string,
   fallbackName: string
-): Pick<ProjectSkill, 'name' | 'description' | 'version' | 'author'> {
+): Pick<ProjectSkill, 'name' | 'displayName' | 'description' | 'version' | 'author'> {
   const frontmatter = parseSkillFrontmatter(markdown);
   const name = frontmatter.name?.trim() || fallbackName;
+  const displayName = frontmatter.display_name?.trim();
   const description = frontmatter.description?.trim();
   const version = frontmatter.version?.trim() || frontmatter.metadata?.version?.trim();
   const author = frontmatter.author?.trim() || frontmatter.metadata?.author?.trim();
 
   return {
     name,
+    ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     ...(version ? { version } : {}),
     ...(author ? { author } : {}),

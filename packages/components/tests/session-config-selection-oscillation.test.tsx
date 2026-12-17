@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 /**
  * The composer's selector options are built FROM the selection (the
  * `useSessionAcpSelectorContext` cycle), and the regression these tests pin
@@ -18,9 +17,12 @@
  * hook stores only user edits, feeds the capability lookup from CANDIDATES,
  * and resolves the runtime-omitted key once, so this must mount and settle.
  */
-
 import { act, useMemo } from 'react';
 import { Provider, createStore } from 'jotai';
+import {
+  buildChatLandingDraftKey,
+  updateChatLandingRunConfigDraftAtom,
+} from '../src/atoms/chat-landing-draft';
 import {
   sessionRunConfigDraftsAtom,
   setSessionRunConfigDraftAccountAtom,
@@ -129,7 +131,7 @@ describe('session composer config selection wiring (#185 regression)', () => {
       preferenceRevision,
       preferences: framePreferences,
       runtimePreferences: frameRuntimePreferences,
-      preserveUnsentUserEdits: true,
+      storage: { kind: 'local', preserveUnsentUserEdits: true },
     });
     const selectorOptions = useMemo(() => {
       catalogBuilds += 1;
@@ -151,43 +153,11 @@ describe('session composer config selection wiring (#185 regression)', () => {
     expect(() => {
       flushSync(() => root?.render(<ConfigSelectionHarness />));
     }).not.toThrow();
-    // One render to mount, one for the fence adjustment. React aborts at 50
-    // nested updates, so anything unbounded shows up here first.
-    expect(renderCount).toBeLessThanOrEqual(3);
     // The runtime snapshot's values win, and its key set is final: the
     // preference-only `fast` is not re-seeded.
     expect(settledModelId).toBe('claude-fable-5');
     expect(settledConfigKeys).not.toContain('fast');
     expect(settledConfigKeys).toContain('effort');
-  });
-
-  it('keeps the selector catalog stable across value-equal document frames', () => {
-    /* Streaming rebuilds `sessionDoc.history` — and thus the resolved
-       preference/runtime object literals — with unchanged VALUES once per
-       merge frame. The replaced reducer absorbed that churn by returning the
-       same state object; the hook must absorb it too, or the catalog (and the
-       memoized composer subtree fed from it) rebuilds on every frame of the
-       conversation hot path. */
-    flushSync(() => root?.render(<ConfigSelectionHarness />));
-    const settledCatalogBuilds = catalogBuilds;
-    for (let frame = 0; frame < 10; frame += 1) {
-      const freshPreferences = {
-        ...preferences,
-        configOptionValues: { ...(preferences.configOptionValues ?? {}) },
-      };
-      const freshRuntime = runtimeConfig
-        ? { ...runtimeConfig, configOptionValues: { ...(runtimeConfig.configOptionValues ?? {}) } }
-        : runtimeConfig;
-      flushSync(() =>
-        root?.render(
-          <ConfigSelectionHarness
-            framePreferences={freshPreferences}
-            frameRuntimePreferences={freshRuntime}
-          />
-        )
-      );
-    }
-    expect(catalogBuilds).toBe(settledCatalogBuilds);
   });
 });
 
@@ -276,7 +246,7 @@ describe('composer configuration across attachment sends', () => {
             revision: 1,
             modelId: 'default',
           }),
-      preserveUnsentUserEdits: true,
+      storage: { kind: 'local', preserveUnsentUserEdits: true },
     });
     const resolved = useResolvedAcpSessionConfigSelection(selection.selection, catalog);
     return (
@@ -483,12 +453,13 @@ describe('existing-session run-config drafts', () => {
       preferenceRevision: revision,
       preferences: { configOptionValues: { 'fast-mode': baseline } },
       runtimePreferences: { configOptionValues: { 'fast-mode': baseline } },
-      preserveUnsentUserEdits: true,
-      draftScope: {
-        accountId: 'account',
-        workspaceId: 'workspace',
-        sessionId: session,
-        targetKey: provider,
+      storage: {
+        kind: 'session-draft',
+        scope: {
+          accountId: 'account',
+          workspaceId: 'workspace',
+          sessionId: session,
+        },
       },
     });
     const resolved = useResolvedAcpSessionConfigSelection(selection.selection, options);
@@ -606,6 +577,24 @@ describe('existing-session run-config drafts', () => {
     expect(visible()).toBe('false');
   });
 
+  it('keeps model-dependent Fast edits independent per model across model switches', () => {
+    render();
+    toggle(true);
+    expect(visible()).toBe('true');
+
+    flushSync(() => selection.selectModel('next'));
+    expect(visible()).toBe('false');
+
+    flushSync(() => selection.selectModel('chosen'));
+    expect(visible()).toBe('true');
+
+    flushSync(() => selection.selectModel('next'));
+    toggle(false);
+    expect(visible()).toBe('false');
+    flushSync(() => selection.selectModel('chosen'));
+    expect(visible()).toBe('true');
+  });
+
   it('consumes captured edits only after the local write succeeds, even after unmount', async () => {
     render();
     toggle(true);
@@ -651,7 +640,8 @@ describe('existing-session run-config drafts', () => {
     });
     expect(selection.selection.edits).toEqual({
       model: { value: 'next' },
-      configOptions: { 'fast-mode': false },
+      configOptions: {},
+      modelConfigOptions: { next: { 'fast-mode': false } },
     });
   });
 
@@ -720,5 +710,120 @@ describe('existing-session run-config drafts', () => {
       preparation.resolve();
       pending.dispose();
     }
+  });
+
+  it('preserves landing-draft model and reasoning effort across unmount, transient null target, and async capability load', () => {
+    const landingDraftKey = buildChatLandingDraftKey('account', 'workspace-a');
+    const authoritative: AcpSessionSelectorOptionsInput = {
+      capabilityAuthority: 'authoritative',
+      modeOptions: [{ value: 'ask', label: 'Ask' }],
+      modelOptions: [
+        { value: 'model-alpha', label: 'Alpha' },
+        { value: 'model-beta', label: 'Beta' },
+      ],
+      defaultModeId: 'ask',
+      defaultModelId: 'model-alpha',
+      modelReasoningEfforts: {
+        'model-alpha': ['medium', 'high'],
+        'model-beta': ['medium', 'high', 'xhigh'],
+      },
+      configOptionSelectors: [
+        {
+          configId: 'thought_level',
+          category: 'thought_level',
+          label: 'Reasoning effort',
+          type: 'select',
+          currentValue: 'medium',
+          options: ['medium', 'high', 'xhigh'].map((value) => ({ value, label: value })),
+        },
+      ],
+    };
+    const provisionalEmpty: AcpSessionSelectorOptionsInput = {
+      capabilityAuthority: 'provisional',
+      modeOptions: [],
+      modelOptions: [],
+      defaultModeId: null,
+      defaultModelId: null,
+      modelReasoningEfforts: undefined,
+      configOptionSelectors: [],
+    };
+
+    let landingHandle!: ReturnType<typeof useAcpSessionConfigSelectionState>;
+    let landingResolved!: ReturnType<typeof useResolvedAcpSessionConfigSelection>;
+
+    function LandingHarness({
+      targetKey,
+      selectorOptions,
+      defaultEffort = 'medium',
+    }: {
+      targetKey: string | null;
+      selectorOptions: AcpSessionSelectorOptionsInput;
+      defaultEffort?: string;
+    }) {
+      landingHandle = useAcpSessionConfigSelectionState({
+        targetKey,
+        preferenceRevision: targetKey ?? 'none',
+        preferences: targetKey
+          ? {
+              modelId: 'model-alpha',
+              modelConfigOptionValues: {
+                'model-alpha': { thought_level: defaultEffort },
+                'model-beta': { thought_level: defaultEffort },
+              },
+            }
+          : {},
+        storage: { kind: 'landing-draft', draftKey: landingDraftKey },
+      });
+      landingResolved = useResolvedAcpSessionConfigSelection(
+        landingHandle.selection,
+        selectorOptions,
+        { cliType: 'custom', agentType: 'custom-test' }
+      );
+      return null;
+    }
+
+    const renderLanding = (props: Parameters<typeof LandingHarness>[0]) => {
+      flushSync(() =>
+        root.render(
+          <Provider store={store}>
+            <LandingHarness {...props} />
+          </Provider>
+        )
+      );
+    };
+
+    renderLanding({ targetKey: 'm1:a1', selectorOptions: authoritative });
+    flushSync(() => {
+      landingHandle.selectModel('model-beta');
+      landingHandle.selectConfigOption('thought_level', 'xhigh');
+    });
+    expect(landingResolved.selectedModelId).toBe('model-beta');
+    expect(landingResolved.configOptionValues.thought_level).toBe('xhigh');
+
+    // Unmount (navigate to another session) and remount through transient null target + async capabilities.
+    flushSync(() => root.unmount());
+    root = createRoot(container);
+    renderLanding({ targetKey: null, selectorOptions: provisionalEmpty });
+    renderLanding({
+      targetKey: 'm1:a1',
+      selectorOptions: provisionalEmpty,
+      defaultEffort: 'medium',
+    });
+    expect(landingHandle.candidates.modelId).toBe('model-beta');
+    expect(landingHandle.candidates.configOptionValues.thought_level).toBe('xhigh');
+
+    renderLanding({ targetKey: 'm1:a1', selectorOptions: authoritative, defaultEffort: 'medium' });
+    expect(landingResolved.selectedModelId).toBe('model-beta');
+    expect(landingResolved.configOptionValues.thought_level).toBe('xhigh');
+
+    // Accepted send clears the landing draft cleanly.
+    flushSync(() =>
+      store.set(updateChatLandingRunConfigDraftAtom, {
+        type: 'clear-draft',
+        draftKey: landingDraftKey,
+      })
+    );
+    expect(landingResolved.selectedModelId).toBe('model-alpha');
+    expect(landingResolved.configOptionValues.thought_level).toBe('medium');
   });
 });

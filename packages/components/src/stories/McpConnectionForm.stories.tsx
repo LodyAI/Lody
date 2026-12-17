@@ -1,6 +1,32 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 import { McpConnectionForm } from '@/components/settings/mcp-connection-form';
+import { McpAuthenticationView } from '@/components/settings/mcp-authentication-view';
+import { settingsCatalog } from '@/components/settings/surface';
+import { useTranslation } from 'react-i18next';
+const formPreview = stylex.create({ fill: { minHeight: 0, flex: '1' } });
+const storyLayout = stylex.create({
+  stack: {
+    'margin-inline': 'auto',
+    display: 'flex',
+    height: '620px',
+    width: '620px',
+    'flex-direction': 'column',
+    gap: 'calc(var(--spacing) * 4)',
+    overflow: 'hidden',
+    'border-radius': 'var(--radius-lg)',
+    'border-style': 'solid',
+    'border-width': '1px',
+    'background-color': 'hsl(var(--background) / 1)',
+    padding: 'calc(var(--spacing) * 4)',
+  },
+});
 
 const stdioEntry: WorkspaceMcpServerMeta = {
   id: 'stdio-files' as WorkspaceMcpServerMeta['id'],
@@ -35,13 +61,13 @@ const httpEntry: WorkspaceMcpServerMeta = {
 const meta = {
   title: 'Settings/McpConnectionForm',
   component: McpConnectionForm,
-  args: { onSubmit: () => undefined, onCancel: () => undefined, className: 'min-h-0 flex-1' },
+  args: { onSubmit: () => undefined, onCancel: () => undefined, xstyle: formPreview.fill },
   decorators: [
     // Mirrors the settings dialog that hosts the form: a fixed-height panel the
     // form's own scroll body and sticky footer size themselves against. The
     // panel pads its content; the form has no padding of its own.
     (Story) => (
-      <div className="mx-auto flex h-[620px] w-[620px] flex-col gap-4 overflow-hidden rounded-lg border bg-background p-4">
+      <div {...stylex.props(storyLayout.stack)}>
         <Story />
       </div>
     ),
@@ -64,3 +90,55 @@ export const SaveFailedLocally: Story = {
       'Saved on this device, but the workspace has not synced yet (offline). Keep this editor open and retry when the connection recovers.',
   },
 };
+
+const official = (id: string) => {
+  const template = OFFICIAL_MCP_TEMPLATES.find((candidate) => candidate.id === id);
+  if (!template) throw new Error(`Unknown official MCP template ${id}`);
+  return {
+    official: template,
+    initialEntry: createMcpServerFromOfficialTemplate(template, {
+      id: `story-${id}` as McpServerId,
+      now: 1,
+    }),
+  };
+};
+
+/** Adding an OAuth service from its card: prefilled, signed in only after saving. */
+export const OfficialOAuthAdd: Story = {
+  args: {
+    ...official('linear'),
+    authentication: () => <SaveFirstHint />,
+  },
+};
+/** The same service after saving: the editor stays open on its sign-in section. */
+export const OfficialOAuthSaved: Story = {
+  args: {
+    ...official('linear'),
+    authentication: () => (
+      <McpAuthenticationView
+        status={{
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        }}
+        client={{ id: '', secret: '' }}
+        onClientChange={() => undefined}
+        onAction={() => undefined}
+      />
+    ),
+  },
+};
+/** A token service: the bearer field takes a token kept on this machine, or a `${VAR}`. */
+export const OfficialTokenAdd: Story = {
+  args: {
+    ...official('github'),
+  },
+};
+
+function SaveFirstHint() {
+  const { t } = useTranslation();
+  return (
+    <p {...stylex.props(settingsCatalog.blockHint)}>{t('settings.mcp.official.hint.oauth')}</p>
+  );
+}

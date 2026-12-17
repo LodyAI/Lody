@@ -64,6 +64,31 @@ describe('BuiltinAuthenticationOutputParser', () => {
     });
   });
 
+  it('offers the complete Google sign-in URL once, without a device code, for Antigravity', () => {
+    const parser = new BuiltinAuthenticationOutputParser('antigravity');
+    const prefix = 'https://accounts.google.com/o/oauth2/auth?client_id=test&code_challenge=ABCD-';
+    const url = `${prefix}EFGH&state=synthetic`;
+    expect(
+      parser.push(`Open this link in a browser to log in with Google:\n\n  ${prefix}EFGH`)
+    ).toBeUndefined();
+    expect(parser.push('&state=synthetic')).toBeUndefined();
+    expect(parser.push('\n')).toEqual({
+      authorizationUrl: url,
+      acceptsAuthorizationCode: true,
+    });
+    expect(parser.push('\nThen paste the authorization code or the full URL:\n')).toBeUndefined();
+  });
+
+  it.each([
+    'https://accounts.google.com.attacker.example/o/oauth2/auth',
+    'https://accounts.google.com/help',
+    'https://www.kimi.com/code/authorize_device',
+    'http://accounts.google.com/o/oauth2/auth',
+  ])('rejects unrelated Antigravity authorization URL %s', (url) => {
+    const parser = new BuiltinAuthenticationOutputParser('antigravity');
+    expect(parser.push(`${url}\n`)).toBeUndefined();
+  });
+
   it('does not expose URLs outside the provider allowlist', () => {
     const parser = new BuiltinAuthenticationOutputParser('codex');
 

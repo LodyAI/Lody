@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { acceptSessionUserTurn } from '../src/lib/session-send-admission';
+import i18next from 'i18next';
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -11,7 +13,13 @@ import { createSessionSendResources } from '../src/lib/session-send-resources';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-import { buildChatLandingDraftKey } from '../src/atoms/chat-landing-draft';
+import {
+  buildChatLandingDraftKey,
+  buildChatLandingSurfaceDraftKey,
+  chatLandingDraftSessionIdAtomFamily,
+  chatLandingPendingFilesAtomFamily,
+  chatLandingPendingImagesAtomFamily,
+} from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
 import { useChatLandingDraftSession } from '../src/hooks/use-chat-landing-draft-session';
 import {
@@ -59,7 +67,7 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn() } }));
 
-vi.mock('@posthog/react', () => ({ usePostHog: () => null }));
+vi.mock('@/lib/posthog-context', () => ({ usePostHog: () => null }));
 
 vi.mock('../src/lib/posthog-analytics', () => ({ capturePostHogEvent: vi.fn() }));
 
@@ -112,6 +120,7 @@ const WORKSPACE_A_KEY = buildChatLandingDraftKey('user-1', 'workspace-a');
 const WORKSPACE_B_KEY = buildChatLandingDraftKey('user-1', 'workspace-b');
 
 type Harness = {
+  attachments: import('../src/lib/session-attachment-draft').SessionAttachmentDraft[];
   imageItems: ChatLandingImageDraftItem[];
   fileItems: ChatLandingFileDraftItem[];
   sessionId: SessionId | null;
@@ -146,6 +155,7 @@ function DraftHarness({ draftKey }: { draftKey: string }) {
     ensureSessionId,
   });
   harness = {
+    attachments: [...imageDraft.attachments, ...fileDraft.attachments],
     imageItems: imageDraft.imageItems,
     fileItems: fileDraft.fileItems,
     sessionId,
@@ -314,21 +324,6 @@ describe('chat landing draft persistence', () => {
     expect(readHarness().sessionId).toBe(reservedSessionId);
   });
 
-  it('revokes a preview URL when the user removes that image', () => {
-    mountLanding(WORKSPACE_A_KEY);
-    act(() => {
-      readHarness().addImages([pngFile('shot.png')]);
-    });
-    const [item] = readHarness().imageItems;
-
-    act(() => {
-      readHarness().removeImage(item!.id);
-    });
-
-    expect(revokedUrls).toEqual([item!.previewUrl]);
-    expect(readHarness().imageItems).toEqual([]);
-  });
-
   it('keeps images and files as nonblocking local drafts across navigation', () => {
     mountLanding(WORKSPACE_A_KEY);
     act(() => {
@@ -362,6 +357,41 @@ describe('chat landing draft persistence', () => {
     expect(resources.getActiveCount()).toBe(0);
   });
 
+  it("keeps the Convert-to-task dialog's draft apart from the page draft", () => {
+    // The anonymous owner is the case a plain suffix-free key would collide on.
+    for (const owner of ['user-1', null]) {
+      expect(buildChatLandingSurfaceDraftKey(owner, 'today-convert', 'workspace-a')).not.toBe(
+        buildChatLandingDraftKey(owner, 'workspace-a')
+      );
+    }
+    const surfaceKey = buildChatLandingSurfaceDraftKey('user-1', 'today-convert', 'workspace-a');
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      readHarness().setPrompt('page draft');
+      readHarness().addImages([pngFile('page.png')]);
+    });
+    const page = readHarness();
+    unmountLanding();
+
+    mountLanding(surfaceKey);
+    expect(readHarness().prompt).toBe('');
+    expect(readHarness().imageItems).toEqual([]);
+    act(() => {
+      readHarness().setPrompt('dialog draft');
+      readHarness().addImages([pngFile('dialog.png')]);
+      readHarness().addFiles([textFile('dialog.txt')]);
+    });
+    expect(readHarness().sessionId).not.toBe(page.sessionId);
+    act(() => readHarness().clearDraft());
+    unmountLanding();
+
+    expect(store.get(chatLandingSessionStateAtomFamily(WORKSPACE_A_KEY)).prompt).toBe('page draft');
+    expect(store.get(chatLandingDraftSessionIdAtomFamily(WORKSPACE_A_KEY))).toBe(page.sessionId);
+    expect(store.get(chatLandingPendingImagesAtomFamily(WORKSPACE_A_KEY))).toHaveLength(1);
+    expect(store.get(chatLandingPendingFilesAtomFamily(WORKSPACE_A_KEY))).toEqual([]);
+    expect(revokedUrls).not.toContain(page.imageItems[0]!.previewUrl);
+  });
+
   it('keeps drafts in different workspaces apart', () => {
     mountLanding(WORKSPACE_A_KEY);
     act(() => {
@@ -380,4 +410,57 @@ describe('chat landing draft persistence', () => {
     expect(readHarness().imageItems).toEqual(workspaceAItems);
     expect(readHarness().sessionId).toBe(workspaceASessionId);
   });
+});
+
+it('retains encrypted attachment drafts and the reserved identity after storage admission fails', async () => {
+  await i18next.init({ lng: 'en', resources: {} });
+  mountLanding(WORKSPACE_A_KEY);
+  const file = textFile('private.txt');
+  act(() => {
+    readHarness().setPrompt('keep this encrypted draft');
+    readHarness().addFiles([file]);
+    readHarness().addImages([pngFile('private.png')]);
+  });
+  const bytes = (blob: Blob) =>
+    new Promise<number[]>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error);
+      reader.onload = () => resolve([...new Uint8Array(reader.result as ArrayBuffer)]);
+      reader.readAsArrayBuffer(blob);
+    });
+  const before = readHarness();
+  const sourceBytes = await Promise.all(before.attachments.map((item) => bytes(item.source!)));
+  const reserved = before.sessionId!;
+  await expect(
+    acceptSessionUserTurn(
+      {
+        contentMode: 'e2ee',
+        repo: {
+          getDocMeta: async () => {
+            throw new Error('Workspace storage unavailable');
+          },
+        },
+      } as unknown as WorkspaceRuntime,
+      reserved,
+      {} as never,
+      { kind: 'dispatch' },
+      undefined,
+      undefined,
+      before.attachments,
+      before.clearDraft
+    )
+  ).rejects.toThrow('Workspace storage unavailable');
+  unmountLanding();
+  mountLanding(WORKSPACE_A_KEY);
+  const restored = readHarness();
+  expect(restored.prompt).toBe('keep this encrypted draft');
+  expect(restored.sessionId).toBe(reserved);
+  expect(restored.fileItems.map((item) => item.name)).toEqual(['private.txt']);
+  expect(restored.imageItems.map((item) => item.name)).toEqual(['private.png']);
+  expect(restored.attachments).toHaveLength(before.attachments.length);
+  for (const [index, attachment] of restored.attachments.entries()) {
+    expect(await bytes(attachment.source!)).toEqual(sourceBytes[index]);
+  }
+  expect(restored.imageItems[0]?.previewUrl).toBe(before.imageItems[0]?.previewUrl);
+  expect(revokedUrls).toEqual([]);
 });

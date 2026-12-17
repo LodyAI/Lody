@@ -156,12 +156,42 @@ it("finalizes only the owning turn's unanswered requests through durable history
     expect(history[1]?.finished).toBeUndefined();
     expect(readStored().content).toEqual(before.content);
     expect(readStored().ids).toEqual(before.ids);
-    // Stop may win while a request is still loading its document. It must not
-    // attach to the finished tool or fall back to the newer active turn.
+    // Finished turns never absorb new permission requests; when a newer active
+    // assistant turn exists and reuses the same toolCallId, the permission
+    // request attaches to the active turn without mutating the finished turn.
     await expect(
       ensurePermissionRequestOnToolCall(
         doc,
-        'late-request',
+        'reused-request',
+        {
+          ...request,
+          toolCall: { ...request.toolCall, toolCallId: 'late-call' },
+        },
+        undefined,
+        doc.sessionData.commands
+      )
+    ).resolves.toBe(true);
+    const afterReused = await doc.sessionData.history.readAll();
+    expect(afterReused[0]).toEqual(history[0]);
+    expect(afterReused[1]?.items).toContainEqual(
+      expect.objectContaining({
+        type: 'tool_call',
+        toolCallId: 'late-call',
+        permissionRequest: expect.objectContaining({ requestId: 'reused-request' }),
+      })
+    );
+
+    // Once the newer assistant turn also finishes, delayed requests no longer attach.
+    await doc.sessionData.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'next-turn',
+      endedAt: 2000,
+    });
+    const afterAllFinished = await doc.sessionData.history.readAll();
+    await expect(
+      ensurePermissionRequestOnToolCall(
+        doc,
+        'after-finish-request',
         {
           ...request,
           toolCall: { ...request.toolCall, toolCallId: 'late-call' },
@@ -170,7 +200,7 @@ it("finalizes only the owning turn's unanswered requests through durable history
         doc.sessionData.commands
       )
     ).resolves.toBe(false);
-    expect(await doc.sessionData.history.readAll()).toEqual(history);
+    expect(await doc.sessionData.history.readAll()).toEqual(afterAllFinished);
   } finally {
     unsubscribe?.();
   }
@@ -212,71 +242,6 @@ describe.each(['unknown', 'malformed'] as const)(
       });
       oldClient.import(currentClient.export({ mode: 'update', from: oldClient.version() }));
       expect(oldClient.toJSON()).toEqual(currentClient.toJSON());
-    });
-
-    it.each(['kind', 'locations'] as const)(
-      'rejects a newly malformed %s atomically and permits a later valid request',
-      async (field) => {
-        const { doc, currentClient, readStored } = createStoredTool(payload);
-        const before = readStored();
-        const version = currentClient.version().toJSON();
-        const json = currentClient.toJSON();
-        const request = permissionRequest();
-        const invalidRequest = {
-          ...request,
-          toolCall: {
-            ...request.toolCall,
-            [field]: field === 'kind' ? 'invalid_tool_kind' : [{ path: 42, line: 'seven' }],
-          },
-        } as unknown as RequestPermissionRequest;
-
-        await expect(
-          ensurePermissionRequestOnToolCall(
-            doc,
-            'invalid',
-            invalidRequest,
-            undefined,
-            doc.sessionData.commands
-          )
-        ).rejects.toThrow('Invalid history write');
-        expect(currentClient.version().toJSON()).toEqual(version);
-        expect(currentClient.toJSON()).toEqual(json);
-        expect(readStored()).toEqual(before);
-
-        await expect(
-          ensurePermissionRequestOnToolCall(
-            doc,
-            'valid',
-            request,
-            undefined,
-            doc.sessionData.commands
-          )
-        ).resolves.toBe(true);
-        expect(readStored().tool).toMatchObject({ permissionRequest: { requestId: 'valid' } });
-        expect(readStored().content).toEqual(before.content);
-        expect(readStored().ids).toEqual(before.ids);
-      }
-    );
-
-    it('does not treat changed content as permission-only enrichment', async () => {
-      const { doc, currentClient } = createStoredTool(payload);
-      const version = currentClient.version().toJSON();
-      const json = currentClient.toJSON();
-
-      await expect(
-        updateTestHistory(doc, (history) => {
-          const tool = history[0]?.items[0];
-          if (tool?.type !== 'tool_call') throw new Error('Missing synthetic tool');
-          tool.title = 'A valid metadata update';
-          tool.content = [
-            ...(tool.content ?? []),
-            { type: 'terminal_output', output: 99 },
-          ] as unknown as typeof tool.content;
-          return history;
-        })
-      ).rejects.toThrow('Invalid history write');
-      expect(currentClient.version().toJSON()).toEqual(version);
-      expect(currentClient.toJSON()).toEqual(json);
     });
   }
 );

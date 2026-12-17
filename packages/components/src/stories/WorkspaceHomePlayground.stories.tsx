@@ -51,6 +51,18 @@ import {
   type HomeWeekFixtureKind,
 } from './fixtures/home-week';
 import { Default as SidebarDefault, WorkspaceSidebarHarness } from './LoroSidebar.stories';
+const storyLayout = stylex.create({
+  row: {
+    display: 'flex',
+    width: '100%',
+    'min-width': 'calc(var(--spacing) * 0)',
+    'align-items': 'center',
+    gap: 'calc(var(--spacing) * 2)',
+  },
+  section: {
+    display: 'contents',
+  },
+});
 
 const STORY_WORKSPACE_ID = 'workspace-storybook-home' as WorkspaceId;
 const STORY_USER_ID = 'local:storybook-home-user';
@@ -335,9 +347,9 @@ type WorkspaceHomePlaygroundProps = {
   pageTitle: string;
   promptDraft: string;
   weekScenario: HomeWeekFixtureKind;
+  agentsRunning: boolean;
   showActivityOverview: boolean;
   showPlanUsage: boolean;
-  showCodexForecast: boolean;
 };
 
 function createStoryStore() {
@@ -355,9 +367,9 @@ function WorkspaceLandingHarness({
   pageTitle,
   promptDraft,
   weekScenario,
+  agentsRunning,
   showActivityOverview,
   showPlanUsage,
-  showCodexForecast,
 }: WorkspaceHomePlaygroundProps) {
   const [homeBoard, setHomeBoard] = useState<HomeBoard | null>(null);
   const [machineId, setMachineId] = useState<MachineId>(STORY_MACHINE_ID);
@@ -454,7 +466,7 @@ function WorkspaceLandingHarness({
   };
 
   const topSelector = (
-    <div className="flex w-full min-w-0 items-center gap-2">
+    <div {...stylex.props(storyLayout.row)}>
       <DesktopMachineMenu
         value={machineId}
         visibleLocalMachineId={STORY_MACHINE_ID}
@@ -479,7 +491,6 @@ function WorkspaceLandingHarness({
               value={localBranch}
               onChange={setLocalBranch}
               options={localBranches}
-              tone={composerTone}
               placeholder="Branch"
               searchPlaceholder="Search branches"
               emptyText="No branches found"
@@ -503,7 +514,7 @@ function WorkspaceLandingHarness({
   );
 
   const footerSelector = (
-    <div className="contents">
+    <div {...stylex.props(storyLayout.section)}>
       <DesktopRunConfigMenu
         agentSelection={agentSelection}
         allowedMachineIds={[machineId]}
@@ -537,20 +548,13 @@ function WorkspaceLandingHarness({
     <HomeDashboard
       board={homeBoard}
       onBoardChange={setHomeBoard}
-      now={homeNowFixture(weekScenario === 'busy' ? 'busy' : 'quiet')}
+      now={homeNowFixture(weekScenario === 'busy' ? (agentsRunning ? 'busy' : 'idle') : 'quiet')}
       week={homeWeekFixture(weekScenario)}
       agentLabel={homeWeekAgentLabel}
       agentIcon={homeWeekAgentIcon}
-      usage={
-        showPlanUsage ? homeWeekUsageFixture(showCodexForecast ? 'nearReset' : 'steady') : null
-      }
+      usage={showPlanUsage ? homeWeekUsageFixture('steady') : null}
       usageSources={showPlanUsage ? HOME_WEEK_USAGE_SOURCES : []}
       usageSourceId={showPlanUsage ? HOME_WEEK_USAGE_SOURCES[0]!.id : null}
-      forecast={
-        showPlanUsage && showCodexForecast
-          ? { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' }
-          : undefined
-      }
       nowMs={HOME_WEEK_NOW.getTime()}
       animate={false}
     />
@@ -647,8 +651,8 @@ const meta = {
       options: ['busy', 'quiet', 'new'],
     },
     showActivityOverview: { name: 'Show weekly overview', control: 'boolean' },
+    agentsRunning: { name: 'Agents running', control: 'boolean' },
     showPlanUsage: { name: 'Show subscription usage', control: 'boolean' },
-    showCodexForecast: { name: 'Show Codex reset tile', control: 'boolean' },
   },
   args: {
     initialLocalProject: 'personal-tools',
@@ -657,9 +661,9 @@ const meta = {
     pageTitle: "Let's ship something",
     promptDraft: 'Review the local script runner on this machine.',
     weekScenario: 'busy',
+    agentsRunning: true,
     showActivityOverview: true,
     showPlanUsage: true,
-    showCodexForecast: true,
   },
 } satisfies Meta<typeof WorkspaceHomePlayground>;
 

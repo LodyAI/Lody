@@ -1,0 +1,1644 @@
+import { Effect, Exit, Result, Semaphore } from 'effect';
+import type {
+  E2eeAccountPairingReplies,
+  E2eeAccountPairingRequests,
+  E2eeDeviceAccess,
+  E2eeAccountPairingMailboxPreview,
+  E2eeWorkspaceHistoryPage,
+} from '@lody/cloud-api';
+import {
+  PAIRING_REQUEST_MAX_LIFETIME_MS,
+  decodeRecord,
+  deviceIdHex,
+  hasVerifiedRecordHash,
+  verifyDeviceEvidence,
+  type LedgerView,
+  checkPairingRequestLifetime,
+  decodePairingApproval,
+  decodePairingRequest,
+  derivePairingKeys,
+  disposePairingKeys,
+  encodePairingApproval,
+  encodePairingRequest,
+  encodePairingSecret,
+  formatPairingString,
+  hashRecordBytes,
+  evidenceKeyBundle,
+  deviceIdOf,
+  possessionDigestOf,
+  pairingApprovalTag,
+  pairingRequestDigest,
+  pairingRequestTag,
+  parsePairingString,
+  verifyPairingApprovalTag,
+  verifyPairingRequestTag,
+  type PairingApproval,
+  type PairingKeys,
+  type PairingRequest,
+  type PairingRequestRow,
+} from '@lody/e2ee-core/protocol';
+import { fromHex, toHex } from './bytes';
+
+/**
+ * Account-wide personal device pairing, shared by every host (foundations Spec,
+ * "Account-wide personal device pairing"). The relay is untrusted: every request
+ * and approval is authenticated with tags keyed from the pairing secret, the
+ * expiry is checked against this device's clock, and terminal states are local.
+ *
+ * - The pairing secret never touches disk. A restart loses it, which ends that
+ *   request locally; a used or finished lookup ID is recorded and never reused.
+ * - The approver journals each workspace's exact signed admission before any
+ *   network step and retries those bytes; it never signs a workspace twice.
+ * - The request tag is verified again immediately before every signature, and the
+ *   new device verifies the approval tag before installing anything.
+ */
+
+const hex = toHex;
+const raw = fromHex;
+const WORKSPACE_CONCURRENCY = 4;
+/** The new device's deviceId, from the row's evidence (validated on decode); key delivery names it. */
+const rowDeviceId = (row: PairingRequestRow): Uint8Array =>
+  deviceIdOf(Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)));
+/**
+ * The approver journal key of a row: its deviceId followed by its `possessionDigest`.
+ * Evidence signatures are randomized, so a later request for the same keys carries new
+ * evidence and needs its own admission; a journaled record is only ever resubmitted
+ * with the exact evidence its digest binds.
+ */
+const rowAdmissionKey = (row: PairingRequestRow): Uint8Array => {
+  const id = deviceIdOf(Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)));
+  const digest = possessionDigestOf(row.possessionEvidence).toBytes();
+  const key = new Uint8Array(id.length + digest.length);
+  key.set(id);
+  key.set(digest, id.length);
+  return key;
+};
+
+/**
+ * The hash an approval row binds for each admitted workspace, and that the new device
+ * looks up in its verified ledger before installing (formats-v1 §17.2
+ * `admissionRecordHash`). Approver and requester share this one definition, so the
+ * ledger's record hash changes in one place.
+ */
+export const admissionRecordHash = (record: Uint8Array): Uint8Array =>
+  hashRecordBytes(record).toBytes();
+
+/**
+ * The admission still in force for the device a new request row names, for delivering it
+ * again instead of signing a second one (an expired or replaced request for keys already
+ * admitted). The row's `possess/v3` evidence must verify for the membership of `signer`,
+ * this approving personal device. Returns the original personal tag 4 from `records` whose
+ * hash is on the verified chain and whose device is still a current personal device of
+ * that membership, or `null` when the device is not admitted (the caller signs anew).
+ */
+export const originalAccountAdmission = (input: {
+  readonly view: LedgerView;
+  readonly signer: Uint8Array;
+  readonly possessionEvidence: Uint8Array;
+  readonly records: Iterable<Uint8Array>;
+}): Result.Result<Uint8Array | null, unknown> =>
+  Result.gen(function* () {
+    const state = input.view.inspectState();
+    const own = state.devices.get(deviceIdHex(input.signer));
+    if (own?.kind !== 'personal') return yield* Result.fail(fail('invalid-input'));
+    const evidence = new Uint8Array(input.possessionEvidence);
+    const keyBundle = yield* evidenceKeyBundle(evidence);
+    yield* verifyDeviceEvidence(evidence, {
+      genesis: input.view.genesis,
+      targetMembershipId: own.membershipId,
+      kind: 'personal',
+      keyBundle,
+      possessionDigest: possessionDigestOf(evidence),
+    });
+    const target = deviceIdHex(deviceIdOf(keyBundle));
+    const device = state.devices.get(target);
+    if (device?.kind !== 'personal' || !device.membershipId.equals(own.membershipId)) return null;
+    for (const record of input.records) {
+      const decoded = decodeRecord(record);
+      if (
+        Result.isSuccess(decoded) &&
+        decoded.success.body.type === 'ordinary' &&
+        decoded.success.body.operation.type === 'admitDevice' &&
+        decoded.success.body.operation.kind === 'personal' &&
+        deviceIdHex(deviceIdOf(decoded.success.body.operation.keyBundle)) === target &&
+        Result.getOrElse(hasVerifiedRecordHash(input.view, hashRecordBytes(record)), () => false)
+      )
+        return new Uint8Array(record);
+    }
+    return null;
+  });
+
+/** Journal request id of an admission delivered again rather than signed: it is never appended. */
+const ORIGINAL_REQUEST_PREFIX = 'account-device-original-';
+/** The signer of a journaled admission, which an approval row names; a record this host
+ * signed and cannot decode is never published, so its own deviceId stands. */
+const approverOf = (record: Uint8Array, self: Uint8Array): Uint8Array => {
+  const decoded = decodeRecord(record);
+  return Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+    ? decoded.success.body.signer.toBytes()
+    : self;
+};
+
+/** One admission an approval publishes, from the approver's journal. */
+export interface PairingApprovalAdmission {
+  readonly genesis: Uint8Array;
+  /** The approving device's deviceId in this workspace. */
+  readonly approver: Uint8Array;
+  /** The exact admission record this device appended. */
+  readonly record: Uint8Array;
+}
+
+/**
+ * The approval the pairing secret's MAC covers (formats-v1 §17.2): the request digest,
+ * the approving device named by the first row in ascending genesis order, and per
+ * workspace its genesis and the `admissionRecordHash` of the exact record appended, so
+ * the new device accepts only that record from verified history. Every field the tag
+ * binds is chosen here; rows are sorted by genesis whatever the input order.
+ */
+export const pairingApprovalOf = (
+  requestDigest: Uint8Array,
+  admissions: readonly PairingApprovalAdmission[]
+): PairingApproval => {
+  const sorted = [...admissions].sort((a, b) => {
+    const ah = hex(a.genesis);
+    const bh = hex(b.genesis);
+    return ah < bh ? -1 : ah > bh ? 1 : 0;
+  });
+  return {
+    requestDigest,
+    approverDeviceId: sorted[0]!.approver,
+    rows: sorted.map((item) => ({
+      genesis: item.genesis,
+      admissionRecordHash: admissionRecordHash(item.record),
+    })),
+  };
+};
+/** Default bound on waiting for first key delivery attempts before publishing. */
+const FIRST_KEY_DELIVERY_WAIT_MS = 400;
+/** Typed refusals the UI explains (`@lody/platform` `E2eeAccountPairingErrorCode`). */
+export type AccountPairingRefusal =
+  | 'pairing-tampered'
+  | 'pairing-expired'
+  | 'pairing-used'
+  | 'pairing-elsewhere';
+const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt' | 'network') =>
+  Object.assign(new Error(`e2ee_${code}`), { code });
+const isUpgradeRequiredFailure = (error: unknown): boolean => {
+  if (error instanceof Error && error.message.includes('upgrade-required')) return true;
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code: unknown }).code
+      : null;
+  return code === 'upgrade-required' || code === 'e2ee_upgrade-required';
+};
+const isPairingUsed = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'pairing-used');
+const CANCEL_NOTICE_MS = 3_000;
+const isTerminalInstallFailure = (error: unknown): boolean => {
+  if (
+    error instanceof Error &&
+    (error.message === 'e2ee_device_revoked' || error.message === 'e2ee_member_removed')
+  )
+    return true;
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code: unknown }).code
+      : null;
+  return code === 'revoked' || code === 'e2ee_device_revoked' || code === 'e2ee_member_removed';
+};
+
+/** Failures that refuse the whole approval rather than one workspace: the signed-in
+ * account changed, the request was tampered with, or it expired. Shared by every
+ * per-workspace step so refresh and signing classify the same way. */
+const refusesApproval = (error: unknown) => {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code: unknown }).code
+      : null;
+  return (
+    code === 'account_mismatch' ||
+    code === 'pairing-tampered' ||
+    code === 'pairing-expired' ||
+    (error instanceof Error && /\be2ee_account_mismatch\b/.test(error.message))
+  );
+};
+function fromResult<A>(
+  result: Result.Result<A, unknown>,
+  code: Parameters<typeof fail>[0]
+): Effect.Effect<A, Error> {
+  return Result.isSuccess(result) ? Effect.succeed(result.success) : Effect.fail(fail(code));
+}
+
+/** Relay calls (`e2eeAccountPairing`); the desktop cloud client implements them. */
+export interface AccountPairingRelay {
+  submit(
+    input: E2eeAccountPairingRequests['submit']
+  ): Effect.Effect<E2eeAccountPairingReplies['submit'], unknown>;
+  read(lookupId: string): Effect.Effect<E2eeAccountPairingReplies['read'], unknown>;
+  decline(requestId: string): Effect.Effect<unknown, unknown>;
+  publish(input: E2eeAccountPairingRequests['publish']): Effect.Effect<unknown, unknown>;
+  claim(lookupId: string): Effect.Effect<E2eeAccountPairingReplies['claim'], unknown>;
+}
+
+/** Narrowing hints so an approver only opens workspaces the authenticated request names. */
+export interface AccountPairingApproverFilter {
+  readonly geneses?: ReadonlySet<string>;
+  readonly workspaceIds?: ReadonlySet<string>;
+}
+
+/** Narrows the requester's listing to the workspaces one step can use, so a single
+ * workspace request or a retained request does not open the account's other ones. An
+ * implementation may ignore it: the workflow still selects by request rows. Lowercase hex. */
+export interface AccountPairingRequesterFilter {
+  readonly workspaceId?: string;
+  readonly geneses?: ReadonlySet<string>;
+}
+
+/** Independent local settlements for one account-wide transport round. */
+export interface AccountPairingApproverBatch {
+  refresh(
+    workspaces: readonly AccountPairingApproverWorkspace[]
+  ): Effect.Effect<ReadonlyMap<string, Result.Result<void, unknown>>, unknown>;
+  append(
+    items: readonly {
+      workspace: AccountPairingApproverWorkspace;
+      requestId: string;
+      record: Uint8Array;
+      credentialHash: Uint8Array;
+      /** The row's exact possession evidence, submitted with the admission. */
+      evidence: Uint8Array;
+    }[]
+  ): Effect.Effect<ReadonlyMap<string, Result.Result<void, unknown>>, unknown>;
+}
+
+/** One workspace where this device is an active personal device. */
+export interface AccountPairingApproverWorkspace {
+  /** Snapshot of this host's verified boundary, used only for an equality skip. */
+  readonly checkpoint?: { headHash: string; length: number; position?: string };
+  /** Ingest through the existing verifier/feed; never trust transport checkpoints. */
+  ingestHistory?(page: E2eeWorkspaceHistoryPage): Effect.Effect<void, unknown>;
+  /** Settles an original against the locally verified ledger without a network read. */
+  settleAppend?(record: Uint8Array): Effect.Effect<void, unknown>;
+  readonly batch?: AccountPairingApproverBatch;
+  /** Retains and authenticates the original envelope locally, without network. */
+  prepareDelivery?(
+    /** The new device's deviceId. */
+    recipient: Uint8Array,
+    requestId: string
+  ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>;
+  /** Records the relay's successful inline delivery for status display. */
+  delivered?(recipient: Uint8Array, requestId: string): Effect.Effect<void, unknown>;
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly genesis: Uint8Array;
+  /** This device's deviceId in the workspace; it signs the admission record. */
+  readonly deviceId: Uint8Array;
+  /** Optional network step before signing: pull the verified ledger forward. The
+   * request's tag and expiry are checked again after it, before any signature. */
+  refresh?(): Effect.Effect<void, unknown>;
+  /** Verifies the row's `possess/v3` evidence against this device's membership, then
+   * prepares and signs one personal `AdmitDevice` for it against the latest verified
+   * ledger. No network; the caller journals the result before using it. */
+  sign(row: PairingRequestRow): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>;
+  /** The admission still in force for the row's device in this device's verified ledger
+   * ({@link originalAccountAdmission}), after verifying the row's evidence; `null` when
+   * the device is not admitted. An approval delivers it again instead of signing. */
+  original?(row: PairingRequestRow): Effect.Effect<Uint8Array | null, unknown>;
+  /** Appends the exact journaled original with the row's exact evidence, bound to the
+   * new device's credential hash, then refreshes the verified ledger. Repeating it is
+   * safe and never re-signs. */
+  append(
+    requestId: string,
+    record: Uint8Array,
+    credentialHash: Uint8Array,
+    evidence: Uint8Array
+  ): Effect.Effect<void, unknown>;
+  /** Device access for the relay; it never leaves the main process. */
+  access(): Effect.Effect<E2eeDeviceAccess, unknown>;
+  /** Ends the workflow's use of this workspace when the operation finishes. */
+  release?(): Effect.Effect<void, unknown>;
+  /** Starts the existing current-epoch key distribution for the device whose admission
+   * `append` just confirmed in the verified ledger. It only schedules owned background
+   * work and returns at once: delivery never holds or undoes the approval. It may return
+   * a handle that completes when the first delivery attempt ends, however it ends (never
+   * after a retry backoff); the approval waits on it, bounded, before publishing, so the
+   * new device's first activation finds its key. Waiting never interrupts the delivery. */
+  deliverKeys?(
+    /** The new device's deviceId, which envelopes name (formats-v1 §13). */
+    deviceId: Uint8Array,
+    requestId: string
+  ): Effect.Effect<Effect.Effect<void, never> | void, unknown>;
+}
+
+/** One encrypted workspace of the account on the new device. */
+export interface AccountPairingRequesterWorkspace {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly genesis: Uint8Array;
+  /** The retained identity for this workspace, created once and reused by every
+   * later request; never replaced here. */
+  identity(): Effect.Effect<Omit<PairingRequestRow, 'genesis'>, unknown>;
+  /** Installs from the workspace's verified history once it contains the approved
+   * admission record (formats-v1 §17.2) and that record admits exactly `requested`, this
+   * request's row for the workspace; relay hints are untrusted indexes only. */
+  acceptHistory(
+    admissionRecordHash: Uint8Array,
+    requested: Omit<PairingRequestRow, 'genesis'>,
+    hints?: { admissionRecordHex?: string; mailboxPreview?: E2eeAccountPairingMailboxPreview }
+  ): Effect.Effect<void, unknown>;
+  /** The deviceId that signed the admission record with this hash in the workspace's
+   * verified history; fails when the history holds no such ordinary record. The new
+   * device requires it to equal the approval's `approverDeviceId` for the first row. */
+  admissionSigner(admissionRecordHash: Uint8Array): Effect.Effect<Uint8Array, unknown>;
+  /** Prefetch required full-history rows in one transport round before acceptance. */
+  prepareHistoryBatch?(workspaceIds: readonly string[]): Effect.Effect<void, unknown>;
+}
+
+type Terminal = 'approved' | 'declined' | 'expired' | 'cancelled';
+type RequestRow = {
+  lookup_id: string;
+  request: Uint8Array;
+  request_tag: string;
+  expires_at: number;
+  direction: string;
+};
+type AdmissionRow = {
+  workspace_id: string;
+  signing_key: string;
+  genesis: string;
+  lookup_id: string;
+  request_id: string;
+  record: Uint8Array;
+};
+
+/** One durable request of this device, exactly as first created. */
+export interface AccountPairingRequestRecord {
+  readonly lookupId: string;
+  readonly request: Uint8Array;
+  readonly requestTag: string;
+  readonly direction: string;
+  readonly expiresAt: number;
+}
+/** One journaled admission, keyed by workspace and the admission key: the new device's
+ * deviceId followed by the row evidence's `possessionDigest` (128 hex characters). */
+export interface AccountPairingAdmissionRecord {
+  readonly workspaceId: string;
+  readonly signingKey: string;
+  readonly genesis: string;
+  readonly lookupId: string;
+  readonly requestId: string;
+  readonly record: Uint8Array;
+}
+export type AccountPairingTerminal = Terminal;
+
+/**
+ * Durable, account-scoped pairing state. It holds no secret and no private key.
+ * Every write is idempotent where stated, and each method commits before it
+ * resolves. Hosts implement it over their own storage (SQLite, IndexedDB).
+ */
+export interface AccountPairingStore {
+  /** The first terminal state recorded for a lookup ID, if any. */
+  terminal(lookupId: string): Effect.Effect<AccountPairingTerminal | null, unknown>;
+  /** Records a terminal state; an existing one is kept (first wins). */
+  settle(
+    lookupId: string,
+    role: 'requester' | 'approver',
+    state: AccountPairingTerminal,
+    at: number
+  ): Effect.Effect<void, unknown>;
+  /** This device's most recently created request. */
+  latestRequest(): Effect.Effect<AccountPairingRequestRecord | null, unknown>;
+  hasRequest(lookupId: string): Effect.Effect<boolean, unknown>;
+  /** Fails if the lookup ID already exists. */
+  insertRequest(record: AccountPairingRequestRecord): Effect.Effect<void, unknown>;
+  joined(lookupId: string): Effect.Effect<ReadonlySet<string>, unknown>;
+  addJoined(lookupId: string, workspaceId: string): Effect.Effect<void, unknown>;
+  /** The approver's retained copy of the request it authenticated. */
+  approvedRequest(
+    lookupId: string
+  ): Effect.Effect<{ request: Uint8Array; requestTag: string } | null, unknown>;
+  /** First copy wins. */
+  putApprovedRequest(
+    lookupId: string,
+    request: Uint8Array,
+    requestTag: string
+  ): Effect.Effect<void, unknown>;
+  admission(
+    workspaceId: string,
+    signingKey: string
+  ): Effect.Effect<AccountPairingAdmissionRecord | null, unknown>;
+  /** Fails if this workspace and signing key already have an admission. */
+  insertAdmission(record: AccountPairingAdmissionRecord): Effect.Effect<void, unknown>;
+  /** Deletes only that exact admission original. */
+  deleteAdmission(
+    workspaceId: string,
+    signingKey: string,
+    requestId: string
+  ): Effect.Effect<void, unknown>;
+  admissionCount(lookupId: string): Effect.Effect<number, unknown>;
+}
+
+export interface AccountPairingState {
+  /** Public identity for hosts with exact-ID cancellation support. */
+  lookupId?: string;
+  direction: 'requester-shows' | 'approver-shows';
+  pairingString: string | null;
+  expiresAt: number;
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
+  workspaces: {
+    workspaceId: string;
+    name: string;
+    state: 'pending' | 'joined' | 'blocked';
+    approval: 'waiting' | 'approved' | 'omitted';
+    upgradeRequired?: boolean;
+  }[];
+}
+export interface AccountPairingPreview {
+  requestId: string;
+  deviceName: string;
+  approximateLocation: string | null;
+  requestedAt: number;
+  expiresAt: number;
+  workspaces: { workspaceId: string; name: string; deviceId: string; admitted?: true }[];
+  unavailable: { workspaceId: string; name: string }[];
+}
+export interface AccountPairingApproval {
+  workspaces: {
+    workspaceId: string;
+    outcome: 'admitted' | 'awaiting-delivery' | 'not-admitted';
+  }[];
+}
+
+export function makeAccountPairing(input: {
+  store: AccountPairingStore;
+  account: string;
+  deviceName: string;
+  relay: AccountPairingRelay;
+  approverWorkspaces: (
+    filter?: AccountPairingApproverFilter
+  ) => Effect.Effect<readonly AccountPairingApproverWorkspace[], unknown>;
+  requesterWorkspaces: (
+    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
+    filter?: AccountPairingRequesterFilter
+  ) => Effect.Effect<readonly AccountPairingRequesterWorkspace[], unknown>;
+  now?: () => number;
+  random?: (size: number) => Uint8Array;
+  /** Local diagnostics for isolated failures; causes never reach the caller. */
+  diagnostics?: (tag: string, error: unknown) => void;
+  /** Longest wait for the first key delivery attempts before publishing an approval. */
+  firstKeyDeliveryWaitMs?: number;
+}) {
+  const { store, relay } = input;
+  const now = input.now ?? Date.now;
+  const random =
+    input.random ?? ((size: number) => globalThis.crypto.getRandomValues(new Uint8Array(size)));
+  const rememberDesktopE2eeFailure = input.diagnostics ?? (() => {});
+  const firstKeyDeliveryWaitMs = input.firstKeyDeliveryWaitMs ?? FIRST_KEY_DELIVERY_WAIT_MS;
+  /** Store failures surface as `storage` unless they carry a typed code. */
+  const sql = <A>(work: Effect.Effect<A, unknown>): Effect.Effect<A, Error> =>
+    Effect.mapError(work, (error) => {
+      rememberDesktopE2eeFailure('account-pairing-store', error);
+      return error instanceof Error && 'code' in error ? error : fail('storage');
+    });
+  const toRequestRow = (record: AccountPairingRequestRecord): RequestRow => ({
+    lookup_id: record.lookupId,
+    request: record.request,
+    request_tag: record.requestTag,
+    direction: record.direction,
+    expires_at: record.expiresAt,
+  });
+  const toAdmissionRow = (record: AccountPairingAdmissionRecord): AdmissionRow => ({
+    workspace_id: record.workspaceId,
+    signing_key: record.signingKey,
+    genesis: record.genesis,
+    lookup_id: record.lookupId,
+    request_id: record.requestId,
+    record: record.record,
+  });
+  /** Secrets of this device's own open requests, in memory only. */
+  const secrets = new Map<string, Uint8Array>();
+  // A lost IPC response may repeat a completed call. This receipt returns only the
+  // exact result; it never revives a used secret or executes signing again.
+  const completedApprovals = new Map<
+    string,
+    { requestId: string; scope: string; expiresAt: number; result: AccountPairingApproval }
+  >();
+  /** Workspaces whose last install attempt found an unrelated unfinished
+   * per-workspace pairing on this device; recomputed on every poll. */
+  const blocked = new Map<string, Set<string>>();
+  const permanentlyFailed = new Map<string, Set<string>>();
+  /** Per request: whether a verified approval arrived, and the genesis set it covers.
+   * Kept across polls so a later failed claim never forgets an approval already seen. */
+  const coverage = new Map<string, { seen: boolean; approved: Set<string> }>();
+  /** Verified first-row admission signers per request, keyed by
+   * `(requestDigest, firstRow.genesis, firstRow.admissionRecordHash)` -> signer hex.
+   * The first workspace leaves the requester list once it joins, so a later full
+   * approval `[A, B]` after a partial `[A]` still verifies `approverDeviceId`
+   * against the cached signer. In memory, like the request secret it depends on. */
+  const verifiedSigners = new Map<string, Map<string, string>>();
+  /** Each workspace this device listed for pairing, by genesis. A workspace that
+   * joined needs no pairing afterwards and leaves the requester list, while the
+   * request still names it. */
+  const listedByGenesis = new Map<string, { workspaceId: string; name: string }>();
+  const requesterWorkspaces = (
+    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
+    filter?: AccountPairingRequesterFilter
+  ) =>
+    Effect.tap(input.requesterWorkspaces(hints, filter), (workspaces) =>
+      Effect.sync(() => {
+        for (const workspace of workspaces)
+          listedByGenesis.set(hex(workspace.genesis), {
+            workspaceId: workspace.workspaceId,
+            name: workspace.name,
+          });
+      })
+    );
+  /** One pairing operation at a time, so sign-then-journal and accept stay atomic. */
+  const serial = Semaphore.makeUnsafe(1);
+  /** A parsed code is wiped however the work ends, including failure and interruption. */
+  const usingCode = <A, E, R>(code: string, use: (secret: Uint8Array) => Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(parseCode(code), use, (secret) => Effect.sync(() => secret.fill(0)));
+
+  const upgradeRequired = new Map<string, Set<string>>();
+  const markUpgradeRequired = (lookupId: string, genesisHex: string) => {
+    const set = upgradeRequired.get(lookupId) ?? new Set<string>();
+    set.add(genesisHex);
+    upgradeRequired.set(lookupId, set);
+  };
+  const terminal = (lookupId: string) =>
+    Effect.map(sql(store.terminal(lookupId)), (state) => (state ? { state } : undefined));
+  /** First terminal state wins; it is never replaced or revived. */
+  const settle = (lookupId: string, role: 'requester' | 'approver', state: Terminal) =>
+    Effect.flatMap(sql(store.settle(lookupId, role, state, now())), () =>
+      Effect.sync(() => {
+        if (role === 'requester') secrets.get(lookupId)?.fill(0);
+        secrets.delete(lookupId);
+        blocked.delete(lookupId);
+        permanentlyFailed.delete(lookupId);
+        upgradeRequired.delete(lookupId);
+        verifiedSigners.delete(lookupId);
+      })
+    );
+  const withKeys = <A, E, R>(
+    secret: Uint8Array,
+    use: (keys: PairingKeys) => Effect.Effect<A, E, R>
+  ) =>
+    Effect.acquireUseRelease(fromResult(derivePairingKeys(secret), 'invalid-input'), use, (keys) =>
+      Effect.sync(() => disposePairingKeys(keys))
+    );
+  const parseCode = (code: string) => fromResult(parsePairingString(code), 'invalid-input');
+
+  /** Only the workspaces a request names; listing others would open them for nothing. */
+  const requestedGeneses = (request: PairingRequest): AccountPairingRequesterFilter => ({
+    geneses: new Set(request.rows.map((item) => hex(item.genesis))),
+  });
+
+  // ----- New device -----
+
+  const latestRequest = () =>
+    Effect.map(store.latestRequest(), (record) => (record ? toRequestRow(record) : undefined));
+  const joinedSet = (lookupId: string) => store.joined(lookupId);
+  const stateOf = Effect.fnUntraced(function* (
+    row: RequestRow,
+    knownWorkspaces?: readonly AccountPairingRequesterWorkspace[]
+  ) {
+    const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
+    const joined = yield* sql(joinedSet(row.lookup_id));
+    const settled = (yield* terminal(row.lookup_id))?.state;
+    const upgradeGeneses = upgradeRequired.get(row.lookup_id);
+    const workspaces =
+      knownWorkspaces ??
+      (yield* requesterWorkspaces(undefined, requestedGeneses(request)).pipe(
+        Effect.catch(() => Effect.succeed([] as readonly AccountPairingRequesterWorkspace[]))
+      ));
+    const secret = secrets.get(row.lookup_id);
+    const covered = coverage.get(row.lookup_id);
+    const mappedWorkspaces = request.rows.map((item) => {
+      const genesisHex = hex(item.genesis);
+      const workspace =
+        workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
+        listedByGenesis.get(genesisHex);
+      const workspaceId = workspace?.workspaceId ?? genesisHex;
+      const isJoined = joined.has(workspaceId);
+      const isUpgradeRequired = !isJoined && Boolean(upgradeGeneses?.has(genesisHex));
+      return {
+        workspaceId,
+        name: workspace?.name ?? workspaceId,
+        state: isJoined
+          ? ('joined' as const)
+          : blocked.get(row.lookup_id)?.has(workspaceId)
+            ? ('blocked' as const)
+            : ('pending' as const),
+        approval:
+          isJoined || covered?.approved.has(genesisHex)
+            ? ('approved' as const)
+            : covered?.seen
+              ? ('omitted' as const)
+              : ('waiting' as const),
+        ...(isUpgradeRequired ? { upgradeRequired: true } : {}),
+      };
+    });
+    const allResolvedWithUpgrade =
+      !settled &&
+      Boolean(upgradeGeneses && upgradeGeneses.size > 0) &&
+      mappedWorkspaces.every((w) => w.state === 'joined' || w.upgradeRequired);
+    const status: AccountPairingState['status'] =
+      settled === 'approved'
+        ? 'joined'
+        : settled === 'declined'
+          ? 'declined'
+          : settled
+            ? 'expired'
+            : allResolvedWithUpgrade
+              ? 'upgrade-required'
+              : 'waiting';
+    return {
+      lookupId: row.lookup_id,
+      direction: request.direction,
+      pairingString:
+        status === 'waiting' && secret && request.direction === 'requester-shows'
+          ? formatPairingString(Result.getOrThrow(encodePairingSecret(secret)))
+          : null,
+      expiresAt: request.expiresAt,
+      status,
+      workspaces: mappedWorkspaces,
+    } satisfies AccountPairingState;
+  });
+  const submitExact = (
+    row: RequestRow,
+    request: PairingRequest,
+    knownWorkspaces?: readonly AccountPairingRequesterWorkspace[]
+  ) =>
+    Effect.gen(function* () {
+      const workspaces =
+        knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
+      yield* relay
+        .submit({
+          lookupId: row.lookup_id,
+          requestHex: hex(row.request),
+          requestTagHex: row.request_tag,
+          direction: request.direction,
+          deviceName: request.deviceName,
+          expiresAt: request.expiresAt,
+          workspaces: request.rows.flatMap((item) => {
+            const workspace =
+              workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
+              listedByGenesis.get(hex(item.genesis));
+            return workspace
+              ? [{ workspaceId: workspace.workspaceId, genesisHash: hex(item.genesis) }]
+              : [];
+          }),
+        })
+        .pipe(
+          Effect.tapError((error) =>
+            isPairingUsed(error) ? settle(row.lookup_id, 'requester', 'cancelled') : Effect.void
+          )
+        );
+    });
+  /** Ends the latest request locally if it is past its own expiry or its secret is gone. */
+  const expireStale = Effect.fnUntraced(function* () {
+    const row = yield* sql(latestRequest());
+    if (!row || (yield* terminal(row.lookup_id))) return row;
+    if (now() >= row.expires_at || !secrets.has(row.lookup_id)) {
+      const decoded = decodePairingRequest(row.request);
+      if (Result.isSuccess(decoded) && decoded.success.rows.length > 0) {
+        const joined = yield* sql(joinedSet(row.lookup_id));
+        const allJoined = decoded.success.rows.every((item) => {
+          const wsId = listedByGenesis.get(hex(item.genesis))?.workspaceId;
+          return wsId !== undefined && joined.has(wsId);
+        });
+        if (allJoined) {
+          yield* settle(row.lookup_id, 'requester', 'approved');
+          return row;
+        }
+      }
+      yield* settle(row.lookup_id, 'requester', 'expired');
+    }
+    return row;
+  });
+
+  const requestAccountPairing = Effect.fnUntraced(function* (options: {
+    pairingString?: string;
+    expiresAt?: number;
+    /** Automatic requests must never adopt or replace another window's retained request. */
+    preserveExisting?: true;
+    workspaceId?: string;
+    workspace?: { workspaceId: string; name: string; genesisHash: string };
+    primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string };
+  }) {
+    const hints = options.workspace ? [options.workspace] : undefined;
+    const targetWorkspaceId = options.workspaceId ?? options.workspace?.workspaceId;
+    if (
+      options.expiresAt !== undefined &&
+      (!Number.isSafeInteger(options.expiresAt) ||
+        options.expiresAt <= now() ||
+        options.expiresAt > now() + PAIRING_REQUEST_MAX_LIFETIME_MS)
+    )
+      return yield* Effect.fail(fail('pairing-expired'));
+    const current = yield* expireStale();
+    const open = current && !(yield* terminal(current.lookup_id));
+    const sameCode =
+      current && open && options.pairingString !== undefined
+        ? yield* usingCode(options.pairingString, (secret) =>
+            withKeys(secret, (keys) => Effect.succeed(hex(keys.lookupId) === current.lookup_id))
+          )
+        : false;
+    if (current && open && (options.pairingString === undefined || sameCode)) {
+      if (options.expiresAt !== undefined && current.expires_at !== options.expiresAt)
+        return yield* Effect.fail(
+          fail(options.preserveExisting ? 'pairing-elsewhere' : 'pairing-tampered')
+        );
+      // Retry the exact original; a retry never extends the request.
+      const request = yield* fromResult(decodePairingRequest(current.request), 'corrupt');
+      const workspaces = yield* requesterWorkspaces(hints, requestedGeneses(request));
+      yield* submitExact(current, request, workspaces);
+      return yield* stateOf(current, workspaces);
+    }
+    if (current && open && options.preserveExisting)
+      return yield* Effect.fail(fail('pairing-elsewhere'));
+    if (current && open) yield* settle(current.lookup_id, 'requester', 'cancelled');
+    const secret =
+      options.pairingString === undefined ? random(16) : yield* parseCode(options.pairingString);
+    const prepared = yield* Effect.onExit(
+      withKeys(secret, (keys) =>
+        Effect.gen(function* () {
+          const lookupId = hex(keys.lookupId);
+          const used = yield* sql(store.hasRequest(lookupId));
+          if (used || (yield* terminal(lookupId))) return yield* Effect.fail(fail('pairing-used'));
+          const available = yield* requesterWorkspaces(
+            hints,
+            targetWorkspaceId ? { workspaceId: targetWorkspaceId } : undefined
+          );
+          const workspaces = targetWorkspaceId
+            ? available.filter((workspace) => workspace.workspaceId === targetWorkspaceId)
+            : available;
+          if (workspaces.length === 0) return yield* Effect.fail(fail('invalid-input'));
+          // Each workspace stands alone: one that cannot prepare an identity now
+          // (for example a stale list entry) is left out, not the whole request.
+          const preparedIdentities = yield* Effect.forEach(
+            workspaces,
+            (workspace) =>
+              Effect.map(Effect.result(workspace.identity()), (identity) => ({
+                workspace,
+                identity,
+              })),
+            { concurrency: WORKSPACE_CONCURRENCY }
+          );
+          const rows: PairingRequestRow[] = [];
+          for (const { workspace, identity } of preparedIdentities) {
+            if (Result.isSuccess(identity))
+              rows.push({ genesis: workspace.genesis, ...identity.success });
+            else rememberDesktopE2eeFailure('account-pairing-identity', identity.failure);
+          }
+          if (rows.length === 0) return yield* Effect.fail(fail('invalid-input'));
+          const expiresAt = options.expiresAt ?? now() + PAIRING_REQUEST_MAX_LIFETIME_MS;
+          if (expiresAt <= now()) return yield* Effect.fail(fail('pairing-expired'));
+          const request: PairingRequest = {
+            account: input.account,
+            lookupId: keys.lookupId,
+            direction: options.pairingString === undefined ? 'requester-shows' : 'approver-shows',
+            deviceName: input.deviceName,
+            expiresAt,
+            rows,
+          };
+          const bytes = yield* fromResult(encodePairingRequest(request), 'invalid-input');
+          const tag = yield* fromResult(pairingRequestTag(keys, request), 'invalid-input');
+          const row: RequestRow = {
+            lookup_id: lookupId,
+            request: bytes,
+            request_tag: hex(tag),
+            direction: request.direction,
+            expires_at: request.expiresAt,
+          };
+          // The exact original is durable before any network step.
+          yield* sql(
+            store.insertRequest({
+              lookupId: row.lookup_id,
+              request: row.request,
+              requestTag: row.request_tag,
+              direction: row.direction,
+              expiresAt: row.expires_at,
+            })
+          );
+          return { row, request, available: workspaces } as const;
+        })
+      ),
+      (exit) =>
+        Effect.sync(() => {
+          // Only a durably journaled request keeps its secret, and only in memory.
+          if (Exit.isSuccess(exit)) secrets.set(exit.value.row.lookup_id, secret);
+          else secret.fill(0);
+        })
+    );
+    yield* submitExact(prepared.row, prepared.request, prepared.available);
+    return yield* stateOf(prepared.row, prepared.available);
+  });
+
+  const accountPairingRequest = Effect.fnUntraced(function* () {
+    const row = yield* expireStale();
+    if (!row) return null;
+    if (yield* terminal(row.lookup_id)) return yield* stateOf(row);
+    const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
+    const secret = secrets.get(row.lookup_id)!;
+    const claim = yield* relay.claim(row.lookup_id);
+    if (claim?.status === 'declined' && claim.approvals.length === 0) {
+      yield* settle(row.lookup_id, 'requester', 'declined');
+      return yield* stateOf(row);
+    }
+    const workspaces = yield* requesterWorkspaces(undefined, requestedGeneses(request));
+    const digest = yield* fromResult(pairingRequestDigest(request), 'corrupt');
+    yield* withKeys(secret, (keys) =>
+      Effect.gen(function* () {
+        for (const published of claim?.approvals ?? []) {
+          // Anything that fails a check is ignored: the relay may be lying.
+          const approval = decodePairingApproval(raw(published.approvalHex));
+          if (Result.isFailure(approval)) continue;
+          if (
+            Result.isFailure(
+              verifyPairingApprovalTag(keys, approval.success, raw(published.approvalTagHex))
+            ) ||
+            hex(approval.success.requestDigest) !== hex(digest)
+          )
+            continue;
+          // The approval is accepted only while this device's own expiry holds.
+          if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
+          const first = approval.success.rows[0];
+          if (!first) continue;
+          const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
+          const signerKey = `${hex(digest)}:${hex(first.genesis)}:${hex(first.admissionRecordHash)}`;
+          const verified = verifiedSigners.get(row.lookup_id) ?? new Map<string, string>();
+          let signerHex = verified.get(signerKey);
+          const batchWorkspaceIds = new Set<string>();
+          for (const approved of approval.success.rows) {
+            const workspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (
+              workspace &&
+              (!alreadyJoined.has(workspace.workspaceId) ||
+                (signerHex === undefined && hex(approved.genesis) === hex(first.genesis)))
+            )
+              batchWorkspaceIds.add(workspace.workspaceId);
+          }
+          const batchHelper = workspaces.find(
+            (workspace) =>
+              batchWorkspaceIds.has(workspace.workspaceId) && workspace.prepareHistoryBatch
+          )?.prepareHistoryBatch;
+          if (batchWorkspaceIds.size && batchHelper)
+            yield* Effect.result(batchHelper([...batchWorkspaceIds]));
+          if (signerHex === undefined) {
+            const firstWorkspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(first.genesis)
+            );
+            if (!firstWorkspace) continue;
+            const signer = yield* Effect.result(
+              firstWorkspace.admissionSigner(first.admissionRecordHash)
+            );
+            if (Result.isFailure(signer)) {
+              rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
+              if (isUpgradeRequiredFailure(signer.failure))
+                markUpgradeRequired(row.lookup_id, hex(firstWorkspace.genesis));
+              continue;
+            }
+            signerHex = hex(signer.success);
+            verified.set(signerKey, signerHex);
+            verifiedSigners.set(row.lookup_id, verified);
+          }
+          if (signerHex !== hex(approval.success.approverDeviceId)) continue;
+          const covers = coverage.get(row.lookup_id) ?? { seen: false, approved: new Set() };
+          covers.seen = true;
+          for (const approved of approval.success.rows)
+            if (request.rows.some((item) => hex(item.genesis) === hex(approved.genesis)))
+              covers.approved.add(hex(approved.genesis));
+          coverage.set(row.lookup_id, covers);
+          const tasks: {
+            workspace: AccountPairingRequesterWorkspace;
+            install: Effect.Effect<void, unknown>;
+          }[] = [];
+          const seenWorkspaces = new Set<string>();
+          for (const approved of approval.success.rows) {
+            const workspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (
+              !workspace ||
+              seenWorkspaces.has(workspace.workspaceId) ||
+              alreadyJoined.has(workspace.workspaceId) ||
+              permanentlyFailed.get(row.lookup_id)?.has(workspace.workspaceId) ||
+              !request.rows.some((item) => hex(item.genesis) === hex(approved.genesis))
+            )
+              continue;
+            const hints = published.invitations.find(
+              (item) =>
+                item.workspaceId === workspace.workspaceId &&
+                item.genesisHash === hex(approved.genesis)
+            );
+            const requested = request.rows.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (!requested) continue;
+            seenWorkspaces.add(workspace.workspaceId);
+            tasks.push({
+              workspace,
+              install: workspace.acceptHistory(approved.admissionRecordHash, requested, hints),
+            });
+          }
+          // A failure here affects only that workspace; healthy siblings still join.
+          const installed = yield* Effect.forEach(
+            tasks,
+            ({ workspace, install }) =>
+              Effect.map(Effect.result(install), (accepted) => ({ workspace, accepted })),
+            { concurrency: WORKSPACE_CONCURRENCY }
+          );
+          for (const { workspace, accepted } of installed) {
+            if (Result.isFailure(accepted)) {
+              rememberDesktopE2eeFailure('account-pairing-accept', accepted.failure);
+              if (isUpgradeRequiredFailure(accepted.failure)) {
+                markUpgradeRequired(row.lookup_id, hex(workspace.genesis));
+                const set = permanentlyFailed.get(row.lookup_id) ?? new Set<string>();
+                set.add(workspace.workspaceId);
+                permanentlyFailed.set(row.lookup_id, set);
+                continue;
+              }
+              const code =
+                accepted.failure &&
+                typeof accepted.failure === 'object' &&
+                'code' in accepted.failure
+                  ? accepted.failure.code
+                  : undefined;
+              if (code === 'pairing-journal-busy') {
+                const set = blocked.get(row.lookup_id) ?? new Set<string>();
+                set.add(workspace.workspaceId);
+                blocked.set(row.lookup_id, set);
+              } else if (isTerminalInstallFailure(accepted.failure)) {
+                const set = permanentlyFailed.get(row.lookup_id) ?? new Set<string>();
+                set.add(workspace.workspaceId);
+                permanentlyFailed.set(row.lookup_id, set);
+              }
+              continue;
+            }
+            blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
+            permanentlyFailed.get(row.lookup_id)?.delete(workspace.workspaceId);
+            upgradeRequired.get(row.lookup_id)?.delete(hex(workspace.genesis));
+            yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
+          }
+        }
+      })
+    );
+    const joined = yield* sql(joinedSet(row.lookup_id));
+    const requested = request.rows.flatMap((item) => {
+      const genesisHex = hex(item.genesis);
+      const workspace =
+        workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
+        listedByGenesis.get(genesisHex);
+      return workspace ? [workspace.workspaceId] : [];
+    });
+    if (requested.length === request.rows.length && requested.every((id) => joined.has(id)))
+      yield* settle(row.lookup_id, 'requester', 'approved');
+    else if (now() >= row.expires_at) yield* settle(row.lookup_id, 'requester', 'expired');
+    return yield* stateOf(row, workspaces);
+  });
+
+  const cancelLocally = Effect.fnUntraced(function* (options?: { expectedLookupId: string }) {
+    if (options && !/^[0-9a-f]{32}$/.test(options.expectedLookupId))
+      return yield* Effect.fail(fail('invalid-input'));
+    const row = yield* sql(latestRequest());
+    if (
+      !row ||
+      (options && row.lookup_id !== options.expectedLookupId) ||
+      (yield* terminal(row.lookup_id))
+    )
+      return null;
+    const { lookup_id: lookupId } = row;
+    const answered = coverage.get(lookupId)?.seen || (yield* sql(joinedSet(lookupId))).size > 0;
+    yield* settle(lookupId, 'requester', 'cancelled');
+    return row.direction === 'approver-shows' && !answered ? row : null;
+  });
+  /** The local cancel is final. Withdrawing this device's own request at the service, never
+   * another phone's under the same code, is best effort and holds no permit. */
+  const cancelAccountPairing = Effect.fnUntraced(function* (options?: {
+    expectedLookupId: string;
+  }) {
+    const unanswered = yield* serial.withPermit(cancelLocally(options));
+    if (!unanswered) return;
+    yield* Effect.ignore(
+      Effect.gen(function* () {
+        const request = yield* relay.read(unanswered.lookup_id);
+        if (
+          request?.requestHex === hex(unanswered.request) &&
+          request.requestTagHex === unanswered.request_tag
+        )
+          yield* relay.decline(request.requestId);
+      }).pipe(Effect.timeout(CANCEL_NOTICE_MS))
+    );
+  });
+
+  // ----- Approving device -----
+
+  const signedFor = (lookupId: string) => store.admissionCount(lookupId);
+  /** Authenticates a code's request. Later reads must equal the first verified original, so
+   * approval signs what was displayed. An outage falls back to it. */
+  const verifiedRequests = new Map<
+    string,
+    { relayed: NonNullable<E2eeAccountPairingReplies['read']>; expiresAt: number }
+  >();
+  const authenticate = Effect.fnUntraced(function* (
+    keys: PairingKeys,
+    read: 'cached' | 'latest' = 'cached'
+  ) {
+    const lookupId = hex(keys.lookupId);
+    const settled = (yield* terminal(lookupId))?.state;
+    if (settled === 'expired') return yield* Effect.fail(fail('pairing-expired'));
+    if (settled) return yield* Effect.fail(fail('pairing-used'));
+    for (const [id, cached] of verifiedRequests)
+      if (cached.expiresAt <= now()) verifiedRequests.delete(id);
+    const cached = verifiedRequests.get(lookupId)?.relayed;
+    const relayed =
+      cached && read === 'cached'
+        ? cached
+        : yield* relay
+            .read(lookupId)
+            .pipe(Effect.catch((error) => (cached ? Effect.succeed(cached) : Effect.fail(error))));
+    if (
+      relayed &&
+      cached &&
+      (relayed.requestHex !== cached.requestHex || relayed.requestTagHex !== cached.requestTagHex)
+    )
+      return yield* Effect.fail(fail('pairing-tampered'));
+    if (!relayed && read !== 'cached' && (yield* sql(signedFor(lookupId))) === 0) return null;
+    const retained = yield* sql(store.approvedRequest(lookupId));
+    const journaled = retained
+      ? { request: retained.request, request_tag: retained.requestTag }
+      : undefined;
+    if (
+      relayed &&
+      journaled &&
+      (relayed.requestHex !== hex(journaled.request) ||
+        relayed.requestTagHex !== journaled.request_tag)
+    )
+      return yield* Effect.fail(fail('pairing-tampered'));
+    const bytes = journaled
+      ? new Uint8Array(journaled.request)
+      : relayed
+        ? raw(relayed.requestHex)
+        : null;
+    const tag = journaled?.request_tag ?? relayed?.requestTagHex;
+    if (!bytes || !tag) return null;
+    const decoded = decodePairingRequest(bytes);
+    if (Result.isFailure(decoded)) return yield* Effect.fail(fail('pairing-tampered'));
+    const request = decoded.success;
+    if (
+      Result.isFailure(verifyPairingRequestTag(keys, request, raw(tag))) ||
+      hex(request.lookupId) !== lookupId ||
+      request.account !== input.account
+    )
+      return yield* Effect.fail(fail('pairing-tampered'));
+    if (request.rows.some((row) => Result.isFailure(evidenceKeyBundle(row.possessionEvidence))))
+      return yield* Effect.fail(fail('pairing-tampered'));
+    const lifetime = checkPairingRequestLifetime(request, now());
+    if (Result.isFailure(lifetime)) {
+      if (lifetime.failure.code === 'expired') yield* settle(lookupId, 'approver', 'expired');
+      return yield* Effect.fail(fail('pairing-expired'));
+    }
+    if (relayed) {
+      if (verifiedRequests.size >= 32 && !verifiedRequests.has(lookupId))
+        verifiedRequests.delete(verifiedRequests.keys().next().value!);
+      verifiedRequests.set(lookupId, {
+        relayed: structuredClone(relayed),
+        expiresAt: request.expiresAt,
+      });
+    }
+    return { lookupId, request, bytes, tag, relayed };
+  });
+
+  /** `lookupId` is the code's public relay lookup key, for a live request hint. */
+  const accountPairingCode = () =>
+    Effect.sync(() => {
+      const secret = random(16);
+      let keys: PairingKeys | undefined;
+      try {
+        keys = Result.getOrThrow(derivePairingKeys(secret));
+        return {
+          pairingString: formatPairingString(Result.getOrThrow(encodePairingSecret(secret))),
+          expiresAt: now() + PAIRING_REQUEST_MAX_LIFETIME_MS,
+          lookupId: hex(keys.lookupId),
+        };
+      } finally {
+        if (keys) disposePairingKeys(keys);
+        secret.fill(0);
+      }
+    });
+
+  /** Holders whose release failed (for example a restart-required close). Each later
+   * operation retries them first; after three failed attempts a holder is dropped and
+   * reported. Bounded so a persistent failure cannot grow the list or spin. */
+  const failedReleases: { workspace: AccountPairingApproverWorkspace; attempts: number }[] = [];
+  const RELEASE_ATTEMPTS = 3;
+  const RETAINED_RELEASES = 16;
+  const releaseOne = (workspace: AccountPairingApproverWorkspace, attempts: number) =>
+    workspace.release
+      ? workspace.release().pipe(
+          Effect.catch((cause) =>
+            Effect.sync(() => {
+              rememberDesktopE2eeFailure('account-pairing-release', cause);
+              if (attempts + 1 < RELEASE_ATTEMPTS && failedReleases.length < RETAINED_RELEASES)
+                failedReleases.push({ workspace, attempts: attempts + 1 });
+            })
+          )
+        )
+      : Effect.void;
+  const retryFailedReleases = Effect.suspend(() =>
+    Effect.forEach(failedReleases.splice(0), (item) => releaseOne(item.workspace, item.attempts), {
+      discard: true,
+    })
+  );
+  /** Releases every listed approver workspace when the operation ends, however it ends. */
+  const releasing = <A, E, R>(
+    work: (
+      list: (
+        filter?: AccountPairingApproverFilter
+      ) => Effect.Effect<readonly AccountPairingApproverWorkspace[], unknown>
+    ) => Effect.Effect<A, E, R>
+  ) =>
+    Effect.suspend(() => {
+      const listed: AccountPairingApproverWorkspace[] = [];
+      const list = (filter?: AccountPairingApproverFilter) =>
+        Effect.tap(input.approverWorkspaces(filter), (all) =>
+          Effect.sync(() => listed.push(...all))
+        );
+      return Effect.andThen(
+        retryFailedReleases,
+        work(list).pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              Effect.forEach(listed, (workspace) => releaseOne(workspace, 0), { discard: true })
+            )
+          )
+        )
+      );
+    });
+  const inspectAccountPairing = (pairingString: string) =>
+    releasing((list) =>
+      usingCode(pairingString, (secret) =>
+        withKeys(secret, (keys) =>
+          Effect.gen(function* () {
+            const found = yield* authenticate(keys, 'latest');
+            if (!found) return null;
+            const geneses = new Set(found.request.rows.map((item) => hex(item.genesis)));
+            const workspaces = yield* list({ geneses });
+            const preview: AccountPairingPreview = {
+              requestId: found.relayed?.requestId ?? found.lookupId,
+              deviceName: found.request.deviceName,
+              approximateLocation: found.relayed?.approximateLocation ?? null,
+              requestedAt:
+                found.relayed?.requestedAt ??
+                found.request.expiresAt - PAIRING_REQUEST_MAX_LIFETIME_MS,
+              expiresAt: found.request.expiresAt,
+              workspaces: [],
+              unavailable: [],
+            };
+            for (const item of found.request.rows) {
+              const workspace = workspaces.find(
+                (candidate) => hex(candidate.genesis) === hex(item.genesis)
+              );
+              if (workspace) {
+                // Display only: approval reads it again and decides on its own.
+                const original = workspace.original
+                  ? yield* Effect.orElseSucceed(workspace.original(item), () => null)
+                  : null;
+                preview.workspaces.push({
+                  workspaceId: workspace.workspaceId,
+                  name: workspace.name,
+                  deviceId: hex(rowDeviceId(item)),
+                  ...(original ? { admitted: true as const } : {}),
+                });
+              } else {
+                const hint = found.relayed?.workspaces.find(
+                  (hinted) => hinted.genesisHash === hex(item.genesis)
+                );
+                const workspaceId = hint?.workspaceId ?? hex(item.genesis);
+                preview.unavailable.push({ workspaceId, name: workspaceId });
+              }
+            }
+            return preview;
+          })
+        )
+      )
+    );
+
+  /** Admissions are keyed by workspace and the new device's signing key, not by
+   * request: a later request for the same retained identity, for example after the
+   * first expired before delivery, reuses the exact original and never re-signs. */
+  const admission = (workspaceId: string, signingKey: Uint8Array) =>
+    Effect.map(store.admission(workspaceId, hex(signingKey)), (record) =>
+      record ? toAdmissionRow(record) : undefined
+    );
+
+  const approveAccountPairing = (options: {
+    pairingString: string;
+    requestId: string;
+    workspaceIds: readonly string[];
+  }) =>
+    releasing((list) =>
+      usingCode(options.pairingString, (secret) =>
+        withKeys(secret, (keys) =>
+          Effect.gen(function* () {
+            const cached = completedApprovals.get(hex(keys.lookupId));
+            const scope = JSON.stringify([...options.workspaceIds].sort());
+            if (cached) {
+              if (cached.expiresAt <= now()) return yield* Effect.fail(fail('pairing-expired'));
+              if (cached.requestId !== options.requestId || cached.scope !== scope)
+                return yield* Effect.fail(fail('pairing-used'));
+              return structuredClone(cached.result);
+            }
+            const signed = yield* sql(signedFor(hex(keys.lookupId)));
+            const found = yield* authenticate(keys, signed === 0 ? 'latest' : 'cached');
+            if (!found) return yield* Effect.fail(fail('pairing-expired'));
+            if (found.relayed && found.relayed.requestId !== options.requestId)
+              return yield* Effect.fail(fail('invalid-input'));
+            const { lookupId, request } = found;
+            const geneses = new Set(request.rows.map((item) => hex(item.genesis)));
+            const workspaceIds = new Set(options.workspaceIds);
+            const all = yield* list({ geneses, workspaceIds });
+            const selected = options.workspaceIds.map((id) => {
+              const workspace = all.find((item) => item.workspaceId === id);
+              const row =
+                workspace &&
+                request.rows.find((item) => hex(item.genesis) === hex(workspace.genesis));
+              return workspace && row ? { workspace, row } : null;
+            });
+            if (selected.length === 0 || selected.some((item) => !item))
+              return yield* Effect.fail(fail('invalid-input'));
+            yield* sql(store.putApprovedRequest(lookupId, found.bytes, found.tag));
+            const outcomes = new Map<
+              string,
+              AccountPairingApproval['workspaces'][number]['outcome']
+            >();
+            // Sign each workspace and identity once; the original is durable before any
+            // network step. Refresh network calls run concurrently across selected
+            // workspaces, then tag/expiry rechecks, signing and SQLite journaling stay
+            // sequential under the caller's permit.
+            const toSign: { workspace: AccountPairingApproverWorkspace; row: PairingRequestRow }[] =
+              [];
+            for (const item of selected) {
+              const { workspace, row } = item!;
+              const existing = yield* sql(admission(workspace.workspaceId, rowAdmissionKey(row)));
+              if (existing) {
+                if (existing.genesis !== hex(workspace.genesis))
+                  return yield* Effect.fail(fail('corrupt'));
+                continue;
+              }
+              toSign.push({ workspace, row });
+            }
+            const batch = toSign[0]?.workspace.batch;
+            const needsRefresh = toSign.filter(({ workspace }) => {
+              const hinted = found.relayed?.workspaces.find(
+                (item) =>
+                  item.workspaceId === workspace.workspaceId &&
+                  item.genesisHash === hex(workspace.genesis)
+              )?.checkpoint;
+              return (
+                !hinted ||
+                !workspace.checkpoint ||
+                hinted.headHash !== workspace.checkpoint.headHash ||
+                hinted.length !== workspace.checkpoint.length
+              );
+            });
+            const refreshed =
+              batch &&
+              needsRefresh.every((item) => item.workspace.batch === batch) &&
+              needsRefresh.length
+                ? yield* Effect.result(batch.refresh(needsRefresh.map((item) => item.workspace)))
+                : null;
+            const refreshedByWorkspace = yield* Effect.forEach(
+              toSign,
+              ({ workspace, row }) =>
+                Effect.map(
+                  !needsRefresh.some((item) => item.workspace === workspace)
+                    ? Effect.succeed(Result.succeed(undefined))
+                    : refreshed &&
+                        Result.isSuccess(refreshed) &&
+                        refreshed.success.has(workspace.workspaceId)
+                      ? Effect.succeed(refreshed.success.get(workspace.workspaceId)!)
+                      : workspace.refresh
+                        ? Effect.result(workspace.refresh())
+                        : Effect.succeed(Result.succeed(undefined)),
+                  (refreshed) => ({ workspace, row, refreshed })
+                ),
+              { concurrency: WORKSPACE_CONCURRENCY }
+            );
+            for (const { workspace, row, refreshed } of refreshedByWorkspace) {
+              // A failed refresh or signature affects only this workspace.
+              if (Result.isFailure(refreshed)) {
+                if (refusesApproval(refreshed.failure))
+                  return yield* Effect.fail(refreshed.failure);
+                rememberDesktopE2eeFailure('account-pairing-refresh', refreshed.failure);
+                outcomes.set(workspace.workspaceId, 'not-admitted');
+                continue;
+              }
+              // Checked again after the network step, immediately before signing.
+              if (Result.isFailure(verifyPairingRequestTag(keys, request, raw(found.tag))))
+                return yield* Effect.fail(fail('pairing-tampered'));
+              const lifetime = checkPairingRequestLifetime(request, now());
+              if (Result.isFailure(lifetime)) {
+                if (lifetime.failure.code === 'expired') {
+                  yield* settle(lookupId, 'approver', 'expired');
+                  return yield* Effect.fail(fail('pairing-expired'));
+                }
+                return yield* Effect.fail(fail('pairing-tampered'));
+              }
+              const original = workspace.original
+                ? yield* Effect.result(workspace.original(row))
+                : Result.succeed(null);
+              if (Result.isFailure(original)) {
+                if (refusesApproval(original.failure)) return yield* Effect.fail(original.failure);
+                rememberDesktopE2eeFailure('account-pairing-original', original.failure);
+                outcomes.set(workspace.workspaceId, 'not-admitted');
+                continue;
+              }
+              if (original.success) {
+                yield* sql(
+                  store.insertAdmission({
+                    workspaceId: workspace.workspaceId,
+                    signingKey: hex(rowAdmissionKey(row)),
+                    genesis: hex(workspace.genesis),
+                    lookupId,
+                    requestId: `${ORIGINAL_REQUEST_PREFIX}${hex(admissionRecordHash(original.success)).slice(0, 32)}`,
+                    record: original.success,
+                  })
+                );
+                continue;
+              }
+              const signed = yield* Effect.result(workspace.sign(row));
+              if (Result.isFailure(signed)) {
+                if (refusesApproval(signed.failure)) return yield* Effect.fail(signed.failure);
+                rememberDesktopE2eeFailure('account-pairing-sign', signed.failure);
+                outcomes.set(workspace.workspaceId, 'not-admitted');
+                continue;
+              }
+              yield* sql(
+                store.insertAdmission({
+                  workspaceId: workspace.workspaceId,
+                  signingKey: hex(rowAdmissionKey(row)),
+                  genesis: hex(workspace.genesis),
+                  lookupId,
+                  requestId: signed.success.requestId,
+                  record: signed.success.record,
+                })
+              );
+            }
+            const toAppend: {
+              workspace: AccountPairingApproverWorkspace;
+              row: PairingRequestRow;
+              journaled: AdmissionRow;
+            }[] = [];
+            for (const item of selected) {
+              const { workspace, row } = item!;
+              const journaled = yield* sql(admission(workspace.workspaceId, rowAdmissionKey(row)));
+              // Not signed in this pass; its outcome is already recorded.
+              if (!journaled) continue;
+              toAppend.push({ workspace, row, journaled });
+            }
+            const isOriginal = (journaled: AdmissionRow) =>
+              journaled.request_id.startsWith(ORIGINAL_REQUEST_PREFIX);
+            const fresh = toAppend.filter(({ journaled }) => !isOriginal(journaled));
+            const appendBatch = fresh[0]?.workspace.batch;
+            const batchAppended =
+              appendBatch &&
+              fresh.length > 0 &&
+              fresh.every((item) => item.workspace.batch === appendBatch)
+                ? yield* Effect.result(
+                    appendBatch.append(
+                      fresh.map(({ workspace, row, journaled }) => ({
+                        workspace,
+                        requestId: journaled.request_id,
+                        record: new Uint8Array(journaled.record),
+                        credentialHash: row.credentialHash,
+                        evidence: row.possessionEvidence,
+                      }))
+                    )
+                  )
+                : null;
+            const appendedByWorkspace = yield* Effect.forEach(
+              toAppend,
+              ({ workspace, row, journaled }) =>
+                Effect.map(
+                  batchAppended &&
+                    Result.isSuccess(batchAppended) &&
+                    batchAppended.success.has(workspace.workspaceId)
+                    ? Effect.succeed(batchAppended.success.get(workspace.workspaceId)!)
+                    : isOriginal(journaled) && workspace.settleAppend
+                      ? Effect.result(workspace.settleAppend(new Uint8Array(journaled.record)))
+                      : Effect.result(
+                          workspace.append(
+                            journaled.request_id,
+                            new Uint8Array(journaled.record),
+                            row.credentialHash,
+                            row.possessionEvidence
+                          )
+                        ),
+                  (appended) => ({ workspace, row, journaled, appended })
+                ),
+              { concurrency: WORKSPACE_CONCURRENCY }
+            );
+            const committed: {
+              workspace: AccountPairingApproverWorkspace;
+              row: PairingRequestRow;
+              journaled: AdmissionRow;
+            }[] = [];
+            for (const { workspace, row, journaled, appended } of appendedByWorkspace) {
+              if (Result.isFailure(appended)) {
+                // The host reports `admission-lost` only when the verified ledger holds
+                // a different record in this original's slot: it can never commit, so
+                // retire it and let a later approval sign once more after rechecks.
+                const code =
+                  appended.failure &&
+                  typeof appended.failure === 'object' &&
+                  'code' in appended.failure
+                    ? appended.failure.code
+                    : undefined;
+                if (code === 'admission-lost')
+                  yield* sql(
+                    store.deleteAdmission(
+                      workspace.workspaceId,
+                      journaled.signing_key,
+                      journaled.request_id
+                    )
+                  );
+                outcomes.set(workspace.workspaceId, 'not-admitted');
+                continue;
+              }
+              committed.push({ workspace, row, journaled });
+            }
+            // The admission is now in the verified ledger: the new device needs the
+            // current epoch key from an existing device. Only this admitted device is
+            // named; the port schedules it at once, so its first attempt runs alongside
+            // the accesses below.
+            const inlineRelay =
+              found.relayed?.workspaces.some((item) => 'checkpoint' in item) === true;
+            const preparedDeliveries = new Map<string, { id: string; frameHex: string }>();
+            const firstPasses: Effect.Effect<void, never>[] = [];
+            for (const { workspace, row, journaled } of committed) {
+              if (inlineRelay && workspace.prepareDelivery) {
+                const prepared = yield* Effect.result(
+                  workspace.prepareDelivery(new Uint8Array(rowDeviceId(row)), journaled.request_id)
+                );
+                if (Result.isSuccess(prepared) && prepared.success) {
+                  preparedDeliveries.set(workspace.workspaceId, prepared.success);
+                  continue;
+                }
+                if (Result.isFailure(prepared))
+                  rememberDesktopE2eeFailure('account-pairing-prepare-delivery', prepared.failure);
+              }
+              if (!workspace.deliverKeys) continue;
+              const scheduled = yield* Effect.result(
+                workspace.deliverKeys(new Uint8Array(rowDeviceId(row)), journaled.request_id)
+              );
+              if (Result.isFailure(scheduled))
+                rememberDesktopE2eeFailure('account-pairing-key-delivery', scheduled.failure);
+              else if (Effect.isEffect(scheduled.success)) firstPasses.push(scheduled.success);
+            }
+            // Every committed admission is delivered through the new device's verified
+            // history (formats-v1 §17.2): no snapshot invitation is signed or relayed.
+            const deliverable = committed;
+            if (deliverable.length > 0) {
+              deliverable.sort((a, b) =>
+                a.journaled.genesis < b.journaled.genesis
+                  ? -1
+                  : a.journaled.genesis > b.journaled.genesis
+                    ? 1
+                    : 0
+              );
+              const approval = pairingApprovalOf(
+                yield* fromResult(pairingRequestDigest(request), 'corrupt'),
+                deliverable.map((item) => ({
+                  genesis: item.workspace.genesis,
+                  approver: approverOf(
+                    new Uint8Array(item.journaled.record),
+                    item.workspace.deviceId
+                  ),
+                  record: new Uint8Array(item.journaled.record),
+                }))
+              );
+              const bytes = yield* fromResult(encodePairingApproval(approval), 'invalid-input');
+              const tag = yield* fromResult(pairingApprovalTag(keys, approval), 'invalid-input');
+              // Never publish an approval this device could not itself verify.
+              if (Result.isFailure(verifyPairingApprovalTag(keys, approval, tag)))
+                return yield* Effect.fail(fail('corrupt'));
+              // Accesses run concurrently while the first key delivery attempts finish, so
+              // the new device, woken by this publish, finds its key on first activation.
+              // The wait is bounded and only observes: a slow, failed or hung attempt never
+              // blocks, fails or withholds the publish, and is never interrupted by it.
+              const firstDeliveries = Effect.forEach(firstPasses, (pass) => Effect.exit(pass), {
+                concurrency: 'unbounded',
+                discard: true,
+              }).pipe(Effect.timeoutOption(firstKeyDeliveryWaitMs));
+              const [accesses] = yield* Effect.all(
+                [
+                  Effect.forEach(deliverable, (item) => item.workspace.access(), {
+                    concurrency: WORKSPACE_CONCURRENCY,
+                  }),
+                  firstDeliveries,
+                ],
+                { concurrency: 'unbounded' }
+              );
+              const invitations: E2eeAccountPairingRequests['publish']['invitations'] =
+                deliverable.map((item, index) => ({
+                  ...accesses[index]!,
+                  genesisHash: item.journaled.genesis,
+                  ...(inlineRelay ? { admissionRecordHex: hex(item.journaled.record) } : {}),
+                  ...(preparedDeliveries.has(item.workspace.workspaceId)
+                    ? { delivery: preparedDeliveries.get(item.workspace.workspaceId)! }
+                    : {}),
+                }));
+              const published = yield* Effect.result(
+                relay.publish({
+                  lookupId,
+                  approvalHex: hex(bytes),
+                  approvalTagHex: hex(tag),
+                  invitations,
+                })
+              );
+              {
+                const reply = (Result.isSuccess(published) ? published.success : null) as {
+                  deliveredWorkspaces?: unknown;
+                } | null;
+                const delivered = new Set(
+                  Array.isArray(reply?.deliveredWorkspaces)
+                    ? reply.deliveredWorkspaces.filter((id): id is string => typeof id === 'string')
+                    : []
+                );
+                for (const item of committed) {
+                  if (!preparedDeliveries.has(item.workspace.workspaceId)) continue;
+                  if (delivered.has(item.workspace.workspaceId)) {
+                    if (item.workspace.delivered)
+                      yield* Effect.result(
+                        item.workspace.delivered(rowDeviceId(item.row), item.journaled.request_id)
+                      );
+                  } else if (item.workspace.deliverKeys)
+                    yield* Effect.result(
+                      item.workspace.deliverKeys(rowDeviceId(item.row), item.journaled.request_id)
+                    );
+                }
+              }
+              for (const item of deliverable)
+                outcomes.set(
+                  item.workspace.workspaceId,
+                  Result.isSuccess(published) ? 'admitted' : 'awaiting-delivery'
+                );
+            }
+            const result = selected.map((item) => ({
+              workspaceId: item!.workspace.workspaceId,
+              outcome: outcomes.get(item!.workspace.workspaceId) ?? ('not-admitted' as const),
+            }));
+            if (result.every((item) => item.outcome === 'admitted')) {
+              yield* settle(lookupId, 'approver', 'approved');
+              if (completedApprovals.size >= 32)
+                completedApprovals.delete(completedApprovals.keys().next().value!);
+              completedApprovals.set(lookupId, {
+                requestId: options.requestId,
+                scope,
+                expiresAt: request.expiresAt,
+                result: structuredClone({ workspaces: result }),
+              });
+            }
+            return { workspaces: result } satisfies AccountPairingApproval;
+          })
+        )
+      )
+    );
+
+  const declineAccountPairing = (options: { pairingString: string; requestId: string }) =>
+    usingCode(options.pairingString, (secret) =>
+      withKeys(secret, (keys) =>
+        Effect.gen(function* () {
+          if ((yield* terminal(hex(keys.lookupId)))?.state === 'declined') {
+            yield* relay.decline(options.requestId);
+            return undefined;
+          }
+          const found = yield* authenticate(keys);
+          if (!found) return yield* Effect.fail(fail('pairing-expired'));
+          const signed = yield* sql(signedFor(found.lookupId));
+          // A device that already signed for this request cannot take that back.
+          if (signed > 0) return yield* Effect.fail(fail('pairing-used'));
+          yield* settle(found.lookupId, 'approver', 'declined');
+          yield* relay.decline(options.requestId);
+          return undefined;
+        })
+      )
+    );
+
+  const one =
+    <A extends unknown[], B, E, R>(work: (...args: A) => Effect.Effect<B, E, R>) =>
+    (...args: A) =>
+      serial.withPermit(work(...args));
+  return {
+    requestAccountPairing: one(requestAccountPairing),
+    accountPairingRequest: one(accountPairingRequest),
+    cancelAccountPairing,
+    accountPairingCode,
+    inspectAccountPairing: one(inspectAccountPairing),
+    approveAccountPairing: one(approveAccountPairing),
+    declineAccountPairing: one(declineAccountPairing),
+  };
+}

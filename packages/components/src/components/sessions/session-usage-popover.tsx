@@ -1,22 +1,28 @@
-import { memo, useCallback, useState } from 'react';
+import { cn } from '@lody/views/lib/cn';
+import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
+import * as stylex from '@stylexjs/stylex';
+import { ArrowLeftRight } from 'lucide-react';
+import { space } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeSpace,
+  themeShadow,
+} from '../../style/theme-scale.stylex';
 import { useTranslation } from 'react-i18next';
 import { formatDistance, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { getServerNow, type AgentConfigId, type SessionContextWindowUsage } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
 
 import { Button } from '@lody/ui/button';
-import {
-  CodexResetForecastDialogHost,
-  CodexResetForecastUsageRow,
-} from '@/components/codex-reset/codex-reset-forecast-entry';
 import { Popover } from '@lody/ui/popover';
 import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
-import { cn } from '@/lib/utils';
 import {
   FIVE_HOUR_WINDOW_SECONDS,
   SEVEN_DAY_WINDOW_SECONDS,
@@ -29,7 +35,7 @@ import {
 } from '@/lib/session-usage';
 
 export type SessionUsagePopoverProps = {
-  onRefreshQuota?: () => void;
+  onRefreshQuota?: () => Promise<boolean>;
   contextWindowUsage?: SessionContextWindowUsage | null;
   rateLimits?: MachineRateLimits | null;
   agentType: string;
@@ -38,14 +44,8 @@ export type SessionUsagePopoverProps = {
   modelLabel?: string | null;
   isContextCompacting?: boolean;
   showRateLimitWithoutContext?: boolean;
-  /**
-   * Eligibility for the third-party Codex reset forecast, decided by the caller
-   * from `canShowCodexResetForecast` with the provider's full config. False
-   * keeps the row unmounted, so a non-Codex composer makes no request and pays
-   * for no clock tick.
-   */
-  showCodexResetForecast?: boolean;
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 };
 
 export const SessionUsagePopover = memo(function SessionUsagePopover({
@@ -58,12 +58,26 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   modelLabel,
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
-  showCodexResetForecast = false,
   className,
+  xstyle,
 }: SessionUsagePopoverProps) {
   const { t, i18n } = useTranslation();
-  const [isForecastOpen, setIsForecastOpen] = useState(false);
-  const locale: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const [pendingRefresh, setPendingRefresh] = useState<{
+    promise: Promise<boolean>;
+    trigger: NonNullable<SessionUsagePopoverProps['onRefreshQuota']>;
+  } | null>(null);
+  useEffect(() => {
+    if (!pendingRefresh) return undefined;
+    let active = true;
+    const clear = () => {
+      if (active) setPendingRefresh((current) => (current === pendingRefresh ? null : current));
+    };
+    void pendingRefresh.promise.then(clear, clear);
+    return () => {
+      active = false;
+    };
+  }, [pendingRefresh]);
+  const showRefreshFeedback = Boolean(onRefreshQuota) && pendingRefresh?.trigger === onRefreshQuota;
   const intlLocale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const context = getContextWindowUsageData(contextWindowUsage);
   const rateLimit = resolveAgentRateLimitForModel({
@@ -92,19 +106,6 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     modelId?.trim() ||
     t('sessions.usage.modelFallback', 'Model usage');
 
-  const formatReset = useCallback(
-    (resetAtEpochSeconds: number | null | undefined): string | null => {
-      if (!resetAtEpochSeconds) return null;
-      const epochMs = resetAtEpochSeconds * 1_000;
-      const distance = formatDistance(new Date(epochMs), new Date(getServerNow()), {
-        addSuffix: true,
-        locale,
-      });
-      return t('machines.rateLimits.resetsAt', 'Resets {{time}}', { time: distance });
-    },
-    [locale, t]
-  );
-
   const formatWindowLabel = useCallback(
     (windowDurationSeconds: number | null): string => {
       if (windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS) {
@@ -131,142 +132,147 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       });
 
   return (
-    <>
-      <Popover.Root
-        onOpenChange={(open) => {
-          if (open) onRefreshQuota?.();
-        }}
-      >
-        <Popover.Trigger
-          render={
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              className={cn('select-none focus-visible:ring-1 focus-visible:ring-ring', className)}
-              aria-label={triggerLabel}
-              title={triggerLabel}
-            >
-              {isContextCompacting ? (
-                <>
-                  <Spinner className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="text-[11px]">
-                    {t('sessions.usage.compacting', 'Compacting')}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <UsageRing value={triggerValue ?? 0} />
-                  <span className="font-mono text-[11px] tabular-nums">{roundedTriggerValue}%</span>
-                </>
-              )}
-            </Button>
-          }
-        />
-        <Popover.Content
-          side="top"
-          align="start"
-          sideOffset={8}
-          aria-label={t('sessions.usage.title', 'Usage')}
-          className="w-[min(17rem,calc(100vw-1rem))] rounded-xl p-3 shadow-lg"
-        >
-          {isContextCompacting ? (
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {t('sessions.usage.context', 'Context')}
-              </div>
-              <div className="flex items-center gap-2 text-xs text-foreground">
-                <Spinner className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span>{t('sessions.usage.compactingContext', 'Compacting context')}</span>
-              </div>
-            </div>
-          ) : context ? (
-            <UsageMeter
-              label={t('sessions.usage.context', 'Context')}
-              value={context.usedPercentage}
-              detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
-                context.contextWindow,
-                intlLocale
-              )}`}
-            />
-          ) : null}
-
-          {(context || isContextCompacting) && hasRateLimitDetails ? (
-            <Separator className="my-2.5" />
-          ) : null}
-
-          {hasRateLimitDetails ? (
-            <div className="space-y-2.5">
-              <div className="truncate text-[11px] font-medium text-muted-foreground">
-                {resolvedModelLabel}
-              </div>
-              {hasRateLimit ? (
-                rateLimitWindows.map((window, index) => (
-                  <UsageMeter
-                    key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
-                    label={formatAgentRateLimitWindowLabel(
-                      window,
-                      formatWindowLabel(window.windowDurationSeconds),
-                      t
-                    )}
-                    value={window.usedPercent}
-                    detail={formatReset(window.resetsAtEpochSeconds)}
-                  />
-                ))
-              ) : (
-                <div className="text-xs text-muted-foreground">
-                  {t(
-                    'sessions.usage.unavailable',
-                    'The provider did not report usage for this plan'
-                  )}
-                </div>
-              )}
-              {wallet ? (
-                <div className="space-y-1 border-t border-border/60 pt-2 text-[11px]">
-                  <div className="flex justify-between gap-3">
-                    <span className="text-muted-foreground">
-                      {t('sessions.usage.extraBalance', 'Extra usage balance')}
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      {formatMoney(wallet.balanceCents, wallet.currency, i18n.language)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-3">
-                    <span className="text-muted-foreground">
-                      {t('sessions.usage.monthlySpend', 'Monthly spend')}
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      {formatMoney(wallet.monthlyUsedCents, wallet.currency, i18n.language)}
-                      {wallet.monthlyChargeLimitEnabled
-                        ? ` / ${formatMoney(
-                            wallet.monthlyChargeLimitCents,
-                            wallet.currency,
-                            i18n.language
-                          )}`
-                        : ''}
-                    </span>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {/* Codex only, and only while a forecast is in force: why the limits
-            above may reset sooner than their own countdown suggests. */}
-          <CodexResetForecastUsageRow
-            enabled={showCodexResetForecast}
-            onOpen={() => setIsForecastOpen(true)}
-          />
-        </Popover.Content>
-      </Popover.Root>
-      {/* Hosted outside the popover on purpose: opening the dialog dismisses the
-          popover, which would unmount a dialog rendered inside its content. */}
-      <CodexResetForecastDialogHost
-        enabled={showCodexResetForecast}
-        open={isForecastOpen}
-        onOpenChange={setIsForecastOpen}
+    <Popover.Root
+      onOpenChange={(open) => {
+        if (open && onRefreshQuota) {
+          setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
+        }
+      }}
+    >
+      <Popover.Trigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="small"
+            xstyle={[styles.trigger, xstyle]}
+            className={className}
+            aria-label={triggerLabel}
+            title={triggerLabel}
+          >
+            {isContextCompacting ? (
+              <>
+                <Spinner diameter="calc(var(--spacing) * 3.5)" aria-hidden="true" />
+                <span {...stylex.props(styles.tiny)}>
+                  {t('sessions.usage.compacting', 'Compacting')}
+                </span>
+              </>
+            ) : (
+              <>
+                <UsageRing value={triggerValue ?? 0} />
+                <span {...stylex.props(styles.mono, styles.tiny)}>{roundedTriggerValue}%</span>
+              </>
+            )}
+          </Button>
+        }
       />
-    </>
+      <Popover.Content
+        side="top"
+        align="start"
+        sideOffset={8}
+        aria-label={t('sessions.usage.title', 'Usage')}
+        xstyle={styles.content}
+      >
+        {isContextCompacting ? (
+          <div>
+            <div {...stylex.props(styles.sectionLabel, styles.stack2)}>
+              {t('sessions.usage.context', 'Context')}
+            </div>
+            <div {...stylex.props(styles.compacting)}>
+              <Spinner
+                diameter="calc(var(--spacing) * 3.5)"
+                {...stylex.props(styles.spinnerMuted)}
+              />
+              <span>{t('sessions.usage.compactingContext', 'Compacting context')}</span>
+            </div>
+          </div>
+        ) : context ? (
+          <UsageMeter
+            label={t('sessions.usage.context', 'Context')}
+            value={context.usedPercentage}
+            detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
+              context.contextWindow,
+              intlLocale
+            )}`}
+          />
+        ) : null}
+
+        {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
+          <Separator {...stylex.props(styles.separator)} />
+        ) : null}
+
+        {hasRateLimitDetails ? (
+          <div>
+            <div {...stylex.props(styles.sectionLabel, styles.truncate, styles.stack25)}>
+              {resolvedModelLabel}
+            </div>
+            {hasRateLimit ? (
+              rateLimitWindows.map((window, index) => (
+                <UsageMeter
+                  key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
+                  className={stylex.props(styles.stack25).className}
+                  label={formatAgentRateLimitWindowLabel(
+                    window,
+                    formatWindowLabel(window.windowDurationSeconds),
+                    t
+                  )}
+                  value={window.usedPercent}
+                  detail={
+                    window.resetsAtEpochSeconds ? (
+                      <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
+                    ) : null
+                  }
+                />
+              ))
+            ) : (
+              <div {...stylex.props(styles.unavailable, styles.stack25)}>
+                {t('sessions.usage.unavailable', 'The provider did not report usage for this plan')}
+              </div>
+            )}
+            {wallet ? (
+              <div {...stylex.props(styles.wallet, styles.stack25)}>
+                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                  <span {...stylex.props(styles.muted)}>
+                    {t('sessions.usage.extraBalance', 'Extra usage balance')}
+                  </span>
+                  <span {...stylex.props(styles.mono)}>
+                    {formatMoney(wallet.balanceCents, wallet.currency, intlLocale)}
+                  </span>
+                </div>
+                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                  <span {...stylex.props(styles.muted)}>
+                    {t('sessions.usage.monthlySpend', 'Monthly spend')}
+                  </span>
+                  <span {...stylex.props(styles.mono)}>
+                    {formatMoney(wallet.monthlyUsedCents, wallet.currency, intlLocale)}
+                    {wallet.monthlyChargeLimitEnabled
+                      ? ` / ${formatMoney(
+                          wallet.monthlyChargeLimitCents,
+                          wallet.currency,
+                          intlLocale
+                        )}`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {showRefreshFeedback ? (
+          <div
+            role="status"
+            {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
+          >
+            <Spinner
+              diameter="calc(var(--spacing) * 3)"
+              {...stylex.props(styles.spinnerMuted)}
+              aria-hidden="true"
+            />
+            <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
+          </div>
+        ) : null}
+      </Popover.Content>
+    </Popover.Root>
   );
 });
 
@@ -287,7 +293,13 @@ function UsageRing({ value }: { value: number }) {
   const circumference = 2 * Math.PI * radius;
 
   return (
-    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" className="shrink-0">
+    <svg
+      aria-hidden="true"
+      width="14"
+      height="14"
+      viewBox="0 0 14 14"
+      {...stylex.props(styles.shrink)}
+    >
       <circle
         cx="7"
         cy="7"
@@ -295,7 +307,7 @@ function UsageRing({ value }: { value: number }) {
         fill="none"
         stroke="currentColor"
         strokeWidth="2"
-        className="opacity-20"
+        {...stylex.props(styles.ringTrack)}
       />
       <circle
         cx="7"
@@ -317,10 +329,12 @@ function UsageMeter({
   label,
   value,
   detail,
+  className,
 }: {
+  className?: string;
   label: string;
   value: number;
-  detail?: string | null;
+  detail?: ReactNode;
 }) {
   const { t } = useTranslation();
   const roundedValue = Math.round(value);
@@ -329,22 +343,158 @@ function UsageMeter({
   });
 
   return (
-    <div className="min-w-0">
-      <div className="flex items-baseline justify-between gap-3 text-[11px] leading-4">
-        <span className="font-medium text-foreground/85">{label}</span>
-        <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{valueLabel}</span>
+    <div className={cn(stylex.props(styles.meter).className, className)}>
+      <div {...stylex.props(styles.meterRow)}>
+        <span {...stylex.props(styles.meterLabel)}>{label}</span>
+        <span {...stylex.props(styles.shrink, styles.mono, styles.muted)}>{valueLabel}</span>
       </div>
       <Progress
         value={value}
         tone="neutral"
         aria-label={`${label}: ${valueLabel}`}
-        className="mt-1"
+        {...stylex.props(styles.progress)}
       />
-      {detail ? (
-        <div className="mt-1 truncate text-[10px] leading-3.5 text-muted-foreground/75">
-          {detail}
-        </div>
-      ) : null}
+      {detail ? <div {...stylex.props(styles.detail)}>{detail}</div> : null}
+    </div>
+  );
+}
+
+const styles = stylex.create({
+  spinnerMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
+  trigger: { userSelect: 'none' },
+  content: {
+    width: 'min(17rem, calc(100vw - 1rem))',
+    borderRadius: 'var(--radius-xl)',
+    padding: 'calc(var(--spacing) * 3)',
+    boxShadow: themeShadow.lg,
+  },
+  tiny: { fontSize: '11px' },
+  mono: {
+    fontFamily: 'var(--font-mono)',
+    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  muted: { color: themeColors.mutedForeground },
+  truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  stack1: {
+    marginBlockStart: { default: null, ':not(:last-child)': 0 },
+    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[1] },
+  },
+  stack2: {
+    marginBlockStart: { default: null, ':not(:last-child)': 0 },
+    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2] },
+  },
+  stack25: {
+    marginBlockStart: { default: null, ':not(:last-child)': 0 },
+    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2.5] },
+  },
+  sectionLabel: {
+    fontSize: '11px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.mutedForeground,
+  },
+  refreshInline: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+    minWidth: 0,
+  },
+  refreshStatus: {
+    marginTop: themeSpace[2],
+  },
+  compacting: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.foreground,
+  },
+  separator: { marginBlock: themeSpace[2.5] },
+  unavailable: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  wallet: {
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: 'hsl(var(--border) / 0.6)',
+    paddingTop: themeSpace[2],
+    fontSize: '11px',
+  },
+  walletRow: { display: 'flex', justifyContent: 'space-between', gap: themeSpace[3] },
+  shrink: { flexShrink: 0 },
+  ringTrack: { opacity: 0.2 },
+  meter: { minWidth: 0 },
+  meterRow: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: themeSpace[3],
+    fontSize: '11px',
+    lineHeight: themeSpace[4],
+  },
+  meterLabel: { fontWeight: themeFontWeight.medium, color: 'hsl(var(--foreground) / 0.85)' },
+  progress: { marginTop: themeSpace[1] },
+  detail: {
+    marginTop: themeSpace[1],
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '10px',
+    lineHeight: themeSpace[3.5],
+    color: 'hsl(var(--muted-foreground) / 0.75)',
+  },
+});
+const resetTimeStyles = stylex.create({
+  row: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[1],
+  },
+  text: {
+    minWidth: 0,
+    whiteSpace: 'normal',
+  },
+});
+
+function ResetTime({ epochSeconds }: { epochSeconds: number }) {
+  const { t, i18n } = useTranslation();
+  const [absolute, setAbsolute] = useState(false);
+  const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
+  const date = new Date(epochSeconds * 1_000);
+  const time = absolute
+    ? new Intl.DateTimeFormat(toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language), {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }).format(date)
+    : formatDistance(date, new Date(getServerNow()), { addSuffix: true, locale });
+  const resetTime =
+    (locale.code === 'zh-CN' || locale.code === 'zh-TW') && /^\d/.test(time) ? ` ${time}` : time;
+  const toggleLabel = absolute
+    ? t('sessions.usage.showRelativeTime', 'Show relative time')
+    : t('sessions.usage.showAbsoluteTime', 'Show absolute time');
+
+  return (
+    <div {...stylex.props(resetTimeStyles.row)}>
+      <span {...stylex.props(resetTimeStyles.text)}>
+        {t('machines.rateLimits.resetsAt', 'Resets {{time}}', { time: resetTime })}
+      </span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="mini"
+        icon
+        aria-label={toggleLabel}
+        title={toggleLabel}
+        onClick={() => setAbsolute((value) => !value)}
+      >
+        <ArrowLeftRight size={12} aria-hidden="true" />
+      </Button>
     </div>
   );
 }

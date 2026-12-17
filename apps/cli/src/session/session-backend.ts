@@ -8,12 +8,14 @@ import {
   type SessionAcpRuntimeConfigPatch,
   type SessionSteerOperationRecord,
   type SessionPlanEntry,
+  type SessionGoalMessage,
 } from '@lody/shared';
 import {
   readSessionHistory,
   readLatestTurn as readLatestHistoryTurn,
   type HistoryImportInput,
   type HistoryAction,
+  type HistoryQueryRow,
   type ReplaceEditableTailInput,
   type SessionImportResult,
   type SessionActionResult,
@@ -24,57 +26,22 @@ import {
   type SessionTurnRead,
   type OpenAssistantTurnInput,
 } from '@lody/shared/session-data';
-import type { SessionDocument } from '@/lib/loro/doc';
-import type { AcpSessionNotification, MessageContent, ModelInfo } from '@lody/shared';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import type { AcpSessionNotification, MessageContent, ModelInfo, SessionId } from '@lody/shared';
 import type { SessionSnapshot } from '@lody/shared/session-data';
+import {
+  readDispatchHistory,
+  readDispatchSelection,
+  type SessionDispatchEntry,
+  type SessionDispatchSelection,
+  type SessionDispatchSelector,
+} from './session-dispatch-history';
 
 /**
- * Logical history and delivery operations consumed by session orchestration.
- *
- * This is intentionally narrower than `SessionDocument`: callers get the
- * domain history port and queue operations, but not Loro containers, mirrors,
- * or repo handles. A Roost adapter can implement the same contract while
- * projecting physical segments into the same logical history.
+ * Session control-plane port: queue state, metadata, promotion and steer ledgers,
+ * and user-turn activation owned by the Session control document.
  */
-export interface SessionBackend {
-  readonly inputAcceptance?: import('@lody/shared/session-data').SessionInputAcceptance;
-  readonly kind: SessionHistoryBackendKind;
-  readonly history: SessionHistoryReader;
-
-  initialize(options: { skipAutoRead: boolean }): Promise<void>;
-  readHistory(): Promise<SessionHistoryInput[]>;
-  captureForkSnapshot(): Promise<SessionBackendForkSnapshot>;
-  importForkHistory(
-    snapshot: SessionBackendForkSnapshot,
-    selection: readonly SessionHistoryInput[]
-  ): Promise<void>;
-  readHistoryCount(): Promise<number>;
-  readHistoryDirectory(from: number, to: number): Promise<readonly SessionDirectoryRow[]>;
-  readLatestTurn(role: SessionTurn['role']): Promise<SessionTurn | undefined>;
-  readTurn(turnId: string): Promise<SessionTurnRead>;
-  readTurnOutput(userTurnId: string): Promise<SessionHistoryInput[]>;
-  /** Stable logical ordering metadata used to persist turn-scoped diff evidence. */
-  getTurnStorageMetadata(
-    turnId: string
-  ): Promise<{ readonly capturedAtMs: number; readonly orderKey: string } | undefined>;
-  subscribeHistory(listener: () => void): () => void;
-  applyHistoryAction(action: HistoryAction): Promise<SessionActionResult>;
-  applyHistoryImport(input: HistoryImportInput): Promise<SessionImportResult>;
-  applyAcpRuntimeConfigPatch(
-    basedOnUserTurnId: string,
-    patch: SessionAcpRuntimeConfigPatch
-  ): Promise<boolean>;
-  replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult>;
-  openAssistantTurn(input: OpenAssistantTurnInput): Promise<void>;
-  respondPermission(
-    requestId: string,
-    outcome: import('@lody/shared').PermissionOutcome,
-    options?: { readonly turnId?: string }
-  ): Promise<boolean>;
-  applyAgentBatch(input: SessionAgentBatchInput): Promise<void>;
-  setPlan(entries: readonly SessionPlanEntry[]): Promise<void>;
-  appendHistoryTurn(entry: SessionHistoryInput): Promise<void>;
-  appendUserTurn(entry: SessionHistoryInput): Promise<void>;
+export interface SessionControlPort {
   publishUserTurnActivation(userTurnId: string): Promise<void>;
   promoteQueuedTurn(input: QueuePromotionInput): Promise<QueuePromotionResult>;
   getMessageQueue(): Promise<readonly MessageQueueItem[]>;
@@ -94,13 +61,141 @@ export interface SessionBackend {
     operationId: string,
     record: SessionSteerOperationRecord | undefined
   ): Promise<void>;
-  flushLocalWrites(): Promise<void>;
-  waitUntilSynced(options?: { timeoutMs?: number }): Promise<boolean>;
-  dispose?(): void | Promise<void>;
-
   /** Stable identity used to correlate queue retries with one logical turn. */
   getQueueOperationId(item: MessageQueueItem): string;
 }
+
+/**
+ * Read-only session history port: turn queries, transcripts, catch-up,
+ * inspection, dispatch projections, and change subscriptions without write
+ * or control-plane methods.
+ */
+export interface SessionHistoryReadPort {
+  readonly kind: SessionHistoryBackendKind;
+  readonly history: SessionHistoryReader;
+
+  readHistory(): Promise<SessionHistoryInput[]>;
+  readonly readHistoryInspection?: (
+    query: import('@lody/shared').SessionHistoryInspectionQuery
+  ) => Promise<import('@lody/shared').SessionHistoryReadResponse>;
+  readonly readHistoryCatchup?: (
+    query: import('./roost-history-catchup').RoostCatchupQuery,
+    signal?: AbortSignal
+  ) => Promise<import('@lody/shared').SessionHistoryReadResponse | undefined>;
+  readonly readHistoryReplay?: (
+    excludeTurnId?: string
+  ) => Promise<import('@lody/shared').ReplayPromptResult>;
+  /** The last `limit` visible turns; `hasMore` when an earlier visible turn exists. */
+  readonly readHistoryTranscript?: (options: { limit?: number; reverse?: boolean }) => Promise<{
+    /** Visible turns in all, when the reader knows them without reading every turn. */
+    total?: number;
+    hasMore: boolean;
+    positions: number[];
+    entries: SessionHistoryInput[];
+  }>;
+  readonly readHistoryEntry?: (turnId: string) => Promise<SessionHistoryInput | undefined>;
+  foldHistory<T>(
+    create: () => T,
+    visit: (state: T, entry: SessionHistoryInput) => void
+  ): Promise<T>;
+  readHistoryQuery(options?: {
+    from?: number;
+    to?: number;
+    transcriptVisibility?: boolean;
+  }): Promise<readonly HistoryQueryRow[]>;
+  readHistorySelection(
+    select: (rows: readonly HistoryQueryRow[]) => readonly number[],
+    options?: { transcriptVisibility?: boolean }
+  ): Promise<SessionHistoryInput[]>;
+  /** Read the latest goal from local history. */
+  readonly readLatestGoal: () => Promise<SessionGoalMessage | null>;
+  readonly readLatestUserId?: () => Promise<string | undefined>;
+  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]>;
+  readDispatchSelection(
+    includeTurnIds: readonly string[],
+    select: SessionDispatchSelector
+  ): Promise<SessionDispatchSelection>;
+  captureForkSnapshot(): Promise<SessionBackendForkSnapshot>;
+  readHistoryCount(): Promise<number>;
+  readHistoryDirectory(from: number, to: number): Promise<readonly SessionDirectoryRow[]>;
+  readLatestTurn(role: SessionTurn['role']): Promise<SessionTurn | undefined>;
+  readTurn(turnId: string): Promise<SessionTurnRead>;
+  readTurnOutput(userTurnId: string): Promise<SessionHistoryInput[]>;
+  /** Stable logical ordering metadata used to persist turn-scoped diff evidence. */
+  getTurnStorageMetadata(
+    turnId: string
+  ): Promise<{ readonly capturedAtMs: number; readonly orderKey: string } | undefined>;
+  /**
+   * Read all candidate permission responses recorded for a request ID (e.g., all
+   * sealed multi-writer Roost response records), so encrypted execution owners can
+   * verify each candidate independently without an unauthorized record shadowing an
+   * authorized signer.
+   */
+  readPermissionResponses?(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<import('@lody/shared').PermissionOutcome[]>;
+  subscribeHistory(listener: () => void): () => void;
+}
+
+/**
+ * Mutable session history port: turn appends, actions, imports, runtime config
+ * patches, permission updates, persistence flush/sync, and lifecycle disposal.
+ */
+export interface SessionHistoryWritePort {
+  readonly inputAcceptance?: import('@lody/shared/session-data').SessionInputAcceptance;
+
+  initialize(options: { skipAutoRead: boolean }): Promise<void>;
+  importForkHistory(
+    snapshot: SessionBackendForkSnapshot,
+    selection: readonly SessionHistoryInput[]
+  ): Promise<void>;
+  applyHistoryAction(action: HistoryAction): Promise<SessionActionResult>;
+  applyHistoryImport(input: HistoryImportInput): Promise<SessionImportResult>;
+  applyAcpRuntimeConfigPatch(
+    basedOnUserTurnId: string,
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean>;
+  /** Patches the current snapshot only while it belongs to `patch.acpSessionId`. */
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean>;
+  replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult>;
+  openAssistantTurn(input: OpenAssistantTurnInput): Promise<void>;
+  respondPermission(
+    requestId: string,
+    outcome: import('@lody/shared').PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
+  /**
+   * Execution-machine authoritative permission persistence (Roost multi-writer):
+   * writes the adopted outcome directly onto the assistant turn body (if
+   * unsealed) or its state record (if sealed) so all replicas converge.
+   */
+  adoptPermissionOutcome?(
+    requestId: string,
+    outcome: import('@lody/shared').PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
+  applyAgentBatch(input: SessionAgentBatchInput): Promise<void>;
+  setPlan(entries: readonly SessionPlanEntry[]): Promise<void>;
+  appendHistoryTurn(entry: SessionHistoryInput): Promise<void>;
+  appendUserTurn(entry: SessionHistoryInput): Promise<void>;
+  flushLocalWrites(): Promise<void>;
+  waitUntilSynced(options?: { timeoutMs?: number }): Promise<boolean>;
+  dispose?(): void | Promise<void>;
+}
+
+/**
+ * Logical history and delivery operations consumed by session orchestration.
+ *
+ * This is intentionally narrower than `SessionDocument`: callers get the
+ * domain history ports and control-plane operations, but not Loro containers,
+ * mirrors, or repo handles. A Roost adapter can implement the same contract
+ * while projecting physical segments into the same logical history.
+ */
+export interface SessionBackend
+  extends SessionControlPort, SessionHistoryReadPort, SessionHistoryWritePort {}
 
 /** Opaque source snapshot plus the logical rows needed to select a fork range. */
 export type SessionBackendForkSnapshot = {
@@ -145,6 +240,19 @@ export type QueuePromotionResult = {
   operationId: string;
   entry: SessionHistoryInput;
 };
+
+/** Read the first stored occurrence, retaining duplicate-ID semantics on Loro. */
+export async function readHistoryEntry(
+  backend: Pick<SessionHistoryReadPort, 'readHistoryEntry' | 'readHistorySelection'>,
+  turnId: string
+): Promise<SessionHistoryInput | undefined> {
+  if (backend.readHistoryEntry) return backend.readHistoryEntry(turnId);
+  const [entry] = await backend.readHistorySelection((rows) => {
+    const index = rows.findIndex((row) => row.id === turnId);
+    return index < 0 ? [] : [index];
+  });
+  return entry;
+}
 
 /** Explicit failure when a persisted backend has no installed product adapter. */
 export class SessionBackendUnavailableError extends Error {
@@ -209,6 +317,50 @@ class LoroSessionBackend implements SessionBackend {
 
   async readHistory(): Promise<SessionHistoryInput[]> {
     return readSessionHistory(this.sessionDoc.sessionData.history) as SessionHistoryInput[];
+  }
+
+  async foldHistory<T>(
+    create: () => T,
+    visit: (state: T, entry: SessionHistoryInput) => void
+  ): Promise<T> {
+    const state = create();
+    this.sessionDoc.sessionData.writer.forEachStored((entry) => visit(state, entry));
+    return state;
+  }
+
+  async readHistoryQuery(options?: {
+    from?: number;
+    to?: number;
+    transcriptVisibility?: boolean;
+  }): Promise<readonly HistoryQueryRow[]> {
+    return this.sessionDoc.sessionData.writer.readQuery(options);
+  }
+
+  /** Reads back from the tail only as far as the limit needs. */
+  async readHistorySelection(
+    select: (rows: readonly HistoryQueryRow[]) => readonly number[],
+    options?: { transcriptVisibility?: boolean }
+  ): Promise<SessionHistoryInput[]> {
+    return this.sessionDoc.sessionData.writer.readSelected(select, options);
+  }
+
+  async readLatestGoal(): Promise<SessionGoalMessage | null> {
+    return this.sessionDoc.sessionData.readLatestGoal();
+  }
+
+  async readLatestUserId(): Promise<string | undefined> {
+    return this.sessionDoc.sessionData.readLatestUserId();
+  }
+
+  readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]> {
+    return readDispatchHistory(this.history, includeTurnIds);
+  }
+
+  readDispatchSelection(
+    includeTurnIds: readonly string[],
+    select: SessionDispatchSelector
+  ): Promise<SessionDispatchSelection> {
+    return readDispatchSelection(this.history, includeTurnIds, select);
   }
 
   async captureForkSnapshot(): Promise<SessionBackendForkSnapshot> {
@@ -287,6 +439,12 @@ class LoroSessionBackend implements SessionBackend {
     patch: SessionAcpRuntimeConfigPatch
   ): Promise<boolean> {
     return this.sessionDoc.applyAcpRuntimeConfigPatch(basedOnUserTurnId, patch);
+  }
+
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    return this.sessionDoc.applyAcpRuntimeConfigPatchToCurrentSnapshot(patch);
   }
 
   replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult> {
@@ -420,7 +578,9 @@ class LoroSessionBackend implements SessionBackend {
   peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
     if (this.queuePort.peekReadyMessageQueue) return this.queuePort.peekReadyMessageQueue();
     return (
-      this.queuePort.getMessageQueue?.().then((queue) => queue[0] ?? null) ?? Promise.resolve(null)
+      this.queuePort
+        .getMessageQueue?.()
+        .then((queue) => queue.find((item) => !item.paused) ?? null) ?? Promise.resolve(null)
     );
   }
 
@@ -516,6 +676,42 @@ export type SessionBackendFactory = (
 type SessionBackendBinding = {
   readonly kind: SessionHistoryBackendKind;
   readonly backend: Promise<SessionBackend>;
+  disposal?: Promise<void>;
+  disposalAttempted?: boolean;
+};
+
+const disposeBinding = (
+  sessionDoc: SessionDocument,
+  binding: SessionBackendBinding
+): Promise<void> => {
+  binding.disposalAttempted = true;
+  if (!binding.disposal) {
+    let attempt: Promise<void> | undefined;
+    attempt = (async () => {
+      let backend: SessionBackend;
+      try {
+        backend = await binding.backend;
+      } catch (error) {
+        if (sessionBackendBindings.get(sessionDoc) === binding) {
+          sessionBackendBindings.delete(sessionDoc);
+        }
+        throw error;
+      }
+      try {
+        await backend.dispose?.();
+      } catch (error) {
+        if (binding.disposal === attempt) {
+          binding.disposal = undefined;
+        }
+        throw error;
+      }
+      if (sessionBackendBindings.get(sessionDoc) === binding) {
+        sessionBackendBindings.delete(sessionDoc);
+      }
+    })();
+    binding.disposal = attempt;
+  }
+  return binding.disposal;
 };
 
 /** One backend instance owns one opened session document for its whole lifetime. */
@@ -572,6 +768,9 @@ export async function createSessionBackend(
   sessionDoc: SessionDocument,
   meta?: Pick<SessionMeta, 'historyBackend'> | null
 ): Promise<SessionBackend> {
+  if (sessionDoc.isDestroyed) {
+    throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+  }
   const existing = sessionBackendBindings.get(sessionDoc);
   if (existing) {
     if (meta !== undefined) {
@@ -582,10 +781,18 @@ export async function createSessionBackend(
         );
       }
     }
-    return await existing.backend;
+    const resolved = await existing.backend;
+    if (sessionDoc.isDestroyed) {
+      await disposeBinding(sessionDoc, existing).catch(() => undefined);
+      throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+    }
+    return resolved;
   }
   const sessionMeta =
     meta === undefined ? await (sessionDoc.getMetaState?.() ?? Promise.resolve(undefined)) : meta;
+  if (sessionDoc.isDestroyed) {
+    throw new Error(`Session doc ${sessionDoc.sessionId} is destroyed`);
+  }
   const kind = resolveSessionBackendKind(sessionMeta);
   const factory =
     kind === 'roost'
@@ -593,10 +800,14 @@ export async function createSessionBackend(
       : sessionBackendFactories.get(kind);
   if (!factory) throw new SessionBackendUnavailableError(kind, sessionDoc.sessionId);
   const backend = Promise.resolve().then(() => factory(sessionDoc, sessionMeta));
-  const binding = { kind, backend };
+  const binding: SessionBackendBinding = { kind, backend };
   sessionBackendBindings.set(sessionDoc, binding);
   try {
     const resolved = await backend;
+    if (sessionDoc.isDestroyed) {
+      await disposeBinding(sessionDoc, binding);
+      throw new Error(`Session doc ${sessionDoc.sessionId} was destroyed during backend creation`);
+    }
     if (resolved.kind !== kind) {
       throw new Error(
         `Session backend factory returned ${resolved.kind} for ${sessionDoc.sessionId}; expected ${kind}`
@@ -604,7 +815,7 @@ export async function createSessionBackend(
     }
     return resolved;
   } catch (error) {
-    if (sessionBackendBindings.get(sessionDoc) === binding)
+    if (sessionBackendBindings.get(sessionDoc) === binding && !binding.disposalAttempted)
       sessionBackendBindings.delete(sessionDoc);
     throw error;
   }
@@ -614,9 +825,7 @@ export async function createSessionBackend(
 export async function disposeSessionBackend(sessionDoc: SessionDocument): Promise<void> {
   const binding = sessionBackendBindings.get(sessionDoc);
   if (!binding) return;
-  sessionBackendBindings.delete(sessionDoc);
-  const backend = await binding.backend;
-  await backend.dispose?.();
+  await disposeBinding(sessionDoc, binding);
 }
 
 export {
@@ -625,3 +834,37 @@ export {
   type RoostSessionBackendServiceFactory,
   type RoostSessionBackendServices,
 } from './roost-session-backend';
+
+/** A transcript read: a direct transcript reader, or a selection over the stored history. */
+export type SessionTranscriptSource =
+  | Required<Pick<SessionHistoryReadPort, 'readHistoryTranscript'>>
+  | Pick<SessionHistoryReadPort, 'readHistorySelection' | 'readHistoryTranscript'>;
+
+/**
+ * What a read-only report needs from a Session: no write methods, so a
+ * check-then-write cannot be built on it (the daemon idle-read boundary).
+ */
+export type SessionReadPort = Pick<
+  SessionHistoryReadPort,
+  'history' | 'readHistoryDirectory' | 'readTurn' | 'readHistory' | 'readLatestGoal'
+> &
+  Pick<SessionControlPort, 'getMessageQueue'> &
+  SessionTranscriptSource;
+
+/**
+ * Read access for a report: an idle native Session is read from the engine
+ * without opening or caching its replica; otherwise the replica serves it.
+ */
+export async function openSessionReadPort(
+  manager: Pick<LoroDocumentManager, 'openIdleSessionReader' | 'getOrCreateSessionDoc'>,
+  sessionId: SessionId,
+  meta?: Pick<SessionMeta, 'historyBackend'> | null
+): Promise<SessionReadPort> {
+  const idle = await manager.openIdleSessionReader(sessionId);
+  if (idle) return idle;
+  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
+  return await createSessionBackend(
+    sessionDoc,
+    meta === undefined ? await sessionDoc.getMetaState() : meta
+  );
+}

@@ -19,7 +19,7 @@ async function frame(page: Page) {
       width: rect.width,
       height: rect.height,
       radius: style.borderRadius,
-      border: style.borderColor,
+      borderWidth: style.borderWidth,
       shadow: style.boxShadow,
       canvas: style.backgroundColor,
     };
@@ -53,8 +53,8 @@ for (const theme of ['light', 'dark']) {
     await phase(page, 'workspace');
     const loading = await frame(page);
     expect(loading.x).toBe(280);
-    expect(loading.y).toBe(8);
-    expect(loading.radius).toBe('10px');
+    expect(loading.y).toBe(4);
+    expect(loading.radius).toBe('14px');
     expect(
       await page.evaluate(
         () => (window as any).startupMark === document.querySelector('.lody-boot-shell__mark')
@@ -74,12 +74,21 @@ for (const theme of ['light', 'dark']) {
         width: rect.width,
         height: rect.height,
         radius: style.borderRadius,
-        border: style.borderColor,
+        borderWidth: style.borderWidth,
         shadow: style.boxShadow,
         canvas: style.backgroundColor,
       };
     });
     expect(actual).toEqual(loading);
+    // The frame has no border: depth comes from the drop shadow, and the rim
+    // light overlays content so it cannot be a border either.
+    expect(actual.borderWidth).toBe('0px');
+    expect(actual.shadow).not.toBe('none');
+    expect(
+      await page
+        .locator('[data-workspace-card]')
+        .evaluate((el) => getComputedStyle(el, '::after').boxShadow)
+    ).not.toBe('none');
     await phase(page, 'ready');
     await page
       .getByRole('textbox', { name: 'Message' })
@@ -173,8 +182,8 @@ for (const mobile of [false, true]) {
         'data-sidebar',
         'hidden'
       );
-      expect((await frame(page)).x).toBe(mobile ? 0 : 8);
-      expect((await frame(page)).radius).toBe(mobile ? '0px' : '10px');
+      expect((await frame(page)).x).toBe(mobile ? 0 : 4);
+      expect((await frame(page)).radius).toBe(mobile ? '0px' : '14px');
     } finally {
       await context.close();
     }

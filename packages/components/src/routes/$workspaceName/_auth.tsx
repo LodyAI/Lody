@@ -1,3 +1,8 @@
+import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
+import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useCloudMutation, useCloudQuery, usePlatformCapability } from '@lody/platform/react';
+import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createFileRoute } from '@tanstack/react-router';
 import { AuthenticatedWorkspaceContent } from '@/components/authenticated-workspace-content';
 import { BootNavigate } from '@/components/boot-navigate';
@@ -8,21 +13,22 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { runtimeInitializingAtom, userAtom } from '@/atoms';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import { usePostHog } from '@posthog/react';
-import { normalizeCurrentUserFromSessionUser } from '@/lib/current-user';
+import { usePostHog } from '@/lib/posthog-context';
+import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { deriveConvexSiteUrl } from '@lody/shared';
 import {
   capturePostHogActiveUser,
   capturePostHogEvent,
+  capturePostHogOutcome,
   detectLaunchOsFromEnv,
   getAppLaunchPerformanceProperties,
   getDurationSinceMs,
   getPerformanceNowMs,
-  identifyPostHogWorkspace,
 } from '@/lib/posthog-analytics';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
-import { scheduleOneSignalTask } from '@/lib/onesignal';
+import { inferIsNewUser, readAndClearPendingOAuth } from '@/lib/oauth-return-analytics';
+import { installPushPort, schedulePushTask } from '@/lib/push-notifications';
 import { PreloadedMainLayout } from '@/components/preloaded-main-layout';
 import { RouteMessage } from '@/components/route-message';
 import { BlockingWaitPlaceholder } from '@/components/blocking-wait-placeholder';
@@ -38,9 +44,16 @@ import {
   useRecordWorkspaceDataReady,
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
-import { useBillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
+import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
+import {
+  useWorkspaceCloudMachineProvisionNotifications,
+  useWorkspaceCloudMachinesSync,
+} from '../../hooks/use-workspace-cloud-machines';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
-const AUTH_ROUTE_ONESIGNAL_LOGIN_IDLE_TIMEOUT_MS = 10_000;
+const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
 function normalizeConvexSiteUrl(rawUrl: string | undefined): string | null {
   const trimmed = rawUrl?.trim();
@@ -101,7 +114,6 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   const [sessionSettled, setSessionSettled] = useState(!isPending);
   const postHog = usePostHog();
   const authRouteStartMsRef = useRef(getPerformanceNowMs());
-  const fireAccountReadyOnce = useFireOncePerKey();
   const fireAuthReadyOnce = useFireOncePerKey();
   const fireCliReadyOnce = useFireOncePerKey();
   const onlineMachineCount = useMemo(() => {
@@ -118,7 +130,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     if (!session?.user) {
       return null;
     }
-    return normalizeCurrentUserFromSessionUser(session.user);
+    return safeNormalizeCurrentUserFromSessionUser(session.user);
   }, [session?.user]);
   const analyticsUserWorkspaceKey = useMemo(() => {
     if (!currentUser || !currentWorkspaceId) {
@@ -143,36 +155,29 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   }, [error, isPending, isRetrying, session?.user, sessionSettled, setRuntimeInitializing]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!postHog || !currentUser) {
       return;
     }
 
     identifyPostHogUser(postHog, currentUser);
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
-  }, [currentUser, currentWorkspaceId, postHog]);
+    const pendingOAuth = readAndClearPendingOAuth();
+    if (pendingOAuth) {
+      capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+        provider: pendingOAuth.provider,
+        login_surface: pendingOAuth.login_surface,
+        is_new_user: inferIsNewUser(session?.user),
+      });
+    }
+  }, [currentUser, currentWorkspaceId, postHog, session?.user]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey) {
-      return;
-    }
-    if (!fireAccountReadyOnce(analyticsUserWorkspaceKey)) {
-      return;
-    }
-    capturePostHogEvent(postHog, 'onboarding/account_ready', {
-      user_id: currentUser.id,
-      workspace_id: currentWorkspaceId ?? null,
-    });
-  }, [analyticsUserWorkspaceKey, currentUser, currentWorkspaceId, fireAccountReadyOnce, postHog]);
-
-  useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey) {
       return;
     }
     if (!fireAuthReadyOnce(analyticsUserWorkspaceKey)) {
       return;
     }
 
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
     const authReadyProperties = {
       user_id: currentUser.id,
       workspace_id: currentWorkspaceId ?? null,
@@ -198,7 +203,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   ]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
       return;
     }
     if (!fireCliReadyOnce(analyticsUserWorkspaceKey)) {
@@ -219,26 +224,51 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     postHog,
   ]);
 
+  const pushConfiguration = useCloudQuery(
+    cloudOperations.pushSubscriptions.configuration,
+    typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true ? 'skip' : {}
+  );
+  const registerPush = useWorkspaceNotificationMutation(cloudOperations.pushSubscriptions.register);
+  const notificationRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const notificationAdmission = useLegacyWorkspaceQueryStatus(currentWorkspaceId, true);
+  const unregisterPush = useCloudMutation(cloudOperations.pushSubscriptions.unregister);
+  useEffect(
+    () =>
+      installPushPort({
+        register: (input) =>
+          registerPush({ ...input, workspaceId: currentWorkspaceId ?? undefined }),
+        unregister: unregisterPush,
+        selfHostedEnabled: pushConfiguration?.selfHostedEnabled,
+      }),
+    [registerPush, unregisterPush, currentWorkspaceId, pushConfiguration?.selfHostedEnabled]
+  );
+
   useEffect(() => {
     const token = session?.session?.token;
-    if (!currentUser || !token) {
+    if (!currentUser || !token || !pushConfiguration || notificationAdmission !== 'allowed') {
       return undefined;
     }
     if (typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true) {
       return undefined;
     }
 
-    return scheduleOneSignalTask(async (oneSignal, signal) => {
+    return schedulePushTask(async (pushClient, signal) => {
       try {
-        await oneSignal.login(currentUser.id, token);
-        if (signal.aborted) {
-          await oneSignal.logout?.();
-        }
+        await pushClient.login(currentUser.id, token);
+        // A subsequent login owns the new generation; an old effect must not log it out.
+        if (signal.aborted) return;
       } catch (loginError) {
-        console.error('OneSignal login failed', loginError);
+        console.error('Push login failed', loginError);
       }
-    }, AUTH_ROUTE_ONESIGNAL_LOGIN_IDLE_TIMEOUT_MS);
-  }, [currentUser, session?.session?.token]);
+    }, AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS);
+  }, [
+    currentUser,
+    session?.session?.token,
+    pushConfiguration?.selfHostedEnabled,
+    registerPush,
+    currentWorkspaceId,
+    notificationAdmission,
+  ]);
 
   useEffect(() => {
     if (!isNativeIOSAppShell()) {
@@ -260,12 +290,13 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     bridge
       .configurePermissionActions({
         ...(token ? { authToken: token } : {}),
+        permissionActionsEnabled: notificationRuntime?.contentMode === 'plaintext',
         convexSiteUrl,
       })
       .catch((configureError: unknown) => {
         console.error('Failed to configure Live Activity permission actions', configureError);
       });
-  }, [session?.session?.token]);
+  }, [session?.session?.token, notificationRuntime?.contentMode]);
 
   if (confirmedUnauthenticated) {
     const currentPath = getAppCurrentPathWithSearch();
@@ -326,6 +357,31 @@ function LodyLiveActivityHost({ workspaceName }: { workspaceName: string }) {
   return null;
 }
 
+/** Billing preload is latency-only; its leaf contains a rejected query. */
+function BillingOverviewPreloadHost() {
+  const user = useAtomValue(userAtom);
+  const { workspaceId } = useResolvedWorkspaceScope();
+  return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
+}
+
+function WorkspaceCloudMachinesWakeFlushHost() {
+  useFlushPendingCloudMachineSendWakes();
+  return null;
+}
+
+/** Keeps ready cloud machines always-online and flushes pending wakes for every workspace member. */
+function WorkspaceCloudMachinesSyncHost() {
+  useWorkspaceCloudMachinesSync();
+  const { openSettings } = useOpenSettings();
+  useWorkspaceCloudMachineProvisionNotifications({ onOpenSettings: openSettings });
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const convexAuth = useOptionalAuthenticatedConvex();
+  if (!cloudAccountAvailable || !convexAuth?.isAuthenticated) {
+    return null;
+  }
+  return <WorkspaceCloudMachinesWakeFlushHost />;
+}
+
 function AuthedLayoutContent({
   hasLocalToken,
   workspaceName,
@@ -337,6 +393,8 @@ function AuthedLayoutContent({
     <>
       <LodyLiveActivityHost workspaceName={workspaceName} />
       <WorkspaceSyncStuckReporter />
+      <BillingOverviewPreloadHost />
+      <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>
   );
@@ -359,7 +417,6 @@ function AuthedLayoutRoutes({
   } = useOrganization({ targetSlug: workspaceName });
   const user = useAtomValue(userAtom);
   const { workspaceId: currentWorkspaceId } = useResolvedWorkspaceScope();
-  useBillingOverviewPreload(user ? currentWorkspaceId : null);
   const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
   const [userSettled, setUserSettled] = useState(Boolean(user) && Boolean(currentWorkspaceId));
   useRecordWorkspaceDataReady(currentWorkspaceId ? workspaceName : null, user?.id ?? null);

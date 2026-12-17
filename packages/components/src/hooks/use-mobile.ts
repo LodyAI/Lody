@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { MOBILE_LAYOUT_BREAKPOINT } from '@lody/shared/layout';
+import { MOBILE_LAYOUT_BREAKPOINT, MOBILE_LAYOUT_MIN_HEIGHT } from '@lody/shared/layout';
 import { detectAppDeviceClass, isDesktopLayoutShell } from '@/lib/device-class';
+import { isNativeAppShell } from '@/lib/native-platform';
 
 /**
  * Which layout family renders: the mobile renderer or the desktop renderer.
@@ -50,13 +51,26 @@ export function ForceDesktopLayoutProvider({ children }: { children: React.React
   return React.createElement(ForceMobileLayoutContext.Provider, { value: false }, children);
 }
 
+function viewportWidth(): number {
+  // Native WebViews (WKWebView / Android WebView) can report the previous
+  // innerWidth during a fold/unfold while the document has already resized,
+  // especially with the keyboard open.
+  if (isNativeAppShell()) return document.documentElement.clientWidth || window.innerWidth;
+  return window.innerWidth;
+}
+
+function viewportHeight(): number {
+  if (isNativeAppShell()) return document.documentElement.clientHeight || window.innerHeight;
+  return window.innerHeight;
+}
+
 export function checkIsMobileDevice(): boolean {
   if (typeof window === 'undefined') {
     return false;
   }
 
   if (detectAppDeviceClass() === 'desktop' || isDesktopLayoutShell()) return false;
-  return window.innerWidth < MOBILE_LAYOUT_BREAKPOINT;
+  return viewportWidth() < MOBILE_LAYOUT_BREAKPOINT || viewportHeight() < MOBILE_LAYOUT_MIN_HEIGHT;
 }
 
 /**
@@ -70,20 +84,20 @@ export function checkIsCompactDesktop(): boolean {
   if (typeof window === 'undefined') {
     return false;
   }
-  return window.innerWidth < MOBILE_LAYOUT_BREAKPOINT && !checkIsMobileDevice();
+  return viewportWidth() < MOBILE_LAYOUT_BREAKPOINT && !checkIsMobileDevice();
 }
 
 function useViewportLayoutFlags(): { isMobile: boolean; belowBreakpoint: boolean } {
   const [flags, setFlags] = React.useState(() => ({
     isMobile: checkIsMobileDevice(),
-    belowBreakpoint: typeof window !== 'undefined' && window.innerWidth < MOBILE_LAYOUT_BREAKPOINT,
+    belowBreakpoint: typeof window !== 'undefined' && viewportWidth() < MOBILE_LAYOUT_BREAKPOINT,
   }));
 
   React.useEffect(() => {
     const update = () => {
       const next = {
         isMobile: checkIsMobileDevice(),
-        belowBreakpoint: window.innerWidth < MOBILE_LAYOUT_BREAKPOINT,
+        belowBreakpoint: viewportWidth() < MOBILE_LAYOUT_BREAKPOINT,
       };
       // Bail out on unchanged flags: continuous resize fires per frame but
       // only a breakpoint crossing may re-render subscribed surfaces.
@@ -94,19 +108,31 @@ function useViewportLayoutFlags(): { isMobile: boolean; belowBreakpoint: boolean
       );
     };
 
-    // matchMedia fires when crossing the breakpoint threshold (efficient for desktop resizing)
-    const mql = window.matchMedia(`(max-width: ${MOBILE_LAYOUT_BREAKPOINT - 1}px)`);
-    mql.addEventListener('change', update);
+    // matchMedia fires when crossing the width or height breakpoint thresholds
+    const widthMql = window.matchMedia(`(max-width: ${MOBILE_LAYOUT_BREAKPOINT - 1}px)`);
+    const heightMql = window.matchMedia(`(max-height: ${MOBILE_LAYOUT_MIN_HEIGHT - 1}px)`);
+    widthMql.addEventListener('change', update);
+    heightMql.addEventListener('change', update);
 
     // resize fires after viewport dimensions are fully updated, which is needed
     // because on mobile orientation changes matchMedia can fire before
     // window.innerWidth reflects the new dimensions
     window.addEventListener('resize', update);
+    // Native WebViews (iOS WKWebView / Android WebView) may update the document
+    // after firing resize. Observe the real document box as well so a fold or
+    // unfold does not leave the old layout mounted.
+    const observer =
+      isNativeAppShell() && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(update)
+        : undefined;
+    observer?.observe(document.documentElement);
 
     update();
     return () => {
-      mql.removeEventListener('change', update);
+      widthMql.removeEventListener('change', update);
+      heightMql.removeEventListener('change', update);
       window.removeEventListener('resize', update);
+      observer?.disconnect();
     };
   }, []);
 
@@ -133,4 +159,23 @@ export function useIsCompactDesktop() {
 
   const resolvedMobile = forced ?? isMobile;
   return !resolvedMobile && belowBreakpoint;
+}
+
+/**
+ * Whether this device is held in the hand and scans codes (phone, tablet, a native
+ * shell, an iPad reporting a desktop agent), rather than a computer that shows them.
+ * Unlike `useIsMobile`, it never follows the viewport width, so rotating or resizing
+ * never swaps the role (or unmounts a running camera). Force providers still decide.
+ */
+export function useIsHandheldScanner() {
+  const forced = React.useContext(ForceMobileLayoutContext);
+  const [handheld] = React.useState(checkIsHandheldScanner);
+  return forced ?? handheld;
+}
+export function checkIsHandheldScanner(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isNativeAppShell()) return true;
+  if (detectAppDeviceClass() !== 'desktop') return true;
+  const nav = window.navigator;
+  return nav.platform === 'MacIntel' && nav.maxTouchPoints > 1;
 }

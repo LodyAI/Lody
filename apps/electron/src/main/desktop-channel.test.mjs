@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {
+  AUTO_LAUNCH_ARG,
+  getAutoLaunchQueryOptions,
+  getAutoLaunchRegistrationSettings,
+  resolveAutoLaunchEnabled,
+  shouldHideMainWindowOnAutoLaunch
+} from './auto-launch-policy.ts'
 import { getDesktopCallbackProtocol, resolveDesktopProfile } from './desktop-channel.ts'
+import { parseLocalPlatformSnapshot } from './local-platform-snapshot.ts'
 
 const cloud = {
   platform: 'cloud',
@@ -37,4 +45,256 @@ void test('Stable preserves existing desktop paths and local builds reject cloud
   assert.equal(resolveDesktopProfile(local).releaseChannel, 'local')
   assert.equal(getDesktopCallbackProtocol(local), 'lody-oss')
   assert.throws(() => resolveDesktopProfile(local, 'nightly'))
+})
+
+const validCatalog = {
+  identity: { userId: 'local:user-1' },
+  workspaces: [
+    {
+      workspaceId: 'lw_workspace-1',
+      name: 'Lody',
+      slug: 'local',
+      role: 'owner',
+      state: 'active'
+    }
+  ]
+}
+
+void test('rejects identity drift and multiple active local workspaces', () => {
+  assert.throws(
+    () => parseLocalPlatformSnapshot({ ...validCatalog, identity: { userId: 'cloud-user' } }),
+    /invalid local user id/
+  )
+  assert.throws(
+    () =>
+      parseLocalPlatformSnapshot({
+        ...validCatalog,
+        workspaces: [...validCatalog.workspaces, { ...validCatalog.workspaces[0] }]
+      }),
+    /exactly one active workspace/
+  )
+})
+
+void test('uses one stable identity to register and query each login item', () => {
+  assert.deepEqual(getAutoLaunchQueryOptions('darwin'), { type: 'mainAppService' })
+  assert.deepEqual(getAutoLaunchRegistrationSettings('darwin', true), {
+    openAtLogin: true,
+    type: 'mainAppService'
+  })
+
+  const windowsQuery = { args: [AUTO_LAUNCH_ARG] }
+  assert.deepEqual(getAutoLaunchQueryOptions('win32'), windowsQuery)
+  assert.deepEqual(getAutoLaunchRegistrationSettings('win32', true), {
+    openAtLogin: true,
+    ...windowsQuery
+  })
+  assert.deepEqual(getAutoLaunchRegistrationSettings('win32', false), {
+    openAtLogin: false,
+    ...windowsQuery
+  })
+})
+
+void test('recognizes both current and legacy Windows login entries', () => {
+  assert.equal(
+    resolveAutoLaunchEnabled('win32', {
+      openAtLogin: true,
+      executableWillLaunchAtLogin: true
+    }),
+    true
+  )
+  assert.equal(
+    resolveAutoLaunchEnabled('win32', {
+      openAtLogin: false,
+      executableWillLaunchAtLogin: true
+    }),
+    true
+  )
+  assert.equal(
+    resolveAutoLaunchEnabled('win32', {
+      openAtLogin: false,
+      executableWillLaunchAtLogin: false
+    }),
+    false
+  )
+})
+
+const baseVisibilityInput = {
+  preferenceEnabled: true,
+  launchedAtLogin: true,
+  initialPath: '/',
+  hasInitialDeepLink: false
+}
+
+void test('hides only ordinary login launches with an explicit preference', () => {
+  assert.equal(shouldHideMainWindowOnAutoLaunch(baseVisibilityInput), true)
+  assert.equal(
+    shouldHideMainWindowOnAutoLaunch({
+      ...baseVisibilityInput,
+      preferenceEnabled: false
+    }),
+    false
+  )
+  assert.equal(
+    shouldHideMainWindowOnAutoLaunch({
+      ...baseVisibilityInput,
+      launchedAtLogin: false
+    }),
+    false
+  )
+})
+
+void test('always shows onboarding and deep-link launches', () => {
+  assert.equal(
+    shouldHideMainWindowOnAutoLaunch({
+      ...baseVisibilityInput,
+      initialPath: '/onboarding'
+    }),
+    false
+  )
+  assert.equal(
+    shouldHideMainWindowOnAutoLaunch({
+      ...baseVisibilityInput,
+      hasInitialDeepLink: true
+    }),
+    false
+  )
+})
+
+void test('a paused Nightly launches the daemon with both Rust engine flags off, even with a saved opt-in', async () => {
+  const { readFile, mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const { runInNewContext } = await import('node:vm')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const ts = require('typescript')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-desktop-switch-'))
+  const loadDesktopSwitch = async (platformName, releaseChannel, initialEnv = {}) => {
+    const env = { LODY_DATA_DIR: dataDir, ...initialEnv }
+    const savedDataDir = process.env.LODY_DATA_DIR
+    process.env.LODY_DATA_DIR = dataDir
+    const sharedInstallation = await import('@lody/shared/node/installation-profile')
+    const sharedSwitch = await import('@lody/shared/node/native-engine-switch')
+    const transpile = async (relative, deps, extraEnv = {}) => {
+      let source = await readFile(new URL(relative, import.meta.url), 'utf8')
+      source = source
+        .replace(/import\.meta\.env\.VITE_LODY_PLATFORM/g, JSON.stringify(platformName))
+        .replace(/import\.meta\.env\.VITE_LODY_RELEASE_CHANNEL/g, JSON.stringify(releaseChannel))
+      const exports = {}
+      runInNewContext(
+        ts.transpileModule(source, {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.CommonJS
+          }
+        }).outputText,
+        {
+          exports,
+          process: { env: extraEnv, pid: process.pid },
+          console,
+          require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id))
+        }
+      )
+      return exports
+    }
+    const platformMod = await transpile(
+      './platform.ts',
+      {
+        '@lody/shared/platform-kind': await import('@lody/shared/platform-kind'),
+        '@lody/shared/node/local-workspace-catalog':
+          await import('@lody/shared/node/local-workspace-catalog'),
+        '@lody/shared/node/installation-profile': {
+          ...sharedInstallation,
+          isNativeWorkspaceMetaEnabled: (target = env) =>
+            sharedInstallation.isNativeWorkspaceMetaEnabled(target),
+          isNativeEncryptedWorkspaceEnabled: (target = env) =>
+            sharedInstallation.isNativeEncryptedWorkspaceEnabled(target)
+        },
+        './local-platform-snapshot': await import('./local-platform-snapshot.ts'),
+        './desktop-channel': await import('./desktop-channel.ts')
+      },
+      env
+    )
+    const switchMod = await transpile(
+      './native-engine-switch.ts',
+      {
+        '@lody/shared/node/native-engine-switch': sharedSwitch,
+        '@lody/shared/node/native-diagnostics':
+          await import('@lody/shared/node/native-diagnostics'),
+        '@lody/shared/node/native-repo': await import('@lody/shared/node/native-repo'),
+        './platform': platformMod
+      },
+      env
+    )
+    return {
+      platformMod,
+      switchMod,
+      restore: () => {
+        if (savedDataDir === undefined) delete process.env.LODY_DATA_DIR
+        else process.env.LODY_DATA_DIR = savedDataDir
+      }
+    }
+  }
+
+  try {
+    const eq = (actual, expected) => assert.deepEqual({ ...actual }, expected)
+    const disabled = { workspaceMeta: false, encrypted: false, source: 'default' }
+    const freshNightly = await loadDesktopSwitch('cloud', 'nightly')
+    try {
+      eq(freshNightly.switchMod.initNativeEngineSwitch(), disabled)
+      eq(freshNightly.switchMod.setNativeEngineSetting(true), {
+        enabled: false,
+        source: 'default',
+        setting: null,
+        settingAvailable: false,
+        nextSource: 'default',
+        restartRequired: false
+      })
+    } finally {
+      freshNightly.restore()
+    }
+
+    await writeFile(join(dataDir, 'native-engine.json'), JSON.stringify({ setting: true }))
+    for (const channel of ['nightly', 'stable']) {
+      const desktop = await loadDesktopSwitch('cloud', channel)
+      try {
+        eq(desktop.switchMod.initNativeEngineSwitch(), disabled)
+        assert.equal(desktop.platformMod.nativeWorkspaceMetaEnabled(), false)
+        eq(desktop.switchMod.nativeEngineDaemonEnv(), {
+          LODY_NATIVE_WORKSPACE_META: '0',
+          LODY_NATIVE_E2EE: '0',
+          LODY_NATIVE_ENGINE_SOURCE: 'default'
+        })
+        eq(desktop.switchMod.setNativeEngineSetting(false), {
+          enabled: false,
+          source: 'default',
+          setting: true,
+          settingAvailable: false,
+          nextSource: 'default',
+          restartRequired: false
+        })
+      } finally {
+        desktop.restore()
+      }
+    }
+
+    const forced = await loadDesktopSwitch('cloud', 'nightly', {
+      LODY_NATIVE_WORKSPACE_META: '1',
+      LODY_NATIVE_E2EE: '1'
+    })
+    try {
+      assert.equal(forced.platformMod.nativeWorkspaceMetaEnabled(), true)
+      eq(forced.switchMod.initNativeEngineSwitch(), {
+        workspaceMeta: true,
+        encrypted: true,
+        source: 'environment'
+      })
+      assert.equal(forced.platformMod.nativeWorkspaceMetaEnabled(), true)
+    } finally {
+      forced.restore()
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
 })

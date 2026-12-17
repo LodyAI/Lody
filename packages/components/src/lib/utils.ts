@@ -1,23 +1,12 @@
-import { clsx, type ClassValue } from 'clsx';
-import { twMerge } from 'tailwind-merge';
 import type { Atom, PrimitiveAtom } from 'jotai';
 import { createStore, useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { useCallback } from 'react';
 import { readStoredAuthToken } from './auth-bootstrap';
-
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
+export { cn, getBasename, type ClassValue } from '@lody/views/lib/cn';
 
 export const getToken = () => {
   return readStoredAuthToken();
-};
-
-export const getBasename = (filePath: string): string => {
-  const normalized = filePath.replace(/\\/g, '/');
-  const parts = normalized.split('/').filter(Boolean);
-  return parts[parts.length - 1] ?? filePath;
 };
 
 export const jotaiStore = createStore();

@@ -14,6 +14,11 @@ let container: HTMLDivElement | null = null;
 
 function pointer(type: string, target: EventTarget, init: MouseEventInit = {}) {
   target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
+  if (type === 'pointerover') target.dispatchEvent(new MouseEvent('mouseenter', init));
+  if (type === 'pointerout') {
+    target.dispatchEvent(new MouseEvent('mouseleave', init));
+    document.dispatchEvent(new MouseEvent('mousemove', { clientX: -100, clientY: -100 }));
+  }
 }
 
 const cardIsOpen = () => document.body.textContent?.includes(TITLE) ?? false;
@@ -94,5 +99,46 @@ describe('SessionInfoHoverCard', () => {
       pointer('pointerover', trigger, { relatedTarget: document.body });
     });
     expect(cardIsOpen()).toBe(true);
+  });
+
+  it('keeps the card open while crossing into the popup during close grace, then closes on leave', async () => {
+    await act(async () => {
+      root!.render(
+        <SessionInfoHoverCard title={TITLE} latestMessageAt={null} now={new Date(0)}>
+          <button type="button">row</button>
+        </SessionInfoHoverCard>
+      );
+    });
+    const trigger = container!.querySelector('button')!.parentElement!;
+
+    // Nothing portalled at rest.
+    expect(cardIsOpen()).toBe(false);
+
+    // Open after warmup.
+    await act(async () => {
+      pointer('pointerover', trigger, { relatedTarget: document.body });
+      vi.advanceTimersByTime(700);
+    });
+    expect(cardIsOpen()).toBe(true);
+
+    // Leave trigger toward the card, then enter the popup before close grace expires.
+    const popup = Array.from(document.querySelectorAll<HTMLElement>('*')).find(
+      (el) => el.textContent === TITLE && el.children.length === 0
+    )!;
+    expect(popup).toBeDefined();
+    await act(async () => {
+      pointer('pointerout', trigger, { relatedTarget: popup });
+      vi.advanceTimersByTime(100);
+      pointer('pointerover', popup, { relatedTarget: trigger });
+      vi.advanceTimersByTime(300);
+    });
+    expect(cardIsOpen()).toBe(true);
+
+    // Leaving the popup closes after the grace window.
+    await act(async () => {
+      pointer('pointerout', popup, { relatedTarget: document.body });
+      vi.advanceTimersByTime(200);
+    });
+    expect(cardIsOpen()).toBe(false);
   });
 });

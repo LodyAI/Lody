@@ -9,7 +9,11 @@ import { makeProcessRunnerLegacy, type ProcessRunnerLegacy } from '@lody/shared/
 import { platformLayer } from '@/platform/process-options';
 
 import { unwrapSpawnFailure } from '@lody/shared/node/process';
-import { nodeProcessLive, type NodeProcessApi } from '@lody/shared/node/process';
+import {
+  nodeProcessLive,
+  type NodeProcessApi,
+  type TerminationPolicy,
+} from '@lody/shared/node/process';
 import { makeCgroupContainer, type CgroupFs } from '@/platform/sandbox/cgroup-container';
 import { makeNoopContainer } from '@/platform/sandbox/noop-container';
 import {
@@ -74,6 +78,11 @@ export interface SessionSpawnOptions extends SpawnOptions {
    * handle. Set this for commands whose output is the result.
    */
   captureOutput?: boolean;
+  /**
+   * Terminate only the spawned root PID (never `taskkill /T` or a POSIX process
+   * group) and deliver stdin EOF before signalling.
+   */
+  singleProcessOnly?: boolean;
 }
 
 export interface SessionProcessHandle {
@@ -104,10 +113,6 @@ export interface SessionSandbox {
   readonly description: string;
   applyLimits(limits: SessionSandboxLimits): Promise<void>;
   readResourceAccounting(): Promise<SessionResourceAccounting>;
-  recoveryRoots?(): Promise<readonly number[]>;
-  watchRecoveryResources?(
-    persist: (identity: SessionRecoveryResources) => void
-  ): Promise<() => void>;
   spawn(
     command: string,
     args: string[],
@@ -118,8 +123,6 @@ export interface SessionSandbox {
   cleanup(): Promise<void>;
   recoverCleanup?(): Promise<void>;
 }
-
-export type SessionRecoveryResources = { roots: readonly number[]; complete: boolean };
 
 export type SessionSandboxFactory = (sessionId: SessionId) => Promise<SessionSandbox>;
 
@@ -133,6 +136,7 @@ interface SessionSandboxDeps {
   killPid: (pid: number, signal?: NodeJS.Signals | 0) => void;
   /** Must describe the same process table as `killPid`. */
   listProcessGroup?: NodeProcessApi['listProcessGroup'];
+  terminationPolicy?: (force: boolean) => TerminationPolicy;
 }
 
 interface CreateSessionSandboxFactoryOptions {
@@ -171,6 +175,7 @@ const defaultSandboxDeps = (): SessionSandboxDeps => ({
 
 const toNodeProcess = (deps: SessionSandboxDeps): NodeProcessApi => ({
   platform: deps.platform,
+  spawnIpcChild: nodeProcessLive.spawnIpcChild,
   spawn: deps.spawnProcess,
   spawnSync: nodeProcessLive.spawnSync,
   kill: (pid, signal) => deps.killPid(pid, signal),
@@ -224,12 +229,20 @@ export function createSessionSandboxFactory(
           fs: deps.fs,
           readSelfCgroupPath: deps.readSelfCgroupPath,
           configureProcess: configureProcessBestEffort(deps, options.logger, `[${sessionId}] `),
+          terminationPolicy: deps.terminationPolicy,
         }),
         scope
       ).pipe(Effect.result)
     );
     if (cgroup._tag === 'Success') {
-      return new ContainerSessionSandbox(cgroup.success, scope, run, options.logger);
+      return new ContainerSessionSandbox(
+        cgroup.success,
+        scope,
+        run,
+        options.logger,
+        undefined,
+        deps.terminationPolicy ?? terminationPolicy
+      );
     }
     await run(Scope.close(scope, Exit.void));
     options.logger.debug(
@@ -269,6 +282,7 @@ function createNoopSandbox(
       makeNoopContainer({
         description,
         configureProcess: configureProcessBestEffort(deps, facade.logger),
+        terminationPolicy: deps.terminationPolicy,
       }),
       scope
     );
@@ -276,21 +290,19 @@ function createNoopSandbox(
   });
   const reopen = () => Effect.runSync(Effect.provide(build, platformLayer(facade)));
   const { scope, container } = reopen();
-  return new ContainerSessionSandbox(container, scope, run, facade.logger, reopen);
+  return new ContainerSessionSandbox(
+    container,
+    scope,
+    run,
+    facade.logger,
+    reopen,
+    deps.terminationPolicy ?? terminationPolicy
+  );
 }
 
 class ContainerSessionSandbox implements SessionSandbox {
   private cleanupReceipt: Promise<void> | undefined;
   private recoveryReceipt: Promise<void> | undefined;
-  private pendingSpawns = 0;
-  private readonly spawnedRoots = new Set<number>();
-  private uncertainResources = false;
-  private readonly recoveryObservers = new Set<{
-    roots: Set<number>;
-    initialized: boolean;
-    uncertain: boolean;
-    persist: (identity: SessionRecoveryResources) => void;
-  }>();
   constructor(
     private container: ProcessContainer,
     private scope: Scope.Closeable,
@@ -298,7 +310,10 @@ class ContainerSessionSandbox implements SessionSandbox {
     private readonly logger: Logger | undefined,
     // The legacy noop sandbox is reusable; each new generation gets a fresh
     // Scope. A removed cgroup remains closed and never reopens implicitly.
-    private readonly reopen?: () => { container: ProcessContainer; scope: Scope.Closeable }
+    private readonly reopen?: () => { container: ProcessContainer; scope: Scope.Closeable },
+    private readonly resolveTerminationPolicy: (
+      force: boolean
+    ) => TerminationPolicy = terminationPolicy
   ) {}
 
   get enabled(): boolean {
@@ -309,48 +324,6 @@ class ContainerSessionSandbox implements SessionSandbox {
     return this.container.description;
   }
 
-  recoveryRoots(): Promise<readonly number[]> {
-    if (!this.container.recoveryRoots)
-      return Promise.reject(new Error('Resource identity is unavailable'));
-    return this.run(this.container.recoveryRoots);
-  }
-  async watchRecoveryResources(
-    persist: (identity: SessionRecoveryResources) => void
-  ): Promise<() => void> {
-    if (this.scope.state._tag === 'Closed') await this.ensureOpenContainer();
-    const observer = {
-      roots: new Set(this.spawnedRoots),
-      initialized: false,
-      uncertain: this.uncertainResources,
-      persist,
-    };
-    this.recoveryObservers.add(observer);
-    try {
-      // Incomplete is durable before the asynchronous initial snapshot. Spawns
-      // in that interval are already observed and unioned with existing roots.
-      this.publishRecoveryResources();
-      for (const pid of await this.recoveryRoots()) observer.roots.add(pid);
-      observer.initialized = true;
-      this.publishRecoveryResources();
-      return () => this.recoveryObservers.delete(observer);
-    } catch (cause) {
-      this.recoveryObservers.delete(observer);
-      throw cause;
-    }
-  }
-  private publishRecoveryResources(): void {
-    for (const observer of this.recoveryObservers) {
-      try {
-        observer.persist({
-          roots: [...observer.roots],
-          complete: observer.initialized && !observer.uncertain && this.pendingSpawns === 0,
-        });
-      } catch (cause) {
-        observer.uncertain = true;
-        throw cause;
-      }
-    }
-  }
   async applyLimits(limits: SessionSandboxLimits): Promise<void> {
     await this.run(this.container.applyLimits(limits));
   }
@@ -363,7 +336,7 @@ class ContainerSessionSandbox implements SessionSandbox {
     if (this.scope.state._tag === 'Closed' && this.reopen) {
       // Keep the failed generation reachable until all its trees are gone.
       const retired = this.container;
-      await this.run(retired.terminateAll(terminationPolicy(true)));
+      await this.run(retired.terminateAll(this.resolveTerminationPolicy(true)));
       // Concurrent starts may both await the retired generation. Only the
       // first replaces it; the rest must use that same new owner.
       if (this.container === retired) {
@@ -372,10 +345,6 @@ class ContainerSessionSandbox implements SessionSandbox {
         this.scope = fresh.scope;
         this.cleanupReceipt = undefined;
         this.recoveryReceipt = undefined;
-        // This generation starts only after verified termination of the old
-        // container. Keep uncertainty on old observers, not on future owners.
-        this.spawnedRoots.clear();
-        this.uncertainResources = false;
       }
     }
   }
@@ -385,48 +354,24 @@ class ContainerSessionSandbox implements SessionSandbox {
     args: string[],
     options: SessionSpawnOptions
   ): Promise<SessionProcessHandle> {
-    const { captureOutput, ...spawnOptions } = options;
+    const { captureOutput, singleProcessOnly, ...spawnOptions } = options;
     let events: ProcessEvents | undefined;
-    let failedBeforeSpawn: Error | undefined;
-    this.pendingSpawns++;
     const contained = await (async () => {
       try {
-        // Fence recovery BEFORE a process can exist without a recorded PID.
-        // Failure here prevents spawn; failure later retains incomplete identity.
-        this.publishRecoveryResources();
         if (this.scope.state._tag === 'Closed') await this.ensureOpenContainer();
         return await this.run(
           this.container.spawn({
             command,
             args,
             options: spawnOptions,
+            ...(singleProcessOnly ? { singleProcessOnly: true } : {}),
             onSpawned: (child) => {
               events = attachProcessEvents(child, { captureOutput, logger: this.logger });
-              // Node emits an error without a PID when no process was started.
-              // pendingSpawns keeps the journal incomplete until that failure settles.
-              child.once('error', (error) => {
-                if (child.pid === undefined) failedBeforeSpawn = error;
-              });
-              if (child.pid && child.pid > 0) this.spawnedRoots.add(child.pid);
-              for (const observer of this.recoveryObservers) {
-                if (child.pid && child.pid > 0) observer.roots.add(child.pid);
-              }
-              this.publishRecoveryResources();
             },
           })
         );
       } catch (cause) {
-        const failure = unwrapSpawnFailure(cause);
-        // Match the actual no-PID error, not an errno from journal/setup/cleanup.
-        // Never clear uncertainty left by another acquisition or failed write.
-        if (!failedBeforeSpawn || failure !== failedBeforeSpawn) {
-          this.uncertainResources = true;
-          for (const observer of this.recoveryObservers) observer.uncertain = true;
-        }
-        throw failure;
-      } finally {
-        this.pendingSpawns--;
-        this.publishRecoveryResources();
+        throw unwrapSpawnFailure(cause);
       }
     })();
     if (!events) {
@@ -436,13 +381,13 @@ class ContainerSessionSandbox implements SessionSandbox {
     return {
       child: contained.child,
       inspectExit: (exitCode, signal) => run(contained.inspectExit({ code: exitCode, signal })),
-      terminate: (force) => run(contained.terminate(terminationPolicy(force))),
+      terminate: (force) => run(contained.terminate(this.resolveTerminationPolicy(force))),
       ...events,
     };
   }
 
   async terminate(force: boolean = false): Promise<void> {
-    await this.run(this.container.terminateAll(terminationPolicy(force)));
+    await this.run(this.container.terminateAll(this.resolveTerminationPolicy(force)));
   }
 
   cleanup(): Promise<void> {
@@ -457,7 +402,7 @@ class ContainerSessionSandbox implements SessionSandbox {
     const attempt = (async () => {
       await this.cleanupReceipt?.catch(() => undefined);
       // Retry the retained resources, never a closed Scope's finalizer.
-      await this.run(container.terminateAll(terminationPolicy(true)));
+      await this.run(container.terminateAll(this.resolveTerminationPolicy(true)));
       await this.run(container.cleanup);
       if (scope.state._tag !== 'Closed') await this.run(Scope.close(scope, Exit.void));
     })();

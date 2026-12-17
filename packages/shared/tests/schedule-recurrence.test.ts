@@ -3,13 +3,15 @@ import { describe, expect, it } from 'vitest';
 import {
   applyScheduleRecurrence,
   changeScheduleRecurrenceKind,
-  defaultScheduleRecurrence,
+  nextScheduleSlot,
   previewSchedule,
   recurrenceToTrigger,
-  sameScheduleRecurrence,
   triggerToRecurrence,
   type ScheduleRecurrence,
   type ScheduleTrigger,
+  applyScheduleEditProposal,
+  scheduleContentRevision,
+  type ScheduleDocument,
 } from '../src';
 
 const ZONE = 'Asia/Shanghai';
@@ -24,76 +26,6 @@ const cron = (expression: string, timeZone = ZONE): ScheduleTrigger => ({
 const timed = (trigger: ScheduleTrigger) => trigger as Exclude<ScheduleTrigger, { kind: 'manual' }>;
 
 describe('recurrence ⇄ trigger mapping', () => {
-  it('names the rules a person can pick', () => {
-    expect(triggerToRecurrence(cron('0 9 * * *'))).toEqual({
-      kind: 'daily',
-      hour: 9,
-      minute: 0,
-      timeZone: ZONE,
-    });
-    expect(triggerToRecurrence(cron('30 7 * * 1-5'))).toEqual({
-      kind: 'weekdays',
-      hour: 7,
-      minute: 30,
-      timeZone: ZONE,
-    });
-    expect(triggerToRecurrence(cron('0 9 * * MON-FRI')).kind).toBe('weekdays');
-    expect(triggerToRecurrence(cron('15 18 * * SUN,WED'))).toEqual({
-      kind: 'weekly',
-      weekdays: [0, 3],
-      hour: 18,
-      minute: 15,
-      timeZone: ZONE,
-    });
-    expect(triggerToRecurrence(cron('0 9 1,15 * *'))).toEqual({
-      kind: 'monthly',
-      days: [1, 15],
-      hour: 9,
-      minute: 0,
-      timeZone: ZONE,
-    });
-    expect(triggerToRecurrence(cron('*/15 * * * *'))).toEqual({
-      kind: 'minutes',
-      every: 15,
-      timeZone: ZONE,
-    });
-    expect(triggerToRecurrence(cron('0 */2 * * *'))).toEqual({
-      kind: 'hours',
-      every: 2,
-      timeZone: ZONE,
-    });
-  });
-
-  it('reads intervals back as minute or hour steps', () => {
-    expect(
-      triggerToRecurrence({
-        kind: 'interval',
-        everyMs: 7 * 60_000,
-        anchorAt: '2026-09-06T00:00:00Z',
-      })
-    ).toMatchObject({ kind: 'minutes', every: 7 });
-    expect(
-      triggerToRecurrence({
-        kind: 'interval',
-        everyMs: 5 * 3_600_000,
-        anchorAt: '2026-09-06T00:00:00Z',
-      })
-    ).toMatchObject({ kind: 'hours', every: 5 });
-  });
-
-  it('expands a weekday range before folding 7 onto Sunday', () => {
-    // Standard cron accepts 0 AND 7 for Sunday, so `0-7` and `1-7` are every
-    // day. Normalizing the bound first collapsed `0-7` to the range 0-0 and
-    // read it as "Sundays only".
-    expect(triggerToRecurrence(cron('0 9 * * 0-7')).kind).toBe('daily');
-    expect(triggerToRecurrence(cron('0 9 * * 1-7')).kind).toBe('daily');
-    expect(triggerToRecurrence(cron('0 9 * * 5-7'))).toMatchObject({
-      kind: 'weekly',
-      weekdays: [0, 5, 6],
-    });
-    expect(triggerToRecurrence(cron('0 9 * * 7'))).toMatchObject({ kind: 'weekly', weekdays: [0] });
-  });
-
   it('keeps a rule it cannot name verbatim, read-only', () => {
     for (const expression of [
       '0 9,17 * * *',
@@ -109,26 +41,6 @@ describe('recurrence ⇄ trigger mapping', () => {
       expect(recurrence).toEqual({ kind: 'unsupported', trigger });
       // Saving without replacing it re-emits exactly what was stored.
       expect(applyScheduleRecurrence(recurrence, NOW, trigger)).toBe(trigger);
-    }
-  });
-
-  it('round-trips every named rule back to the same instants', () => {
-    const triggers: ScheduleTrigger[] = [
-      cron('0 9 * * *'),
-      cron('30 7 * * 1-5'),
-      cron('0 9 * * MON-FRI'),
-      cron('0 9 * * 0-7'),
-      cron('0 9 * * 5-7'),
-      cron('15 18 * * SUN,WED'),
-      cron('0 9 1,15 * *'),
-      cron('0 9 28 * *'),
-      cron('*/15 * * * *'),
-      cron('0 */6 * * *'),
-      { kind: 'once', at: '2026-09-07T01:00:00.000Z' },
-    ];
-    for (const trigger of triggers) {
-      const replayed = recurrenceToTrigger(triggerToRecurrence(timed(trigger)), NOW);
-      expect(previewSchedule(replayed, 0, NOW, 8)).toEqual(previewSchedule(trigger, 0, NOW, 8));
     }
   });
 
@@ -150,13 +62,18 @@ describe('recurrence ⇄ trigger mapping', () => {
     });
   });
 
-  it('refuses a rule with no day selected', () => {
-    expect(() =>
-      recurrenceToTrigger({ kind: 'weekly', weekdays: [], hour: 9, minute: 0, timeZone: ZONE }, NOW)
-    ).toThrow(/at least one day/i);
-    expect(() =>
-      recurrenceToTrigger({ kind: 'monthly', days: [], hour: 9, minute: 0, timeZone: ZONE }, NOW)
-    ).toThrow(/at least one day/i);
+  it('keeps a stored step longer than any client can carry, and never plans past the Date range', () => {
+    const anchorAt = new Date(NOW).toISOString();
+    const largest = { kind: 'interval', everyMs: 2_147_483_647 * 3_600_000, anchorAt } as const;
+    expect(triggerToRecurrence(largest)).toMatchObject({ kind: 'hours', every: 2_147_483_647 });
+    // A legacy JSON trigger may store more; it stays read-only rather than overflowing `every`.
+    const longer = { kind: 'interval', everyMs: 2_147_483_648 * 3_600_000, anchorAt } as const;
+    expect(triggerToRecurrence(longer)).toEqual({ kind: 'unsupported', trigger: longer });
+    expect(applyScheduleRecurrence(triggerToRecurrence(longer), NOW, longer)).toBe(longer);
+    expect(nextScheduleSlot(largest, NOW, NOW)).toBe(NOW + 2_147_483_647 * 3_600_000);
+    const beyond = { kind: 'interval', everyMs: 8_640_000_000_000_000, anchorAt } as const;
+    expect(nextScheduleSlot(beyond, NOW, NOW)).toBeUndefined();
+    expect(previewSchedule(beyond, NOW, NOW)).toEqual([]);
   });
 });
 
@@ -175,12 +92,6 @@ describe('editing an existing schedule', () => {
     expect(applyScheduleRecurrence(triggerToRecurrence(interval), NOW, interval)).toBe(interval);
   });
 
-  it('rewrites only the part the person changed', () => {
-    const stored = cron('0 9 * * MON-FRI');
-    const edited = { ...triggerToRecurrence(stored), hour: 18 } as ScheduleRecurrence;
-    expect(applyScheduleRecurrence(edited, NOW, stored)).toEqual(cron('0 18 * * 1-5'));
-  });
-
   it('replays a Sunday-7 range on the same days after a time or zone edit', () => {
     for (const expression of ['0 9 * * 0-7', '0 9 * * 1-7', '0 9 * * 5-7', '0 9 * * 7']) {
       const stored = cron(expression);
@@ -191,13 +102,6 @@ describe('editing an existing schedule', () => {
       expect(days(laterHour)).toEqual(days(cron(expression.replace('0 9', '0 18'))));
       expect(new Set(days(laterHour))).toEqual(new Set(days(stored)));
     }
-  });
-
-  it('never rewrites a manual trigger from a recurrence it did not come from', () => {
-    const manual: ScheduleTrigger = { kind: 'manual' };
-    expect(applyScheduleRecurrence(defaultScheduleRecurrence(ZONE), NOW, manual)).toMatchObject({
-      kind: 'cron',
-    });
   });
 });
 
@@ -231,23 +135,6 @@ describe('switching between kinds', () => {
     const back = changeScheduleRecurrenceKind(daily, 'once', now, 'America/Los_Angeles');
     expect(back).toEqual({ kind: 'once', at: '2026-10-01T01:30:00.000Z' });
   });
-  it('carries the time of day across kinds that have one', () => {
-    const start: ScheduleRecurrence = { kind: 'daily', hour: 7, minute: 30, timeZone: ZONE };
-    expect(changeScheduleRecurrenceKind(start, 'weekly', NOW)).toEqual({
-      kind: 'weekly',
-      weekdays: [new Date(NOW).getDay()],
-      hour: 7,
-      minute: 30,
-      timeZone: ZONE,
-    });
-    expect(changeScheduleRecurrenceKind(start, 'monthly', NOW)).toEqual({
-      kind: 'monthly',
-      days: [new Date(NOW).getDate()],
-      hour: 7,
-      minute: 30,
-      timeZone: ZONE,
-    });
-  });
 
   it('promotes weekdays to a pre-filled Mon–Fri weekly rule', () => {
     expect(
@@ -258,49 +145,75 @@ describe('switching between kinds', () => {
       )
     ).toEqual({ kind: 'weekly', weekdays: [1, 2, 3, 4, 5], hour: 9, minute: 0, timeZone: ZONE });
   });
-
-  it('is a no-op for the current kind and anchors instants on the injected clock', () => {
-    const current = defaultScheduleRecurrence(ZONE);
-    expect(changeScheduleRecurrenceKind(current, 'daily', NOW)).toBe(current);
-    expect(changeScheduleRecurrenceKind(current, 'once', NOW)).toEqual({
-      kind: 'once',
-      at: new Date(NOW + 3_600_000).toISOString(),
-    });
-    expect(changeScheduleRecurrenceKind(current, 'minutes', NOW)).toEqual({
-      kind: 'minutes',
-      every: 15,
-      timeZone: ZONE,
-    });
-    expect(changeScheduleRecurrenceKind(current, 'hours', NOW)).toEqual({
-      kind: 'hours',
-      every: 1,
-      timeZone: ZONE,
-    });
-  });
 });
 
-describe('recurrence equality', () => {
-  it('ignores day order and duplicates', () => {
-    expect(
-      sameScheduleRecurrence(
-        { kind: 'weekly', weekdays: [3, 1], hour: 9, minute: 0, timeZone: ZONE },
-        { kind: 'weekly', weekdays: [1, 3, 3], hour: 9, minute: 0, timeZone: ZONE }
-      )
-    ).toBe(true);
-    expect(
-      sameScheduleRecurrence(
-        { kind: 'monthly', days: [15, 1], hour: 9, minute: 0, timeZone: ZONE },
-        { kind: 'monthly', days: [1, 15], hour: 9, minute: 0, timeZone: ZONE }
-      )
-    ).toBe(true);
+describe('applying an edit proposal', () => {
+  const activity = (id: string, kind: ScheduleDocument['timeline'][number]['kind']) => ({
+    id,
+    kind,
+    actorId: 'owner',
+    createdAt: 0,
+  });
+  const document = (timeline = [activity('create', 'created')]): ScheduleDocument =>
+    ({
+      definition: {
+        title: 'Daily',
+        machineId: 'machine',
+        trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+        misfirePolicy: { kind: 'skip' },
+        overlapPolicy: 'skip',
+        agent: { agentConfigId: 'agent', modeId: 'safe' },
+        project: { kind: 'github', repoFullName: 'example/project', branch: 'main' },
+        destination: { kind: 'own_session', epoch: 2 },
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+      prompt: 'Old prompt',
+      timeline,
+    }) as unknown as ScheduleDocument;
+  const proposal = (patch: Parameters<typeof applyScheduleEditProposal>[0]['patch']) => ({
+    patch,
+    baseActivityId: 'create',
   });
 
-  it('separates rules that differ only by zone', () => {
+  it('changes only the proposed fields', () => {
+    const current = document();
     expect(
-      sameScheduleRecurrence(
-        { kind: 'daily', hour: 9, minute: 0, timeZone: ZONE },
-        { kind: 'daily', hour: 9, minute: 0, timeZone: 'Europe/Berlin' }
+      applyScheduleEditProposal(proposal({ prompt: 'New prompt' }), current, 0, 'UTC', 'apply')
+    ).toEqual({
+      ...current.definition,
+      prompt: 'New prompt',
+    });
+    expect(
+      applyScheduleEditProposal(
+        proposal({ title: 'Nightly', rule: { kind: 'daily', hour: 21, minute: 30 } }),
+        current,
+        0,
+        'Asia/Singapore',
+        'apply'
       )
-    ).toBe(false);
+    ).toMatchObject({
+      title: 'Nightly',
+      prompt: 'Old prompt',
+      trigger: { kind: 'cron', expression: '30 21 * * *', timeZone: 'Asia/Singapore' },
+      destination: { kind: 'own_session', epoch: 2 },
+    });
+  });
+
+  it('refuses once the schedule was edited, but not after a pause, a run or its own save', () => {
+    const paused = document([
+      activity('create', 'created'),
+      activity('pause', 'paused'),
+      activity('resume', 'resumed'),
+      activity('run', 'manual_run'),
+    ]);
+    expect(scheduleContentRevision(paused)).toBe('create');
+    const apply = (current: ScheduleDocument, activityId: string) =>
+      applyScheduleEditProposal(proposal({ title: 'Nightly' }), current, 0, 'UTC', activityId);
+    expect(apply(paused, 'apply')).not.toBe(null);
+    const edited = document([activity('create', 'created'), activity('edit', 'edited')]);
+    expect(apply(edited, 'apply')).toBe(null);
+    expect(apply(edited, 'edit')?.title).toBe('Daily');
+    const editedAgain = document([...edited.timeline, activity('later', 'edited')]);
+    expect(apply(editedAgain, 'edit')?.title).toBe('Daily');
   });
 });

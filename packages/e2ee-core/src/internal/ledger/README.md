@@ -8,16 +8,20 @@ stateful workflows in this directory; see [workflows](../../../docs/workflows.md
 ```text
 caller-pinned genesis + expected (head, length) + raw records
   bounded canonical parsing
-  predecessor check + [P07](../../../README.md)-a strict signature verification
-  Org/member/kind-bound join or possession proof
+  predecessor check + checkpoint position (129·k) and state-digest check
+  composite ML-DSA-65 + ECDSA-P384 signature by the signer's control key
+  (possession evidence is verified off the ledger before admission)
   permission from preceding state
   private state transition
   expected endpoint check
   opaque verified view
 ```
 
-`decodeRecord` returns **unverified** inspection data. `hashRecordBytes` and the
-three signing-byte helpers compute bytes, never authority. `verifyLedger` audits
+`decodeRecord` returns **unverified** inspection data. `hashRecordBytes` and
+`hashRecordBody` compute bytes, never authority. Records are `[body,
+controlSignature]` (formats-v1 §4); the record hash covers the body only, and records
+name devices by deviceId. Possession evidence (`verifyMemberEvidence`,
+`verifyDeviceEvidence`) is checked by the admitting device and the host, never by replay. `verifyLedger` audits
 from the caller's independently pinned genesis. `extendLedger` accepts only an
 actual view returned by this module, clones its private state, and publishes a new
 view only after the entire suffix and checkpoint pass. Failure reports the record
@@ -48,24 +52,26 @@ extends exactly like the exported one; the next record must name its head. It
 keeps every device's historical author but reports original epoch publication
 records as unavailable. Never restore another party's bytes;
 that is what endorsed snapshots are for. Retained bytes are current-format only
-(envelope version 2); any other version fails with `unknown-version`, and the
-caller rebuilds them by one full replay.
+(retained state v7, formats-v1 §8); any other version fails with `unknown-version`,
+and the caller rebuilds them by one full replay.
 
-Preserved candidate v1 arrays/domains: genesis, admit Member, set role, admit own
+Ledger v2 operations (formats-v1 §4.4): genesis, admit Member, set role, admit own
 device, revoke own device, transfer Owner, publish epoch. Owner/Admin personal
 devices may invite and rotate; only Owner personal devices change roles or transfer
 Owner. Recovery devices only admit their own personal devices. Revocation affects
 only its target, records never create an approval ancestry tree, and Owner retains
 a personal/recovery path. Retired signing/encryption keys, member IDs, closed join
 requests and epoch commitments remain replay facts. Legacy tag 2 removal is rejected:
-it violates the already adopted atomic removal/rotation rule; [P12](../../../README.md) owns the current tag8 transition.
+independent removal uses capability-gated tag 10, while [P12](../../../README.md) retains the tag8 transition.
 Tag 9 declares capabilities: Owner/Admin personal devices list strictly ascending
-nonzero u32 codes, monotonically. This verifier implements none, so a genuine
-declaration ends verification at its position with `upgrade-required` rather than
-an invalid-ledger code. The v1 arrays and domains above become permanent at the
-first production creation; see the
-[frozen vector](../../../test/ledger-v1-vector.json) and
+nonzero u32 codes, monotonically. Capability 1 enables tag10 `[10, membershipId]`: Owner may remove any non-Owner; Admin may remove only Member/Guest. Removal drops all current devices, retains retired identities and authors, preserves the epoch and sets advisory rotationRequired. Unknown genuine declarations end verification with `upgrade-required`. Declared capabilities are monotonic and preserved by snapshot/retained state v7. Tag 12
+revokes another own device and publishes the next epoch in one record, valid exactly when
+tag 5 then tag 7 would be; tag 13 checkpoints occupy positions 129·k only. The arrays and
+domains above become permanent at the first production creation; see the
+[independent vector](../../../test/ledger-v2-vector.json) and
 [format compatibility](../../../../../specs/e2ee-foundations.md#format-compatibility).
+The [post-quantum signature proposal](../../../../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would change the arrays, domains and signatures above before then.
 
 Join `expiresAt` remains a signed nullable field; pure historical replay does not
 consult a current wall clock. Online request expiry/admission belongs to a future
@@ -81,7 +87,8 @@ so it returns the admission-bound user/member identity even after revocation,
 also from an endorsed snapshot or retained state. Unknown/fake views fail.
 `contentPermissions(view, device)` separates current host write admission from
 honest new-content sealing: active non-Guest personal/machine devices may write,
-Recovery never writes, and a pending rotation additionally blocks new seals.
+Recovery never writes. Pending manual rotation is advisory: administrators should
+update keys without blocking active writers or new seals.
 Permission is relative to the caller-selected verified endpoint; freshness and
 scope binding remain caller obligations. Every query requires the module-created
 view, not an inspection object. Snapshot endorsement/import uses the separate entry below; delivery is a key workflow. Product integration remains separate.
@@ -101,7 +108,7 @@ forks and fabricated views; it does not discover globally latest state. `Verifie
 
 `prepareLedgerRecord` prepares canonical ordinary body CBOR against a
 real verified view before any signing. Permission and nested possession proofs use
-the same replay checks. `signLedgerRecord` borrows a DeviceSigner and verifies
+the same replay checks. `signLedgerRecord` borrows a `DeviceKeySigner` and verifies
 its output through fixed signature verification and complete ledger extension.
 Only registered proposals are accepted; signing bytes and caller inputs are copies.
 
@@ -110,40 +117,23 @@ Execute signing once, then persist and submit the returned original bytes throug
 proposal is not a durable command. The parent is fixed, and a competing suffix
 requires CAS conflict handling, never automatic re-signing or rebasing. This entry
 does not create genesis, discover freshness, generate/store private keys, or own
-transport. Legacy removal remains rejected.
+transport. Legacy tag2 remains rejected; use RemoveMember/tag10 after DeclareCapabilities([1]).
 
 [Signing durability decisions](../../../../../.agents/notes/implemented/architecture/2026-10-15-e2ee-current-decisions.md#durability-and-lifecycle)
 and [source/destination fingerprints](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/src/ledger/signing-provenance.json).
 
-## Authenticated permission snapshots
+## Checkpoint snapshots and comparison notes
 
-The snapshot functions use snapshot body version 2
-(the compact state; any other version is `unknown-version`) and the snapshot/v1,
-head-attest/v1 and snapshot-digest/v2 domains. Caller-pinned
-external qualification must include genesis, exact head/count, endorser key,
-membership, Owner/Admin role and personal kind. Missing role facts never default
-from signed self-claims or journal data. These are externally confirmed facts; the
-library checks consistency, not their acquisition or global freshness. An optional
-complete-state digest pin supplements, never replaces, that role qualification.
-
-`snapshotTrustFromView` instead derives same-position qualification from a genuine
-view into a private token. The snapshot must exactly match its actual complete
-state; cloned tokens fail. This path returns that prior view and preserves its audit
-provenance. `authenticateLedgerSnapshotEvidence` is the fallback when only identity/
-position pins exist: its result is signature evidence with role claims, not a view.
-
-External bootstrap views expose verification=`endorsed-snapshot` and historyStart.
+Checkpoint joins use snapshot v7 (`state-v7.ts`, formats-v1 §7) verified against
+the tag 13 checkpoint record's `stateDigest` via `verifyCheckpointJoin`. External
+bootstrap views expose verification=`endorsed-snapshot` and `historyStart`.
 They carry a genuine starting head and verified later hashes using an explicit
-offset, without invented pre-snapshot history. `extendLedger` checks every suffix
+offset, without invented pre-checkpoint history. `extendLedger` checks every suffix
 record and its previous hash/count. Continuation cannot skip an unknown prefix.
-Full audit remains `verifyLedger`; signatures/endorsement are not that audit.
+Full audit remains `verifyLedger`.
 
 `historicalContentIdentity` answers from the device and membership history that
-full replay, snapshot import and retained restore all carry; an unknown device fails.
-
-`signLedgerSnapshot` borrows DeviceSigner, signs/verifies the canonical body and
-head attestation, then checks a real continuation and current management eligibility.
-Its producer metadata must not be copied into receiver trust automatically.
+full replay, checkpoint join and retained restore all carry; an unknown device fails.
 
 `compareNotes` returns raw same/conflict/lag results without independent confirmation.
 `confirmIndependentComparison` requires a caller-obtained exact tuple from manual
@@ -173,8 +163,8 @@ database tampering is outside the whitepaper's threat model. Behavior:
 Current tag8 is `[8, membershipId, nextEpoch, commitment, previousEpochKey]`.
 It removes a non-Owner member and all its current devices while installing the
 next commitment/history packet in one transition. Only the pre-state Owner's
-personal device may sign it. Current snapshot-v1 already contains the resulting
+personal device may sign it. Current snapshot v6 contains the resulting
 members/devices, epoch, history packets and used identities; the same-point state
 digest is identical after full replay or independently qualified snapshot replay.
 Historical authors are retained when their history is available. No second snapshot
-format, capability-negotiation layer, old-tag2 reader or dual emission is added.
+format, old-tag2 reader or dual emission is added. Independent tag10 removal is the MVP action; later tag7 publication is optional manual work.

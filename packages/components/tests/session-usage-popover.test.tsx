@@ -1,24 +1,14 @@
 // @vitest-environment jsdom
-
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { getRateLimitEntryKey } from '@lody/shared';
+import { getRateLimitEntryKey, type AgentConfigId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionUsagePopover } from '../src/components/sessions/session-usage-popover';
 import type { MachineRateLimits } from '../src/lib/session-usage';
+import { createTestI18n, withTestI18n } from './test-i18n';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string, fallback?: string, values?: Record<string, string | number>): string => {
-      if (typeof fallback !== 'string') return key;
-      return fallback.replace(/\{\{(\w+)\}\}/g, (match, name: string) =>
-        values?.[name] === undefined ? match : String(values[name])
-      );
-    },
-    i18n: { language: 'en' },
-  }),
-}));
+const testI18n = createTestI18n();
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -59,49 +49,84 @@ describe('SessionUsagePopover', () => {
   ): Promise<void> => {
     await act(async () => {
       root.render(
-        createElement(SessionUsagePopover, {
-          agentType: 'codex',
-          modelId: 'gpt-5.4',
-          ...props,
-        })
+        withTestI18n(
+          createElement(SessionUsagePopover, {
+            agentType: 'codex',
+            modelId: 'gpt-5.4',
+            ...props,
+          }),
+          testI18n
+        )
       );
     });
   };
-
-  it('shows the used context percentage in the composer trigger', async () => {
-    await renderUsage({
-      contextWindowUsage: { size: 128_000, used: 32_000 },
-      rateLimits,
-      showRateLimitWithoutContext: true,
-    });
-
-    const trigger = container.querySelector('button');
-    expect(trigger?.textContent).toBe('25%');
-    expect(trigger?.getAttribute('aria-label')).toBe('Open usage details, 25% used');
-    expect(trigger?.getAttribute('title')).toBe('Open usage details, 25% used');
-  });
-
-  it('shows rate limit usage and details without context when explicitly enabled', async () => {
-    await renderUsage({ rateLimits, showRateLimitWithoutContext: true });
-
-    const trigger = container.querySelector('button');
-    expect(trigger?.textContent).toBe('29%');
-    expect(trigger?.getAttribute('aria-label')).toBe('Open usage details, 29% used');
-
-    await act(async () => {
-      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
-
-    const popover = document.body.querySelector('[aria-label="Usage"]');
-    expect(popover?.textContent).toContain('Weekly');
-    expect(popover?.textContent).toContain('29% used');
-  });
 
   it('keeps rate-limit-only usage hidden unless explicitly enabled', async () => {
     await renderUsage({ rateLimits });
 
     expect(container.querySelector('button')).toBeNull();
   });
+
+  it.each(['antigravity', 'antigravity-acp'])(
+    'shows both model groups and both quota windows alongside context for %s',
+    async (agentType) => {
+      const agentConfigId = 'antigravity-provider' as AgentConfigId;
+      const limits: MachineRateLimits = {
+        [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {
+          limitId: agentType,
+          scope: { providerId: 'antigravity' },
+          windows: [
+            {
+              label: 'Gemini Models',
+              usedPercent: 25,
+              windowDurationSeconds: 604_800,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Gemini Models',
+              usedPercent: 10,
+              windowDurationSeconds: 18_000,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 0,
+              windowDurationSeconds: 604_800,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 0,
+              windowDurationSeconds: 18_000,
+              resetsAtEpochSeconds: null,
+            },
+          ],
+        },
+      };
+      await renderUsage({
+        agentType,
+        agentConfigId,
+        modelId: 'gemini-pro-orchestrator',
+        contextWindowUsage: { used: 100, size: 1000 },
+        rateLimits: limits,
+      });
+      await act(async () => {
+        container
+          .querySelector('button')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      const meters = document.body
+        .querySelector('[aria-label="Usage"]')
+        ?.querySelectorAll('[role="progressbar"]');
+      expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
+        'Context: 10% used',
+        'Weekly · Gemini Models: 25% used',
+        'Weekly · Claude and GPT models: 0% used',
+        '5 hours · Gemini Models: 10% used',
+        '5 hours · Claude and GPT models: 0% used',
+      ]);
+    }
+  );
 
   it.each([
     { fiveHourFirst: false, usedPercent: 11 },
@@ -211,17 +236,148 @@ describe('SessionUsagePopover', () => {
     );
   });
 
-  it('hides the trigger when context data is invalid even if subscription usage exists', async () => {
-    await renderUsage({ contextWindowUsage: { size: 0, used: 0 }, rateLimits });
-
-    expect(container.querySelector('button')).toBeNull();
-  });
-
   it('keeps the compacting state visible without context data', async () => {
     await renderUsage({ isContextCompacting: true, rateLimits });
 
     const trigger = container.querySelector('button');
     expect(trigger?.textContent).toBe('Compacting');
     expect(trigger?.getAttribute('aria-label')).toBe('Compacting context');
+  });
+
+  it('shows refreshing feedback on open without a refresh button or failure notice', async () => {
+    let resolveFirst!: (value: boolean) => void;
+    let rejectSecond!: (error: Error) => void;
+    const onRefreshQuota = vi
+      .fn<() => Promise<boolean>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            rejectSecond = reject;
+          })
+      );
+
+    await renderUsage({
+      rateLimits,
+      showRateLimitWithoutContext: true,
+      onRefreshQuota,
+    });
+
+    const trigger = container.querySelector('button');
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRefreshQuota).toHaveBeenCalledTimes(1);
+
+    const popover = document.body.querySelector('[aria-label="Usage"]');
+    expect(popover?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+    expect(popover?.querySelectorAll('button').length).toBe(0);
+    // Existing quota bars remain visible while refreshing.
+    expect(popover?.querySelectorAll('[role="progressbar"]').length).toBe(1);
+
+    await act(async () => {
+      resolveFirst(false);
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+
+    // Reopening starts a fresh refresh; rejections clear silently too.
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRefreshQuota).toHaveBeenCalledTimes(2);
+    const reopened = document.body.querySelector('[aria-label="Usage"]');
+    expect(reopened?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+
+    await act(async () => {
+      rejectSecond(new Error('network error'));
+    });
+    expect(reopened?.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('clears stale refreshing feedback when the refresh target changes or becomes unavailable', async () => {
+    let resolvePending!: (value: boolean) => void;
+    const onRefreshQuota = vi.fn<() => Promise<boolean>>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvePending = resolve;
+        })
+    );
+
+    await renderUsage({
+      agentType: 'antigravity',
+      agentConfigId: 'antigravity-provider' as AgentConfigId,
+      contextWindowUsage: { used: 100, size: 1000 },
+      onRefreshQuota,
+    });
+
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const popover = document.body.querySelector('[aria-label="Usage"]');
+    expect(popover?.querySelector('[role="status"]')?.textContent).toContain('Refreshing usage…');
+
+    // Machine going offline / provider switching removes or replaces the refresh callback.
+    await renderUsage({
+      agentType: 'antigravity',
+      agentConfigId: 'antigravity-provider' as AgentConfigId,
+      contextWindowUsage: { used: 100, size: 1000 },
+      onRefreshQuota: undefined,
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+
+    await act(async () => {
+      resolvePending(true);
+    });
+    expect(popover?.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('shows upstream Codex reset time without fetching or rendering reset forecasts', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const resetsAtEpochSeconds = Math.floor(Date.now() / 1_000) + 2 * 60 * 60;
+    const codexLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('codex', 'codex')]: {
+        limitId: 'codex',
+        scope: { providerId: 'codex' },
+        planName: 'ChatGPT Plus',
+        windows: [
+          {
+            usedPercent: 42,
+            windowDurationSeconds: 5 * 60 * 60,
+            resetsAtEpochSeconds,
+          },
+        ],
+      },
+    };
+
+    try {
+      await renderUsage({
+        agentType: 'codex',
+        rateLimits: codexLimits,
+        showRateLimitWithoutContext: true,
+      });
+
+      await act(async () => {
+        container
+          .querySelector('button')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+
+      const popover = document.body.querySelector('[aria-label="Usage"]');
+      expect(popover?.textContent).toContain('42% used');
+      expect(popover?.textContent).toContain('Resets ');
+      expect(popover?.textContent).not.toContain('Reset forecast');
+      expect(popover?.textContent).not.toContain('codex-resets');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

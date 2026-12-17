@@ -17,7 +17,10 @@ only tells global dispatch to yield for events originating in its subtree.
   dispatch honor it; do not add screen-specific filters elsewhere.
 - `built-ins.ts` registers `when: () => false` placeholders so configurable shortcuts
   remain visible when their real component is unmounted. A mounted implementation
-  shadows the placeholder and removal restores it.
+  shadows the placeholder and removal restores it. A command that belongs to an
+  experiment is not a built-in: its placeholder is registered by an always-mounted
+  component of that experiment, before the routes, so it is listed only while the
+  experiment is on and never masks the mounted command.
 - The registry is a per-id stack. Multiple `register` calls push implementations and
   the most recently mounted one wins. Hidden retained tabs/toolbars must pass
   `enabled=false` to `useCommand` or they can shadow the active surface.
@@ -42,6 +45,14 @@ only tells global dispatch to yield for events originating in its subtree.
   `CommandShortcutHost` owns the renderer lifecycle, TanStack Hotkeys owns parsing/matching, and
   `user-bindings.ts` owns the storage subscription so changes take effect in all open
   windows. `[]` explicitly unbinds all defaults and `null` restores defaults.
+- Docked browser preview focus (`preview-focus-capture.ts`) stays outside `KeyScope`
+  because cross-origin iframes and native `WebContentsView`s do not deliver DOM targets
+  to the host document and must yield even `allowInTextInput: true` commands, raw
+  window keydown shortcuts, `useSidebarShortcutHold`, and Electron `native-tab-behavior`.
+  `leavePreviewFocus` drops a lease passively without moving DOM focus; only
+  `exitPreviewFocus` (Esc or the toolbar pill) restores focus to Lody. `managed-iframe`
+  leases sync `app.setPreviewShortcutPassthrough`; `native-web-contents` leases never
+  re-drive main because `PublicBrowserService` already owns native view focus.
 
 ## File responsibilities
 
@@ -59,6 +70,8 @@ only tells global dispatch to yield for events originating in its subtree.
 - `format.ts`: platform-aware binding/part presentation.
 - `platform.ts`, `types.ts`, `use-commands.ts`, `palette-state.ts`, and `index.ts` provide
   runtime detection, contracts, React registration helpers, state, and exports.
+- `preview-focus-capture.ts`: docked preview focus lease store (`managed-iframe` vs
+  `native-web-contents`), main-process passthrough sync, and `app.previewFocusExit` dispatch.
 
 ## UI wiring
 

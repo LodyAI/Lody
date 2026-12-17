@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { type MachineId } from '@lody/shared';
-import { onlineMachineIdsAtom } from '@/atoms/presence';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 
@@ -33,7 +33,7 @@ export function useMachineFlockAgentConfigsForMachineIds(
   requestedMachineIds: readonly (MachineId | string | null | undefined)[],
   options: UseMachineFlockAgentConfigsOptions = {}
 ): void {
-  const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
+  const onlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const machineIdsKey = useMemo(
     () => normalizeMachineIds(requestedMachineIds).join('\0'),
     [requestedMachineIds]

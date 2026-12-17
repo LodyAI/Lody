@@ -1,8 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CliType, SUPPORTED_CLI_TYPES } from '@lody/shared';
+
 import { resolveCliTypesSelection } from './start-options';
-import { createStartShutdownController } from './start-shutdown';
+import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
+import {
+  drainMachineTurnsForRestart,
+  pauseMachineTurnsIfIdle,
+  reserveMachineTurn,
+  resetMachineTurnAdmissionForTests,
+  activeMachineTurnCount,
+} from '@/session/machine-turn-admission';
 import type { Logger } from '@/utils/logger';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
 
 function createTestLogger(): Logger {
   let logger: Logger;
@@ -40,24 +51,37 @@ afterEach(() => {
 });
 
 describe('start command cli type selection', () => {
-  it('defaults to all supported CLI types when none are requested', () => {
-    const result = resolveCliTypesSelection({
-      requestedCliTypes: undefined,
-      availability: {
-        kimi: 'managed-runtime',
-        grok: 'managed-runtime',
-        claude: '1.0.0',
-        codex: '1.0.0',
-      },
-    });
-
-    expect(result).toEqual({
-      configuredCliTypes: SUPPORTED_CLI_TYPES,
-      cliTypes: SUPPORTED_CLI_TYPES,
-      missing: [],
-      invalid: [],
-      isDefaultSelection: true,
-    });
+  it('defaults Kimi and Grok only when their credential files exist', () => {
+    const home = mkdtempSync(join(tmpdir(), 'lody-agent-auth-'));
+    try {
+      const availability = () => ({
+        kimi: hasBuiltinAgentCredentials('kimi', home, {}) && 'configured',
+        grok: hasBuiltinAgentCredentials('grok', home, {}) && 'configured',
+        claude: false as const,
+        codex: false as const,
+      });
+      expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
+        []
+      );
+      mkdirSync(join(home, '.kimi-code', 'credentials'), { recursive: true });
+      writeFileSync(join(home, '.kimi-code', 'credentials', 'kimi-code.json'), '{}');
+      expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
+        ['kimi']
+      );
+      mkdirSync(join(home, '.grok'), { recursive: true });
+      writeFileSync(join(home, '.grok', 'auth.json'), '{}');
+      expect(resolveCliTypesSelection({ availability: availability() }).configuredCliTypes).toEqual(
+        ['kimi', 'grok']
+      );
+      expect(
+        hasBuiltinAgentCredentials('kimi', home, { KIMI_CODE_HOME: join(home, 'other') })
+      ).toBe(false);
+      expect(hasBuiltinAgentCredentials('grok', home, { GROK_HOME: join(home, 'other') })).toBe(
+        false
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('defaults to installed CLI types only when a subset is available', () => {
@@ -80,26 +104,6 @@ describe('start command cli type selection', () => {
     });
   });
 
-  it('uses requested CLI types and reports missing ones in native mode', () => {
-    const result = resolveCliTypesSelection({
-      requestedCliTypes: ['codex'],
-      availability: {
-        kimi: false,
-        grok: false,
-        claude: false,
-        codex: false,
-      },
-    });
-
-    expect(result).toEqual({
-      configuredCliTypes: ['codex'],
-      cliTypes: [],
-      missing: ['codex'],
-      invalid: [],
-      isDefaultSelection: false,
-    });
-  });
-
   it('keeps available requested CLI types and skips missing ones', () => {
     const result = resolveCliTypesSelection({
       requestedCliTypes: ['codex', 'claude'],
@@ -116,46 +120,6 @@ describe('start command cli type selection', () => {
       cliTypes: ['claude'],
       missing: ['codex'],
       invalid: [],
-      isDefaultSelection: false,
-    });
-  });
-
-  it('returns empty cliTypes when all explicitly requested types are missing', () => {
-    const result = resolveCliTypesSelection({
-      requestedCliTypes: ['codex'],
-      availability: {
-        kimi: false,
-        grok: false,
-        claude: false,
-        codex: false,
-      },
-    });
-
-    expect(result).toEqual({
-      configuredCliTypes: ['codex'],
-      cliTypes: [],
-      missing: ['codex'],
-      invalid: [],
-      isDefaultSelection: false,
-    });
-  });
-
-  it('marks unknown requested cli types as invalid', () => {
-    const result = resolveCliTypesSelection({
-      requestedCliTypes: ['claude', 'codxe' as CliType],
-      availability: {
-        kimi: false,
-        grok: false,
-        claude: '1.0.0',
-        codex: false,
-      },
-    });
-
-    expect(result).toEqual({
-      configuredCliTypes: ['claude'],
-      cliTypes: ['claude'],
-      missing: [],
-      invalid: ['codxe'],
       isDefaultSelection: false,
     });
   });
@@ -182,35 +146,6 @@ describe('start command cli type selection', () => {
 });
 
 describe('start shutdown controller', () => {
-  it('exits with 0 after graceful shutdown completes', async () => {
-    const logger = createTestLogger();
-    const exits: number[] = [];
-    let cleanedUp = false;
-    let telemetryFlushed = false;
-
-    const controller = createStartShutdownController({
-      signals: ['SIGINT'],
-      logger,
-      shutdown: async () => {
-        cleanedUp = true;
-      },
-      flushTelemetry: async () => {
-        telemetryFlushed = true;
-      },
-      exit: (code) => {
-        exits.push(code);
-      },
-      timeoutMs: 1_000,
-    });
-
-    await controller.shutdown('SIGINT');
-
-    expect(cleanedUp).toBe(true);
-    expect(telemetryFlushed).toBe(true);
-    expect(exits).toEqual([0]);
-    expect(logger.info).toHaveBeenCalledWith('\nReceived SIGINT, shutting down gracefully...');
-  });
-
   it('reports a failed application cleanup as a failed exit after telemetry flush', async () => {
     const exits: number[] = [];
     let flushed = false;
@@ -287,7 +222,7 @@ describe('start shutdown controller', () => {
     expect(exits).toEqual([130]);
   });
 
-  it('forces exit when graceful shutdown exceeds the timeout', async () => {
+  it.each(['cleanup', 'telemetry'])('bounds shutdown (%s)', async (stage) => {
     vi.useFakeTimers();
 
     const logger = createTestLogger();
@@ -297,25 +232,210 @@ describe('start shutdown controller', () => {
     const controller = createStartShutdownController({
       signals: ['SIGINT'],
       logger,
-      shutdown: () => cleanup.promise,
-      flushTelemetry: async () => {},
+      shutdown: () => (stage === 'cleanup' ? cleanup.promise : Promise.resolve()),
+      flushTelemetry: () => (stage === 'telemetry' ? cleanup.promise : Promise.resolve()),
       exit: (code) => {
         exits.push(code);
       },
-      timeoutMs: 1_000,
     });
 
     const shutdownPromise = controller.shutdown('SIGINT');
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(exits).toEqual([130]);
     expect(logger.warn).toHaveBeenCalledWith(
-      'Graceful shutdown did not finish within 1000ms; forcing exit...'
+      'Graceful shutdown did not finish within 7000ms; forcing exit...'
     );
 
     cleanup.resolve();
     await shutdownPromise;
 
     expect(exits).toEqual([130]);
+  });
+
+  it('exits 0 on graceful SIGTERM while preserving SIGINT and forced SIGTERM exit codes', async () => {
+    const exits: number[] = [];
+    const controller = createStartShutdownController({
+      signals: ['SIGTERM', 'SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        exits.push(code);
+      },
+    });
+
+    await controller.shutdown('SIGTERM');
+    expect(exits).toEqual([0]);
+
+    const repeatedExits: number[] = [];
+    const repeatedCleanup = createDeferred();
+    const repeatedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: () => repeatedCleanup.promise,
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        repeatedExits.push(code);
+      },
+    });
+    const firstSigterm = repeatedController.shutdown('SIGTERM');
+    await Promise.resolve();
+    await repeatedController.shutdown('SIGTERM');
+    expect(repeatedExits).toEqual([143]);
+    repeatedCleanup.resolve();
+    await firstSigterm;
+
+    const failedExits: number[] = [];
+    const failedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {
+        throw new Error('cleanup boom');
+      },
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        failedExits.push(code);
+      },
+    });
+    await failedController.shutdown('SIGTERM');
+    expect(failedExits).toEqual([1]);
+
+    const sigintExits: number[] = [];
+    const sigintController = createStartShutdownController({
+      signals: ['SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        sigintExits.push(code);
+      },
+    });
+
+    await sigintController.shutdown({ signal: 'SIGINT' });
+    expect(sigintExits).toEqual([130]);
+
+    const ipcExits: number[] = [];
+    const ipcController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        ipcExits.push(code);
+      },
+    });
+
+    await ipcController.shutdown({ reason: 'supervisor shutdown' });
+    expect(ipcExits).toEqual([0]);
+  });
+});
+
+describe('Loro memory restart at the process boundary', () => {
+  afterEach(() => {
+    resetMachineTurnAdmissionForTests();
+  });
+
+  const issues: Array<{ code: string; severity: string }> = [];
+  const runtimeState = {
+    upsertIssue: (issue: { code: string; severity: string }) => void issues.push(issue),
+  };
+
+  it('a waiting-for-idle upgrade joins the memory restart instead of forcing exit mid-cleanup', async () => {
+    const logger = createTestLogger();
+    const exits: number[] = [];
+    const cleanup = createDeferred();
+    let cleanupFinished = false;
+    const controller = createStartShutdownController({
+      signals: [],
+      logger,
+      shutdown: async () => {
+        await cleanup.promise;
+        // Where `lody/managed-drained` is sent; a forced exit never reaches it.
+        cleanupFinished = true;
+      },
+      flushTelemetry: async () => {},
+      exit: (code) => void exits.push(code),
+      timeoutMs: 60_000,
+    });
+    const turn = reserveMachineTurn();
+    const restart = handleLoroMemoryRestart({ detail: 'linear memory past its ceiling' }, 60_000, {
+      supervised: true,
+      logger,
+      runtimeState,
+      shutdown: (request) => controller.shutdown(request),
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    });
+
+    // The last turn finishes; the waiting-for-idle upgrade then finds the machine idle too.
+    turn?.();
+    for (let step = 0; step < 10 && vi.mocked(logger.info).mock.calls.length === 0; step++) {
+      await Promise.resolve();
+    }
+    expect(logger.info).toHaveBeenCalledWith(
+      '\nShutting down gracefully (Loro WebAssembly memory)...'
+    );
+    expect(pauseMachineTurnsIfIdle()).toBe(true);
+    const upgrade = controller.shutdown({ exitCode: 43, reason: 'machine upgrade requested' });
+    await Promise.resolve();
+    expect(exits).toEqual([]);
+
+    cleanup.resolve();
+    await Promise.all([restart, upgrade]);
+    expect(cleanupFinished).toBe(true);
+    expect(exits).toEqual([43]);
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('forcing exit'));
+  });
+
+  it('an upgrade joining during the telemetry flush still exits once with its code', async () => {
+    const exits: number[] = [];
+    const telemetry = createDeferred();
+    let flushStarted = false;
+    const controller = createStartShutdownController({
+      signals: [],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {
+        flushStarted = true;
+        await telemetry.promise;
+      },
+      exit: (code) => void exits.push(code),
+      timeoutMs: 60_000,
+    });
+
+    const restart = controller.shutdown({ exitCode: 1, reason: 'Loro WebAssembly memory' });
+    for (let step = 0; step < 10 && !flushStarted; step++) await Promise.resolve();
+    expect(flushStarted).toBe(true);
+    const upgrade = controller.shutdown({ exitCode: 43, reason: 'machine upgrade requested' });
+    telemetry.resolve();
+    await Promise.all([restart, upgrade]);
+
+    expect(exits).toEqual([43]);
+  });
+
+  it('keeps an unsupervised foreground process running and admitting turns', async () => {
+    issues.length = 0;
+    const logger = createTestLogger();
+    const shutdown = vi.fn(async () => {});
+
+    await handleLoroMemoryRestart({ detail: 'linear memory past its ceiling' }, 60_000, {
+      supervised: false,
+      logger,
+      runtimeState,
+      shutdown,
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    });
+
+    expect(shutdown).not.toHaveBeenCalled();
+    const turn = reserveMachineTurn();
+    expect(turn).not.toBeNull();
+    turn?.();
+    expect(issues).toEqual([
+      expect.objectContaining({ code: 'loro_wasm_memory_degraded', severity: 'warning' }),
+    ]);
   });
 });

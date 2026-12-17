@@ -1,3 +1,5 @@
+import { Immer, enablePatches, type Patch } from 'immer';
+import type { AgentHistoryMutationPath } from '../acp/history-apply';
 import { markAssistantTurnFinished } from './assistant-finalize';
 import { planOperationProgress, planOperationCompletion } from './operation-progress';
 import type { StoredLodyOperation } from '../session-orchestration';
@@ -47,9 +49,11 @@ export type HistoryAction =
       kind: 'user-status';
       turnId: string;
       status: SessionTurnStatus;
-      cancellationReason?: 'user_stop';
+      cancellationReason?: 'user_stop' | 'machine_update';
       requeueUndelivered?: boolean;
       onlyPendingApply?: boolean;
+      /** Settle only input no execution has claimed: every copy is still pending or seen. */
+      onlyAwaitingStart?: boolean;
       deliveredSteer?: boolean;
       /** Execution-owned steer projection cannot regress a terminal or ordinary input. */
       steerProjection?: boolean;
@@ -70,7 +74,18 @@ export type HistoryAction =
   | { kind: 'upsert-turn'; turn: SessionEntry; beforeTurnId?: string; beforeLastUser?: boolean }
   | { kind: 'remove-turn'; turnId: string }
   | { kind: 'agent-warning'; turn: SessionEntry; message: string }
-  | { kind: 'file-backfilled'; fileId: string; relayFileId: string };
+  | {
+      kind: 'image-backfilled';
+      localImageId: string;
+      machineId: string;
+      image: import('../ai').SessionImagePayload;
+    }
+  | {
+      kind: 'file-backfilled';
+      fileId: string;
+      relayFileId: string;
+      encryption?: import('../encrypted-attachment').EncryptedAttachment;
+    };
 
 /** Which actions can be committed by reading exactly one body. */
 export function historyActionTarget(action: HistoryAction): string | undefined {
@@ -127,6 +142,11 @@ function applyUserStatus(
     if (!STEER_PROJECTABLE_USER_STATUSES.includes(canonical.status)) return false;
     for (const copy of copies)
       if (STEER_PROJECTABLE_USER_STATUSES.includes(copy.status)) write(copy);
+    return true;
+  }
+  if (action.onlyAwaitingStart) {
+    if (copies.some((copy) => copy.status !== 'pending' && copy.status !== 'seen')) return false;
+    for (const copy of copies) write(copy);
     return true;
   }
   if (action.requeueUndelivered || action.onlyPendingApply) {
@@ -236,15 +256,16 @@ export function applyHistoryAction(
     case 'permission-request': {
       let ownerFound = false;
       let matched = false;
-      for (const entry of history)
+      for (const entry of history) {
+        if (entry.finished === true || typeof entry.endedAt === 'number') continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
           ownerFound = true;
-          if (entry.finished === true || typeof entry.endedAt === 'number') return item;
           matched = true;
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
+      }
       const last = history.at(-1);
       if (
         !ownerFound &&
@@ -314,12 +335,30 @@ export function applyHistoryAction(
         return { turns: history, matched: false };
       return { turns: [...history, action.turn], matched: true };
     }
+    case 'image-backfilled': {
+      let matched = false;
+      for (const entry of history)
+        for (const item of [...(entry.items ?? []), ...(entry.inputConfig?.inputBlocks ?? [])]) {
+          if (
+            item.type === 'image' &&
+            item.localImageId === action.localImageId &&
+            item.machineId === action.machineId &&
+            item.storageSessionId === action.image.storageSessionId &&
+            item.transport === 'local'
+          ) {
+            Object.assign(item, action.image);
+            matched = true;
+          }
+        }
+      return { turns: history, matched };
+    }
     case 'file-backfilled': {
       let matched = false;
       for (const entry of history)
         for (const item of entry.items ?? []) {
           if (item.type === 'file' && item.fileId === action.fileId && item.transport === 'local') {
             item.fileId = action.relayFileId;
+            if (action.encryption) item.encryption = action.encryption;
             item.transport = 'r2';
             delete item.machineId;
             matched = true;
@@ -330,4 +369,51 @@ export function applyHistoryAction(
   }
   const unreachable: never = action;
   throw new Error('Unsupported history action', { cause: unreachable });
+}
+
+enablePatches();
+const actionImmer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
+/** Private write planning; the established mutating action semantics stay shared. */
+export function planHistoryAction(
+  history: SessionEntry[],
+  action: HistoryAction
+): {
+  turns: SessionEntry[];
+  matched: boolean;
+  changes: AgentHistoryMutationPath[];
+} {
+  const owned = structuredClone(action);
+  let matched = false,
+    patches: Patch[] = [];
+  const turns = actionImmer.produce(
+    history,
+    (draft) => {
+      const result = applyHistoryAction(draft as SessionEntry[], owned);
+      matched = result.matched;
+      if (result.turns === draft) return;
+      for (const [index, entry] of result.turns.entries()) {
+        const current = draft[index];
+        if (!current || current.id !== entry.id) {
+          draft[index] = entry;
+          continue;
+        }
+        for (const key of new Set([...Object.keys(current), ...Object.keys(entry)])) {
+          if (Reflect.get(current, key) === Reflect.get(entry, key)) continue;
+          if (Object.hasOwn(entry, key)) Reflect.set(current, key, Reflect.get(entry, key));
+          else Reflect.deleteProperty(current, key);
+        }
+      }
+      draft.length = result.turns.length;
+    },
+    (recorded) => {
+      patches = recorded;
+    }
+  );
+  const changes: AgentHistoryMutationPath[] = [];
+  for (const patch of patches) {
+    const index = patch.path[0];
+    const entry = typeof index === 'number' ? turns[index] : undefined;
+    if (entry) changes.push({ turnId: entry.id, path: patch.path.slice(1) });
+  }
+  return { turns, matched, changes };
 }

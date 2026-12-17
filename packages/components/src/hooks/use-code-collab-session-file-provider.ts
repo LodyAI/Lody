@@ -1,11 +1,24 @@
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { useWorkspaceFeatureReason } from './use-workspace-feature';
 import { useSessionWorkspacePath } from './use-session-workspace-path';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import {
+  getMachineRoomId,
   getSessionRoomId,
+  encodeSessionFilePath,
   getCodeCollabFileIndexFlockDocId,
   codeCollabFileIndexToSharedState,
+  machineSupportsCodeCollabOnDemandQueries,
   type CodeCollabAllChangesScope,
   type CodeCollabFileSourceState,
   type CodeCollabRole,
@@ -19,7 +32,21 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import {
+  buildSessionFileRootMounts,
+  EMPTY_SESSION_FILE_ROOT_MOUNTS,
+  getSessionFileRootMountsKey,
+  remapSessionFileRecord,
+  toSessionFileRequestPath,
+  toSessionFileDisplayPath,
+  type SessionFileRootMounts,
+} from '@/lib/session-file-root-mounts';
+import {
+  checkMultiRootSessionPaths,
+  listMultiRootSessionDir,
+  searchMultiRootSessionFiles,
+} from '@/lib/code-collab-on-demand';
+import { machineMetaAtomFamily, sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import {
   type CodeCollabFileIndexCache,
   type CodeCollabFileIndexLoadState,
@@ -49,6 +76,12 @@ export type UseCodeCollabSessionFileProviderOptions = {
   readonly workspaceId?: WorkspaceId | string | null;
   readonly sessionId: SessionId | string;
   readonly enabled?: boolean;
+  /**
+   * When false and the machine supports `codeCollabOnDemandQueries`, skips
+   * subscribing to the `:fi:` Flock and `code-collab/get-file-index` RPC,
+   * serving searches, directory listings, path checks, and file opens on demand.
+   */
+  readonly acquireFileIndex?: boolean;
   readonly requestedRole?: CodeCollabRole;
   readonly httpBaseUrl?: string;
   readonly serverBaseUrl?: string;
@@ -83,56 +116,65 @@ const disabledResult: UseCodeCollabSessionFileProviderResult = {
 export type CodeCollabV2MaterializedSharedState = {
   readonly fileTree: CodeCollabV2FileTreeState;
   readonly allChanges: CodeCollabV2AllChangesState;
+  readonly generations?: Readonly<Record<string, string>>;
   readonly files: readonly SessionFileProviderEntry[];
   readonly filesByPath: ReadonlyMap<string, SessionFileProviderEntry>;
   readonly version: number;
   readonly snapshotVersion: number;
   readonly sourceState: CodeCollabFileSourceState;
   readonly updatedAtMs?: number;
+  /** Which member mounts the display paths above were built with. */
+  readonly mountsKey?: string;
 };
 
 function entriesByPath(
   files: readonly SessionFileProviderEntry[]
 ): ReadonlyMap<string, SessionFileProviderEntry> {
-  return new Map(files.map((entry) => [entry.path, entry]));
-}
-
-function sortedEntriesFromMap(
-  filesByPath: ReadonlyMap<string, SessionFileProviderEntry>
-): readonly SessionFileProviderEntry[] {
-  return [...filesByPath.values()].sort((left, right) => left.path.localeCompare(right.path));
+  const map = new Map<string, SessionFileProviderEntry>();
+  for (const entry of files) map.set(entry.path, entry);
+  return map;
 }
 
 export function materializeCodeCollabV2FileIndexForFileProvider(args: {
+  readonly generations?: Readonly<Record<string, string>>;
   readonly fileIndex?: CodeCollabV2FileIndexState | null;
   readonly revision: number;
   readonly updatedAtMs?: number;
   readonly sourceState: CodeCollabFileSourceState;
   readonly previous?: CodeCollabV2MaterializedSharedState | null;
+  /** Project group members outside the main directory, shown at their directory. */
+  readonly mounts?: SessionFileRootMounts;
 }): CodeCollabV2MaterializedSharedState | null {
   if (!args.fileIndex) return null;
+  const mounts = args.mounts ?? EMPTY_SESSION_FILE_ROOT_MOUNTS;
+  const mountsKey = getSessionFileRootMountsKey(mounts);
   if (
     args.previous?.snapshotVersion === args.revision &&
     args.previous.sourceState === args.sourceState &&
-    args.previous.updatedAtMs === args.updatedAtMs
+    args.previous.updatedAtMs === args.updatedAtMs &&
+    args.previous.mountsKey === mountsKey
   ) {
     return args.previous;
   }
 
-  const { fileTree, allChanges } = codeCollabFileIndexToSharedState(args.fileIndex);
-  const filesByPath = entriesByPath(
-    codeCollabFileTreeToSessionFileEntries(fileTree, args.sourceState)
-  );
-  const files = sortedEntriesFromMap(filesByPath);
+  const shared = codeCollabFileIndexToSharedState(args.fileIndex);
+  // Member roots arrive as encoded keys; every surface below speaks display paths.
+  const fileTree = remapSessionFileRecord(shared.fileTree, mounts);
+  const allChanges = remapSessionFileRecord(shared.allChanges, mounts);
+  // `codeCollabFileTreeToSessionFileEntries` already returns entries sorted by path.
+  const files = codeCollabFileTreeToSessionFileEntries(fileTree, args.sourceState);
+  const filesByPath = entriesByPath(files);
   return {
     fileTree,
     allChanges,
+    generations: args.generations ? remapSessionFileRecord(args.generations, mounts) : undefined,
     files,
     filesByPath,
     version: args.revision,
     snapshotVersion: args.revision,
     sourceState: args.sourceState,
     updatedAtMs: args.updatedAtMs,
+    mountsKey,
   };
 }
 
@@ -326,9 +368,29 @@ function useCodeCollabFileIndexLoadState(args: {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
+export function useMachineOnDemandQueriesSupported(
+  machineId: MachineId | string | null | undefined
+): boolean {
+  return useAtomValue(
+    useMemo(
+      () =>
+        selectAtom(
+          machineMetaAtomFamily(machineId ? getMachineRoomId(machineId as MachineId) : '__none__'),
+          (meta) => Boolean(meta && machineSupportsCodeCollabOnDemandQueries(meta))
+        ),
+      [machineId]
+    )
+  );
+}
+
 export function useCodeCollabSessionFileProvider(
   options: UseCodeCollabSessionFileProviderOptions
 ): UseCodeCollabSessionFileProviderResult {
+  const indexReason = useWorkspaceFeatureReason('code-collab-index');
+  const indexAllowed = !indexReason;
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const sessionId = options.sessionId as SessionId;
   const sessionRoomId = getSessionRoomId(sessionId);
@@ -351,17 +413,35 @@ export function useCodeCollabSessionFileProvider(
             a?.parentSessionId === b?.parentSessionId &&
             a?.project === b?.project &&
             a?.isWorktree === b?.isWorktree &&
-            a?.repoFullName === b?.repoFullName
+            a?.repoFullName === b?.repoFullName &&
+            a?.projectRun === b?.projectRun
         ),
       [ownerSessionId]
     )
   );
+  // Project group members outside the main directory (additional directory or
+  // link) are separate roots; they are shown, searched and opened at their
+  // directory name and split back into `rootId` at the transport.
+  const ownerProjectRun = ownerMeta?.projectRun;
+  const mounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
   const desktopPreview = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const workspaceRoot = useSessionWorkspacePath(desktopPreview ? ownerMeta : null);
   const workspaceId = options.workspaceId ?? runtime?.workspaceId ?? null;
   const machineId = options.machineId as MachineId | null | undefined;
+  const machineOnDemandSupported = useMachineOnDemandQueriesSupported(machineId);
+  const onDemandQueriesReady = Boolean(
+    machineOnDemandSupported &&
+    runtime?.requestCodeCollabSearchFiles &&
+    runtime?.requestCodeCollabListDir &&
+    runtime?.requestCodeCollabCheckPaths
+  );
+  const shouldAcquireFileIndex = options.acquireFileIndex !== false || !onDemandQueriesReady;
   const textStateRef = useRef<ProviderTextStateRef | null>(null);
   const sharedStateRef = useRef<ProviderSharedStateRef | null>(null);
+  const providerInstanceRef = useRef<{
+    readonly key: object;
+    readonly provider: CodeCollabSessionFileProvider;
+  } | null>(null);
   const textStateKey = [workspaceId ?? '', machineId ?? '', ownerSessionId, sessionId].join(
     '\u0000'
   );
@@ -372,6 +452,17 @@ export function useCodeCollabSessionFileProvider(
     };
   }
   const providerTextState = textStateRef.current.state;
+  useEffect(
+    () => () => {
+      providerTextState.diffBlobCache.clear();
+    },
+    [providerTextState]
+  );
+  useEffect(() => {
+    if (options.enabled === false || !indexAllowed) {
+      providerTextState.diffBlobCache.clear();
+    }
+  }, [providerTextState, options.enabled, indexAllowed]);
   const role = options.requestedRole ?? 'write';
   const sourceState = resolveCodeCollabSessionFileProviderSourceState(role);
   const prepareFileIndexTarget = useMemo(
@@ -394,7 +485,7 @@ export function useCodeCollabSessionFileProvider(
     [machineId, ownerSessionId, runtime, sessionId]
   );
   const fileIndexLoadState = useCodeCollabFileIndexLoadState({
-    enabled: options.enabled !== false && !!machineId,
+    enabled: indexAllowed && options.enabled !== false && shouldAcquireFileIndex && !!machineId,
     cache: runtime?.codeCollabFileIndexCache ?? null,
     workspaceId,
     ownerSessionId,
@@ -412,11 +503,13 @@ export function useCodeCollabSessionFileProvider(
       ? sharedStateRef.current.state
       : null;
   const materializedSharedState = materializeCodeCollabV2FileIndexForFileProvider({
+    generations: fileIndexSnapshot?.generations,
     fileIndex: fileIndexSnapshot?.fileIndex ?? null,
     revision: fileIndexSnapshot?.revision ?? 0,
     updatedAtMs: fileIndexSnapshot?.updatedAtMs,
     sourceState,
     previous: previousSharedState,
+    mounts,
   });
   sharedStateRef.current = {
     key: sharedStateKey,
@@ -425,22 +518,145 @@ export function useCodeCollabSessionFileProvider(
   };
 
   const rpcRuntime = useMemo<CodeCollabSessionFileProviderRuntime | undefined>(() => {
-    if (!runtime || !machineId) return undefined;
+    if (options.enabled === false || !runtime || !machineId) return undefined;
     const requestedByUserId = options.requestedByUserId?.trim();
+    const at = (path: string) => {
+      const request = toSessionFileRequestPath(path, mounts);
+      return request.rootId === undefined
+        ? { path: request.path }
+        : { path: request.path, rootId: request.rootId };
+    };
+    let nextIndexActivation = 0;
+    let indexActivation: Promise<void> | undefined;
+    const activateDiffIndex = async () => {
+      // Index publication is an existing writer action, separate from pure blob reads.
+      // Repeated diff activity renews its ten-minute watch without scanning per file.
+      if (role === 'read' || Date.now() < nextIndexActivation) return;
+      if (!indexActivation) {
+        nextIndexActivation = Date.now() + 5_000;
+        indexActivation = (async () => {
+          const roots = [undefined, ...mounts.map((mount) => mount.rootId)];
+          const results = await Promise.allSettled(
+            roots.map((rootId) =>
+              runtime.requestCodeCollabInitDirectory(
+                machineId,
+                { sessionId, path: '.', ...(rootId ? { rootId } : {}) },
+                { ownerSessionId }
+              )
+            )
+          );
+          if (
+            results.every(
+              (result) => result.status === 'fulfilled' && result.value?.status === 'ok'
+            )
+          )
+            nextIndexActivation = Date.now() + 5 * 60_000;
+          else
+            warnCodeCollab('diff-index-activation', {
+              sessionId,
+              message: 'Index activation failed.',
+            });
+        })().finally(() => {
+          nextIndexActivation = Math.max(nextIndexActivation, Date.now() + 5_000);
+          indexActivation = undefined;
+        });
+      }
+      await indexActivation;
+    };
     return {
       sessionId,
+      diffBlobTransportOptions: async () => {
+        const config = await runtime.getDiffBlobTransportOptions(machineId);
+        if (config.supported)
+          void activateDiffIndex().catch((error: unknown) =>
+            warnCodeCollab('diff-index-activation', {
+              sessionId,
+              ...describeCodeCollabError(error),
+            })
+          );
+        return config;
+      },
+      openDiffManifest: async (request) => {
+        const selected = request.path ?? request.focusPath;
+        const target = selected === undefined ? undefined : at(selected);
+        const result = await runtime.requestCodeCollabOpenDiffManifest(
+          machineId,
+          {
+            sessionId,
+            ...request,
+            ...(target === undefined
+              ? {}
+              : {
+                  rootId:
+                    request.path !== undefined && 'rootId' in target ? target.rootId : undefined,
+                  ...(request.path === undefined
+                    ? {
+                        focusPath:
+                          'rootId' in target && target.rootId
+                            ? encodeSessionFilePath({
+                                rootId: target.rootId,
+                                relativePath: target.path,
+                              })
+                            : target.path,
+                      }
+                    : { path: target.path }),
+                }),
+          },
+          { ownerSessionId }
+        );
+        if (result?.status === 'ok')
+          return {
+            ...result,
+            entries: result.entries.map((entry) => ({
+              ...entry,
+              path: toSessionFileDisplayPath(
+                entry.path.startsWith('\0')
+                  ? entry.path
+                  : request.path !== undefined && target && 'rootId' in target && target.rootId
+                    ? encodeSessionFilePath({ rootId: target.rootId, relativePath: entry.path })
+                    : entry.path,
+                mounts
+              ),
+            })),
+          };
+        return result;
+      },
+      readDiffBlob: async (key, offset, length, filePath) => {
+        const target = at(filePath);
+        return await runtime.requestCodeCollabReadBlob(
+          machineId,
+          {
+            sessionId,
+            key,
+            offset,
+            length,
+            ...('rootId' in target ? { rootId: target.rootId } : {}),
+          },
+          { ownerSessionId }
+        );
+      },
+      readFileChunk: (path, range) =>
+        runtime.requestFileDownloadChunk(
+          machineId,
+          { sessionId, ...at(path), ...range },
+          ownerSessionId
+        ),
       previewFile: async (path, knownDigest) =>
         await runtime.requestFilePreview(
           machineId,
-          { sessionId, path, ...(knownDigest === undefined ? {} : { knownDigest }) },
+          { sessionId, ...at(path), ...(knownDigest === undefined ? {} : { knownDigest }) },
           { ownerSessionId, workspaceRoot }
         ),
       openText: async (path) =>
-        await runtime.requestCodeCollabOpenText(machineId, { sessionId, path }, { ownerSessionId }),
+        await runtime.requestCodeCollabOpenText(
+          machineId,
+          { sessionId, ...at(path) },
+          { ownerSessionId }
+        ),
       refreshText: async (path, digest) =>
         await runtime.requestCodeCollabRefreshText(
           machineId,
-          { sessionId, path, digest },
+          { sessionId, ...at(path), digest },
           { ownerSessionId }
         ),
       saveText: async (path, baseDigest, text, format) =>
@@ -450,7 +666,7 @@ export function useCodeCollabSessionFileProvider(
               {
                 sessionId,
                 requestedByUserId,
-                path,
+                ...at(path),
                 baseDigest,
                 text,
                 ...(format === undefined ? {} : { format }),
@@ -465,64 +681,209 @@ export function useCodeCollabSessionFileProvider(
       openCurrentDiff: async (path, scope: CodeCollabAllChangesScope | undefined) =>
         await runtime.requestCodeCollabOpenCurrentDiff(
           machineId,
-          { sessionId, path, ...(scope === undefined ? {} : { scope }) },
+          { sessionId, ...at(path), ...(scope === undefined ? {} : { scope }) },
           { ownerSessionId }
         ),
-      openAllChangesDiff: async (focusPath, scope: CodeCollabAllChangesScope | undefined) =>
-        await runtime.requestCodeCollabOpenAllChangesDiff(
-          machineId,
-          {
-            sessionId,
-            ...(focusPath === undefined ? {} : { focusPath }),
-            ...(scope === undefined ? {} : { scope }),
-          },
-          { ownerSessionId }
-        ),
+      openAllChangesDiff: async (focusPath, scope: CodeCollabAllChangesScope | undefined) => {
+        const focus = focusPath === undefined ? undefined : at(focusPath);
+        const rootIds = [undefined, ...mounts.map((mount) => mount.rootId)];
+        const responses = await Promise.all(
+          rootIds.map((rootId) =>
+            runtime.requestCodeCollabOpenAllChangesDiff(
+              machineId,
+              {
+                sessionId,
+                ...(rootId === undefined ? {} : { rootId }),
+                ...(scope === undefined ? {} : { scope }),
+                ...(focus && focus.rootId === rootId ? { focusPath: focus.path } : {}),
+              },
+              { ownerSessionId }
+            )
+          )
+        );
+        const primary = responses[0];
+        if (!primary || primary.status !== 'ok') return primary ?? null;
+        const entries: typeof primary.entries = [];
+        let truncated = false;
+        for (const [index, response] of responses.entries()) {
+          const rootId = rootIds[index];
+          if (
+            rootId &&
+            scope === 'uncommitted' &&
+            response?.status === 'unavailable' &&
+            (response.reason === 'not_a_git_worktree' || response.reason === 'no_commits')
+          )
+            continue;
+          if (!response || response.status !== 'ok') return response;
+          for (const entry of response.entries) {
+            const path = rootId
+              ? encodeSessionFilePath({ rootId, relativePath: entry.path })
+              : entry.path;
+            entries.push({ ...entry, path: toSessionFileDisplayPath(path, mounts) });
+          }
+          truncated ||= response.truncated;
+        }
+        return { ...primary, entries, truncated };
+      },
       openTurnDiff: async (path, turnId) =>
         await runtime.requestCodeCollabOpenTurnDiff(
           machineId,
-          { sessionId, turnId, path },
+          { sessionId, turnId, ...at(path) },
           { ownerSessionId }
         ),
       initDirectory: async (path) =>
         await runtime.requestCodeCollabInitDirectory(
           machineId,
-          { sessionId, path },
+          { sessionId, ...at(path) },
           { ownerSessionId }
         ),
+      onDemandQueries: onDemandQueriesReady
+        ? {
+            searchFiles: async (query, limit) =>
+              await searchMultiRootSessionFiles({
+                query,
+                limit,
+                mounts,
+                searchRoot: (rootId, q, boundedLimit) =>
+                  runtime.requestCodeCollabSearchFiles!(
+                    machineId,
+                    {
+                      sessionId,
+                      ...(rootId === undefined ? {} : { rootId }),
+                      query: q,
+                      limit: boundedLimit,
+                    },
+                    { ownerSessionId }
+                  ),
+              }),
+            listDir: (dirPath, dirOptions) =>
+              listMultiRootSessionDir({
+                dirPath,
+                mounts,
+                listRoot: (target) =>
+                  runtime.requestCodeCollabListDir!(
+                    machineId,
+                    {
+                      sessionId,
+                      ...target,
+                      ...(dirOptions?.cursor === undefined ? {} : { cursor: dirOptions.cursor }),
+                      ...(dirOptions?.limit === undefined ? {} : { limit: dirOptions.limit }),
+                    },
+                    { ownerSessionId }
+                  ),
+              }),
+            checkPaths: async (paths) => {
+              const result = await checkMultiRootSessionPaths({
+                paths,
+                mounts,
+                checkRoot: (rootId, requestPaths) =>
+                  runtime.requestCodeCollabCheckPaths!(
+                    machineId,
+                    {
+                      sessionId,
+                      ...(rootId === undefined ? {} : { rootId }),
+                      paths: [...requestPaths],
+                    },
+                    { ownerSessionId }
+                  ),
+              });
+              if (!result.anyOk) return result.firstError ?? null;
+              return {
+                status: 'ok' as const,
+                existing: [...result.existing],
+                ...(result.directories.length > 0 ? { directories: [...result.directories] } : {}),
+              };
+            },
+          }
+        : undefined,
       lspDefinition: async (path, position) =>
         await runtime.requestCodeCollabLspDefinition(
           machineId,
-          { sessionId, path, ...position },
+          { sessionId, ...at(path), ...position },
           { ownerSessionId }
         ),
       lspReferences: async (path, position) =>
         await runtime.requestCodeCollabLspReferences(
           machineId,
-          { sessionId, path, ...position },
+          { sessionId, ...at(path), ...position },
           { ownerSessionId }
         ),
     };
-  }, [machineId, options.requestedByUserId, ownerSessionId, runtime, sessionId, workspaceRoot]);
+  }, [
+    machineId,
+    mounts,
+    onDemandQueriesReady,
+    options.enabled,
+    options.requestedByUserId,
+    role,
+    ownerSessionId,
+    runtime,
+    sessionId,
+    workspaceRoot,
+  ]);
 
-  const provider = useMemo<SessionFileProvider | null>(() => {
-    const sharedState = materializedSharedState;
-    if (!rpcRuntime || (!sharedState && !desktopPreview)) return null;
-    return new CodeCollabSessionFileProvider({
+  const providerInstanceKey = useMemo<object>(
+    () => ({}),
+    [
+      indexAllowed,
+      machineId,
+      localMachineId,
+      desktopPreview,
+      providerTextState,
+      role,
+      rpcRuntime,
+      sourceState,
+    ]
+  );
+
+  const canCreateProvider = Boolean(
+    (indexAllowed || (desktopPreview && machineId && machineId === localMachineId)) &&
+    rpcRuntime &&
+    (materializedSharedState || desktopPreview || onDemandQueriesReady)
+  );
+
+  const provider = useMemo<CodeCollabSessionFileProvider | null>(() => {
+    if (!canCreateProvider || !rpcRuntime) {
+      providerInstanceRef.current = null;
+      return null;
+    }
+    if (providerInstanceRef.current?.key === providerInstanceKey) {
+      return providerInstanceRef.current.provider;
+    }
+    const nextProvider = new CodeCollabSessionFileProvider({
       runtime: rpcRuntime,
       role,
       sourceState,
-      files: sharedState?.files ?? [],
-      allChanges: sharedState?.allChanges ?? {},
-      updatedAtMs: sharedState?.updatedAtMs,
+      files: materializedSharedState?.files ?? [],
+      filesByPath: materializedSharedState?.filesByPath,
+      allChanges: materializedSharedState?.allChanges ?? {},
+      updatedAtMs: materializedSharedState?.updatedAtMs,
       textState: providerTextState,
+      generations: materializedSharedState?.generations,
     });
-  }, [desktopPreview, materializedSharedState, providerTextState, role, rpcRuntime, sourceState]);
+    providerInstanceRef.current = { key: providerInstanceKey, provider: nextProvider };
+    return nextProvider;
+    // `materializedSharedState` is intentionally synced in place by the effect below
+    // so Flock updates never replace the provider instance or reset downstream caches.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canCreateProvider, providerInstanceKey, providerTextState, role, rpcRuntime, sourceState]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!provider || !materializedSharedState) return;
+    provider.updateSnapshot({
+      files: materializedSharedState.files,
+      filesByPath: materializedSharedState.filesByPath,
+      allChanges: materializedSharedState.allChanges,
+      generations: materializedSharedState.generations,
+      updatedAtMs: materializedSharedState.updatedAtMs,
+    });
+  }, [materializedSharedState, provider]);
 
   return useMemo<UseCodeCollabSessionFileProviderResult>(() => {
     if (options.enabled === false) {
       return disabledResult;
     }
+    if (indexReason) return { provider, status: 'unavailable', space: null, message: indexReason };
     if (!runtime) {
       return {
         provider: null,
@@ -549,6 +910,14 @@ export function useCodeCollabSessionFileProvider(
         role,
       };
     }
+    if (!shouldAcquireFileIndex && onDemandQueriesReady && provider) {
+      return {
+        provider,
+        status: 'ready',
+        space: null,
+        role,
+      };
+    }
     if (fileIndexLoadState.status === 'error') {
       return {
         provider,
@@ -566,12 +935,15 @@ export function useCodeCollabSessionFileProvider(
       message: CODE_COLLAB_SHARED_STATE_LOADING_MESSAGE,
     };
   }, [
+    indexReason,
     fileIndexLoadState,
     machineId,
     materializedSharedState,
+    onDemandQueriesReady,
     options.enabled,
     provider,
     role,
     runtime,
+    shouldAcquireFileIndex,
   ]);
 }

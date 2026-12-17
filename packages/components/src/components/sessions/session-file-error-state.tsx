@@ -1,5 +1,10 @@
+import {
+  protectedFileWriteDeniedMessage,
+  workspaceFeatureUnavailableMessage,
+} from '@/lib/workspace-feature';
 import type { CodeCollabContentUnavailableReason } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
+import { button } from '@lody/ui/button/button.tokens.stylex';
 import { Copy, ExternalLink, FolderOpen, Loader2, Share2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 // The action model is shared with the file tree context menu and the side
@@ -9,6 +14,11 @@ import { Button } from '@lody/ui/button';
 
 const spin = stylex.keyframes({ to: { transform: 'rotate(360deg)' } });
 const styles = stylex.create({
+  actionSpacing: {
+    justifyContent: 'flex-start',
+    [button.paddingXSmall]: 'calc(var(--spacing) * 2.5)',
+    [button.gap]: 'calc(var(--spacing) * 2)',
+  },
   frame: {
     display: 'flex',
     minHeight: '100%',
@@ -79,6 +89,7 @@ const styles = stylex.create({
 type Translation = (key: string, defaultValue: string, options?: Record<string, unknown>) => string;
 
 export type SessionFileErrorKind =
+  | 'restricted-path'
   | 'outside-workspace'
   | 'not-found'
   | 'permission-denied'
@@ -224,8 +235,18 @@ export function getSessionFileErrorPresentation(
   const normalized = message.trim().toLowerCase();
   // The path boundary is checked BEFORE the reason mapping. File Preview v3
   // reports a rejected path as `permission-denied` (there is no dedicated
-  // unavailable reason for it), and "Access denied" would misdescribe it — the
-  // file is readable, it is just outside what Lody may read for this session.
+  // unavailable reason for it), and "Access denied" would misdescribe a policy
+  // block as a filesystem permission failure.
+  if (normalized.includes('file path is restricted')) {
+    return {
+      kind: 'restricted-path',
+      title: t('sessions.fileError.restrictedPath.title', 'Sensitive path cannot be previewed'),
+      description: t(
+        'sessions.fileError.restrictedPath.description',
+        'For security, Lody blocks remote preview for credential, key, and system security files.'
+      ),
+    };
+  }
   if (
     normalized.includes('path escapes workspace root') ||
     normalized.includes('resolved path escapes workspace root') ||
@@ -259,6 +280,20 @@ export function getSessionFileErrorPresentation(
         'sessions.fileError.sessionMismatch.description',
         'This session is still connecting to its workspace. Try opening the file again in a moment.'
       ),
+    };
+  }
+
+  // Protected-workspace refusals (Guest role, host without signed file RPC) arrive
+  // as `permission_denied`; "Access denied" would wrongly blame filesystem rights.
+  const trimmed = message.trim();
+  if (
+    trimmed === protectedFileWriteDeniedMessage() ||
+    trimmed === workspaceFeatureUnavailableMessage('rpc')
+  ) {
+    return {
+      kind: 'content-unavailable',
+      title: t('sessions.fileError.protected.title', 'Not available in this encrypted workspace'),
+      description: trimmed,
     };
   }
 
@@ -340,14 +375,15 @@ export function getSessionFileErrorPresentation(
 // One row per action, all the same width. A wrapping row of buttons sized by
 // their own labels was the previous layout, and in a side panel it produced
 // three ragged widths on three lines — the width difference read as meaning.
-const ACTION_BUTTON_CLASS = 'h-8 w-full justify-start gap-2 px-2.5 text-xs font-normal';
 
 export function SessionFileErrorState({
   message,
   reason,
   fileActions,
   onRetry,
+  upgrade,
 }: {
+  readonly upgrade?: { readonly limitBytes: number; readonly onClick: () => void };
   readonly onRetry?: () => void;
   readonly message: string;
   readonly reason?: CodeCollabContentUnavailableReason;
@@ -355,9 +391,42 @@ export function SessionFileErrorState({
 }) {
   const { t } = useTranslation();
   const presentation = getSessionFileErrorPresentation(message, reason, t);
+  if (upgrade && presentation.kind === 'too-large') {
+    return (
+      <SessionFileNoticeCard
+        presentation={{
+          title: t('sessions.fileError.freeLimit.title', 'File exceeds the free preview limit'),
+          description: t(
+            'sessions.fileError.freeLimit.description',
+            'Free workspaces can preview files up to 2 MB. Upgrade to a paid plan to preview files up to {{limit}} MB.',
+            { limit: upgrade.limitBytes / (1024 * 1024) }
+          ),
+        }}
+        onUpgrade={upgrade.onClick}
+        onRetry={onRetry}
+        fileActions={fileActions}
+      />
+    );
+  }
   const actions = fileActions && offersFileActions(presentation.kind) ? fileActions : undefined;
   return (
     <SessionFileNoticeCard presentation={presentation} fileActions={actions} onRetry={onRetry} />
+  );
+}
+
+export function BinaryFileNotice({ fileActions }: { fileActions?: SessionFileErrorActions }) {
+  const { t } = useTranslation();
+  return (
+    <SessionFileNoticeCard
+      presentation={{
+        title: t('sessions.fileDiff.binary.title', 'Binary file'),
+        description: t(
+          'sessions.fileViewer.binary.message',
+          'This binary file cannot be previewed.'
+        ),
+      }}
+      fileActions={fileActions}
+    />
   );
 }
 
@@ -366,7 +435,9 @@ export function SessionFileNoticeCard({
   presentation,
   fileActions: actions,
   onRetry,
+  onUpgrade,
 }: {
+  readonly onUpgrade?: () => void;
   readonly onRetry?: () => void;
   readonly presentation: Pick<
     SessionFileErrorPresentation,
@@ -384,11 +455,18 @@ export function SessionFileNoticeCard({
       <section data-testid="session-file-error-state" {...stylex.props(styles.card)}>
         <h2 {...stylex.props(styles.title)}>{presentation.title}</h2>
         <p {...stylex.props(styles.description)}>{presentation.description}</p>
-        {onRetry ? (
+        {onUpgrade || onRetry ? (
           <div {...stylex.props(styles.actions)}>
-            <Button size="small" variant="secondary" onClick={onRetry}>
-              {t('common.retry', 'Retry')}
-            </Button>
+            {onUpgrade ? (
+              <Button size="small" onClick={onUpgrade}>
+                {t('sessions.fileError.freeLimit.upgrade', 'Upgrade plan')}
+              </Button>
+            ) : null}
+            {onRetry ? (
+              <Button size="small" variant="secondary" onClick={onRetry}>
+                {t('common.retry', 'Retry')}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         {actions ? (
@@ -397,7 +475,12 @@ export function SessionFileNoticeCard({
               <Button
                 size="small"
                 variant="secondary"
-                className={ACTION_BUTTON_CLASS}
+                width="100%"
+                height="calc(var(--spacing) * 8)"
+                fontSize="var(--text-xs)"
+                lineHeight="var(--text-xs--line-height)"
+                fontWeight="var(--font-weight-normal)"
+                xstyle={styles.actionSpacing}
                 onClick={actions.onShare}
                 disabled={actions.sharing}
               >
@@ -414,7 +497,12 @@ export function SessionFileNoticeCard({
                 <Button
                   size="small"
                   variant="secondary"
-                  className={ACTION_BUTTON_CLASS}
+                  width="100%"
+                  height="calc(var(--spacing) * 8)"
+                  fontSize="var(--text-xs)"
+                  lineHeight="var(--text-xs--line-height)"
+                  fontWeight="var(--font-weight-normal)"
+                  xstyle={styles.actionSpacing}
                   onClick={localHost.onOpen}
                   data-testid="session-file-error-open"
                 >
@@ -426,7 +514,12 @@ export function SessionFileNoticeCard({
                 <Button
                   size="small"
                   variant="ghost"
-                  className={ACTION_BUTTON_CLASS}
+                  width="100%"
+                  height="calc(var(--spacing) * 8)"
+                  fontSize="var(--text-xs)"
+                  lineHeight="var(--text-xs--line-height)"
+                  fontWeight="var(--font-weight-normal)"
+                  xstyle={styles.actionSpacing}
                   onClick={localHost.onReveal}
                   data-testid="session-file-error-reveal"
                 >
@@ -440,7 +533,12 @@ export function SessionFileNoticeCard({
               // Without the local-host pair this is the only way out of the
               // card, so it leads instead of trailing them.
               variant={localHost || actions.onShare ? 'ghost' : 'secondary'}
-              className={ACTION_BUTTON_CLASS}
+              width="100%"
+              height="calc(var(--spacing) * 8)"
+              fontSize="var(--text-xs)"
+              lineHeight="var(--text-xs--line-height)"
+              fontWeight="var(--font-weight-normal)"
+              xstyle={styles.actionSpacing}
               onClick={actions.onCopyPath}
               data-testid="session-file-error-copy-path"
             >

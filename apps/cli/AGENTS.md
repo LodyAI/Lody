@@ -7,13 +7,37 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 
 ## Build and packaging
 
-- CLI SSR uses native Node 22 TLA, never browser TLA transforms.
-  Validate at `NODE_OPTIONS=--max-old-space-size=2048`, not a raised heap.
-  Use per-package chunks, transitive assignment and CJS helper chunks.
-  Keep maps and no app code in vendor chunks.
+- Node 22 native TLA only; fixed 2048 MiB. Build CLI/workers then ACP in separate
+  Vite processes; ACP preserves dist. Keep maps, flat entries, transitive package
+  and CJS chunks; no app in vendor chunks.
+- The production bundle inlines `@loro-dev/streams-crdt` into `chunks/`. Its zstd
+  runtime resolves `./zstd.wasm` from that module, so `copy:wasm` places the file
+  beside each emitted module that references it and refuses a CLI-root-only copy.
+  Initialization failure rejects and is not cached. A waiter timeout does not
+  restart an in-flight or already-started wasm runtime. A pending init retains
+  the Loro document held by the snapshot upload.
+  [Decision](../../.agents/notes/implemented/bug-fix/2026-11-03-cli-zstd-wasm-init-hang.md).
+- A WebAssembly trap leaves Loro's instance broken for later calls. `lib/loro/wasm-runtime-health.ts`
+  records the first fault and `start.ts` restarts through the ordinary shutdown; timer-driven Loro
+  reads without a caller catch locally and call `reportIfWasmFault`
+  ([decision](../../.agents/notes/implemented/bug-fix/2026-11-09-loro-wasm-heap-exhaustion.md)).
+  A global-budget `MemoryLimitExceeded` leaves documents intact; catch sites call
+  `reportIfLoroMemoryLimit`. Linear memory past its ceiling, or a heap still over budget after
+  eviction, drains turns and then restarts the same way when a supervisor will relaunch the
+  Worker; foreground `lody start` keeps running degraded. Internal shutdown requests join one
+  in flight; only a repeated signal forces exit
+  ([decision](../../.agents/notes/implemented/bug-fix/2026-11-30-loro-wasm-budget-recovery.md)).
 
-- The public CLI defaults to the local platform, discovers no deployment dotenv files, and must
+- Every daemon process pays for each module it evaluates, so keep the bundle graph narrow.
+  Rollup applies each workspace package's own `sideEffects` declaration, so keep that field
+  accurate. Vendor wasm ships as `dist/assets/*.wasm` read from disk, never as inline base64.
+  The `daemon-runner` watchdog composes no Workspace presence and must never open a workspace
+  document. Daemon-owned Node children cap glibc arenas, and release the cap before launching
+  anything ([decision](../../.agents/notes/implemented/architecture/2026-11-21-daemon-memory-footprint.md)).
+- The CLI defaults to local; explicit `LODY_PLATFORM=cloud` consumes caller deployment values without dotenv discovery. It must
+
   never initialize telemetry in local mode even if PostHog env vars are set.
+
 - INVARIANT: the dev output layout must match production's — `index.js` plus flat sibling
   `claude-acp.js` / `codex-acp.js` / `*-worker.js` — because worker owners resolve their child by
   FILENAME next to `import.meta.url`. Keep npm packages external by ABSOLUTE path, keep
@@ -40,18 +64,23 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   separator — shape decides, never `process.platform` — since `dotlodyPath` crosses machines and
   two spellings of one dir never match
   ([note](../../.agents/notes/implemented/bug-fix/2026-09-14-lody-data-dir-path-root.md)).
+- Launch local CLI tests with a disposable `HOME`. Fixtures that touch installation state
+  must inject a temporary directory and reject any resolved path outside it before disk I/O.
+  For default-path behavior, mock `os.homedir()` directly instead of stubbing only `HOME`.
 
 ## Coding rules
 
 - Prefer Effect v4 for new/refactored CLI code; follow the [Effect guide](../../.agents/docs/cli-effect-ts.md).
 - Processes use `@lody/shared/node/process` (wiring: `src/platform/process-options`);
   [rules](../../packages/shared/src/node/AGENTS.md), enforced by `check:cli-process-boundary`.
-- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary:
-  context/cli-type-safety.md.
+- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary.
+- Shared start/probe/load promises share only in-flight attempts or successes; a failure must not be
+  cached until restart. An unprovable local fact degrades its own action instead of blocking unrelated
+  work, and every user-path wait is bounded ([rules](../../.agents/docs/failure-containment.md#rules)).
 - After a remote prompt arrives, only correctness-critical setup may block before ACP
-  `agent.prompt`; never await notifications, analytics, or UI summaries
-  (context/cli-prompt-hot-path.md).
-- Startup order/timing traces: context/cli-startup.md.
+  `agent.prompt`; never await notifications, analytics, or UI summaries.
+- Startup order and timing traces live under `startup.*` spans in `src/commands/start.ts` and
+  `src/lib/lody-fleet.ts`.
 - The daemon file log always keeps `debug`, so a per-token or per-tick `logger.debug` evicts the 20 MB
   rotation window. Move it to `logger.trace` (`LODY_LOG_TRACE=1`) only if its subsystem's failures
   stay diagnosable without it; keep failing/slow branches at `debug`
@@ -59,11 +88,13 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 - File logs use `createFileTransport`; a raw `DailyRotateFile` makes a full disk crash the daemon.
 - A sync confirmation that fails on timeout waits ≥ `SYNC_CONFIRMATION_TIMEOUT_MS` (30s); waits
   that continue on timeout may be shorter.
-- Read context/local-agent-ownership.md before changing local ports/sockets, daemon PID state,
-  Electron/daemon startup, Supervisor retries, or Worker shutdown; health probes are observation
-  only and never authorize PID killing.
-- Read context/terminal-output-lifecycle.md before changing ACP terminal notification handling or
-  history compaction.
+- Read [commands lifecycle](src/commands/AGENTS.md#process-and-daemon-lifecycle) and
+  [failure containment](../../.agents/docs/failure-containment.md) before changing local
+  ports/sockets, daemon PID state, Electron/daemon startup, Supervisor retries, or Worker shutdown;
+  health probes are observation only and never authorize PID killing.
+- Read [ACP rules](src/lib/acp/AGENTS.md) and
+  [session-data rules](../../packages/shared/src/session-data/AGENTS.md) before changing ACP
+  terminal notification handling or history compaction.
 
 ## Cross-entry agent contracts
 
@@ -76,9 +107,9 @@ execution/consent rules. These rules also bind CLI callers outside that director
   never rewrite the exact opener to the root or treat either as `parentSessionId`.
 - INVARIANT: reasoning effort and fast mode are per MODEL. Apply mode, then model, then dependent
   options, for both top-level and config-option selections. A probe's `configOptions` describe only
-  its current model. Validate effort against the TARGET model using
-  `getModelEffortChoices` (the stored per-model declaration first, then
-  `modelReasoningEfforts`) and skip the resulting `validatedConfigIds` in
+  its current model; that model and every model a requested refresh read are also kept in
+  `acpModelConfigOptions` rows. Validate effort against the TARGET model using `getAcpModelEffortChoices` (the stored
+  per-model declaration first, then `modelReasoningEfforts`, then that model's recorded list) and skip the resulting `validatedConfigIds` in
   `validateTurnConfigOptionValues`; dispatch what cannot be checked offline as requested. Keep
   runtime rejections in debug diagnostics. Codex/Claude effort, Fast and Plan rejections stay hidden;
   model rejections always emit `agent_warning` in the GUI. Claude Fable
@@ -112,5 +143,5 @@ execution/consent rules. These rules also bind CLI callers outside that director
 - Pi extension scanning runs only the pinned runtime's read-only listing entry under a frozen
   default or saved-profile environment — never caller-supplied launch fields. Selections
   require the pinned extension-aware runtime (`piExtensionsProtocolVersion`), not a fallback.
-- `src/lib/pr-poller/` compensates for the hosted GitHub webhook fan-out. Spec:
+- `src/lib/pr-poller/` owns PR associations and lifecycle reconciliation. Spec:
   `specs/pr-status-reconciler.md`; invariants: [pr-poller](src/lib/pr-poller/AGENTS.md).

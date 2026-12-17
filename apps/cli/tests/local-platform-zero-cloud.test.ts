@@ -86,6 +86,7 @@ describe('local platform zero-cloud integration', () => {
     const trapUrl = `http://127.0.0.1:${address.port}`;
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_AUTH_URL = trapUrl;
     process.env.LODY_AUTH_SITE_URL = trapUrl;
     process.env.LODY_SERVER_URL = trapUrl;
@@ -169,6 +170,10 @@ describe('local platform zero-cloud integration', () => {
             fresh: true,
             state: 'idle',
           }),
+          readActiveTurnId: () => undefined,
+          steerSession: async () => {
+            throw new Error('Unexpected steer');
+          },
           cancelSession: async () => ({ success: true }),
           dispatchSession: async (id) => {
             dispatched.push(id);
@@ -186,7 +191,7 @@ describe('local platform zero-cloud integration', () => {
         runWithSessionCommandEnvironment(environment, () =>
           executeDaemonSessionTool(context, name, args)
         );
-      const discovery = await call('lody_agent_role_list', {});
+      const discovery = await call('lody_catalog', { action: 'agent_roles' });
       expect(discovery.isError).not.toBe(true);
       expect(discovery.content[0]?.text).toContain('reviewer');
       const input = {
@@ -465,7 +470,7 @@ describe('local platform zero-cloud integration', () => {
       expect((await doc.sessionData.history.readAll()).at(-1)?.inputConfig?.mcpServerIds).toEqual(
         []
       );
-      const batch = await call('lody_session_chat_many', {
+      const batch = await call('lody_session_chat', {
         operationId: 'batch-preserves-opt-out',
         items: [{ sessionId: targetId, prompt: 'Still without tools.' }],
       });
@@ -488,11 +493,9 @@ describe('local platform zero-cloud integration', () => {
       expect(deniedUser.allowed).toBe(false);
       await expect(
         runWithSessionCommandEnvironment(environment, () =>
-          executeDaemonSessionTool(
-            { ...context, workspaceId: 'wrong-workspace' },
-            'lody_agent_role_list',
-            {}
-          )
+          executeDaemonSessionTool({ ...context, workspaceId: 'wrong-workspace' }, 'lody_catalog', {
+            action: 'agent_roles',
+          })
         )
       ).rejects.toThrow('scope mismatch');
       await expect(

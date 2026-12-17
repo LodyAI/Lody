@@ -11,9 +11,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FileTreeProviderView } from '../src/components/sessions/components/file-tree-view';
+import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-file-provider';
 import { clearFileTreeViewStates } from '../src/lib/file-tree-view-state';
 import type { FileWorkspaceProvider } from '../src/lib/file-workspace-provider';
 import { initI18n } from '../src/i18n';
+import { createCodeCollabRuntime } from './code-collab-test-helpers';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -144,5 +146,107 @@ describe('file tree view state across unmount', () => {
 
     host = await render(treeElement(undefined));
     expect(rowLabels(host)).toEqual(['src', 'README.md']);
+  });
+
+  it('recovers from an on-demand root timeout via Try again and recovers from lazy subfolder timeouts without unhandled rejections', async () => {
+    let rootAttempts = 0;
+    let srcAttempts = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const onDemandProvider = new CodeCollabSessionFileProvider({
+      files: [],
+      runtime: createCodeCollabRuntime({
+        onDemandQueries: {
+          searchFiles: async () => ({ status: 'ok', paths: [], truncated: false }),
+          checkPaths: async () => ({ status: 'ok', existing: [] }),
+          listDir: async (directoryPath) => {
+            if (directoryPath === '' || directoryPath === '.') {
+              rootAttempts += 1;
+              if (rootAttempts === 1) return null;
+              return {
+                status: 'ok',
+                path: '',
+                entries: [
+                  { name: 'src', kind: 'dir' },
+                  { name: 'README.md', kind: 'file' },
+                ],
+                truncated: false,
+              };
+            }
+            if (directoryPath === 'src') {
+              srcAttempts += 1;
+              if (srcAttempts === 1) return null;
+              return {
+                status: 'ok',
+                path: 'src',
+                entries: [{ name: 'app.ts', kind: 'file' }],
+                truncated: false,
+              };
+            }
+            return { status: 'ok', path: directoryPath, entries: [], truncated: false };
+          },
+        },
+      }),
+    });
+
+    try {
+      const openedPaths: string[] = [];
+      const host = await render(
+        createElement(FileTreeProviderView, {
+          fileProvider: onDemandProvider,
+          fileProviderPending: false,
+          handleOpenFile: (filePath) => openedPaths.push(filePath),
+          viewStateKey: 'session-files:on-demand-retry',
+        })
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(host.textContent).toContain('Files unavailable');
+      expect(host.textContent).toMatch(/timed out/i);
+      const retryButton = [...host.querySelectorAll('button')].find((button) =>
+        button.textContent?.includes('Try again')
+      );
+      expect(retryButton).toBeDefined();
+
+      await click(retryButton!);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rowLabels(host)).toEqual(['src', 'README.md']);
+
+      // First subfolder expansion times out: must not emit unhandledRejection, and
+      // collapsing + re-expanding must retry cleanly.
+      await click(rowByLabel(host, 'src'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(unhandled).toEqual([]);
+      expect(rowLabels(host)).toEqual(['src', 'README.md']);
+
+      await click(rowByLabel(host, 'src'));
+      await click(rowByLabel(host, 'src'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rowLabels(host)).toEqual(['src', 'app.ts', 'README.md']);
+
+      await click(rowByLabel(host, 'app.ts'));
+      expect(openedPaths).toEqual(['src/app.ts']);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

@@ -1,0 +1,62 @@
+{
+  "name": "antigravity",
+  "version": "1.5.29",
+  "artifacts": {
+    "darwin-arm64": {
+      "fileName": "antigravity-1.5.29-darwin-arm64.tar.zst",
+      "sha256": "b344ea8b51eb5a366d2fdd047054791adc1d6af112c92710ea73fd73569289e9",
+      "size": 82309234,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-arm/cli_mac_arm64.tar.gz",
+      "sourceSha512": "262f2eaadd97abf27d27a313240c83a05179ea1904c85ab9454d8c0da13ec4ff5dc40d7d1e0ce7ea158805c8c1c5c6ac57b57361199d11f4ece618b23da590b5"
+    },
+    "linux-arm64": {
+      "fileName": "antigravity-1.5.29-linux-arm64.tar.zst",
+      "sha256": "8369a99298283b67b9e768eac881f8d929c3804b27f8fef54a9ab1864637a8d5",
+      "size": 90845565,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/linux-arm/cli_linux_arm64.tar.gz",
+      "sourceSha512": "040fbdca9f8baac95744e03d5861229745861d694ef59c5c52d24b9fc430e31f99f3a355debac8692dde8a9f260e2a85842c9611d0df4dc52cf92149b3ec1b3b"
+    },
+    "win32-x64": {
+      "fileName": "antigravity-1.5.29-win32-x64.tar.zst",
+      "sha256": "e785f8c7955ec02ebe3f3c435c942dffd92ef2e02628181a64a2ae4b4b9e9002",
+      "size": 82469411,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/windows-x64/cli_windows_x64.exe",
+      "sourceSha512": "63eefc00e67f8ccde8a0d24abcb1af4a6ebb275f81391ffd2d6393f67048e5368b4bcfa3fcf8eeb73ab219a8ca4ac03fc56eae12ac1154f2507805cc9a0bd4ab"
+    },
+    "linux-x64-musl": {
+      "fileName": "antigravity-1.5.29-linux-x64-musl.tar.zst",
+      "sha256": "53b9269a479627544fc859fe2fa5c87c409fa8d8bd11a943d3fb337a15b869f6",
+      "size": 91951179,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+      "sourceSha512": "9403e80f790b83fd9055165ad0f9f2171a993ccb73d21faf2de96a2d89756a8d7b6b7999df1d3c828da4807f1f5c463ed51662d99dfa9b890afd4e80a5f4cb4a"
+    },
+    "win32-arm64": {
+      "fileName": "antigravity-1.5.29-win32-arm64.tar.zst",
+      "sha256": "bbdce15cc5a34bdbc665e1c5f2ee8bbc455d11ea167cd4eafa7760464df81bf9",
+      "size": 75680176,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/windows-arm/cli_windows_arm64.exe",
+      "sourceSha512": "d52c46048399dd3f880ecadf9667b716ceb45086055fde6c6079cedacdcd75b4b7ec17169ea721a07957c298a5fb6b2e59e8c88d368c5807a89f0ecba962c1b6"
+    },
+    "linux-x64": {
+      "fileName": "antigravity-1.5.29-linux-x64.tar.zst",
+      "sha256": "e5559123b29ab1258531a3de5b56bb3fac8f22e1c6c8cde13ce3177713e96d3c",
+      "size": 99920326,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/linux-x64/cli_linux_x64.tar.gz",
+      "sourceSha512": "c1a8daa2fba8a7e03d2281c524bf48ff8f76d83d8f91b8dda24d9638b913eed3c98a83bc7b2d3e46ca285ce908bc363ac0d04332a37b53ffa24bab989f892c26"
+    },
+    "darwin-x64": {
+      "fileName": "antigravity-1.5.29-darwin-x64.tar.zst",
+      "sha256": "59e31c54b02dc29a86cf52c1968f4eb5e3d676e35eb95589a2720508d4ba1e41",
+      "size": 88289207,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-x64/cli_mac_x64.tar.gz",
+      "sourceSha512": "38520edc21bed0e0a5828511ce40f858beb50b23f042dd11bbae03d6d912d4aa30dea6eba9101e02ad005c8c2d66700d4b6b1229cf9a11271ef8756947e9a763"
+    },
+    "linux-arm64-musl": {
+      "fileName": "antigravity-1.5.29-linux-arm64-musl.tar.zst",
+      "sha256": "2e84e49d4a0cfb8294d23a7344a31bdc6e13787f28920bc12eb0ce579bf3f6ba",
+      "size": 86473378,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+      "sourceSha512": "d8e585008d92079ada5af8a2d6a19f3a2c58455232ff942c8f085bb80adcd5124f6e9414cc09d7267cbcd7b5d42ab5f863b799fac1985bade9da0bf473f96a62"
+    }
+  }
+}

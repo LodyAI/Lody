@@ -1,11 +1,15 @@
 import {
+  isModelScopedSessionDefaultConfigId,
   isPerModelControlConfigId,
   type AcpCapabilityAuthority,
   type AcpConfigOptionValue,
   type AcpModelControls,
 } from '@lody/shared';
 import {
+  coerceFastModeConfigOptionValue,
   isConfigOptionValueValid,
+  isFastModeSelector,
+  isSpeedTierSelector,
   isThoughtLevelSelector,
   normalizePerModelSelectors,
   type AcpConfigOptionSelector,
@@ -41,22 +45,305 @@ export type AcpSessionConfigPreferences = {
   modeId?: string | null;
   modelId?: string | null;
   configOptionValues?: Record<string, AcpConfigOptionValue>;
+  /** Per-model saved controls (`thought_level`, `fast-mode`, etc.), keyed by `modelId`. */
+  modelConfigOptionValues?: Record<string, Record<string, AcpConfigOptionValue>>;
 };
 
 /**
  * The user's unsent edits — the ONLY stored selection state. `mode`/`model`
  * wrap their value so an explicit `null` choice stays distinguishable from
- * "untouched".
+ * "untouched". Model-scoped controls (`thought_level`, `fast-mode`, etc.) live
+ * under `modelConfigOptions[modelId]` whenever a candidate model is known, so
+ * switching models in the composer preserves each model's independent choice.
  */
 export type AcpSessionUserConfigEdits = {
   mode?: { value: string | null };
   model?: { value: string | null };
   configOptions: Record<string, AcpConfigOptionValue>;
+  modelConfigOptions?: Record<string, Record<string, AcpConfigOptionValue>>;
 };
 
 export const EMPTY_ACP_SESSION_USER_CONFIG_EDITS: AcpSessionUserConfigEdits = {
   configOptions: {},
 };
+
+export type AcpSessionConfigEdit =
+  | { type: 'mode'; value: string | null }
+  | { type: 'model'; value: string | null }
+  | { type: 'config'; configId: string; value: AcpConfigOptionValue };
+
+export type AcpSessionConfigEditModelContext = {
+  fallbackModelId: string | null;
+  resolvedModelId: string | null;
+  modelConfigId: string | null;
+  perModelConfigIds: ReadonlySet<string>;
+};
+
+export type AcpSessionConfigEditTable<V> = {
+  readonly mode?: { readonly value: string | null };
+  readonly model?: { readonly value: string | null };
+  readonly configOptions: Readonly<Record<string, V>>;
+  readonly modelConfigOptions?: Readonly<Record<string, Readonly<Record<string, V>>>>;
+};
+
+export type AcpSessionConfigEditCodec<V> = {
+  readonly wrap: (value: AcpConfigOptionValue) => V;
+  readonly unwrap: (entry: V) => AcpConfigOptionValue;
+};
+
+const IDENTITY_EDIT_CODEC: AcpSessionConfigEditCodec<AcpConfigOptionValue> = {
+  wrap: (value) => value,
+  unwrap: (entry) => entry,
+};
+
+export const isPerModelSelector = (selector: AcpConfigOptionSelector): boolean =>
+  isThoughtLevelSelector(selector) ||
+  isFastModeSelector(selector) ||
+  isSpeedTierSelector(selector) ||
+  isPerModelControlConfigId(selector.configId) ||
+  isModelScopedSessionDefaultConfigId(selector.configId);
+
+export const hasAcpSessionConfigEditTableEntries = <V>(
+  table: AcpSessionConfigEditTable<V>
+): boolean =>
+  table.mode !== undefined ||
+  table.model !== undefined ||
+  Object.keys(table.configOptions).length > 0 ||
+  Object.keys(table.modelConfigOptions ?? {}).length > 0;
+
+const isPerModelEditConfigId = (configId: string, extra?: ReadonlySet<string>): boolean =>
+  isModelScopedSessionDefaultConfigId(configId) || Boolean(extra?.has(configId));
+
+const resolveEditTableModelId = <V>(
+  table: AcpSessionConfigEditTable<V>,
+  fallbackModelId: string | null,
+  modelConfigId: string | null,
+  unwrap: (entry: V) => AcpConfigOptionValue
+): string | null => {
+  if (table.model) return table.model.value;
+  const key = modelConfigId ?? 'model';
+  const rawEntry = table.configOptions[key] ?? table.configOptions.model;
+  if (rawEntry !== undefined) {
+    const value = unwrap(rawEntry);
+    if (typeof value === 'string') return value;
+  }
+  return fallbackModelId;
+};
+
+const migrateFlatPerModelEditEntries = <V>(
+  table: AcpSessionConfigEditTable<V>,
+  outgoingModelId: string | null,
+  nextModelId: string | null,
+  perModelConfigIds?: ReadonlySet<string>
+): Pick<AcpSessionConfigEditTable<V>, 'configOptions' | 'modelConfigOptions'> => {
+  if (!outgoingModelId || outgoingModelId === nextModelId) {
+    return {
+      configOptions: table.configOptions,
+      ...(table.modelConfigOptions ? { modelConfigOptions: table.modelConfigOptions } : {}),
+    };
+  }
+  let moved = false;
+  const remainingCommon: Record<string, V> = {};
+  const outgoingEntries: Record<string, V> = {
+    ...table.modelConfigOptions?.[outgoingModelId],
+  };
+  for (const [configId, entry] of Object.entries(table.configOptions)) {
+    if (isPerModelEditConfigId(configId, perModelConfigIds)) {
+      if (!(configId in outgoingEntries)) {
+        outgoingEntries[configId] = entry;
+      }
+      moved = true;
+    } else {
+      remainingCommon[configId] = entry;
+    }
+  }
+  if (!moved) {
+    return {
+      configOptions: table.configOptions,
+      ...(table.modelConfigOptions ? { modelConfigOptions: table.modelConfigOptions } : {}),
+    };
+  }
+  const nextModelMap = {
+    ...table.modelConfigOptions,
+    ...(Object.keys(outgoingEntries).length > 0 ? { [outgoingModelId]: outgoingEntries } : {}),
+  };
+  return {
+    configOptions: remainingCommon,
+    ...(Object.keys(nextModelMap).length > 0 ? { modelConfigOptions: nextModelMap } : {}),
+  };
+};
+
+/**
+ * Single pure edit reducer shared by session-draft generation fields and
+ * landing/local user edits. Switching models migrates any flat per-model keys
+ * onto the outgoing model so independent per-model effort/speed edits never
+ * bleed across models.
+ */
+export const applyAcpSessionConfigEditTable = <V>(
+  table: AcpSessionConfigEditTable<V>,
+  edit: AcpSessionConfigEdit,
+  ctx: AcpSessionConfigEditModelContext,
+  codec: AcpSessionConfigEditCodec<V>
+): AcpSessionConfigEditTable<V> => {
+  if (edit.type === 'mode') {
+    return { ...table, mode: { value: edit.value } };
+  }
+  if (edit.type === 'model') {
+    const outgoingModelId = resolveEditTableModelId(
+      table,
+      ctx.fallbackModelId ?? ctx.resolvedModelId,
+      ctx.modelConfigId,
+      codec.unwrap
+    );
+    const migrated = migrateFlatPerModelEditEntries(
+      table,
+      outgoingModelId,
+      edit.value,
+      ctx.perModelConfigIds
+    );
+    return {
+      ...(table.mode ? { mode: table.mode } : {}),
+      model: { value: edit.value },
+      configOptions: migrated.configOptions,
+      ...(migrated.modelConfigOptions ? { modelConfigOptions: migrated.modelConfigOptions } : {}),
+    };
+  }
+  const modelOptionId = ctx.modelConfigId ?? 'model';
+  if (edit.configId === modelOptionId && typeof edit.value === 'string') {
+    const outgoingModelId = resolveEditTableModelId(
+      table,
+      ctx.fallbackModelId ?? ctx.resolvedModelId,
+      modelOptionId,
+      codec.unwrap
+    );
+    const migrated = migrateFlatPerModelEditEntries(
+      table,
+      outgoingModelId,
+      edit.value,
+      ctx.perModelConfigIds
+    );
+    return {
+      ...(table.mode ? { mode: table.mode } : {}),
+      ...(table.model ? { model: table.model } : {}),
+      configOptions: { ...migrated.configOptions, [edit.configId]: codec.wrap(edit.value) },
+      ...(migrated.modelConfigOptions ? { modelConfigOptions: migrated.modelConfigOptions } : {}),
+    };
+  }
+  if (isPerModelEditConfigId(edit.configId, ctx.perModelConfigIds)) {
+    const activeModelId = resolveEditTableModelId(
+      table,
+      ctx.fallbackModelId,
+      modelOptionId,
+      codec.unwrap
+    );
+    if (activeModelId) {
+      const nextCommon = { ...table.configOptions };
+      delete nextCommon[edit.configId];
+      return {
+        ...table,
+        configOptions: nextCommon,
+        modelConfigOptions: {
+          ...table.modelConfigOptions,
+          [activeModelId]: {
+            ...table.modelConfigOptions?.[activeModelId],
+            [edit.configId]: codec.wrap(edit.value),
+          },
+        },
+      };
+    }
+  }
+  return {
+    ...table,
+    configOptions: { ...table.configOptions, [edit.configId]: codec.wrap(edit.value) },
+  };
+};
+
+export const applyAcpSessionUserConfigEdit = (
+  edits: AcpSessionUserConfigEdits,
+  edit: AcpSessionConfigEdit,
+  ctx: AcpSessionConfigEditModelContext
+): AcpSessionUserConfigEdits =>
+  applyAcpSessionConfigEditTable(
+    edits,
+    edit,
+    ctx,
+    IDENTITY_EDIT_CODEC
+  ) as AcpSessionUserConfigEdits;
+
+export const resolvePreferenceModelId = (
+  source: AcpSessionConfigPreferences | null | undefined,
+  genericModelConfigId?: string | null
+): string | null => {
+  if (source?.modelId) return source.modelId;
+  if (
+    genericModelConfigId &&
+    typeof source?.configOptionValues?.[genericModelConfigId] === 'string'
+  ) {
+    return source.configOptionValues[genericModelConfigId] as string;
+  }
+  return typeof source?.configOptionValues?.model === 'string'
+    ? source.configOptionValues.model
+    : null;
+};
+
+/**
+ * Overlays flat draft preferences (such as `DraftSessionTab`) onto a base
+ * preference snapshot that may carry `modelConfigOptionValues`. Because
+ * `resolveConfigOptionValues` lets `modelConfigOptionValues[effectiveModelId]`
+ * outrank flat `configOptionValues`, any key explicitly present in the overlay
+ * must be cleared from the base's per-model entry for the effective model while
+ * retaining other models' defaults untouched.
+ */
+export const overlayFlatAcpSessionConfigPreferences = (
+  base: AcpSessionConfigPreferences | null | undefined,
+  overlay: Pick<AcpSessionConfigPreferences, 'modeId' | 'modelId' | 'configOptionValues'>
+): AcpSessionConfigPreferences => {
+  const effectiveModelId = resolvePreferenceModelId(overlay) ?? resolvePreferenceModelId(base);
+  const overlayKeys = overlay.configOptionValues ? Object.keys(overlay.configOptionValues) : [];
+  let modelConfigOptionValues: Record<string, Record<string, AcpConfigOptionValue>> | undefined =
+    base?.modelConfigOptionValues;
+  if (
+    base?.modelConfigOptionValues &&
+    effectiveModelId &&
+    overlayKeys.length > 0 &&
+    effectiveModelId in base.modelConfigOptionValues
+  ) {
+    const overlayKeySet = new Set(overlayKeys);
+    const filtered: Record<string, Record<string, AcpConfigOptionValue>> = {};
+    for (const [modelId, values] of Object.entries(base.modelConfigOptionValues)) {
+      if (modelId !== effectiveModelId) {
+        filtered[modelId] = values;
+        continue;
+      }
+      const remaining = Object.fromEntries(
+        Object.entries(values).filter(([key]) => !overlayKeySet.has(key))
+      );
+      if (Object.keys(remaining).length > 0) {
+        filtered[modelId] = remaining;
+      }
+    }
+    modelConfigOptionValues = Object.keys(filtered).length > 0 ? filtered : undefined;
+  }
+  return {
+    modeId: overlay.modeId ?? base?.modeId,
+    modelId: overlay.modelId ?? base?.modelId,
+    configOptionValues: {
+      ...(base?.configOptionValues ?? {}),
+      ...(overlay.configOptionValues ?? {}),
+    },
+    ...(modelConfigOptionValues ? { modelConfigOptionValues } : {}),
+  };
+};
+
+export const findGenericModelSelector = (
+  modelOptions: readonly AcpSessionSelectOption[],
+  configOptionSelectors: readonly AcpConfigOptionSelector[]
+): AcpConfigOptionSelector | undefined =>
+  modelOptions.length === 0
+    ? configOptionSelectors.find(
+        (selector) => selector.category === 'model' && selector.type === 'select'
+      )
+    : undefined;
 
 /**
  * Carry unsent edits across a preference-revision boundary (a turn was
@@ -83,6 +370,22 @@ export const fenceAcpSessionUserEdits = (
       configOptions[configId] = value;
     }
   }
+  const prefModelId = resolvePreferenceModelId(options.preferences);
+  const modelConfigOptions: Record<string, Record<string, AcpConfigOptionValue>> = {};
+  for (const [modelId, entries] of Object.entries(edits.modelConfigOptions ?? {})) {
+    const remaining: Record<string, AcpConfigOptionValue> = {};
+    for (const [configId, value] of Object.entries(entries)) {
+      const prefValue =
+        options.preferences.modelConfigOptionValues?.[modelId]?.[configId] ??
+        (prefModelId === modelId ? options.preferences.configOptionValues?.[configId] : undefined);
+      if (prefValue !== value) {
+        remaining[configId] = value;
+      }
+    }
+    if (Object.keys(remaining).length > 0) {
+      modelConfigOptions[modelId] = remaining;
+    }
+  }
   const mode =
     edits.mode && edits.mode.value !== (options.preferences.modeId ?? null)
       ? edits.mode
@@ -91,10 +394,41 @@ export const fenceAcpSessionUserEdits = (
     edits.model && edits.model.value !== (options.preferences.modelId ?? null)
       ? edits.model
       : undefined;
-  if (!mode && !model && Object.keys(configOptions).length === 0) {
+  const hasModelConfigOptions = Object.keys(modelConfigOptions).length > 0;
+  if (!mode && !model && Object.keys(configOptions).length === 0 && !hasModelConfigOptions) {
     return EMPTY_ACP_SESSION_USER_CONFIG_EDITS;
   }
-  return { ...(mode ? { mode } : {}), ...(model ? { model } : {}), configOptions };
+  return {
+    ...(mode ? { mode } : {}),
+    ...(model ? { model } : {}),
+    configOptions,
+    ...(hasModelConfigOptions ? { modelConfigOptions } : {}),
+  };
+};
+
+const areFlatConfigRecordsEqual = (
+  left: Record<string, AcpConfigOptionValue> | undefined,
+  right: Record<string, AcpConfigOptionValue> | undefined
+): boolean => {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every((key) => key in right && left[key] === right[key]);
+};
+
+const areModelConfigMapsEqual = (
+  left: Record<string, Record<string, AcpConfigOptionValue>> | undefined,
+  right: Record<string, Record<string, AcpConfigOptionValue>> | undefined
+): boolean => {
+  if (left === right) return true;
+  const leftEntries = left ? Object.keys(left) : [];
+  const rightEntries = right ? Object.keys(right) : [];
+  if (leftEntries.length === 0 && rightEntries.length === 0) return true;
+  if (!left || !right || leftEntries.length !== rightEntries.length) return false;
+  return leftEntries.every(
+    (modelId) => modelId in right && areFlatConfigRecordsEqual(left[modelId], right[modelId])
+  );
 };
 
 /**
@@ -118,13 +452,8 @@ export const areAcpSessionConfigPreferencesEqual = (
   if (!left || !right) return false;
   if ((left.modeId ?? null) !== (right.modeId ?? null)) return false;
   if ((left.modelId ?? null) !== (right.modelId ?? null)) return false;
-  const leftValues = left.configOptionValues;
-  const rightValues = right.configOptionValues;
-  if (leftValues === rightValues) return true;
-  if (!leftValues || !rightValues) return false;
-  const leftKeys = Object.keys(leftValues);
-  if (leftKeys.length !== Object.keys(rightValues).length) return false;
-  return leftKeys.every((key) => key in rightValues && leftValues[key] === rightValues[key]);
+  if (!areFlatConfigRecordsEqual(left.configOptionValues, right.configOptionValues)) return false;
+  return areModelConfigMapsEqual(left.modelConfigOptionValues, right.modelConfigOptionValues);
 };
 
 export type AcpSessionConfigSelectionInputs = {
@@ -152,15 +481,29 @@ export const buildAcpSessionConfigCandidates = (
   inputs: AcpSessionConfigSelectionInputs
 ): AcpSessionConfigCandidates => {
   const { edits, preferences, runtimePreferences } = inputs;
+  const modeId = edits.mode
+    ? edits.mode.value
+    : (runtimePreferences?.modeId ?? preferences.modeId ?? null);
+  const modelId = edits.model
+    ? edits.model.value
+    : (runtimePreferences?.modelId ?? preferences.modelId ?? null);
   const baseTable = runtimePreferences?.configOptionValues ?? preferences.configOptionValues ?? {};
+  const configModelId =
+    typeof edits.configOptions.model === 'string'
+      ? edits.configOptions.model
+      : typeof baseTable.model === 'string'
+        ? baseTable.model
+        : null;
+  const effectiveModelId = modelId ?? configModelId;
   return {
-    modeId: edits.mode
-      ? edits.mode.value
-      : (runtimePreferences?.modeId ?? preferences.modeId ?? null),
-    modelId: edits.model
-      ? edits.model.value
-      : (runtimePreferences?.modelId ?? preferences.modelId ?? null),
-    configOptionValues: { ...baseTable, ...edits.configOptions },
+    modeId,
+    modelId,
+    configOptionValues: {
+      ...baseTable,
+      ...(effectiveModelId ? preferences.modelConfigOptionValues?.[effectiveModelId] : undefined),
+      ...edits.configOptions,
+      ...(effectiveModelId ? edits.modelConfigOptions?.[effectiveModelId] : undefined),
+    },
   };
 };
 
@@ -171,6 +514,8 @@ export type AcpSessionSelectorOptionsInput = {
   defaultModeId: string | null;
   defaultModelId: string | null;
   configOptionSelectors: AcpConfigOptionSelector[];
+  /** Generic agents retain the probed controls so model validation can restore hidden selectors. */
+  unnormalizedConfigOptionSelectors?: AcpConfigOptionSelector[];
   /** Per-model reasoning-effort ladders when the capability source publishes them. */
   modelReasoningEfforts: Record<string, string[]> | undefined;
   /** Per-model effort and Fast support the adapter declared, when stored. */
@@ -215,6 +560,132 @@ const resolveSelectField = (
   return isSelectValueValid(options, defaultValue) ? defaultValue : (options[0]?.value ?? null);
 };
 
+type ConfigTableModelContext = {
+  effectiveModelId?: string | null;
+  genericModelConfigId?: string;
+};
+
+const resolveConfigOptionValues = (
+  inputs: AcpSessionConfigSelectionInputs,
+  selectors: AcpConfigOptionSelector[],
+  capabilityAuthority: AcpCapabilityAuthority,
+  modelContext: ConfigTableModelContext = {}
+): Record<string, AcpConfigOptionValue> => {
+  const { edits, preferences, runtimePreferences } = inputs;
+  const { effectiveModelId = null, genericModelConfigId } = modelContext;
+  const runtimeTable = runtimePreferences?.configOptionValues;
+  const userSwitchedModel = Boolean(
+    edits.model || (genericModelConfigId && genericModelConfigId in edits.configOptions)
+  );
+  const runtimeModelId = resolvePreferenceModelId(runtimePreferences, genericModelConfigId);
+  const prefModelId = resolvePreferenceModelId(preferences, genericModelConfigId);
+  const perModelSelectorIds = new Set(
+    selectors.filter(isPerModelSelector).map((selector) => selector.configId)
+  );
+  const isModelScopedKey = (configId: string) =>
+    perModelSelectorIds.has(configId) || isModelScopedSessionDefaultConfigId(configId);
+  const runtimeAppliesToModel =
+    !userSwitchedModel ||
+    !runtimeModelId ||
+    !effectiveModelId ||
+    runtimeModelId === effectiveModelId;
+  const flatPreferencesApplyToModel =
+    !userSwitchedModel || !prefModelId || !effectiveModelId || prefModelId === effectiveModelId;
+
+  /* A present runtime table owns the whole non-user KEY SET, not just the
+     values: a selector key it omits stays omitted (the agent did not report a
+     value for it) rather than being back-filled from the selector's fallback.
+     Selector fallbacks seed only the no-runtime path (or per-model controls
+     after the user explicitly switched away from the runtime snapshot's model). */
+  const configOptionValues: Record<string, AcpConfigOptionValue> = {};
+  if (capabilityAuthority !== 'authoritative') {
+    if (runtimeTable) {
+      for (const [configId, value] of Object.entries(runtimeTable)) {
+        if (!runtimeAppliesToModel && isModelScopedKey(configId)) continue;
+        configOptionValues[configId] = value;
+      }
+      if (!runtimeAppliesToModel) {
+        if (flatPreferencesApplyToModel && preferences.configOptionValues) {
+          for (const [configId, value] of Object.entries(preferences.configOptionValues)) {
+            if (isModelScopedKey(configId)) configOptionValues[configId] = value;
+          }
+        }
+        if (effectiveModelId && preferences.modelConfigOptionValues?.[effectiveModelId]) {
+          Object.assign(configOptionValues, preferences.modelConfigOptionValues[effectiveModelId]);
+        }
+        for (const selector of selectors) {
+          if (isPerModelSelector(selector) && !(selector.configId in configOptionValues)) {
+            configOptionValues[selector.configId] = selector.currentValue;
+          }
+        }
+      }
+    } else {
+      for (const [configId, value] of Object.entries(preferences.configOptionValues ?? {})) {
+        if (!flatPreferencesApplyToModel && isModelScopedKey(configId)) continue;
+        configOptionValues[configId] = value;
+      }
+      if (effectiveModelId && preferences.modelConfigOptionValues?.[effectiveModelId]) {
+        Object.assign(configOptionValues, preferences.modelConfigOptionValues[effectiveModelId]);
+      }
+      for (const selector of selectors) {
+        if (!(selector.configId in configOptionValues)) {
+          configOptionValues[selector.configId] = selector.currentValue;
+        }
+      }
+    }
+    Object.assign(configOptionValues, edits.configOptions);
+    if (effectiveModelId && edits.modelConfigOptions?.[effectiveModelId]) {
+      Object.assign(configOptionValues, edits.modelConfigOptions[effectiveModelId]);
+    }
+  } else {
+    // Authoritative: only cataloged selectors exist and invalid stored values
+    // fall through the chain.
+    const perModelEdits = effectiveModelId
+      ? edits.modelConfigOptions?.[effectiveModelId]
+      : undefined;
+    const perModelPrefs = effectiveModelId
+      ? preferences.modelConfigOptionValues?.[effectiveModelId]
+      : undefined;
+    for (const selector of selectors) {
+      const configId = selector.configId;
+      const perModel = isPerModelSelector(selector);
+      const hasPerModelEdit = Boolean(perModel && perModelEdits && configId in perModelEdits);
+      const rawEditValue = hasPerModelEdit
+        ? perModelEdits?.[configId]
+        : configId in edits.configOptions
+          ? edits.configOptions[configId]
+          : undefined;
+      const editValue =
+        hasPerModelEdit || configId in edits.configOptions
+          ? coerceFastModeConfigOptionValue(selector, rawEditValue)
+          : undefined;
+      if (isConfigOptionValueValid(selector, editValue)) {
+        configOptionValues[configId] = editValue;
+        continue;
+      }
+      if (runtimeTable && (!perModel || runtimeAppliesToModel)) {
+        const runtimeValue = coerceFastModeConfigOptionValue(selector, runtimeTable[configId]);
+        if (isConfigOptionValueValid(selector, runtimeValue)) {
+          configOptionValues[configId] = runtimeValue;
+        }
+        continue;
+      }
+      const rawPreferredValue =
+        perModel && perModelPrefs && configId in perModelPrefs
+          ? perModelPrefs[configId]
+          : !perModel || flatPreferencesApplyToModel
+            ? preferences.configOptionValues?.[configId]
+            : undefined;
+      const preferredValue = coerceFastModeConfigOptionValue(selector, rawPreferredValue);
+      configOptionValues[configId] = isConfigOptionValueValid(selector, preferredValue)
+        ? preferredValue
+        : selector.currentValue;
+    }
+  }
+
+  return configOptionValues;
+};
+
 /**
  * Stage 2 — resolve the effective selection against the capability catalog.
  *
@@ -232,7 +703,8 @@ const resolveSelectField = (
  * removed the persisted/runtime one — that stale normalization would leave
  * extended reasoning values valid and dispatchable for a model that does not
  * support them, so `target` re-normalizes the selectors against the RESOLVED
- * model (the normalizer converges under repeated application).
+ * model. Generic agents retain the unnormalized controls as well: hiding a
+ * control for the candidate model must not erase it for the resolved model.
  */
 export const resolveAcpSessionConfigSelection = (
   inputs: AcpSessionConfigSelectionInputs,
@@ -267,59 +739,39 @@ export const resolveAcpSessionConfigSelection = (
     defaultModelId,
     capabilityAuthority
   );
+  // Generic agents send the model through its category-bound config id, never
+  // the dedicated modelId field. Validate it with the same table rules first;
+  // a full runtime snapshot must not resurrect preference keys it omitted.
+  const genericModel = findGenericModelSelector(modelOptions, configOptionSelectors);
+  const modelValues = genericModel
+    ? resolveConfigOptionValues(inputs, [genericModel], capabilityAuthority)
+    : undefined;
+  const modelValue = genericModel && modelValues?.[genericModel.configId];
+  const effectiveModelId = genericModel
+    ? typeof modelValue === 'string'
+      ? modelValue
+      : typeof genericModel.currentValue === 'string'
+        ? genericModel.currentValue
+        : null
+    : selectedModelId;
   let selectors = configOptionSelectors;
   if (target) {
-    selectors = normalizePerModelSelectors(selectors, {
-      cliType: target.cliType,
-      agentType: target.agentType,
-      modelReasoningEfforts,
-      declaredModelControls,
-      selectedModelId,
-    });
+    selectors = normalizePerModelSelectors(
+      selectorOptions.unnormalizedConfigOptionSelectors ?? selectors,
+      {
+        cliType: target.cliType,
+        agentType: target.agentType,
+        modelReasoningEfforts,
+        declaredModelControls,
+        selectedModelId: effectiveModelId,
+      }
+    );
   }
 
-  const runtimeTable = runtimePreferences?.configOptionValues;
-  const baseTable = runtimeTable ?? preferences.configOptionValues ?? {};
-
-  /* A present runtime table owns the whole non-user KEY SET, not just the
-     values: a selector key it omits stays omitted (the agent did not report a
-     value for it) rather than being back-filled from the selector's fallback.
-     Selector fallbacks seed only the no-runtime path, preserving the old
-     reconcile behavior for a conversation the agent has not reported on yet. */
-  const configOptionValues: Record<string, AcpConfigOptionValue> = {};
-  if (capabilityAuthority !== 'authoritative') {
-    Object.assign(configOptionValues, baseTable);
-    if (!runtimeTable) {
-      for (const selector of selectors) {
-        if (!(selector.configId in configOptionValues)) {
-          configOptionValues[selector.configId] = selector.currentValue;
-        }
-      }
-    }
-    Object.assign(configOptionValues, edits.configOptions);
-  } else {
-    // Authoritative: only cataloged selectors exist and invalid stored values
-    // fall through the chain.
-    for (const selector of selectors) {
-      const configId = selector.configId;
-      const editValue = configId in edits.configOptions ? edits.configOptions[configId] : undefined;
-      if (isConfigOptionValueValid(selector, editValue)) {
-        configOptionValues[configId] = editValue;
-        continue;
-      }
-      if (runtimeTable) {
-        const runtimeValue = runtimeTable[configId];
-        if (isConfigOptionValueValid(selector, runtimeValue)) {
-          configOptionValues[configId] = runtimeValue;
-        }
-        continue;
-      }
-      const preferredValue = preferences.configOptionValues?.[configId];
-      configOptionValues[configId] = isConfigOptionValueValid(selector, preferredValue)
-        ? preferredValue
-        : selector.currentValue;
-    }
-  }
+  const configOptionValues = resolveConfigOptionValues(inputs, selectors, capabilityAuthority, {
+    effectiveModelId,
+    genericModelConfigId: genericModel?.configId,
+  });
 
   return {
     selectedModeId,
@@ -355,8 +807,9 @@ export const filterAcpSessionConfigOptionValues = (
       filtered[selector.configId] = value;
       continue;
     }
-    if (isConfigOptionValueValid(selector, value)) {
-      filtered[selector.configId] = value;
+    const coerced = coerceFastModeConfigOptionValue(selector, value);
+    if (isConfigOptionValueValid(selector, coerced)) {
+      filtered[selector.configId] = coerced;
     }
   }
   if (options.switchesModel === true) {

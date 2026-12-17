@@ -1,6 +1,10 @@
 # React hooks
 
-Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: [README.md](README.md).
+Edit `AGENTS.md` only. [Background](README.md).
+
+## Cloud Machine wake
+
+- [Wake observations](README.md#cloud-machine-wake-observations) expire with their host and never delay sends.
 
 ## Conversation scrolling
 
@@ -9,13 +13,15 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 - Key readiness/window by the view; a new view resets both. Before the
   first viewport report the window is the tail plus the restored anchor's turn;
   ignore reports until the initial window is ready.
-- A cached session renders in the frame after its click: no promise tick,
-  effect-only state or deferred setState before its first cycle.
+- Render cached sessions next frame after click, without awaiting promises,
+  effects or deferred state.
 
 ## GitHub PR access
 
 - Public PR reads grant no hosted write access and never reuse authenticated
   caches. Known repository IDs must match.
+- `enableAutoMerge` always resolves an allowed `mergeMethod` and falls back to
+  immediate merge/enqueue on clean-status errors through the shared cache commit path.
 
 ## Sharing errors
 
@@ -25,17 +31,20 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 
 ## Session, auth, and app shell
 
-- Authenticated cloud queries share one subscription/retry budget per client,
-  session and arguments. Retry only opaque server failures; return loading instead
-  of stale access rows, then throw on exhaustion. Keep auth recovery separate and
-  crash-screen recovery user initiated. [Implementation](README.md#cloud-query-recovery).
+- Native iOS layout follows observed document width during folds; other hosts use
+  window width.
+- Cloud queries (authenticated and public) share one subscription/retry budget per
+  client, session and arguments. Retry only opaque server failures; return `undefined`
+  and report once on exhaustion or structured errors — never throw into render. Surfaces
+  needing explicit error/retry UI read `useCloudQueryState`. Auth recovery stays
+  separate. [Implementation](README.md#cloud-query-recovery).
 
-- Cloud auth recovery has a per-session attempt budget and per-attempt deadline.
-  Loading/visibility transitions must not reset it; exhausted recovery requires
-  explicit retry or sign-in. Preserve mounted routes and local data.
+- Cloud auth recovery has a per-session budget and per-attempt deadline; loading or
+  visibility changes never reset it. Exhaustion requires explicit retry or sign-in.
+  Preserve mounted routes and local data.
   [Contract](../../../../specs/auth-recovery.md).
 
-- Session ACP catalogs use the bound Provider's runtime overrides.
+- Provider overrides govern model catalogs and command previews. Sessions own actual commands.
 
 - History uses SessionData commands.
 - Existing-session run-config drafts store only edited fields, scoped to account,
@@ -50,16 +59,22 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
   dispatch for pending/seen entries even if CLI already changed their status. Never
   repair active, terminal, removed, or delivery-unknown turns.
 
-- `useStableSession` treats an HTTP 401 from `authClient.useSession()` as potentially
-  stale and verifies it once with the current credential. Only a second 401 for the
-  unchanged local token is terminal: stop retrying, ignore cached user/bootstrap and
-  grace state, and confirm unauthenticated so the root sign-out path clears both Lody
-  auth state and platform credential storage. A rotated token or successful
-  verification fences late responses from an older login. Native login holds
-  `nativeSignInInProgressAtom` from the first sign-in request through successful page
-  replacement, and root session invalidation must respect that fence. Never treat a
-  transport failure (timeout, 5xx, `Client disconnected`) as terminal; those stay
-  retryable and must not sign out a recoverable user.
+- `getStableSessionSupervisor`/`acquireStableSessionSupervisor` own one ref-counted
+  Better Auth room per auth client: session atom, retry/grace state, 401 verification,
+  boot publication, resume and keepalive refreshes. React only borrows/releases and projects
+  it; it never calls `authClient.useSession()` or owns those timers/listeners. Verify a 401
+  against the current credential; only an unchanged-token second 401 is terminal. Token
+  rotation/success fences old responses. Transport failure or a userless in-flight read never
+  signs out a recoverable user; root invalidation respects the native-login fence.
+  `getAuthRecoverySupervisor`/`acquireAuthRecoverySupervisor` likewise own one room per
+  session/restart owner for the per-session budget, deadlines, availability pause and
+  automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth state,
+  borrows/releases that room, projects its snapshot and renders the nonmodal notice.
+- `setSessionParentConversation` enforces `assertCanManageSessions`, reloads the target
+  and candidate ancestor chain fresh from `runtime.repo.getDocMeta` via
+  `resolveSessionTreeParentId` before running `validateSetParentConversation`, and persists
+  explicit `null` for detach; `markSessionUnread` lifts `unreadMessageAt` on quiet sessions
+  without advancing `lastMessageAt`.
 - `use-session-doc.ts` publishes the initial mirror snapshot immediately, then coalesces
   history-only mirror bursts to the latest snapshot once per animation frame through
   `lib/latest-frame-subscription.ts`. Control state (`session`, message queue, fork,
@@ -68,9 +83,18 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 - `use-safe-area-insets.ts` is ONE module-level store: never add a per-instance
   `getComputedStyle`. Keep the snapshot identity stable while values hold, and the resize
   listeners for the document's life.
-- `use-keyboard-navigation.ts` issues at most one session navigation per painted frame:
-  with no frame outstanding a press navigates and re-anchors on the route; during an owed
-  frame it only advances the target. Not a time-based debounce.
+- `use-keyboard-navigation.ts`: at most one session navigation per painted frame.
+  With no frame owed, a press navigates and re-anchors on the route; during an owed
+  frame it only advances the target. No time-based debounce.
+
+Legacy machine, project and content-bearing usage catalogs require the
+runtime admission atom's explicit ordinary or legacy descriptor bound to the current
+account, workspace ID and route slug. Unknown mode stays pending; local runtime
+opening, reading and input remain available. E2EE Inbox and push registration use notification wrappers after matching verified runtime admission. Other catalogs stay closed. GitHub metadata uses narrow wrappers and verified runtime roles. Owner/admin manage, member uses, guest is blocked; PR caches and identity repair stay legacy. Use the shared legacy query/mutation/action
+wrappers; imperative operations recheck live admission before sending and retained
+callbacks cannot cross accounts. The repository legacy-cloud check rejects direct
+references; its inventory owns the exact control/CLI exceptions. Preserve ordinary errors and owner-only local
+visibility; skipping a catalog grants no machine or execution authority.
 
 ## Workspace catalog
 
@@ -124,10 +148,14 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
   is anchored to the last EMIT; one input left outside it restores starvation.
 - Nothing reaching the payload memo may carry a per-render identity: depend on the
   permission candidate's key.
-- Keep the 250ms bridge debounce.
+- Keep the bridge debounce at 250ms.
 - Pending permissions from the UNTHROTTLED list flush the window. Summaries stay
   silent and refresh all rows; ordinary Push owns alerts.
-- Compute nothing when the feature is off: `iosLiveActivitiesEnabledAtom` and the
-  native iOS shell are BOTH required and are not equivalent. Derive the activity id
-  separately from that gate so the disable and unmount paths can still end an activity
-  the payload no longer describes.
+- Only a matching account/workspace runtime with explicit plaintext or E2EE mode permits Live Activity publication; E2EE omits HTTP permission actions. Other states end existing activities.
+- Compute nothing when disabled: both `iosLiveActivitiesEnabledAtom` and the native
+  iOS shell are required, not equivalent. Derive activity id separately so disable
+  and unmount can end an activity the payload no longer describes.
+
+Display-only member directories retain same-account/workspace labels on failure and expose the shared query owner’s retry without blocking grant controls.
+
+Local-project admin reads worktree scripts only for the explicitly viewed project key; list-only callers omit it. Preserve persisted-cache rendering and once-per-mount background refresh.

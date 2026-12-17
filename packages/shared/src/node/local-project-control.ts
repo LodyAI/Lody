@@ -1,3 +1,4 @@
+import { ProjectLocalMemberProbeSchema } from '../workspace-project';
 import type { LocalProjectControlRequest, LocalProjectControlResponse } from '../message';
 
 export const LOCAL_PROJECT_CONTROL_PATH = '/project-control';
@@ -89,6 +90,7 @@ function isProjectSkillsResult(value: unknown): boolean {
             isObjectRecord(skill) &&
             typeof skill.id === 'string' &&
             typeof skill.name === 'string' &&
+            isOptionalString(skill.displayName) &&
             (typeof skill.description === 'undefined' || typeof skill.description === 'string') &&
             (typeof skill.version === 'undefined' || typeof skill.version === 'string') &&
             (typeof skill.author === 'undefined' || typeof skill.author === 'string') &&
@@ -106,7 +108,8 @@ function isProjectSkillsResult(value: unknown): boolean {
         (typeof group.error === 'undefined' || typeof group.error === 'string')
     ) &&
     (typeof value.contentFingerprint === 'undefined' ||
-      typeof value.contentFingerprint === 'string')
+      typeof value.contentFingerprint === 'string') &&
+    (typeof value.unchanged === 'undefined' || typeof value.unchanged === 'boolean')
   );
 }
 
@@ -151,6 +154,18 @@ function isLocalProjectBrowseDirectoryResult(value: unknown): boolean {
   );
 }
 
+function isOptionalRemoteRepoRef(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  return (
+    isObjectRecord(value) &&
+    (value.provider === 'github' || value.provider === 'gitlab') &&
+    typeof value.baseUrl === 'string' &&
+    value.baseUrl.trim().length > 0 &&
+    typeof value.repoPath === 'string' &&
+    value.repoPath.trim().length > 0
+  );
+}
+
 function isLocalProjectGitState(value: unknown): boolean {
   if (!isObjectRecord(value)) {
     return false;
@@ -166,12 +181,40 @@ function isLocalProjectGitState(value: unknown): boolean {
     (value.currentBranch === null || typeof value.currentBranch === 'string') &&
     (value.defaultBranch === null || typeof value.defaultBranch === 'string') &&
     (value.githubRepoFullName === null || typeof value.githubRepoFullName === 'string') &&
-    isObjectRecord(value.workingTree) &&
-    typeof value.workingTree.clean === 'boolean' &&
-    typeof value.workingTree.staged === 'boolean' &&
-    typeof value.workingTree.unstaged === 'boolean' &&
-    typeof value.workingTree.untracked === 'boolean' &&
-    typeof value.workingTree.conflicted === 'boolean'
+    isOptionalRemoteRepoRef(value.remoteRepo) &&
+    (value.unmatchedRemoteHost === undefined ||
+      value.unmatchedRemoteHost === null ||
+      typeof value.unmatchedRemoteHost === 'string') &&
+    (value.workingTree === undefined ||
+      (isObjectRecord(value.workingTree) &&
+        typeof value.workingTree.clean === 'boolean' &&
+        typeof value.workingTree.staged === 'boolean' &&
+        typeof value.workingTree.unstaged === 'boolean' &&
+        typeof value.workingTree.untracked === 'boolean' &&
+        typeof value.workingTree.conflicted === 'boolean'))
+  );
+}
+
+function isLocalProjectBranchListResult(value: unknown): boolean {
+  if (!isObjectRecord(value)) {
+    return false;
+  }
+
+  if (value.git === false) {
+    return true;
+  }
+
+  return (
+    value.git === true &&
+    (value.currentBranch === null || typeof value.currentBranch === 'string') &&
+    (value.defaultBranch === null || typeof value.defaultBranch === 'string') &&
+    isStringArray(value.pinnedBranches) &&
+    isStringArray(value.branches) &&
+    typeof value.truncated === 'boolean' &&
+    (value.nextCursor === undefined || typeof value.nextCursor === 'string') &&
+    typeof value.totalCount === 'number' &&
+    Number.isInteger(value.totalCount) &&
+    value.totalCount >= 0
   );
 }
 
@@ -309,7 +352,11 @@ export function isLocalProjectControlRequest(value: unknown): value is LocalProj
   }
 
   if (value.type === 'local-project/prepare-add') {
-    return typeof value.workspaceId === 'string' && typeof value.rootPath === 'string';
+    return (
+      typeof value.workspaceId === 'string' &&
+      typeof value.rootPath === 'string' &&
+      isOptionalBoolean(value.inspect)
+    );
   }
 
   if (value.type === 'local-project/list-roots') {
@@ -354,11 +401,32 @@ export function isLocalProjectControlRequest(value: unknown): value is LocalProj
     return typeof value.workspaceId === 'string' && typeof value.localProjectId === 'string';
   }
 
+  if (value.type === 'local-project/list-branches') {
+    return (
+      typeof value.workspaceId === 'string' &&
+      typeof value.localProjectId === 'string' &&
+      isOptionalString(value.query) &&
+      isOptionalInteger(value.limit) &&
+      isOptionalString(value.cursor) &&
+      isOptionalString(value.requestedByUserId)
+    );
+  }
+
   if (value.type === 'local-project/list-files') {
     return (
       typeof value.workspaceId === 'string' &&
       typeof value.localProjectId === 'string' &&
       isOptionalInteger(value.maxFiles) &&
+      isOptionalString(value.requestedByUserId)
+    );
+  }
+
+  if (value.type === 'local-project/search-files') {
+    return (
+      typeof value.workspaceId === 'string' &&
+      typeof value.localProjectId === 'string' &&
+      typeof value.query === 'string' &&
+      isOptionalInteger(value.limit) &&
       isOptionalString(value.requestedByUserId)
     );
   }
@@ -378,12 +446,20 @@ export function isLocalProjectControlRequest(value: unknown): value is LocalProj
       typeof value.workspaceId === 'string' &&
       typeof value.localProjectId === 'string' &&
       isStringArray(value.skillDirs) &&
+      isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
       isOptionalString(value.requestedByUserId)
     );
   }
 
   if (value.type === 'local-project/list-global-skills') {
-    return typeof value.workspaceId === 'string' && isOptionalString(value.requestedByUserId);
+    return (
+      isOptionalString(value.magpieGatewayUrl) &&
+      typeof value.workspaceId === 'string' &&
+      isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
+      isOptionalString(value.requestedByUserId)
+    );
   }
 
   if (value.type === 'local-project/read-file') {
@@ -515,7 +591,9 @@ export function isLocalProjectControlResponse(
       typeof value.result.localProjectId === 'string' &&
       typeof value.result.name === 'string' &&
       typeof value.result.rootPath === 'string' &&
-      typeof value.result.alreadyRegistered === 'boolean'
+      typeof value.result.alreadyRegistered === 'boolean' &&
+      (value.result.inspection === undefined ||
+        ProjectLocalMemberProbeSchema.safeParse(value.result.inspection).success)
     );
   }
 
@@ -566,7 +644,11 @@ export function isLocalProjectControlResponse(
     );
   }
 
-  if (value.type === 'local-project/list-files' || value.type === 'worktree/list-files') {
+  if (
+    value.type === 'local-project/list-files' ||
+    value.type === 'local-project/search-files' ||
+    value.type === 'worktree/list-files'
+  ) {
     return isLocalProjectFileListResult(value.result);
   }
 
@@ -588,6 +670,10 @@ export function isLocalProjectControlResponse(
 
   if (value.type === 'local-project/git-state') {
     return isLocalProjectGitState(value.result);
+  }
+
+  if (value.type === 'local-project/list-branches') {
+    return isLocalProjectBranchListResult(value.result);
   }
 
   if (value.type === 'local-project/checkout-branch') {

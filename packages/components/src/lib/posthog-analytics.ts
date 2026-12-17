@@ -1,66 +1,22 @@
 import {
   type AnalyticsOutcome,
   type AnalyticsSamplingTier,
+  isTelemetryNativePlatform,
+  POSTHOG_PROPERTY_DENYLIST,
   pickSampleRate,
   shouldSampleEvent,
-} from '@lody/shared';
+  type TelemetryNativePlatform,
+  type TelemetryPlatform,
+} from '@lody/shared/analytics';
 import { readNativeAppInfo } from './native-app-info';
+import { isNativeAppShell } from './native-platform';
 
 export { detectAppDeviceClass } from './device-class';
 export type { AppDeviceClass } from './device-class';
 
 const PERFORMANCE_UNAVAILABLE_VALUE = null;
-const MAX_PROPERTY_STRING_LENGTH = 500;
 
-export const POSTHOG_PROPERTY_DENYLIST: string[] = [
-  '$current_url',
-  '$host',
-  '$initial_current_url',
-  '$initial_host',
-  '$initial_pathname',
-  '$initial_referrer',
-  '$initial_referring_domain',
-  '$pathname',
-  '$prev_pageview_pathname',
-  '$referrer',
-  '$referring_domain',
-  '$session_entry_pathname',
-  '$session_entry_referrer',
-  '$session_entry_referring_domain',
-  '$session_entry_url',
-  'access_token',
-  'api_key',
-  'auth_token',
-  'authorization',
-  'authorizationCode',
-  'blockers',
-  'branch',
-  'branch_name',
-  'branchName',
-  'cookie',
-  'email',
-  'error',
-  'error_message',
-  'file_path',
-  'full_name',
-  'githubRepoFullName',
-  'href',
-  'message',
-  'name',
-  'password',
-  'path',
-  'repoFullName',
-  'repo_full_name',
-  'refresh_token',
-  'secret',
-  'sessionRepoFullName',
-  'stack',
-  'token',
-  'url',
-  'workspace_slug',
-];
-
-const postHogPropertyDenylist = new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+export { POSTHOG_PROPERTY_DENYLIST };
 
 // PostHog carries the project API key as the reserved `token` event property
 // (`properties.token = config.token`) and applies `property_denylist` *after*
@@ -71,24 +27,29 @@ const postHogPropertyDenylist = new Set<string>(POSTHOG_PROPERTY_DENYLIST);
 // must exclude the reserved keys.
 const POSTHOG_RESERVED_PROPERTY_KEYS = new Set<string>(['token', 'api_key']);
 
-export const POSTHOG_INIT_PROPERTY_DENYLIST: string[] = POSTHOG_PROPERTY_DENYLIST.filter(
-  (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
-);
+let posthogInitPropertyDenylist: string[] | undefined;
+
+export function getPostHogInitPropertyDenylist(): string[] {
+  posthogInitPropertyDenylist ??= POSTHOG_PROPERTY_DENYLIST.filter(
+    (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
+  );
+  return posthogInitPropertyDenylist;
+}
 
 export type PostHogAnalyticsProperties = Record<string, unknown>;
 
 export type PostHogAnalyticsClient = {
-  capture: (eventName: string, properties?: PostHogAnalyticsProperties) => void;
+  capture: (
+    eventName: string,
+    properties?: PostHogAnalyticsProperties,
+    options?: { uuid?: string }
+  ) => unknown;
   group?: (
     groupType: string,
     groupKey: string,
     groupProperties?: PostHogAnalyticsProperties
   ) => void;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export type AppLaunchMode = 'browser_tab' | 'electron';
 export type AppLaunchOs = 'macos' | 'windows' | 'linux' | 'ios' | 'android' | 'unknown';
@@ -189,64 +150,54 @@ export function getDurationSinceMs(startMs: number): number | null {
   return roundMs(duration);
 }
 
-function sanitizePostHogValue(value: unknown, depth: number): unknown {
-  if (value === null || value === undefined) {
-    return value;
+export function detectTelemetryPlatform(): {
+  platform: TelemetryPlatform;
+  native_platform?: TelemetryNativePlatform;
+} {
+  if (typeof window !== 'undefined' && window.__LODY_ELECTRON__) {
+    return { platform: 'electron' };
   }
-
-  if (typeof value === 'string') {
-    return value.length > MAX_PROPERTY_STRING_LENGTH
-      ? value.slice(0, MAX_PROPERTY_STRING_LENGTH)
-      : value;
+  const nativePlatform = readNativeAppInfo().native_platform?.toLowerCase();
+  if (isTelemetryNativePlatform(nativePlatform)) {
+    return { platform: 'mobile', native_platform: nativePlatform };
   }
-
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return value;
+  if (isNativeAppShell()) {
+    return { platform: 'mobile' };
   }
-
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-
-  if (Array.isArray(value)) {
-    return value.slice(0, 20).map((item) => sanitizePostHogValue(item, depth + 1));
-  }
-
-  if (isRecord(value) && depth < 2) {
-    return sanitizePostHogProperties(value, depth + 1);
-  }
-
-  return String(value).slice(0, MAX_PROPERTY_STRING_LENGTH);
+  return { platform: 'web' };
 }
 
-export function sanitizePostHogProperties(
-  properties: PostHogAnalyticsProperties | null | undefined,
-  depth = 0
-): PostHogAnalyticsProperties {
-  if (!properties) {
-    return {};
-  }
+let posthogPropertyDenylistKeys: ReadonlySet<string> | undefined;
+const getPostHogPropertyDenylistKeys = (): ReadonlySet<string> => {
+  posthogPropertyDenylistKeys ??= new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+  return posthogPropertyDenylistKeys;
+};
 
-  const sanitized: PostHogAnalyticsProperties = {};
+export function sanitizePostHogProperties(
+  properties: PostHogAnalyticsProperties | null | undefined
+): PostHogAnalyticsProperties {
+  if (!properties) return {};
+  const denylist = getPostHogPropertyDenylistKeys();
+  const safe: PostHogAnalyticsProperties = {};
   for (const [key, value] of Object.entries(properties)) {
-    if (postHogPropertyDenylist.has(key)) {
-      continue;
-    }
-    sanitized[key] = sanitizePostHogValue(value, depth);
+    if (value === undefined || denylist.has(key)) continue;
+    safe[key] = value;
   }
-  return sanitized;
+  return safe;
 }
 
 export function capturePostHogEvent(
   postHog: PostHogAnalyticsClient | null | undefined,
   eventName: string,
-  properties?: PostHogAnalyticsProperties
-): void {
+  properties?: PostHogAnalyticsProperties,
+  options?: { uuid?: string }
+): unknown {
   if (!postHog) {
     return;
   }
 
-  postHog.capture(eventName, sanitizePostHogProperties(properties));
+  const safe = sanitizePostHogProperties(properties);
+  return options ? postHog.capture(eventName, safe, options) : postHog.capture(eventName, safe);
 }
 
 export function capturePostHogSampled(
@@ -282,7 +233,7 @@ export function capturePostHogOutcome(
 
   postHog.capture(eventName, {
     outcome,
-    ...sanitizePostHogProperties(properties),
+    ...sanitizePostHogProperties({ ...properties, outcome }),
   });
 }
 
@@ -315,17 +266,6 @@ export function createThrottledCapture(
     }
     timer = setTimeout(emit, opts.intervalMs);
   };
-}
-
-export function identifyPostHogWorkspace(
-  postHog: PostHogAnalyticsClient | null | undefined,
-  workspaceId: string | null | undefined
-): void {
-  if (!postHog || !workspaceId) {
-    return;
-  }
-
-  postHog.group?.('workspace', workspaceId);
 }
 
 export function capturePostHogActiveUser(

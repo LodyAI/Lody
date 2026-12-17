@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-
 // A failed pending send is an ordinary user message, not an error report: the
 // same reason must appear exactly ONCE (on the attachment that failed), the
 // message level must stay a short status, and an attachment that finished must
 // not be dragged into the failure. Regressions here are what made the row read
 // like a debug panel.
 
+// A failed pending send is an ordinary user message, not an error report: the
+// same reason must appear exactly ONCE (on the attachment that failed), the
+// message level must stay a short status, and an attachment that finished must
+// not be dragged into the failure. Regressions here are what made the row read
+// like a debug panel.
 import { act, createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createRoot, type Root } from 'react-dom/client';
@@ -27,13 +31,22 @@ import {
 
 import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
 import { MessageRowView } from '../src/components/ai-gui/view';
-import { MessageSendStatusContext } from '../src/components/ai-gui/message-send-status-context';
+import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
+
 import {
   PendingMessageRow,
   SessionPendingMessages,
   useSessionPendingMessages,
 } from '../src/components/chat/session-pending-messages';
 import type { SessionAttachmentDraft } from '../src/lib/session-attachment-draft';
+import { preparedDraftInput, snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
+import {
+  extractPendingSendComposerDraft,
+  mergeRestoredTextAndMentions,
+  revokeRestoredDraftPreviews,
+} from '../src/lib/pending-send-draft-restore';
+import { getDroppedFileLocalPath } from '../src/lib/dropped-local-path';
+import { formatAttachmentMentionToken } from '../src/components/mentions/mention-attachment-source';
 import {
   createPendingSessionSends,
   type PendingSessionSend,
@@ -44,10 +57,7 @@ import {
   peekSessionImageUrl,
 } from '../src/lib/session-image-cache';
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
-import { WorkspaceUserImageBlock } from '../src/components/ai-gui/view';
-import { createSessionImageGalleryEntry } from '../src/lib/session-image-gallery';
-import { SessionFileCard } from '../src/components/ai-gui/session-file-card';
-import type { SessionFilePayload } from '@lody/shared';
+
 import { initI18n } from '../src/i18n';
 
 (
@@ -117,21 +127,6 @@ describe('PendingMessageRow failure presentation', () => {
   let container: HTMLDivElement | undefined;
   const onRetry = vi.fn();
   const onCancel = vi.fn();
-
-  it('renders a ready accepted input as an ordinary message without another send status or controls', () => {
-    const html = renderToStaticMarkup(
-      createElement(PendingMessageRow, {
-        record: record({ inputState: 'sending', persisted: true, historyBackend: 'roost' }),
-        onRetry,
-        onCancel,
-      })
-    );
-    const content = document.createElement('div');
-    content.innerHTML = html;
-    expect(content.textContent).toContain('Take a look at these.');
-    expect(content.querySelector('[role="status"]')).toBeNull();
-    expect(content.querySelector('button')).toBeNull();
-  });
 
   it('shows already prepared media from the immutable message without attachment drafts', async () => {
     const identity = {
@@ -276,92 +271,6 @@ describe('PendingMessageRow failure presentation', () => {
     expect(container?.querySelector('[title="Sending"]')).toBeNull();
   });
 
-  it.each(['loro', 'roost'] as const)(
-    'shows delayed loading feedback for %s until actual delivery confirmation',
-    async (backend) => {
-      vi.useFakeTimers();
-      const store = createStore();
-      const input = record({ inputState: 'sending', historyBackend: 'roost' });
-      const draw = async (row: ReturnType<typeof createElement>) =>
-        act(async () => {
-          root?.render(createElement(Provider, { store }, row));
-        });
-      await draw(
-        backend === 'roost'
-          ? createElement(PendingMessageRow, { record: input, onRetry, onCancel })
-          : createElement(
-              MessageSendStatusContext.Provider,
-              { value: new Set([input.id]) },
-              createElement(MessageRowView, {
-                sessionId,
-                message: input.entry as unknown as SessionHistoryParsed,
-              })
-            )
-      );
-      expect(container?.textContent).toContain('Take a look at these.');
-      expect(container?.querySelector('[title="Sending"] svg circle')).not.toBeNull();
-      expect(container?.querySelector('.animate-spin')).toBeNull();
-      await act(async () => vi.advanceTimersByTime(499));
-      expect(container?.querySelector('.animate-spin')).toBeNull();
-      await act(async () => vi.advanceTimersByTime(1));
-      expect(container?.querySelectorAll('.animate-spin')).toHaveLength(1);
-      expect(container?.querySelector('[title="Delivered"]')).toBeNull();
-
-      await act(async () => {
-        store.set(rpcDeliveredTurnsAtom, (previous) =>
-          addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, input.id))
-        );
-      });
-      expect(container?.querySelector('.animate-spin')).toBeNull();
-      expect(container?.querySelector('[title="Sending"]')).toBeNull();
-      expect(container?.querySelector('[title="Delivered"] svg')).not.toBeNull();
-      await draw(
-        createElement(MessageRowView, {
-          sessionId,
-          message: input.entry as unknown as SessionHistoryParsed,
-        })
-      );
-      expect(container?.querySelector('.animate-spin')).toBeNull();
-      expect(container?.querySelector('[title="Delivered"] svg')).not.toBeNull();
-    }
-  );
-
-  it('stops loading on a local input error and cancels the retry delay on an early owner receipt', async () => {
-    vi.useFakeTimers();
-    const store = createStore();
-    const input = record({ inputState: 'sending', historyBackend: 'roost' });
-    const draw = async (value: PendingSessionSend) =>
-      act(async () => {
-        root?.render(
-          createElement(
-            Provider,
-            { store },
-            createElement(PendingMessageRow, { record: value, onRetry, onCancel })
-          )
-        );
-      });
-    await draw(input);
-    await act(async () => vi.advanceTimersByTime(500));
-    expect(container?.querySelectorAll('.animate-spin')).toHaveLength(1);
-    await draw({ ...input, inputState: 'unknown', error: 'Owner confirmation unavailable' });
-    expect(container?.querySelector('.animate-spin')).toBeNull();
-    expect(container?.textContent).toContain('Owner confirmation unavailable');
-    expect(container?.querySelector('[title="Delivered"]')).toBeNull();
-
-    await draw(input);
-    await act(async () => vi.advanceTimersByTime(499));
-    expect(container?.querySelector('.animate-spin')).toBeNull();
-    await act(async () => {
-      store.set(rpcDeliveredTurnsAtom, (previous) =>
-        addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, input.id))
-      );
-    });
-    await act(async () => vi.advanceTimersByTime(500));
-    expect(container?.querySelector('.animate-spin')).toBeNull();
-    expect(container?.querySelector('[title="Delivered"] svg')).not.toBeNull();
-    expect(container?.textContent).not.toContain('Owner confirmation unavailable');
-  });
-
   /**
    * Counts only LEAF elements carrying the reason. An ancestor inherits the same
    * textContent, so counting every element would report a container plus its own
@@ -379,30 +288,16 @@ describe('PendingMessageRow failure presentation', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toBe('Not sent');
   });
 
-  /**
-   * The framed card below already carries the alarm. Colouring the status line
-   * too is what stacked three red things down one message.
-   */
-  it('keeps the message status neutral so the failed card owns the alarm', async () => {
-    const host = await render(record({ error: REASON, attachments: [readyImage, failedFile] }));
-    const status = host.querySelector('[role="status"]');
-
-    expect(status?.className).toContain('text-muted-foreground');
-    expect(status?.className).not.toContain('text-destructive');
-    // The filename stays neutral for the same reason.
-    const name = [...host.querySelectorAll('span')].find(
-      (node) => node.textContent === 'evidence.zip'
-    );
-    expect(name?.className).not.toContain('text-destructive');
-  });
-
   it('shows the record reason only when no attachment carries one', async () => {
     const host = await render(record({ error: REASON, attachments: [readyImage] }));
 
     expect(reasonNodes(host)).toHaveLength(1);
-    expect(
-      host.querySelector('.border-destructive\\/30')?.contains(host.querySelector('img'))
-    ).toBe(false);
+    // The reason is not inside the image's own frame: the image card says
+    // what failed, the row notice says why.
+    const reason = reasonNodes(host)[0];
+    const image = host.querySelector('img');
+    expect(reason?.contains(image)).toBe(false);
+    expect(image?.contains(reason)).toBe(false);
   });
 
   // Image frames match the delivered image and carry no caption, so a failed
@@ -416,57 +311,6 @@ describe('PendingMessageRow failure presentation', () => {
     );
 
     expect(reasonNodes(host)).toHaveLength(1);
-  });
-
-  // A ready FILE sits beside the failed one on purpose: with only a ready image
-  // here, painting every file card red would go unnoticed.
-  it('marks only the file that failed with the failure styling', async () => {
-    const host = await render(
-      record({ error: REASON, attachments: [readyImage, readyFile, failedFile] })
-    );
-    const failedCard = host.querySelector<HTMLButtonElement>('button[aria-label="evidence.zip"]');
-    const readyCard = host.querySelector<HTMLButtonElement>('button[aria-label="notes.md"]');
-    const failedIcon = failedCard?.querySelector('svg')?.getAttribute('class') ?? '';
-    const readyIcon = readyCard?.querySelector('svg')?.getAttribute('class') ?? '';
-
-    expect(failedCard).not.toBeNull();
-    expect(readyCard).not.toBeNull();
-    expect(failedIcon).toContain('text-destructive');
-    expect(readyIcon).not.toContain('text-destructive');
-    expect(host.querySelector('img')).not.toBeNull();
-  });
-
-  it('keeps the same file card mounted as progress becomes its final size', async () => {
-    const uploading = { ...readyFile, ready: undefined, progress: 40 };
-    const host = await render(record({ attachments: [uploading] }));
-    const card = host.querySelector('button[aria-label="notes.md"]')?.parentElement;
-    const progress = host.querySelector('[role="progressbar"]');
-    expect(progress?.getAttribute('aria-valuenow')).toBe('40');
-    expect(card?.textContent).toContain('Uploading · 40%');
-
-    await render(record({ attachments: [{ ...readyFile, source: undefined }] }));
-    expect(host.querySelector('button[aria-label="notes.md"]')?.parentElement).toBe(card);
-    expect(host.querySelector('[role="progressbar"]')).toBeNull();
-    expect(card?.textContent).toBe('notes.mdMD · 5 B');
-
-    // The successful card owns the geometry before and after history publication.
-    await act(async () =>
-      root?.render(
-        createElement(SessionFileCard, {
-          file: {
-            ...readyFile.ready,
-            mimeType: 'text/markdown',
-            uploadedAt: 1,
-            textPreview: false,
-          } as SessionFilePayload,
-          retention: 'publication',
-        })
-      )
-    );
-    const delivered = host.querySelector('button[aria-label="notes.md"]')?.parentElement;
-    expect(delivered?.textContent).toBe('notes.mdMD · 5 B');
-    expect(card?.querySelector('svg')?.classList.contains('lucide-download')).toBe(true);
-    expect(delivered?.querySelector('svg')?.classList.contains('lucide-download')).toBe(true);
   });
 
   it('retains the image after preparation releases the source, including remounts', async () => {
@@ -496,92 +340,62 @@ describe('PendingMessageRow failure presentation', () => {
     expect(host.querySelector('img')?.getAttribute('src')).toBe(url);
   });
 
-  it.each(['full', 'large', 'compact'] as const)(
-    'paints the delivered %s image immediately from the prepared bytes',
-    async (size) => {
-      const held = record({ attachments: [readyImage] });
-      const identity = {
-        workspaceId: held.workspaceId as WorkspaceId,
-        sessionId,
-        imageId: 'uploaded',
-      };
-      await seedSessionImageCache(identity, readyImage.source!);
-      const url = peekSessionImageUrl(identity);
-      const store = createStore();
-      store.set(currentWorkspaceIdAtom, identity.workspaceId);
-      store.set(authTokenAtom, 'synthetic-preview-token');
-      const entry = createSessionImageGalleryEntry({
-        sessionId,
-        messageId: held.id,
-        itemIndex: 0,
-        imageIndex: 0,
-        image: readyImage.ready as never,
+  it('preserves sender name and desktop profile trigger across uploading, accepted local input and committed history', async () => {
+    const sender = { name: 'Maya Chen', email: 'maya.chen@example.com', image: null };
+    const draw = async (node: ReturnType<typeof createElement>) => {
+      await act(async () => {
+        root?.render(createElement(ForceDesktopLayoutProvider, null, node));
       });
-      // Server rendering runs no effects: the image must exist before async loading begins.
-      const markup = renderToStaticMarkup(
-        createElement(
-          Provider,
-          { store },
-          createElement(WorkspaceUserImageBlock, {
-            entry,
-            onPreviewRequest: () => {},
-            variant: size === 'full' ? 'full' : 'thumbnail',
-            thumbnailSize: size === 'large' ? 'large' : 'compact',
-          })
-        )
-      );
-      const fragment = document.createElement('div');
-      fragment.innerHTML = markup;
-      expect(fragment.querySelector('img')?.getAttribute('src')).toBe(url);
-      expect(fragment.querySelectorAll('button')).toHaveLength(1);
-      expect(fragment.querySelector('img')?.parentElement?.parentElement?.children).toHaveLength(1);
-    }
-  );
+    };
 
-  it('offers continue-sending as the primary action beside cancel', async () => {
-    const host = await render(record({ error: REASON, attachments: [failedFile] }));
-    const buttons = [...host.querySelectorAll('button:not(:disabled)')];
-
-    expect(buttons.map((button) => button.textContent)).toEqual([
-      'Cancel send',
-      'Continue sending',
-    ]);
-    // Ghost cancel must not carry the filled primary surface.
-    expect(buttons[0]?.getAttribute('data-variant')).toBe('ghost');
-    expect(buttons[1]?.getAttribute('data-variant')).toBe('primary');
-
-    onRetry.mockImplementationOnce(() => {
-      root?.render(
-        createElement(PendingMessageRow, {
-          record: record({ attachments: [{ ...failedFile, error: undefined, progress: 0 }] }),
-          onRetry,
-          onCancel,
-        })
-      );
-    });
-    await act(async () => {
-      buttons[1]?.click();
-    });
-    expect(host.querySelector('[role="status"]')?.textContent).toBe(
-      'Waiting to send · Uploading attachments'
+    await draw(
+      createElement(PendingMessageRow, {
+        record: record({
+          attachments: [{ ...readyImage, ready: undefined, progress: 30 }],
+        }),
+        user: sender,
+        showSenderIdentity: true,
+        onRetry,
+        onCancel,
+      })
     );
-    expect(reasonNodes(host)).toHaveLength(0);
     expect(
-      [...host.querySelectorAll('button:not(:disabled)')].map((button) => button.textContent)
-    ).toEqual(['Cancel send']);
-  });
-
-  it('exposes no retry action while attachments are still uploading', async () => {
-    const host = await render(
-      record({ attachments: [{ ...failedFile, error: undefined, progress: 40 }] })
-    );
-
+      container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
+    ).toContain('Maya Chen');
     expect(
-      [...host.querySelectorAll('button:not(:disabled)')].map((button) => button.textContent)
-    ).toEqual(['Cancel send']);
-    expect(host.querySelector('[role="status"]')?.textContent).toBe(
-      'Waiting to send · Uploading attachments'
+      container?.querySelector('button[aria-label="View profile for Maya Chen"]')
+    ).not.toBeNull();
+
+    await draw(
+      createElement(PendingMessageRow, {
+        record: record({ inputState: 'sending', historyBackend: 'roost' }),
+        user: sender,
+        showSenderIdentity: true,
+        onRetry,
+        onCancel,
+      })
     );
+    expect(
+      container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
+    ).toContain('Maya Chen');
+    expect(
+      container?.querySelector('button[aria-label="View profile for Maya Chen"]')
+    ).not.toBeNull();
+
+    await draw(
+      createElement(MessageRowView, {
+        sessionId,
+        message: { ...record().entry, status: 'seen' } as unknown as SessionHistoryParsed,
+        user: sender,
+        showSenderIdentity: true,
+      })
+    );
+    expect(
+      container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
+    ).toContain('Maya Chen');
+    expect(
+      container?.querySelector('button[aria-label="View profile for Maya Chen"]')
+    ).not.toBeNull();
   });
 });
 
@@ -745,5 +559,262 @@ describe('SessionPendingMessages', () => {
     await act(async () => root.unmount());
     container.remove();
     pendingSends.dispose();
+  });
+
+  it('offers Edit on failed pending messages and omits it while uploading', async () => {
+    await initI18n('en');
+    URL.createObjectURL = () => 'blob:pending-edit';
+    URL.revokeObjectURL = () => {};
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const edits: string[] = [];
+    const uploadingRecord = record({
+      attachments: [{ ...readyImage, ready: undefined, progress: 40 }],
+    });
+    const failedRecord = record({
+      error: REASON,
+      attachments: [
+        readyImage,
+        {
+          id: 'failed-image',
+          kind: 'image',
+          source: new Blob(['broken']),
+          name: 'broken.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: REASON,
+          progress: 0,
+        },
+      ],
+    });
+    try {
+      await act(async () => {
+        root.render(
+          createElement(PendingMessageRow, {
+            record: uploadingRecord,
+            onRetry: () => {},
+            onEdit: () => edits.push(uploadingRecord.id),
+            onCancel: () => {},
+          })
+        );
+      });
+      expect(
+        Array.from(container.querySelectorAll('button')).map((btn) => btn.textContent)
+      ).toEqual(['Cancel send']);
+
+      await act(async () => {
+        root.render(
+          createElement(PendingMessageRow, {
+            record: failedRecord,
+            onRetry: () => {},
+            onEdit: () => edits.push(failedRecord.id),
+            onCancel: () => {},
+          })
+        );
+      });
+      const buttons = Array.from(container.querySelectorAll('button'));
+      expect(buttons.map((btn) => btn.textContent)).toEqual([
+        'Cancel send',
+        'Edit',
+        'Continue sending',
+      ]);
+      await act(async () => {
+        buttons[1]!.click();
+      });
+      expect(edits).toEqual(['pending-turn']);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('restores failed mixed image-text sends with inline chips, partial uploads, and exact attachment order', () => {
+    let nextUrl = 0;
+    const revoked: string[] = [];
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL() {
+          return `blob:restore-${++nextUrl}`;
+        }
+        static revokeObjectURL(url: string) {
+          revoked.push(url);
+        }
+      }
+    );
+    try {
+      const prompt =
+        'Compare [Image #1: first.png] with [Image #2: broken.png] and [File #3: notes.md]';
+      const firstStart = prompt.indexOf('[Image #1: first.png]');
+      const brokenStart = prompt.indexOf('[Image #2: broken.png]');
+      const fileStart = prompt.indexOf('[File #3: notes.md]');
+      const failedSend = record({
+        error: REASON,
+        entry: {
+          ...record().entry,
+          inputConfig: {
+            prompt,
+            inputBlocks: [
+              {
+                type: 'text',
+                text: prompt,
+                spans: [
+                  {
+                    kind: 'attachment',
+                    label: 'first.png',
+                    target: '0',
+                    start: firstStart,
+                    end: firstStart + '[Image #1: first.png]'.length,
+                  },
+                  {
+                    kind: 'attachment',
+                    label: 'broken.png',
+                    target: '1',
+                    start: brokenStart,
+                    end: brokenStart + '[Image #2: broken.png]'.length,
+                  },
+                  {
+                    kind: 'attachment',
+                    label: 'notes.md',
+                    target: '2',
+                    start: fileStart,
+                    end: fileStart + '[File #3: notes.md]'.length,
+                  },
+                ],
+              },
+            ],
+          },
+        } as unknown as SessionHistory,
+        attachments: [
+          {
+            ...readyImage,
+            id: 'att-first',
+            name: 'first.png',
+          },
+          {
+            id: 'att-broken',
+            kind: 'image',
+            source: new Blob(['broken-bytes']),
+            localSourcePath: '/tmp/broken.png',
+            name: 'broken.png',
+            mimeType: 'image/png',
+            lastModified: 123,
+            error: REASON,
+            progress: 0,
+          },
+          {
+            ...readyFile,
+            id: 'att-notes',
+            name: 'notes.md',
+            ready: {
+              type: 'file',
+              fileId: 'uploaded-file',
+              fileName: 'notes.md',
+              mimeType: 'text/markdown',
+              sizeBytes: 5,
+              sha256: 'a'.repeat(64),
+              textPreview: true,
+              transport: 'r2',
+              uploadedAt: 1700000000000,
+            },
+          },
+        ],
+      });
+
+      const restored = extractPendingSendComposerDraft(failedSend, {
+        restoreInlineAttachments: true,
+      });
+
+      expect(restored.images).toHaveLength(2);
+      expect(restored.files).toHaveLength(1);
+      expect(restored.images[0]).toMatchObject({
+        localId: 'att-first',
+        source: 'restored',
+        status: 'uploaded',
+        uploaded: { imageId: 'uploaded', mimeType: 'image/png', sizeBytes: 16 },
+      });
+      expect(restored.images[1]).toMatchObject({
+        localId: 'att-broken',
+        source: 'restored',
+        status: 'failed',
+        error: REASON,
+      });
+      expect(getDroppedFileLocalPath(restored.images[1]!.file)).toBe('/tmp/broken.png');
+      expect(restored.files[0]).toMatchObject({
+        localId: 'att-notes',
+        source: 'restored',
+        status: 'uploaded',
+        uploaded: { fileId: 'uploaded-file', fileName: 'notes.md', sizeBytes: 5 },
+      });
+
+      expect(restored.text).toBe(
+        `Compare ${formatAttachmentMentionToken('first.png')} with ${formatAttachmentMentionToken('broken.png')} and ${formatAttachmentMentionToken('notes.md')}`
+      );
+      expect(restored.mentions).toEqual([
+        expect.objectContaining({ value: 'att-first', kind: 'attachment' }),
+        expect.objectContaining({ value: 'att-broken', kind: 'attachment' }),
+        expect.objectContaining({ value: 'att-notes', kind: 'attachment' }),
+      ]);
+
+      // Re-snapshotting keeps already-uploaded attachments in their exact order so
+      // inline span targets (0, 1, 2) still point to [first.png, broken.png, notes.md].
+      const reSnapshot = snapshotAttachmentDrafts(restored.images, restored.files);
+      expect(reSnapshot.map((item) => ({ id: item.id, hasReady: Boolean(item.ready) }))).toEqual([
+        { id: 'att-first', hasReady: true },
+        { id: 'att-broken', hasReady: false },
+        { id: 'att-notes', hasReady: true },
+      ]);
+      const finalizedBlocks = preparedDraftInput(
+        {
+          inputBlocks: [
+            { type: 'image', ...restored.images[0]!.uploaded! },
+            { type: 'file', ...restored.files[0]!.uploaded! },
+            { type: 'text', text: prompt },
+          ],
+        },
+        reSnapshot.map((item) =>
+          item.ready
+            ? item
+            : {
+                ...item,
+                ready: {
+                  type: 'image',
+                  imageId: 're-uploaded-broken',
+                  mimeType: 'image/png',
+                  sizeBytes: 12,
+                },
+              }
+        )
+      );
+      expect(
+        finalizedBlocks.map((block) =>
+          block.type === 'image' ? block.imageId : block.type === 'file' ? block.fileId : block.type
+        )
+      ).toEqual(['uploaded', 're-uploaded-broken', 'uploaded-file', 'text']);
+
+      // Removing the failed image leaves only uploaded attachments: fast path (no pending queue).
+      expect(snapshotAttachmentDrafts([restored.images[0]!], restored.files)).toEqual([]);
+
+      // Merging into a non-empty composer draft shifts existing mentions safely.
+      const merged = mergeRestoredTextAndMentions({
+        restoredText: restored.text,
+        restoredMentions: restored.mentions,
+        existingText: 'also check @app.ts',
+        existingMentions: [{ start: 11, end: 18, value: 'app.ts', kind: 'file' }],
+      });
+      expect(merged.text).toBe(`${restored.text}\n\nalso check @app.ts`);
+      expect(merged.mentions.at(-1)).toEqual({
+        start: restored.text.length + 2 + 11,
+        end: restored.text.length + 2 + 18,
+        value: 'app.ts',
+        kind: 'file',
+      });
+
+      revokeRestoredDraftPreviews(restored);
+      expect(revoked).toEqual(['blob:restore-1', 'blob:restore-2']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

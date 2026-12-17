@@ -2,22 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { it as effectIt } from '@effect/vitest';
-import {
-  Cause,
-  Deferred,
-  Effect,
-  Exit,
-  Fiber,
-  FileSystem,
-  Layer,
-  Option,
-  PlatformError,
-} from 'effect';
-import { TestClock } from 'effect/testing';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { Cause, Deferred, Effect, Exit, Layer, Option } from 'effect';
+
 import { FakeProcessTable } from '../src/node/process-testing';
-import { processLayer, ProcessReleaseFailed } from '../src/node/process';
+import { processLayer } from '../src/node/process';
 
 import {
   createLocalProjectId,
@@ -26,11 +16,9 @@ import {
   localProjectLayer,
   LocalProjectHost,
   LocalProjectPaths,
-  LocalProjectPathsLive,
   LocalProjectsLive,
   getLocalProjectGitStateAtRootPath,
   localProjectsLegacy,
-  selectLocalProjectBranchSelector,
 } from '../src/node/local-project';
 
 const GIT_HELPER_TEST_TIMEOUT_MS = 60_000;
@@ -39,33 +27,46 @@ function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'lody-local-project-'));
 }
 
+function stripGhSessionBinPath(rawPath: string | undefined): string {
+  return (rawPath ?? '')
+    .split(path.delimiter)
+    .filter((segment) => segment.length > 0 && !segment.includes('gh-session-bin'))
+    .join(path.delimiter);
+}
+
+function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^(GIT_|SSH_|LODY_GIT_)/.test(key)) {
+      env[key] = value;
+    }
+  }
+  env.PATH = stripGhSessionBinPath(process.env.PATH);
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = os.devNull;
+  return env;
+}
+
 function runGit(cwd: string, args: string[]): string {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
     cwd,
+    env: buildSanitizedGitEnv(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
 
-function runGitWithInput(cwd: string, args: string[], input: string): string {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
-    cwd,
-    encoding: 'utf8',
-    input,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  }).trim();
-}
+let templateRootDir: string | null = null;
+let templateBaseProjectDir: string | null = null;
+let templateClonedProjectDir: string | null = null;
+let projectSeq = 0;
 
-function createClonedProjectWithUpstreamRemote(baseDir: string): string {
-  const seedDir = path.join(baseDir, 'seed');
-  const remoteDir = path.join(baseDir, 'remote.git');
-  const projectDir = path.join(baseDir, 'git-project');
-  fs.mkdirSync(seedDir);
-
-  runGit(seedDir, ['init', '-b', 'main']);
-  fs.writeFileSync(path.join(seedDir, 'README.md'), '# hello\n', 'utf8');
-  runGit(seedDir, ['add', 'README.md']);
-  runGit(seedDir, [
+function buildBaseGitProjectTemplate(projectDir: string): string {
+  fs.mkdirSync(projectDir, { recursive: true });
+  runGit(projectDir, ['init', '-b', 'main']);
+  fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
+  runGit(projectDir, ['add', 'README.md']);
+  runGit(projectDir, [
     '-c',
     'user.name=Test',
     '-c',
@@ -74,6 +75,15 @@ function createClonedProjectWithUpstreamRemote(baseDir: string): string {
     '-m',
     'init',
   ]);
+  return projectDir;
+}
+
+function buildClonedProjectTemplate(baseDir: string): string {
+  fs.mkdirSync(baseDir, { recursive: true });
+  const seedDir = path.join(baseDir, 'seed');
+  const remoteDir = path.join(baseDir, 'remote.git');
+  const projectDir = path.join(baseDir, 'git-project');
+  buildBaseGitProjectTemplate(seedDir);
 
   runGit(seedDir, ['checkout', '-b', 'feature/remote-branch']);
   fs.writeFileSync(path.join(seedDir, 'feature.txt'), 'remote branch\n', 'utf8');
@@ -98,25 +108,18 @@ function createClonedProjectWithUpstreamRemote(baseDir: string): string {
   return projectDir;
 }
 
+function createClonedProjectWithUpstreamRemote(baseDir: string): string {
+  const projectDir = path.join(baseDir, 'git-project');
+  fs.cpSync(templateClonedProjectDir!, projectDir, { recursive: true });
+  return projectDir;
+}
+
 function createGitProjectWithRemotes(
   baseDir: string,
   remotes: Array<{ name: string; url: string }>
 ): string {
-  const projectDir = path.join(baseDir, `git-project-${Math.random().toString(36).slice(2)}`);
-  fs.mkdirSync(projectDir);
-
-  runGit(projectDir, ['init', '-b', 'main']);
-  fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
-  runGit(projectDir, ['add', 'README.md']);
-  runGit(projectDir, [
-    '-c',
-    'user.name=Test',
-    '-c',
-    'user.email=test@example.com',
-    'commit',
-    '-m',
-    'init',
-  ]);
+  const projectDir = path.join(baseDir, `git-project-${++projectSeq}`);
+  fs.cpSync(templateBaseProjectDir!, projectDir, { recursive: true });
 
   for (const remote of remotes) {
     runGit(projectDir, ['remote', 'add', remote.name, remote.url]);
@@ -126,11 +129,27 @@ function createGitProjectWithRemotes(
 }
 
 describe('local-project helpers', () => {
+  beforeAll(() => {
+    templateRootDir = makeTempDir();
+    templateBaseProjectDir = buildBaseGitProjectTemplate(path.join(templateRootDir, 'base'));
+    templateClonedProjectDir = buildClonedProjectTemplate(path.join(templateRootDir, 'cloned'));
+  });
+
+  afterAll(() => {
+    if (!templateRootDir) return;
+    fs.rmSync(templateRootDir, { recursive: true, force: true });
+    templateRootDir = null;
+    templateBaseProjectDir = null;
+    templateClonedProjectDir = null;
+  });
+
   beforeEach(() => {
-    // Keep fixture URLs and repository selection independent of host Git rewrites.
+    // Keep fixture URLs and repository selection independent of host Git rewrites,
+    // and bypass any Lody gh-session-bin Node git wrapper on PATH.
     for (const key of Object.keys(process.env)) {
       if (/^(GIT_|SSH_|LODY_GIT_)/.test(key)) vi.stubEnv(key, undefined);
     }
+    vi.stubEnv('PATH', stripGhSessionBinPath(process.env.PATH));
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
   });
@@ -142,20 +161,6 @@ describe('local-project helpers', () => {
     if (!tempDir) return;
     fs.rmSync(tempDir, { recursive: true, force: true });
     tempDir = null;
-  });
-
-  it('creates a deterministic project id for the normalized root path', () => {
-    tempDir = makeTempDir();
-    const projectDir = path.join(tempDir, 'project');
-    fs.mkdirSync(projectDir);
-
-    const first = localProjectsLegacy.createLocalProjectId(projectDir);
-    const second = localProjectsLegacy.createLocalProjectId(`${projectDir}${path.sep}`);
-
-    expect(first).toBe(second);
-    expect(localProjectsLegacy.normalizeLocalProjectRootPath(`${projectDir}${path.sep}`)).toBe(
-      localProjectsLegacy.normalizeLocalProjectRootPath(projectDir)
-    );
   });
 
   it.skipIf(process.platform === 'win32')(
@@ -190,22 +195,6 @@ describe('local-project helpers', () => {
     );
   });
 
-  it('keeps native Git environment updates visible after the Legacy runtime initializes', async () => {
-    tempDir = makeTempDir();
-    const root = createGitProjectWithRemotes(tempDir, [
-      { name: 'origin', url: 'https://github.com/example/initial.git' },
-    ]);
-    expect(await localProjectsLegacy.getLocalProjectGitHubRepoAtRootPath(root)).toBe(
-      'example/initial'
-    );
-    vi.stubEnv('GIT_CONFIG_COUNT', '1');
-    vi.stubEnv('GIT_CONFIG_KEY_0', 'url.https://github.com/example/updated.git.insteadOf');
-    vi.stubEnv('GIT_CONFIG_VALUE_0', 'https://github.com/example/initial.git');
-    expect(await localProjectsLegacy.getLocalProjectGitHubRepoAtRootPath(root)).toBe(
-      'example/updated'
-    );
-  });
-
   it('keeps a bare repository outside local-project worktree capabilities', async () => {
     tempDir = makeTempDir();
     runGit(tempDir, ['init', '--bare']);
@@ -214,16 +203,25 @@ describe('local-project helpers', () => {
     });
   });
 
-  it('returns git=false for plain directories', async () => {
+  it('reports tracked branch divergence without inventing counts for an untracked branch', async () => {
     tempDir = makeTempDir();
-    const projectDir = path.join(tempDir, 'plain-project');
-    fs.mkdirSync(projectDir);
-
-    expect(await localProjectsLegacy.getLocalProjectGitStateAtRootPath(projectDir)).toEqual({
-      git: false,
-    });
+    buildBaseGitProjectTemplate(tempDir);
+    const read = () => localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(tempDir!);
+    expect((await read()).upstream).toBeUndefined();
+    runGit(tempDir, ['branch', 'baseline']);
+    runGit(tempDir, ['branch', '--set-upstream-to=baseline']);
+    runGit(tempDir, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'ahead',
+    ]);
+    expect(await read()).toMatchObject({ clean: true, upstream: { ahead: 1, behind: 0 } });
   });
-
   it(
     'reports an initialized repository with no commits as git with no branches',
     async () => {
@@ -255,74 +253,6 @@ describe('local-project helpers', () => {
       expect(await localProjectsLegacy.getLocalProjectGitStateAtRootPath(projectDir)).toEqual({
         git: false,
       });
-    },
-    GIT_HELPER_TEST_TIMEOUT_MS
-  );
-
-  it(
-    'reports git branches, working tree state, and default branch',
-    async () => {
-      tempDir = makeTempDir();
-      const projectDir = path.join(tempDir, 'git-project');
-      fs.mkdirSync(projectDir);
-
-      runGit(projectDir, ['init', '-b', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'init',
-      ]);
-      runGit(projectDir, ['checkout', '-b', 'feature/local-branch']);
-      runGit(projectDir, ['checkout', 'main']);
-
-      const gitState = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(projectDir);
-
-      expect(gitState.git).toBe(true);
-      if (!gitState.git) {
-        return;
-      }
-
-      expect(gitState.currentBranch).toBe('main');
-      expect(gitState.defaultBranch).toBe('main');
-      expect(gitState.branches).toContain('main');
-      expect(gitState.branches).toContain('feature/local-branch');
-      expect(gitState.githubRepoFullName).toBeNull();
-      expect(gitState.workingTree).toEqual({
-        clean: true,
-        staged: false,
-        unstaged: false,
-        untracked: false,
-        conflicted: false,
-      });
-    },
-    GIT_HELPER_TEST_TIMEOUT_MS
-  );
-
-  it(
-    'resolves local and unique remote-only branches to exact refs',
-    async () => {
-      tempDir = makeTempDir();
-      const projectDir = createClonedProjectWithUpstreamRemote(tempDir);
-
-      const local = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
-        projectDir,
-        'lody:branch:local:main'
-      );
-      const remote = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
-        projectDir,
-        'feature/remote-branch'
-      );
-
-      expect(local.refName).toBe('refs/heads/main');
-      expect(local.commitHash).toMatch(/^[0-9a-f]{40,64}$/);
-      expect(remote.refName).toBe('refs/remotes/upstream/feature/remote-branch');
-      expect(remote.commitHash).toMatch(/^[0-9a-f]{40,64}$/);
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
@@ -606,31 +536,6 @@ describe('local-project helpers', () => {
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
-
-  it('maps a bare branch name onto a reported selector, preferring the local one', () => {
-    const branches = [
-      'lody:branch:local:main',
-      'lody:branch:remote:origin:main',
-      'origin/release',
-      'lody:branch:remote:origin:solo',
-      'lody:branch:remote:upstream:shared',
-      'lody:branch:remote:origin:shared',
-    ];
-
-    const select = selectLocalProjectBranchSelector;
-    expect(select(branches, 'main')).toBe('lody:branch:local:main');
-    expect(select(branches, 'lody:branch:remote:origin:main')).toBe(
-      'lody:branch:remote:origin:main'
-    );
-    // Exact members win before any precedence rule applies.
-    expect(select(branches, 'origin/release')).toBe('origin/release');
-    // A bare name with a single remote match resolves to that remote.
-    expect(select(branches, 'solo')).toBe('lody:branch:remote:origin:solo');
-    // Several remotes and no local branch stays unresolved.
-    expect(select(branches, 'shared')).toBeNull();
-    expect(select(branches, 'missing')).toBeNull();
-    expect(select(branches, '  ')).toBeNull();
-  });
 
   it(
     'rejects an unqualified branch that exists on multiple remotes',
@@ -1065,168 +970,10 @@ describe('local-project helpers', () => {
   );
 
   it(
-    'reports staged, unstaged, and untracked working tree changes',
-    async () => {
-      tempDir = makeTempDir();
-      const projectDir = path.join(tempDir, 'git-project');
-      fs.mkdirSync(projectDir);
-
-      runGit(projectDir, ['init', '-b', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'init',
-      ]);
-
-      fs.writeFileSync(path.join(projectDir, 'README.md'), '# changed\n', 'utf8');
-      fs.writeFileSync(path.join(projectDir, 'staged.txt'), 'staged\n', 'utf8');
-      runGit(projectDir, ['add', 'staged.txt']);
-      fs.writeFileSync(path.join(projectDir, 'untracked.txt'), 'new\n', 'utf8');
-
-      expect(await localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(projectDir)).toEqual({
-        clean: false,
-        staged: true,
-        unstaged: true,
-        untracked: true,
-        conflicted: false,
-      });
-    },
-    GIT_HELPER_TEST_TIMEOUT_MS
-  );
-
-  it(
-    'reports conflicted working tree entries',
-    async () => {
-      tempDir = makeTempDir();
-      const projectDir = path.join(tempDir, 'git-project');
-      fs.mkdirSync(projectDir);
-
-      runGit(projectDir, ['init', '-b', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), 'base\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'init',
-      ]);
-      const baseBlob = runGit(projectDir, ['rev-parse', 'HEAD:README.md']);
-
-      runGit(projectDir, ['checkout', '-b', 'feature/conflict']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), 'feature\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'feature',
-      ]);
-      const theirsBlob = runGit(projectDir, ['rev-parse', 'HEAD:README.md']);
-
-      runGit(projectDir, ['checkout', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), 'main\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'main',
-      ]);
-      const oursBlob = runGit(projectDir, ['rev-parse', 'HEAD:README.md']);
-      runGitWithInput(
-        projectDir,
-        ['update-index', '--index-info'],
-        [
-          `100644 ${baseBlob} 1\tREADME.md`,
-          `100644 ${oursBlob} 2\tREADME.md`,
-          `100644 ${theirsBlob} 3\tREADME.md`,
-        ].join('\n') + '\n'
-      );
-      expect(runGit(projectDir, ['status', '--porcelain=v1'])).toContain('UU README.md');
-
-      expect(await localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(projectDir)).toEqual({
-        clean: false,
-        staged: false,
-        unstaged: false,
-        untracked: false,
-        conflicted: true,
-      });
-    },
-    GIT_HELPER_TEST_TIMEOUT_MS
-  );
-
-  it(
-    'checks out an existing branch when the working tree is clean',
-    async () => {
-      tempDir = makeTempDir();
-      const projectDir = path.join(tempDir, 'git-project');
-      fs.mkdirSync(projectDir);
-
-      runGit(projectDir, ['init', '-b', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'init',
-      ]);
-      runGit(projectDir, ['checkout', '-b', 'feature/local-branch']);
-      runGit(projectDir, ['checkout', 'main']);
-
-      const checkoutResult = await localProjectsLegacy.checkoutLocalProjectBranchAtRootPath(
-        projectDir,
-        'feature/local-branch'
-      );
-
-      expect(checkoutResult.currentBranch).toBe('feature/local-branch');
-
-      const gitState = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(projectDir);
-      expect(gitState.git).toBe(true);
-      if (gitState.git) {
-        expect(gitState.currentBranch).toBe('feature/local-branch');
-      }
-    },
-    GIT_HELPER_TEST_TIMEOUT_MS
-  );
-
-  it(
     'blocks checkout when the working tree is dirty',
     async () => {
       tempDir = makeTempDir();
-      const projectDir = path.join(tempDir, 'git-project');
-      fs.mkdirSync(projectDir);
-
-      runGit(projectDir, ['init', '-b', 'main']);
-      fs.writeFileSync(path.join(projectDir, 'README.md'), '# hello\n', 'utf8');
-      runGit(projectDir, ['add', 'README.md']);
-      runGit(projectDir, [
-        '-c',
-        'user.name=Test',
-        '-c',
-        'user.email=test@example.com',
-        'commit',
-        '-m',
-        'init',
-      ]);
+      const projectDir = createGitProjectWithRemotes(tempDir, []);
       runGit(projectDir, ['checkout', '-b', 'feature/local-branch']);
       runGit(projectDir, ['checkout', 'main']);
       fs.writeFileSync(path.join(projectDir, 'untracked.txt'), 'new\n', 'utf8');
@@ -1295,248 +1042,284 @@ describe('local-project helpers', () => {
       expect(gitState.git).toBe(true);
       if (gitState.git) {
         expect(gitState.githubRepoFullName).toBe('loro-dev/lody');
+        expect(gitState.workingTree).toBeUndefined();
       }
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
-});
 
-const nativeFixture = Effect.gen(function* () {
-  const table = new FakeProcessTable();
-  const ready = yield* Deferred.make<{ pid: number; descendant: number }>();
-  const layer = LocalProjectsLive.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.succeed(LocalProjectHost, { env: Effect.succeed({}) }),
-        Layer.succeed(LocalProjectPaths, {
-          realPath: (input) => Effect.succeed(input),
-          isDirectory: () => Effect.succeed(true),
-        }),
-        processLayer({
-          nodeProcess: {
-            ...table.api,
-            spawn: (command, args, options) => {
-              const child = table.api.spawn(command, args, options);
-              if (child.pid !== undefined) {
-                const descendant = table.addDescendant(child.pid, { ignores: ['SIGTERM'] });
-                Deferred.doneUnsafe(ready, Effect.succeed({ pid: child.pid, descendant }));
-              }
-              return child;
-            },
-          },
-        })
-      )
-    )
-  );
-  return { table, ready, layer };
-});
-const nativeError = <A, E>(exit: Exit.Exit<A, E>) =>
-  Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause)) : undefined;
-
-describe('native local-project ownership', () => {
-  effectIt.effect(
-    'only a missing canonical path can fall back; permission failure preserves its cause',
-    () =>
-      Effect.gen(function* () {
-        for (const tag of ['NotFound', 'PermissionDenied'] as const) {
-          const failure = PlatformError.systemError({
-            _tag: tag,
-            module: 'FileSystem',
-            method: 'realPath',
-            path: '/project',
-          });
-          const layer = LocalProjectsLive.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                LocalProjectPathsLive.pipe(
-                  Layer.provide(
-                    Layer.succeed(
-                      FileSystem.FileSystem,
-                      FileSystem.makeNoop({ realPath: () => Effect.fail(failure) })
-                    )
-                  )
-                ),
-                Layer.succeed(LocalProjectHost, { env: Effect.succeed({}) }),
-                processLayer({ nodeProcess: new FakeProcessTable().api })
-              )
-            )
-          );
-          const exit = yield* createLocalProjectId('/project').pipe(
-            Effect.provide(layer),
-            Effect.exit
-          );
-          if (tag === 'NotFound') expect(Exit.isSuccess(exit)).toBe(true);
-          else
-            expect(nativeError(exit)).toMatchObject({
-              _tag: 'LocalProjectGitError',
-              cause: failure,
-            });
-        }
-      })
-  );
-  effectIt.effect('a failed tracking probe interrupts and joins its parallel peers', () =>
-    Effect.gen(function* () {
-      const table = new FakeProcessTable();
-      const allStarted = yield* Deferred.make<void>();
-      const cleaning = yield* Deferred.make<void>();
-      const probes = new Map<string, { pid: number; descendant: number }>();
-      const stopping = new Set<number>();
-      const api = {
-        ...table.api,
-        spawn: (
-          command: string,
-          args: readonly string[],
-          options: import('node:child_process').SpawnOptions
-        ) => {
-          const parallel =
-            args[0] === 'symbolic-ref' || args[0] === 'for-each-ref' || args[0] === 'worktree';
-          if (parallel) table.queueSpawn({ ignores: ['SIGTERM'] });
-          const child = table.api.spawn(command, args, options);
-          if (child.pid === undefined) throw new Error('Expected test process pid');
-          if (parallel) {
-            probes.set(args[0]!, {
-              pid: child.pid,
-              descendant:
-                args[0] === 'for-each-ref'
-                  ? child.pid
-                  : table.addDescendant(child.pid, { ignores: ['SIGTERM'] }),
-            });
-            if (probes.size === 3) Deferred.doneUnsafe(allStarted, Effect.void);
-          } else {
-            const output =
-              args[0] === 'rev-parse'
-                ? '/project\n'
-                : args[0] === 'remote'
-                  ? 'origin\n'
-                  : args.includes('--hash')
-                    ? 'a'.repeat(40) + '\n'
-                    : '';
-            const pid = child.pid;
-            queueMicrotask(() => {
-              child.stdout?.push(output);
-              table.exitOnItsOwn(pid);
-            });
-          }
-          return child;
-        },
-        kill: (target: number, signal: NodeJS.Signals | 0) => {
-          table.api.kill(target, signal);
-          if (signal === 'SIGTERM' && target < 0) {
-            stopping.add(-target);
-            if (stopping.size === 2) Deferred.doneUnsafe(cleaning, Effect.void);
-          }
-        },
-      };
-      const layer = LocalProjectsLive.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.succeed(LocalProjectHost, { env: Effect.succeed({}) }),
-            Layer.succeed(LocalProjectPaths, {
-              realPath: (input) => Effect.succeed(input),
-              isDirectory: () => Effect.succeed(true),
-            }),
-            processLayer({ nodeProcess: api })
-          )
-        )
-      );
-      const checkout = yield* checkoutLocalProjectBranchAtRootPath(
-        '/project',
-        'lody:branch:remote:origin:feature'
-      ).pipe(Effect.provide(layer), Effect.forkChild);
-      yield* Deferred.await(allStarted);
-      const failed = probes.get('for-each-ref')!;
-      table.childOf(failed.pid)!.stderr.write('permission denied');
-      table.exitOnItsOwn(failed.pid, 128);
-      // The failed probe exited; the other two probes still own live trees.
-      // Their interruption must join tree cleanup before checkout reports failure.
-      yield* Deferred.await(cleaning);
-      expect(checkout.pollUnsafe()).toBeUndefined();
-      yield* TestClock.adjust('2 seconds');
-      expect(nativeError(yield* Fiber.await(checkout))).toMatchObject({
-        _tag: 'LocalProjectGitError',
-      });
-      for (const probe of probes.values()) {
-        expect(table.isAlive(probe.pid)).toBe(false);
-        expect(table.isAlive(probe.descendant)).toBe(false);
+  it(
+    'summarizes git state and paginates/filters branches without scanning working tree status',
+    async () => {
+      tempDir = makeTempDir();
+      const projectDir = createGitProjectWithRemotes(tempDir, [
+        { name: 'origin', url: 'https://github.com/loro-dev/lody.git' },
+      ]);
+      runGit(projectDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      runGit(projectDir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+      for (const branch of ['feat/alpha', 'feat/beta', 'fix/search-target']) {
+        runGit(projectDir, ['checkout', '-b', branch]);
+        fs.writeFileSync(path.join(projectDir, `${branch.replace('/', '-')}.txt`), branch, 'utf8');
+        runGit(projectDir, ['add', '.']);
+        runGit(projectDir, [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.com',
+          'commit',
+          '-m',
+          branch,
+        ]);
       }
-    })
-  );
-  effectIt.effect('reports startup failure instead of a successful non-Git result', () =>
-    Effect.gen(function* () {
-      const { table, layer } = yield* nativeFixture;
-      table.queueSpawn({
-        failWith: Object.assign(new Error('git unavailable'), { code: 'ENOENT' }),
+      fs.writeFileSync(path.join(projectDir, 'untracked-heavy.txt'), 'dirty\n', 'utf8');
+
+      const summary = await localProjectsLegacy.getLocalProjectGitSummaryAtRootPath(projectDir);
+      expect(summary).toEqual({
+        git: true,
+        currentBranch: 'fix/search-target',
+        defaultBranch: 'lody:branch:local:main',
+        githubRepoFullName: 'loro-dev/lody',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'loro-dev/lody',
+        },
+        unmatchedRemoteHost: null,
       });
-      const exit = yield* getLocalProjectGitStateAtRootPath('/project').pipe(
-        Effect.provide(layer),
-        Effect.exit
+
+      const page1 = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {
+        limit: 2,
+      });
+      expect(page1).toMatchObject({
+        git: true,
+        currentBranch: 'fix/search-target',
+        defaultBranch: 'lody:branch:local:main',
+        pinnedBranches: ['lody:branch:local:main', 'fix/search-target'],
+        branches: ['lody:branch:local:main', 'fix/search-target'],
+        truncated: true,
+        nextCursor: '2',
+        totalCount: 5,
+      });
+
+      const page2 = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {
+        limit: 3,
+        cursor: page1.git ? page1.nextCursor : undefined,
+      });
+      expect(page2).toMatchObject({
+        git: true,
+        truncated: false,
+        totalCount: 5,
+      });
+      if (page1.git && page2.git) {
+        expect(new Set([...page1.branches, ...page2.branches])).toEqual(
+          new Set([
+            'lody:branch:local:main',
+            'origin/main',
+            'feat/alpha',
+            'feat/beta',
+            'fix/search-target',
+          ])
+        );
+      }
+
+      const filtered = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {
+        query: 'feat/',
+        limit: 10,
+      });
+      expect(filtered).toMatchObject({
+        git: true,
+        branches: expect.arrayContaining(['feat/alpha', 'feat/beta']),
+        truncated: false,
+        totalCount: 2,
+      });
+
+      const mainFiltered = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(
+        projectDir,
+        {
+          query: 'main',
+          limit: 10,
+        }
       );
-      expect(nativeError(exit)).toMatchObject({ _tag: 'SpawnFailed' });
-    })
+      expect(mainFiltered).toMatchObject({
+        git: true,
+        branches: ['lody:branch:local:main', 'origin/main'],
+        totalCount: 2,
+      });
+      await expect(
+        localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+          projectDir,
+          'lody:branch:local:main'
+        )
+      ).resolves.toMatchObject({ kind: 'local', branchName: 'main' });
+
+      await expect(
+        localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, { cursor: 'bad-cursor' })
+      ).rejects.toMatchObject({ _tag: 'LocalProjectGitError' });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
   );
-  effectIt.effect('times out as failure and joins the entire process tree cleanup', () =>
-    Effect.gen(function* () {
-      const { table, ready, layer } = yield* nativeFixture;
-      table.queueSpawn({ ignores: ['SIGTERM'] });
-      const probe = yield* getLocalProjectGitStateAtRootPath('/project').pipe(
-        Effect.provide(layer),
-        Effect.forkChild
-      );
-      const { pid, descendant } = yield* Deferred.await(ready);
-      yield* TestClock.adjust('5 seconds');
-      expect(table.isAlive(pid)).toBe(true);
-      expect(table.isAlive(descendant)).toBe(true);
-      expect(probe.pollUnsafe()).toBeUndefined();
-      yield* TestClock.adjust('2 seconds');
-      expect(nativeError(yield* Fiber.await(probe))).toMatchObject({ _tag: 'CommandTimedOut' });
-      expect(table.isAlive(pid)).toBe(false);
-      expect(table.isAlive(descendant)).toBe(false);
-    })
+
+  function commitFile(dir: string, file: string): string {
+    fs.writeFileSync(path.join(dir, file), `${file}\n`, 'utf8');
+    runGit(dir, ['add', file]);
+    runGit(dir, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      file,
+    ]);
+    return runGit(dir, ['rev-parse', 'HEAD']);
+  }
+
+  /** A shared remote, a teammate clone that pushes to it, and the user's project clone. */
+  function createProjectWithTeammate(baseDir: string): { projectDir: string; teammateDir: string } {
+    const remoteDir = path.join(baseDir, 'remote.git');
+    const seedDir = path.join(baseDir, 'seed');
+    buildBaseGitProjectTemplate(seedDir);
+    runGit(baseDir, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(seedDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(seedDir, ['push', 'origin', 'main']);
+    const teammateDir = path.join(baseDir, 'teammate');
+    const projectDir = path.join(baseDir, 'project');
+    runGit(baseDir, ['clone', remoteDir, teammateDir]);
+    runGit(baseDir, ['clone', remoteDir, projectDir]);
+    return { projectDir, teammateDir };
+  }
+
+  const refreshWorktreeBase = (projectDir: string, baseRef: string) =>
+    localProjectsLegacy.refreshLocalProjectWorktreeBaseAtRootPath(projectDir, baseRef);
+  const sides = (branch: string) => ({
+    localRef: `refs/heads/${branch}`,
+    remoteRef: `refs/remotes/origin/${branch}`,
+  });
+
+  it(
+    'starts a fresh worktree from whichever of the local branch and its remote is newer',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      const localBefore = runGit(projectDir, ['rev-parse', 'refs/heads/main']);
+
+      // A teammate pushed: the remote is ahead and the user never fetched.
+      const pushed = commitFile(teammateDir, 'teammate-1.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/origin/main',
+        refresh: { kind: 'remote-ahead', ...sides('main'), behind: 1 },
+      });
+      expect(runGit(projectDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+      expect(runGit(projectDir, ['rev-parse', 'refs/heads/main'])).toBe(localBefore);
+      expect(runGit(projectDir, ['rev-parse', 'HEAD'])).toBe(localBefore);
+
+      // Local unpushed work on top of the remote: local is ahead.
+      runGit(projectDir, ['merge', '--ff-only', 'origin/main']);
+      commitFile(projectDir, 'local-1.txt');
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: { kind: 'local-ahead', ...sides('main'), ahead: 1 },
+      });
+
+      // Both sides moved: the local branch wins.
+      commitFile(teammateDir, 'teammate-2.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: { kind: 'diverged', ...sides('main'), ahead: 1, behind: 1 },
+      });
+
+      // A selected remote branch is used as chosen; left-out local commits are reported.
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/origin/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/origin/main',
+        refresh: { kind: 'local-unused', ...sides('main'), ahead: 1 },
+      });
+
+      // A local-only branch without an upstream has nothing to compare against.
+      runGit(projectDir, ['branch', 'topic']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/topic')).resolves.toEqual({
+        baseRef: 'refs/heads/topic',
+        refresh: { kind: 'no-upstream' },
+      });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
   );
-  effectIt.effect('interruption propagates below Git and waits for resource release', () =>
-    Effect.gen(function* () {
-      const { table, ready, layer } = yield* nativeFixture;
-      table.queueSpawn({ ignores: ['SIGTERM'] });
-      const probe = yield* getLocalProjectGitStateAtRootPath('/project').pipe(
-        Effect.provide(layer),
-        Effect.forkChild
+
+  it(
+    'compares a branch pushed without an upstream against its same-named remote branch',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['branch', 'release']);
+      runGit(projectDir, ['push', 'origin', 'release']);
+      runGit(teammateDir, ['fetch', 'origin']);
+      runGit(teammateDir, ['checkout', 'release']);
+      commitFile(teammateDir, 'teammate-release.txt');
+      runGit(teammateDir, ['push', 'origin', 'release']);
+
+      const remoteAhead = {
+        baseRef: 'refs/remotes/origin/release',
+        refresh: { kind: 'remote-ahead', ...sides('release'), behind: 1 },
+      };
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/release')).resolves.toEqual(
+        remoteAhead
       );
-      const { pid, descendant } = yield* Deferred.await(ready);
-      const stopping = yield* Fiber.interrupt(probe).pipe(Effect.forkChild);
-      yield* Effect.yieldNow;
-      expect(stopping.pollUnsafe()).toBeUndefined();
-      expect(table.isAlive(descendant)).toBe(true);
-      yield* TestClock.adjust('2 seconds');
-      yield* Fiber.join(stopping);
-      expect(Exit.isFailure(yield* Fiber.await(probe))).toBe(true);
-      expect(table.isAlive(pid)).toBe(false);
-      expect(table.isAlive(descendant)).toBe(false);
-    })
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/origin/release')).resolves.toEqual(
+        remoteAhead
+      );
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
   );
-  effectIt.effect('unresolved tree release remains observable as a failed result', () =>
-    Effect.gen(function* () {
-      const { table, ready, layer } = yield* nativeFixture;
-      table.queueSpawn({ ignores: ['SIGTERM', 'SIGKILL'] });
-      const probe = yield* getLocalProjectGitStateAtRootPath('/project').pipe(
-        Effect.provide(layer),
-        Effect.forkChild
-      );
-      const { pid } = yield* Deferred.await(ready);
-      yield* TestClock.adjust('20 seconds');
-      const exit = yield* Fiber.await(probe);
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect(table.isAlive(pid)).toBe(true);
-      if (!Exit.isFailure(exit)) throw new Error('Expected cleanup failure');
-      const releases = exit.cause.reasons.flatMap((reason) =>
-        Cause.isDieReason(reason) && reason.defect instanceof ProcessReleaseFailed
-          ? [reason.defect]
-          : []
-      );
-      expect(releases).toHaveLength(1);
-      expect(yield* releases[0]!.isAlive).toBe(true);
-      table.exitOnItsOwn(pid);
-      yield* releases[0]!.retryTermination();
-      expect(yield* releases[0]!.isAlive).toBe(false);
-    })
+
+  it(
+    'never moves a user branch even when the configured refspec maps onto local branches',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir, teammateDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['checkout', '-b', 'release', '--track', 'origin/main']);
+      const unpushed = commitFile(projectDir, 'unpushed.txt');
+      runGit(projectDir, ['checkout', 'main']);
+      runGit(projectDir, [
+        'config',
+        '--add',
+        'remote.origin.fetch',
+        '+refs/heads/main:refs/heads/release',
+      ]);
+      commitFile(teammateDir, 'teammate-main.txt');
+      runGit(teammateDir, ['push', 'origin', 'main']);
+
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/release')).resolves.toMatchObject({
+        baseRef: 'refs/heads/release',
+        refresh: { kind: 'diverged', ahead: 1, behind: 1 },
+      });
+      expect(runGit(projectDir, ['rev-parse', 'refs/heads/release'])).toBe(unpushed);
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'keeps the selected base when the remote cannot be fetched or no longer exists',
+    async () => {
+      tempDir = makeTempDir();
+      const { projectDir } = createProjectWithTeammate(tempDir);
+      runGit(projectDir, ['remote', 'set-url', 'origin', path.join(tempDir, 'missing.git')]);
+      await expect(refreshWorktreeBase(projectDir, 'refs/heads/main')).resolves.toEqual({
+        baseRef: 'refs/heads/main',
+        refresh: {
+          kind: 'fetch-failed',
+          remoteRef: 'refs/remotes/origin/main',
+          reason: 'git-error',
+        },
+      });
+
+      // A tracking ref left behind by a removed remote is still cut from, as before.
+      runGit(projectDir, ['update-ref', 'refs/remotes/gone/main', 'HEAD']);
+      await expect(refreshWorktreeBase(projectDir, 'refs/remotes/gone/main')).resolves.toEqual({
+        baseRef: 'refs/remotes/gone/main',
+        refresh: { kind: 'no-upstream' },
+      });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
   );
 });

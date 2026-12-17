@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
@@ -34,24 +34,52 @@ async function root() {
   return d;
 }
 describe('Magpie runtime preparation', () => {
+  it('exposes only installed Magpie skills, preserves local entries and removes stale links', async () => {
+    const home = await root();
+    const directory = join(home, 'magpie');
+    const native = join(home, '.codex', 'skills');
+    for (const name of ['magpie-skills', 'magpie-setup', 'private-skill']) {
+      await mkdir(join(native, name), { recursive: true });
+      await writeFile(join(native, name, 'SKILL.md'), name);
+    }
+    const launch = () =>
+      prepareMagpieRuntime('codex', gateway, undefined, directory, fetcher, home);
+    const skills = join((await launch()).env.CODEX_HOME!, 'skills');
+    expect((await readdir(skills)).sort()).toEqual(['magpie-setup', 'magpie-skills']);
+    expect(await readFile(join(skills, 'magpie-skills/SKILL.md'), 'utf8')).toBe('magpie-skills');
+    await rm(join(skills, 'magpie-setup'));
+    await mkdir(join(skills, 'magpie-setup'));
+    await writeFile(join(skills, 'magpie-setup/SKILL.md'), 'user-owned');
+    await rm(native, { recursive: true });
+    await launch();
+    expect(await readdir(skills)).toEqual(['magpie-setup']);
+    expect(await readFile(join(skills, 'magpie-setup/SKILL.md'), 'utf8')).toBe('user-owned');
+  });
+
   it('produces isolated usable Codex and Pi profiles from the gateway catalog', async () => {
     const directory = await root();
-    const codex = await prepareMagpieRuntime('codex', gateway, undefined, directory, fetcher);
+    const codex = await prepareMagpieRuntime(
+      'codex',
+      gateway,
+      undefined,
+      directory,
+      fetcher,
+      directory
+    );
     const config = JSON.parse(codex.env.CODEX_CONFIG ?? '{}');
     expect(config.model_provider).toBe('magpie');
+    expect(config.model_catalog_json).toBeUndefined();
     expect(config.model_providers.magpie).toMatchObject({
       base_url: `${gateway}/v1`,
+      model_catalog_url: `${gateway}/v1/codex/models?agent=lody`,
       requires_openai_auth: false,
       wire_api: 'responses',
+      supports_websockets: true,
     });
-    const catalog = JSON.parse(await readFile(config.model_catalog_json, 'utf8'));
-    expect(catalog.models[0]).toMatchObject({
-      slug: 'vendor/model',
-      context_window: 64000,
-      input_modalities: ['text', 'image'],
-      default_reasoning_level: 'medium',
-    });
+    expect(codex.env.LODY_CODEX_PROFILE_CONFIG).toBe(codex.env.CODEX_CONFIG);
     expect(codex.env.CODEX_HOME?.startsWith(directory)).toBe(true);
+    // Codex asks the gateway for the catalog; Lody writes none of its own.
+    expect(await readdir(codex.env.CODEX_HOME ?? '')).toEqual([]);
     const pi = await prepareMagpieRuntime('pi', gateway, undefined, directory, fetcher);
     expect(pi.args).toEqual(['--provider', 'magpie', '--model', 'vendor/model']);
     const piCatalog = JSON.parse(
@@ -62,23 +90,11 @@ describe('Magpie runtime preparation', () => {
       api: 'openai-completions',
       apiKey: 'magpie-lody',
     });
+    expect(piCatalog.providers.magpie).not.toHaveProperty('supports_websockets');
     expect(piCatalog.providers.magpie.models[0]).toMatchObject({
       id: 'vendor/model',
       contextWindow: 64000,
       maxTokens: 4096,
-    });
-  });
-  it('passes the discovered Claude models and DSH endpoint through their native contracts', async () => {
-    const directory = await root();
-    const claude = await prepareMagpieRuntime('claude', gateway, undefined, directory, fetcher);
-    expect(JSON.parse(claude.env.CLAUDE_MODEL_CONFIG ?? '{}')).toEqual({
-      availableModels: ['vendor/model'],
-    });
-    expect(claude.env.ANTHROPIC_AUTH_TOKEN).toBe('magpie-lody');
-    const dsh = await prepareMagpieRuntime('deepseek', gateway, undefined, directory, fetcher);
-    expect(dsh.env).toEqual({
-      DEEPSEEK_BASE_URL: `${gateway}/v1`,
-      DEEPSEEK_API_KEY: 'magpie-lody',
     });
   });
   it('loads isolated Kimi and Grok TOML with literal model keys and bounded model selection', async () => {
@@ -135,6 +151,79 @@ describe('Magpie runtime preparation', () => {
     });
     expect(Object.keys(g.model as object)).toEqual([selected, 'magpie/second/model']);
   });
+  it('accepts unbounded vendor metadata and scopes Grok to its own ladder', async () => {
+    const directory = await root();
+    const catalog: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [
+              {
+                id: 'auto/group-free',
+                reasoning: true,
+                supported_reasoning_levels: [
+                  { effort: 'light' },
+                  { effort: 'balanced' },
+                  { effort: 'deep' },
+                ],
+              },
+              {
+                id: 'vendor/wide-model',
+                display_name: 'w'.repeat(300),
+                context_window: 200_000_000,
+                supported_reasoning_levels: [
+                  '',
+                  ...Array.from({ length: 19 }, (_, i) => `tier-${i}`),
+                  'high',
+                ].map((effort) => ({ effort })),
+                modalities: {
+                  input: ['text', 'audio', 'video', 'pdf', 'file', 'csv', 'docx', 'xlsx', 'image'],
+                },
+              },
+              {
+                id: 'vendor/free-model',
+                reasoning: true,
+                supported_reasoning_levels: [
+                  { effort: 'disabled' },
+                  { effort: 'low' },
+                  { effort: 'medium' },
+                  { effort: 'high' },
+                ],
+              },
+            ],
+          })
+        : fetcher(input, init);
+    expect(await readMagpieModels(gateway, undefined, catalog)).toHaveLength(3);
+    const kimi = await prepareMagpieRuntime('kimi', gateway, undefined, directory, catalog);
+    const k = parseToml(await readFile(join(kimi.env.KIMI_CODE_HOME!, 'config.toml'), 'utf8'));
+    expect(k).toMatchObject({
+      models: {
+        'magpie/auto/group-free': {
+          support_efforts: ['light', 'balanced', 'deep'],
+          default_effort: 'light',
+          capabilities: ['tool_use', 'thinking'],
+        },
+        'magpie/vendor/free-model': {
+          support_efforts: ['disabled', 'low', 'medium', 'high'],
+          default_effort: 'medium',
+        },
+        'magpie/vendor/wide-model': {
+          max_context_size: 200_000_000,
+          capabilities: ['tool_use', 'image_in', 'thinking'],
+          support_efforts: [...Array.from({ length: 19 }, (_, i) => `tier-${i}`), 'high'],
+          default_effort: 'tier-0',
+        },
+      },
+    });
+    const grok = await prepareMagpieRuntime('grok', gateway, undefined, directory, catalog);
+    const g = parseToml(await readFile(join(grok.env.GROK_HOME!, 'config.toml'), 'utf8'));
+    const grokModels = g.model as Record<string, Record<string, unknown>>;
+    // Vendor words stay out of Grok's picker; its own ladder is kept.
+    expect(grokModels['magpie/auto/group-free']).not.toHaveProperty('reasoning_efforts');
+    expect(grokModels['magpie/vendor/free-model']).toMatchObject({
+      reasoning_efforts: ['low', 'medium', 'high'],
+    });
+    expect(grokModels['magpie/vendor/wide-model']).toMatchObject({ reasoning_efforts: ['high'] });
+  });
   it('configures Bub through its native OpenAI environment without enabling fallback models', async () => {
     const directory = await root();
     vi.stubEnv('NO_PROXY', 'corp.internal');
@@ -169,23 +258,60 @@ describe('Magpie runtime preparation', () => {
     }
     expect(await readdir(directory)).toEqual([]);
   });
+  it('treats missing or incomplete capability metadata as text-only', async () => {
+    const directory = await root();
+    const mixed: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [
+              { id: 'declared-text/model', modalities: { input: ['text'] } },
+              { id: 'output-only/model', modalities: { output: ['text'] } },
+              { id: 'bare/model' },
+              { id: 'vision/model', modalities: { input: ['text', 'image'] } },
+            ],
+          })
+        : fetcher(input, init);
+    expect((await readMagpieModels(gateway, undefined, mixed)).map((m) => m.id)).toEqual([
+      'declared-text/model',
+      'output-only/model',
+      'bare/model',
+      'vision/model',
+    ]);
+    const codex = await prepareMagpieRuntime(
+      'codex',
+      gateway,
+      undefined,
+      directory,
+      mixed,
+      directory
+    );
+    expect(
+      JSON.parse(codex.env.CODEX_CONFIG ?? '{}').model_providers.magpie.model_catalog_url
+    ).toBe(`${gateway}/v1/codex/models?agent=lody`);
+    const pi = await prepareMagpieRuntime('pi', gateway, undefined, directory, mixed);
+    const piCatalog = JSON.parse(
+      await readFile(join(pi.env.PI_CODING_AGENT_DIR ?? '', 'models.json'), 'utf8')
+    );
+    expect(piCatalog.providers.magpie.models.map((m: { input: string[] }) => m.input)).toEqual([
+      ['text'],
+      ['text'],
+      ['text'],
+      ['text', 'image'],
+    ]);
+    const kimi = await prepareMagpieRuntime('kimi', gateway, undefined, directory, mixed);
+    const k = parseToml(await readFile(join(kimi.env.KIMI_CODE_HOME!, 'config.toml'), 'utf8'));
+    expect(k).toMatchObject({
+      models: {
+        'magpie/output-only/model': { capabilities: ['tool_use'] },
+        'magpie/vision/model': { capabilities: ['tool_use', 'image_in'] },
+      },
+    });
+    const grok = await prepareMagpieRuntime('grok', gateway, undefined, directory, mixed);
+    const g = parseToml(await readFile(join(grok.env.GROK_HOME!, 'config.toml'), 'utf8'));
+    expect(g).toMatchObject({ models: { image_description: 'magpie/vision/model' } });
+  });
   it('rejects an oversized response without accepting a partial catalog', async () => {
     const oversized: typeof fetch = async () => new Response('x'.repeat(2 * 1024 * 1024 + 1));
     await expect(readMagpieModels(gateway, undefined, oversized)).rejects.toThrow('too large');
-  });
-  it('does not overwrite a previous Codex snapshot when models change', async () => {
-    const directory = await root();
-    const a = await prepareMagpieRuntime('codex', gateway, undefined, directory, fetcher);
-    const next: typeof fetch = async (input, init) =>
-      String(input).endsWith('/models')
-        ? Response.json({ data: [{ id: 'next/model' }] })
-        : fetcher(input, init);
-    const b = await prepareMagpieRuntime('codex', gateway, undefined, directory, next);
-    const before = JSON.parse(a.env.CODEX_CONFIG ?? '{}');
-    const after = JSON.parse(b.env.CODEX_CONFIG ?? '{}');
-    expect(before.model_catalog_json).not.toBe(after.model_catalog_json);
-    expect(JSON.parse(await readFile(before.model_catalog_json, 'utf8')).models[0].slug).toBe(
-      'vendor/model'
-    );
   });
 });

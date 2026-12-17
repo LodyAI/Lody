@@ -1,0 +1,348 @@
+//! Local/ordinary workspace `machine/agent-config` control over the machine's private store.
+
+use crate::DaemonRuntime;
+use lody_app::{
+    ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
+    parse_machine_agent_config_rpc_params,
+};
+use lody_ports::{
+    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, VerifiedPrincipal,
+    WorkspaceId, WorkspaceSecurityMode,
+};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+const LOCAL_WORKSPACE_ID: &str = "local";
+const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
+const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
+    "Provider setup is not supported on local machine RPC.";
+
+pub(crate) fn control_machine_agent_config(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+) -> PortResult<Value> {
+    runtime.ensure_not_shutting_down()?;
+    authorize_machine_agent_config_caller(caller, workspace_id)?;
+
+    let parsed = parse_machine_agent_config_rpc_params(&params)?;
+    let (action, mut normalized, setup_requested) = match parsed {
+        ParsedMachineAgentConfigRpc::Exchange { .. } => {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "e2ee_feature_unavailable",
+            ));
+        }
+        ParsedMachineAgentConfigRpc::Operation {
+            action,
+            normalized,
+            setup_requested,
+        } => (action, normalized, setup_requested),
+    };
+
+    let dp = runtime.data_plane.as_ref().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "local data plane is not attached to runtime",
+        )
+    })?;
+
+    verify_workspace_and_owner(runtime, dp.as_ref(), caller, workspace_id)?;
+
+    if setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel") {
+        return Ok(json!({
+            "ok": false,
+            "code": "unavailable",
+            "error": PROVIDER_SETUP_UNSUPPORTED_MSG,
+        }));
+    }
+
+    normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
+
+    let outcome = match dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        normalized,
+        LOCAL_AGENT_CONFIG_CAPABILITIES,
+    ) {
+        Ok(val) => val,
+        Err(err) if err.kind == PortErrorKind::Unavailable => {
+            return Ok(json!({
+                "ok": false,
+                "code": "unavailable",
+                "error": err.message,
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !matches!(action.as_str(), "list" | "approvals")
+        && outcome.get("ok").and_then(Value::as_bool) == Some(true)
+    {
+        notify_agent_config_rooms_changed(runtime, workspace_id);
+    }
+
+    Ok(outcome)
+}
+
+fn verify_workspace_and_owner(
+    runtime: &DaemonRuntime,
+    dp: &dyn DataPlaneSyncPort,
+    caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+) -> PortResult<()> {
+    if matches!(
+        runtime
+            .deps
+            .engine
+            .read_workspace_security_mode(workspace_id),
+        Ok(WorkspaceSecurityMode::Encrypted { .. })
+    ) {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "e2ee_feature_unavailable",
+        ));
+    }
+
+    let mounted = {
+        let guard = runtime.workspaces.read();
+        guard
+            .get(workspace_id)
+            .map(|mount| mount.security_mode().clone())
+    };
+    if let Some(ref mode) = mounted
+        && !matches!(mode, WorkspaceSecurityMode::Plaintext)
+    {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "e2ee_feature_unavailable",
+        ));
+    }
+
+    let mut known_active_plaintext = workspace_id.0 == LOCAL_WORKSPACE_ID || mounted.is_some();
+    let mut catalog_owner: Option<String> = None;
+
+    if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
+        let catalog = read_workspace_catalog(dir)?;
+        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        if let Some(catalog) = catalog {
+            let rows = catalog["workspaces"].as_array().ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "workspace catalog is missing workspaces",
+                )
+            })?;
+            if let Some(row) = rows.iter().find(|r| {
+                r.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
+            }) {
+                let state = row.get("state").and_then(Value::as_str).unwrap_or("active");
+                if state != "active" {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("workspace '{}' is not active", workspace_id.0),
+                    ));
+                }
+                if row_has_e2ee_evidence(row) {
+                    return Err(PortError::new(
+                        PortErrorKind::CapabilityUnavailable,
+                        "e2ee_feature_unavailable",
+                    ));
+                }
+                if is_local_workspace_row(row, &workspace_id.0)
+                    && let Some(ws_owner) =
+                        non_empty_str(row.pointer("/accessSnapshot/ownerUserId"))
+                    && let Some(ref owner) = catalog_owner
+                    && ws_owner != owner
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "workspace owner does not match local machine owner",
+                    ));
+                }
+                known_active_plaintext = true;
+            }
+        }
+    }
+
+    if !known_active_plaintext {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!(
+                "workspace '{}' is not active on this machine",
+                workspace_id.0
+            ),
+        ));
+    }
+
+    match runtime.resolve_workspace_mode(workspace_id)? {
+        WorkspaceSecurityMode::Plaintext => {}
+        WorkspaceSecurityMode::Encrypted { .. } => {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "e2ee_feature_unavailable",
+            ));
+        }
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace security mode is unknown",
+            ));
+        }
+    }
+
+    let meta_machine_key = format!("machine-{}", runtime.deps.machine_id.0);
+    let meta_owner = dp
+        .flock_get_value(
+            workspace_id,
+            &DataPlaneRoom::Meta,
+            &["m", &meta_machine_key, "ownerUserId"],
+        )?
+        .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+        .filter(|s| !s.is_empty());
+
+    if let VerifiedPrincipal::LocalHost {
+        account_id: Some(caller_uid),
+        ..
+    } = caller
+    {
+        if let Some(ref owner) = catalog_owner
+            && caller_uid.0 != *owner
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "caller user does not own this machine",
+            ));
+        }
+        if let Some(ref owner) = meta_owner
+            && caller_uid.0 != *owner
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "caller user does not own this machine in workspace",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn notify_agent_config_rooms_changed(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", workspace_id.0, runtime.deps.machine_id.0),
+    };
+    if let Some(sink) = runtime.push_sink_slot.read().clone() {
+        sink.notify_room_updated(&workspace_id.0, mf_room.clone());
+    }
+    if let Some(runner) = &runtime.loro_runner {
+        runner.notify_room_changed(workspace_id, &mf_room);
+    }
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
+    let path = data_dir.join("workspace-catalog.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<Value>(&raw)
+            .map(Some)
+            .map_err(|err| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    "cannot parse workspace catalog",
+                    err,
+                )
+            }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PortError::from_source(
+            PortErrorKind::Unavailable,
+            "cannot read workspace catalog",
+            err,
+        )),
+    }
+}
+
+fn read_catalog_or_local_owner(
+    data_dir: &Path,
+    catalog: Option<&Value>,
+) -> PortResult<Option<String>> {
+    if let Some(catalog) = catalog
+        && let Some(uid) = non_empty_str(catalog.pointer("/identity/userId"))
+    {
+        return Ok(Some(uid.to_string()));
+    }
+    let identity_path = data_dir.join("local-identity.json");
+    match fs::read_to_string(&identity_path) {
+        Ok(raw) => {
+            let parsed = serde_json::from_str::<Value>(&raw).map_err(|err| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    "cannot parse local identity",
+                    err,
+                )
+            })?;
+            Ok(non_empty_str(parsed.get("userId")).map(ToOwned::to_owned))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PortError::from_source(
+            PortErrorKind::Unavailable,
+            "cannot read local identity",
+            err,
+        )),
+    }
+}
+
+fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
+    ws_id == LOCAL_WORKSPACE_ID
+        || ws_id.starts_with("lw_")
+        || row.get("slug").and_then(Value::as_str) == Some("local")
+}
+
+fn row_has_e2ee_evidence(row: &Value) -> bool {
+    let has_genesis = row
+        .get("genesisHash")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_e2ee_fields = ["e2eeBinding", "e2ee", "encryption"]
+        .iter()
+        .any(|k| !row[*k].is_null());
+    let non_plaintext_mode = match row.get("contentMode").and_then(Value::as_str) {
+        Some("plaintext") => false,
+        Some(_) => true,
+        None => false,
+    };
+    has_genesis || has_e2ee_fields || non_plaintext_mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_has_e2ee_evidence_rejects_genesis_bindings_and_non_plaintext() {
+        assert!(!row_has_e2ee_evidence(&json!({
+            "workspaceId": "lw_1",
+            "slug": "local",
+            "contentMode": "plaintext"
+        })));
+        assert!(row_has_e2ee_evidence(&json!({
+            "workspaceId": "ws_e2ee",
+            "contentMode": "e2ee"
+        })));
+        assert!(row_has_e2ee_evidence(&json!({
+            "workspaceId": "ws_gen",
+            "contentMode": "plaintext",
+            "genesisHash": "abcd"
+        })));
+        assert!(row_has_e2ee_evidence(&json!({
+            "workspaceId": "ws_bind",
+            "contentMode": "plaintext",
+            "e2eeBinding": { "v": 1 }
+        })));
+    }
+}

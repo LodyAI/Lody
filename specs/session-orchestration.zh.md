@@ -10,14 +10,28 @@ Agent 通过 Lody 委派异步工作时，每个委派目标都会从发起它�
 Turn 再发起命令时，会在创建 Operation 或目标 Session 之前被拒绝，并返回
 不可重试的 `CHAIN_DEPTH_EXCEEDED` 错误。
 
-这个深度表示因果委派次数，不是通用的 `parentSessionId` 树深度。创建
-Session、向另一个 Session 发送工作、以及投递 Operation 完成通知，都会让
-目标 Turn 增加一层。普通人类 Turn 缺少深度时从零开始。这个上限仍是共享
-协议中的固定值；修改它必须同步更新所有生产者、恢复路径、可执行模型和本
-Spec。
+这个深度统计自上一个人类 Turn 以来的链路式机器派发次数，既不是通用的
+`parentSessionId` 树深度，也不属于任何一种传输介质。创建 Session、向另一个
+Session 发送工作、以及投递自动化续航输入，都会让目标 Turn 增加一层，无论输入
+由何种机制送达；自动化账本也不例外
+（见[会话自动化事件](session-automation-events.zh.md)）。通过 Lody 投递
+Operation 完成回执（自动续跑）不增加跳数：它保留当前输入与成员的最大深度，
+因此 Agent 收到回执后继续与目标对话不会累积跳数，而链路式调用
+（`A -> B -> C -> ...`）仍按每跳加一计数。人类 Turn 将计数归零，普通人类 Turn
+缺少深度时从零开始。这个上限仍是共享协议中的固定值；修改它必须同步更新所有
+生产者、恢复路径、可执行模型和本 Spec。
+
+上限在到达之前和到达时都可见。从深度 8（软上限）开始，每个被接受的 create
+或 chat 回复都带 `chainBudget`：委派 Turn 所在的跳数、上限和剩余跳数。它只陈述
+事实，供发起派发的 Agent 安排后续工作。命令被拒绝时，调用方 Session 里会留下
+一条提示，让人类知道委派已停止，发送新消息会开始新的链。
+
+Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不能继续委派。深度已经
+超过 16 的续跑不会提交；这些结果保留到下一条人类输入，Session 中显示一条提示，
+说明有多少结果在等待。
 
 实验性的 Review agent 自动化已移除，不再在 MCP 委派链之外运行。
-参见 [Review agent 移除](review-agent-retirement.zh.md)。
+参见 [Review agent 移除](../.agents/notes/implemented/simplification/2026-10-10-remove-review-agent.zh.md)。
 
 ## 回复当前任务的发信人
 
@@ -31,9 +45,90 @@ Spec。
 发信人来源；缺少来源的旧输入继续可读并保留原行为。本次不新增留言工具，
 也不改变结果派发时机。
 
+## Agent chat 发给正在工作的会话
+
+编排 Agent 会向仍在工作的会话补充后续工作或纠正信息。`lody_session_chat`（单条或批量模式）默认使用
+`deliveryMode: "queue"`，安全排在活跃 turn 之后而不打断当前工作。显式传入 `deliveryMode: "steer"`
+时，只要目标 agent 接受 steer，无论在本机还是另一台 Machine 上运行，都会将输入 steer 进当前 turn，
+不受用户排队或引导偏好影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
+下一个普通 turn。被 steer 的输入有自己的回复，作为它自己的 Operation 结果。
+
+steer 是交接正在进行的工作，而不是让它失败。被委派的输入，其运行中的 turn 交接给
+steer 进来的输入后，经由该后继 turn 继续推进。它的 Operation 在工作完成时完成，
+结果是后继 turn 的最终回复；不会仅因被 steer 而报告 `TARGET_FAILED`。
+
+发送了输入的 chat 返回投递回执，说明实际发生了什么：`steered`、排在当前 turn
+之后的 `queued`，或者发给空闲目标的 `dispatched`。steer 回退到排队时报告 `queued`。
+回执只出现在响应中、从不持久化，因此旧版本读取方不受影响。结果不确定，或由先前的
+尝试或重放决定时，不返回回执。
+
+本机能证明未送达的 steer 与人类发送一样转为下一个普通 turn。送达不确定时绝不重放：
+该项以不可重试的 `STEER_DELIVERY_UNKNOWN` 失败，由发起请求的 Agent 决定是否重发。
+远端目标复用共享的历史函数确定活跃 assistant turn。建连预算独立为 15 秒；连接成功后，
+steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后，晚到客户端不得发送。
+远端启动或投递未确认，且没有
+执行端接管恢复时，只把仍为 `pending_apply` 的消息转为普通派发。此处优先保证可用性：
+确认丢失可能导致重复的下一轮，但 RPC 未到达时消息不能永久滞留。绝不重发 steer，
+也不取消目标；执行端已经写入的开始或终态保留。空闲目标、没有活跃 turn 证据和
+恢复重放仍走普通派发；远端遗留的待 steer 消息直接提升，不再发送 steer。证据：
+`apps/cli/src/commands/session.ts` 中的 `sendSessionChatResult`、其测试
+`session-default-fallback.test.ts`，以及 `apps/cli/src/orchestration/coordinator-workflow.ts`
+中的项协调。远端回退取舍见[决策记录](../.agents/notes/implemented/feature/2026-11-02-cross-machine-agent-steer.zh.md)。
+
+## 协调多个会话
+
+一个 Agent 在多台 Machine 上协调十几个长时间运行的会话。它需要知道每个会话在做什么、
+委派的工作为什么停了，而不必通读完整记录或去 Machine 上查进程。Lody 负责让这些状态
+可观察；两项工作是否重复由协调 Agent 自己判断，因为任务无法枚举成固定的 key。Lody
+不认领任务、不加锁，也不以重复为由拒绝发送。
+
+- **按 PR 反查。** `lody_session_list` 可按 PR 链接或编号过滤，使用会话元数据
+  `pullRequests`，不打开会话房间。
+- **身份而非内容。** 列表和状态项带上标题、关联的 PR 和分支，不带任何消息正文：
+  消息内容的摘要不得写入会话元数据。
+- **实时活动。** `lody_session_status_many` 在查询时向拥有忙碌会话的 Machine 询问
+  turn 开始时间、最近输出时间、当前动作和排队输入。这些数据不发布到 presence 通道。
+  Machine 无法回答时，状态保留现有的 `idle`/`busy`，活动为 `unknown`。
+- **发送者来源。** Agent 发出的输入在交给目标 agent 时带一段 Lody 说明，写明来源
+  会话并声明它不是人类输入；当发起方与目标会话不在同一台 Machine 上时，头部同时说明
+  目标机器上的本地 `file://` 路径对发起方不可达。人类输入不变。说明在执行时由记录的作者生成，不写入历史。
+- **引用原话。** Agent 转述人类指令时可以引用原消息，Lody 附上从历史核对过的原文及
+  其记录的作者。无法解析的引用标为未验证转述照常投递，而不是被拒绝。没有委托 token。
+- **失败原因。** 失败的目标保留顶层错误码，并附加带类型的原因：额度耗尽及来自既有
+  容量观测的恢复时间、Machine 离线、用户停止，或附带原始信息的 agent 错误。无法分类
+  的失败归为 agent 错误，从不猜测原因。
+- **结果时间。** 完成结果带上输入的发送时间，以及期间目标又收到了几条输入。Lody 不
+  把结果标为已作废；是否过时由协调 Agent 判断。
+- **历史读取。** `lody_session_history` 接受 `direction`（默认 `backward` 从新到旧分页，
+  或 `forward` 从最早开始）、`role`、`since`、`maxChars`、`maxTokens`（默认 8,000、上限 32,000）
+  和 `format`（`json` 或 `compact`）。当 Turn 记录了结束时间时，历史条目同时提供 `timestamp` 与
+  `completedAt`。分页模式会对 `system` 的 `operation_completion` 做摘要而不是内联原始 JSON。游标保存绝对位置，后来的
+  输入不会让分页错位。超过 `maxChars` 的文本被截断并带上 `truncated` 与原始长度，
+  而不是被丢弃。`turnId` 从字符 `offset` 起读取单条记录，而不是读取一页。被截断的
+  Operation 输出预览会写明省略的范围，以及读回该范围的 `turnId`/`offset` 读取方式，
+  因此结果的任何部分都不会无法读取。
+- **回合中可见性与已读去重。** 当发起方会话存在未认领的已完成 Operation 时，`lody_session_status_many`
+  在对应目标项上附带 `unreadCompletedOperations`，且非错误的 Session MCP 工具回复会附加一条紧凑的
+  `[Lody Inbox]` 文本块。通过 `lody_operation`（`action: "get"`）读取已终态 Operation，或通过
+  `lody_session_history` 完整读取某条未认领 Operation 全部成功项的助手回复后，该未认领 Inbox 行会自动标为已消费，
+  避免回合结束时再触发重复唤醒，同时保留 Operation 快照供随时查询。自动投递批次预览采用结构化头部加未转义正文排版。
+- **短会话 ID。** 工作区内唯一的会话 ID 前缀解析为该会话。有歧义的前缀以
+  `SESSION_ID_AMBIGUOUS` 失败，并列出最多八个带 ID 和标题的候选。
+- **排队输入。** 请求方可以列出、撤回或替换自己尚未开始的排队输入。已开始的输入
+  返回 `ALREADY_STARTED`，这条路径从不取消它。
+- **Machine 资源。** `lody_catalog` 的 `machines` 操作报告 agent 额度及恢复时间和磁盘用量。恢复时间已过的额度窗口不再代表当前用量，因此不列出。Lody
+  不管理也不报告 agent 自己持有的锁。
+
+这些新增能力通过设计避免错误，而不是增加关卡。不确定的观测降级为 `unknown` 或提示
+字段；只有无法完成的请求才失败。新的失败原因是带标签的 Effect 错误，只在 MCP 边界
+序列化为 `{code, cause, retryable}`。
+
+不在范围内：Lody 管理的资源锁、复审提示词模板（Agent Role 已带固定指令）、先存档
+再取消的接口，以及修改完成结果输出（它已不含工具调用）。
+
 ## 会话创建配置
 
-编排 Agent 可以通过 `lody_session_create` 和 `lody_session_create_many`
+编排 Agent 可以通过 `lody_session_create`（单条或批量模式）
 选择目标 Agent 公布支持的配置，无需创建 Agent Role。可选的 `modeId`
 使用 ACP mode id；`configOptionValues` 使用真实 option id，值为字符串或布尔值。
 所有公布的 option 均可选择，包括没有类别的权限项。发现接口返回 mode 和 option
@@ -100,27 +195,42 @@ OSS 的 Agent Role mention 必须无需 Lody 账号、无需经过产品云端�
 和持久化 Operation 状态机。支持已注册的本地项目和普通聊天；托管仓库上下文
 仍不可用。
 
-恢复使用冻结的 prompt、Role revision 和派发配置。重放缺失的目标输入前，
-Cloud 确认远端文档追平；OSS 确认权威 daemon repo，并在已有创建 claim 下重新
-检查固定 Turn。Cloud workspace 不能把云端断连当成本地权威。完成结果在同一
-Operation 事务内直接写入原生 Inbox，执行遵循下方消费规则。此次改动本地持久
-存储，不改托管 API。
+Turn 结束后，Agent 可能被自己的后台任务、定时唤醒或 cron 唤醒继续工作。在 Stop、
+Agent 退出或被替换、协作停止或下一个 Turn 之前，这个 Agent 的调用代表最近一个未被
+Stop 或取消的 Turn，沿用该 Turn 冻结的身份。只有这个 Agent 持有会话的工具绑定，所以
+Lody 不要求它报告自身活动；Codex 等 provider 不报告。
+
+恢复使用冻结的 prompt、Role revision 和派发配置。重放缺失的目标输入前，OSS 以及
+经本机 daemon 同一 repo 写入的 Cloud 同机目标通过确认权威 daemon repo（`repo.flush()`）
+并在已有创建 claim 下重新检查固定 Turn；Cloud 跨机或本地尚无元数据的目标仍需确认
+远端 Streams 文档追平（取舍见[决策记录](../.agents/notes/implemented/architecture/2026-11-21-cloud-same-machine-recovery-authority.zh.md)）。
+Cloud workspace 不能把云端断连当成跨机目标或未校验跨账号访问的
+权限依据。完成结果在同一 Operation 事务内直接写入原生 Inbox，执行遵循下方消费规则。
+此次改动本地持久存储，不改托管 API。
+
+## 启动时 Inbox 数据库不可用
+
+打开或激活 Inbox 失败不能阻断工作区启动和普通人类对话。通过现有运行时 warning
+通道提示降级；依赖 Inbox 的 Agent 任务和自动续跑调用返回明确的不可用错误，
+不访问该数据库。coordinator 持有有上限的退避恢复，并在关闭时取消；schema/protocol
+不兼容时不自动重试。恢复保留已有提交证据，绝不重放结果未知的输入。鉴权、E2EE
+以及本地／云端边界保持不变。
 
 ## 幂等消息消费
 
-Operation 完成回执持久入队并携带唤醒资格。会话空闲、未暂停、没有未释放资源及已接受的排队输入时，一个可唤醒回执即可产生持久自动派发意图。忙时等当前执行自然结束且真实释放；Stop 后等新的用户输入或 Agent chat 输入。回执与空闲派发意图在同一完成事务保存，重开无需新事件即可恢复未提交意图。Agent 发起的回合不发用户完成通知，但仍产生 Operation 回执及其唤醒资格。
+Operation 完成回执持久入队并携带唤醒资格。会话空闲、未暂停、没有活动执行及已接受的排队输入时，一个可唤醒回执即可产生持久自动派发意图。忙时等当前执行交还槽位；Stop 后等新的用户输入或 Agent chat 输入。回执与空闲派发意图在同一完成事务保存，重开无需新事件即可恢复未提交意图。Agent 发起的回合不发用户完成通知，但仍产生 Operation 回执及其唤醒资格。
 
 唤醒资格与批次成员分开：一个可唤醒回执带上同一会话／用户队列中全部未消费、未认领结果，包括被动结果。认领批次时才取当前水位并固定成员；认领前到达的一起合批，认领后到达的进入下一批。重复回执／释放不产生重复执行，空队列不启动；已提交或提交未知成员不能再次进入批次。
 
-Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 的 Stop 先持久暂停，取消此前排队输入的执行资格并保留其历史。暂停只阻止自动完成回传唤醒；Stop 之后由用户或其他会话的 Agent chat 发来的新输入同级处理：照常接受、解除暂停并携带已保存结果，旧指令需重新发送才执行。来源回执只决定输入是否记为 human。失败退出本身不触发续跑；资源已释放后，新可唤醒回执可以触发执行。未释放资源阻止一切继任执行，正常后续轮次继续遵循回执驱动规则。
+Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 的 Stop 先持久暂停，取消此前排队输入的执行资格并保留其历史。暂停只阻止自动完成回传唤醒；Stop 之后由用户或其他会话的 Agent chat 发来的新输入同级处理：照常接受、解除暂停并携带已保存结果，旧指令需重新发送才执行。来源回执只决定输入是否记为 human。失败退出本身不触发续跑；槽位退役后，新可唤醒回执可以触发执行，后续轮次继续遵循回执驱动规则。
 
-恢复日志缺失或不完整时，阻塞必须可诊断、可恢复。本机操作者独占 Host 后，可以明确确认旧资源（包括未登记资源）都已释放；已知资源仍存活或探针不确定时仍拒绝恢复。事务同时退役准确的旧执行并暂停会话，不重发未知提交、不制造自然释放意图。之后只有新的用户输入或 Agent chat 输入恢复工作。旧 daemon PID 消失不是释放证明；此维护入口不提供给 Agent／MCP 工具。
+无法确认资源释放时，不阻塞后续输入。中断的执行直接退役，旧输入以结果未知结束且不重放，清除历史阻塞并保留排队工作。给出提示并在后台有上限地清理；清理失败不能阻止发消息或关闭。终止失败的 Agent 不得复用：移除旧 Session，下一轮新建 ACP。启动退役时没有历史写入路径可以只记警告。清理状态永远不参与准入判断，也不需要离线人工确认。
 
 自动批次给提交前接受的新用户输入让位，成员与新绑定原子转移；正在准备的普通用户输入不因后来排队的新输入被取消。提交栅栏与实际 transport 启动间不释放准入，也不插入异步检查。Stop 后新输入解除暂停不能复活已取消的旧执行。执行 ID 与排队输入 ID 独立。
 
-批次成员与 batchId 固定。用户 prompt、附件、配置及深度独立，结果作为资料块；自动续跑深度为当前输入与成员最大深度再加一。禁止零成员自动批次。预览 64 KiB，完整内容通过绑定当前会话与用户的只读批次分页读取，每页至多 128 KiB；大单项用有序 JSON 分片，不另开模型轮次。
+批次成员与 batchId 固定。用户 prompt、附件、配置及深度独立，结果作为资料块；自动续跑深度保留当前输入与成员的最大深度，不额外加一。禁止零成员自动批次。预览 64 KiB，完整内容通过绑定当前会话与用户的只读批次分页读取，每页至多 128 KiB；大单项用有序 JSON 分片，不另开模型轮次。
 
-跨过提交栅栏后状态不明即 unknown，不能重发；用户消息只要携带批次，也禁止整份 stale-ACP 重发。失败写入只重试结算。原始请求与资源的真实释放不同于取消等待者或关闭 Scope；保留完整失败、共享关闭回执和独立恢复所有者，确认释放才开放槽位。
+跨过提交栅栏后状态不明即 unknown，不能重发；用户消息只要携带批次，也禁止整份 stale-ACP 重发。失败写入只重试结算。原始请求与资源的真实释放不同于取消等待者或关闭 Scope；保留完整失败和共享关闭回执；恢复只使用旧句柄，不阻塞后继。
 
 升级保留已发布的 Operation、作者／输入快照、任务恢复状态和退役 ID；未完成的 Operation 继续协调。只删除逐 Delivery 的存储和执行接口及未被新批次使用的兼容结果副本，旧完成通知积压不导入、不重放。当前 Inbox 的暂停、资源所有权、未知／已提交批次证据仍保留；删除数据不代表物理资源已经释放。Schema/protocol v2 要求 host launch v3；受支持启动入口先结束旧 Worker，再移交所有权，并在访问存储前拒绝旧契约。被动结果数据不算正在执行的工作。普通不带批次的用户恢复、当前 Operation ID 退役及整树停止规则保留。
 
@@ -136,6 +246,20 @@ Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 
 `apps/cli/src/session/session-execution-service.ts`，协调恢复位于
 `apps/cli/src/orchestration/operation-coordinator.ts`。对应测试覆盖连接失败、claim 和结算
 竞争、重启以及结果过期。
+
+steer 交接完成依据会话 `steerOperationLedger` 中已应用的记录（`coordinator-model.ts`
+中的 `findSteerSuccessor`），由 `operation-coordinator.test.ts` 的 `steer handoff` 用例覆盖。
+投递回执由 `apps/cli/src/commands/session.ts` 中的 `deliveryFromSteerResponse` 映射，
+由 `session-default-fallback.test.ts` 覆盖。
+
+“协调多个会话”一节的工具位于 `apps/cli/src/mcp/lody-mcp-server.ts`（拉取请求过滤、
+短 id、历史分页、引用、`lody_session_queue`）。实时活动、发送方标头和排队输入撤回由
+所属机器在 `apps/cli/src/lib/message-handler.ts` 中应答，受 `sessionLiveActivity`、
+`machineDiskStatus` 和 `sessionInputWithdraw` 协议能力控制；旧机器降级为 `unknown`
+或错误结果。额度和磁盘来自 `apps/cli/src/lib/resource-discovery.ts`。两项仍未实现，
+因为它们要在严格校验的同步结果里加字段，旧客户端会拒绝：完成结果中的后续输入计数，
+以及带结构化恢复时间的类型化失败原因。失败目前以文本携带 agent 的失败原因和原始消息。
+撤回已开始的输入返回 `already_started` 结果而不是错误码。尚未进行多机器新旧版本混跑。
 
 本草稿记录将上限改为 16 的请求。依赖安装后仍需补充运行时和已发布客户端
 验收。
@@ -154,3 +278,10 @@ Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 
 ## 用户停止被委派的工作
 
 用户手动停止目标对话中被委派的那条输入后，该目标以取消状态结束，仍可查询；但它的取消不会自动回执给发起 Agent，也不会随之后的用户或自动批次派发。重启和 deadline 协调均不能补发。目标中后来的新用户消息属于独立工作，不恢复这条回执。批量 Operation 只从自动回执中排除被手动停止的目标，其他目标照常回传；全部被排除时，不产生回执或唤醒。错误、超时与发起方明确取消 Operation 的行为不变。
+
+## 子任务与独立对话创建、未读抑制与主动标记已完成
+
+- **回执对称性（`standalone: true`）**：默认情况下，`lody_session_create` 在当前对话下创建子对话并把完成回执返回给发起方。传入 `standalone: true` 会创建不等待回执的顶层独立对话（`parentConversationId: null`、`_lodyStandaloneCreate: true`，仍保留 `openedBySessionId` 来源）：目标输入落盘后 Operation 立即完成，不等待回复也不向发起方 Inbox 派发唤醒。`standalone: true` 与 `useCurrentSessionAsParent: true` 及 `parentConversationId` 互斥，且跳过 Role 默认同机自动开 Tab 的规则。
+- **显式父子关系调整（`parentConversationId`）**：`lody_session_create` 支持 `parentConversationId`（`SessionId | null`，与 `useCurrentSessionAsParent: true` 和 `standalone: true` 互斥）在创建时指定逻辑父对话或独立创建。`lody_session_manage` 提供 `action: "set_parent"` 供事后挂载、改挂或脱离（`null`），遵循 [Session 关系](session-relations.zh.md) 的共享校验规则；`lody_session_list` 新增 `parentConversation` 过滤条件及 `parentConversationId`、`settledAt` 字段。
+- **Agent 消费回合的未读抑制（`unreadMessageAt`）**：存在 Agent 回执消费方的回合（子任务创建及 `lody_session_chat`）完成时仍推进 `lastMessageAt`，但保持 `unreadMessageAt` 静默（保留此前已有的人类未读水位，不会抹除既有未读）。此类回合正常完成不点亮人类未读红点，但等待授权/提问（`Waiting`）与失败回合（红色感叹号 `hasFailedTurn`）仍会展示；独立创建（`_lodyStandaloneCreate: true`）以及人类发送的消息正常推进 `unreadMessageAt` 并点亮未读。
+- **主动标记已完成（`lody_session_manage(action: "settle")`）**：编排 Agent 可将单个或最多 20 个已完成的子对话（省略目标时默认当前对话）标记为已完成，写入 `settledAt = max(serverNow, lastMessageAt)` 并清除 `snoozedUntil` / `focusRestoredAt`。若对本机仍在运行的会话执行 settle，daemon 会在该回合结束时补写 `settledAt`，避免落盘时间将其弹回「进行中」。产品负责人明确批准的一句话指引记录于 MCP 帮助文本中，提示优先用原生 subagent 做轻量只读调研并主动将已完成子对话标记为 settled（[决策记录](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.zh.md)）。

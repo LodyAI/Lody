@@ -1,18 +1,21 @@
 import { installClientLog } from '@lody/components/lib/client-log'
 import { installWindowPreparationIntent } from '@lody/components/lib/window-preparation-intent'
 import { windowPreparationAtom } from '@lody/components/lib/window-preparation'
+import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget'
 import type { PreparedWindowTarget } from '@lody/shared/electron-ipc'
 import { observePreparedTarget, waitForTargetContentPainted } from './warm-window-reveal'
 import { preloadMainLayout } from '@lody/components/components/preloaded-main-layout'
 import {
   isSessionWindow,
+  isTodayWindow,
   isWarmWindow,
   clearWarmWindowFlag
 } from '@lody/components/lib/desktop-window'
-import { useLayoutEffect } from 'react'
+import { lazy, Suspense, useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createHashHistory, RouterProvider } from '@tanstack/react-router'
 import { createRouter } from '@lody/components/router'
+import { RecoveryAccountPage } from '@lody/components/components/settings/e2ee/recovery-host'
 import {
   detectBrowserLanguage,
   fallbackLanguage,
@@ -21,25 +24,39 @@ import {
 } from '@lody/components/i18n'
 import { languageAtom } from '@lody/components/atoms/settings'
 import { sidebarCollapsedAtom } from '@lody/components/atoms/sidebar-state'
-import '@lody/components/tailwind/index.css'
+import '@lody/components/style/index.css'
 import { jotaiStore } from '@lody/components/lib'
 import { collectBootDiagnostics, renderBootFailure } from '@lody/components/lib/boot-failure'
 import { installResizeObserverLoopErrorHandler } from '@lody/components/lib/resize-observer'
-import { getIpcServices, onIpcEvent, sendIpc } from '@lody/components/lib/electron-ipc-client'
+import {
+  getIpcServices,
+  onIpcEvent,
+  sendIpc,
+  setElectronIpcBridgeOverride
+} from '@lody/components/lib/electron-ipc-client'
 import { Provider } from 'jotai'
 
 import { ErrorBoundary } from '@/components/error-boundary'
+import { isPreviewFocusCaptured } from '@lody/components/lib/commands'
 import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
-import { DesktopDevbar } from './devbar/index'
 import { installAppIconBridge } from './app-icon'
+import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
+import { initRendererAppServerBridge } from './app-server-doc-bridge'
+import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
+
+const DesktopDevbar = lazy(() =>
+  import('./devbar/index').then((module) => ({ default: module.DesktopDevbar }))
+)
+
+markTodayWindowBoot('renderer-entry')
 
 const stopClientDiagnostics = installClientLog()
 import.meta.hot?.dispose(stopClientDiagnostics)
 
 // Desktop windows should not Tab-cycle a focus ring through the whole UI like a web page.
-installNativeTabBehavior()
+installNativeTabBehavior({ isPreviewFocused: isPreviewFocusCaptured })
 installResizeObserverLoopErrorHandler()
 
 const rootElement = document.getElementById('root')
@@ -127,6 +144,26 @@ function RendererCommitSentinel(): null {
     return undefined
   }, [])
   return null
+}
+
+function installTodayWindowBinding(router: ReturnType<typeof createRouter>): void {
+  if (!isTodayWindow()) return
+  const workspaceName = router.history.location.pathname.split('/')[1]
+  if (!workspaceName) return
+  onIpcEvent('app.todayWindowTarget', (binding) => {
+    void (
+      binding
+        ? router.navigate({
+            to: '/$workspaceName/today-window',
+            params: { workspaceName },
+            search: binding,
+            replace: true
+          })
+        : router.navigate({ to: '/', replace: true })
+    ).catch((error) => {
+      console.error('[today-window] Could not bind the Today route', error)
+    })
+  })
 }
 
 /**
@@ -220,6 +257,7 @@ window.addEventListener('unhandledrejection', (event) => {
 })
 
 try {
+  configureLoroWasmBudget()
   installAppIconBridge()
   // Resolve and persist the desktop's first-run language before React can
   // commit. AppInitializer keeps later changes synchronized; awaiting here
@@ -227,28 +265,45 @@ try {
   const storedLanguage = readStoredLanguagePreference()
   const detectedLanguage = storedLanguage ?? detectBrowserLanguage()
   const bootLanguage = detectedLanguage ?? fallbackLanguage
-  await initI18n(bootLanguage)
+  // Start preloading the primary shell chunk in parallel with i18n and devbar IPC
+  // on non-Today desktop windows so MainLayout does not suspend after mount.
+  if (!isTodayWindow()) {
+    void preloadMainLayout().catch((error) => {
+      console.warn('[Lody] Workspace layout preload failed', error)
+    })
+  }
+  const [, devbar, appServerSession] = await Promise.all([
+    initI18n(bootLanguage),
+    getIpcServices()
+      ?.app.getDevbarConfig()
+      .catch(() => null),
+    initRendererAppServerBridge().catch(() => null)
+  ])
+  if (appServerSession) {
+    setElectronIpcBridgeOverride(appServerSession.router)
+    const disposeSession = (): void => {
+      setElectronIpcBridgeOverride(null)
+      appServerSession.dispose()
+    }
+    window.addEventListener('beforeunload', disposeSession, { once: true })
+    import.meta.hot?.dispose(disposeSession)
+  }
+  markTodayWindowBoot('i18n-ready')
   if (!storedLanguage && detectedLanguage) {
     jotaiStore.set(languageAtom, detectedLanguage)
   }
 
   const usesHashHistory =
     window.location.protocol === 'file:' || window.location.pathname.endsWith('/devbar.html')
-  const devbar = await getIpcServices()
-    ?.app.getDevbarConfig()
-    .catch(() => null)
   if (devbar?.enabled) document.documentElement.setAttribute('data-desktop-devbar', '')
   const router = createRouter({
     authClient,
+    recoveryPage: RecoveryAccountPage,
     history: usesHashHistory ? createHashHistory() : undefined
   })
   installWarmWindowBinding(router)
+  installTodayWindowBinding(router)
   installWindowPreparationIntent()
-  if (isWarmWindow()) {
-    void preloadMainLayout().catch((error) => {
-      console.warn('[Lody] Warm workspace layout preload failed', error)
-    })
-  }
   if (isSessionWindow() && !sessionStorage.getItem('lody:windowFocusConsumed')) {
     const sessionId = router.history.location.pathname.split('/sessions/')[1]?.split('/')[0]
     if (sessionId) {
@@ -259,6 +314,7 @@ try {
       sessionStorage.setItem('lody:windowFocusConsumed', '1')
     }
   }
+  markTodayWindowBoot('react-render')
   createRoot(rootElement, {
     // ErrorBoundary remains the single owner of caught-error UI and PostHog.
     // React 19 no longer rethrows render errors, so these root callbacks only
@@ -271,13 +327,18 @@ try {
       <ErrorBoundary name="AppRoot" variant="page" showErrorDetails>
         <Provider store={jotaiStore}>
           <RouterProvider router={router} />
+          <ErrorBoundary name="LocalE2eeRepairWizard" fallbackRender={() => null}>
+            <LocalE2eeRepairWizardHost />
+          </ErrorBoundary>
         </Provider>
       </ErrorBoundary>
       {devbar?.enabled && (
         // A diagnostics footer must never take the app down with it: a crash
         // here degrades to no bar, not to the fatal renderer path.
         <ErrorBoundary name="DesktopDevbar" fallbackRender={() => null}>
-          <DesktopDevbar />
+          <Suspense fallback={null}>
+            <DesktopDevbar />
+          </Suspense>
         </ErrorBoundary>
       )}
     </>

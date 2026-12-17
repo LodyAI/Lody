@@ -1,8 +1,8 @@
+import { focus, radius as sharedRadius, space } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronDown } from 'lucide-react';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { focus, space } from '@lody/ui/tokens/scales.stylex';
 import { Menu, MenuSearchInput } from '@/ui/menu';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 
@@ -36,7 +36,7 @@ const styles = stylex.create({
     gap: `${GAP}px`,
     minWidth: 0,
   },
-  /** A bar of its own under a page's title: a hairline carries the travelling line. */
+  /** A bar of its own under a page's title: a hairline carries the current line. */
   ruled: {
     boxShadow: `inset 0 -1px 0 color-mix(in oklab, transparent, ${colors.label} 8%)`,
   },
@@ -63,17 +63,14 @@ const styles = stylex.create({
     transitionDuration: '150ms',
   },
   current: { color: { default: colors.label, ':hover': colors.label } },
-  /** The current tab's line: it travels to the next rather than blinking. */
+  /** The current tab's line. */
   line: {
     position: 'absolute',
     left: 0,
     bottom: 0,
     height: '2px',
-    borderRadius: '9999px',
+    borderRadius: sharedRadius.full,
     backgroundColor: colors.label,
-    transitionProperty: 'transform, width',
-    transitionDuration: '240ms',
-    transitionTimingFunction: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
   },
   count: {
     marginInlineStart: '2px',
@@ -120,8 +117,8 @@ function TabFace<Id extends string>({ tab }: { tab: SettingsLineTab<Id> }) {
 }
 
 /**
- * Settings' tab bar: labels in a row and one 2px line under the current one,
- * sliding to the next. Arrow keys move between tabs. The project window's
+ * Settings' tab bar: labels in a row and one 2px line under the current
+ * one. Arrow keys move between tabs. The project window's
  * pages and the Agents page's machines both use it. With `overflow`, tabs that
  * do not fit are held by one last tab that opens them as a menu, and the
  * current tab always stays in the row.
@@ -279,7 +276,11 @@ export function SettingsLineTabs<Id extends string>({
             ) : null}
             <div {...stylex.props(styles.menuList)}>
               {heldMatches.map((tab) => (
-                <Menu.Item key={tab.id} onClick={() => onChange(tab.id)}>
+                <Menu.Item
+                  key={tab.id}
+                  data-settings-tab-overflow-id={tab.id}
+                  onClick={() => onChange(tab.id)}
+                >
                   <span {...stylex.props(styles.menuItem)}>
                     <TabFace tab={tab} />
                   </span>

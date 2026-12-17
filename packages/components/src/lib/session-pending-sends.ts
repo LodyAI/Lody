@@ -1,4 +1,5 @@
 import type { MachineId, SessionId } from '@lody/shared';
+import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
 import type { SessionAttachmentDraft } from './session-attachment-draft';
 import type { UserTurnSend } from './session-send-delivery';
 
@@ -12,7 +13,7 @@ export type PendingSessionSend = UserTurnSend & {
   /** The user turn id (`entry.id`). */
   id: string;
   workspaceId: string;
-  /** Machine that runs the conversation; decides the same-machine image fallback. */
+  /** Machine that runs the conversation; selects local preparation or transfer. */
   targetMachineId?: MachineId;
   attachments: SessionAttachmentDraft[];
   /** Set when preparation or the local write failed; blocks the conversation's FIFO. */
@@ -41,6 +42,8 @@ export type PendingSessionSendsPorts = {
 };
 
 export type PendingSessionSends = ReturnType<typeof createPendingSessionSends> & {
+  /** Admission may skip cloud attachment proof only for a known native local target. */
+  canPrepareAttachmentsLocally?: (machineId: MachineId) => boolean;
   acknowledgeLanded?: (ids: Iterable<string>) => Promise<void>;
   resume?: () => Promise<void>;
   /** The input coordinator keeps delivery ownership after its visible row is gone. */
@@ -132,7 +135,9 @@ export function createPendingSessionSends(ports: PendingSessionSendsPorts) {
     } catch (error) {
       if (signal.aborted || !find(send.id)) return false;
       patch(send.id, {
-        error: error instanceof Error ? error.message : 'Message could not be sent',
+        error:
+          formatAttachmentWorkspaceAccessError(error) ??
+          (error instanceof Error ? error.message : 'Message could not be sent'),
       });
       return false;
     } finally {

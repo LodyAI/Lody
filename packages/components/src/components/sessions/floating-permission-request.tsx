@@ -13,8 +13,10 @@ import { Button, ButtonGroup } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { themeEasing, themeSpace } from '../../style/theme-scale.stylex';
 import {
   createAskUserQuestionPermissionOutcome,
+  extractPermissionResponsePrompt,
   isAskUserQuestionPermissionMeta,
   parseAskUserQuestionPermissionMeta,
   type AskUserQuestionAnswers,
@@ -26,7 +28,6 @@ import {
 } from '@lody/shared';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
-import { cn } from '@/lib/utils';
 import { withClassName } from '@/lib/stylex';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { usePermissionResponse } from '@/hooks/use-permission-response';
@@ -107,10 +108,6 @@ export function hasPendingPermissionRequest(
   return findPendingPermissions(sessionHistory).length > 0;
 }
 
-// =============================================================================
-// Styles
-// =============================================================================
-
 /**
  * A block inside a card: the region rung. Its named token collapses into the
  * card in Vesper, so it is the card mixed toward the ink, as the settings
@@ -120,6 +117,25 @@ const REGION = `color-mix(in oklab, transparent, ${colors.label} 4%)`;
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
 const styles = stylex.create({
+  /** The question sheet rides above the keyboard when it opens. */
+  askQuestionScroll: {
+    marginInline: themeSpace[3],
+    marginBottom: 'calc(0.5rem + var(--native-keyboard-height, 0px))',
+    maxHeight: 'calc(100dvh - var(--native-keyboard-height, 0px) - 4rem)',
+    transitionProperty: 'margin-bottom',
+    transitionDuration: '250ms',
+    transitionTimingFunction: themeEasing.out,
+  },
+  askQuestionAtRest: { marginBottom: themeSpace[2] },
+  askQuestionViewport: {
+    overscrollBehavior: 'contain',
+    paddingBottom: 'max(0px, var(--safe-area-bottom, 0px) - var(--native-keyboard-height, 0px))',
+  },
+  /** The permission prompt keeps the sheet's own inset. */
+  permissionBody: {
+    marginInline: themeSpace[3],
+    marginBottom: themeSpace[2],
+  },
   /**
    * It stands in the composer's place, so it is the composer's rung and scale:
    * a card of small controls, not a dialog. The question, what it is about,
@@ -250,10 +266,6 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
 });
-
-// =============================================================================
-// The prompt
-// =============================================================================
 
 export interface PermissionPromptPosition {
   /** Zero-based. */
@@ -416,6 +428,7 @@ export function PermissionPrompt({
         {options.map((option) => (
           <Menu.Item
             key={option.optionId}
+            data-testid={`permission-option-${option.optionId}`}
             data-tone={resolvePermissionOptionTone(option)}
             onClick={() => onSelect(option.optionId)}
           >
@@ -457,6 +470,7 @@ export function PermissionPrompt({
           disabled={disabled}
           title={description ?? undefined}
           aria-keyshortcuts={main.optionId === dismissOptionId ? 'Escape' : undefined}
+          data-testid={`permission-option-${main.optionId}`}
           data-tone={resolvePermissionOptionTone(main)}
           onClick={() => onSelect(main.optionId)}
         >
@@ -489,6 +503,7 @@ export function PermissionPrompt({
     <div
       ref={cardRef}
       role="group"
+      data-testid="permission-request-card"
       tabIndex={-1}
       aria-label={heading}
       onKeyDown={handleKeyDown}
@@ -627,11 +642,16 @@ function PositionControl({ position }: { position: PermissionPromptPosition }) {
   );
 }
 
-// =============================================================================
-// The live surface
-// =============================================================================
-
 export interface FloatingPermissionRequestProps {
+  onRespond?: () => void;
+  onResolved?: (
+    requestId: string,
+    kind: 'permission' | 'elicitation',
+    outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],
+    turnId?: string
+  ) => void;
+  /** Mobile session drawers render outside the workspace keyboard padding. */
+  liftAboveKeyboard?: boolean;
   sessionId: SessionId;
   sessionStatus: SessionStatus | undefined;
   sessionHistory: SessionDoc['history'] | undefined;
@@ -653,6 +673,9 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  onRespond,
+  onResolved,
+  liftAboveKeyboard = false,
   sessionId,
   sessionStatus,
   sessionHistory,
@@ -692,12 +715,20 @@ export function FloatingPermissionRequest({
       outcome: Parameters<typeof respondToPermission>[2]
     ) => {
       if (!isReady || sending) return;
+      onRespond?.();
       setSending({ requestId: entry.permission.requestId, optionId });
       setSendError(null);
       try {
         await respondToPermission(sessionId, entry.permission.requestId, outcome, {
           turnId: entry.turnId,
+          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
         });
+        onResolved?.(
+          entry.permission.requestId,
+          entry.isAskUserQuestion ? 'elicitation' : 'permission',
+          outcome,
+          entry.turnId
+        );
       } catch (error) {
         console.error('Failed to respond to permission request:', error);
         setSendError({
@@ -711,7 +742,7 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, respondToPermission, sending, sessionId, t]
+    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
   if (!current) return null;
@@ -742,15 +773,11 @@ export function FloatingPermissionRequest({
     <>
       <ScrollArea
         hidden={!current.isAskUserQuestion}
-        className={cn(
-          'mx-3 mb-[calc(0.5rem+var(--native-keyboard-height,0px))]',
-          'max-h-[calc(100dvh-var(--native-keyboard-height,0px)-4rem)]',
-          'transition-[margin-bottom] duration-[250ms] ease-out'
-        )}
-        viewportClassName={cn(
-          'overscroll-contain',
-          'pb-[max(0px,var(--safe-area-bottom,0px)-var(--native-keyboard-height,0px))]'
-        )}
+        className={
+          stylex.props(styles.askQuestionScroll, !liftAboveKeyboard && styles.askQuestionAtRest)
+            .className
+        }
+        viewportClassName={stylex.props(styles.askQuestionViewport).className}
         viewportRef={askQuestionScrollRef}
       >
         <ConversationColumn>
@@ -786,7 +813,7 @@ export function FloatingPermissionRequest({
         </ConversationColumn>
       </ScrollArea>
       {!current.isAskUserQuestion ? (
-        <div className="mx-3 mb-2">
+        <div {...stylex.props(styles.permissionBody)}>
           <ConversationColumn>
             <PermissionPrompt
               key={`${sessionId}:${requestId}`}

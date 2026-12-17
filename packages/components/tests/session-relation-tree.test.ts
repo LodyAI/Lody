@@ -3,7 +3,6 @@ import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
 
 import {
   buildSessionRelationTree,
-  countSessionRelationTree,
   hasSessionRelations,
   type SessionRelationTreeNode,
 } from '../src/lib/session-relation-tree';
@@ -50,26 +49,6 @@ describe('buildSessionRelationTree', () => {
     }
   });
 
-  it('keeps an unrelated Session as a lone row without relations', () => {
-    const tree = buildSessionRelationTree(sessions, sid('unrelated'));
-    expect(outline(tree)).toEqual(['unrelated']);
-    expect(hasSessionRelations(tree)).toBe(false);
-    expect(hasSessionRelations(buildSessionRelationTree(sessions, sid('leaf')))).toBe(true);
-    expect(countSessionRelationTree(buildSessionRelationTree(sessions, sid('top'))!)).toBe(5);
-  });
-
-  it('counts a Tab created in the same row as a relation', () => {
-    const tree = buildSessionRelationTree(
-      [
-        meta('solo'),
-        meta('mcp-tab', { parentSessionId: sid('solo'), openedBySessionId: sid('solo') }),
-      ],
-      sid('solo')
-    );
-    expect(outline(tree)).toEqual(['solo[mcp-tab]']);
-    expect(hasSessionRelations(tree)).toBe(true);
-  });
-
   it('drops archived rows and side chats, and stops the upward walk at an archived opener', () => {
     const tree = buildSessionRelationTree(
       [
@@ -109,5 +88,30 @@ describe('buildSessionRelationTree', () => {
     );
     expect(outline(self)).toEqual(['self']);
     expect(hasSessionRelations(self)).toBe(false);
+  });
+
+  it('honors mutable parentConversationId for detachment (null) and manual attachment/reparenting', () => {
+    const treeSessions = [
+      meta('parent-a'),
+      meta('parent-b'),
+      meta('detached', { openedBySessionId: sid('parent-a'), parentConversationId: null }),
+      meta('reparented', {
+        openedBySessionId: sid('parent-a'),
+        parentConversationId: sid('parent-b'),
+      }),
+      meta('attached-standalone', { parentConversationId: sid('parent-b') }),
+    ];
+
+    const detachedTree = buildSessionRelationTree(treeSessions, sid('detached'));
+    expect(outline(detachedTree)).toEqual(['detached']);
+    expect(hasSessionRelations(detachedTree)).toBe(false);
+
+    const parentATree = buildSessionRelationTree(treeSessions, sid('parent-a'));
+    expect(outline(parentATree)).toEqual(['parent-a']);
+    expect(hasSessionRelations(parentATree)).toBe(false);
+
+    const parentBTree = buildSessionRelationTree(treeSessions, sid('attached-standalone'));
+    expect(outline(parentBTree)).toEqual(['parent-b', '  reparented', '  attached-standalone']);
+    expect(hasSessionRelations(parentBTree)).toBe(true);
   });
 });

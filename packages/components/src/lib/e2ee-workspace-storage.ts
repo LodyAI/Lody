@@ -1,5 +1,8 @@
 import type { WorkspaceAdmissionDescriptor, WorkspaceModeDescriptor } from '@lody/cloud-api';
-import type { ObservedLedgerCheckpoint, VerifiedLedgerHistory } from './e2ee-ledger-history';
+import type { ObservedLedgerTip, VerifiedLedgerHistory } from './e2ee-ledger-history';
+import { Result } from 'effect';
+import * as Hex from 'effect/encoding/Hex';
+import { Bytes, hasVerifiedTip } from '@lody/e2ee-core/protocol';
 
 /** Unreadable local evidence. Only optional caches may be repaired by deleting them. */
 export class E2eeLocalEvidenceCorruptError extends Error {
@@ -12,8 +15,8 @@ export class E2eeLocalEvidenceCorruptError extends Error {
 /** Valid local evidence that disagrees with another record or the server. This can
  * indicate a rollback, fork or downgrade, so it is never resolved automatically. */
 export class E2eeLocalEvidenceConflictError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'E2eeLocalEvidenceConflictError';
   }
 }
@@ -73,11 +76,17 @@ export function listPendingE2eeWorkspaces(
     if (!key?.startsWith(prefix)) continue;
     const raw = storage.getItem(key);
     if (raw === null) continue;
-    const pending = parsePending(raw, accountId);
-    const previous = results.get(pending.requestId);
-    if (previous && (previous.name !== pending.name || previous.slug !== pending.slug))
-      throw corrupt('Conflicting creation intent');
-    results.set(pending.requestId, pending);
+    try {
+      const pending = parsePending(raw, accountId);
+      // A request owns exactly its canonical key. A damaged alias must not
+      // resume or shadow another request, nor poison the account's whole list.
+      if (key !== pendingKey(pending)) continue;
+      results.set(pending.requestId, pending);
+    } catch (error) {
+      if (!(error instanceof E2eeLocalEvidenceCorruptError)) throw error;
+      // Keep the original key and bytes for reconciliation. Only this entry
+      // is unavailable; other requests and new request IDs remain usable.
+    }
   }
   return [...results.values()].sort((a, b) => a.requestId.localeCompare(b.requestId));
 }
@@ -115,8 +124,68 @@ export function clearPendingE2eeWorkspace(storage: Storage, pending: PendingE2ee
     previous.requestId === pending.requestId &&
     previous.name === pending.name &&
     previous.slug === pending.slug
-  )
+  ) {
     storage.removeItem(key);
+    try {
+      storage.removeItem(archivedKey(pending));
+    } catch {
+      // A leftover display marker names a request ID that no longer exists and
+      // is never reused; it cannot hide or change any saved request.
+    }
+  }
+}
+
+/** Display-only archive markers, one per request. The request record itself and the
+ * host's prepared identity are never rewritten or moved by archiving. */
+const archivedPrefix = (accountId: string) =>
+  `lody-e2ee-pending-creation-archived:${encodeURIComponent(accountId)}:`;
+const archivedKey = (pending: Pick<PendingE2eeWorkspace, 'accountId' | 'requestId'>) =>
+  `${archivedPrefix(pending.accountId)}${encodeURIComponent(pending.requestId)}`;
+
+/** True for the storage keys that change an account's creation-request lists. */
+export function isPendingE2eeCreationStorageKey(key: string | null): boolean {
+  return key === null || key.startsWith('lody-e2ee-pending-creation');
+}
+
+/** Saved requests split into the default list and the user's archive. Records saved
+ * before archiving existed have no marker and stay active. */
+export function listPendingE2eeWorkspacesByArchive(
+  storage: Storage,
+  accountId: string
+): { active: PendingE2eeWorkspace[]; archived: PendingE2eeWorkspace[] } {
+  const active: PendingE2eeWorkspace[] = [];
+  const archived: PendingE2eeWorkspace[] = [];
+  for (const pending of listPendingE2eeWorkspaces(storage, accountId))
+    (storage.getItem(archivedKey(pending)) === null ? active : archived).push(pending);
+  return { active, archived };
+}
+
+/** Move one saved request between the default list and the archive. Only the
+ * marker changes; the original request stays exactly as saved, so a restored
+ * request resumes the same request ID, name, slug and device identity. Archiving
+ * requires the exact saved request; a failed write throws and changes nothing. */
+export function setPendingE2eeWorkspaceArchived(
+  storage: Storage,
+  pending: PendingE2eeWorkspace,
+  archived: boolean
+): void {
+  const key = archivedKey(pending);
+  if (archived) {
+    const raw = storage.getItem(pendingKey(pending));
+    if (raw === null) throw conflict('Creation request is no longer saved');
+    const saved = parsePending(raw, pending.accountId);
+    if (
+      saved.requestId !== pending.requestId ||
+      saved.name !== pending.name ||
+      saved.slug !== pending.slug
+    )
+      throw conflict('Creation intent changed');
+    storage.setItem(key, '1');
+  } else {
+    storage.removeItem(key);
+  }
+  if ((storage.getItem(key) !== null) !== archived)
+    throw new Error('Creation request archive state could not be saved');
 }
 
 export function readE2eeGenesisPin(
@@ -394,6 +463,24 @@ export function retainWorkspaceModeProof(
   return true;
 }
 
+/** The device host retains a verified encrypted identity for this workspace while
+ * this renderer has no record of it. Its genesis becomes the sticky learned-mode
+ * marker, so a later restart waits for encrypted admission instead of opening
+ * provisionally. Readable conflicting evidence is never replaced.
+ */
+export function retainHostEncryptedEvidence(
+  storage: Storage,
+  accountId: string,
+  workspaceId: string,
+  genesisHash: string
+): void {
+  if (!/^[0-9a-f]{64}$/.test(genesisHash)) throw corrupt('Invalid encrypted evidence');
+  const known = storage.getItem(knownEncryptedKey(accountId, workspaceId));
+  if (known === genesisHash) return;
+  if (known !== null) throw conflict('Workspace mode conflicts with encrypted evidence');
+  storage.setItem(knownEncryptedKey(accountId, workspaceId), genesisHash);
+}
+
 /** History-only entry learns that a workspace is encrypted without assigning a slug. */
 export function retainEncryptedWorkspaceMode(
   storage: Storage,
@@ -415,15 +502,15 @@ function observedCheckpoints(
   storage: Storage,
   accountId: string,
   workspaceId: string
-): ObservedLedgerCheckpoint[] {
-  const points = new Map<number, ObservedLedgerCheckpoint>();
+): ObservedLedgerTip[] {
+  const points = new Map<number, ObservedLedgerTip>();
   const prefix = observedPrefix(accountId, workspaceId);
   for (let index = 0; index < storage.length; index += 1) {
     const key = storage.key(index);
     if (!key?.startsWith(prefix)) continue;
     const raw = storage.getItem(key);
     if (raw === null) continue;
-    const value = parseJson(raw, 'Invalid observed ledger checkpoint') as ObservedLedgerCheckpoint;
+    const value = parseJson(raw, 'Invalid observed ledger checkpoint') as ObservedLedgerTip;
     if (
       !value ||
       !/^[0-9a-f]{64}$/.test(value.genesisHash) ||
@@ -446,18 +533,30 @@ function observedCheckpoints(
   return result;
 }
 
-export function readObservedLedgerCheckpoint(
+export function readObservedLedgerTip(
   storage: Storage,
   accountId: string,
   workspaceId: string
-): ObservedLedgerCheckpoint | null {
+): ObservedLedgerTip | null {
   return observedCheckpoints(storage, accountId, workspaceId).at(-1) ?? null;
+}
+
+/** A signed snapshot only retains the head hash it attests. A locally retained
+ * original at the observed position proves that earlier checkpoint without
+ * weakening the snapshot's own endpoint check. */
+function hasVerifiedRecordCheckpoint(
+  history: VerifiedLedgerHistory,
+  previous: ObservedLedgerTip
+): boolean {
+  return history.records.some(
+    (record) => record.index === previous.length - 1 && record.hash === previous.headHash
+  );
 }
 
 /** Retain only the locally verified prefix, never an unread server endpoint.
  * Returns false while a paged refresh has not reached the last observed record.
  */
-export function retainObservedLedgerCheckpoint(
+export function retainObservedLedgerTip(
   storage: Storage,
   accountId: string,
   workspaceId: string,
@@ -474,11 +573,17 @@ export function retainObservedLedgerCheckpoint(
       pending = true;
       continue;
     }
-    if (history.records[previous.length - 1]?.hash !== previous.headHash)
+    const viewHasCheckpoint = Result.getOrThrow(
+      hasVerifiedTip(history.view, {
+        length: previous.length,
+        head: Result.getOrThrow(Bytes.recordHash(Result.getOrThrow(Hex.decode(previous.headHash)))),
+      })
+    );
+    if (!viewHasCheckpoint && !hasVerifiedRecordCheckpoint(history, previous))
       throw conflict('Ledger history changed');
   }
   if (pending) return false;
-  const head = history.records[history.view.length - 1]?.hash;
+  const head = Hex.encode(history.view.head.toBytes());
   if (!head || history.page.workspaceId !== workspaceId)
     throw new Error('Invalid verified history');
   // Immutable per-checkpoint keys keep another window's newer observation even
@@ -489,7 +594,7 @@ export function retainObservedLedgerCheckpoint(
       genesisHash: history.page.genesisHash,
       headHash: head,
       length: history.view.length,
-    } satisfies ObservedLedgerCheckpoint)
+    } satisfies ObservedLedgerTip)
   );
   return true;
 }
@@ -544,9 +649,9 @@ export function repairUnreadableE2eeCaches(storage: Storage, accountId: string):
   for (const key of keysWithPrefix(storage, `lody-e2ee-observed-ledger:${account}:`)) {
     const raw = storage.getItem(key);
     if (raw === null) continue;
-    let value: Partial<ObservedLedgerCheckpoint> | null = null;
+    let value: Partial<ObservedLedgerTip> | null = null;
     try {
-      value = JSON.parse(raw) as Partial<ObservedLedgerCheckpoint> | null;
+      value = JSON.parse(raw) as Partial<ObservedLedgerTip> | null;
     } catch {
       value = null;
     }
@@ -577,4 +682,99 @@ export function resetObservedLedgerProgress(
   const keys = keysWithPrefix(storage, observedPrefix(accountId, workspaceId));
   for (const key of keys) storage.removeItem(key);
   return keys.length;
+}
+
+/** Rebuild unreadable renderer identity markers only from the host's independently
+ * retained, verified ledger. Readable conflicting evidence is never replaced.
+ * Readable evidence needs no native access. The host's narrow read owns temporary
+ * lifetime and never grants status/content access or creates a new identity.
+ */
+export async function recoverE2eeWorkspaceIdentity(input: {
+  storage: Storage;
+  accountId: string;
+  workspaceId: string;
+  runtime?: Pick<import('@lody/platform').E2eeWorkspaceRuntime, 'account' | 'readIdentity'>;
+  isCurrent: () => boolean;
+}): Promise<void> {
+  const { storage, accountId, workspaceId, runtime, isCurrent } = input;
+  if (!isCurrent()) throw conflict('Workspace identity must be checked again');
+  repairUnreadableE2eeCaches(storage, accountId);
+  try {
+    readWorkspaceModeEvidence(storage, accountId, workspaceId);
+    return;
+  } catch (error) {
+    // Only unreadable sticky markers need the native identity. Readable conflicts
+    // and storage/optional-cache errors remain failures, never pin replacement.
+    if (
+      !(error instanceof E2eeLocalEvidenceCorruptError) ||
+      !['Invalid genesis pin', 'Invalid encrypted evidence'].includes(error.message)
+    )
+      throw error;
+  }
+  if (!runtime?.readIdentity) throw conflict('Workspace identity must be checked again');
+  let status: { workspaceId: string; genesisHash: string };
+  try {
+    if ((await runtime.account())?.userId !== accountId)
+      throw conflict('Workspace identity must be checked again');
+    status = await runtime.readIdentity({ accountId, workspaceId });
+    if ((await runtime.account())?.userId !== accountId)
+      throw conflict('Workspace identity must be checked again');
+  } catch (cause) {
+    // Without a verified host identity, neither a server response nor cache
+    // repair may supply the pin. Keep the native failure for diagnostics.
+    throw new E2eeLocalEvidenceConflictError('Workspace identity must be checked again', { cause });
+  }
+  if (
+    !isCurrent() ||
+    status.workspaceId !== workspaceId ||
+    !/^[0-9a-f]{64}$/.test(status.genesisHash)
+  )
+    throw conflict('Workspace identity must be checked again');
+  const hash = status.genesisHash;
+  const damaged: { key: string; raw: string }[] = [];
+  for (const key of [pinKey(accountId, workspaceId), knownEncryptedKey(accountId, workspaceId)]) {
+    const raw = storage.getItem(key);
+    if (raw === null) continue;
+    if (/^[0-9a-f]{64}$/.test(raw)) {
+      if (raw !== hash) throw conflict('Workspace mode conflicts with encrypted evidence');
+    } else damaged.push({ key, raw });
+  }
+  // Even if a sticky field is unreadable, a readable proof still constrains the
+  // identity. Do not delete an ordinary proof or a different encrypted genesis.
+  const rawProof = storage.getItem(modeKey(accountId, workspaceId));
+  if (rawProof !== null) {
+    let saved: { accountId?: unknown; descriptor?: WorkspaceAdmissionDescriptor } | null = null;
+    try {
+      saved = JSON.parse(rawProof);
+      if (saved?.descriptor) validateDescriptor(saved.descriptor);
+    } catch {
+      saved = null; // Optional unreadable proof is handled by cache repair below.
+    }
+    if (
+      saved?.descriptor &&
+      saved.accountId === accountId &&
+      saved.descriptor.workspaceId === workspaceId
+    ) {
+      const descriptor = saved.descriptor;
+      if (
+        !('contentMode' in descriptor) ||
+        descriptor.contentMode !== 'e2ee' ||
+        descriptor.genesisHash !== hash
+      )
+        throw conflict('Workspace mode conflicts with encrypted evidence');
+    }
+  }
+  for (const point of observedCheckpoints(storage, accountId, workspaceId)) {
+    if (point.genesisHash !== hash) throw conflict('Conflicting observed genesis');
+  }
+  // Save every original before replacing any marker. Quota/permission failures
+  // leave the originals in place. Archives are outside ordinary cache cleanup.
+  for (const original of damaged) {
+    const key = `lody-e2ee-evidence-archive:${crypto.randomUUID()}`;
+    const raw = JSON.stringify(original);
+    storage.setItem(key, raw);
+    if (storage.getItem(key) !== raw) throw corrupt('Identity archive could not be saved');
+  }
+  for (const original of damaged) storage.setItem(original.key, hash);
+  repairUnreadableE2eeCaches(storage, accountId);
 }

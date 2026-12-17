@@ -1,37 +1,61 @@
-import { Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
+import {
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  HashMap,
+  HashSet,
+  Layer,
+  Option,
+  Result,
+  Schema,
+  Semaphore,
+} from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as Bytes from '../foundation/bytes';
-import { bytesEqual, decodeSnapshotCbor, encodeCbor, encodeSnapshotCbor } from '../foundation/cbor';
+import {
+  bytesEqual,
+  decodeCandidateEnvelopesCbor,
+  encodeCbor,
+  encodeCandidateEnvelopesCbor,
+  MAX_CANDIDATE_ENVELOPES_BYTES,
+} from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   extendLedger,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
+  hasVerifiedRecordHash,
   type LedgerView,
-  type Operation,
 } from '../ledger';
+import { internalViewState } from '../ledger/replay';
+import { activeDevice } from '../ledger/policy';
+import type { Operation } from '../ledger/records';
 import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission, SubmissionError, type SubmissionFailure } from '../submission';
+import { appendDueCheckpoint, isWriterPrefixRecord } from '../submission/checkpoint';
 import type { ContentError, ValidationError } from '../foundation/errors';
 import type { LedgerError } from '../ledger/errors';
 import type { HpkePrimitiveError } from '../crypto/hpke';
 import type { EpochKeyError } from './history';
 import type { EpochStagingError } from './staging';
 import type { BackendError, LocalStoreError } from '../../services/errors';
-import { CandidateProtector, EpochStagingStore } from '../../services/keys';
+import { CandidateProtector, EpochStagingStore, LocalCryptoWork } from '../../services/keys';
 import type { SubmissionResult } from '../../services/ledger';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { prepareEpochEnvelope } from './envelope';
+import { prepareEpochEnvelope, verifiedEpochCandidate } from './envelope';
 import { commitEpochKey, openHistoryPacket, sealHistoryPacket } from './history';
 import { InstalledEpochKeys, type InstalledKeyError } from './installed-keys';
 import {
-  authenticateEpochStagedGroup,
+  getCommittedEpochStagingKey,
+  authenticateEpochStagedGroupEffect,
   obsoleteEpochStagedGroup,
   ownEpochStagedGroup,
   sameEpochStagedGroup,
@@ -46,7 +70,8 @@ import {
  * - `rotation-not-required`: the current epoch does not need a rotation.
  * - `context-changed`: the ledger moved while the rotation was being prepared.
  * - `candidate-missing`: a rotation record is in flight but its local
- *   candidate (and thus its key) is gone; it cannot be completed here.
+ *   candidate is gone and no independently verified installed key is available yet;
+ *   receive the committed key, then resume the same submission.
  * - `stage-readback`: the staging store did not return the exact group.
  * - `native-failed`: the {@link CandidateProtector} failed.
  *
@@ -113,13 +138,57 @@ export interface EpochPublishResult extends SubmissionResult {
 }
 
 const MAX_BLOB = 24576;
-const MAX_ENVELOPES = 2 * 1024 * 1024;
+const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
-const publication = (
-  operation: Operation
-): operation is Extract<Operation, { type: 'publishEpoch' | 'removeMemberAndPublishEpoch' }> =>
-  operation.type === 'publishEpoch' || operation.type === 'removeMemberAndPublishEpoch';
+const publication = isEpochPublication;
+/**
+ * The `RotationCandidateBody` binding prefix `purpose ‖ genesis ‖ deviceId`; the device
+ * slot is `deviceId(32)` (formats-v1 §10.1). Pinned by `test/device-local-binding-vector.json`.
+ *
+ * @internal
+ */
+export const rotationCandidateBindingPrefix = (
+  genesis: Bytes.GenesisHash,
+  deviceId: Bytes.DeviceId
+) => {
+  const out = new Uint8Array(purpose.length + 64);
+  out.set(purpose);
+  out.set(genesis.toBytes(), purpose.length);
+  out.set(deviceId.toBytes(), purpose.length + 32);
+  return out;
+};
+/**
+ * Upper bound of one wait for candidate protection (for example a browser's IndexedDB
+ * custody). It is separate from any remote deadline. On expiry the publication fails as
+ * `native-failed`; the native call keeps the plaintext and wipes it only once it settles.
+ */
+export const CANDIDATE_PROTECTION_WAIT_MS = 30_000;
+const localCrypto = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Effect.serviceOption(LocalCryptoWork), (port) =>
+    Option.isSome(port) ? port.value.run(work) : work
+  );
+/** What a rotation also removes: a membership (tag 8), another device of the signer's own
+ * membership (tag 12) or an active cloud machine (tag 16). */
+type Target =
+  | { readonly kind: 'member'; readonly id: Bytes.MembershipId }
+  | { readonly kind: 'device'; readonly id: Bytes.DeviceId }
+  | { readonly kind: 'cloud'; readonly id: Bytes.DeviceId };
+const matchesOperation = (
+  operation: Operation,
+  target: Target | undefined,
+  baseEpoch: number | undefined
+) =>
+  baseEpoch !== undefined
+    ? operation.type === 'abandonEpoch' && operation.baseEpoch === baseEpoch
+    : target?.kind === 'member'
+      ? operation.type === 'removeMemberAndPublishEpoch' && operation.membershipId.equals(target.id)
+      : target?.kind === 'device'
+        ? operation.type === 'revokeDeviceAndPublishEpoch' && operation.target.equals(target.id)
+        : target?.kind === 'cloud'
+          ? operation.type === 'revokeCloudMachineAndPublishEpoch' &&
+            operation.target.equals(target.id)
+          : operation.type === 'publishEpoch';
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (x) => parseInt(x, 16));
 const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
   a.id === b.id &&
@@ -146,7 +215,10 @@ const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
  * rotation after a crash instead of generating another key.
  *
  * Only an owner or admin personal device may rotate; only an owner may remove a
- * member (`publishRemoving`). Results stay until `acknowledge`.
+ * member (`publishRemoving`). `publishRevokingDevice` revokes another device of
+ * the signer's own membership in the same record (tag 12); its envelopes go to
+ * the devices left after that revocation, the publisher included. Results stay
+ * until `acknowledge`.
  *
  * @category Workflows
  */
@@ -159,6 +231,22 @@ export class EpochPublisher extends Context.Service<
     publishRemoving(
       membership: Bytes.MembershipId
     ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /**
+     * Revoke `device`, another active device of this device's own membership, and
+     * publish the next epoch in one signed record (formats-v1 §4.6, tag 12).
+     */
+    publishRevokingDevice(
+      device: Bytes.DeviceId
+    ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /**
+     * Retire the active cloud machine `cloudDeviceId` and publish the next epoch in one tag 16
+     * record (owner or admin), so a revoked machine never sees the new key.
+     */
+    publishRevokingCloudMachine(
+      cloudDeviceId: Bytes.DeviceId
+    ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /** Owner-only recovery from a held, non-abandoned base key; requires declared capability 2. */
+    publishAbandoning(baseEpoch: number): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
     /** Finish the unfinished rotation, if any. */
     resume(): Effect.Effect<EpochPublishResult | null, EpochPublishFailure>;
     /** The local result of the unconsumed rotation, without contacting the backend. */
@@ -178,18 +266,23 @@ export class EpochPublisher extends Context.Service<
     EpochPublisher,
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
-      const publicKey = signer.publicKey;
+      const identity = ownIdentity(yield* DeviceIdentity);
+      const ledgerSigner = identity.ledgerSigner;
+      const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
       const installed = yield* InstalledEpochKeys;
       const protector = own(yield* CandidateProtector);
       const staging = own(yield* EpochStagingStore);
       const submission = yield* LedgerSubmission;
       const candidates = own(yield* EpochCandidateStore);
+      const protecting = new Set<Deferred.Deferred<Exit.Exit<Uint8Array, unknown>>>();
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach([...protecting], (settled) => Deferred.await(settled), { discard: true })
+      );
       const gate = yield* makeAdmissionGate(() => fail('closed'));
       const serial = yield* Semaphore.make(1);
       const org = keyId(anchor.toBytes()),
-        publisher = keyId(publicKey.toBytes());
+        publisher = keyId(deviceId.toBytes());
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         gate.guard.pipe(Effect.flatMap(() => effect.pipe(Effect.mapError(fromStore))));
       const submit = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -201,10 +294,13 @@ export class EpochPublisher extends Context.Service<
         yield* gate.guard;
         return view;
       });
-      const manager = (view: LedgerView, removing?: Bytes.MembershipId) => {
-        const state = view.inspectState(),
-          device = state.devices.get(publisher),
-          member = device && state.members.get(keyId(device.membershipId.toBytes()));
+      const manager = (view: LedgerView, target?: Target) => {
+        const state = internalViewState(view);
+        if (!state) return Effect.fail(fail('unauthorized'));
+        const device = activeDevice(state, publisher),
+          member =
+            device &&
+            Option.getOrUndefined(HashMap.get(state.members, keyId(device.membershipId.toBytes())));
         if (
           device?.kind !== 'personal' ||
           !member ||
@@ -212,12 +308,27 @@ export class EpochPublisher extends Context.Service<
         )
           return Effect.fail(fail('unauthorized'));
         if (
-          removing &&
+          target?.kind === 'member' &&
           (member.role !== 'owner' ||
-            removing.equals(state.owner) ||
-            !state.members.has(keyId(removing.toBytes())))
+            target.id.equals(state.owner) ||
+            !HashMap.has(state.members, keyId(target.id.toBytes())))
         )
           return Effect.fail(fail('unauthorized'));
+        if (
+          target?.kind === 'cloud' &&
+          !Option.getOrUndefined(HashMap.get(state.cloudMachines, keyId(target.id.toBytes())))
+            ?.active
+        )
+          return Effect.fail(fail('unauthorized'));
+        if (target?.kind === 'device') {
+          const revoked = activeDevice(state, keyId(target.id.toBytes()));
+          if (
+            !revoked ||
+            target.id.equals(deviceId) ||
+            !revoked.membershipId.equals(device.membershipId)
+          )
+            return Effect.fail(fail('unauthorized'));
+        }
         return Effect.void;
       };
       const validate = (row: EpochCandidateRow): EpochCandidateRow => {
@@ -245,7 +356,7 @@ export class EpochPublisher extends Context.Service<
         const decoded = Result.getOrThrow(decodeRecord(row.record));
         if (
           decoded.body.type !== 'ordinary' ||
-          !decoded.body.signer.equals(publicKey) ||
+          !decoded.body.signer.equals(deviceId) ||
           !bytesEqual(decoded.body.previousHash.toBytes(), row.parent) ||
           !publication(decoded.body.operation) ||
           decoded.body.operation.epoch !== row.epoch ||
@@ -268,7 +379,7 @@ export class EpochPublisher extends Context.Service<
         return undefined;
       });
       const group = (row: EpochCandidateRow): EpochStagedGroup => {
-        const decoded = Result.getOrThrow(decodeSnapshotCbor(row.envelopes));
+        const decoded = Result.getOrThrow(decodeCandidateEnvelopesCbor(row.envelopes));
         if (!Array.isArray(decoded)) throw fail('corrupt');
         const envelopes = decoded.map((item) => {
           if (
@@ -300,11 +411,10 @@ export class EpochPublisher extends Context.Service<
         const body = new Uint8Array(HEADER + row.record.length + 32),
           cursor = new DataView(body.buffer);
         let at = 0;
-        body.set(purpose, at);
-        at += purpose.length;
+        const binding = rotationCandidateBindingPrefix(anchor, deviceId);
+        body.set(binding, at);
+        at += binding.length;
         for (const bytes of [
-          anchor.toBytes(),
-          publicKey.toBytes(),
           row.parent,
           row.commitment,
           hashRecordBytes(row.record).toBytes(),
@@ -371,13 +481,11 @@ export class EpochPublisher extends Context.Service<
         row: EpochCandidateRow
       ): 'current' | 'historical' | null => {
         const parent = Result.getOrThrow(Bytes.recordHash(row.parent));
-        if (
-          !Result.getOrThrow(hasVerifiedCheckpoint(view, { head: parent, length: row.parentCount }))
-        )
+        if (!Result.getOrThrow(hasVerifiedTip(view, { head: parent, length: row.parentCount })))
           throw fail('context-changed');
         if (
           !Result.getOrThrow(
-            hasVerifiedCheckpoint(view, {
+            hasVerifiedTip(view, {
               head: hashRecordBytes(row.record),
               length: row.parentCount + 1,
             })
@@ -393,7 +501,9 @@ export class EpochPublisher extends Context.Service<
           !bytesEqual(packet.packet, record.body.operation.previousEpochKey)
         )
           throw fail('corrupt');
-        return view.inspectState().epoch.number === row.epoch ? 'current' : 'historical';
+        const state = internalViewState(view);
+        if (!state) throw fail('corrupt');
+        return state.epoch.number === row.epoch ? 'current' : 'historical';
       };
       const bindingOf = (view: LedgerView, row: EpochCandidateRow) =>
         Effect.try({
@@ -419,16 +529,9 @@ export class EpochPublisher extends Context.Service<
         const bound = yield* bindingOf(view, row);
         if (outcome === 'Committed') {
           if (!bound || !key) return yield* fail('context-changed');
+          const commitment = yield* Effect.fromResult(commitEpochKey(anchor, row.epoch, key));
+          if (!bytesEqual(commitment.toBytes(), row.commitment)) return yield* fail('corrupt');
           yield* installed.saveAndReload(row.epoch, key);
-          yield* Effect.acquireUseRelease(
-            installed.read(row.epoch),
-            Effect.fnUntraced(function* (copy) {
-              const commitment = yield* Effect.fromResult(commitEpochKey(anchor, row.epoch, copy));
-              if (!bytesEqual(commitment.toBytes(), row.commitment)) return yield* fail('corrupt');
-              return undefined;
-            }),
-            (copy) => Effect.sync(() => disposeEpochKey(copy))
-          );
         } else if (bound || view.length <= row.parentCount) return yield* fail('context-changed');
         if (row.outcome && row.outcome !== outcome) return yield* fail('corrupt');
         // Binding reports the first confirmed local installation. A later epoch must
@@ -449,10 +552,12 @@ export class EpochPublisher extends Context.Service<
             const bound = yield* bindingOf(view, row);
             const entry = yield* submit(submission.pending());
             if (entry.record && !bytesEqual(entry.record, row.record)) return yield* fail('busy');
-            if (row.outcome && !entry.record) return yield* confirm(row, row.outcome, key);
+            if (row.outcome && (!entry.record || entry.outcome === row.outcome))
+              return yield* confirm(row, row.outcome, key);
             // The immutable complete group is durable locally and remotely before the
-            // CAS may be attempted. An advanced verified prefix reconciles only.
-            if (!bound && view.length === row.parentCount) {
+            // first CAS may be attempted. A matching submission journal original
+            // has already passed staging/readback; resume it without staging I/O.
+            if (!entry.record && !bound && view.length === row.parentCount) {
               const proposed = yield* Effect.fromResult(
                 extendLedger(view, [row.record], {
                   head: hashRecordBytes(row.record),
@@ -460,13 +565,12 @@ export class EpochPublisher extends Context.Service<
                 })
               );
               const original = yield* groupOf(row);
-              yield* Effect.fromResult(authenticateEpochStagedGroup(proposed, original, true));
+              yield* localCrypto(authenticateEpochStagedGroupEffect(proposed, original, true));
               yield* staging.stageGroup(yield* Effect.fromResult(ownEpochStagedGroup(original)));
               const stored = yield* staging.readGroup(original);
               if (!stored) return yield* fail('stage-readback');
               const owned = yield* Effect.fromResult(ownEpochStagedGroup(stored));
               if (!sameEpochStagedGroup(original, owned)) return yield* fail('stage-readback');
-              yield* Effect.fromResult(authenticateEpochStagedGroup(proposed, owned, true));
             }
             const submitted = entry.record
               ? yield* submit(submission.resume())
@@ -475,44 +579,148 @@ export class EpochPublisher extends Context.Service<
               return yield* fail('corrupt');
             return yield* confirm(row, submitted.outcome, key);
           });
-        return row.outcome === 'Conflict' ? work() : withKey(row, work);
+        return Effect.gen(function* () {
+          const view = yield* current();
+          const bound = yield* bindingOf(view, row);
+          if (row.outcome === 'Conflict' || (!bound && view.length > row.parentCount))
+            return yield* work();
+          // An independently installed committed key outlives the unpublished candidate.
+          if (bound) {
+            const installedResult = yield* Effect.result(installed.check(row.epoch));
+            if (Result.isSuccess(installedResult))
+              return yield* Effect.acquireUseRelease(installed.read(row.epoch), work, (key) =>
+                Effect.sync(() => disposeEpochKey(key))
+              );
+            if (installedResult.failure.reason !== 'missing-key')
+              return yield* installedResult.failure;
+          }
+          return yield* withKey(row, work);
+        });
       };
+
+      // A missing candidate never authorizes a replacement signature. Reconcile the
+      // submission's exact bytes, then require genuine feed and installed-key proof.
+      const recoverMissing = Effect.fnUntraced(function* () {
+        const entry = yield* submit(submission.pending());
+        if (!entry.record) return null;
+        const parsed = yield* Effect.fromResult(decodeRecord(entry.record));
+        if (parsed.body.type !== 'ordinary' || !publication(parsed.body.operation)) return null;
+        if (!parsed.body.signer.equals(deviceId)) return yield* fail('corrupt');
+        const known = yield* current();
+        const locator = getCommittedEpochStagingKey(known, parsed.body.operation.epoch);
+        const published =
+          Result.isSuccess(locator) &&
+          locator.success.recordHash === keyId(hashRecordBytes(entry.record).toBytes());
+        const occupied = Result.isSuccess(locator) && !published;
+        const parentKnown = yield* Effect.fromResult(
+          hasVerifiedRecordHash(known, parsed.body.previousHash)
+        );
+        if (
+          !published &&
+          !occupied &&
+          (!parentKnown || known.head.equals(parsed.body.previousHash))
+        )
+          return yield* fail('candidate-missing');
+        const done = yield* submit(submission.resume());
+        if (!done) return yield* fail('candidate-missing');
+        const after = yield* submit(submission.pending());
+        const view = yield* current();
+        if (!after.checkpoint || !Result.getOrThrow(hasVerifiedTip(view, after.checkpoint)))
+          return yield* fail('context-changed');
+        const epoch = parsed.body.operation.epoch;
+        if (done.outcome === 'Committed') {
+          const located = yield* Effect.fromResult(getCommittedEpochStagingKey(view, epoch));
+          if (located.recordHash !== keyId(hashRecordBytes(done.record).toBytes()))
+            return yield* fail('corrupt');
+          yield* installed
+            .check(epoch)
+            .pipe(
+              Effect.mapError((error) =>
+                error.reason === 'missing-key' ? fail('candidate-missing') : error
+              )
+            );
+        }
+        return {
+          ...done,
+          epoch,
+          binding:
+            done.outcome === 'Conflict'
+              ? null
+              : internalViewState(view)?.epoch.number === epoch
+                ? ('current' as const)
+                : ('historical' as const),
+        };
+      });
+
+      const discardUnsubmittedDraft = Effect.fnUntraced(function* (row: EpochCandidateRow) {
+        if (row.outcome !== null) return false;
+        const entry = yield* submit(submission.pending());
+        if (entry.record !== null) return false;
+        const view = yield* current();
+        const boundResult = yield* Effect.result(bindingOf(view, row));
+        if (Result.isSuccess(boundResult) && boundResult.success !== null) return false;
+        yield* replace(row, {
+          ...row,
+          blob: new Uint8Array(),
+          outcome: 'Conflict',
+          binding: null,
+          consumed: true,
+        });
+        return true;
+      });
 
       const resume = Effect.fnUntraced(function* () {
         yield* current();
         const row = yield* loadActive();
-        if (row) return yield* settle(row);
-        const entry = yield* submit(submission.pending());
-        if (entry.record) {
-          const decoded = yield* Effect.fromResult(decodeRecord(entry.record));
-          if (decoded.body.type === 'ordinary' && publication(decoded.body.operation))
-            return yield* fail('candidate-missing');
+        if (row) {
+          const settled = yield* Effect.result(settle(row));
+          if (Result.isSuccess(settled)) return settled.success;
+          const err = settled.failure;
+          const recoverableDraftFailure =
+            err instanceof EpochPublishError &&
+            (err.reason === 'context-changed' || err.reason === 'native-failed');
+          if (recoverableDraftFailure && (yield* discardUnsubmittedDraft(row))) return null;
+          return yield* err;
         }
-        return null;
+        return yield* recoverMissing();
       });
 
       const generate = Effect.fnUntraced(function* (
         view: LedgerView,
-        target: Bytes.MembershipId | undefined,
+        target: Target | undefined,
         previous: Bytes.EpochKey,
-        key: Bytes.EpochKey
+        key: Bytes.EpochKey,
+        baseEpoch?: number
       ) {
-        const state = view.inspectState(),
-          epoch = yield* Effect.fromResult(Bytes.epochNumber(state.epoch.number + 1));
-        const old = yield* Effect.fromResult(commitEpochKey(anchor, state.epoch.number, previous));
-        if (!old.equals(state.epoch.keyCommitment)) return yield* fail('corrupt');
+        const state = internalViewState(view);
+        if (!state) return yield* fail('corrupt');
+        const epoch = yield* Effect.fromResult(Bytes.epochNumber(state.epoch.number + 1));
+        const old = yield* Effect.fromResult(
+          commitEpochKey(anchor, baseEpoch ?? state.epoch.number, previous)
+        );
+        const prior = yield* Effect.fromResult(
+          epochHistoryPacket(view, baseEpoch ?? state.epoch.number)
+        );
+        if (!old.equals(prior.commitment)) return yield* fail('corrupt');
         const commitment = yield* Effect.fromResult(commitEpochKey(anchor, epoch, key)),
           packet = yield* Effect.fromResult(
-            sealHistoryPacket({ genesis: anchor, epoch, currentKey: key, previousKey: previous })
+            sealHistoryPacket({
+              genesis: anchor,
+              epoch,
+              baseEpoch,
+              currentKey: key,
+              previousKey: previous,
+            })
           );
         yield* Effect.acquireUseRelease(
-          Effect.fromResult(openHistoryPacket({ genesis: anchor, epoch, currentKey: key, packet })),
+          Effect.fromResult(
+            openHistoryPacket({ genesis: anchor, epoch, baseEpoch, currentKey: key, packet })
+          ),
           Effect.fnUntraced(function* (restored) {
             const restoredCommitment = yield* Effect.fromResult(
-              commitEpochKey(anchor, state.epoch.number, restored)
+              commitEpochKey(anchor, baseEpoch ?? state.epoch.number, restored)
             );
-            if (!restoredCommitment.equals(state.epoch.keyCommitment))
-              return yield* fail('corrupt');
+            if (!restoredCommitment.equals(prior.commitment)) return yield* fail('corrupt');
             return undefined;
           }),
           (restored) => Effect.sync(() => disposeEpochKey(restored))
@@ -520,50 +728,65 @@ export class EpochPublisher extends Context.Service<
         const body = yield* Effect.fromResult(
           encodeCbor([
             view.head.toBytes(),
-            publicKey.toBytes(),
-            target
-              ? [8, target.toBytes(), epoch, commitment.toBytes(), packet]
-              : [7, epoch, commitment.toBytes(), packet],
+            deviceId.toBytes(),
+            baseEpoch !== undefined
+              ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
+              : target
+                ? [
+                    target.kind === 'member' ? 8 : target.kind === 'device' ? 12 : 16,
+                    target.id.toBytes(),
+                    epoch,
+                    commitment.toBytes(),
+                    packet,
+                  ]
+                : [7, epoch, commitment.toBytes(), packet],
           ])
         );
         const proposal = yield* Effect.fromResult(prepareLedgerRecord(view, body));
-        const record = yield* signLedgerRecord(proposal, signer);
+        const record = yield* signLedgerRecord(proposal, ledgerSigner);
         const proposed = yield* Effect.fromResult(
           extendLedger(view, [record], { head: hashRecordBytes(record), length: view.length + 1 })
         );
-        const envelopes: { recipient: string; frame: Uint8Array }[] = [];
-        for (const [recipient] of [...proposed.inspectState().devices].sort(([a], [b]) =>
-          a.localeCompare(b)
-        )) {
-          envelopes.push({
-            recipient,
-            frame: yield* prepareEpochEnvelope({
-              context: {
-                genesis: anchor,
-                epoch,
-                sender: publicKey,
-                recipient: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(recipient))),
-              },
-              key,
-              signer,
-              ledger: current,
-              candidate: { before: view, record },
-            }),
-          });
-        }
-        const originals = yield* Effect.fromResult(
-          ownEpochStagedGroup({
-            genesis: org,
-            epoch,
-            commitment: keyId(commitment.toBytes()),
-            recordHash: keyId(hashRecordBytes(record).toBytes()),
-            record,
-            envelopes,
-          })
-        );
-        yield* Effect.fromResult(authenticateEpochStagedGroup(proposed, originals, true));
+        const proposedState = internalViewState(proposed);
+        if (!proposedState) return yield* fail('corrupt');
+        const candidate = verifiedEpochCandidate(view, record, proposed);
+        const sealGroup = Effect.gen(function* () {
+          const envelopes: { recipient: string; frame: Uint8Array }[] = [];
+          for (const recipient of [...HashMap.keys(proposedState.activeDeviceIds)].sort((a, b) =>
+            a.localeCompare(b)
+          )) {
+            envelopes.push({
+              recipient,
+              frame: yield* prepareEpochEnvelope({
+                context: {
+                  genesis: anchor,
+                  epoch,
+                  sender: deviceId,
+                  recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(recipient))),
+                },
+                key,
+                signer: ledgerSigner,
+                ledger: () => Effect.succeed(view),
+                candidate,
+              }),
+            });
+          }
+          const originals = yield* Effect.fromResult(
+            ownEpochStagedGroup({
+              genesis: org,
+              epoch,
+              commitment: keyId(commitment.toBytes()),
+              recordHash: keyId(hashRecordBytes(record).toBytes()),
+              record,
+              envelopes,
+            })
+          );
+          yield* authenticateEpochStagedGroupEffect(proposed, originals, true);
+          return originals;
+        });
+        const originals = yield* localCrypto(sealGroup);
         const envelopeBytes = yield* Effect.fromResult(
-          encodeSnapshotCbor(
+          encodeCandidateEnvelopesCbor(
             originals.envelopes.map((item) => [fromHex(item.recipient), item.frame])
           )
         );
@@ -581,54 +804,128 @@ export class EpochPublisher extends Context.Service<
           binding: null,
           consumed: false,
         };
-        const blob = yield* Effect.acquireUseRelease(
-          Effect.sync(() => payload(row, key)),
-          (raw) =>
-            Effect.uninterruptible(protector.protect(raw)).pipe(
-              Effect.mapError(() => fail('native-failed')),
-              Effect.flatMap((output) =>
-                output instanceof Uint8Array && output.length > 0 && output.length <= MAX_BLOB
-                  ? Effect.succeed(new Uint8Array(output))
-                  : Effect.fail(fail('corrupt'))
+        const settled = yield* Deferred.make<Exit.Exit<Uint8Array, unknown>>();
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const raw = payload(row, key);
+            protecting.add(settled);
+            yield* Effect.forkDetach(
+              Effect.uninterruptible(
+                Effect.exit(protector.protect(raw)).pipe(
+                  Effect.flatMap((exit) =>
+                    Effect.sync(() => raw.fill(0)).pipe(
+                      Effect.andThen(Deferred.succeed(settled, exit))
+                    )
+                  ),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      raw.fill(0);
+                      protecting.delete(settled);
+                    })
+                  )
+                )
               )
-            ),
-          (raw) => Effect.sync(() => raw.fill(0))
+            );
+          })
         );
-        return { ...row, blob };
+        const waited = yield* Deferred.await(settled).pipe(
+          Effect.flatten,
+          Effect.mapError(() => fail('native-failed')),
+          Effect.timeoutOption(CANDIDATE_PROTECTION_WAIT_MS)
+        );
+        if (Option.isNone(waited)) return yield* fail('native-failed');
+        const output = waited.value;
+        if (!(output instanceof Uint8Array) || output.length < 1 || output.length > MAX_BLOB)
+          return yield* fail('corrupt');
+        return { ...row, blob: new Uint8Array(output) };
       });
 
-      const publish = Effect.fnUntraced(function* (removing?: Bytes.MembershipId) {
-        const target = removing
-          ? yield* Effect.fromResult(Bytes.membershipId(removing.toBytes()))
-          : undefined;
+      const settleCheckpoint = Effect.fnUntraced(function* (
+        submitted: Effect.Effect<SubmissionResult | null, SubmissionFailure>
+      ) {
+        const done = yield* submit(submitted);
+        if (!done) return yield* fail('context-changed');
+        const entry = yield* submit(submission.pending());
         const view = yield* current();
+        if (!entry.checkpoint || !Result.getOrThrow(hasVerifiedTip(view, entry.checkpoint)))
+          return yield* fail('context-changed');
+        yield* submit(submission.acknowledge(done));
+      });
+
+      const publish = Effect.fnUntraced(function* (removing?: Target, baseEpoch?: number) {
+        const target: Target | undefined =
+          removing?.kind === 'member'
+            ? {
+                kind: 'member',
+                id: yield* Effect.fromResult(Bytes.membershipId(removing.id.toBytes())),
+              }
+            : removing?.kind === 'device' || removing?.kind === 'cloud'
+              ? {
+                  kind: removing.kind,
+                  id: yield* Effect.fromResult(Bytes.deviceId(removing.id.toBytes())),
+                }
+              : undefined;
+        let view = yield* current();
         const existing = yield* loadActive();
         if (existing) {
           const decoded = yield* Effect.fromResult(decodeRecord(existing.record));
-          if (
-            decoded.body.type !== 'ordinary' ||
-            (target
-              ? decoded.body.operation.type !== 'removeMemberAndPublishEpoch' ||
-                !decoded.body.operation.membershipId.equals(target)
-              : decoded.body.operation.type !== 'publishEpoch')
-          )
-            return yield* fail('busy');
-          return yield* settle(existing);
+          const matches =
+            decoded.body.type === 'ordinary' &&
+            matchesOperation(decoded.body.operation, target, baseEpoch);
+          if (!matches) {
+            if (!(yield* discardUnsubmittedDraft(existing))) return yield* fail('busy');
+          } else {
+            const staleDraft = existing.outcome === null && view.length > existing.parentCount;
+            if (!(staleDraft && (yield* discardUnsubmittedDraft(existing)))) {
+              const settled = yield* Effect.result(settle(existing));
+              if (Result.isSuccess(settled)) return settled.success;
+              const err = settled.failure;
+              const recoverableDraftFailure =
+                err instanceof EpochPublishError &&
+                (err.reason === 'context-changed' || err.reason === 'native-failed');
+              if (!(recoverableDraftFailure && (yield* discardUnsubmittedDraft(existing))))
+                return yield* err;
+            }
+          }
         }
         const pending = yield* submit(submission.pending());
-        if (pending.record) {
+        if (pending.record && isWriterPrefixRecord(pending.record))
+          yield* settleCheckpoint(submission.resume());
+        else if (pending.record) {
           const decoded = yield* Effect.fromResult(decodeRecord(pending.record));
-          return yield* fail(
-            decoded.body.type === 'ordinary' && publication(decoded.body.operation)
-              ? 'candidate-missing'
-              : 'busy'
-          );
+          if (decoded.body.type !== 'ordinary' || !publication(decoded.body.operation))
+            return yield* fail('busy');
+          const operation = decoded.body.operation;
+          if (!matchesOperation(operation, target, baseEpoch)) return yield* fail('busy');
+          const recovered = yield* recoverMissing();
+          return recovered ?? (yield* fail('candidate-missing'));
         }
+        view = yield* appendDueCheckpoint(
+          current,
+          ledgerSigner,
+          (record) => settleCheckpoint(submission.submit(record)),
+          () => fail('context-changed')
+        );
         yield* manager(view, target);
-        if (!target && !view.inspectState().epoch.rotationRequired)
+        const viewState = internalViewState(view);
+        if (!viewState) return yield* fail('unauthorized');
+        if (baseEpoch !== undefined) {
+          const device = activeDevice(viewState, publisher);
+          if (
+            !device?.membershipId.equals(viewState.owner) ||
+            !HashSet.has(viewState.capabilities, 2) ||
+            !Number.isSafeInteger(baseEpoch) ||
+            baseEpoch < 0 ||
+            baseEpoch >= viewState.epoch.number
+          )
+            return yield* fail('unauthorized');
+          const prior = yield* Effect.fromResult(epochHistoryPacket(view, baseEpoch));
+          if (prior.abandoned) return yield* fail('unauthorized');
+        }
+        if (baseEpoch === undefined && !target && !viewState.epoch.rotationRequired)
           return yield* fail('rotation-not-required');
         const row = yield* Effect.acquireUseRelease(
-          installed.read(view.inspectState().epoch.number),
+          installed.read(baseEpoch ?? viewState.epoch.number),
           (previous) =>
             Effect.acquireUseRelease(
               Effect.try({
@@ -642,7 +939,7 @@ export class EpochPublisher extends Context.Service<
                 },
                 catch: () => fail('storage'),
               }),
-              (key) => generate(view, target, previous, key),
+              (key) => generate(view, target, previous, key, baseEpoch),
               (key) => Effect.sync(() => disposeEpochKey(key))
             ),
           (previous) => Effect.sync(() => disposeEpochKey(previous))
@@ -662,6 +959,21 @@ export class EpochPublisher extends Context.Service<
         const original = (yield* Effect.fromResult(decodeRecord(expected.record))).recordBytes;
         const id = keyId(hashRecordBytes(original).toBytes()),
           row = yield* load(id);
+        if (!row) {
+          const pendingEntry = yield* submit(submission.pending());
+          if (!pendingEntry.record || !bytesEqual(pendingEntry.record, original))
+            return yield* fail('busy');
+          const recovered = yield* recoverMissing();
+          if (
+            !recovered ||
+            recovered.outcome !== expected.outcome ||
+            recovered.epoch !== expected.epoch ||
+            !bytesEqual(recovered.record, original)
+          )
+            return yield* fail('candidate-missing');
+          yield* submit(submission.acknowledge(recovered));
+          return undefined;
+        }
         if (
           !row ||
           !row.outcome ||
@@ -671,12 +983,36 @@ export class EpochPublisher extends Context.Service<
         )
           return yield* fail('corrupt');
         if (row.consumed) return undefined;
-        const settled = yield* settle(row);
-        if (settled.outcome !== expected.outcome || settled.binding !== expected.binding)
-          return yield* fail('corrupt');
         const entry = yield* submit(submission.pending());
-        if (entry.record) {
-          if (!bytesEqual(entry.record, original) || entry.outcome !== expected.outcome)
+        if (entry.record && !bytesEqual(entry.record, original)) return yield* fail('busy');
+        // Fast path when `row` is already settled (`row.outcome !== null` and the submission
+        // journal either has no pending record or already recorded the matching outcome):
+        // verify ledger binding and installed key directly without re-opening the candidate
+        // protector or re-writing the installed key store. Fall back to `settle(row)` only
+        // when the submission is still unconfirmed or the installed key needs repair.
+        let verifiedAlreadySettled = false;
+        if (!entry.record || entry.outcome === row.outcome) {
+          const view = yield* current();
+          const bound = yield* bindingOf(view, row);
+          if (row.outcome === 'Committed') {
+            if (!bound) return yield* fail('context-changed');
+            const installedCheck = yield* Effect.result(installed.check(row.epoch));
+            if (Result.isSuccess(installedCheck)) verifiedAlreadySettled = true;
+            else if (installedCheck.failure.reason !== 'missing-key')
+              return yield* installedCheck.failure;
+          } else {
+            if (bound || view.length <= row.parentCount) return yield* fail('context-changed');
+            verifiedAlreadySettled = true;
+          }
+        }
+        if (!verifiedAlreadySettled) {
+          const settled = yield* settle(row);
+          if (settled.outcome !== expected.outcome || settled.binding !== expected.binding)
+            return yield* fail('corrupt');
+        }
+        const afterEntry = verifiedAlreadySettled ? entry : yield* submit(submission.pending());
+        if (afterEntry.record) {
+          if (!bytesEqual(afterEntry.record, original) || afterEntry.outcome !== expected.outcome)
             return yield* fail('busy');
           yield* submit(submission.acknowledge({ outcome: expected.outcome, record: original }));
         }
@@ -703,7 +1039,22 @@ export class EpochPublisher extends Context.Service<
         }),
         publishRemoving: Effect.fn('@lody/e2ee-core/EpochPublisher.publishRemoving')(
           function* (membership) {
-            return yield* lease(publish(membership));
+            return yield* lease(publish({ kind: 'member', id: membership }));
+          }
+        ),
+        publishRevokingDevice: Effect.fn('@lody/e2ee-core/EpochPublisher.publishRevokingDevice')(
+          function* (device) {
+            return yield* lease(publish({ kind: 'device', id: device }));
+          }
+        ),
+        publishRevokingCloudMachine: Effect.fn(
+          '@lody/e2ee-core/EpochPublisher.publishRevokingCloudMachine'
+        )(function* (cloudDeviceId) {
+          return yield* lease(publish({ kind: 'cloud', id: cloudDeviceId }));
+        }),
+        publishAbandoning: Effect.fn('@lody/e2ee-core/EpochPublisher.publishAbandoning')(
+          function* (baseEpoch) {
+            return yield* lease(publish(undefined, baseEpoch));
           }
         ),
         resume: Effect.fn('@lody/e2ee-core/EpochPublisher.resume')(function* () {

@@ -1,24 +1,30 @@
+import { writePluginAnnotation } from '@lody/shared/plugins/annotations';
 import {
   deleteMachineFlockRowFromFlock,
   getMachineFlockDocId,
   getMachineFlockLocalProjects,
   getMachineRoomId,
   getServerNow,
+  isDefaultGitHubRemoteRepo,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
+  type LocalProjectGitSummary,
   type LocalProjectId,
   type LocalProjectMeta,
   type MachineDeleteLocalProjectCommand,
   type MachineId,
+  type RemoteRepoRef,
   type SessionMeta,
   type WorkspaceId,
+  type WorkspaceProject,
   writeMachineFlockRowToFlock,
 } from '@lody/shared';
 import type { MachineLegacyMetaFields } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
 
+import { getDefaultGitHostService } from './git-hosts';
 import { readTimeoutEnv, withTimeout } from './loro/timeout-utils';
 
 export type MachineFlockSyncScheduler = {
@@ -115,13 +121,88 @@ export async function upsertMachineLocalProject(
   machineId: MachineId,
   project: LocalProjectMeta,
   nowMs = getServerNow(),
-  options: { sync?: MachineFlockSyncScheduler; reason?: string } = {}
+  options: {
+    sync?: MachineFlockSyncScheduler;
+    reason?: string;
+    refreshGitHubRemote?: boolean;
+    observedGitSummary?: LocalProjectGitSummary;
+    standaloneVisible?: boolean;
+  } = {}
 ): Promise<void> {
   const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
-  const canonicalProject = {
+  const rootPath = canonicalLocalProjectRootPath(project.rootPath);
+  let observedSummary: LocalProjectGitSummary | null | undefined = options.observedGitSummary;
+  if (observedSummary === undefined && options.refreshGitHubRemote) {
+    if (existsSync(rootPath)) {
+      try {
+        observedSummary = await localProjectsLegacy.getLocalProjectGitSummaryAtRootPath(rootPath, {
+          gitHostInstances: getDefaultGitHostService().listDescriptors(),
+        });
+      } catch {
+        observedSummary = null;
+      }
+    } else {
+      observedSummary = null;
+    }
+  }
+  const current = getMachineFlockLocalProjects(
+    readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
+  )[project.id];
+  const githubRepoFullName =
+    observedSummary !== undefined
+      ? observedSummary?.git
+        ? (observedSummary.githubRepoFullName ?? undefined)
+        : undefined
+      : current
+        ? current.githubRepoFullName
+        : project.githubRepoFullName;
+  const remoteRepo =
+    observedSummary !== undefined
+      ? observedSummary?.git
+        ? (observedSummary.remoteRepo ?? undefined)
+        : undefined
+      : current
+        ? current.remoteRepo
+        : project.remoteRepo;
+  const git =
+    observedSummary !== undefined
+      ? observedSummary === null
+        ? undefined
+        : observedSummary.git
+      : (current?.git ?? project.git);
+  const defaultBranch =
+    observedSummary !== undefined
+      ? observedSummary?.git
+        ? observedSummary.defaultBranch
+        : undefined
+      : current && 'defaultBranch' in current
+        ? current.defaultBranch
+        : project.defaultBranch;
+  const currentBranch =
+    observedSummary !== undefined
+      ? observedSummary?.git
+        ? observedSummary.currentBranch
+        : undefined
+      : current && 'currentBranch' in current
+        ? current.currentBranch
+        : project.currentBranch;
+  const canonicalProject: LocalProjectMeta = {
     ...project,
-    rootPath: canonicalLocalProjectRootPath(project.rootPath),
+    annotations: current?.annotations ?? project.annotations,
+    rootPath,
+    standaloneVisible:
+      options.standaloneVisible ?? current?.standaloneVisible ?? project.standaloneVisible,
+    githubRepoFullName,
+    remoteRepo,
+    git,
+    defaultBranch,
+    currentBranch,
   };
+  if (canonicalProject.githubRepoFullName === undefined) delete canonicalProject.githubRepoFullName;
+  if (canonicalProject.remoteRepo === undefined) delete canonicalProject.remoteRepo;
+  if (canonicalProject.git === undefined) delete canonicalProject.git;
+  if (canonicalProject.defaultBranch === undefined) delete canonicalProject.defaultBranch;
+  if (canonicalProject.currentBranch === undefined) delete canonicalProject.currentBranch;
   const changed = writeMachineFlockRowToFlock(
     handle.flock,
     {
@@ -143,18 +224,29 @@ export async function upsertMachineLocalProject(
   }
 }
 
-/** Repairs older project rows whose path was stored through a symlink. */
+/** Startup-only reconciliation of canonical paths and daemon-observed GitHub remotes. */
 export async function reconcileMachineLocalProjectRootPaths(
   repo: LoroRepo,
   workspaceId: WorkspaceId,
   machineId: MachineId,
-  sync: MachineFlockSyncScheduler
+  sync: MachineFlockSyncScheduler,
+  signal?: AbortSignal,
+  options: { verifyProjectIdentity?: boolean } = {}
 ): Promise<void> {
   await withMachineCatalogWriteLock(getMachineRoomId(machineId), async () => {
     const projects = await readMachineLocalProjects(repo, workspaceId, machineId);
     for (const project of Object.values(projects)) {
+      if (signal?.aborted) return;
       const canonicalRootPath = canonicalLocalProjectRootPath(project.rootPath);
-      if (canonicalRootPath === project.rootPath) continue;
+      if (options.verifyProjectIdentity) {
+        try {
+          if (localProjectsLegacy.createLocalProjectId(canonicalRootPath) !== project.id) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
       await upsertMachineLocalProject(
         repo,
         workspaceId,
@@ -164,9 +256,102 @@ export async function reconcileMachineLocalProjectRootPaths(
           rootPath: canonicalRootPath,
         },
         undefined,
-        { sync, reason: 'local-project-path-reconcile' }
+        { sync, reason: 'local-project-path-reconcile', refreshGitHubRemote: true }
       );
     }
+  });
+}
+
+export async function reconcileMissingLocalProjectGitSummaries(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  sync: MachineFlockSyncScheduler,
+  options: { verifyProjectIdentity?: boolean; signal?: AbortSignal } = {}
+): Promise<void> {
+  await withMachineCatalogWriteLock(getMachineRoomId(machineId), async () => {
+    const projects = await readMachineLocalProjects(repo, workspaceId, machineId);
+    for (const project of Object.values(projects)) {
+      if (options.signal?.aborted) return;
+      if (typeof project.git === 'boolean') continue;
+      const canonicalRootPath = canonicalLocalProjectRootPath(project.rootPath);
+      if (!existsSync(canonicalRootPath)) continue;
+      if (options.verifyProjectIdentity) {
+        try {
+          if (localProjectsLegacy.createLocalProjectId(canonicalRootPath) !== project.id) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+      await upsertMachineLocalProject(
+        repo,
+        workspaceId,
+        machineId,
+        {
+          ...project,
+          rootPath: canonicalRootPath,
+        },
+        undefined,
+        { sync, reason: 'local-project-git-summary', refreshGitHubRemote: true }
+      );
+    }
+  });
+}
+
+export async function updateMachineLocalProjectGitSummaryFields(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  localProjectId: LocalProjectId,
+  patch: {
+    git: boolean;
+    defaultBranch?: string | null;
+    currentBranch?: string | null;
+    githubRepoFullName?: string | null;
+    remoteRepo?: RemoteRepoRef | null;
+  },
+  sync: MachineFlockSyncScheduler
+): Promise<void> {
+  await withMachineCatalogWriteLock(getMachineRoomId(machineId), async () => {
+    const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+    const current = getMachineFlockLocalProjects(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
+    )[localProjectId];
+    if (!current) return;
+    const next: LocalProjectMeta = {
+      ...current,
+      git: patch.git,
+    };
+    if (!patch.git) {
+      delete next.defaultBranch;
+      delete next.currentBranch;
+      delete next.githubRepoFullName;
+      delete next.remoteRepo;
+    } else {
+      if (patch.defaultBranch !== undefined) next.defaultBranch = patch.defaultBranch;
+      if (patch.currentBranch !== undefined) next.currentBranch = patch.currentBranch;
+      if (patch.githubRepoFullName !== undefined) {
+        if (patch.githubRepoFullName) next.githubRepoFullName = patch.githubRepoFullName;
+        else delete next.githubRepoFullName;
+      }
+      if (patch.remoteRepo !== undefined) {
+        if (patch.remoteRepo) next.remoteRepo = patch.remoteRepo;
+        else delete next.remoteRepo;
+      }
+    }
+    const changed = writeMachineFlockRowToFlock(
+      handle.flock,
+      {
+        key: machineFlockKeys.localProject(localProjectId),
+        value: next,
+      },
+      getServerNow()
+    );
+    if (!changed) return;
+    await repo.flush();
+    sync.markMachineFlockDocDirty(machineId, { reason: 'local-project-git-summary-refresh' });
   });
 }
 
@@ -251,6 +436,13 @@ export type ResolveLocalProjectRootPathRetryOptions = {
    * flag is load-bearing — it is what keeps the room's rejoin loop alive.
    */
   requestSync?: () => Promise<unknown>;
+  /**
+   * Encrypted workspaces: any member can write a synced registry row, but this machine
+   * derived each ID from the canonical root it registered. A row whose `rootPath` no
+   * longer hashes to its ID is treated as missing, so a rewritten path cannot redirect
+   * an authorized project to another directory.
+   */
+  verifyProjectIdentity?: boolean;
   /** Total reads including the first. Default: LODY_LOCAL_PROJECT_RESOLVE_MAX_ATTEMPTS or 4. */
   maxAttempts?: number;
   /** Wait between attempts. Default: LODY_LOCAL_PROJECT_RESOLVE_RETRY_DELAY_MS or 400. */
@@ -337,7 +529,16 @@ export async function resolveWorkspaceLocalProjectRootPathWithRetry(
       localProjectId
     );
     if (rootPath !== null) {
-      return rootPath;
+      if (!options.verifyProjectIdentity) return rootPath;
+      // Same native canonicalization as registration (`prepareProject`) and root
+      // reconciliation, so on-disk case and symlinks hash identically on every host.
+      try {
+        return localProjectsLegacy.createLocalProjectId(rootPath) === localProjectId
+          ? rootPath
+          : null;
+      } catch {
+        return null;
+      }
     }
     if (attempt >= maxAttempts) {
       return null;
@@ -357,4 +558,69 @@ export async function resolveWorkspaceLocalProjectRootPathWithRetry(
     }
     await sleep(retryDelayMs);
   }
+}
+
+/** Catalog members and existing group runs can both retain a local registration. */
+export function isLocalProjectReferenced(
+  project: LocalProjectMeta,
+  machineId: MachineId,
+  projects: readonly WorkspaceProject[],
+  sessions: readonly SessionMeta[]
+): boolean {
+  const projectGitHubRepo =
+    project.githubRepoFullName ??
+    (project.remoteRepo && isDefaultGitHubRemoteRepo(project.remoteRepo)
+      ? project.remoteRepo.repoPath
+      : undefined);
+  const matches = (source: WorkspaceProject['members'][number]['source']) =>
+    source.kind === 'local'
+      ? source.machineId === machineId && source.localProjectId === project.id
+      : source.preferLocal === true &&
+        !!projectGitHubRepo &&
+        source.repoFullName.toLowerCase() === projectGitHubRepo.toLowerCase();
+  return (
+    projects.some((group) => group.members.some((member) => matches(member.source))) ||
+    sessions.some(
+      (session) =>
+        session.machineId === machineId &&
+        session.projectRun &&
+        Object.values(session.projectRun.members).some((member) =>
+          member.repositoryCheckout
+            ? member.repositoryCheckout.kind === 'local' &&
+              member.repositoryCheckout.machineId === machineId &&
+              member.repositoryCheckout.localProjectId === project.id
+            : matches(member.src)
+        )
+    )
+  );
+}
+
+export async function updateMachineLocalProjectAnnotation(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  localProjectId: LocalProjectId,
+  pluginId: string,
+  input: Parameters<typeof writePluginAnnotation>[2],
+  check: () => void,
+  sync: MachineFlockSyncScheduler
+): Promise<void> {
+  await withMachineCatalogWriteLock(getMachineRoomId(machineId), async () => {
+    const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+    const current = getMachineFlockLocalProjects(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
+    )[localProjectId];
+    if (!current) throw Error('Project unavailable');
+    check();
+    const changed = writeMachineFlockRowToFlock(handle.flock, {
+      key: machineFlockKeys.localProject(localProjectId),
+      value: {
+        ...current,
+        annotations: writePluginAnnotation(current.annotations, pluginId, input),
+      },
+    });
+    if (!changed) return;
+    await repo.flush();
+    sync.markMachineFlockDocDirty(machineId, { reason: 'local-project-annotation' });
+  });
 }

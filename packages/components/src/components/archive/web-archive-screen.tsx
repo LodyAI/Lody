@@ -1,23 +1,25 @@
 import type { ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { Archive, ChevronDown, PanelLeft, Trash2, Undo2, X } from 'lucide-react';
+import { Archive, ChevronDown, Trash2, Undo2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { withClassName } from '@/lib/stylex';
-import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import {
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
+import { cn } from '@lody/views/lib/cn';
+import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';
 
@@ -118,13 +120,17 @@ export function WebArchiveScreen({
   children,
 }: WebArchiveScreenProps) {
   const { t } = useTranslation();
-  const isLeftSidebarHidden = !useAtomValue(navigationSidebarVisibleAtom);
+  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
-  const windowDragClass = useWindowDragRegionClass();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass();
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
   // Mirrors the same derivation in session-detail.tsx.
   const hasMacOSTitlebarInset =
@@ -134,39 +140,26 @@ export function WebArchiveScreen({
     archiveScope === 'my'
       ? t('sessions.sidebar.my', 'My Tasks')
       : t('sessions.sidebar.team', 'All Tasks');
-  const chromeClassName = [
-    windowDragClass,
-    windowsCaptionPadClass,
-    windowsCaptionRowPadClass,
-    macTrafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
   return (
     <Tooltip.Provider>
       <div {...stylex.props(styles.screen)}>
         <header
-          {...withClassName(
-            stylex.props(
-              styles.header,
-              isLeftSidebarHidden && hasMacOSTitlebarInset && styles.headerBesideTrafficLights
-            ),
-            chromeClassName
+          {...stylex.props(
+            styles.header,
+            isLeftSidebarHidden && hasMacOSTitlebarInset && styles.headerBesideTrafficLights,
+            windowDragStyle,
+            windowsCaptionPadStyle,
+            windowsCaptionRowPadStyle,
+            macTrafficLightRowPadStyle
           )}
         >
           {isLeftSidebarHidden ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              icon
-              onClick={() => showNavigationSidebar()}
-              aria-label={t('sessions.leftSidebar.show', 'Show navigation sidebar')}
-              className={stylex.props(styles.sidebarToggle).className}
-            >
-              <PanelLeft {...stylex.props(styles.glyph)} />
-            </Button>
+            <SidebarHistoryControls
+              onToggleSidebar={() => showNavigationSidebar()}
+              className={cn(stylex.props(styles.sidebarToggle).className, dragExemptClassName)}
+            />
           ) : null}
           {isMultiSelectMode ? (
             <>
@@ -175,6 +168,7 @@ export function WebArchiveScreen({
                 size="small"
                 icon
                 aria-label={t('archive.multiSelect.exit', 'Exit selection')}
+                className={dragExemptClassName}
                 onClick={onExitMultiSelect}
               >
                 <X {...stylex.props(styles.glyph)} />
@@ -190,6 +184,7 @@ export function WebArchiveScreen({
                 size="small"
                 disabled={selectedCount === 0 || isBulkActionBusy || bulkRestoreDisabled}
                 title={bulkRestoreDisabled ? bulkRestoreDisabledReason : undefined}
+                className={dragExemptClassName}
                 onClick={onBulkRestore}
               >
                 <Undo2 {...stylex.props(styles.glyphSmall)} />
@@ -199,6 +194,7 @@ export function WebArchiveScreen({
                 variant="destructive"
                 size="small"
                 disabled={selectedCount === 0 || isBulkActionBusy}
+                className={dragExemptClassName}
                 onClick={onRequestBulkDelete}
               >
                 <Trash2 {...stylex.props(styles.glyphSmall)} />
@@ -215,7 +211,12 @@ export function WebArchiveScreen({
                 <Menu.Root>
                   <Menu.Trigger
                     render={
-                      <Button type="button" variant="ghost" size="small">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="small"
+                        className={dragExemptClassName}
+                      >
                         <span {...stylex.props(styles.scopeLabel)}>{scopeLabel}</span>
                         <ChevronDown {...stylex.props(styles.chevron)} />
                       </Button>

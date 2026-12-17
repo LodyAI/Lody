@@ -1,14 +1,39 @@
 export {
   RecoveryVaultError,
-  verifiedPasskeyPrf,
-  disposePrf,
-  type VerifiedPasskeyPrf,
+  ownCiphertext as ownVaultCiphertext,
+  ciphertextDigest as vaultCiphertextDigest,
+  sameCiphertext as sameVaultCiphertext,
   type VaultCiphertext,
+} from './ciphertext';
+export {
+  MIN_RECOVERY_PASSWORD_LENGTH,
+  MAX_RECOVERY_PASSWORD_BYTES,
+  DEFAULT_PASSWORD_KDF,
+  MIN_PASSWORD_KDF,
+  MAX_PASSWORD_KDF,
+  normalizeRecoveryPassword,
+  encryptPasswordWrap,
+  decryptPasswordWrap,
+  verifiedPasskeyPrf,
+  verifiedPasskeyRegistration,
+  vaultPrfInput,
+  passkeyUserHandle,
+  vaultIdFromPasskeyUserHandle,
+  disposePrf,
+  type PasswordKdfParams,
+  type VerifiedPasskeyPrf,
+  type VerifiedPasskeyRegistration,
 } from './crypto';
 export {
+  MAX_VAULT_PASSWORD_GENERATIONS,
+  passwordWrapEntryId,
+  generateRecoveryVaultId,
   createRecoveryVault,
+  createRecoveryVaultWithPasskey,
+  createRecoveryVaultWithPassword,
   openRecoveryVault,
   openRecoveryVaultWithPasskey,
+  openRecoveryVaultWithPassword,
   parseRecoveryFile,
   wipeRecoveryPackage,
   type RecoveryVault,
@@ -16,16 +41,18 @@ export {
   type RecoveryVaultLocalStore,
   type RecoveryPrivatePackage,
   type RecoveryEntryReference,
+  type RecoveryPasskeyReference,
+  type RecoveryPasswordReference,
 } from './vault';
+export { deriveRecoveryAccessCredential, type RecoveryAccessCredential } from './credential';
 export { generateRecoveryPackage, importRecoveryIdentity, type RecoveryIdentity } from './identity';
 export {
   makeWorkspaceRecovery,
+  abandonWorkspaceRecovery,
+  memoryRecoveryEpochKeys,
+  readWorkspaceRecoveryProgress,
   type WorkspaceRecoveryInput,
+  type RecoveryCredentialRegistration,
   type RecoverySubmitResult,
   type RecoveryEnvelope,
 } from './workspace';
-export {
-  ownCiphertext as ownVaultCiphertext,
-  ciphertextDigest as vaultCiphertextDigest,
-  sameCiphertext as sameVaultCiphertext,
-} from './crypto';

@@ -1,13 +1,34 @@
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import {
+  installSorbetTargetBinaries,
   installEmbeddedKeyringBinding,
+  installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedNodePtyBinding,
-  installEmbeddedSqliteBinding
+  installEmbeddedSqliteBinding,
+  sqlitePrebuildFileName
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
+import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
+import { validateIcns } from './validate-mac-icon.mjs'
 
 // electron-builder Arch enum (electron-builder/out/index Arch).
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
+
+// Extend the normalized root filter. A platform-specific files list creates a
+// second app matcher that can bypass the root exclusions and collect dist/.
+export function selectMainSqlitePrebuild(config, target) {
+  const root = config.files.find((set) => !set.from && !set.to)
+  const prefix = '!node_modules/better-sqlite3/prebuilds/!('
+  // A single builder invocation can reuse this config for several targets.
+  root.filter = [
+    ...root.filter.filter((pattern) => !pattern.startsWith(prefix)),
+    `${prefix}${sqlitePrebuildFileName(target)})`
+  ]
+}
 
 /**
  * Swaps the embedded CLI native bindings to the packaging target's
@@ -28,8 +49,30 @@ export default async function beforePack(context) {
         `universal builds would need one binding per slice.`
     )
   }
+  if (platform === 'darwin') {
+    // Fail packaging loudly if build/icon.icns is malformed (issue #2887):
+    // every PNG chunk must carry the pixel size its OSType slot requires.
+    const icnsPath = fileURLToPath(new URL('../build/icon.icns', import.meta.url))
+    const { problems, report } = validateIcns(icnsPath)
+    console.log(report.join('\n'))
+    if (problems.length > 0) {
+      throw new Error(
+        `build/icon.icns is invalid (${problems.length} problem(s)). ` +
+          `Regenerate with: python3 scripts/pad-mac-icon.py\n  ${problems.join('\n  ')}`
+      )
+    }
+    console.log(`[icon.icns] validated ${path.basename(icnsPath)}`)
+  }
+  installSorbetTargetBinaries({ platform, arch: archName })
+  selectMainSqlitePrebuild(context.packager.config, { platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
   installEmbeddedKeyringBinding({ platform, arch: archName })
+  installEmbeddedEsbuildBinary({ platform, arch: archName })
+  installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })
+  const rustStage = stageRustCliBinaryForTarget({ platform, arch: archName })
+  if (rustStage.staged) {
+    console.log(`[rust-cli] staged ${rustStage.binaryName} (${platform}-${archName})`)
+  }
 }

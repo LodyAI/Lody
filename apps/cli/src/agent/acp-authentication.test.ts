@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { ACP_AUTHORIZATION_URL_MAX_LENGTH, type AgentConfigMeta } from '@lody/shared';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,8 +16,16 @@ import type { NodeProcessApi } from '@lody/shared/node/process';
 import type { Logger } from '@/utils/logger';
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
 import { AcpAuthenticationManager, probeBuiltinAuthentication } from './acp-authentication';
+import * as profileUsage from './profile-process-usage';
+import * as codexProfileStoreModule from './codex-profile-store';
 import { CodexProfileStore, getCodexProfileStore } from './codex-profile-store';
+import * as agentProfileStoreModule from './agent-profile-store';
+import { AgentProfileStore } from './agent-profile-store';
+import { wrapAgentProfile, wrapCodexProfile, type ResolvedManagedProfile } from './managed-profile';
 import type { resolveBuiltinAuthenticationProcessLaunch } from './setting';
+
+const sorbetControl = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock('@sorbetai/control', () => ({ openSorbetControl: sorbetControl.open }));
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -55,6 +64,9 @@ function fakeNodeProcess(spawn: (...args: never[]) => unknown): NodeProcessApi {
   return {
     platform: 'linux',
     spawn: spawn as NodeProcessApi['spawn'],
+    spawnIpcChild: () => {
+      throw new Error('unexpected IPC child');
+    },
     spawnSync: () => {
       throw new Error('authentication never runs a synchronous spawn');
     },
@@ -79,13 +91,16 @@ function createDeferred<T>() {
 describe('AcpAuthenticationManager', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
   it('logs a new managed ChatGPT profile into its isolated home without forcing keyring', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-login-'));
     try {
-      const profile = await new CodexProfileStore(root).resolve(
+      const store = new CodexProfileStore(root);
+      vi.spyOn(codexProfileStoreModule, 'getCodexProfileStore').mockReturnValue(store);
+      const profile = await store.resolve(
         'workspace-fixture',
         {
           id: randomUUID() as AgentConfigMeta['id'],
@@ -99,8 +114,6 @@ describe('AcpAuthenticationManager', () => {
         true
       );
       if (!profile) throw new Error('Missing ChatGPT profile');
-      vi.spyOn(getCodexProfileStore(), 'isReady').mockResolvedValue(false);
-      vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
       const child = createFakeChild();
       let observedEnv: NodeJS.ProcessEnv | undefined;
       const spawnProcess = vi.fn(
@@ -128,9 +141,10 @@ describe('AcpAuthenticationManager', () => {
           requestId: 'managed-chatgpt',
           cliType: 'builtin',
           agentType: 'codex',
-          codexProfile: profile,
+          managedProfile: wrapCodexProfile(profile),
         })
       ).resolves.toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profile)).toBe(true);
       expect(spawnProcess).toHaveBeenCalledWith(
         '/test/codex',
         ['-c', 'forced_login_method="chatgpt"', 'login', '--device-auth'],
@@ -141,6 +155,147 @@ describe('AcpAuthenticationManager', () => {
       );
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('authenticates multiple isolated Grok profiles concurrently with isolated GROK_HOME', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-grok-concurrent-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const configA: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok A',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const configB: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'Grok B',
+        cliType: 'builtin',
+        agentType: 'grok',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profileA = await store.resolve('workspace-fixture', configA, true);
+      const profileB = await store.resolve('workspace-fixture', configB, true);
+      if (!profileA || !profileB) throw new Error('Missing Grok profiles');
+
+      const children: ChildProcess[] = [];
+      const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+      const spawnProcess = vi.fn(
+        (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          const child = createFakeChild();
+          children.push(child);
+          calls.push({ args, env: options.env });
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+        resolveAuthenticationProcessLaunch: (async () => ({
+          command: '/test/grok',
+          args: ['login', '--device-auth'],
+          env: { GROK_DISABLE_AUTOUPDATER: '1' },
+        })) as never,
+      });
+
+      const firstPromise = manager.authenticate({
+        requestId: 'auth-grok-a',
+        agentConfigId: configA.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        managedProfile: wrapAgentProfile(profileA),
+      });
+      const secondPromise = manager.authenticate({
+        requestId: 'auth-grok-b',
+        agentConfigId: configB.id,
+        cliType: 'builtin',
+        agentType: 'grok',
+        managedProfile: wrapAgentProfile(profileB),
+      });
+
+      await vi.waitFor(() => {
+        expect(children.length).toBe(2);
+      });
+      for (const child of children) {
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+      }
+
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+      expect(first).toEqual({ success: true, disposition: 'authenticated' });
+      expect(second).toEqual({ success: true, disposition: 'authenticated' });
+      expect(await store.isReady(profileA)).toBe(true);
+      expect(await store.isReady(profileB)).toBe(true);
+      expect(calls).toHaveLength(2);
+      const callA = calls.find((call) => call.env.GROK_HOME === profileA.home);
+      const callB = calls.find((call) => call.env.GROK_HOME === profileB.home);
+      expect(callA?.args).toEqual(['login', '--device-auth']);
+      expect(callA?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
+      expect(callB?.args).toEqual(['login', '--device-auth']);
+      expect(callB?.env.GROK_DISABLE_AUTOUPDATER).toBe('1');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps authentication retry available when profile record cleanup fails', async () => {
+    vi.useFakeTimers();
+    const managedProfile = {
+      kind: 'codex-chatgpt',
+      profile: {
+        profileDir: '/synthetic',
+        home: '/synthetic/home',
+        profile: { mode: 'chatgpt', profileId: 'synthetic' },
+      },
+    } as ResolvedManagedProfile;
+    vi.spyOn(getCodexProfileStore(), 'markChatgptReady').mockResolvedValue(undefined);
+    let cleanupFails = true;
+    const release = Object.assign(
+      async () => {
+        if (cleanupFails) throw new Error('disk unavailable');
+      },
+      {
+        token: 'synthetic',
+        recordNativePid: () => {},
+        abandonBeforeSpawn: async () => {},
+      }
+    );
+    vi.spyOn(profileUsage, 'registerProfileProcess').mockResolvedValue(release);
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      resolveLoginShellEnv: async () => ({}),
+      resolveAuthenticationProcessLaunch: async () => ({
+        command: '/test/codex',
+        args: [],
+        env: {},
+      }),
+      nodeProcess: fakeNodeProcess(() => {
+        const child = createFakeChild();
+        queueMicrotask(() => {
+          child.exitCode = 0;
+          child.emit('exit', 0, null);
+        });
+        return child;
+      }),
+    });
+    for (const requestId of ['first', 'retry']) {
+      expect(
+        await manager.authenticate({
+          requestId,
+          cliType: 'builtin',
+          agentType: 'codex',
+          managedProfile,
+        })
+      ).toEqual({ success: true, disposition: 'authenticated' });
+      expect(manager.cancel(requestId).disposition).toBe('not-running');
+      expect(vi.getTimerCount()).toBe(0);
+      cleanupFails = false;
     }
   });
 
@@ -180,6 +335,12 @@ describe('AcpAuthenticationManager', () => {
   });
 
   it.each([
+    {
+      agentType: 'antigravity',
+      runtimeOverrides: { antigravityPath: '/test/agy' },
+      command: '/test/agy',
+      args: ['acp', '--login', '--disable-telemetry'],
+    },
     {
       agentType: 'claude',
       runtimeOverrides: { claudeCodeExecutable: '/test/claude' },
@@ -230,97 +391,86 @@ describe('AcpAuthenticationManager', () => {
     }
   );
 
-  it('emits a Claude browser authorization event and accepts the fallback code through stdin', async () => {
-    const child = createFakeChild();
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const stdoutListening = createDeferred<void>();
-    stdout.once('newListener', (event) => {
-      if (event === 'data') stdoutListening.resolve();
-    });
-    child.stdin = stdin;
-    child.stdout = stdout;
-    child.stderr = new PassThrough();
-    const receivedInput: string[] = [];
-    stdin.on('data', (chunk) => receivedInput.push(String(chunk)));
-    stdin.on('finish', () => {
-      queueMicrotask(() => {
-        child.exitCode = 0;
-        child.emit('exit', 0, null);
+  it.each([
+    { agentType: 'claude', input: 'browser-code', exitCode: 0 },
+    { agentType: 'antigravity', input: 'browser-code', exitCode: 0 },
+    {
+      agentType: 'antigravity',
+      input: 'https://example.test/callback?code=synthetic',
+      exitCode: 0,
+    },
+    { agentType: 'antigravity', input: 'invalid-code', exitCode: 1 },
+  ] as const)(
+    'handles $agentType browser sign-in with exit $exitCode and input $input',
+    async ({ agentType, input, exitCode }) => {
+      const child = createFakeChild();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stdoutListening = createDeferred<void>();
+      stdout.once('newListener', (event) => {
+        if (event === 'data') stdoutListening.resolve();
       });
-    });
-    const authorizationReceived = createDeferred<void>();
-    const progress = vi.fn((event: { status: string }) => {
-      if (event.status === 'authorization') authorizationReceived.resolve();
-    });
-    const manager = new AcpAuthenticationManager(createSilentLogger(), {
-      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
-      resolveLoginShellEnv: async () => ({}),
-    });
-    const authentication = manager.authenticate({
-      requestId: 'auth-claude',
-      cliType: 'builtin',
-      agentType: 'claude',
-      runtimeOverrides: { claudeCodeExecutable: '/test/claude' },
-      onProgress: progress,
-    });
-
-    await stdoutListening.promise;
-    stdout.write(
-      'If the browser did not open, visit: ' +
-        'https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=test\n' +
-        'Paste code here if prompted > '
-    );
-    await authorizationReceived.promise;
-    expect(progress).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: 'authorization',
-        authorizationUrl:
-          'https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=test',
-        acceptsAuthorizationCode: true,
-      })
-    );
-
-    expect(manager.submitAuthorizationCode('auth-claude', 'browser-code')).toEqual({
-      success: true,
-      disposition: 'input-accepted',
-    });
-    await expect(authentication).resolves.toEqual({
-      success: true,
-      disposition: 'authenticated',
-    });
-    expect(receivedInput).toEqual(['browser-code\n']);
-  });
-
-  it('directs unsuccessful Codex login to its diagnostics without guessing the cause', async () => {
-    const failedChild = createFakeChild();
-    const manager = new AcpAuthenticationManager(createSilentLogger(), {
-      nodeProcess: fakeNodeProcess(
-        vi.fn(() => {
-          queueMicrotask(() => {
-            failedChild.exitCode = 1;
-            failedChild.emit('exit', 1, null);
-          });
-          return failedChild;
-        })
-      ),
-      resolveLoginShellEnv: async () => ({}),
-    });
-
-    await expect(
-      manager.authenticate({
-        requestId: 'auth-codex',
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      const receivedInput: string[] = [];
+      stdin.on('data', (chunk) => receivedInput.push(String(chunk)));
+      stdin.on('finish', () => {
+        queueMicrotask(() => {
+          child.exitCode = exitCode;
+          child.emit('exit', exitCode, null);
+        });
+      });
+      const authorizationReceived = createDeferred<void>();
+      const progress = vi.fn((event: { status: string }) => {
+        if (event.status === 'authorization') authorizationReceived.resolve();
+      });
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+        resolveLoginShellEnv: async () => ({}),
+      });
+      const authentication = manager.authenticate({
+        requestId: 'auth-browser',
         cliType: 'builtin',
-        agentType: 'codex',
-        runtimeOverrides: { codexPath: '/test/codex' },
-      })
-    ).resolves.toEqual({
-      success: false,
-      disposition: 'error',
-      error:
-        'Codex authentication exited with code 1. Check the Codex login log on the execution machine for the cause, then try again.',
-    });
-  });
+        agentType,
+        runtimeOverrides: { claudeCodeExecutable: '/test/claude', antigravityPath: '/test/agy' },
+        onProgress: progress,
+      });
+
+      const authorizationUrl =
+        agentType === 'claude'
+          ? 'https://claude.com/cai/oauth/authorize?code=true&client_id=test&state=test'
+          : 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=test';
+      await stdoutListening.promise;
+      stdout.write(
+        'If the browser did not open, visit: ' +
+          `${authorizationUrl}\n` +
+          'Paste code here if prompted > '
+      );
+      await authorizationReceived.promise;
+      expect(progress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'authorization',
+          authorizationUrl,
+          acceptsAuthorizationCode: true,
+        })
+      );
+
+      expect(manager.submitAuthorizationCode('auth-browser', input)).toEqual({
+        success: true,
+        disposition: 'input-accepted',
+      });
+      await expect(authentication).resolves.toMatchObject(
+        exitCode === 0
+          ? { success: true, disposition: 'authenticated' }
+          : { success: false, disposition: 'error' }
+      );
+      expect(receivedInput).toEqual([`${input}\n`]);
+      if (agentType === 'antigravity') {
+        expect(progress.mock.calls.map(([event]) => event.status)).not.toContain('output');
+      }
+    }
+  );
 
   it('cancels launch preparation without spawning and allows an immediate retry', async () => {
     const firstLoginShellEnv = createDeferred<Record<string, string>>();
@@ -372,60 +522,6 @@ describe('AcpAuthenticationManager', () => {
       disposition: 'cancelled',
     });
     expect(spawnProcess).toHaveBeenCalledOnce();
-  });
-
-  it('reports managed runtime download progress while resolving the login launch', async () => {
-    const successfulChild = createFakeChild();
-    const spawnProcess = vi.fn(() => {
-      queueMicrotask(() => {
-        successfulChild.exitCode = 0;
-        successfulChild.emit('exit', 0, null);
-      });
-      return successfulChild;
-    });
-    let capturedSignal: AbortSignal | undefined;
-    const resolveAuthenticationProcessLaunch: typeof resolveBuiltinAuthenticationProcessLaunch =
-      async (input) => {
-        capturedSignal = input.signal;
-        input.onManagedRuntimeProgress?.({
-          runtimeName: 'codex',
-          version: '0.154.0',
-          platformArch: 'linux-x64',
-          phase: 'downloading',
-          downloadedBytes: 50,
-          totalBytes: 100,
-          percent: 50,
-        });
-        return { command: '/test/codex', args: ['login', '--device-auth'] };
-      };
-    const progress = vi.fn();
-    const manager = new AcpAuthenticationManager(createSilentLogger(), {
-      nodeProcess: fakeNodeProcess(spawnProcess),
-      resolveLoginShellEnv: async () => ({}),
-      resolveAuthenticationProcessLaunch,
-    });
-
-    await expect(
-      manager.authenticate({
-        requestId: 'auth-codex-download',
-        cliType: 'builtin',
-        agentType: 'codex',
-        onProgress: progress,
-      })
-    ).resolves.toEqual({ success: true, disposition: 'authenticated' });
-
-    expect(capturedSignal).toBeInstanceOf(AbortSignal);
-    expect(progress).toHaveBeenCalledWith({
-      status: 'runtime-download',
-      runtimeName: 'codex',
-      runtimePhase: 'downloading',
-      runtimePercent: 50,
-    });
-    expect(spawnProcess).toHaveBeenCalledWith(
-      '/test/codex',
-      ['login', '--device-auth'],
-      expect.objectContaining({ cwd: expect.any(String) })
-    );
   });
 
   it('cancels while launch resolution is still installing the managed runtime', async () => {
@@ -514,6 +610,59 @@ describe('AcpAuthenticationManager', () => {
     });
   });
 
+  it('keeps a replacement manager fenced after cleanup fails until the child exits', async () => {
+    vi.useFakeTimers();
+    const child = createFakeChild();
+    child.kill = vi.fn(() => true);
+    const spawned = createDeferred<void>();
+    const spawnProcess = vi.fn(() => {
+      spawned.resolve();
+      return child;
+    });
+    const options = {
+      nodeProcess: fakeNodeProcess(spawnProcess),
+      resolveLoginShellEnv: async () => ({}),
+      terminationGraceMs: 2,
+    };
+    const first = new AcpAuthenticationManager(createSilentLogger(), options);
+    const reopened = new AcpAuthenticationManager(createSilentLogger(), options);
+    const input = {
+      cliType: 'custom' as const,
+      agentType: 'unconfirmed-cleanup-fence',
+      customAcp: { command: '/synthetic/agent', args: [] },
+    };
+    try {
+      const original = first.authenticate({ ...input, requestId: 'original' });
+      await spawned.promise;
+      await vi.advanceTimersByTimeAsync(20);
+      await expect(original).resolves.toMatchObject({
+        success: false,
+        disposition: 'error',
+        error: expect.stringContaining('process cleanup is unconfirmed'),
+      });
+      expect(child.exitCode).toBeNull();
+      await expect(
+        reopened.authenticate({ ...input, requestId: 'overlap' })
+      ).resolves.toMatchObject({
+        success: false,
+        error: expect.stringContaining('authentication is already running'),
+      });
+      expect(spawnProcess).toHaveBeenCalledTimes(1);
+
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      const next = createFakeChild();
+      spawnProcess.mockImplementation(() => next);
+      const retry = reopened.authenticate({ ...input, requestId: 'after-exit' });
+      await vi.advanceTimersByTimeAsync(20);
+      await retry;
+      expect(spawnProcess).toHaveBeenCalledTimes(2);
+    } finally {
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+    }
+  });
+
   it.each(['custom', 'devin'] as const)(
     'bridges request-scoped ACP form elicitation for %s',
     async (provider) => {
@@ -526,10 +675,15 @@ describe('AcpAuthenticationManager', () => {
       const elicitationReply = createDeferred<acp.CreateElicitationResponse>();
       const agent = acp
         .agent({ name: 'test-auth-agent' })
-        .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-          protocolVersion: params.protocolVersion,
-          authMethods: [{ id: 'oauth', name: 'OAuth' }],
-        }))
+        .onRequest(acp.methods.agent.initialize, async ({ params }) => {
+          expect(params.clientCapabilities?.auth?._meta).toEqual({
+            lody: { credentialForm: { version: 1 } },
+          });
+          return {
+            protocolVersion: params.protocolVersion,
+            authMethods: [{ id: 'oauth', name: 'OAuth' }],
+          };
+        })
         .onRequest(acp.methods.agent.authenticate, async ({ client, requestId }) => {
           const reply = await client.request(acp.methods.client.elicitation.create, {
             mode: 'form',
@@ -568,8 +722,8 @@ describe('AcpAuthenticationManager', () => {
       });
       const authentication = manager.authenticate({
         requestId: 'auth-custom',
-        cliType: provider === 'devin' ? 'builtin' : 'custom',
-        agentType: provider === 'devin' ? 'devin' : 'custom-test',
+        cliType: provider === 'custom' ? 'custom' : 'builtin',
+        agentType: provider === 'custom' ? 'custom-test' : provider,
         runtimeOverrides: provider === 'devin' ? { devinPath: '/test/devin' } : undefined,
         customAcp: { command: '/test/custom-acp', args: [] },
         onProgress: (event) => {
@@ -597,6 +751,13 @@ describe('AcpAuthenticationManager', () => {
       expect(
         manager.submitAuthenticationInput(
           'auth-custom',
+          'stale-interaction',
+          JSON.stringify({ action: 'accept', content: { token: 'discarded' } })
+        )
+      ).toMatchObject({ success: false, disposition: 'error' });
+      expect(
+        manager.submitAuthenticationInput(
+          'auth-custom',
           interactionId,
           JSON.stringify({
             action: 'accept',
@@ -615,6 +776,83 @@ describe('AcpAuthenticationManager', () => {
     }
   );
 
+  it.each(['initialize', 'authenticate'] as const)(
+    'does not expose agent error text when ACP %s fails',
+    async (failingMethod) => {
+      const child = createFakeChild();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      const progress: unknown[] = [];
+      const formReceived = createDeferred<string>();
+      const agent = acp
+        .agent({ name: 'test-auth-error-agent' })
+        .onRequest(acp.methods.agent.initialize, async ({ params }) => {
+          if (failingMethod === 'initialize') {
+            throw new acp.RequestError(-32603, 'secret-from-agent');
+          }
+          return {
+            protocolVersion: params.protocolVersion,
+            authMethods: [{ id: 'login', name: 'Login' }],
+          };
+        })
+        .onRequest(acp.methods.agent.authenticate, async ({ client, requestId }) => {
+          const reply = await client.request(acp.methods.client.elicitation.create, {
+            mode: 'form',
+            requestId,
+            message: 'Enter token',
+            requestedSchema: {
+              type: 'object',
+              properties: { token: { type: 'string', title: 'Token', _meta: { secret: true } } },
+              required: ['token'],
+            },
+          });
+          if (reply.action !== 'accept') throw new Error('Expected accepted input');
+          throw new acp.RequestError(-32603, `secret-from-agent ${reply.content?.token}`);
+        });
+      agent.connect(
+        acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+        resolveLoginShellEnv: async () => ({}),
+      });
+      const authentication = manager.authenticate({
+        requestId: 'auth-error',
+        cliType: 'custom',
+        agentType: 'custom-test',
+        customAcp: { command: '/test/custom-acp', args: [] },
+        onProgress: (event) => {
+          progress.push(event);
+          if (event.status === 'input-required') formReceived.resolve(event.interactionId);
+        },
+      });
+      if (failingMethod === 'authenticate') {
+        const interactionId = await formReceived.promise;
+        expect(
+          manager.submitAuthenticationInput(
+            'auth-error',
+            interactionId,
+            JSON.stringify({ action: 'accept', content: { token: 'submitted-secret' } })
+          )
+        ).toEqual({ success: true, disposition: 'input-accepted' });
+      }
+      const result = await authentication;
+      expect(result).toEqual({
+        success: false,
+        disposition: 'error',
+        error:
+          failingMethod === 'initialize'
+            ? 'custom-test ACP initialization failed. Check the agent configuration and try again.'
+            : 'custom-test ACP authentication failed. Check the sign-in details and try again.',
+      });
+      expect(JSON.stringify({ result, progress })).not.toContain('secret-from-agent');
+      expect(JSON.stringify({ result, progress })).not.toContain('submitted-secret');
+    }
+  );
+
   it('selects between advertised agent-driven authentication methods', async () => {
     const child = createFakeChild();
     const stdin = new PassThrough();
@@ -623,14 +861,15 @@ describe('AcpAuthenticationManager', () => {
     child.stdout = stdout;
     child.stderr = new PassThrough();
     const authenticatedWith = createDeferred<string>();
+    const methods = Array.from({ length: 46 }, (_, index) => ({
+      id: `provider-${index}`,
+      name: `Provider ${index}`,
+    }));
     const agent = acp
       .agent({ name: 'test-method-auth-agent' })
       .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
         protocolVersion: params.protocolVersion,
-        authMethods: [
-          { id: 'oauth', name: 'OAuth' },
-          { id: 'api-key', name: 'API key' },
-        ],
+        authMethods: methods,
       }))
       .onRequest(acp.methods.agent.authenticate, async ({ params }) => {
         authenticatedWith.resolve(params.methodId);
@@ -651,7 +890,9 @@ describe('AcpAuthenticationManager', () => {
       customAcp: { command: '/test/custom-acp', args: [] },
       onProgress: (event) => {
         if (event.status === 'auth-methods') {
-          expect(event.authMethods.map((method) => method.id)).toEqual(['oauth', 'api-key']);
+          expect(event.authMethods.map((method) => method.id)).toEqual(
+            methods.map((method) => method.id)
+          );
           methodsReceived.resolve({ interactionId: event.interactionId });
         }
       },
@@ -662,14 +903,103 @@ describe('AcpAuthenticationManager', () => {
       manager.submitAuthenticationInput(
         'auth-method-choice',
         interactionId,
-        JSON.stringify({ action: 'accept', methodId: 'api-key' })
+        JSON.stringify({ action: 'accept', methodId: 'provider-45' })
       )
     ).toEqual({ success: true, disposition: 'input-accepted' });
+    await expect(authenticatedWith.promise).resolves.toBe('provider-45');
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+  });
+
+  it('uses a method picked before sign-in started without asking again', async () => {
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+    const authenticatedWith = createDeferred<string>();
+    const agent = acp
+      .agent({ name: 'test-preselected-auth-agent' })
+      .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+        protocolVersion: params.protocolVersion,
+        authMethods: [
+          { id: 'oauth', name: 'OAuth' },
+          { id: 'api-key', name: 'API key' },
+        ],
+      }))
+      .onRequest(acp.methods.agent.authenticate, async ({ params }) => {
+        authenticatedWith.resolve(params.methodId);
+        return {};
+      });
+    agent.connect(
+      acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+    );
+    const progressStatuses: string[] = [];
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+    const authentication = manager.authenticate({
+      requestId: 'auth-preselected',
+      cliType: 'custom',
+      agentType: 'custom-preselected',
+      customAcp: { command: '/test/custom-acp', args: [] },
+      methodId: 'api-key',
+      onProgress: (event) => progressStatuses.push(event.status),
+    });
+
     await expect(authenticatedWith.promise).resolves.toBe('api-key');
     await expect(authentication).resolves.toEqual({
       success: true,
       disposition: 'authenticated',
     });
+    expect(progressStatuses).not.toContain('auth-methods');
+  });
+
+  it('falls back to the advertised method when a cached pick is stale', async () => {
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+    const authenticatedWith = createDeferred<string>();
+    const agent = acp
+      .agent({ name: 'test-stale-method-auth-agent' })
+      .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+        protocolVersion: params.protocolVersion,
+        authMethods: [{ id: 'api-key', name: 'API key' }],
+      }))
+      .onRequest(acp.methods.agent.authenticate, async ({ params }) => {
+        authenticatedWith.resolve(params.methodId);
+        return {};
+      });
+    agent.connect(
+      acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+    );
+    const progressStatuses: string[] = [];
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+    const authentication = manager.authenticate({
+      requestId: 'auth-stale-pick',
+      cliType: 'custom',
+      agentType: 'custom-stale-pick',
+      customAcp: { command: '/test/custom-acp', args: [] },
+      methodId: 'oauth',
+      onProgress: (event) => progressStatuses.push(event.status),
+    });
+
+    await expect(authenticatedWith.promise).resolves.toBe('api-key');
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(progressStatuses).not.toContain('auth-methods');
   });
 
   it('cancels a pending custom ACP elicitation and terminates its process', async () => {
@@ -747,7 +1077,7 @@ describe('AcpAuthenticationManager', () => {
           mode: 'url',
           requestId,
           elicitationId: 'oauth-url',
-          message: 'Open the provider login page',
+          message: 'Open the provider login page. Verification code: ABCD-1234',
           url: 'https://provider.example.test/oauth',
         });
         elicitationReply.resolve(reply);
@@ -792,10 +1122,102 @@ describe('AcpAuthenticationManager', () => {
       expect.objectContaining({
         status: 'authorization',
         authorizationUrl: 'https://provider.example.test/oauth',
+        userCode: 'ABCD-1234',
         requiresAuthorizationConsent: true,
       })
     );
     expect(progress).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'output' }));
+  });
+
+  it('isolates MINIMAX_DATA_DIR and marks isolated MiniMax profiles ready after protocol authentication', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-minimax-proto-auth-'));
+    try {
+      const store = new AgentProfileStore(root, async () => {});
+      vi.spyOn(agentProfileStoreModule, 'getAgentProfileStore').mockReturnValue(store);
+      const config: AgentConfigMeta = {
+        id: randomUUID() as AgentConfigMeta['id'],
+        machineId: 'machine-fixture',
+        name: 'MiniMax Work',
+        cliType: 'builtin',
+        agentType: 'minimax',
+        env: {},
+        accountProfile: { mode: 'oauth', profileId: randomUUID() },
+      };
+      const profile = await store.resolve('workspace-fixture', config, true);
+      if (!profile) throw new Error('Missing MiniMax profile');
+
+      vi.stubEnv('MINIMAX_PROFILE', 'leaked-profile');
+      vi.stubEnv('MCODE_PROVIDER_API_KEY', 'leaked-api-key');
+      vi.stubEnv('MINIMAX_CODE_PATH', '/host/mcode');
+      vi.stubEnv('MCODE_INSTALL_DIR', '/host/mcode-install');
+
+      const child = createFakeChild();
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      const agent = acp
+        .agent({ name: 'test-minimax-auth-agent' })
+        .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+          protocolVersion: params.protocolVersion,
+          authMethods: [
+            { id: 'minimax-cn-oauth', name: 'Mainland China' },
+            { id: 'minimax-global-oauth', name: 'Global' },
+          ],
+        }))
+        .onRequest(acp.methods.agent.authenticate, async () => ({}));
+      agent.connect(
+        acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+      );
+
+      let spawnedEnv: NodeJS.ProcessEnv | undefined;
+      const methodsReceived = createDeferred<{ interactionId: string }>();
+      const spawnProcess = vi.fn(
+        (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+          spawnedEnv = options.env;
+          return child;
+        }
+      );
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        nodeProcess: fakeNodeProcess(spawnProcess),
+        resolveLoginShellEnv: async () => ({}),
+      });
+      const authentication = manager.authenticate({
+        requestId: 'auth-minimax-isolated',
+        agentConfigId: config.id,
+        cliType: 'builtin',
+        agentType: 'minimax',
+        managedProfile: wrapAgentProfile(profile),
+        onProgress: (event) => {
+          if (event.status === 'auth-methods') {
+            methodsReceived.resolve({ interactionId: event.interactionId });
+          }
+        },
+      });
+
+      const { interactionId } = await methodsReceived.promise;
+      expect(
+        manager.submitAuthenticationInput(
+          'auth-minimax-isolated',
+          interactionId,
+          JSON.stringify({ action: 'accept', methodId: 'minimax-global-oauth' })
+        )
+      ).toEqual({ success: true, disposition: 'input-accepted' });
+
+      await expect(authentication).resolves.toEqual({
+        success: true,
+        disposition: 'authenticated',
+      });
+      expect(spawnedEnv?.MINIMAX_DATA_DIR).toBe(profile.home);
+      expect(spawnedEnv?.MINIMAX_CODE_PATH).toBe('/host/mcode');
+      expect(spawnedEnv?.MCODE_INSTALL_DIR).toBe('/host/mcode-install');
+      expect(spawnedEnv?.MINIMAX_PROFILE).toBeUndefined();
+      expect(spawnedEnv?.MCODE_PROVIDER_API_KEY).toBeUndefined();
+      expect(await store.isReady(profile)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('declines non-HTTP ACP authorization URLs without forwarding them to the renderer', async () => {
@@ -940,7 +1362,7 @@ describe('AcpAuthenticationManager', () => {
           error: expect.stringContaining(expected),
         })
       );
-      expect(initialize.mock.calls[0]?.[0].params.clientCapabilities.auth).toEqual({
+      expect(initialize.mock.calls[0]?.[0].params.clientCapabilities.auth).toMatchObject({
         terminal: false,
       });
     }
@@ -1039,6 +1461,106 @@ describe('AcpAuthenticationManager', () => {
       );
     }
   );
+
+  it('authenticates against an ACP v2 agent using auth/login and connection-scoped elicitation', async () => {
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+
+    const loggedInMethod = createDeferred<string>();
+    const elicitationReply = createDeferred<v2.CreateElicitationResponse>();
+
+    const v2Agent = v2
+      .agent({ name: 'v2-auth-agent', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async ({ params }) => {
+        expect(params.protocolVersion).toBe(2);
+        expect(params.capabilities?.auth?.terminal).toBeUndefined();
+        return {
+          protocolVersion: 2,
+          info: { name: 'v2-auth-agent', version: '2.0.0' },
+          authMethods: [{ methodId: 'v2-api-key', name: 'V2 API Key', type: 'agent' }],
+        };
+      })
+      .onRequest(v2.methods.agent.auth.login, async ({ params, client, requestId }) => {
+        const reply = await client.request(v2.methods.client.elicitation.create, {
+          mode: 'form',
+          requestId,
+          message: 'Enter V2 API Key',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              apiKey: {
+                type: 'string',
+                title: 'API Key',
+                _meta: { secret: true },
+              },
+            },
+            required: ['apiKey'],
+          },
+        });
+        elicitationReply.resolve(reply);
+        if (reply.action !== 'accept') {
+          throw new v2.RequestError(-32000, 'Login declined');
+        }
+        loggedInMethod.resolve(params.methodId);
+        return {};
+      });
+
+    v2Agent.connect(
+      acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+    );
+
+    const formReceived = createDeferred<{ interactionId: string }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-v2-login',
+      cliType: 'custom',
+      agentType: 'v2-custom-auth',
+      customAcp: { command: '/test/v2-custom-acp', args: [] },
+      onProgress: (event) => {
+        if (event.status === 'input-required') {
+          expect(event.form.fields).toEqual([
+            { id: 'apiKey', type: 'secret', label: 'API Key', required: true },
+          ]);
+          formReceived.resolve({ interactionId: event.interactionId });
+        }
+      },
+    });
+
+    const { interactionId } = await Promise.race([
+      formReceived.promise,
+      authentication.then((early) => {
+        throw new Error(`Authentication settled before elicitation: ${JSON.stringify(early)}`);
+      }),
+    ]);
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-v2-login',
+        interactionId,
+        JSON.stringify({
+          action: 'accept',
+          content: { apiKey: 'sk-v2-secret' },
+        })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+
+    await expect(elicitationReply.promise).resolves.toEqual({
+      action: 'accept',
+      content: { apiKey: 'sk-v2-secret' },
+    });
+    await expect(loggedInMethod.promise).resolves.toBe('v2-api-key');
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+  });
 });
 
 describe('probeBuiltinAuthentication', () => {
@@ -1145,26 +1667,6 @@ describe('probeBuiltinAuthentication', () => {
     });
   });
 
-  it.each(['CODEX_API_KEY', 'OPENAI_API_KEY'])(
-    'defers to Codex ACP when %s is set',
-    async (key) => {
-      const spawnProcess = vi.fn();
-
-      await expect(
-        probeBuiltinAuthentication({
-          cliType: 'builtin',
-          agentType: 'codex',
-          runtimeOverrides: { codexPath: '/test/codex' },
-          env: { [key]: 'test-key' },
-          logger: createSilentLogger(),
-          nodeProcess: fakeNodeProcess(spawnProcess),
-          resolveLoginShellEnv: async () => ({}),
-        })
-      ).resolves.toEqual({ status: 'unknown' });
-      expect(spawnProcess).not.toHaveBeenCalled();
-    }
-  );
-
   it.each([
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_AUTH_TOKEN',
@@ -1187,35 +1689,310 @@ describe('probeBuiltinAuthentication', () => {
     ).resolves.toEqual({ status: 'unknown' });
     expect(spawnProcess).not.toHaveBeenCalled();
   });
+});
 
-  it('detects API-key authentication inherited from the login shell', async () => {
-    const spawnProcess = vi.fn();
+it('rejects an explicit stale Sorbet method instead of choosing another provider', async () => {
+  const progress: string[] = [];
+  const login = vi.fn();
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        { providerId: 'actual-provider', providerName: 'Actual', type: 'oauth', name: 'Sign in' },
+      ],
+      login,
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const result = await manager.authenticate({
+    requestId: 'stale-sorbet-method',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:stale-provider:oauth',
+    onProgress: (event) => {
+      progress.push(event.status);
+    },
+  });
+  expect(result.success).toBe(false);
+  expect(progress).not.toContain('auth-methods');
+  expect(login).not.toHaveBeenCalled();
+});
 
-    await expect(
-      probeBuiltinAuthentication({
-        cliType: 'builtin',
-        agentType: 'codex',
-        runtimeOverrides: { codexPath: '/test/codex' },
-        logger: createSilentLogger(),
-        nodeProcess: fakeNodeProcess(spawnProcess),
-        resolveLoginShellEnv: async () => ({ OPENAI_API_KEY: 'shell-key' }),
-      })
-    ).resolves.toEqual({ status: 'unknown' });
-    expect(spawnProcess).not.toHaveBeenCalled();
+it('waits for fresh custom endpoint discovery before completing authentication', async () => {
+  const entered = Promise.withResolvers<void>();
+  const discovered = Promise.withResolvers<void>();
+  const progress: string[] = [];
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        {
+          providerId: 'custom-endpoint',
+          providerName: 'Gateway',
+          type: 'api_key',
+          name: 'API key',
+        },
+      ],
+      login: async () => {},
+    },
+    providers: {
+      listCustom: async () => [{ id: 'custom-endpoint', models: [] }],
+      refresh: async (options: { providers: string[] }) => {
+        expect(options.providers).toEqual(['custom-endpoint']);
+        entered.resolve();
+        await discovered.promise;
+      },
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const pending = manager.authenticate({
+    requestId: 'custom-discovery',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:custom-endpoint:api_key',
+    onProgress: (event) => {
+      progress.push(event.status);
+    },
+  });
+  await entered.promise;
+  expect(progress).not.toContain('authenticated');
+  discovered.resolve();
+  expect(await pending).toMatchObject({ success: true, disposition: 'authenticated' });
+  expect(progress).toContain('authenticated');
+});
+
+describe('MiniMax Code bridged ACP authentication', () => {
+  type MiniMaxProxyModule = {
+    MiniMaxCodeAcpProxy: new (options: {
+      authBridge: unknown;
+      onAsyncOutput: (output: { toClient: unknown[]; toRuntime: unknown[] }) => void;
+    }) => {
+      handleClient: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+      handleRuntime: (message: unknown) => { toClient: unknown[]; toRuntime: unknown[] };
+    };
+  };
+
+  type MiniMaxAuthModule = {
+    MiniMaxAuthBridge: new (options: {
+      runtime: { command: string; prefixArgs: readonly string[]; source: 'env' };
+      env?: NodeJS.ProcessEnv;
+      platform: NodeJS.Platform;
+      spawnImpl: (...args: never[]) => ChildProcess;
+    }) => unknown;
+  };
+
+  async function wireMiniMaxBridgedAdapter(
+    spawnImpl: (...args: never[]) => ChildProcess
+  ): Promise<{ child: ChildProcess; upstreamAuthMethods: string[] }> {
+    const proxyUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/proxy.js',
+      import.meta.url
+    ).href;
+    const authUrl = new URL(
+      '../../../../packages/acp-extension-minimax-code/dist/auth.js',
+      import.meta.url
+    ).href;
+    const [{ MiniMaxCodeAcpProxy }, { MiniMaxAuthBridge }] = (await Promise.all([
+      import(/* @vite-ignore */ proxyUrl),
+      import(/* @vite-ignore */ authUrl),
+    ])) as [MiniMaxProxyModule, MiniMaxAuthModule];
+
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+
+    const upstreamAuthMethods: string[] = [];
+    const dispatch = (output: { toClient: unknown[]; toRuntime: unknown[] }) => {
+      for (const message of output.toClient) {
+        stdout.write(`${JSON.stringify(message)}\n`);
+      }
+      for (const message of output.toRuntime) {
+        const msg = message as { id?: string | number; method?: string; params?: unknown };
+        if (msg.method === 'initialize' && msg.id !== undefined) {
+          dispatch(
+            proxy.handleRuntime({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+            })
+          );
+        } else if (msg.method === 'authenticate' && msg.id !== undefined) {
+          const methodId = (msg.params as { methodId?: string } | undefined)?.methodId;
+          if (methodId) upstreamAuthMethods.push(methodId);
+          dispatch(proxy.handleRuntime({ jsonrpc: '2.0', id: msg.id, result: {} }));
+        }
+      }
+    };
+
+    const authBridge = new MiniMaxAuthBridge({
+      runtime: { command: '/test/mcode', prefixArgs: [], source: 'env' },
+      env: { PATH: '/usr/bin' },
+      platform: 'linux',
+      spawnImpl,
+    });
+    const proxy = new MiniMaxCodeAcpProxy({ authBridge, onAsyncOutput: dispatch });
+
+    let buffer = '';
+    stdin.setEncoding('utf8');
+    stdin.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line) {
+          dispatch(proxy.handleClient(JSON.parse(line)));
+        }
+        newlineIndex = buffer.indexOf('\n');
+      }
+    });
+
+    return { child, upstreamAuthMethods };
+  }
+
+  it('completes MiniMax Code OAuth device login through ACP SDK elicitation validation', async () => {
+    const loginChild = createFakeChild();
+    loginChild.stdout = new PassThrough();
+    loginChild.stderr = new PassThrough();
+
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter((() => {
+      queueMicrotask(() => {
+        loginChild.stderr?.write(
+          '\x1b[1mOpen:\x1b[0m \x1b[36mhttps://account.minimax.cn/oauth2/device\x1b[0m\n\x1b[1mCode:\x1b[0m ABCD-5678\nWaiting for authorization...\n'
+        );
+      });
+      return loginChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const authorizationReceived = createDeferred<{
+      interactionId: string;
+      authorizationUrl?: string;
+      userCode?: string;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-oauth',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-login',
+      onProgress: (event) => {
+        if (event.status === 'authorization' && event.interactionId) {
+          authorizationReceived.resolve({
+            interactionId: event.interactionId,
+            authorizationUrl: event.authorizationUrl,
+            userCode: event.userCode,
+          });
+        }
+      },
+    });
+
+    const authEvent = await authorizationReceived.promise;
+    expect(authEvent.authorizationUrl).toBe('https://account.minimax.cn/oauth2/device');
+    expect(authEvent.userCode).toBe('ABCD-5678');
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-oauth',
+        authEvent.interactionId,
+        JSON.stringify({ action: 'accept' })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+    loginChild.emit('close', 0, null);
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
   });
 
-  it('leaves Kimi credential detection to the ACP adapter', async () => {
-    const spawnProcess = vi.fn();
+  it('completes MiniMax Code API-key sign-in through ACP SDK elicitation validation', async () => {
+    const helperChild = createFakeChild();
+    const helperStdin = new PassThrough();
+    const helperStdout = new PassThrough();
+    helperChild.stdin = helperStdin;
+    helperChild.stdout = helperStdout;
+    helperChild.stderr = new PassThrough();
+    helperStdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const msg = JSON.parse(line) as { id?: number };
+        if (msg.id === 1) {
+          helperStdout.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } })}\n`
+          );
+        } else if (msg.id === 2) {
+          helperStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
+        }
+      }
+    });
 
-    await expect(
-      probeBuiltinAuthentication({
-        cliType: 'builtin',
-        agentType: 'kimi',
-        runtimeOverrides: { kimiPath: '/test/kimi' },
-        logger: createSilentLogger(),
-        nodeProcess: fakeNodeProcess(spawnProcess),
-      })
-    ).resolves.toEqual({ status: 'unknown' });
-    expect(spawnProcess).not.toHaveBeenCalled();
+    let capturedHelperEnv: NodeJS.ProcessEnv | undefined;
+    const { child, upstreamAuthMethods } = await wireMiniMaxBridgedAdapter(((
+      _command: string,
+      _args: readonly string[],
+      options?: { env?: NodeJS.ProcessEnv }
+    ) => {
+      capturedHelperEnv = options?.env;
+      return helperChild;
+    }) as (...args: never[]) => ChildProcess);
+
+    const formReceived = createDeferred<{
+      interactionId: string;
+      fields: ReadonlyArray<{ id: string; type: string; required?: boolean }>;
+    }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-minimax-api-key',
+      cliType: 'custom',
+      agentType: 'minimax',
+      customAcp: { command: '/test/minimax-acp', args: [] },
+      methodId: 'minimax-code-api-key',
+      onProgress: (event) => {
+        if (event.status === 'input-required' && event.interactionId && event.form) {
+          formReceived.resolve({
+            interactionId: event.interactionId,
+            fields: event.form.fields,
+          });
+        }
+      },
+    });
+
+    const formEvent = await formReceived.promise;
+    expect(formEvent.fields).toEqual([
+      expect.objectContaining({ id: 'apiKey', type: 'secret', required: true }),
+    ]);
+
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-minimax-api-key',
+        formEvent.interactionId,
+        JSON.stringify({ action: 'accept', content: { apiKey: 'sk-minimax-secret' } })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+    expect(capturedHelperEnv?.MCODE_PROVIDER_API_KEY).toBe('sk-minimax-secret');
+    expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
   });
 });

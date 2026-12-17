@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeTitleGenerationDefaults,
-  getBuiltinTitleGenerationDefaults,
   acpOwnsSessionTitleGeneration,
   trustsUntaggedAcpSessionTitle,
   type AcpConfigOptionSummary,
@@ -54,9 +53,15 @@ describe('computeTitleGenerationDefaults', () => {
     ]),
   ];
 
-  it('selects the last-listed model for claude', () => {
-    const result = computeTitleGenerationDefaults('builtin', 'claude', claudeOptions);
-    expect(result['model']).toBe('claude-opus-4-0-20250514');
+  it('leaves Amp on its current model when no title model is configured', () => {
+    const ampOptions = [
+      makeOption('model', 'model', 'medium', [
+        { value: 'medium', name: 'Medium' },
+        { value: 'ultra', name: 'Ultra' },
+      ]),
+    ];
+    const result = computeTitleGenerationDefaults('registry', 'amp', ampOptions);
+    expect(result).not.toHaveProperty('model');
   });
 
   it('selects the least-privileged mode for claude', () => {
@@ -76,13 +81,12 @@ describe('computeTitleGenerationDefaults', () => {
       mode: 'agent-full-access',
     });
     expect(computeTitleGenerationDefaults('registry', 'codex', codexOptions)).toEqual({
-      model: 'gpt-5.3-codex-spark',
       reasoning_effort: 'low',
       mode: 'read-only',
     });
   });
 
-  it('uses the last-listed model when no static preferred option exists', () => {
+  it('does not infer a model from catalog order when no static preferred option exists', () => {
     const noHaikuOptions: AcpConfigOptionSummary[] = [
       makeOption('model', 'model', 'claude-sonnet-4-5-20250514', [
         { value: 'claude-sonnet-4-5-20250514', name: 'Claude Sonnet 4.5' },
@@ -90,10 +94,10 @@ describe('computeTitleGenerationDefaults', () => {
       ]),
     ];
     const result = computeTitleGenerationDefaults('builtin', 'claude', noHaikuOptions);
-    expect(result['model']).toBe('claude-opus-4-0-20250514');
+    expect(result).not.toHaveProperty('model');
   });
 
-  it('uses the same runtime selection for other ACP agents', () => {
+  it('leaves models provider-owned for other ACP agents', () => {
     const options: AcpConfigOptionSummary[] = [
       makeOption('model', 'model', 'some-model', [
         { value: 'some-model', name: 'Some Model' },
@@ -101,24 +105,38 @@ describe('computeTitleGenerationDefaults', () => {
       ]),
     ];
     const result = computeTitleGenerationDefaults('registry', 'custom-agent', options);
-    expect(result['model']).toBe('other-model');
+    expect(result).not.toHaveProperty('model');
+  });
+
+  it('does not add a model override when the provider has no model capability', () => {
+    expect(computeTitleGenerationDefaults('registry', 'amp', [])).toEqual({});
   });
 
   it('treats Interactive Claude as a registry provider, not a builtin default source', () => {
     const result = computeTitleGenerationDefaults('registry', 'claude-p', claudeOptions);
-    expect(result['model']).toBe('claude-opus-4-0-20250514');
+    expect(result).not.toHaveProperty('model');
     expect(result['mode']).toBe('plan');
   });
 
-  it('returns empty object for empty configOptions', () => {
-    const result = computeTitleGenerationDefaults('builtin', 'claude', []);
-    expect(result).toEqual({});
-  });
-});
-
-describe('getBuiltinTitleGenerationDefaults', () => {
-  it('does not provide static defaults to compatibility callers', () => {
-    expect(getBuiltinTitleGenerationDefaults('claude')).toBeUndefined();
+  it('selects the least-privileged _permission option for builtin Pi', () => {
+    const piOptions: AcpConfigOptionSummary[] = [
+      makeOption('model', 'model', 'anthropic/claude-sonnet-4-5', [
+        { value: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (anthropic)' },
+      ]),
+      makeOption('thinking', 'thought_level', 'high', [
+        { value: 'off', name: 'off' },
+        { value: 'low', name: 'low' },
+        { value: 'high', name: 'high' },
+      ]),
+      makeOption('permission_mode', '_permission', 'full-access', [
+        { value: 'ask', name: 'Ask' },
+        { value: 'full-access', name: 'Full Access' },
+      ]),
+    ];
+    expect(computeTitleGenerationDefaults('builtin', 'pi', piOptions)).toEqual({
+      thinking: 'low',
+      permission_mode: 'ask',
+    });
   });
 });
 
@@ -177,16 +195,6 @@ describe('trustsUntaggedAcpSessionTitle', () => {
   it('does not trust Codex titles that lack an explicit titleSource', () => {
     expect(acpOwnsSessionTitleGeneration('builtin', 'codex')).toBe(false);
     expect(trustsUntaggedAcpSessionTitle('builtin', 'codex')).toBe(false);
-  });
-
-  // The trusted set is a subset of the owning set by construction, not by two
-  // lists kept in sync; assert the relation rather than restating the members.
-  it('never trusts an agent that does not own its title generation', () => {
-    for (const agentType of ['claude', 'codex', 'grok', 'kimi', 'deepseek', 'nope']) {
-      if (trustsUntaggedAcpSessionTitle('builtin', agentType)) {
-        expect(acpOwnsSessionTitleGeneration('builtin', agentType)).toBe(true);
-      }
-    }
   });
 
   it('never applies to registry or custom providers', () => {

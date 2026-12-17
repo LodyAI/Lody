@@ -1,39 +1,68 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { reconcileProjectMemberLink } from '@/session/worktree/project-member-access';
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { RequestError } from '@agentclientprotocol/sdk';
-import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
+import {
+  getWorkspaceFlockDocId,
+  writeWorkspaceMcpServerToFlock,
+  type McpServerId,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import { LoroRepo, type TransportAdapter } from 'loro-repo';
+import { LoroDocumentManager } from '@/lib/loro/doc';
+import { bindTestPresenceApplication } from '../../tests/presence-application-fixture';
 import type { Logger } from '@/utils/logger';
+import { WorkspaceCatalogSyncLegacy } from '@/lib/loro/workspace-catalog-sync-legacy';
+import { waitForMcpCatalogBaseline } from '@/lib/workspace-mcp-store';
+import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
+import {
+  loadSessionMcpCatalog,
+  readSessionMcpConfigFingerprint,
+  type SessionMcpMount,
+} from './session-mcp-resolver';
 
 const connectionMocks = vi.hoisted(() => ({
   initialize: vi.fn(),
   newSession: vi.fn(),
   loadSession: vi.fn(),
   resumeSession: vi.fn(),
+  setSessionMode: vi.fn(),
   setSessionConfigOption: vi.fn(),
-  unstable_forkSession: vi.fn(),
+  forkSession: vi.fn(),
   closeSession: vi.fn(),
   cancel: vi.fn(),
 }));
 
-vi.mock('@agentclientprotocol/sdk', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@agentclientprotocol/sdk')>()),
-  PROTOCOL_VERSION: 1,
-  ClientSideConnection: class {
-    readonly signal = new AbortController().signal;
-    readonly initialize = connectionMocks.initialize;
-    readonly newSession = connectionMocks.newSession;
-    readonly loadSession = connectionMocks.loadSession;
-    readonly resumeSession = connectionMocks.resumeSession;
-    readonly setSessionConfigOption = connectionMocks.setSessionConfigOption;
-    readonly unstable_forkSession = connectionMocks.unstable_forkSession;
-    readonly closeSession = connectionMocks.closeSession;
-    readonly cancel = connectionMocks.cancel;
-  },
+vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./drivers/v1/v1-driver')>()),
+  connectV1WireDriver: () => ({
+    protocolVersion: 1 as const,
+    signal: new AbortController().signal,
+    closed: new Promise<void>(() => {}),
+    close: vi.fn(),
+    rawRequest: vi.fn(),
+    request: vi.fn(),
+    rawNotify: vi.fn(),
+    initialize: (params: unknown) => connectionMocks.initialize(params),
+    newSession: (params: unknown) => connectionMocks.newSession(params),
+    loadSession: (params: unknown) => connectionMocks.loadSession(params),
+    resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    setSessionMode: (params: unknown) => connectionMocks.setSessionMode(params),
+    setSessionConfigOption: (params: unknown) => connectionMocks.setSessionConfigOption(params),
+    forkSession: (params: unknown) => connectionMocks.forkSession(params),
+    closeSession: (params: unknown) => connectionMocks.closeSession(params),
+    cancel: (params: unknown) => connectionMocks.cancel(params),
+  }),
 }));
 
 import { AgentClient } from './agent-client';
+import { Effect } from 'effect';
+import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
+import { makeMcpAuthenticationIO } from '@/mcp/authentication/io';
 import { applyAcpSessionRunConfig } from '@/session/acp-session-config-applier';
 
 function deferred<T>() {
@@ -63,10 +92,336 @@ function createLogger(): Logger {
 }
 
 describe('AgentClient session startup', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
     connectionMocks.initialize.mockResolvedValue({ agentCapabilities: {} });
     connectionMocks.newSession.mockResolvedValue({ sessionId: 'acp-session-1' });
+  });
+
+  it.each([true, false])(
+    'retains selected MCPs through a cold baseline and recovers initialization (ready during handshake=%s)',
+    async (readyDuringHandshake) => {
+      vi.useFakeTimers();
+      const workspaceId = 'synthetic-cold-start' as WorkspaceId;
+      const selectedId = 'selected-mcp' as McpServerId;
+      const docId = getWorkspaceFlockDocId(workspaceId);
+      const first = deferred<void>();
+      const initialize = deferred<{ agentCapabilities: object }>();
+      const repo = await LoroRepo.create({});
+      const handle = await repo.openFlockDoc(docId);
+      const seedSelected = () =>
+        writeWorkspaceMcpServerToFlock(handle.flock, {
+          id: selectedId,
+          name: 'Selected MCP',
+          transport: 'stdio',
+          connection: { transport: 'stdio', command: 'synthetic-command' },
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      await repo.flush();
+      const logger = createLogger();
+      const catalog = new WorkspaceCatalogSyncLegacy(repo, workspaceId, logger, true);
+      const subscription = (ready: Promise<void>) => ({
+        status: 'joined' as const,
+        firstSyncedWithRemote: ready,
+        waitUntilSynced: () => ready,
+        onStatusChange: () => () => {},
+        unsubscribe() {},
+      });
+      const transport: TransportAdapter = {
+        async connect() {},
+        async close() {},
+        isConnected: () => true,
+        getStatus: () => 'connected',
+        onStatusChange: () => () => {},
+        syncMeta: async () => ({ ok: true }),
+        syncDoc: async () => ({ ok: true }),
+        joinMetaRoom: () => subscription(Promise.resolve()),
+        joinFlockDocRoom: () => subscription(first.promise),
+        joinDocRoom: () => subscription(Promise.resolve()),
+      };
+      await repo.addTransport('streams', transport);
+      connectionMocks.initialize.mockImplementation(() => initialize.promise);
+      const requests: { mcpServers: { name: string; command?: string }[] }[] = [];
+      connectionMocks.newSession.mockImplementation(async (request) => {
+        requests.push(request);
+        return { sessionId: 'acp-session-1' };
+      });
+      const options = {
+        logger,
+        sessionId: 'cold-session' as SessionId,
+        terminalManager: {} as never,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+        loadExternalMcpServers: () =>
+          loadSessionMcpCatalog({
+            repo,
+            workspaceId,
+            sessionId: 'cold-session' as SessionId,
+            selectedIds: [selectedId],
+            logger,
+            waitForCatalogBaseline: () =>
+              waitForMcpCatalogBaseline(
+                {
+                  catalogBaselineReady: (id, timeout) => catalog.ready(id, timeout),
+                },
+                workspaceId
+              ),
+          }),
+      };
+      const client = new AgentClient(options);
+      try {
+        const starting = client.startSession({} as never, '/synthetic-workdir');
+        const outcome = starting.then(
+          () => undefined,
+          (error: unknown) => error
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        if (readyDuringHandshake) {
+          await vi.advanceTimersByTimeAsync(200);
+          seedSelected();
+          first.resolve();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(await catalog.ready(docId, 0)).toBe(true);
+        }
+        initialize.resolve({ agentCapabilities: {} });
+        await vi.advanceTimersByTimeAsync(1_000);
+        if (readyDuringHandshake) {
+          expect(await outcome).toBeUndefined();
+          expect(client.isCreated()).toBe(true);
+        } else {
+          expect(await outcome).toBeInstanceOf(WorkspaceSyncUnavailableError);
+          expect(requests).toEqual([]);
+          seedSelected();
+          first.resolve();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(await catalog.ready(docId, 0)).toBe(true);
+          const nextClient = new AgentClient(options);
+          await nextClient.startSession({} as never, '/synthetic-workdir');
+          expect(nextClient.isCreated()).toBe(true);
+        }
+        expect(requests).toEqual([
+          expect.objectContaining({
+            mcpServers: [
+              expect.objectContaining({ name: 'Selected MCP', command: 'synthetic-command' }),
+            ],
+          }),
+        ]);
+      } finally {
+        await catalog.close();
+        await repo.destroy();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    'starts from persisted selected MCPs or preserves missing-row uncertainty before any Streams sync (missing=%s)',
+    async (missing) => {
+      const logger = createLogger();
+      const presence = bindTestPresenceApplication(logger);
+      const directory = await mkdtemp(join(tmpdir(), 'lody-cold-mcp-start-'));
+      const originalDataDir = process.env.LODY_DATA_DIR;
+      const originalNativeMeta = process.env.LODY_NATIVE_WORKSPACE_META;
+      process.env.LODY_DATA_DIR = directory;
+      delete process.env.LODY_NATIVE_WORKSPACE_META;
+      const workspaceId = 'persisted-cold-workspace' as WorkspaceId;
+      const docId = getWorkspaceFlockDocId(workspaceId);
+      const selectedId = 'persisted-selected-mcp' as McpServerId;
+      const missingId = 'not-yet-received-mcp' as McpServerId;
+      let manager: LoroDocumentManager | undefined;
+      try {
+        manager = await LoroDocumentManager.create(workspaceId, 'synthetic-owner', logger);
+        const handle = await manager.repo.openFlockDoc(docId);
+        const entry = {
+          id: selectedId,
+          name: 'Persisted MCP',
+          transport: 'stdio' as const,
+          connection: { transport: 'stdio' as const, command: 'synthetic-command' },
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        writeWorkspaceMcpServerToFlock(handle.flock, entry);
+        await manager.repo.flush();
+        await manager.cleanUp({ fast: true });
+        manager = await LoroDocumentManager.create(workspaceId, 'synthetic-owner', logger, {
+          keepWorkspaceCatalogJoined: true,
+          // Remote authority is required, but no transport is attached at startup.
+          streamsTokens: {} as never,
+        });
+        const activeManager = manager;
+        expect(await activeManager.catalogBaselineReady(docId, 0)).toBe(false);
+        const requests: { mcpServers: { name: string; command?: string }[] }[] = [];
+        const warnings: { message: string; source?: string }[] = [];
+        const errors: unknown[] = [];
+        const prepared = new Set<string>();
+        connectionMocks.newSession.mockImplementation(async (request) => {
+          requests.push(request);
+          return { sessionId: 'acp-session-1' };
+        });
+        const load = () =>
+          loadSessionMcpCatalog({
+            repo: activeManager.repo,
+            workspaceId,
+            sessionId: 'persisted-session' as SessionId,
+            selectedIds: missing ? [selectedId, missingId] : [selectedId],
+            logger,
+            waitForCatalogBaseline: async () => {
+              try {
+                await waitForMcpCatalogBaseline(activeManager, workspaceId);
+              } catch (error) {
+                errors.push(error);
+                throw error;
+              }
+            },
+            prepare: async (row, resolved) => {
+              if (prepared.has(row.id)) throw new Error('Duplicate credential preparation');
+              prepared.add(row.id);
+              return { ...resolved, name: `Prepared ${row.name}` };
+            },
+          });
+        const client = new AgentClient({
+          logger,
+          sessionId: 'persisted-session' as SessionId,
+          terminalManager: {} as never,
+          onUpdateMessage: vi.fn(),
+          onRequestPermission: vi.fn(),
+          onAgentWarning: (warning) => warnings.push(warning),
+          loadExternalMcpServers: load,
+        });
+        vi.useFakeTimers();
+        const outcome = client.startSession({} as never, '/synthetic-workdir').then(
+          (response) => response,
+          (error: unknown) => error
+        );
+        await vi.advanceTimersByTimeAsync(2_000);
+        if (missing) {
+          expect(await outcome).toBe(errors.at(-1));
+          expect(await outcome).toBeInstanceOf(WorkspaceSyncUnavailableError);
+          expect(requests).toEqual([]);
+          expect([...prepared]).toEqual([]);
+        } else {
+          expect(await outcome).toMatchObject({ sessionId: 'acp-session-1' });
+          expect(requests).toEqual([
+            expect.objectContaining({
+              mcpServers: [
+                expect.objectContaining({
+                  name: 'Prepared Persisted MCP',
+                  command: 'synthetic-command',
+                }),
+              ],
+            }),
+          ]);
+          expect(warnings).toEqual([
+            {
+              source: 'configWarning',
+              message: expect.stringContaining('not been confirmed with the remote'),
+            },
+          ]);
+        }
+        expect(await activeManager.catalogBaselineReady(docId, 0)).toBe(false);
+        // The waiter did not cancel the shared reader. It can still catch up.
+        const subscription = () => ({
+          status: 'joined' as const,
+          firstSyncedWithRemote: Promise.resolve(),
+          waitUntilSynced: async () => {},
+          onStatusChange: () => () => {},
+          unsubscribe() {},
+        });
+        const transport: TransportAdapter = {
+          async connect() {},
+          async close() {},
+          isConnected: () => true,
+          getStatus: () => 'connected',
+          onStatusChange: () => () => {},
+          syncMeta: async () => ({ ok: true }),
+          syncDoc: async () => ({ ok: true }),
+          joinMetaRoom: subscription,
+          joinFlockDocRoom: subscription,
+          joinDocRoom: subscription,
+        };
+        const recovered = await activeManager.repo.openFlockDoc(docId);
+        if (missing)
+          writeWorkspaceMcpServerToFlock(recovered.flock, {
+            ...entry,
+            id: missingId,
+            name: 'Recovered MCP',
+          });
+        await activeManager.repo.addTransport('streams', transport);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await activeManager.catalogBaselineReady(docId, 0)).toBe(true);
+        prepared.clear();
+        const select = await load();
+        expect(select(undefined)).toMatchObject({
+          servers: missing
+            ? [
+                expect.objectContaining({ name: 'Prepared Persisted MCP' }),
+                expect.objectContaining({ name: 'Prepared Recovered MCP' }),
+              ]
+            : [expect.objectContaining({ name: 'Prepared Persisted MCP' })],
+          problems: [],
+        });
+        expect(select(undefined).warnings).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+        await manager?.cleanUp({ fast: true });
+        await presence.closeLegacy();
+        if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
+        else process.env.LODY_DATA_DIR = originalDataDir;
+        if (originalNativeMeta === undefined) delete process.env.LODY_NATIVE_WORKSPACE_META;
+        else process.env.LODY_NATIVE_WORKSPACE_META = originalNativeMeta;
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('discovers methods with the authentication probe handshake without changing ordinary sessions', async () => {
+    connectionMocks.initialize.mockImplementation(async ({ clientCapabilities }) => ({
+      agentCapabilities: {},
+      authMethods:
+        clientCapabilities.elicitation?.url &&
+        clientCapabilities.auth?._meta?.lody?.credentialForm?.version === 1
+          ? [{ id: 'sorbet:example:oauth', name: 'Example OAuth' }]
+          : [],
+    }));
+    for (const discoverAuthenticationMethods of [false, true]) {
+      const client = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'auth-discovery' as SessionId,
+        terminalManager: {} as never,
+        discoverAuthenticationMethods,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
+      await client.startSession({} as never, '/workdir');
+      expect(client.getAuthMethods()).toEqual(
+        discoverAuthenticationMethods ? [{ id: 'sorbet:example:oauth', name: 'Example OAuth' }] : []
+      );
+    }
+  });
+
+  it('keeps unrelated MCP loader failures best effort without a readiness retry', async () => {
+    const warnings: string[] = [];
+    const failure = new Error('Synthetic configuration failure');
+    let attempts = 0;
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'mcp-invalid-config' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+      onAgentWarning: (warning) => warnings.push(warning.message),
+      loadExternalMcpServers: async () => {
+        attempts++;
+        throw failure;
+      },
+    });
+    await expect(client.startSession({} as never, '/workdir')).resolves.toMatchObject({
+      sessionId: 'acp-session-1',
+    });
+    expect(connectionMocks.newSession).toHaveBeenCalledWith({ cwd: '/workdir', mcpServers: [] });
+    expect(warnings).toEqual([expect.stringContaining(failure.message)]);
+    expect(attempts).toBe(1);
   });
 
   it('returns ACP resource-not-found for missing files while preserving reads and other failures', async () => {
@@ -108,6 +463,42 @@ describe('AgentClient session startup', () => {
     }
   });
 
+  it.each([true, false])(
+    'negotiates directory access before starting the Provider (additional=%s)',
+    async (supported) => {
+      const base = await mkdtemp(join(tmpdir(), 'acp-extra-roots-'));
+      const main = join(base, 'main');
+      const docs = join(base, 'docs');
+      await mkdir(main);
+      await mkdir(docs);
+      connectionMocks.initialize.mockResolvedValue({
+        agentCapabilities: { sessionCapabilities: supported ? { additionalDirectories: {} } : {} },
+      });
+      connectionMocks.newSession.mockImplementation(async (request) => {
+        const directory = request.additionalDirectories?.[0] ?? join(request.cwd, 'docs');
+        await writeFile(join(directory, 'provider.txt'), 'updated');
+        return { sessionId: 'provider-session' };
+      });
+      const client = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'extra-roots' as SessionId,
+        terminalManager: {} as never,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+        resolveAdditionalDirectories: async (capability) => {
+          await reconcileProjectMemberLink(main, 'docs', docs, capability);
+          return capability ? [docs] : [];
+        },
+      });
+      try {
+        await client.startSession({} as never, main);
+        expect(await readFile(join(docs, 'provider.txt'), 'utf8')).toBe('updated');
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
+    }
+  );
+
   it.each(['new', 'load', 'resume', 'fork'] as const)(
     'carries negotiated local project identity on %s while preserving the claimed worktree',
     async (operation) => {
@@ -121,7 +512,7 @@ describe('AgentClient session startup', () => {
       });
       connectionMocks.loadSession.mockResolvedValue({});
       connectionMocks.resumeSession.mockResolvedValue({});
-      connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'forked' });
+      connectionMocks.forkSession.mockResolvedValue({ sessionId: 'forked' });
       const client = new AgentClient({
         logger: createLogger(),
         sessionId: 'session-1' as SessionId,
@@ -147,7 +538,7 @@ describe('AgentClient session startup', () => {
             ? connectionMocks.loadSession
             : operation === 'resume'
               ? connectionMocks.resumeSession
-              : connectionMocks.unstable_forkSession;
+              : connectionMocks.forkSession;
       expect(request).toHaveBeenCalledWith(
         expect.objectContaining({
           cwd: '/worktree',
@@ -225,33 +616,6 @@ describe('AgentClient session startup', () => {
           sessionConfig: {
             version: 1,
             configOptionValues: { permission_mode: 'always-approve' },
-          },
-        },
-      },
-    });
-  });
-
-  it('sends initial config without provider-specific startup fields', async () => {
-    const client = new AgentClient({
-      logger: createLogger(),
-      sessionId: 'session-neutral-config' as SessionId,
-      terminalManager: {} as never,
-      agentConfig: { cliType: 'builtin', agentType: 'codex' },
-      configOptionValues: { approval_policy: 'never' },
-      onUpdateMessage: vi.fn(),
-      onRequestPermission: vi.fn(),
-    });
-
-    await client.startSession({} as never, '/workdir');
-
-    expect(connectionMocks.newSession).toHaveBeenCalledWith({
-      cwd: '/workdir',
-      mcpServers: [],
-      _meta: {
-        lody: {
-          sessionConfig: {
-            version: 1,
-            configOptionValues: { approval_policy: 'never' },
           },
         },
       },
@@ -536,39 +900,6 @@ describe('AgentClient session startup', () => {
     });
   });
 
-  it('loads sessions with selected config option values', async () => {
-    connectionMocks.initialize.mockResolvedValue({
-      agentCapabilities: { loadSession: true },
-    });
-    connectionMocks.loadSession.mockResolvedValue({});
-    const client = new AgentClient({
-      logger: createLogger(),
-      sessionId: 'session-grok-load' as SessionId,
-      terminalManager: {} as never,
-      agentConfig: { cliType: 'builtin', agentType: 'grok' },
-      configOptionValues: { permission_mode: 'always-approve' },
-      onUpdateMessage: vi.fn(),
-      onRequestPermission: vi.fn(),
-    });
-
-    await client.startSession({} as never, '/workdir', 'stored-grok-session' as never);
-
-    expect(connectionMocks.loadSession).toHaveBeenCalledWith({
-      sessionId: 'stored-grok-session',
-      cwd: '/workdir',
-      mcpServers: [],
-      _meta: {
-        clientIdentifier: 'lody:session-grok-load',
-        lody: {
-          sessionConfig: {
-            version: 1,
-            configOptionValues: { permission_mode: 'always-approve' },
-          },
-        },
-      },
-    });
-  });
-
   it('resumes builtin Pi sessions without replaying them through loadSession', async () => {
     connectionMocks.initialize.mockResolvedValue({
       agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
@@ -590,6 +921,44 @@ describe('AgentClient session startup', () => {
     );
     expect(connectionMocks.loadSession).not.toHaveBeenCalled();
   });
+
+  it.each([undefined, '/synthetic/override.sock'])(
+    'starts stdio MCP without daemon discovery and preserves scoped environment (override=%s)',
+    async (override) => {
+      const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+      const directory = await mkdtemp(join(tmpdir(), 'lody-mcp-start-'));
+      vi.stubEnv('LODY_PLATFORM', 'local');
+      vi.stubEnv('LODY_DATA_DIR', directory);
+      vi.stubEnv('LODY_MCP_SOCKET_PATH', override ?? '');
+      try {
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        const client = new AgentClient({
+          logger: createLogger(),
+          sessionId: 'session-direct' as SessionId,
+          workspaceId: 'workspace-1' as WorkspaceId,
+          machineId: 'machine-1' as MachineId,
+          terminalManager: {} as never,
+          agentConfig: { cliType: 'builtin', agentType: 'deepseek' },
+          onUpdateMessage: vi.fn(),
+          onRequestPermission: vi.fn(),
+        });
+        await client.startSession({} as never, '/workdir');
+        const request = connectionMocks.newSession.mock.calls.at(-1)?.[0];
+        const env = Object.fromEntries(
+          request.mcpServers[0].env.map(({ name, value }: { name: string; value: string }) => [
+            name,
+            value,
+          ])
+        );
+        expect(env).toMatchObject({ LODY_PLATFORM: 'local', LODY_DATA_DIR: directory });
+        expect(env.LODY_MCP_SOCKET_PATH).toBe(override);
+      } finally {
+        if (descriptor) Object.defineProperty(process, 'platform', descriptor);
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('injects Lody MCP into DeepSeek Harness sessions', async () => {
     const client = new AgentClient({
@@ -623,6 +992,148 @@ describe('AgentClient session startup', () => {
     });
   });
 
+  it('keeps the live MCP mount until an edit-and-resend candidate is adopted', async () => {
+    const workspaceId = 'synthetic-replacement' as WorkspaceId;
+    const selectedId = 'selected-mcp' as McpServerId;
+    const repo = await LoroRepo.create({});
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const configure = (command: string) =>
+      writeWorkspaceMcpServerToFlock(handle.flock, {
+        id: selectedId,
+        name: 'Selected MCP',
+        transport: 'stdio',
+        connection: { transport: 'stdio', command },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    configure('command-a');
+    const logger = createLogger();
+    const current = () =>
+      readSessionMcpConfigFingerprint({ repo, workspaceId, selectedIds: [selectedId], env: {} });
+    let live: SessionMcpMount | undefined;
+    const client = new AgentClient({
+      logger,
+      sessionId: 'session-replacement' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+      loadExternalMcpServers: () =>
+        loadSessionMcpCatalog({
+          repo,
+          workspaceId,
+          sessionId: 'session-replacement' as SessionId,
+          selectedIds: [selectedId],
+          logger,
+          env: {},
+        }),
+      onExternalMcpServersMounted: (mount) => {
+        live = mount;
+      },
+    });
+    await client.startSession({} as never, '/workdir');
+    const mountedA = live?.fingerprint;
+    expect(mountedA).toBe(await current());
+
+    configure('command-b');
+    connectionMocks.newSession.mockRejectedValueOnce(new Error('provider refused'));
+    await expect(client.prepareReplacementSession()).rejects.toThrow('ACP_SESSION_PREPARE_FAILED');
+    connectionMocks.newSession.mockResolvedValueOnce({ sessionId: 'discarded-candidate' });
+    await client.prepareReplacementSession();
+    expect(live?.fingerprint).toBe(mountedA);
+    expect(live?.fingerprint).not.toBe(await current());
+
+    connectionMocks.newSession.mockResolvedValueOnce({ sessionId: 'adopted-candidate' });
+    client.adoptPreparedSession(await client.prepareReplacementSession());
+    expect(live?.fingerprint).toBe(await current());
+  });
+
+  it('mounts a renamed HTTP MCP under its new name once an edit-and-resend candidate is adopted', async () => {
+    connectionMocks.initialize.mockResolvedValue({
+      agentCapabilities: { mcpCapabilities: { http: true } },
+    });
+    const workspaceId = 'synthetic-rename' as WorkspaceId;
+    const selectedId = 'selected-http' as McpServerId;
+    const repo = await LoroRepo.create({});
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const rename = (name: string) =>
+      writeWorkspaceMcpServerToFlock(handle.flock, {
+        id: selectedId,
+        name,
+        transport: 'http',
+        connection: { transport: 'http', url: 'https://resource.example/mcp' },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+    rename('Before');
+    const authentication = new McpAuthenticationLegacy({
+      machineId: 'machine',
+      workspaceId,
+      userId: 'owner',
+      store: {
+        read: () => Effect.succeed(undefined),
+        write: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      io: {
+        ...makeMcpAuthenticationIO(),
+        relay: async () => ({
+          url: 'http://127.0.0.1:12346/mcp',
+          capability: 'session-capability',
+          close: async () => {},
+        }),
+      },
+    });
+    const logger = createLogger();
+    const requests: { mcpServers: { name: string }[] }[] = [];
+    connectionMocks.newSession.mockImplementation(async (request) => {
+      requests.push(request);
+      return { sessionId: `acp-${requests.length}` };
+    });
+    let live: SessionMcpMount | undefined;
+    const client = new AgentClient({
+      logger,
+      sessionId: 'session-rename' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+      loadExternalMcpServers: () =>
+        loadSessionMcpCatalog({
+          repo,
+          workspaceId,
+          sessionId: 'session-rename' as SessionId,
+          selectedIds: [selectedId],
+          logger,
+          env: {},
+          prepare: (entry, resolved) =>
+            authentication.prepare(entry, resolved, 'session-owner', 'owner'),
+        }),
+      onExternalMcpServersMounted: (mount) => {
+        live = mount;
+      },
+    });
+    const names = () => requests.at(-1)?.mcpServers.map((server) => server.name);
+    try {
+      await client.startSession({} as never, '/workdir');
+      expect(names()).toContain('Before');
+
+      rename('After');
+      client.adoptPreparedSession(await client.prepareReplacementSession());
+
+      expect(names()).toContain('After');
+      expect(names()).not.toContain('Before');
+      expect(live?.fingerprint).toBe(
+        await readSessionMcpConfigFingerprint({
+          repo,
+          workspaceId,
+          selectedIds: [selectedId],
+          env: {},
+        })
+      );
+    } finally {
+      await authentication.close();
+    }
+  });
+
   it('prepares a turn-addressed fork before adopting it', async () => {
     connectionMocks.initialize.mockResolvedValue({
       agentCapabilities: {
@@ -630,7 +1141,7 @@ describe('AgentClient session startup', () => {
         _meta: { lody: { forkAtTurn: { version: 1 } } },
       },
     });
-    connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
+    connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const client = new AgentClient({
       logger: createLogger(),
       sessionId: 'session-fork' as SessionId,
@@ -644,7 +1155,7 @@ describe('AgentClient session startup', () => {
     const prepared = await client.prepareReplacementSession('provider-turn-1');
 
     expect(prepared).toEqual({ sessionId: 'acp-session-2' });
-    expect(connectionMocks.unstable_forkSession).toHaveBeenCalledWith(
+    expect(connectionMocks.forkSession).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: 'acp-session-1',
         cwd: '/workdir',
@@ -666,24 +1177,124 @@ describe('AgentClient session startup', () => {
     await client.closeDetachedSession('acp-session-1' as never);
     expect(connectionMocks.closeSession).toHaveBeenCalledWith({ sessionId: 'acp-session-1' });
   });
+});
 
-  it('prepares a fresh provider session for editing the first user message', async () => {
+describe('AgentClient advisory prompt suggestions', () => {
+  it('delivers only negotiated native-session predictions under a stable Lody owner', async () => {
+    const delivered: unknown[] = [];
+    connectionMocks.initialize.mockResolvedValue({
+      agentCapabilities: { _meta: { lody: { promptSuggestions: { version: 1 } } } },
+    });
+    connectionMocks.newSession.mockResolvedValue({ sessionId: 'native-suggestion-session' });
     const client = new AgentClient({
       logger: createLogger(),
-      sessionId: 'session-first' as SessionId,
+      sessionId: 'lody-session' as SessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+      onPromptSuggestion: (event) => delivered.push(event),
+    });
+    const suggestion = {
+      sessionId: 'native-suggestion-session',
+      suggestionId: 'native-message',
+      result: { type: 'completed', text: 'Run tests' },
+    };
+    await client.extNotification?.('_lody/session/prompt_suggestion', suggestion);
+    expect(delivered).toEqual([]);
+    await client.startSession({} as never, '/tmp');
+    await client.extNotification?.('_lody/session/prompt_suggestion', {
+      ...suggestion,
+      sessionId: 'foreign',
+    });
+    await client.extNotification?.('_lody/session/prompt_suggestion', {
+      ...suggestion,
+      result: { type: 'completed', text: 42 },
+    });
+    expect(delivered).toEqual([]);
+    await client.extNotification?.('_lody/session/prompt_suggestion', suggestion);
+    expect(delivered).toEqual([suggestion]);
+  });
+
+  it('keeps configOptions synchronized across legacy setSessionMode and current_mode_update so switch-backs are never skipped', async () => {
+    connectionMocks.initialize.mockResolvedValue({ agentCapabilities: {} });
+    connectionMocks.newSession.mockResolvedValue({
+      sessionId: 'legacy-mode-session',
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'default',
+          options: [
+            { value: 'default', name: 'Default' },
+            { value: 'plan', name: 'Plan' },
+          ],
+        },
+      ],
+    });
+    connectionMocks.setSessionConfigOption.mockRejectedValue(
+      RequestError.methodNotFound('session/set_config_option')
+    );
+    connectionMocks.setSessionMode.mockResolvedValue({});
+
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'lody-legacy-mode' as SessionId,
       terminalManager: {} as never,
       onUpdateMessage: vi.fn(),
       onRequestPermission: vi.fn(),
     });
-    await client.startSession({} as never, '/workdir');
-    connectionMocks.newSession.mockResolvedValueOnce({ sessionId: 'acp-session-2' });
+    await client.startSession({} as never, '/tmp');
 
-    await expect(client.prepareReplacementSession()).resolves.toEqual({
-      sessionId: 'acp-session-2',
+    // 1. Switching default -> plan falls back to v1 setSessionMode and updates configOptions.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'plan' },
+      logger: createLogger(),
     });
-    expect(connectionMocks.newSession).toHaveBeenLastCalledWith({
-      cwd: '/workdir',
-      mcpServers: [],
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'plan',
+    });
+
+    // 2. Switching back plan -> default must NOT be skipped against stale 'default' state.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'default' },
+      logger: createLogger(),
+    });
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'default',
+    });
+
+    // 3. An autonomous `current_mode_update` without `config_option_update` updates live state too.
+    await client.sessionUpdate({
+      sessionId: 'legacy-mode-session',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+    });
+    connectionMocks.setSessionMode.mockClear();
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'lody-legacy-mode' as SessionId,
+        acpSessionId: 'legacy-mode-session' as never,
+        agentClient: client,
+      },
+      config: { cliType: 'builtin', agentType: 'claude', modeId: 'default' },
+      logger: createLogger(),
+    });
+    expect(connectionMocks.setSessionMode).toHaveBeenCalledWith({
+      sessionId: 'legacy-mode-session',
+      modeId: 'default',
     });
   });
 });

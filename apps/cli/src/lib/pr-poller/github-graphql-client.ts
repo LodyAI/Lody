@@ -1,3 +1,4 @@
+import { parseWorkflowRuns, type WorkflowRunObservation } from './workflow-runs';
 import { Effect, Semaphore, Result, Schema } from 'effect';
 import {
   getServerNow,
@@ -19,51 +20,14 @@ import type { PrPollBatchQuery } from './graphql-batch-builder';
  * management, and full error bodies are available for the error taxonomy.
  */
 
-/** One PR observation: lifecycle + head CI rollup + mergeability, from one response. */
-export type PrObservation = {
-  number: number;
-  url: string;
-  status: PrStatus;
-  headRefName: string;
-  updatedAt: string;
-  /** Rollup CI state of the head commit; null when the commit has no checks. */
-  ciState: SessionPullRequestCiState | null;
-  /** Merge/conflict state; null while GitHub is still computing it (or for drafts). */
-  mergeState: SessionPullRequestMergeState | null;
-};
+import type {
+  ParsedPrPollBatch,
+  PrObservation,
+  PrPollErrorKind,
+  PrPollQueryOutcome,
+} from './pr-poll-provider';
 
-export type ParsedPrPollBatch = {
-  /**
-   * One entry per requested status alias. `ok: true, pr: null` is a CONFIRMED
-   * GitHub null (deleted/moved PR); `ok: false` is a malformed/missing alias —
-   * a target-local failure that must not count as a successful refresh.
-   */
-  pullRequests: Array<{ prNumber: number; pr: PrObservation | null; ok: boolean }>;
-  /**
-   * One entry per discovered branch; newest open first, then newest
-   * merged/closed. `ok: false` means one of the branch's aliases was
-   * missing/malformed — candidates are discarded and the branch must not be
-   * treated as a confirmed empty discovery.
-   */
-  discoveries: Array<{ branch: string; prs: PrObservation[]; ok: boolean }>;
-  rateLimit: { cost: number; remaining: number; limit: number; resetAtMs: number | null } | null;
-};
-
-/**
- * Error taxonomy. No "dead until restart" outcome exists:
- * - `rate-limited`: freeze the scope until `resetAtMs` (null → caller's default freeze).
- * - `repo-not-found-or-forbidden`: cooldown 15 min → exponential backoff, cap 2 h, reset on success.
- * - `token-invalid`: invalidate the cached token, re-fetch, retry once; then same cooldown schedule.
- * - `network-error`: retry next cycle (also covers timeouts and malformed bodies).
- */
-export type PrPollQueryOutcome =
-  | { kind: 'success'; batch: ParsedPrPollBatch }
-  | { kind: 'rate-limited'; resetAtMs: number | null; message: string }
-  | { kind: 'repo-not-found-or-forbidden'; message: string }
-  | { kind: 'token-invalid'; message: string }
-  | { kind: 'network-error'; message: string };
-
-export type PrPollErrorKind = Exclude<PrPollQueryOutcome['kind'], 'success'>;
+export type { ParsedPrPollBatch, PrObservation, PrPollErrorKind, PrPollQueryOutcome };
 
 /** Identical mapping to `pr-detector.ts`: MERGED→merged, CLOSED→closed, isDraft→draft, else open. */
 export function mapPullRequestStatus(state: string, isDraft: boolean): PrStatus | null {
@@ -142,8 +106,12 @@ const PullRequestNodeSchema = Schema.Struct({
   isDraft: Schema.Boolean,
   updatedAt: Schema.String,
   headRefName: Schema.String,
+  headRefOid: Schema.optional(Schema.String),
+  headRepository: Schema.optional(Schema.NullOr(Schema.Struct({ nameWithOwner: Schema.String }))),
   mergeable: Schema.NullOr(Schema.String),
   mergeStateStatus: Schema.NullOr(Schema.String),
+  isInMergeQueue: Schema.optional(Schema.Boolean),
+  mergeQueueEntry: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.String }))),
   commits: Schema.Struct({
     nodes: Schema.Array(
       Schema.Struct({
@@ -190,7 +158,8 @@ function projectPullRequestNode(
   node: Schema.Schema.Type<typeof PullRequestNodeSchema>
 ): PrObservation | null {
   const status = mapPullRequestStatus(node.state, node.isDraft);
-  if (!status) {
+  const updatedAtMs = Date.parse(node.updatedAt);
+  if (!status || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) {
     return null;
   }
   const rollupState = node.commits.nodes[0]?.commit.statusCheckRollup?.state;
@@ -199,8 +168,13 @@ function projectPullRequestNode(
     url: node.url,
     status,
     headRefName: node.headRefName,
+    headSha: node.headRefOid,
+    headRepository: node.headRepository?.nameWithOwner.toLowerCase(),
     updatedAt: node.updatedAt,
     ciState: mapStatusCheckRollupState(rollupState),
+    ...(status === 'open' && Boolean(node.isInMergeQueue || node.mergeQueueEntry)
+      ? { queuedForMerge: true as const }
+      : {}),
     mergeState: mapMergeState({
       mergeStateStatus: node.mergeStateStatus,
       mergeable: node.mergeable,
@@ -403,6 +377,82 @@ export class GitHubGraphQlClient {
   async executeBatch(batch: PrPollBatchQuery, token: string): Promise<PrPollQueryOutcome> {
     return await Effect.runPromise(
       Semaphore.withPermits(this.semaphore, 1)(Effect.promise(() => this.doFetch(batch, token)))
+    );
+  }
+
+  async executeWorkflows(
+    repoFullName: string,
+    headSha: string,
+    token: string
+  ): Promise<PrPollQueryOutcome> {
+    return Effect.runPromise(
+      Semaphore.withPermits(
+        this.semaphore,
+        1
+      )(
+        Effect.tryPromise(async (): Promise<PrPollQueryOutcome> => {
+          if (
+            !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoFullName) ||
+            !/^[a-f0-9]{40,64}$/i.test(headSha)
+          )
+            return { kind: 'network-error', message: 'Invalid workflow repository' } as const;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+          try {
+            const response = await this.fetchFn(
+              `https://api.github.com/repos/${repoFullName}/actions/runs?per_page=100&head_sha=${headSha}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: 'application/vnd.github+json',
+                },
+                signal: controller.signal,
+                redirect: 'error',
+              }
+            );
+            if (response.status === 401)
+              return { kind: 'token-invalid', message: 'Workflow credential rejected' } as const;
+            if (response.status === 429 || response.headers.get('x-ratelimit-remaining') === '0')
+              return {
+                kind: 'rate-limited',
+                resetAtMs: Number(response.headers.get('x-ratelimit-reset')) * 1000 || null,
+                message: 'Workflow observation rate limited',
+              } as const;
+            if (response.status === 403 || response.status === 404)
+              return {
+                kind: 'repo-not-found-or-forbidden',
+                message: 'Workflow observation unavailable',
+              } as const;
+            if (!response.ok)
+              return { kind: 'network-error', message: 'Workflow request failed' } as const;
+            const result = parseWorkflowRuns(await response.json(), repoFullName);
+            return {
+              kind: 'success',
+              batch: {
+                pullRequests: [],
+                discoveries: [],
+                workflowRuns: result.runs,
+                workflowGap: result.gap,
+                rateLimit: {
+                  cost: 1,
+                  remaining: Number(response.headers.get('x-ratelimit-remaining') ?? 0),
+                  limit: Number(response.headers.get('x-ratelimit-limit') ?? 5000),
+                  resetAtMs: Number(response.headers.get('x-ratelimit-reset')) * 1000 || null,
+                },
+              },
+            } as const;
+          } finally {
+            clearTimeout(timer);
+          }
+        }).pipe(
+          Effect.catch(() =>
+            Effect.succeed({
+              kind: 'network-error',
+              message: 'Workflow transport unavailable',
+            } as const)
+          )
+        )
+      )
     );
   }
 

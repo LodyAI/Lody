@@ -19,7 +19,7 @@ writes. Production GitHub and Windows end-to-end behavior remain unverified.
 
 The [draft contract](../../../../specs/github-identity-fallback.md) replaces the
 fail-closed-on-policy-outage decision in
-[policy recovery](../bug-fix/2026-10-01-github-policy-recovery.md).
+policy recovery.
 Lower-priority credentials may have broader rights. This is the requested
 availability policy, not evidence that the original identity-service fault is fixed.
 Machine eligibility still comes from matching trusted conversation/machine owners;
@@ -60,7 +60,7 @@ the missing helper, so its passing result did not validate production preparatio
 
 Owner refresh now updates shell eligibility and context together. A changed owner
 retires the existing runtime (including terminals holding old environment tokens)
-and fails the current operation explicitly; the next turn can create a fresh runtime.
+before the same turn can submit its pending prompt under a fresh lease.
 Participant changes without owner transfer do not terminate the runtime.
 Session and host preparation install the same pinned managed helper for Git credential
 requests, including LFS paths; non-owner host children also scrub inherited GitHub

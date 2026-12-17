@@ -1,9 +1,13 @@
+import { installAttachmentWorkspaceAccess } from '../src/lib/attachment-workspace-access';
+import * as electronIpc from '../src/lib/electron-ipc-client';
+import { acceptSessionUserTurn } from '../src/lib/session-send-admission';
+import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { LoroDoc } from 'loro-crdt';
 import {
   getSessionRoomId,
-  SESSION_FILE_MAX_COUNT,
+  getMachineRoomId,
   type MachineId,
   type SessionHistory,
   type SessionId,
@@ -11,7 +15,8 @@ import {
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
-import { finalizePreparedSend } from '../src/lib/session-attachment-preparation';
+import { snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
+
 import {
   clearSessionImageCache,
   peekSessionImageUrl,
@@ -21,6 +26,8 @@ import type { WorkspaceId } from '@lody/shared';
 import { createWorkspacePendingSends } from '../src/providers/workspace-pending-sends';
 import type { PendingSessionSend, PendingSessionSends } from '../src/lib/session-pending-sends';
 import type { SessionSendRuntime } from '../src/lib/session-send-delivery';
+import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
+import { initI18n } from '../src/i18n';
 
 const upload = vi.hoisted(() => ({
   run: undefined as undefined | ((file: File, signal: AbortSignal) => Promise<unknown>),
@@ -36,38 +43,51 @@ const local = vi.hoisted(() => ({
   files: [] as string[],
   fail: false,
 }));
-vi.mock('../src/lib/electron-session-file-sender', () => ({
-  canUseElectronLocalFileSend: () => local.enabled,
-  sendSessionFileToLocalRuntime: async ({ file }: { file: File }) => {
-    if (local.fail) return { ok: false, error: 'Local handoff failed' };
-    local.files.push(await file.text());
-    return {
-      ok: true,
-      files: [
-        {
-          type: 'file',
-          transport: 'local',
-          fileId: file.name,
-          fileName: file.name,
-          mimeType: file.type,
-          sizeBytes: file.size,
-          machineId: 'machine',
-          sha256: 'a'.repeat(64),
-          textPreview: false,
-          uploadedAt: 1,
-        },
-      ],
-    };
-  },
-}));
+vi.mock('../src/lib/electron', () => ({ isElectronRenderer: () => local.enabled }));
 
 const cleanup: Array<() => Promise<void>> = [];
-beforeEach(() => { vi.stubGlobal('indexedDB', new IDBFactory()); });
+beforeEach(() => {
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.spyOn(electronIpc, 'getIpcServices').mockReturnValue({
+    localProjects: {
+      resolveLocalImage: async () => {
+        throw new Error('Local image snapshot unavailable');
+      },
+      prepareLocalImage: async (args: {
+        workspaceId: string;
+        sessionId: string;
+        machineId: string;
+        imageId: string;
+        fileName: string;
+        mimeType: string;
+        source: { bytes: ArrayBuffer };
+      }) => {
+        expect(args).not.toHaveProperty('turnId');
+        if (local.fail) return { ok: false, error: 'Local handoff failed' };
+        local.files.push(new TextDecoder().decode(args.source.bytes));
+        return {
+          ok: true,
+          image: {
+            imageId: args.imageId,
+            localImageId: args.imageId,
+            transport: 'local',
+            machineId: args.machineId,
+            storageSessionId: args.sessionId,
+            fileName: args.fileName,
+            mimeType: args.mimeType,
+            sizeBytes: args.source.bytes.byteLength,
+          },
+        };
+      },
+    },
+  } as never);
+});
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
   Object.assign(local, { enabled: false, machineId: null, files: [], fail: false });
   upload.run = undefined;
   clearSessionImageCache();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -78,7 +98,7 @@ const MACHINE = 'machine' as MachineId;
  * The real workspace pending queue over a runtime whose session documents are
  * real Loro docs: "written" means present in that document's history.
  */
-function fixture() {
+function fixture(encrypted = false, token: string | null = 'token') {
   const sessions = new Map<SessionId, ReturnType<typeof createConversationSession>>();
   const docs: LoroDoc[] = [];
   const open = (sessionId: SessionId) => {
@@ -93,6 +113,7 @@ function fixture() {
   };
   const metas = new Map<string, Record<string, unknown>>([
     [getSessionRoomId(SESSION), { id: SESSION, machineId: MACHINE }],
+    [getMachineRoomId(MACHINE), { protocolCapabilities: {} }],
   ]);
   const resources = createSessionSendResources({
     acquire: async (sessionId) => {
@@ -109,6 +130,7 @@ function fixture() {
   const dispatched: string[] = [];
   const dispatchListeners = new Set<() => void>();
   const runtime = {
+    contentMode: encrypted ? 'e2ee' : 'plaintext',
     sendResources: resources,
     repo: {
       getDocMeta: async (roomId: string) =>
@@ -122,6 +144,17 @@ function fixture() {
       appendSessionTurn: async (sessionId: SessionId, entry: SessionHistory) => {
         await open(sessionId).sessionData.commands.appendTurn(entry);
       },
+      updateSessionMessage: async (
+        sessionId: SessionId,
+        cid: string,
+        patch: Record<string, unknown>
+      ) => {
+        open(sessionId).mirror.setState((draft: { mq?: Array<Record<string, unknown>> }) => {
+          draft.mq = (draft.mq ?? []).map((item) =>
+            item.$cid === cid ? { ...item, ...patch, $cid: cid } : item
+          );
+        });
+      },
     },
     requestSessionDispatchTurn: async (_machine: MachineId, args: { userTurnId: string }) => {
       dispatched.push(args.userTurnId);
@@ -131,9 +164,19 @@ function fixture() {
   } as unknown as SessionSendRuntime;
   const pending = createWorkspacePendingSends({
     runtime,
+    ...(encrypted
+      ? {
+          localIdentity: {
+            accountId: 'attachment-test-account',
+            workspaceId: 'workspace',
+            genesisHash: 'a'.repeat(64),
+            signingPublicKey: 'b'.repeat(64),
+          },
+        }
+      : {}),
     accountId: 'attachment-test-account',
     workspaceId: 'workspace',
-    token: () => 'token',
+    token: () => token,
     localMachineId: () => local.machineId as MachineId | null,
   });
   cleanup.push(async () => {
@@ -154,7 +197,13 @@ function fixture() {
       dispatchListeners.add(check);
       check();
     });
-  return { pending, turns, metas, delivered };
+  const queue = (sessionId = SESSION) =>
+    (open(sessionId).mirror.getState() as { mq?: Array<Record<string, unknown>> }).mq ?? [];
+  const seedQueue = (rows: Array<Record<string, unknown>>, sessionId = SESSION) =>
+    open(sessionId).mirror.setState((draft: { mq?: Array<Record<string, unknown>> }) => {
+      draft.mq = rows;
+    });
+  return { runtime, pending, turns, metas, delivered, queue, seedQueue };
 }
 
 function until(
@@ -389,90 +438,500 @@ it('transfers a canceled first send creation to the next text message', async ()
   });
 });
 
-it('finalizing an already finalized input does not duplicate its attachment blocks', async () => {
-  const { buildDraftUserHistoryEntry } = await import('../src/lib/session-attachment-draft');
-  const value = send('only', ['image']);
-  const attachments = value.attachments.map((item) => ({
-    ...item,
-    ready: {
-      type: 'image' as const,
-      imageId: item.id,
-      mimeType: item.mimeType,
-      fileName: item.name,
-      sizeBytes: 5,
-    },
-  }));
-  const draft = buildDraftUserHistoryEntry(
-    { userId: 'account', timestamp: '2026-01-01T00:00:00Z', inputBlocks: [] },
-    attachments
+it('retains a failed same-machine image without attempting cloud fallback', async () => {
+  Object.assign(local, { enabled: true, machineId: 'machine', fail: true });
+  const f = fixture(false, null);
+  upload.run = async (file) => ready(file);
+  f.pending.enqueue(send('blocked', ['image.png']));
+  await initI18n('en');
+  const held = await failed(f.pending, 'blocked');
+  expect(f.turns()).toEqual([]);
+  // The row tells the sender which step failed and what to do, with the host's reason.
+  expect(held.error).toBe(
+    "Lody on this computer couldn't prepare this attachment (Local handoff failed). Make sure the local agent is running and up to date, then continue sending."
   );
-  expect(draft?.items).toEqual([]);
-  const first = finalizePreparedSend({ ...value, attachments });
-  expect(first.entry.items).toHaveLength(2);
-  expect(first.attachments.every((item) => item.ready && !item.source)).toBe(true);
-  const again = finalizePreparedSend({ ...value, ...first });
-  expect(again.entry.items).toEqual(first.entry.items);
-  expect(again.entry.inputConfig).toEqual(first.entry.inputConfig);
+  expect(held.attachments[0]?.error).toBe(held.error);
+  expect(await held.attachments[0]?.source?.text()).toBe('image.png');
+});
+it('uses transfer for a different or unknown desktop local identity', async () => {
+  for (const machineId of ['other', null]) {
+    Object.assign(local, { enabled: true, machineId });
+    const f = fixture();
+    upload.run = async (file) => ready(file);
+    f.pending.enqueue(send('remote-image', ['remote.png']));
+    await f.delivered('remote-image');
+    expect(local.files).toEqual([]);
+    expect(f.turns()[0]?.items).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'image', imageId: 'remote.png' })])
+    );
+  }
 });
 
-it('writes a failed cloud image through the same-machine local handoff as a file receipt', async () => {
-  Object.assign(local, { enabled: true, machineId: 'machine' });
+it('admits an already prepared local file in an encrypted workspace without uploading it', async () => {
   const f = fixture();
-  upload.run = async () => {
-    throw new Error('Image upload offline');
+  const entry = {
+    id: 'prepared-local',
+    role: 'user',
+    userId: 'account',
+    timestamp: '2026-10-27T00:00:00Z',
+    items: [{ type: 'text', text: 'local file' }],
+    fileDiff: [],
+    // The composer always names its agent; a member host signs only such an input.
+    inputConfig: {
+      inputBlocks: [{ type: 'text', text: 'local file' }],
+      cliType: 'builtin',
+      agentType: 'codex',
+    },
   };
-  f.pending.enqueue(send('local-image', ['image.png']));
-  await f.delivered('local-image');
-  expect(local.files).toEqual(['image.png']);
+  const signer = encryptedDispatchSigner();
+  const file = {
+    type: 'file',
+    transport: 'local',
+    fileId: '/local/private.txt',
+    fileName: 'private.txt',
+    mimeType: 'text/plain',
+    sizeBytes: 7,
+    sha256: 'a'.repeat(64),
+    textPreview: false,
+    uploadedAt: 1,
+    machineId: MACHINE,
+  };
+  const result = await acceptSessionUserTurn(
+    {
+      ...f.runtime,
+      workspaceId: 'workspace',
+      contentMode: 'e2ee',
+      prepareEncryptedDispatch: signer.prepareEncryptedDispatch,
+    } as unknown as WorkspaceRuntime,
+    SESSION,
+    entry as SessionHistory,
+    { kind: 'dispatch' },
+    undefined,
+    undefined,
+    [{ id: 'local', kind: 'file', name: 'private.txt', ready: file }] as never
+  );
+  expect(result).toBe('written');
   expect(f.turns()[0]?.items).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ type: 'file', transport: 'local', fileId: 'image.png' }),
-      expect.objectContaining({ type: 'text', text: 'keep local-image' }),
+      expect.objectContaining({ type: 'file', transport: 'local', fileId: '/local/private.txt' }),
+    ])
+  );
+  // The signed input carries the prepared file, so the machine runs what was signed.
+  expect(signer.signed[0]?.inputConfig.inputBlocks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'file', fileId: '/local/private.txt' }),
     ])
   );
 });
 
-it.each(['remote', 'no-capability', 'canceled', 'file-limit', 'local-failure'])(
-  'keeps the message held without local image fallback for %s',
-  async (reason) => {
-    Object.assign(local, {
-      enabled: reason !== 'no-capability',
-      machineId: reason === 'remote' ? 'other' : 'machine',
-      fail: reason === 'local-failure',
-    });
-    const f = fixture();
-    const failure =
-      reason === 'canceled'
-        ? new DOMException('Upload canceled', 'AbortError')
-        : new Error('Image upload offline');
-    upload.run = async () => {
-      throw failure;
-    };
-    const value = send('blocked', ['image.png']);
-    if (reason === 'file-limit')
-      (value.entry.inputConfig as { inputBlocks: unknown[] }).inputBlocks = Array.from(
-        { length: SESSION_FILE_MAX_COUNT },
-        (_, i) => ({
-          type: 'file',
-          fileId: `existing-${i}`,
-          fileName: 'file',
-          mimeType: 'text/plain',
-          sizeBytes: 1,
-          transport: 'local' as const,
-          machineId: 'machine',
-          sha256: 'a'.repeat(64),
-          textPreview: false,
-          uploadedAt: 1,
-        })
-      );
-    f.pending.enqueue(value);
-    const held = await failed(f.pending, 'blocked');
-    expect(local.files).toEqual([]);
+it('rejects unprotected or mismatched prepared references', async () => {
+  const f = fixture(true);
+  const value = send('rejected', ['image.png']);
+  expect(() => f.pending.enqueue({ ...value, workspaceId: 'other' })).toThrow(
+    'attachment_workspace_mismatch'
+  );
+  expect(() =>
+    f.pending.enqueue({
+      ...value,
+      historyBackend: 'roost',
+      attachments: value.attachments.map((item) => ({
+        ...item,
+        ready: { type: 'image', ...ready(new File(['x'], 'image.png')) },
+      })),
+    })
+  ).toThrow('e2ee_attachment_unprotected');
+  expect(f.pending.getSnapshot()).toEqual([]);
+  expect(f.turns()).toEqual([]);
+});
+
+it('refuses an unprotected preparation receipt without losing the draft source', async () => {
+  const f = fixture(true);
+  // An older/miswired preparation adapter returning a plaintext receipt must
+  // never be enough to commit it into encrypted conversation content.
+  upload.run = async (file) => ready(file);
+  f.pending.enqueue(send('unprotected', ['image.png']));
+  const held = await failed(f.pending, 'unprotected');
+  expect(held.error).toBe('e2ee_attachment_unprotected');
+  expect(await held.attachments[0]?.source?.text()).toBe('image.png');
+  expect(f.turns()).toEqual([]);
+  expect(local.files).toEqual([]);
+});
+
+it('keeps an unknown-mode text draft unconsumed across rejection and an explicit retry', async () => {
+  const f = fixture();
+  const mode = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  void mode.promise.catch(() => {});
+  let draft = 'C1 unaccepted draft sentinel';
+  const entry = send('unknown-text', []).entry;
+  entry.inputConfig!.inputBlocks = [{ type: 'text', text: draft }];
+  let admitted = false;
+  const runtime = {
+    ...f.runtime,
+    workspaceId: 'workspace',
+    contentMode: 'plaintext',
+    waitForContentAdmission: () => {
+      waiting.resolve();
+      return admitted ? Promise.resolve() : mode.promise;
+    },
+  } as unknown as WorkspaceRuntime;
+  const sending = acceptSessionUserTurn(
+    runtime,
+    SESSION,
+    entry,
+    { kind: 'history' },
+    undefined,
+    undefined,
+    undefined,
+    () => {
+      draft = '';
+    }
+  );
+  const rejectedSend = expect(sending).rejects.toThrow('mode unavailable');
+  void rejectedSend.catch(() => {});
+  try {
+    await Promise.race([waiting.promise, sending.catch(() => {})]);
+    expect(draft).toBe('C1 unaccepted draft sentinel');
     expect(f.turns()).toEqual([]);
-    expect(held).toMatchObject({
-      error: failure.message,
-      attachments: [expect.objectContaining({ error: failure.message })],
-    });
-    expect(held.attachments[0]?.source).toBeInstanceOf(Blob);
+    mode.reject(new Error('mode unavailable'));
+    await rejectedSend;
+    expect(draft).toBe('C1 unaccepted draft sentinel');
+    admitted = true;
+    await acceptSessionUserTurn(
+      runtime,
+      SESSION,
+      entry,
+      { kind: 'history' },
+      undefined,
+      undefined,
+      undefined,
+      () => {
+        draft = '';
+      }
+    );
+    expect(draft).toBe('');
+    expect(f.turns().map((turn) => turn.inputConfig?.inputBlocks)).toEqual([
+      [{ type: 'text', text: 'C1 unaccepted draft sentinel' }],
+    ]);
+  } finally {
+    mode.reject(new Error('mode unavailable'));
+    await sending.catch(() => {});
+    await rejectedSend.catch(() => {});
   }
-);
+});
+
+it('sends a same-machine image without cloud authentication or a cloud transfer', async () => {
+  Object.assign(local, { enabled: true, machineId: 'machine' });
+  const f = fixture(false, null);
+  upload.run = async () => {
+    throw new Error('Cloud transfer must not be selected');
+  };
+  f.pending.enqueue(send('offline-image', ['image.png']));
+  await until(f.pending, (sends) => sends.length === 0 || sends.some((s) => !!s.error));
+  expect(f.turns()[0]?.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: 'image',
+        transport: 'local',
+        machineId: MACHINE,
+        storageSessionId: SESSION,
+        mimeType: 'image/png',
+        sizeBytes: 9,
+        imageId: expect.any(String),
+        localImageId: expect.any(String),
+      }),
+      expect.objectContaining({ type: 'text', text: 'keep offline-image' }),
+    ])
+  );
+  const image = f.turns()[0]?.inputConfig?.inputBlocks?.find((block) => block.type === 'image');
+  expect(image?.imageId).toBe(image?.localImageId);
+  expect(local.files).toEqual(['image.png']);
+  if (!image) throw new Error('Expected a committed image');
+  const identity = { ...image, workspaceId: 'workspace' as WorkspaceId, sessionId: SESSION };
+  const url = peekSessionImageUrl(identity);
+  expect(url).toMatch(/^blob:/);
+  expect(
+    await getSessionImageBlobUrl({
+      ...identity,
+      transport: 'r2',
+      imageId: 'published-image',
+      token: '',
+    })
+  ).toBe(url);
+  clearSessionImageCache();
+  await expect(
+    getSessionImageBlobUrl({
+      ...identity,
+      transport: 'r2',
+      imageId: 'published-image',
+      token: '',
+    })
+  ).rejects.toThrow('Local image snapshot unavailable');
+});
+
+it('sends a same-machine image without daemon capability metadata', async () => {
+  Object.assign(local, { enabled: true, machineId: 'machine' });
+  const f = fixture(false, null);
+  f.metas.set(getMachineRoomId(MACHINE), { protocolCapabilities: {} });
+  f.pending.enqueue(send('no-capabilities', ['image.png']));
+  await f.delivered('no-capabilities');
+  expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'image', transport: 'local', machineId: MACHINE }),
+    ])
+  );
+  expect(local.files).toEqual(['image.png']);
+});
+
+it('keeps an original path without host preparation or reading file bytes', async () => {
+  const { prepareElectronLocalAttachment } = await vi.importActual<
+    typeof import('../src/lib/electron-local-attachment')
+  >('../src/lib/electron-local-attachment');
+  const expected = {
+    type: 'local_attachment' as const,
+    path: '/synthetic/original.txt',
+    machineId: 'machine',
+    kind: 'file' as const,
+    fileName: 'original.txt',
+    mimeType: 'text/plain',
+    sizeBytes: 9,
+  };
+  const bridge = vi.spyOn(electronIpc, 'getIpcServices').mockImplementation(() => {
+    throw new Error('Original paths do not need host preparation');
+  });
+  try {
+    const source = new Blob(['synthetic']);
+    source.arrayBuffer = async () => {
+      throw new Error('Original file bytes must not cross IPC');
+    };
+    await expect(
+      prepareElectronLocalAttachment({
+        workspaceId: 'workspace',
+        sessionId: 'session',
+        machineId: 'machine',
+        signal: new AbortController().signal,
+        attachment: {
+          id: 'draft',
+          kind: 'file',
+          source,
+          name: 'original.txt',
+          mimeType: 'text/plain',
+          lastModified: 0,
+          localSourcePath: '/synthetic/original.txt',
+        },
+      })
+    ).resolves.toEqual(expected);
+  } finally {
+    bridge.mockRestore();
+  }
+});
+
+it('sends a file dropped on the desktop by its original path without reading the dropped snapshot', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const dropped = new File(['synthetic'], 'report.pdf', { type: 'application/pdf' });
+  // A source app that rewrites the file after the drop leaves Chromium's
+  // snapshot unreadable; the host must read the current file from its path.
+  vi.spyOn(Blob.prototype, 'arrayBuffer').mockRejectedValue(
+    new DOMException('The requested file could not be read', 'NotReadableError')
+  );
+  const host = globalThis as { window?: unknown };
+  host.window = {
+    __LODY_WEB_UTILS__: {
+      getPathForFile: (file: File) => (file === dropped ? '/synthetic/Downloads/report.pdf' : ''),
+    },
+  };
+  const attachments = snapshotAttachmentDrafts(
+    [],
+    [{ localId: 'dropped', file: dropped, status: 'draft', progress: 0 }]
+  );
+  delete host.window;
+  const f = fixture(false, null);
+  f.pending.enqueue({ ...send('dropped-original', []), attachments });
+  await f.delivered('dropped-original');
+  expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+    expect.arrayContaining([
+      {
+        type: 'local_attachment',
+        machineId: MACHINE,
+        path: '/synthetic/Downloads/report.pdf',
+        kind: 'file',
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 9,
+      },
+    ])
+  );
+});
+
+it('admits same-machine draft attachments without cloud identity', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const remove = installAttachmentWorkspaceAccess({
+    identity: { session: { get: () => ({ status: 'unauthenticated' }) } },
+    workspaces: {},
+    e2eeWorkspaces: {},
+  } as never);
+  try {
+    const f = fixture(false, null);
+    const input = send('offline-admission', ['local.png']);
+    const result = await acceptSessionUserTurn(
+      {
+        ...f.runtime,
+        workspaceId: 'workspace',
+        pendingSends: f.pending,
+      } as unknown as WorkspaceRuntime,
+      SESSION,
+      input.entry,
+      input.delivery,
+      undefined,
+      undefined,
+      input.attachments
+    );
+    expect(result).toBe('pending');
+    await f.delivered(input.id);
+    expect(f.turns()[0]?.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'image', transport: 'local', fileName: 'local.png' }),
+      ])
+    );
+  } finally {
+    remove();
+  }
+});
+
+it('rejects a remote attachment before consuming the draft when cloud admission fails', async () => {
+  Object.assign(local, { enabled: true, machineId: 'another-machine' });
+  const remove = installAttachmentWorkspaceAccess({
+    identity: { session: { get: () => ({ status: 'unauthenticated' }) } },
+    workspaces: {},
+    e2eeWorkspaces: {},
+  } as never);
+  try {
+    const f = fixture(false, null);
+    const input = send('remote-admission', ['remote.png']);
+    await expect(
+      acceptSessionUserTurn(
+        {
+          ...f.runtime,
+          workspaceId: 'workspace',
+          pendingSends: f.pending,
+        } as unknown as WorkspaceRuntime,
+        SESSION,
+        input.entry,
+        input.delivery,
+        undefined,
+        undefined,
+        input.attachments
+      )
+    ).rejects.toThrow('attachment_workspace_mode_unverified');
+    expect(f.pending.getSnapshot()).toEqual([]);
+    expect(input.attachments[0]?.source).toBeDefined();
+    expect(f.turns()).toEqual([]);
+    expect(local.files).toEqual([]);
+  } finally {
+    remove();
+  }
+});
+
+const queuedRow = (overrides: Record<string, unknown> = {}) => ({
+  $cid: 'row-1',
+  task: 'Old text',
+  userId: 'author',
+  userName: 'Author',
+  userTurnId: 'turn-1',
+  timestamp: '2026-01-01T00:00:00Z',
+  isEditing: true,
+  editingStartedAt: 1,
+  acpSessionConfig: { prompt: 'Old text', cliType: 'builtin', agentType: 'codex' },
+  ...overrides,
+});
+const editSend = () => {
+  const base = send('turn-1', ['mock.png']);
+  return {
+    ...base,
+    // Production builds the turn from the same queued config it replaces.
+    entry: {
+      ...base.entry,
+      inputConfig: { ...base.entry.inputConfig, inputBlocks: [{ type: 'text', text: 'New text' }] },
+    } as SessionHistory,
+    delivery: { kind: 'queue' as const },
+    queueReplace: { cid: 'row-1' },
+    queue: {
+      userTurnId: 'turn-1',
+      task: 'New text',
+      userId: 'editor',
+      userName: 'Editor',
+      isEditing: false,
+      editingStartedAt: undefined,
+      acpSessionConfig: {
+        prompt: 'New text',
+        cliType: 'builtin',
+        agentType: 'codex',
+        inputBlocks: [{ type: 'text', text: 'New text' }],
+      },
+    },
+  };
+};
+
+it('holds a queued edit with a new image on its row, then replaces that row in place', async () => {
+  const f = fixture();
+  f.seedQueue([queuedRow(), queuedRow({ $cid: 'row-2', userTurnId: 'turn-2', task: 'Next' })]);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  upload.run = async (file) => {
+    started.resolve();
+    await finish.promise;
+    return ready(file);
+  };
+  f.pending.enqueue(editSend());
+  await started.promise;
+  // Until the image is ready the row keeps its old content and its lock.
+  expect(f.queue()[0]).toMatchObject({ $cid: 'row-1', task: 'Old text', isEditing: true });
+  finish.resolve();
+  await until(f.pending, (sends) => sends.length === 0);
+  const rows = f.queue();
+  expect(rows.map((row) => row.$cid)).toEqual(['row-1', 'row-2']);
+  expect(rows[0]).toMatchObject({
+    userTurnId: 'turn-1',
+    task: 'New text',
+    userId: 'editor',
+    userName: 'Editor',
+    isEditing: false,
+  });
+  expect((rows[0]!.acpSessionConfig as { inputBlocks: unknown[] }).inputBlocks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'image', imageId: 'mock.png' }),
+      expect.objectContaining({ type: 'text', text: 'New text' }),
+    ])
+  );
+  // An edit never appends a turn or a second row.
+  expect(f.turns()).toEqual([]);
+});
+
+it('fails a held edit visibly when its row was already sent or removed', async () => {
+  const f = fixture();
+  f.seedQueue([queuedRow()]);
+  const finish = Promise.withResolvers<void>();
+  upload.run = async (file) => {
+    await finish.promise;
+    return ready(file);
+  };
+  f.pending.enqueue(editSend());
+  f.seedQueue([]);
+  finish.resolve();
+  const send = await failed(f.pending, 'turn-1');
+  expect(send.error).toBe('This message was already sent or removed, so the edit was not saved.');
+  expect(f.queue()).toEqual([]);
+});
+
+it('formats attachment workspace admission errors on held sends instead of exposing raw codes', async () => {
+  const f = fixture();
+  upload.run = async () => {
+    throw new Error('attachment_workspace_mode_unverified');
+  };
+  f.pending.enqueue(send('unverified-bg', ['photo.png']));
+  const held = await failed(f.pending, 'unverified-bg');
+  expect(held.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.attachments[0]?.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.error).toBeTruthy();
+  expect(held.attachments[0]?.error).toBe(held.error);
+});

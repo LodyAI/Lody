@@ -1,16 +1,17 @@
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import {
+  checkAdmissionEvidence,
   decodeRecord,
   extendLedger,
   hashRecordBytes,
   requireLedgerContinuation,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerView,
 } from '../../internal/ledger';
 import { makeLedgerStreamReader, type LedgerStreamReader } from './ledger-feed-source';
-import { frameLedgerRecord, validLedgerOffset } from '../../internal/ledger/feed-page';
+import { frameLedgerAppend, validLedgerOffset } from '../../internal/ledger/feed-page';
 import { LedgerLogError } from '../../services/errors';
 import { LedgerLog } from '../../services/ledger';
 import { WorkspaceScope } from '../../services/workspace';
@@ -34,14 +35,29 @@ export interface LedgerSubmissionStream extends LedgerStreamReader {
     | { readonly ok: false; readonly result: unknown }
   >;
 }
-const fail = () => new LedgerLogError();
+const fail = (cause?: unknown) => (cause instanceof LedgerLogError ? cause : new LedgerLogError());
+const rateLimit = Schema.decodeUnknownSync(
+  Schema.Struct({ status: Schema.Literal(429), bodyText: Schema.String })
+);
+const refusedBody = Schema.decodeUnknownSync(
+  Schema.Struct({ error: Schema.Literal('self-service-rate-limited'), retryAt: Schema.Number })
+);
+function appendRefusal(value: unknown): LedgerLogError {
+  try {
+    const response = rateLimit(value),
+      body = refusedBody(JSON.parse(response.bodyText));
+    if (Number.isSafeInteger(body.retryAt) && body.retryAt >= 0)
+      return new LedgerLogError({ reason: 'self-service-rate-limited', retryAt: body.retryAt });
+  } catch {}
+  return fail();
+}
 /** Options of {@link makeStreamsLedgerLog} and {@link streamsLedgerLog}. */
 export interface StreamsLedgerLogOptions {
   /** The workspace's ledger control stream (released streams-client 0.9 shape). */
   readonly stream: LedgerSubmissionStream;
   /** The checkpoint the log is expected to reach, chosen independently of the stream (for
    * example from the application's verified feed). A stream that ends elsewhere fails. */
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, unknown>;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   /** Upper bounds on a full read. */
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
@@ -141,8 +157,9 @@ export function makeStreamsLedgerLog(
       }).pipe(Effect.mapError(fail));
     const appendCas = (
       requested: Bytes.GenesisHash,
-      expected: LedgerCheckpoint,
-      source: Uint8Array
+      expected: LedgerTip,
+      source: Uint8Array,
+      evidenceInput: Uint8Array | null
     ) =>
       Effect.gen(function* () {
         yield* boundAnchor(requested);
@@ -161,7 +178,9 @@ export function makeStreamsLedgerLog(
             length: expected.length + 1,
           })
         );
-        const body = yield* Effect.fromResult(frameLedgerRecord(record.recordBytes));
+        const evidence = evidenceInput && new Uint8Array(evidenceInput);
+        yield* Effect.fromResult(checkAdmissionEvidence(record.recordBytes, evidence));
+        const body = yield* Effect.fromResult(frameLedgerAppend(record.recordBytes, evidence));
         yield* guard();
         // SDK0.9 CAS cannot be aborted per call. Interruption and Scope close await
         // this exact raw request; neither a timeout nor a local close proves it stopped.
@@ -179,7 +198,8 @@ export function makeStreamsLedgerLog(
                   expectedOffset: selected.offset,
                   part: { contentType: 'application/octet-stream', body },
                 });
-                if (closed || !response.ok) throw fail();
+                if (closed) throw fail();
+                if (!response.ok) throw appendRefusal(response.result);
                 const result = response.result;
                 if (result.kind === 'mismatch') {
                   if (

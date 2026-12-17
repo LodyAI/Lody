@@ -1,15 +1,13 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronsUpDown, Info } from 'lucide-react';
+import { ChevronsUpDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Menu } from '@lody/ui/menu';
-import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { formatDistance, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
-import type { HomeWeekForecast, HomeWeekUsage, HomeWeekUsageSource } from '@/lib/home-week-usage';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
+import type { HomeWeekUsage, HomeWeekUsageSource } from '@/lib/home-week-usage';
 import {
   formatAgentRateLimitWindowLabel,
   formatRateLimitWindowDurationLabel,
@@ -18,8 +16,8 @@ import {
 
 /*
  * What the new-chat page's two boards share: the flat tile in the well material, its label,
- * figure and note, the rolling count, and the plan usage with the Codex reset beside it. Each
- * board places its tiles by hand (`TileArea`), never by auto-flow, so the bento stays uneven.
+ * figure and note, the rolling count, and the plan usage with every reset it knows beside it.
+ * Each board places its tiles by hand (`TileArea`), never by auto-flow, so the bento stays uneven.
  */
 
 const MOTION = '@media (prefers-reduced-motion: no-preference)';
@@ -163,22 +161,18 @@ export const tileStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /** The small mark that says where the reset data comes from. */
-  info: {
-    display: 'inline-flex',
-    flexShrink: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: 'transparent',
-    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
-    outlineStyle: 'none',
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
-    cursor: 'help',
+  /**
+   * A plan's two segments side by side — the 5-hour one and the week — each whole: its name and
+   * percent used, its own track and when it comes back. Two columns are the same height as one
+   * meter, so the board's four-row budget for this tile does not move.
+   */
+  meters: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+    alignItems: 'stretch',
+    gap: space[4],
+    minWidth: 0,
   },
-  infoGlyph: { width: '13px', height: '13px' },
   /** One window. A plain column: the tile's space-between sets it on the tile's floor. */
   meter: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
   meterHead: {
@@ -295,25 +289,34 @@ export function Count({
 }
 
 /** "Resets in about 2 hours", counted from `nowMs`. */
-export function useFormatReset(nowMs: number) {
-  const { t, i18n } = useTranslation();
-  const dateLocale: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+export function useFormatResetTime(nowMs: number) {
+  const { i18n } = useTranslation();
+  const dateLocale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   return (resetsAtEpochSeconds: number | null): string | null =>
     resetsAtEpochSeconds
-      ? t('machines.rateLimits.resetsAt', 'Resets {{time}}', {
-          time: formatDistance(new Date(resetsAtEpochSeconds * 1_000), new Date(nowMs), {
-            addSuffix: true,
-            locale: dateLocale,
-          }),
+      ? formatDistance(new Date(resetsAtEpochSeconds * 1_000), new Date(nowMs), {
+          addSuffix: true,
+          locale: dateLocale,
         })
       : null;
 }
 
+export function useFormatReset(nowMs: number) {
+  const { t } = useTranslation();
+  const formatTime = useFormatResetTime(nowMs);
+  return (resetsAtEpochSeconds: number | null): string | null => {
+    const time = formatTime(resetsAtEpochSeconds);
+    return time ? t('machines.rateLimits.resetsAt', 'Resets {{time}}', { time }) : null;
+  };
+}
+
 function UsageMeter({
   window,
+  index,
   formatReset,
 }: {
   window: AgentRateLimitWindow;
+  index: number;
   formatReset: (resetsAtEpochSeconds: number | null) => string | null;
 }) {
   const { t } = useTranslation();
@@ -326,7 +329,7 @@ function UsageMeter({
     t
   );
   return (
-    <div {...stylex.props(tileStyles.meter)}>
+    <div data-usage-window={index} {...stylex.props(tileStyles.meter)}>
       <p {...stylex.props(tileStyles.meterHead)}>
         <span {...stylex.props(tileStyles.name)}>{name}</span>
         <span {...stylex.props(tileStyles.meterUsed)}>{used}</span>
@@ -398,6 +401,7 @@ function UsageSourcePicker({
             <Menu.RadioItem
               key={candidate.id}
               value={candidate.id}
+              closeOnClick
               icon={agentIcon ? agentIcon(candidate) : undefined}
               indicator="check"
               indicatorSide="end"
@@ -413,92 +417,57 @@ function UsageSourcePicker({
 
 /** The plan usage a board shows, and how to pick whose. */
 export type UsageProps = {
-  /** The chosen provider's subscription windows; only the shortest is drawn. */
+  /** The chosen provider's plan: the window the tile meters, and the one behind it. */
   usage?: HomeWeekUsage | null;
   usageSources?: readonly HomeWeekUsageSource[];
   usageSourceId?: string | null;
   onUsageSourceChange?: (id: string) => void;
-  /** A Codex reset that is forecast or scheduled, in a tile of its own beside the usage. */
-  forecast?: HomeWeekForecast | null;
 };
 
 /**
- * The chosen provider's shortest window, and beside it, when the forecast knows one, the Codex
- * reset as a tile of its own (never squeezed into the usage). Without a reset the usage takes
- * `wide`. Renders nothing without usage: the board decides what takes the space.
+ * The chosen provider's plan usage — its meters and when each window comes back. Renders nothing
+ * without usage: the board decides what takes the space.
  */
 export function UsageTiles({
   usage = null,
   usageSources = [],
   usageSourceId = null,
   onUsageSourceChange,
-  forecast = null,
   agentIcon,
   nowMs,
-  areas,
 }: UsageProps & {
   agentIcon?: AgentIconRenderer;
   nowMs: number;
-  areas: { usage: TileArea; side: TileArea; wide: TileArea };
 }) {
   const { t } = useTranslation();
   const formatReset = useFormatReset(nowMs);
   if (!usage) return null;
-  const hasSide = forecast != null;
   const usageSource = usageSources.find((candidate) => candidate.id === usageSourceId) ?? null;
-  const forecastSource = t(
-    'home.week.forecastSource',
-    'Third-party forecast from codex-resets.com, loaded when this page opens. No account data is sent. For reference only.'
-  );
   return (
-    <>
-      <Tile area={hasSide ? areas.usage : areas.wide} testId="home-week-usage">
-        <div {...stylex.props(tileStyles.head)}>
-          {usageSource ? (
-            <UsageSourcePicker
-              sources={usageSources}
-              source={usageSource}
-              agentIcon={agentIcon}
-              onChange={onUsageSourceChange}
-            />
-          ) : null}
-          {!usageSource || !hasSide ? (
-            <p {...stylex.props(tileStyles.label)}>
-              {usage.name
-                ? t('home.week.usageNamed', 'Plan usage · {{name}}', { name: usage.name })
-                : t('home.week.usage', 'Plan usage')}
-            </p>
-          ) : null}
+    <Tile testId="home-week-usage">
+      <div {...stylex.props(tileStyles.head)}>
+        {usageSource ? (
+          <UsageSourcePicker
+            sources={usageSources}
+            source={usageSource}
+            agentIcon={agentIcon}
+            onChange={onUsageSourceChange}
+          />
+        ) : null}
+        <p {...stylex.props(tileStyles.label)}>
+          {usage.name
+            ? t('home.week.usageNamed', 'Plan usage · {{name}}', { name: usage.name })
+            : t('home.week.usage', 'Plan usage')}
+        </p>
+      </div>
+      {usage.otherWindow ? (
+        <div {...stylex.props(tileStyles.meters)}>
+          <UsageMeter window={usage.window} index={0} formatReset={formatReset} />
+          <UsageMeter window={usage.otherWindow} index={1} formatReset={formatReset} />
         </div>
-        <UsageMeter window={usage.windows[0]!} formatReset={formatReset} />
-      </Tile>
-
-      {forecast ? (
-        <Tile area={areas.side} testId="home-week-forecast">
-          <div {...stylex.props(tileStyles.head)}>
-            <p {...stylex.props(tileStyles.label)}>{forecast.title}</p>
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                data-testid="home-week-forecast-source"
-                aria-label={forecastSource}
-                render={<button type="button" {...stylex.props(tileStyles.info)} />}
-              >
-                <Info aria-hidden="true" {...stylex.props(tileStyles.infoGlyph)} />
-              </Tooltip.Trigger>
-              <Tooltip.Content side="top">{forecastSource}</Tooltip.Content>
-            </Tooltip.Root>
-          </div>
-          {forecast.chancePercent != null ? (
-            <p {...stylex.props(tileStyles.value)}>
-              {forecast.chancePercent}%
-              <span {...stylex.props(tileStyles.unit)}>
-                {t('home.week.forecastChance', 'chance')}
-              </span>
-            </p>
-          ) : null}
-          <p {...stylex.props(tileStyles.note)}>{forecast.when}</p>
-        </Tile>
-      ) : null}
-    </>
+      ) : (
+        <UsageMeter window={usage.window} index={0} formatReset={formatReset} />
+      )}
+    </Tile>
   );
 }

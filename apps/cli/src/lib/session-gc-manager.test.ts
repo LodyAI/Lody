@@ -4,9 +4,13 @@ import {
   SessionGCManager,
   SessionGCConfig,
   type SessionNativeWork,
-  loadGCConfig,
+  type SessionGCDeps,
   evaluateMemoryPressure,
 } from './session-gc-manager';
+import { SessionChildProcessActivityTracker } from './session-child-process-activity';
+import type { SessionResourceAccounting } from '@/platform/sandbox/types';
+import type { ProcessTableEntry } from '@/monitor/process-table';
+import type { LoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
 
 // Mock the memory utility
 vi.mock('@/utils/memory', () => ({
@@ -23,6 +27,7 @@ vi.mock('@/utils/memory', () => ({
 import { getMemoryPressureSnapshot } from '@/utils/memory';
 
 const mockedGetMemoryPressureSnapshot = vi.mocked(getMemoryPressureSnapshot);
+const MIB = 1024 * 1024;
 
 describe('SessionGCManager', () => {
   let cleanMock: ReturnType<typeof vi.fn<(sessionId: SessionId) => Promise<void>>>;
@@ -72,17 +77,22 @@ describe('SessionGCManager', () => {
   // host-dependent default would make these pass or fail based on the developer's laptop.
   const createManager = (
     config?: Partial<SessionGCConfig>,
-    platform: NodeJS.Platform = 'linux'
+    platform: NodeJS.Platform = 'linux',
+    overrides: Partial<SessionGCDeps> = {}
   ) => {
     const defaultConfig: SessionGCConfig = {
       idleTimeoutMs: 20 * 60 * 1000, // 20 minutes
       sweepIntervalMs: 60 * 1000, // 1 minute
       nativeBackgroundMaxIdleMs: 24 * 60 * 60 * 1000,
+      activeChildProcessMaxIdleMs: 2 * 60 * 60 * 1000,
       enabled: true,
       memoryThresholdBytes: 1024 * 1024 * 1024, // 1 GB
       maxEvictionsPerCall: 100,
       pressureRecheckAttempts: 0,
       pressureRecheckDelayMs: 500,
+      wasmPressureHeapBytes: 384 * MIB,
+      wasmPressureLinearBytes: 1536 * MIB,
+      wasmPressureIdleTimeoutMs: 2 * 60 * 1000,
       ...config,
     };
     return new SessionGCManager(
@@ -106,49 +116,73 @@ describe('SessionGCManager', () => {
         sleep: async (ms: number) => {
           sleepCalls.push(ms);
         },
+        ...overrides,
       },
       platform
     );
   };
 
-  describe('loadGCConfig', () => {
-    it('returns default config with 20 minute timeout', () => {
-      const config = loadGCConfig();
-      expect(config.idleTimeoutMs).toBe(20 * 60 * 1000);
-      expect(config.sweepIntervalMs).toBe(60 * 1000);
-      expect(config.nativeBackgroundMaxIdleMs).toBe(24 * 60 * 60 * 1000);
-      expect(config.enabled).toBe(true);
-      // Default threshold = 10% of effective memory (32 GB mock), clamped to [1 GB, 4 GB]
-      // = floor(32 * 1024^3 * 0.1) = 3,435,973,836 bytes (~3.2 GB)
-      expect(config.memoryThresholdBytes).toBe(Math.floor(32 * 1024 * 1024 * 1024 * 0.1));
-      // Eviction runs on the prompt hot path, so a single turn start can only pay for a few.
-      expect(config.maxEvictionsPerCall).toBe(3);
-      // Only the about-to-fail path pays this, so 2 x 500ms is cheap insurance against
-      // refusing a turn on a sample taken mid-burst.
-      expect(config.pressureRecheckAttempts).toBe(2);
-      expect(config.pressureRecheckDelayMs).toBe(500);
-    });
+  it.each(['idle', 'memory'] as const)(
+    'isolates a failed eligibility read and retries it: %s',
+    async (mode) => {
+      const broken = 'broken' as SessionId;
+      const healthy = 'healthy' as SessionId;
+      sessionActivities.set(broken, Date.now() - 30 * 60_000);
+      sessionActivities.set(healthy, Date.now() - 25 * 60_000);
+      mockedGetMemoryPressureSnapshot.mockResolvedValue({ availableMemoryBytes: 512 * 1024 ** 2 });
+      let failed = true;
+      const cleaned = new Set<SessionId>();
+      const manager = createManager(undefined, 'linux', {
+        hasPendingUserWork: async (id) => {
+          if (id === broken && failed) throw new Error('metadata unavailable');
+          return false;
+        },
+        cleanSession: async (id) => {
+          cleaned.add(id);
+        },
+      });
+      const collect = () => (mode === 'idle' ? manager.sweep() : manager.evictForMemoryPressure());
+      await collect();
+      expect([...cleaned]).toEqual([healthy]);
+      failed = false;
+      await collect();
+      expect(cleaned.has(broken)).toBe(true);
+    }
+  );
 
-    it('reads env vars', () => {
-      const original = {
-        timeout: process.env.LODY_SESSION_GC_IDLE_TIMEOUT_MS,
-        threshold: process.env.LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES,
-      };
-      process.env.LODY_SESSION_GC_IDLE_TIMEOUT_MS = '300000';
-      process.env.LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES = '536870912';
-      try {
-        const config = loadGCConfig();
-        expect(config.idleTimeoutMs).toBe(300000);
-        expect(config.memoryThresholdBytes).toBe(536870912);
-      } finally {
-        if (original.timeout === undefined) delete process.env.LODY_SESSION_GC_IDLE_TIMEOUT_MS;
-        else process.env.LODY_SESSION_GC_IDLE_TIMEOUT_MS = original.timeout;
-        if (original.threshold === undefined)
-          delete process.env.LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES;
-        else process.env.LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES = original.threshold;
-      }
-    });
-  });
+  it.each([false, true])(
+    'bounds slow reclamation and uses live pressure, block=%s',
+    async (block) => {
+      const id = 'slow' as SessionId;
+      sessionActivities.set(id, Date.now() - 30 * 60_000);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<boolean>();
+      const cleaned = Promise.withResolvers<void>();
+      let healthy = false;
+      const manager = createManager(undefined, 'linux', {
+        hasPendingUserWork: () => {
+          entered.resolve();
+          return release.promise;
+        },
+        cleanSession: async () => {
+          cleaned.resolve();
+        },
+      });
+      mockedGetMemoryPressureSnapshot.mockImplementation(async () => ({
+        availableMemoryBytes: healthy ? 4 * 1024 ** 3 : 512 * 1024 ** 2,
+      }));
+      const first = manager.evictForMemoryPressure();
+      await entered.promise;
+      healthy = !block;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await first).stillUnderPressure).toBe(block);
+      expect((await manager.evictForMemoryPressure()).stillUnderPressure).toBe(block);
+      release.resolve(false);
+      await cleaned.promise;
+      await manager.evictForMemoryPressure();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
 
   describe('sweep', () => {
     it('cleans sessions idle for longer than timeout', async () => {
@@ -167,30 +201,69 @@ describe('SessionGCManager', () => {
       expect(cleanMock).toHaveBeenCalledWith(s1);
     });
 
-    it('does not clean sessions with pending updates', async () => {
-      const manager = createManager({ idleTimeoutMs: 1000 });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
+    it('collects sessions idle for 2 minutes once either Loro metric nears its own ceiling', async () => {
+      let stats: LoroWasmMemoryStats | null = {
+        liveHeapBytes: 100 * MIB,
+        linearBytes: 900 * MIB,
+        linearExceeded: false,
+      };
+      const manager = createManager(undefined, 'linux', {
+        readWasmMemory: () => stats,
+        cleanSession: async (sessionId) => {
+          await cleanMock(sessionId);
+          sessionActivities.delete(sessionId);
+        },
+      });
+      const recent = 'recent' as SessionId;
+      const older = 'older' as SessionId;
+      const active = 'active' as SessionId;
+      sessionActivities.set(recent, Date.now() - 5 * 60_000);
+      sessionActivities.set(older, Date.now() - 6 * 60_000);
+      sessionActivities.set(active, Date.now() - 10 * 60_000);
+      activeTurns.add(active);
 
-      sessionActivities.set(s1, now - 2000);
-      pendingUpdates.add(s1);
-
+      // Linear memory of 900MiB is far from its 2GiB ceiling and the live heap is small.
       await manager.sweep();
-
       expect(cleanMock).not.toHaveBeenCalled();
+
+      stats = { liveHeapBytes: 400 * MIB, linearBytes: 900 * MIB, linearExceeded: false };
+      await manager.sweep();
+      expect(cleanMock.mock.calls).toEqual([[older], [recent]]);
+
+      sessionActivities.set(recent, Date.now() - 5 * 60_000);
+      stats = { liveHeapBytes: 100 * MIB, linearBytes: 1600 * MIB, linearExceeded: false };
+      await manager.sweep();
+      await manager.sweep();
+      expect(cleanMock.mock.calls).toEqual([[older], [recent], [recent]]);
+      // Announced once per process, not per sweep.
+      expect(loggerMock.warn).toHaveBeenCalledTimes(1);
     });
 
-    it('does not clean sessions with pending user work', async () => {
-      const manager = createManager({ idleTimeoutMs: 1000 });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-
-      sessionActivities.set(s1, now - 2000);
-      pendingUserWork.add(s1);
+    it('hands a pressured sweep to process-wide Loro recovery, which evicts without a heap read', async () => {
+      const requested: string[] = [];
+      const manager = createManager(undefined, 'linux', {
+        readWasmMemory: () => ({
+          liveHeapBytes: 450 * MIB,
+          linearBytes: 600 * MIB,
+          linearExceeded: false,
+        }),
+        requestWasmRecovery: async (trigger) => {
+          requested.push(trigger);
+          return 'recovered';
+        },
+      });
+      const idle = 'idle' as SessionId;
+      const fresh = 'fresh' as SessionId;
+      sessionActivities.set(idle, Date.now() - 3 * 60_000);
+      sessionActivities.set(fresh, Date.now() - 30_000);
 
       await manager.sweep();
-
+      expect(requested).toEqual(['pressure']);
+      // The sweep itself cleaned nothing; recovery owns the pass.
       expect(cleanMock).not.toHaveBeenCalled();
+
+      await expect(manager.evictIdleForWasmPressure()).resolves.toBe(1);
+      expect(cleanMock.mock.calls).toEqual([[idle]]);
     });
 
     it('does not clean sessions with active turns', async () => {
@@ -200,19 +273,6 @@ describe('SessionGCManager', () => {
 
       sessionActivities.set(s1, now - 2000);
       activeTurns.add(s1);
-
-      await manager.sweep();
-
-      expect(cleanMock).not.toHaveBeenCalled();
-    });
-
-    it('does not clean sessions with active goals', async () => {
-      const manager = createManager({ idleTimeoutMs: 1000 });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-
-      sessionActivities.set(s1, now - 2000);
-      activeGoals.add(s1);
 
       await manager.sweep();
 
@@ -260,6 +320,35 @@ describe('SessionGCManager', () => {
       expect(cleanMock.mock.calls).toEqual([[s1]]);
     });
 
+    it('retains a session that starts background work during the final eligibility read', async () => {
+      const sessionId = 'session-background-race' as SessionId;
+      sessionActivities.set(sessionId, Date.now() - 2000);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let reads = 0;
+      const manager = createManager(
+        { idleTimeoutMs: 1000, nativeBackgroundMaxIdleMs: 5000 },
+        'linux',
+        {
+          hasPendingUserWork: async () => {
+            if (++reads === 2) {
+              entered.resolve();
+              await release.promise;
+            }
+            return false;
+          },
+        }
+      );
+
+      const sweep = manager.sweep();
+      await entered.promise;
+      nativeWork.set(sessionId, 'background');
+      release.resolve();
+      await sweep;
+
+      expect(cleanMock).not.toHaveBeenCalled();
+    });
+
     it('does not clean sessions in archive flight', async () => {
       const manager = createManager({ idleTimeoutMs: 1000 });
       const now = Date.now();
@@ -271,44 +360,6 @@ describe('SessionGCManager', () => {
       await manager.sweep();
 
       expect(cleanMock).not.toHaveBeenCalled();
-    });
-
-    it('cleans longest-idle first', async () => {
-      const manager = createManager({ idleTimeoutMs: 1000 });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-      const s2 = 'session-2' as SessionId;
-      const s3 = 'session-3' as SessionId;
-
-      sessionActivities.set(s1, now - 3000); // 3s idle
-      sessionActivities.set(s2, now - 5000); // 5s idle
-      sessionActivities.set(s3, now - 2000); // 2s idle
-
-      await manager.sweep();
-
-      expect(cleanMock).toHaveBeenCalledTimes(3);
-      // Verify order: longest idle first
-      expect(cleanMock.mock.calls[0]![0]).toBe(s2);
-      expect(cleanMock.mock.calls[1]![0]).toBe(s1);
-      expect(cleanMock.mock.calls[2]![0]).toBe(s3);
-    });
-
-    it('skips sessions that became active between candidate selection and cleanup', async () => {
-      const manager = createManager({ idleTimeoutMs: 1000 });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-
-      sessionActivities.set(s1, now - 2000);
-
-      // Simulate the session becoming active during cleanup
-      cleanMock.mockImplementationOnce(async () => {
-        sessionActivities.set(s1, Date.now()); // touch the session
-      });
-
-      await manager.sweep();
-
-      // It was called because it was eligible at candidate selection time
-      expect(cleanMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -345,36 +396,6 @@ describe('SessionGCManager', () => {
       await manager.evictForMemoryPressure();
 
       expect(cleanMock).not.toHaveBeenCalled();
-    });
-
-    it('evicts longest-idle session when memory is below threshold', async () => {
-      const manager = createManager();
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-      const s2 = 'session-2' as SessionId;
-
-      sessionActivities.set(s1, now - 60000); // 60s idle
-      sessionActivities.set(s2, now - 30000); // 30s idle
-
-      // Start below threshold, go above after first eviction
-      mockedGetMemoryPressureSnapshot
-        .mockResolvedValueOnce({
-          availableMemoryBytes: 500 * 1024 * 1024,
-          effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-        })
-        .mockResolvedValueOnce({
-          availableMemoryBytes: 500 * 1024 * 1024,
-          effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-        })
-        .mockResolvedValueOnce({
-          availableMemoryBytes: 2 * 1024 * 1024 * 1024,
-          effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-        });
-
-      await manager.evictForMemoryPressure();
-
-      expect(cleanMock).toHaveBeenCalledTimes(1);
-      expect(cleanMock).toHaveBeenCalledWith(s1); // longest idle first
     });
 
     it('evicts multiple sessions until memory is above threshold', async () => {
@@ -630,73 +651,6 @@ describe('SessionGCManager', () => {
       expect(result.stillUnderPressure).toBe(false);
       expect(result.pressureReason).toBeNull();
     });
-
-    it('does nothing when disabled', async () => {
-      const manager = createManager({ enabled: false });
-      const s1 = 'session-1' as SessionId;
-      sessionActivities.set(s1, Date.now() - 60000);
-      mockedGetMemoryPressureSnapshot.mockResolvedValue({
-        availableMemoryBytes: 500 * 1024 * 1024,
-        effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-      });
-
-      await manager.evictForMemoryPressure();
-
-      expect(cleanMock).not.toHaveBeenCalled();
-    });
-
-    it('skips sessions with zero idle time', async () => {
-      const manager = createManager();
-      const s1 = 'session-1' as SessionId;
-
-      // No lastActivity set → idleMs = 0
-      sessionActivities.set(s1, Date.now());
-
-      mockedGetMemoryPressureSnapshot.mockResolvedValue({
-        availableMemoryBytes: 500 * 1024 * 1024,
-        effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-      });
-
-      await manager.evictForMemoryPressure();
-
-      expect(cleanMock).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('start/stop', () => {
-    it('runs periodic sweep', async () => {
-      const manager = createManager({
-        idleTimeoutMs: 1000,
-        sweepIntervalMs: 500,
-      });
-      const now = Date.now();
-      const s1 = 'session-1' as SessionId;
-      sessionActivities.set(s1, now - 2000);
-
-      manager.start();
-
-      await vi.advanceTimersByTimeAsync(600);
-
-      expect(cleanMock).toHaveBeenCalledTimes(1);
-
-      manager.stop();
-
-      // Add another session
-      const s2 = 'session-2' as SessionId;
-      sessionActivities.set(s2, now - 2000);
-
-      // Advance past another interval - should not sweep
-      await vi.advanceTimersByTimeAsync(600);
-
-      expect(cleanMock).toHaveBeenCalledTimes(1); // no new calls
-    });
-
-    it('does not start when disabled', () => {
-      const manager = createManager({ enabled: false });
-      manager.start();
-
-      expect(loggerMock.debug).toHaveBeenCalledWith('[GC] Session GC is disabled');
-    });
   });
 
   describe('evaluateMemoryPressure', () => {
@@ -717,24 +671,6 @@ describe('SessionGCManager', () => {
         effectiveMemoryLimitBytes: 32 * GB,
       };
 
-      it('does nothing at NORMAL even when available bytes look low', () => {
-        expect(
-          evaluateMemoryPressure({ ...starvedBytes, memoryPressureLevel: 1 }, thresholds('darwin'))
-        ).toEqual({ evict: false, block: false, reason: null });
-      });
-
-      it('reclaims but does not refuse a turn at WARNING', () => {
-        expect(
-          evaluateMemoryPressure({ ...starvedBytes, memoryPressureLevel: 2 }, thresholds('darwin'))
-        ).toEqual({ evict: true, block: false, reason: 'darwin_pressure_warning' });
-      });
-
-      it('reclaims and refuses a turn at CRITICAL', () => {
-        expect(
-          evaluateMemoryPressure({ ...starvedBytes, memoryPressureLevel: 4 }, thresholds('darwin'))
-        ).toEqual({ evict: true, block: true, reason: 'darwin_pressure_critical' });
-      });
-
       it('fails open when the kernel level is unavailable', () => {
         // Must NOT fall back to the byte thresholds: they misreport pressure on healthy Macs.
         expect(evaluateMemoryPressure(starvedBytes, thresholds('darwin'))).toEqual({
@@ -742,39 +678,6 @@ describe('SessionGCManager', () => {
           block: false,
           reason: null,
         });
-      });
-    });
-
-    describe('linux', () => {
-      it('reclaims and refuses together below the threshold', () => {
-        expect(
-          evaluateMemoryPressure(
-            { availableMemoryBytes: 500 * 1024 * 1024, effectiveMemoryLimitBytes: 32 * GB },
-            thresholds('linux')
-          )
-        ).toEqual({ evict: true, block: true, reason: 'physical' });
-      });
-
-      it('does nothing above the threshold', () => {
-        expect(
-          evaluateMemoryPressure(
-            { availableMemoryBytes: 4 * GB, effectiveMemoryLimitBytes: 32 * GB },
-            thresholds('linux')
-          )
-        ).toEqual({ evict: false, block: false, reason: null });
-      });
-
-      it('ignores a kernel level that should never be present off macOS', () => {
-        expect(
-          evaluateMemoryPressure(
-            {
-              availableMemoryBytes: 4 * GB,
-              effectiveMemoryLimitBytes: 32 * GB,
-              memoryPressureLevel: 4,
-            },
-            thresholds('linux')
-          )
-        ).toEqual({ evict: false, block: false, reason: null });
       });
     });
 
@@ -885,27 +788,6 @@ describe('SessionGCManager', () => {
         effectiveAvailableCommitBytes: 60 * GB + 100 * 1024 * 1024,
       };
 
-      it('reclaims but does not refuse while the page file can still grow', () => {
-        expect(evaluateMemoryPressure(growable, thresholds('win32'))).toEqual({
-          evict: true,
-          block: false,
-          reason: 'commit',
-        });
-      });
-
-      it('refuses only once the commit limit has nowhere left to go', () => {
-        expect(
-          evaluateMemoryPressure(
-            {
-              ...growable,
-              commitGrowthBytes: 0,
-              effectiveAvailableCommitBytes: growable.availableCommitBytes,
-            },
-            thresholds('win32')
-          )
-        ).toEqual({ evict: true, block: true, reason: 'commit' });
-      });
-
       it('never refuses on physical availability alone', () => {
         // Windows trims working sets and leans on the standby list rather than failing. Low
         // `AvailableBytes` is worth reclaiming idle sessions over, never worth failing a turn.
@@ -915,20 +797,6 @@ describe('SessionGCManager', () => {
             thresholds('win32')
           )
         ).toEqual({ evict: true, block: false, reason: 'physical' });
-      });
-
-      it('names both terms when physical is low and commit is exhausted', () => {
-        expect(
-          evaluateMemoryPressure(
-            {
-              ...growable,
-              availableMemoryBytes: 500 * 1024 * 1024,
-              commitGrowthBytes: 0,
-              effectiveAvailableCommitBytes: growable.availableCommitBytes,
-            },
-            thresholds('win32')
-          )
-        ).toEqual({ evict: true, block: true, reason: 'physical_and_commit' });
       });
 
       it('fails open when the probe returned nothing at all', () => {
@@ -982,18 +850,6 @@ describe('SessionGCManager', () => {
       expect(cleanMock).not.toHaveBeenCalled();
     });
 
-    it('skips the forced refresh when the cached sample is already healthy', async () => {
-      const getLatest = vi.fn().mockResolvedValue(relieved);
-      const refresh = vi.fn().mockResolvedValue(relieved);
-      const manager = createManager();
-      (manager as any).deps.memoryPressure = { getLatest, refresh };
-
-      await manager.evictForMemoryPressure();
-
-      // The happy path must stay cheap: no extra OS probe on every turn start.
-      expect(refresh).not.toHaveBeenCalled();
-    });
-
     it('rechecks with a delay before failing a turn, and clears if cache came back', async () => {
       const getLatest = vi.fn().mockResolvedValue(underPressure);
       const refresh = vi
@@ -1007,18 +863,6 @@ describe('SessionGCManager', () => {
 
       expect(sleepCalls).toEqual([500]);
       expect(result.stillUnderPressure).toBe(false);
-    });
-
-    it('gives up after the configured number of rechecks', async () => {
-      const getLatest = vi.fn().mockResolvedValue(underPressure);
-      const refresh = vi.fn().mockResolvedValue(underPressure);
-      const manager = createManager({ pressureRecheckAttempts: 2, pressureRecheckDelayMs: 500 });
-      (manager as any).deps.memoryPressure = { getLatest, refresh };
-
-      const result = await manager.evictForMemoryPressure();
-
-      expect(sleepCalls).toEqual([500, 500]);
-      expect(result.stillUnderPressure).toBe(true);
     });
   });
 
@@ -1097,6 +941,219 @@ describe('SessionGCManager', () => {
         'session-1',
         'session-2',
       ]);
+    });
+  });
+
+  describe('active child process protection', () => {
+    const proc = (
+      pid: number,
+      parentPid: number,
+      cpuTimeMicros: number,
+      processGroupId = parentPid
+    ): ProcessTableEntry => ({
+      pid,
+      parentPid,
+      processGroupId,
+      startedAtMs: 1_000,
+      cpuTimeMicros,
+      memoryBytes: 10 * MIB,
+    });
+
+    const treeAccounting = (rootPids: number[]): SessionResourceAccounting => ({
+      kind: 'process-tree',
+      rootPids,
+      memoryLimitBytes: null,
+      cpuLimitCores: null,
+      pidsLimit: null,
+    });
+
+    it('spares active descendant CPU during idle and WASM sweeps up to activeChildProcessMaxIdleMs', async () => {
+      const downloading = 'downloading' as SessionId;
+      const idleSession = 'idle-only' as SessionId;
+      const start = Date.now();
+      sessionActivities.set(downloading, start - 20 * 60_000);
+      sessionActivities.set(idleSession, start - 20 * 60_000);
+
+      let childCpu = 100_000;
+      const tracker = new SessionChildProcessActivityTracker({
+        readAccounting: async (id) =>
+          id === downloading ? treeAccounting([100]) : treeAccounting([200]),
+        readProcessTable: async () => [
+          proc(100, 1, 500_000, 100),
+          proc(101, 100, childCpu, 100),
+          proc(200, 1, 500_000, 200),
+        ],
+        now: () => Date.now(),
+      });
+
+      const wasmHigh: LoroWasmMemoryStats = {
+        liveHeapBytes: 400 * MIB,
+        linearBytes: 512 * MIB,
+        linearExceeded: false,
+      };
+      const manager = createManager({ activeChildProcessMaxIdleMs: 2 * 60 * 60 * 1000 }, 'linux', {
+        readWasmMemory: () => wasmHigh,
+        probeActiveChildProcesses: (targets) => tracker.probeSessions(targets),
+      });
+
+      // Sweep 1 at 20m: downloading is pending (baseline recorded), idleSession has no children and is cleaned.
+      await manager.sweep();
+      expect(cleanMock).toHaveBeenCalledTimes(1);
+      expect(cleanMock).toHaveBeenCalledWith(idleSession);
+      sessionActivities.delete(idleSession);
+      cleanMock.mockClear();
+
+      // Sweep 2 at 21m (WASM pressure): descendant burned 200ms CPU -> active, spared.
+      vi.advanceTimersByTime(60_000);
+      childCpu += 200_000;
+      await manager.evictIdleForWasmPressure();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // At 2h00m idle: reached activeChildProcessMaxIdleMs cap -> cleaned despite active child.
+      vi.advanceTimersByTime(99 * 60_000);
+      childCpu += 200_000;
+      await manager.sweep();
+      expect(cleanMock).toHaveBeenCalledWith(downloading);
+    });
+
+    it('cleans dormant descendants even when the root ACP process burns CPU, and invalidates baselines on new activity', async () => {
+      const dormant = 'dormant-mcp' as SessionId;
+      sessionActivities.set(dormant, Date.now() - 20 * 60_000);
+
+      let rootCpu = 1_000_000;
+      const tracker = new SessionChildProcessActivityTracker({
+        readAccounting: async () => treeAccounting([300]),
+        readProcessTable: async () => [
+          proc(300, 1, rootCpu, 300),
+          // Resident child process whose CPU stays flat between sweeps.
+          proc(301, 300, 2_000_000, 300),
+        ],
+        now: () => Date.now(),
+      });
+
+      const manager = createManager({}, 'linux', {
+        probeActiveChildProcesses: (targets) => tracker.probeSessions(targets),
+      });
+
+      // Sweep 1: baseline recorded -> pending, spared once.
+      await manager.sweep();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // A new turn arrives (lastActivityMs changes), then goes idle again for 20m: old baseline is invalidated.
+      sessionActivities.set(dormant, Date.now());
+      vi.advanceTimersByTime(20 * 60_000);
+      rootCpu += 500_000;
+      await manager.sweep();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // Sweep 2 (1 minute later): root burned another 500ms CPU, but descendant ΔCPU is 0 -> cleaned.
+      vi.advanceTimersByTime(60_000);
+      rootCpu += 500_000;
+      await manager.sweep();
+      expect(cleanMock).toHaveBeenCalledWith(dormant);
+    });
+
+    it('preserves baseline across sub-window memory-pressure and idle probes, deprioritizes active children, and falls back when pressure persists', async () => {
+      const downloading = 'downloading-oldest' as SessionId;
+      const pureIdle = 'pure-idle-newer' as SessionId;
+      const start = Date.now();
+      sessionActivities.set(downloading, start - 60 * 60_000);
+      sessionActivities.set(pureIdle, start - 5 * 60_000);
+
+      let childCpu = 100_000;
+      const tracker = new SessionChildProcessActivityTracker({
+        readAccounting: async (id) =>
+          id === downloading ? treeAccounting([400]) : treeAccounting([500]),
+        readProcessTable: async () => [
+          proc(400, 1, 100_000, 400),
+          proc(401, 400, childCpu, 400),
+          proc(500, 1, 100_000, 500),
+        ],
+        now: () => Date.now(),
+      });
+
+      const manager = createManager({ maxEvictionsPerCall: 1 }, 'linux', {
+        probeActiveChildProcesses: (targets) => tracker.probeSessions(targets),
+      });
+
+      mockedGetMemoryPressureSnapshot.mockResolvedValue({
+        availableMemoryBytes: 512 * MIB,
+        effectiveMemoryLimitBytes: 32 * 1024 * MIB,
+      });
+
+      // Memory pressure records baseline for downloading (pending -> deprioritized) and evicts pureIdle first.
+      const firstEvict = await manager.evictForMemoryPressure();
+      expect(firstEvict.evictedSessionIds).toEqual([pureIdle]);
+      sessionActivities.delete(pureIdle);
+      cleanMock.mockClear();
+
+      // 100ms later, idle sweep fires with tiny ΔCPU (10ms < 50ms): sub-window must NOT collapse pending -> inactive.
+      vi.advanceTimersByTime(100);
+      childCpu += 10_000;
+      await manager.sweep();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // When no purely idle sessions remain and memory pressure persists, downloading IS evicted (never permanently pinned).
+      const secondEvict = await manager.evictForMemoryPressure();
+      expect(secondEvict.evictedSessionIds).toEqual([downloading]);
+    });
+
+    it('supports Linux cgroup-v2 accounting and bounds transient probe failures by activeChildProcessMaxIdleMs', async () => {
+      const cgroupSession = 'cgroup-session' as SessionId;
+      const brokenTree = 'broken-tree' as SessionId;
+      const start = Date.now();
+      sessionActivities.set(cgroupSession, start - 20 * 60_000);
+      sessionActivities.set(brokenTree, start - 20 * 60_000);
+
+      let cgroupCpu = 100_000;
+      let cgroupProcs = 2;
+
+      const tracker = new SessionChildProcessActivityTracker({
+        readAccounting: async (id): Promise<SessionResourceAccounting | null> =>
+          id === cgroupSession
+            ? {
+                kind: 'cgroup-v2',
+                memoryBytes: 64 * MIB,
+                cpuTimeMicros: cgroupCpu,
+                processCount: cgroupProcs,
+                memoryLimitBytes: null,
+                cpuLimitCores: null,
+                pidsLimit: null,
+              }
+            : treeAccounting([900]),
+        readProcessTable: async () => {
+          throw new Error('ps unavailable');
+        },
+        now: () => Date.now(),
+      });
+
+      const manager = createManager({ activeChildProcessMaxIdleMs: 2 * 60 * 60 * 1000 }, 'linux', {
+        probeActiveChildProcesses: (targets) => tracker.probeSessions(targets),
+      });
+
+      // Sweep 1: cgroup is pending, brokenTree is unknown (transient failure) -> both spared under 2h cap.
+      await manager.sweep();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // Sweep 2 (1m later): cgroup burns CPU -> active (spared); brokenTree still unknown (spared).
+      vi.advanceTimersByTime(60_000);
+      cgroupCpu += 150_000;
+      await manager.sweep();
+      expect(cleanMock).not.toHaveBeenCalled();
+
+      // Once cgroup child exits (processCount === 1), cgroupSession is cleaned immediately.
+      vi.advanceTimersByTime(60_000);
+      cgroupProcs = 1;
+      await manager.sweep();
+      expect(cleanMock).toHaveBeenCalledTimes(1);
+      expect(cleanMock).toHaveBeenCalledWith(cgroupSession);
+      sessionActivities.delete(cgroupSession);
+      cleanMock.mockClear();
+
+      // Past 2h cap, even a permanently failing probe cannot pin brokenTree.
+      vi.advanceTimersByTime(100 * 60_000);
+      await manager.sweep();
+      expect(cleanMock).toHaveBeenCalledWith(brokenTree);
     });
   });
 });

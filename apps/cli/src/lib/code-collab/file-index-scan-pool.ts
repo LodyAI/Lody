@@ -85,7 +85,7 @@ async function initPool(): Promise<TinypoolInstance | null> {
     pool = new Tinypool({
       filename: WORKER_FILENAME,
       minThreads: 0,
-      maxThreads: 1,
+      maxThreads: 2,
       idleTimeout: 30_000,
       ...tinypoolRuntimeOptions(),
     });

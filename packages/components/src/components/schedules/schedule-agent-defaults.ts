@@ -1,18 +1,183 @@
 import {
+  ACP_REASONING_EFFORT_CONFIG_ID,
+  getAcpCapabilityCacheKey,
+  getDeclaredModelControls,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  isAcpFastModeConfigId,
+  isAcpThoughtLevelConfigOption,
+  isBuiltinEffortConfigId,
   isSensitiveAcpConfigOptionId,
+  normalizeLegacyScheduleAgent,
+  resolveAcpConfigOptionsForModel,
+  resolveDeclaredEffortSupport,
+  resolveSessionDefaultConfigOptionValues,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineViewMeta,
 } from '@lody/shared';
-import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-options';
+import {
+  buildAcpSelectorOptions,
+  isConfigOptionValueValid,
+  isFastModeSelector,
+  isSpeedTierSelector,
+  isThoughtLevelSelector,
+  resolveConfigOptionValue,
+} from '@/components/shared/acp-selector-options';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
-import { agentDefaultsCache } from '@/lib/local-storage-cache';
+import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import { resolvePreferredChatLandingAgentSelection } from '@/lib/chat-landing-defaults';
+
+const isPermissionOrApprovalOption = (configId: string, category: string | undefined): boolean =>
+  (category === 'mode' && configId !== 'interaction_mode') ||
+  configId === 'mode' ||
+  category === '_permission' ||
+  /(permission|approval|sandbox)/i.test(configId);
+
+export function reconcileScheduleAgentRunRef(
+  agent: AgentRunRef,
+  config: AgentConfigMeta | undefined,
+  machine: Pick<MachineViewMeta, 'acpCapabilities'> | null | undefined
+): AgentRunRef {
+  if (!config || !agent.configOptionValues || Object.keys(agent.configOptionValues).length === 0) {
+    return agent;
+  }
+  const capability = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+    machine?.acpCapabilities?.[getAcpCapabilityCacheKey(config.id)],
+    config.runtimeOverrides
+  );
+  const normalizedValues = normalizeLegacyScheduleAgent(
+    agent,
+    capability?.configOptions
+  ).configOptionValues;
+  if (!normalizedValues) return agent;
+
+  const isAcpProbed = config.cliType === 'registry' || config.cliType === 'custom';
+  const modelOption = capability?.configOptions?.find(
+    (option) => option.category === 'model' && option.type === 'select'
+  );
+  const rawModelOptionValue = modelOption ? normalizedValues[modelOption.id] : undefined;
+  const explicitModelId = isAcpProbed
+    ? typeof rawModelOptionValue === 'string'
+      ? rawModelOptionValue
+      : undefined
+    : (agent.modelId ??
+      (typeof rawModelOptionValue === 'string' ? rawModelOptionValue : undefined));
+  const selectedModelId =
+    explicitModelId ??
+    (typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined);
+
+  const options = buildAcpSelectorOptions({
+    configId: config.id,
+    cliType: config.cliType,
+    agentType: config.agentType,
+    selectedModeId: agent.modeId,
+    selectedModelId: explicitModelId,
+    configOptionValues: normalizedValues,
+    runtimeOverrides: config.runtimeOverrides,
+    machine: machine ?? null,
+  });
+  if (options.capabilityAuthority !== 'authoritative' || !capability) {
+    return agent;
+  }
+
+  const forModel = resolveAcpConfigOptionsForModel(
+    capability.configOptions,
+    capability.observedModelConfigOptions,
+    selectedModelId
+  );
+  const hasModelOptionList =
+    forModel.source === 'observed' ||
+    (forModel.source === 'snapshot' && Boolean(capability.configOptions?.length));
+  const declaredControls = getDeclaredModelControls(capability, selectedModelId);
+  const effortKnown =
+    hasModelOptionList ||
+    resolveDeclaredEffortSupport(capability, selectedModelId).state !== 'unknown' ||
+    Boolean(
+      selectedModelId &&
+        capability.modelReasoningEfforts &&
+        Object.hasOwn(capability.modelReasoningEfforts, selectedModelId)
+    );
+  const fastKnown =
+    hasModelOptionList ||
+    declaredControls?.fastMode !== undefined ||
+    declaredControls?.speedTiers !== undefined;
+  const snapshotEffortIds = new Set(
+    (capability.configOptions ?? [])
+      .filter(isAcpThoughtLevelConfigOption)
+      .map((option) => option.id)
+  );
+  const capabilityOptionsById = new Map(
+    [...(capability.configOptions ?? []), ...(forModel.configOptions ?? [])].map((option) => [
+      option.id,
+      option,
+    ])
+  );
+  const selectorsById = new Map(
+    options.configOptionSelectors.map((selector) => [selector.configId, selector])
+  );
+
+  const nextValues: NonNullable<AgentRunRef['configOptionValues']> = {};
+  let changed = false;
+
+  for (const [configId, rawValue] of Object.entries(agent.configOptionValues)) {
+    const normalizedValue = normalizedValues[configId] ?? rawValue;
+    const selector = selectorsById.get(configId);
+    const category = selector?.category ?? capabilityOptionsById.get(configId)?.category;
+
+    if (
+      category === 'model' ||
+      configId === 'model' ||
+      isPermissionOrApprovalOption(configId, category)
+    ) {
+      nextValues[configId] = rawValue;
+      continue;
+    }
+
+    const isEffort =
+      (selector !== undefined && isThoughtLevelSelector(selector)) ||
+      snapshotEffortIds.has(configId) ||
+      configId === ACP_REASONING_EFFORT_CONFIG_ID ||
+      isBuiltinEffortConfigId(configId);
+    const isFast =
+      (selector !== undefined && (isFastModeSelector(selector) || isSpeedTierSelector(selector))) ||
+      isAcpFastModeConfigId(configId);
+
+    if (isEffort && !effortKnown) {
+      nextValues[configId] = rawValue;
+      continue;
+    }
+    if (isFast && !fastKnown) {
+      nextValues[configId] = rawValue;
+      continue;
+    }
+    if (!isEffort && !isFast && !hasModelOptionList) {
+      nextValues[configId] = rawValue;
+      continue;
+    }
+
+    if (!selector) {
+      changed = true;
+      continue;
+    }
+
+    const resolvedValue = resolveConfigOptionValue(selector, normalizedValue);
+    if (!isConfigOptionValueValid(selector, resolvedValue)) {
+      changed = true;
+      continue;
+    }
+    nextValues[configId] = resolvedValue;
+    if (resolvedValue !== rawValue) changed = true;
+  }
+
+  if (!changed) return agent;
+  const { configOptionValues: _, ...rest } = agent;
+  return Object.keys(nextValues).length > 0 ? { ...rest, configOptionValues: nextValues } : rest;
+}
 
 /**
  * The run configuration the chat landing would show for this Agent: its
- * remembered model, options and permission (`agentDefaultsCache`), falling back
- * to the Agent's own defaults. A schedule starts from what the person already
+ * remembered model, options and permission under the Provider's session
+ * defaults (`readAgentStartDefaults`), falling back to the Agent's own defaults. A schedule starts from what the person already
  * uses to chat instead of an empty menu.
  *
  * When advertised, permission is filled — the mode the landing would display, or the
@@ -23,19 +188,36 @@ export function seedScheduleAgentRunRef(
   config: AgentConfigMeta,
   machine: Pick<MachineViewMeta, 'acpCapabilities'> | null | undefined
 ): AgentRunRef {
-  const cached = agentDefaultsCache.get(config.id);
+  const cached = readAgentStartDefaults(config);
+  const effectiveModelId =
+    cached?.modelId ??
+    (typeof cached?.configOptionValues?.model === 'string'
+      ? cached.configOptionValues.model
+      : undefined);
+  const cachedConfigOptionValues = cached
+    ? resolveSessionDefaultConfigOptionValues(
+        {
+          ...(cached.modelId ? { modelId: cached.modelId } : {}),
+          configOptionValues: cached.configOptionValues ?? {},
+          ...(cached.modelConfigOptionValues
+            ? { modelConfigOptionValues: cached.modelConfigOptionValues }
+            : {}),
+        },
+        effectiveModelId
+      )
+    : undefined;
   const options = buildAcpSelectorOptions({
     configId: config.id,
     cliType: config.cliType,
     agentType: config.agentType,
     selectedModeId: cached?.modeId,
     selectedModelId: cached?.modelId,
-    configOptionValues: cached?.configOptionValues,
+    configOptionValues: cachedConfigOptionValues,
     runtimeOverrides: config.runtimeOverrides,
     machine: machine ?? null,
   });
   const values: NonNullable<AgentRunRef['configOptionValues']> = {};
-  for (const [id, value] of Object.entries(cached?.configOptionValues ?? {})) values[id] = value;
+  for (const [id, value] of Object.entries(cachedConfigOptionValues ?? {})) values[id] = value;
   // Seed the permission shown by the composer:
   // an advertised `_permission` option wins; otherwise the mode list; otherwise
   // a `mode`-category option (how probed custom/registry agents publish it).
@@ -63,12 +245,16 @@ export function seedScheduleAgentRunRef(
         ? (options.defaultModeId ?? undefined)
         : undefined;
   const modelId = cached?.modelId ?? undefined;
-  return {
-    agentConfigId: config.id as AgentConfigId,
-    ...(modeId ? { modeId } : {}),
-    ...(modelId ? { modelId } : {}),
-    ...(Object.keys(values).length ? { configOptionValues: values } : {}),
-  };
+  return reconcileScheduleAgentRunRef(
+    {
+      agentConfigId: config.id as AgentConfigId,
+      ...(modeId ? { modeId } : {}),
+      ...(modelId ? { modelId } : {}),
+      ...(Object.keys(values).length ? { configOptionValues: values } : {}),
+    },
+    config,
+    machine
+  );
 }
 
 /**

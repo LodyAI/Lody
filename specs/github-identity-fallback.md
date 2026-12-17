@@ -12,8 +12,10 @@ owner, then native machine credentials if that owner owns the machine, then an
 App token for the actual target repository. Each source is acquired once per
 operation. Missing credentials, service failures and failed access advertisement
 advance immediately; there is no policy RPC, same-source retry or recovery loop.
-Local projects retain native authentication. Commit authorship is separate and
-continues to use the frozen turn requester.
+Local projects and non-GitHub sessions belonging to the machine owner on
+non-cloud hosts retain native authentication without enrolling the managed shim;
+non-owner collaborators and Cloud Machines still enroll. Commit authorship is
+separate and continues to use the frozen turn requester.
 
 The host reads the conversation owner from trusted session metadata; before a
 new session is published its creator is its owner. Participant changes do not
@@ -21,9 +23,10 @@ change network identity. The host atomically writes a workspace-local context
 with an opaque context token and machine-eligibility boolean. Helpers capture it
 once. Before a prompt or steer is submitted, validate the current runtime's context
 and owner. An owner change revokes its context and machine eligibility, terminates
-the old ACP/terminal runtime and reports `github_owner_changed`.
-Existing child environments cannot be scrubbed in place. The interrupted operation
-is not replayed; a subsequent turn creates a fresh runtime for the new owner.
+the old ACP/terminal runtime and waits for its cleanup. Before first prompt submission,
+the same turn can replace that runtime once and validate the replacement under the
+current owner. A steer belongs to the active process and cannot cross that handoff.
+Already-submitted input is never replayed because ownership changed.
 Host worktree operations carry an immutable context snapshot through
 clone/fetch and checkout. Session/host environments install a managed Git credential
 helper for checkout filters and LFS, including repository `/info/lfs` paths. Host
@@ -90,10 +93,18 @@ Git commands conservatively use receive-pack advertisement. Public anonymous
 reads are attempted last; anonymous writes are never selected.
 
 The gh adapter acquires candidates without REST permission preflights and streams
-the actual command output. It can advance after failed read-only REST/repository commands with
-no output, or a single non-GraphQL, non-paginated REST request explicitly rejected
-with HTTP 401/403/404 and no output. Compound commands, GraphQL and uncertain or
-partial writes stop with the native exit status: no cross-identity replay.
+the actual command output. For an eligible machine owner, explicit non-managed
+`GH_TOKEN`/`GITHUB_TOKEN` or `LODY_GITHUB_AUTH=local` selects native local
+credentials directly while preserving Session PR linking (`LODY_GITHUB_AUTH=local`
+fails closed for non-owners). It can advance after failed read-only REST/repository
+commands with no output, a single non-GraphQL, non-paginated REST request
+explicitly rejected with HTTP 401/403/404 and no output, or a single-mutation
+`gh` command (or REST `POST /pulls` before creation) explicitly rejected by
+GitHub App permissions (`Resource not accessible by integration`) with no output
+— advancing `personal` only to eligible owner `local`, never to `app`. Other
+compound commands, uncertain writes, and partial writes stop with the native exit
+status, log the selected credential source, and (when machine-owner local auth is
+permitted) print the `LODY_GITHUB_AUTH=local` hint: no cross-identity replay.
 Unresolved/unsupported gh targets use native auth only for an eligible owner;
 otherwise report `repository_required`. Help is credential-free and isolated.
 

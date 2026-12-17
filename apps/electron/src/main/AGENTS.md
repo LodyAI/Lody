@@ -12,6 +12,18 @@ cookie, preserve the fallback's error/result. A network failure or 5xx must neve
 be replaced by the earlier 401: shared session verification would interpret two
 such results as confirmed sign-out. Cached identity remains scoped to the auth
 generation and is cleared by explicit sign-out or definitive session rejection.
+The 5-second session timeout bounds the caller, not the request: a late resolved
+answer seeds the cached session only if no answer, including a definitive
+rejection, was committed after its request started (same generation).
+`getSessionToken` treats an unreachable verification as no verdict and uses the
+durable cookie (else the supplied bearer); it never starts a second check.
+For local E2EE directory selection, `auth-storage.ts` also retains a token-hash/user-ID
+binding in the existing auth config, with no time expiry. `getCachedSessionIdentity`
+uses it only when the device cookie or supplied bearer matches; it never grants cloud
+access or ledger authority. A matching supplied bearer can seed the in-memory token
+for subsequent E2EE calls. Identity observers run only after confirmed auth changes;
+transport uncertainty neither clears the binding nor publishes sign-out. Ordinary
+renderer bootstrap snapshots retain their existing seven-day lifetime.
 
 ## Diagnostics
 
@@ -23,10 +35,19 @@ product-window dispatch, preserving the explicit workspace. Provider import link
 the chosen installation and only stage user confirmation; never dispatch cloud auth or write
 Provider settings from a URL. Contract: [Magpie import](../../../../specs/magpie-provider-import.md). See [deep links](../../../../specs/deep-links.md).
 
+On a cross-channel desktop-lease conflict, hand a channel-neutral `session`,
+`chat/new` or `provider/import` destination to the running owner over the bounded
+lease before quitting. The owner acknowledges only after its launch handler is
+bound; a refused startup rejects the handoff instead of acknowledging an unconsumed
+buffer. Never hand off auth/cloud callbacks, and keep credentials and business
+modules unloaded.
+
 Main-process `console` output, lifecycle, and embedded-CLI supervision reach the
 CLI daily log through `desktop-log.ts`; write synchronously, never persist
 credentials (redaction is only a backstop), and trace CLI spawns without their
 arguments. See the [tracing decision](../../../../.agents/notes/implemented/feature/2026-09-25-daily-log-crash-and-stall-tracing.md).
+URL diagnostics retain fixed route names and structural metadata only; arbitrary
+URL components and parameter names do not belong in diagnostics.
 
 ## Prepared windows
 
@@ -35,6 +56,8 @@ to sender, target and generation; cancellation belongs to its source request.
 Expire unclaimed views and destroy them on source close. Claim adopts identity and
 reload target without remounting; activate renderer effects only after native show.
 The [window Spec](../../../../specs/desktop-windows.md) owns the behavior contract.
+Background ownership uses Web Locks rather than leader-election IPC:
+[decision](../../../../.agents/notes/implemented/feature/2026-09-10-desktop-windows.md).
 
 ## Startup theme
 
@@ -50,12 +73,16 @@ The [window Spec](../../../../specs/desktop-windows.md) owns the behavior contra
 `e2ee-custody.mts` selects Electron OS protection for core node-custody, which owns an explicit Scope, a wrapped KEK and
 XChaCha20-Poly1305 protected blobs. It never joins the renderer IPC registry or
 starts from application bootstrap. The explicit E2EE IPC methods create
-or reopen an account-bound local pending request and workspace runtime; they expose public state and signed genesis bytes only, with no arbitrary signing or key export. It rejects local composition
+or reopen an account-bound local pending request and workspace runtime; they expose public state and room-bound content seal/open; device access credentials stay in main, with no arbitrary signing or content-key export. It rejects local composition
 before authentication/native access and checks the main-process account session.
-Content synchronization remains closed until its separate encrypted adapter exists.
+The encrypted adapter enables Meta, Loro documents and the owning workspace/machine/Code Collab index and signal Flocks; unsupported rooms and plaintext side channels stay closed.
 `e2ee-custody-electron.ts` is the readiness-gated native composition factory.
-Reject unavailable native encryption and Linux `basic_text`/unknown backends;
-never reuse auth cookie plaintext overrides or fall back to plaintext files.
+Reject unavailable encryption and Linux `basic_text`/unknown backends; never use plaintext overrides or fallbacks.
+`safe-storage-classification.ts` classifies `auth-storage.ts` and `e2ee-custody.mts`: temporary keychain locks (including `"Decryption is not available."`) keep auth cookies and throw `DesktopSafeStorageLockedError` (`e2ee_custody_locked`) without touching `kek.safe-storage`; `EACCES`/`EPERM` stay `permissions`, text-only `permission denied` stays `storage`.
+
+New content seals prefer installed current keys inside core, never renderer hints.
+Only genuine absence permits retained published keys within the durable fifteen-minute
+observation budget; exhaustion fails for retry. Keep sealed old frames and history. See the [sealing decision](../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-epoch-receive-barrier.md).
 
 All installed/candidate binding fields are authenticated AAD and encrypted in the
 core payload. For new workspaces, use `prepareDevice` only for local genesis signing, then
@@ -79,6 +106,43 @@ replacement keys or deletion. SQLite owns the cross-process creation mutex; scop
 await admitted native work before releasing it. No network or plaintext data-plane
 activation belongs in this host workflow.
 
-The owning test uses synthetic authenticated safeStorage plus real crypto,
-filesystem and another OS process. It does not prove an OS keychain or all-platform
-packaging result; native safeStorage assurance needs an isolated platform run.
+The owning test uses synthetic safeStorage with real crypto, filesystem, and subprocesses; native keychain assurance requires an isolated platform run.
+
+`e2ee.readIdentity` is an account-bound local read granting no renderer capability; preserve existing readers, release cold hosts before replying, and require a reader for `status`.
+
+The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled by default unless
+main starts with `LODY_E2EE_RECOVERY_VAULT=off`. Main owns recovery file dialogs/bytes,
+passkey ceremonies and Argon2id password derivation, writing files only to user-chosen
+paths and returning outcomes or `e2ee_recovery_*` codes, never keys or file bytes.
+Its account journal holds pins, summaries and intents only. Spec: [recovery vault](../../../../specs/e2ee/recovery-vault.md).
+
+Team-member joining uses `services/e2ee-member-join.mts`: retain exact KeyPackages
+and every signed admission before I/O. Unknown outcomes cannot replace them;
+verify competing ledger bytes or a terminal server reservation before retirement.
+New accounts replay genuine history from their independently retained genesis;
+server labels never establish native identity. [Decision](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md).
+Approval never awaits a key round; account pairing alone waits, bounded, on `firstPass`: `services/e2ee-key-delivery.mts`
+owns later delivery and retries it on the shared backoff from a bounded main-owned due timer and due polls ([delivery](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md#key-delivery-after-admission)).
+
+Removal erases `member_joins` and `personal_join_histories`. All three join installs
+clear the removed marker only after verifying a different retained signing key.
+Access-loss classification, refusal codes and dispatch confirmation follow the
+[IPC rules](ipc/AGENTS.md#e2ee-access-loss).
+
+## Companion windows
+
+Renderer-opened `about:blank` companion windows (`companion-windows.ts`,
+`detached-panel-windows.ts`, `today-windows.ts`) share single-use TTL-bounded
+preparations (`companion-window-policy.ts`) and navigation/redirect/nested-popup
+lockdown. Use `isOwnedCompanionWindow` (independent of live opener state) so
+quit-unload confirmation skips owned companions and reload shortcuts ignore them;
+use `CompanionWindowHandle.reveal()` for single-shot ready + timer cancellation.
+
+`window-shortcuts.ts` owns per-window shortcut passthrough (detached browser
+windows and docked preview focus), `before-input-event` routing, and
+passthrough menu derivation (`toPassthroughMenuTemplate` strips conflicting
+`accelerator` keys and replaces shortcut-bearing roles with role-free click
+items because macOS ignores `registerAccelerator: false`). Keep `Cmd/Ctrl+W`,
+app `Hide`/`Quit`, and `Edit` menu roles registered in passthrough mode, and
+clear docked renderer focus on `closed`, `render-process-gone`, and main-frame
+`did-start-navigation`.

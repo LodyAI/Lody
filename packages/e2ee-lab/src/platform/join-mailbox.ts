@@ -1,21 +1,18 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
 import {
-  joinRequestSigningBytes,
+  evidenceKeyBundle,
+  possessionDigestOf,
   requireLedgerContinuation,
-  type JoinRequest,
+  verifyMemberEvidence,
+  type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
 import type { LabCredential } from './credentials';
 import { makeLabOperations } from './operation-scope';
-import {
-  verifyWorkspaceInvitationSnapshot,
-  type WorkspaceInvitationSnapshot,
-} from '@lody/e2ee-core';
-import { invitationSnapshotWire, parseInvitationSnapshot } from './invitation-wire';
 import { authorizeLabStream } from './gateway';
 const APP = 0x4c454a31;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -23,51 +20,58 @@ export class LabJoinError extends Data.TaggedError('LabJoinError')<{
   readonly code: 'invalid-input' | 'unauthorized' | 'conflict' | 'storage' | 'corrupt' | 'closed';
 }> {}
 const fail = (code: LabJoinError['code']) => new LabJoinError({ code });
-/** Existing Lab JSON DTO, not a new protocol/vault format. */
-export function labJoinWire(request: JoinRequest) {
+/** A join request: the tag 1 admission fields and the joining device's exact evidence. */
+export interface LabJoin {
+  readonly request: MemberAdmission;
+  readonly evidence: Uint8Array;
+}
+/** Lab JSON DTO; the key bundle and digest are derived from the evidence. */
+export function labJoinWire(join: LabJoin) {
   return {
-    requestId: hex(request.requestId.toBytes()),
-    userId: hex(request.userId.toBytes()),
-    signingPublicKey: hex(request.signingPublicKey.toBytes()),
-    encryptionPublicKey: hex(request.encryptionPublicKey.toBytes()),
-    expiresAt: request.expiresAt,
-    signature: hex(request.signature.toBytes()),
+    requestId: hex(join.request.requestId.toBytes()),
+    userId: hex(join.request.userId.toBytes()),
+    expiresAt: join.request.expiresAt,
+    evidence: hex(join.evidence),
   };
 }
+/** The transport key of the joining device, which signs the Lab credential. */
+export const labJoinSigner = (join: LabJoin) => hex(join.request.keyBundle.transportPublicKey);
 export function parseLabJoin(value: unknown) {
   return Result.try({
-    try: () => {
+    try: (): LabJoin => {
       const wire = value as ReturnType<typeof labJoinWire>;
-      const bytes = (encoded: unknown, size: number) => {
+      const bytes = (encoded: unknown, size?: number) => {
         if (
           typeof encoded !== 'string' ||
-          encoded.length !== size * 2 ||
-          !/^[0-9a-f]+$/.test(encoded)
+          (size !== undefined ? encoded.length !== size * 2 : encoded.length > 32768) ||
+          !/^(?:[0-9a-f]{2})+$/.test(encoded)
         )
           throw fail('invalid-input');
         return new Uint8Array(Buffer.from(encoded, 'hex'));
       };
       if (
         !wire ||
+        Object.keys(wire).sort().join(',') !== 'evidence,expiresAt,requestId,userId' ||
         (wire.expiresAt !== null && (!Number.isSafeInteger(wire.expiresAt) || wire.expiresAt < 0))
       )
         throw fail('invalid-input');
+      const evidence = bytes(wire.evidence);
       return {
-        requestId: Result.getOrThrow(Bytes.requestId(bytes(wire.requestId, 16))),
-        userId: Result.getOrThrow(Bytes.userId(bytes(wire.userId, 32))),
-        signingPublicKey: Result.getOrThrow(
-          Bytes.signingPublicKey(bytes(wire.signingPublicKey, 32))
-        ),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(bytes(wire.encryptionPublicKey, 32))
-        ),
-        expiresAt: wire.expiresAt,
-        signature: Result.getOrThrow(Bytes.signature(bytes(wire.signature, 64))),
-      } satisfies JoinRequest;
+        request: {
+          requestId: Result.getOrThrow(Bytes.requestId(bytes(wire.requestId, 16))),
+          userId: Result.getOrThrow(Bytes.userId(bytes(wire.userId, 32))),
+          keyBundle: Result.getOrThrow(evidenceKeyBundle(evidence)),
+          expiresAt: wire.expiresAt,
+          possessionDigest: possessionDigestOf(evidence),
+        },
+        evidence,
+      };
     },
     catch: () => fail('invalid-input'),
   });
 }
+const verifyJoin = (anchor: Bytes.GenesisHash, join: LabJoin) =>
+  verifyMemberEvidence(join.evidence, { genesis: anchor, ...join.request });
 /** Reference Lab join mailbox only. Account is a synthetic credential label, not
  * verified product identity. It stores public signed requests, never secret keys.
  * Receipt is inert: ledger admission independently verifies proof and ordinary
@@ -95,7 +99,7 @@ export function makeLabJoinMailbox(input: {
       path,
       mode,
       applicationId: APP,
-      version: 1,
+      version: 2,
       error: fail,
       validate: (connection) => {
         if (
@@ -113,7 +117,7 @@ export function makeLabJoinMailbox(input: {
             connection.exec(`CREATE TABLE join_meta(id INTEGER PRIMARY KEY CHECK(id=1),genesis TEXT NOT NULL) STRICT;
           CREATE TABLE join_users(user_id TEXT PRIMARY KEY,account TEXT NOT NULL) STRICT;
           CREATE TABLE join_snapshots(request_id TEXT PRIMARY KEY,endorser TEXT NOT NULL,body TEXT NOT NULL) STRICT;
-          CREATE TABLE join_requests(request_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,account TEXT NOT NULL,signer TEXT NOT NULL,body TEXT NOT NULL CHECK(length(body)<=2048)) STRICT;`);
+          CREATE TABLE join_requests(request_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,account TEXT NOT NULL,signer TEXT NOT NULL,body TEXT NOT NULL CHECK(length(body)<=40000)) STRICT;`);
             connection.prepare('INSERT INTO join_meta(id,genesis) VALUES(1,?)').run(org);
           })
           .immediate();
@@ -157,159 +161,46 @@ export function makeLabJoinMailbox(input: {
       body: string;
     }) => {
       try {
-        if (typeof row.body !== 'string' || row.body.length > 2048) throw fail('corrupt');
-        const request = Result.getOrThrow(parseLabJoin(JSON.parse(row.body)));
+        if (typeof row.body !== 'string' || row.body.length > 40000) throw fail('corrupt');
+        const join = Result.getOrThrow(parseLabJoin(JSON.parse(row.body)));
+        const request = join.request;
         const binding = db
           .prepare('SELECT account FROM join_users WHERE user_id=?')
           .get(row.user_id) as { account: string } | undefined;
         if (
           hex(request.requestId.toBytes()) !== row.request_id ||
-          hex(request.signingPublicKey.toBytes()) !== row.signer ||
+          labJoinSigner(join) !== row.signer ||
           hex(request.userId.toBytes()) !== row.user_id ||
           typeof row.account !== 'string' ||
           row.account.length < 1 ||
           row.account.length > 256 ||
           row.account.includes('\0') ||
           binding?.account !== row.account ||
-          JSON.stringify(labJoinWire(request)) !== row.body
+          JSON.stringify(labJoinWire(join)) !== row.body
         )
           throw fail('corrupt');
-        const message = Result.getOrThrow(joinRequestSigningBytes(anchor, request));
-        if (
-          Result.isFailure(
-            verifySignature(
-              request.signingPublicKey.toBytes(),
-              message,
-              request.signature.toBytes()
-            )
-          )
-        )
-          throw fail('corrupt');
-        return labJoinWire(request);
+        if (Result.isFailure(verifyJoin(anchor, join))) throw fail('corrupt');
+        return labJoinWire(join);
       } catch {
         throw fail('corrupt');
       }
     };
     return Object.freeze({
-      putSnapshot: (
-        credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>,
-        requestId: Bytes.RequestId,
-        source: WorkspaceInvitationSnapshot
-      ) =>
-        operations.run(
-          Effect.gen(function* () {
-            const identity = yield* capture(credential),
-              view = yield* current();
-            const state = view.inspectState(),
-              device = state.devices.get(hex(identity.device.toBytes())),
-              member = device && state.members.get(hex(device.membershipId.toBytes()));
-            if (
-              !identity.genesis ||
-              device?.kind !== 'personal' ||
-              (member?.role !== 'owner' && member?.role !== 'admin')
-            )
-              return yield* fail('unauthorized');
-            const receipt = yield* Effect.fromResult(
-              parseInvitationSnapshot(invitationSnapshotWire(source))
-            );
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                { workspaceId: receipt.workspaceId, genesis: anchor, endorser: identity.device },
-                receipt
-              )
-            );
-            const body = JSON.stringify(invitationSnapshotWire(receipt)),
-              request = hex(requestId.toBytes()),
-              endorser = hex(identity.device.toBytes());
-            yield* sql(() => {
-              guard();
-              db.transaction(() => {
-                if (
-                  !db
-                    .prepare('SELECT request_id FROM join_requests WHERE request_id=?')
-                    .get(request)
-                )
-                  throw fail('invalid-input');
-                const old = db
-                  .prepare('SELECT endorser,body FROM join_snapshots WHERE request_id=?')
-                  .get(request) as { endorser: string; body: string } | undefined;
-                if (old && (old.endorser !== endorser || old.body !== body)) throw fail('conflict');
-                db.prepare(
-                  'INSERT INTO join_snapshots(request_id,endorser,body) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING'
-                ).run(request, endorser, body);
-                const saved = db
-                  .prepare('SELECT endorser,body FROM join_snapshots WHERE request_id=?')
-                  .get(request) as { endorser: string; body: string } | undefined;
-                if (saved?.endorser !== endorser || saved.body !== body) throw fail('storage');
-              }).immediate();
-              return undefined;
-            });
-            return undefined;
-          })
-        ),
-      readSnapshot: (
-        credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>,
-        requestId: Bytes.RequestId
-      ) =>
-        operations.run(
-          Effect.gen(function* () {
-            const identity = yield* capture(credential),
-              view = yield* current();
-            return yield* sql(() => {
-              guard();
-              return db
-                .transaction(() => {
-                  const request = hex(requestId.toBytes()),
-                    pending = db
-                      .prepare('SELECT signer,account FROM join_requests WHERE request_id=?')
-                      .get(request) as { signer: string; account: string } | undefined;
-                  if (!pending) throw fail('invalid-input');
-                  const device = view.inspectState().devices.get(hex(identity.device.toBytes()));
-                  if (
-                    !(
-                      pending.signer === hex(identity.device.toBytes()) &&
-                      pending.account === identity.account
-                    ) &&
-                    !device
-                  )
-                    throw fail('unauthorized');
-                  const saved = db
-                    .prepare('SELECT body FROM join_snapshots WHERE request_id=?')
-                    .get(request) as { body: string } | undefined;
-                  return saved
-                    ? Result.getOrThrow(parseInvitationSnapshot(JSON.parse(saved.body)))
-                    : null;
-                })
-                .deferred();
-            });
-          })
-        ),
-      put: (
-        credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>,
-        borrowed: JoinRequest
-      ) =>
+      put: (credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>, borrowed: LabJoin) =>
         operations.run(
           Effect.gen(function* () {
             const identity = yield* capture(credential);
-            const request = yield* sql(() =>
-              Result.getOrThrow(parseLabJoin(labJoinWire(borrowed)))
+            const join = yield* sql(() => Result.getOrThrow(parseLabJoin(labJoinWire(borrowed))));
+            if (labJoinSigner(join) !== hex(identity.device.toBytes()))
+              return yield* fail('unauthorized');
+            yield* Effect.fromResult(verifyJoin(anchor, join)).pipe(
+              Effect.mapError(() => fail('invalid-input'))
             );
-            if (!request.signingPublicKey.equals(identity.device))
-              return yield* fail('unauthorized');
-            const message = yield* Effect.fromResult(joinRequestSigningBytes(anchor, request));
-            yield* Effect.fromResult(
-              verifySignature(
-                request.signingPublicKey.toBytes(),
-                message,
-                request.signature.toBytes()
-              )
-            ).pipe(Effect.mapError(() => fail('invalid-input')));
             const view = yield* current();
-            if (
-              view.inspectState().devices.get(hex(identity.device.toBytes()))?.kind === 'recovery'
-            )
+            if (deviceByTransportKey(view.inspectState(), identity.device)?.kind === 'recovery')
               return yield* fail('unauthorized');
-            const wire = labJoinWire(request),
+            const wire = labJoinWire(join),
+              signer = labJoinSigner(join),
               body = JSON.stringify(wire);
             yield* sql(() => {
               guard();
@@ -328,7 +219,7 @@ export function makeLabJoinMailbox(input: {
                     }
                   | undefined;
                 if (previous) decodeStored(previous);
-                if (previous && previous.signer !== wire.signingPublicKey) throw fail('conflict');
+                if (previous && previous.signer !== signer) throw fail('conflict');
                 const binding = db
                   .prepare('SELECT account FROM join_users WHERE user_id=?')
                   .get(wire.userId) as { account: string } | undefined;
@@ -344,7 +235,7 @@ export function makeLabJoinMailbox(input: {
                 ).run(wire.userId, identity.account);
                 db.prepare(
                   'INSERT INTO join_requests(request_id,user_id,account,signer,body) VALUES(?,?,?,?,?) ON CONFLICT(request_id) DO UPDATE SET user_id=excluded.user_id,account=excluded.account,signer=excluded.signer,body=excluded.body'
-                ).run(wire.requestId, wire.userId, identity.account, wire.signingPublicKey, body);
+                ).run(wire.requestId, wire.userId, identity.account, signer, body);
                 const savedBinding = db
                   .prepare('SELECT account FROM join_users WHERE user_id=?')
                   .get(wire.userId) as { account: string } | undefined;
@@ -363,7 +254,7 @@ export function makeLabJoinMailbox(input: {
                   | undefined;
                 if (
                   savedBinding?.account !== identity.account ||
-                  saved?.signer !== wire.signingPublicKey ||
+                  saved?.signer !== signer ||
                   saved.user_id !== wire.userId ||
                   saved.account !== identity.account ||
                   saved.body !== body

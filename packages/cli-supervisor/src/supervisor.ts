@@ -29,6 +29,7 @@ function phaseFromRuntime(runtime: CliRuntimeState): SupervisorPhase {
 const DEFAULT_PROBE_INTERVAL_MS = 1_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_PROBE_FAILURE_THRESHOLD = 3;
+const OWNED_PROBE_TIMEOUT_GRACE_MS = 8_000;
 const DEFAULT_MIN_RETRY_MS = 1_000;
 const DEFAULT_MAX_RETRY_MS = 60_000;
 const DEFAULT_FATAL_FAILURE_WINDOW_MS = 5 * 60_000;
@@ -43,6 +44,9 @@ type ActiveRun = {
   generation: number;
   handle: LaunchHandle;
   settled: Promise<CliRunResult>;
+  startedAtMs: number;
+  hasObservedRuntime: boolean;
+  lastHealthyProbeMs?: number;
 };
 
 function isChildProcessRunning(child: ChildProcess | null): boolean {
@@ -74,7 +78,9 @@ export class CliSupervisor {
   private readonly terminationGraceMs: number;
   private readonly forceKillWaitMs: number;
   private readonly fetchRuntimeState: SupervisorOptions['fetchRuntimeState'];
+  private readonly isWorkerAlive?: SupervisorOptions['isWorkerAlive'];
   private readonly probeIntervalMs: number;
+  private readonly startupProbeIntervalMs: number;
   private readonly probeTimeoutMs: number;
   private readonly probeFailureThreshold: number;
   private readonly minRetryMs: number;
@@ -84,6 +90,7 @@ export class CliSupervisor {
   private readonly healthyRunMs: number;
   private readonly failureWindow: FailureWindow;
   private readonly oomFailureWindow: FailureWindow;
+  private readonly fatalOomCooldownMs: number;
   private readonly processOptions: ProcessFacadeOptions;
 
   private desiredState: 'running' | 'stopped' = 'stopped';
@@ -93,12 +100,15 @@ export class CliSupervisor {
   private prepareAbortController: AbortController | null = null;
   private exitActionAbortController: AbortController | null = null;
   private activeRun: ActiveRun | null = null;
+  /** A run whose SIGKILL left its leader or part of its tree unconfirmed. */
+  private unreleasedRun: ActiveRun | null = null;
   private externalRuntimeState: CliRuntimeState | null = null;
   private externalHostIdentity: SupervisorHostIdentity | null = null;
   private latestRuntimeState: CliRuntimeState | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private healthyRunTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollingActive = false;
   private pollQueued = false;
   private probeFailureCount = 0;
   private probeUnavailable = false;
@@ -126,7 +136,12 @@ export class CliSupervisor {
     this.terminationGraceMs = options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS;
     this.forceKillWaitMs = options.forceKillWaitMs ?? DEFAULT_FORCE_KILL_WAIT_MS;
     this.fetchRuntimeState = options.fetchRuntimeState;
+    this.isWorkerAlive = options.isWorkerAlive;
     this.probeIntervalMs = options.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
+    this.startupProbeIntervalMs = Math.min(
+      this.probeIntervalMs,
+      Math.max(10, options.startupProbeIntervalMs ?? this.probeIntervalMs)
+    );
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.probeFailureThreshold = options.probeFailureThreshold ?? DEFAULT_PROBE_FAILURE_THRESHOLD;
     this.minRetryMs = options.minRetryMs ?? DEFAULT_MIN_RETRY_MS;
@@ -142,6 +157,7 @@ export class CliSupervisor {
       options.fatalOomWindowMs ?? DEFAULT_FATAL_OOM_WINDOW_MS,
       options.fatalOomThreshold ?? DEFAULT_FATAL_OOM_THRESHOLD
     );
+    this.fatalOomCooldownMs = options.fatalOomCooldownMs ?? 10 * 60_000;
     this.processOptions = options.processOptions ?? {};
   }
 
@@ -275,6 +291,16 @@ export class CliSupervisor {
     if (!this.isCurrent(generation) || this.activeRun || this.externalRuntimeState) return;
     if (this.fatalReason) return;
 
+    if (this.unreleasedRun) {
+      try {
+        await this.terminateActiveRun('Previous CLI process tree did not finish exiting', 0);
+      } catch (error) {
+        this.markFatal(this.formatError(error));
+        return;
+      }
+      if (!this.isCurrent(generation)) return;
+    }
+
     if (this.ownership && !this.ownershipHeld) {
       const ownershipAbortController = new AbortController();
       this.prepareAbortController = ownershipAbortController;
@@ -355,6 +381,13 @@ export class CliSupervisor {
       return;
     }
 
+    if (this.isWorkerAlive && (await this.isWorkerAlive({ timeoutMs: this.probeTimeoutMs }))) {
+      if (!this.isCurrent(generation)) return;
+      this.scheduleRetry(generation, 'Waiting for existing CLI worker to finish exiting', false);
+      return;
+    }
+    if (!this.isCurrent(generation)) return;
+
     const abortController = new AbortController();
     this.prepareAbortController = abortController;
     this.lastStateMessage = 'Preparing CLI process';
@@ -397,7 +430,13 @@ export class CliSupervisor {
       await this.waitForChildExit(handle.child);
       return result;
     });
-    const run = { generation, handle, settled } satisfies ActiveRun;
+    const run = {
+      generation,
+      handle,
+      settled,
+      startedAtMs: Date.now(),
+      hasObservedRuntime: false,
+    } satisfies ActiveRun;
     this.activeRun = run;
     this.latestRuntimeState = null;
     this.externalRuntimeState = null;
@@ -405,6 +444,13 @@ export class CliSupervisor {
     this.probeUnavailable = false;
     this.lastStateMessage = `CLI process spawned${handle.child.pid ? ` (PID ${handle.child.pid})` : ''}`;
     this.startHealthyRunTimer(run);
+    if (this.pollingActive && this.startupProbeIntervalMs < this.probeIntervalMs) {
+      if (this.pollTimer) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
+      this.scheduleNextPoll();
+    }
     this.publishState();
 
     void settled.then((result) => {
@@ -573,7 +619,9 @@ export class CliSupervisor {
     if (!window.record()) return false;
     if (failureClass === 'v8_oom') {
       this.markFatal(
-        `CLI exhausted its V8 heap ${window.recentCount} times within ${window.windowMinutes} minutes: ${reason}`
+        `CLI exhausted its V8 heap ${window.recentCount} times within ${window.windowMinutes} minutes: ${reason}`,
+        undefined,
+        true
       );
       return true;
     }
@@ -604,15 +652,17 @@ export class CliSupervisor {
   }
 
   private async terminateActiveRun(reason: string, graceMs: number): Promise<void> {
-    const run = this.activeRun;
+    const run = this.activeRun ?? this.unreleasedRun;
     if (!run) return;
 
     this.clearHealthyRunTimer();
     this.lastStateMessage = reason;
     this.publishState();
-    const graceDelivered = this.requestGracefulShutdown(run);
-
-    let result = await this.waitForRun(run, graceMs, graceDelivered);
+    // An already escalated run gets SIGKILL again, not a second grace period.
+    const escalated = run === this.unreleasedRun;
+    let result = escalated
+      ? null
+      : await this.waitForRun(run, graceMs, this.requestGracefulShutdown(run));
     let killFailure: string | null = null;
     if (!result) {
       this.lastStateMessage = `${reason}; forcing CLI process to exit`;
@@ -629,6 +679,9 @@ export class CliSupervisor {
       this.lastExitCode = result.code;
       this.lastExitAtMs = Date.now();
     }
+    // Keep the run until its whole tree is confirmed gone, so a retried stop
+    // terminates it again instead of releasing ownership over survivors.
+    this.unreleasedRun = !result || killFailure ? run : null;
     if (!result || killFailure) {
       const message = `CLI process ${run.handle.child.pid ?? 'unknown'} did not exit after SIGKILL${
         killFailure ? `: ${killFailure}` : ''
@@ -652,9 +705,7 @@ export class CliSupervisor {
       try {
         await requestShutdown();
         return true;
-      } catch {
-        // Fall through to the OS signal fallback.
-      }
+      } catch {}
     }
     return await this.signalTerminate(run);
   }
@@ -764,16 +815,51 @@ export class CliSupervisor {
     });
   }
 
-  private startPolling(): void {
-    if (this.pollTimer) return;
-    const timer = setInterval(() => this.queuePoll(), this.probeIntervalMs);
+  private isWithinStartupProbeGrace(): boolean {
+    if (
+      this.startupProbeIntervalMs >= this.probeIntervalMs ||
+      this.desiredState !== 'running' ||
+      this.latestRuntimeState !== null ||
+      this.externalRuntimeState !== null ||
+      this.activeRun === null ||
+      this.activeRun.hasObservedRuntime ||
+      this.probeUnavailable
+    ) {
+      return false;
+    }
+    const startupGraceMs = this.probeIntervalMs * this.probeFailureThreshold;
+    return Date.now() - this.activeRun.startedAtMs < startupGraceMs;
+  }
+
+  private currentProbeIntervalMs(): number {
+    if (this.isWithinStartupProbeGrace()) {
+      return this.startupProbeIntervalMs;
+    }
+    return this.probeIntervalMs;
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.pollingActive || this.pollTimer) return;
+    const timer = setTimeout(() => {
+      this.pollTimer = null;
+      if (!this.pollingActive) return;
+      this.queuePoll();
+      this.scheduleNextPoll();
+    }, this.currentProbeIntervalMs());
     timer.unref?.();
     this.pollTimer = timer;
   }
 
+  private startPolling(): void {
+    if (this.pollingActive) return;
+    this.pollingActive = true;
+    this.scheduleNextPoll();
+  }
+
   private stopPolling(): void {
+    this.pollingActive = false;
     if (!this.pollTimer) return;
-    clearInterval(this.pollTimer);
+    clearTimeout(this.pollTimer);
     this.pollTimer = null;
     this.pollQueued = false;
   }
@@ -795,7 +881,13 @@ export class CliSupervisor {
     if (this.probeOnly && this.desiredState === 'stopped') {
       const owner = (await this.ownership?.inspect?.()) ?? null;
       if (!this.probeOnly || this.desiredState !== 'stopped') return;
-      const runtime = await this.fetchRuntimeState({ timeoutMs: this.probeTimeoutMs });
+      let timedOut = false;
+      const runtime = await this.fetchRuntimeState({
+        timeoutMs: this.probeTimeoutMs,
+        onTimeout: () => {
+          timedOut = true;
+        },
+      });
       if (!this.probeOnly || this.desiredState !== 'stopped') return;
 
       if (runtime && owner && runtimeMatchesHost(runtime, owner)) {
@@ -813,11 +905,23 @@ export class CliSupervisor {
             : `Observed runtime ${runtime.pid} without a Local Host lease`;
         }
         if (this.probeFailureCount >= this.probeFailureThreshold) {
-          this.externalRuntimeState = null;
-          this.externalHostIdentity = null;
-          this.latestRuntimeState = null;
-          this.probeUnavailable = true;
-          if (!runtime) this.lastStateMessage = undefined;
+          const sameExternalLease =
+            !runtime &&
+            timedOut &&
+            owner !== null &&
+            this.externalHostIdentity !== null &&
+            this.externalRuntimeState !== null &&
+            sameHostIdentity(owner, this.externalHostIdentity);
+          if (sameExternalLease) {
+            this.probeUnavailable = true;
+            this.lastStateMessage = 'Observed external CLI runtime is temporarily unresponsive';
+          } else {
+            this.externalRuntimeState = null;
+            this.externalHostIdentity = null;
+            this.latestRuntimeState = null;
+            this.probeUnavailable = true;
+            if (!runtime) this.lastStateMessage = undefined;
+          }
         }
       }
       this.publishState();
@@ -825,6 +929,7 @@ export class CliSupervisor {
     }
 
     if (!this.isCurrent(generation)) return;
+    let externalLeaseConfirmed = false;
     if (this.externalHostIdentity && this.ownership?.inspect) {
       const owner = await this.ownership.inspect();
       if (!this.isCurrent(generation)) return;
@@ -837,8 +942,15 @@ export class CliSupervisor {
         await this.reconcile(generation);
         return;
       }
+      externalLeaseConfirmed = true;
     }
-    const runtime = await this.fetchRuntimeState({ timeoutMs: this.probeTimeoutMs });
+    let timedOut = false;
+    const runtime = await this.fetchRuntimeState({
+      timeoutMs: this.probeTimeoutMs,
+      onTimeout: () => {
+        timedOut = true;
+      },
+    });
     if (!this.isCurrent(generation)) return;
 
     const activePid = this.activeRun?.handle.child.pid;
@@ -865,6 +977,10 @@ export class CliSupervisor {
       this.probeFailureCount = 0;
       this.probeUnavailable = false;
       if (activePid !== undefined && runtime.pid === activePid) {
+        if (this.activeRun) {
+          this.activeRun.hasObservedRuntime = true;
+          this.activeRun.lastHealthyProbeMs = performance.now();
+        }
         this.latestRuntimeState = runtime;
         this.externalRuntimeState = null;
         this.lastStateMessage = undefined;
@@ -890,11 +1006,43 @@ export class CliSupervisor {
     }
 
     this.probeFailureCount += 1;
-    if (this.probeFailureCount < this.probeFailureThreshold) return;
+    if (this.activeRun && !timedOut) this.activeRun.lastHealthyProbeMs = undefined;
+    if (
+      timedOut &&
+      this.activeRun?.lastHealthyProbeMs !== undefined &&
+      this.latestRuntimeState?.pid === activePid &&
+      isChildProcessRunning(this.activeRun.handle.child) &&
+      performance.now() - this.activeRun.lastHealthyProbeMs < OWNED_PROBE_TIMEOUT_GRACE_MS
+    ) {
+      return;
+    }
+    if (this.probeFailureCount < this.probeFailureThreshold || this.isWithinStartupProbeGrace()) {
+      return;
+    }
 
-    this.latestRuntimeState = null;
-    this.probeUnavailable = true;
+    const ownedChildAliveWithSamePid =
+      this.activeRun !== null &&
+      activePid !== undefined &&
+      this.latestRuntimeState?.pid === activePid &&
+      isChildProcessRunning(this.activeRun.handle.child);
+    if (ownedChildAliveWithSamePid) {
+      this.probeUnavailable = true;
+      this.lastStateMessage = timedOut
+        ? 'CLI runtime is temporarily unresponsive'
+        : 'CLI runtime state is unavailable';
+      this.publishState();
+      return;
+    }
+
     if (this.externalRuntimeState) {
+      if (externalLeaseConfirmed && timedOut) {
+        this.probeUnavailable = true;
+        this.lastStateMessage = 'Attached CLI runtime is temporarily unresponsive';
+        this.publishState();
+        return;
+      }
+      this.latestRuntimeState = null;
+      this.probeUnavailable = true;
       this.externalRuntimeState = null;
       this.externalHostIdentity = null;
       this.lastStateMessage = 'Attached CLI runtime disappeared';
@@ -902,6 +1050,9 @@ export class CliSupervisor {
       await this.reconcile(generation);
       return;
     }
+
+    this.latestRuntimeState = null;
+    this.probeUnavailable = true;
     if (this.activeRun) {
       this.lastStateMessage = 'CLI runtime state is unavailable';
     }
@@ -925,15 +1076,34 @@ export class CliSupervisor {
     await this.ownership.release();
   }
 
-  private markFatal(reason: string, result?: CliRunResult): void {
+  private markFatal(reason: string, result?: CliRunResult, recoverOom = false): void {
     if (this.fatalReason === reason) return;
     this.fatalReason = reason;
     this.clearRetryTimer();
     this.clearHealthyRunTimer();
     this.stopPolling();
     this.lastStateMessage = reason;
+    if (recoverOom) {
+      const generation = this.generation;
+      const timer = setTimeout(() => {
+        if (this.retryTimer !== timer || !this.isCurrent(generation)) return;
+        this.retryTimer = null;
+        this.pendingRetryInMs = null;
+        this.fatalReason = null;
+        this.oomFailureWindow.reset();
+        this.attempt = 0;
+        this.lastStateMessage = 'Recovering CLI after V8 OOM cooldown';
+        this.startPolling();
+        this.publishState();
+        void this.enqueueLifecycle(async () => await this.reconcile(generation));
+      }, this.fatalOomCooldownMs);
+      timer.unref?.();
+      this.retryTimer = timer;
+      this.pendingRetryInMs = this.fatalOomCooldownMs;
+    }
     this.publishState();
-    this.notifyTerminal({ reason: 'fatal', result, message: reason });
+    // OOM cooldown retains the host and its lease; daemon onTerminal exits it.
+    if (!recoverOom) this.notifyTerminal({ reason: 'fatal', result, message: reason });
   }
 
   private notifyTerminal(termination: SupervisorTermination): void {
@@ -949,11 +1119,17 @@ export class CliSupervisor {
     const childRunning = isChildProcessRunning(this.activeRun?.handle.child ?? null);
     let phase: SupervisorPhase;
     if (this.desiredState === 'stopped') {
-      phase = childRunning ? 'stopping' : runtime ? phaseFromRuntime(runtime) : 'stopped';
+      phase = childRunning
+        ? 'stopping'
+        : runtime
+          ? this.probeUnavailable
+            ? 'reconnecting'
+            : phaseFromRuntime(runtime)
+          : 'stopped';
     } else if (this.fatalReason) {
       phase = 'fatal';
     } else if (runtime) {
-      phase = phaseFromRuntime(runtime);
+      phase = this.probeUnavailable ? 'reconnecting' : phaseFromRuntime(runtime);
     } else if (this.retryTimer) {
       phase = 'reconnecting';
     } else if (childRunning || this.prepareAbortController) {
@@ -974,6 +1150,7 @@ export class CliSupervisor {
           ? 'external'
           : 'owned'
         : undefined,
+      ...(this.probeUnavailable ? { probeUnavailable: true as const } : {}),
       message: this.fatalReason ?? this.lastStateMessage ?? runtime?.issues[0]?.message,
       retryAttempt: this.attempt > 0 ? this.attempt : undefined,
       retryInMs: this.pendingRetryInMs ?? undefined,

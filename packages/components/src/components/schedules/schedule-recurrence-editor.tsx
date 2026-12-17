@@ -1,6 +1,12 @@
+import { control } from '@lody/ui/tokens/scales.stylex';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import * as stylex from '@stylexjs/stylex';
+import { isShortIntervalForCloudRecurrence } from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
+  SCHEDULE_CUSTOM_HOURS_MAX,
+  SCHEDULE_CUSTOM_MINUTES_MAX,
   SCHEDULE_HOUR_STEPS,
   SCHEDULE_MINUTE_STEPS,
   SCHEDULE_RECURRENCE_KINDS,
@@ -13,18 +19,106 @@ import {
   type ScheduleRecurrenceKind,
   type ScheduleWeekday,
 } from '@lody/shared';
+import { NumberField } from '@lody/ui/number-field';
 import { Select } from '@lody/ui/select';
-import { cn } from '@/lib/utils';
 import { describeRecurrence, weekdayNames } from './schedule-format';
-import { PropertyRow, ghostValueClass } from './schedule-property-row';
+import { PropertyRow, ghostValueStyles } from './schedule-property-row';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 
-/**
- * Time and date are typed, not picked: the browser's picker button is hidden,
- * so the field is only its editable segments (hours, minutes, …). Chromium is
- * the product runtime; its `calendar-picker-indicator` is also what opens the
- * popup on click, so hiding it removes the picker entirely.
- */
-const manualTimeInputClass = 'w-auto tabular-nums [&::-webkit-calendar-picker-indicator]:hidden';
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  stepRow: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: themeSpace[2],
+  },
+  stepField: { width: 'calc(var(--spacing) * 20)', flexShrink: 0 },
+  numeric: { fontVariantNumeric: 'tabular-nums' },
+  stepUnit: { flexShrink: 0, fontSize: '0.9em', color: 'hsl(var(--muted-foreground))' },
+  days: { display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: themeSpace[1] },
+  dateGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
+    justifyItems: 'end',
+  },
+  day: {
+    width: themeSpace[7],
+    height: themeSpace[7],
+    borderRadius: themeRadius.md,
+    fontSize: '0.8em',
+    fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    opacity: { default: null, ':disabled': control.disabledOpacity },
+  },
+  selectedDay: { backgroundColor: themeColors.primary, color: themeColors.primaryForeground },
+  unselectedDay: {
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.04)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 0.08)' },
+      [DARK_SCOPE]: {
+        default: 'hsl(var(--foreground) / 0.05)',
+        ':hover': {
+          default: 'hsl(var(--foreground) / 0.05)',
+          '@media (hover: hover)': 'hsl(var(--foreground) / 0.1)',
+        },
+      },
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      '@media (hover: hover)': { ':hover': themeColors.foreground },
+    },
+  },
+  reveal: { overflow: 'hidden' },
+  unsupported: { display: 'flex', alignItems: 'center', gap: themeSpace[2] },
+  unsupportedSummary: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '0.9em',
+    color: themeColors.foreground,
+  },
+  replace: {
+    flexShrink: 0,
+    fontSize: '0.9em',
+    color: themeColors.primary,
+    textUnderlineOffset: '2px',
+    '@media (hover: hover)': { ':hover': { textDecorationLine: 'underline' } },
+    ':disabled': { opacity: control.disabledOpacity },
+  },
+  shortIntervalNote: {
+    margin: 0,
+    paddingInline: themeSpace[3.5],
+    paddingBottom: themeSpace[2],
+    fontSize: '0.82em',
+    lineHeight: 1.4,
+    color: themeColors.statusWarning,
+  },
+  // In Chromium the indicator also opens the picker; hiding it leaves only
+  // the editable segments for both time and date-time fields.
+  manualTimeInput: {
+    width: 'auto',
+    fontVariantNumeric: 'tabular-nums',
+    '::-webkit-calendar-picker-indicator': { display: 'none' },
+  },
+});
+
+/** The "Every" menu's last entry; selecting it reveals a typed number. */
+const CUSTOM_STEP = 'custom';
 
 /** Small square toggles; one row of seven for weekdays, a 7-wide grid for dates. */
 function DayToggles({
@@ -42,12 +136,7 @@ function DayToggles({
 }) {
   const selected = new Set(values);
   return (
-    <div
-      className={cn(
-        'flex flex-wrap justify-end gap-1',
-        grid && 'grid grid-cols-7 justify-items-end'
-      )}
-    >
+    <div {...stylex.props(styles.days, grid && styles.dateGrid)}>
       {options.map((option) => {
         const on = selected.has(option.value);
         return (
@@ -64,12 +153,7 @@ function DayToggles({
                   : [...values, option.value].sort((a, b) => a - b)
               )
             }
-            className={cn(
-              'size-7 rounded-md text-[0.8em] font-normal tabular-nums transition-colors disabled:opacity-50',
-              on
-                ? 'bg-primary text-primary-foreground'
-                : 'bg-foreground/[0.04] text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.10]'
-            )}
+            {...stylex.props(styles.day, on ? styles.selectedDay : styles.unselectedDay)}
           >
             {option.short}
           </button>
@@ -96,7 +180,7 @@ function Reveal({ id, children }: { id: string; children: React.ReactNode }) {
       animate={{ height: 'auto', opacity: 1 }}
       exit={reduce ? undefined : { height: 0, opacity: 0 }}
       transition={{ duration: 0.18, ease: 'easeOut' }}
-      className="overflow-hidden"
+      {...stylex.props(styles.reveal)}
     >
       {children}
     </motion.div>
@@ -116,6 +200,7 @@ export function ScheduleRecurrenceEditor({
   now,
   timeZone,
   disabled,
+  targetIsCloudMachine = false,
 }: {
   value: ScheduleRecurrence;
   onChange: (next: ScheduleRecurrence) => void;
@@ -126,6 +211,7 @@ export function ScheduleRecurrenceEditor({
    */
   timeZone: string;
   disabled?: boolean;
+  targetIsCloudMachine?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const kindLabels: Record<Exclude<ScheduleRecurrenceKind, 'unsupported'>, string> = {
@@ -146,16 +232,28 @@ export function ScheduleRecurrenceEditor({
     ? `${String(value.hour).padStart(2, '0')}:${String(value.minute).padStart(2, '0')}`
     : '';
   const shortWeekdays = weekdayNames(i18n.language, 'narrow');
-  const stepItems =
-    value.kind === 'minutes' || value.kind === 'hours'
-      ? (value.kind === 'minutes' ? SCHEDULE_MINUTE_STEPS : SCHEDULE_HOUR_STEPS).map((step) => ({
+  const isStep = value.kind === 'minutes' || value.kind === 'hours';
+  const presetSteps: readonly number[] = isStep
+    ? value.kind === 'minutes'
+      ? SCHEDULE_MINUTE_STEPS
+      : SCHEDULE_HOUR_STEPS
+    : [];
+  // "Custom" is kept per kind: choosing it on minutes must not leave hours in
+  // custom mode. A stored step that is not a preset always opens as custom.
+  const [customKind, setCustomKind] = useState<'minutes' | 'hours' | null>(null);
+  const isCustomStep = isStep && (customKind === value.kind || !presetSteps.includes(value.every));
+  const stepItems = isStep
+    ? [
+        ...presetSteps.map((step) => ({
           value: String(step),
           label:
             value.kind === 'minutes'
               ? t('schedules.everyMinutes', { count: step, defaultValue: '{{count}} minutes' })
               : t('schedules.everyHours', { count: step, defaultValue: '{{count}} hours' }),
-        }))
-      : [];
+        })),
+        { value: CUSTOM_STEP, label: t('schedules.repeat.custom', 'Custom') },
+      ]
+    : [];
   const longWeekdays = weekdayNames(i18n.language, 'long');
 
   if (value.kind === 'unsupported') {
@@ -167,14 +265,14 @@ export function ScheduleRecurrenceEditor({
           'This rule was created with an older version and can no longer be edited here. Replace it to change it.'
         )}
       >
-        <div className="flex items-center gap-2">
-          <span className="truncate text-[0.9em] text-foreground">
+        <div {...stylex.props(styles.unsupported)}>
+          <span {...stylex.props(styles.unsupportedSummary)}>
             {describeRecurrence(value, t, i18n.language)}
           </span>
           <button
             type="button"
             disabled={disabled}
-            className="shrink-0 text-[0.9em] text-primary underline-offset-2 hover:underline disabled:opacity-50"
+            {...stylex.props(styles.replace)}
             onClick={() => onChange(changeScheduleRecurrenceKind(value, 'daily', now, timeZone))}
           >
             {t('schedules.repeat.replace', 'Replace')}
@@ -226,29 +324,83 @@ export function ScheduleRecurrenceEditor({
         {value.kind === 'minutes' || value.kind === 'hours' ? (
           <Reveal key="every" id="every">
             <PropertyRow label={t('schedules.repeat.every', 'Every')}>
-              <Select.Root
-                value={String(value.every)}
-                disabled={disabled}
-                items={stepItems}
-                // A controlled Select can emit an empty value while its option
-                // list is swapped (hours → minutes); that is not a choice.
-                onValueChange={(every) => {
-                  const step = Number(every);
-                  if (Number.isInteger(step) && step > 0) onChange({ ...value, every: step });
-                }}
-              >
-                <Select.Trigger size="small" aria-label={t('schedules.repeat.every', 'Every')}>
-                  <Select.Value />
-                </Select.Trigger>
-                <Select.Content>
-                  {stepItems.map((item) => (
-                    <Select.Item key={item.value} value={item.value}>
-                      {item.label}
-                    </Select.Item>
-                  ))}
-                </Select.Content>
-              </Select.Root>
+              <div {...stylex.props(styles.stepRow)}>
+                {isCustomStep ? (
+                  <>
+                    <NumberField.Root
+                      className={stylex.props(styles.stepField).className}
+                      value={value.every}
+                      min={1}
+                      max={
+                        value.kind === 'minutes'
+                          ? SCHEDULE_CUSTOM_MINUTES_MAX
+                          : SCHEDULE_CUSTOM_HOURS_MAX
+                      }
+                      step={1}
+                      disabled={disabled}
+                      // An emptied field is not a choice; the last whole number stays.
+                      onValueChange={(next) => {
+                        if (next === null || !Number.isFinite(next)) return;
+                        const every = Math.round(next);
+                        if (every >= 1 && every !== value.every) onChange({ ...value, every });
+                      }}
+                    >
+                      <NumberField.Input
+                        size="small"
+                        className={stylex.props(styles.numeric).className}
+                        aria-label={
+                          value.kind === 'minutes'
+                            ? t('schedules.repeat.customMinutes', 'Number of minutes')
+                            : t('schedules.repeat.customHours', 'Number of hours')
+                        }
+                      />
+                    </NumberField.Root>
+                    <span {...stylex.props(styles.stepUnit)}>
+                      {value.kind === 'minutes'
+                        ? t('schedules.repeat.unitMinutes', 'minutes')
+                        : t('schedules.repeat.unitHours', 'hours')}
+                    </span>
+                  </>
+                ) : null}
+                <Select.Root
+                  value={isCustomStep ? CUSTOM_STEP : String(value.every)}
+                  disabled={disabled}
+                  items={stepItems}
+                  // A controlled Select can emit an empty value while its option
+                  // list is swapped (hours → minutes); that is not a choice.
+                  onValueChange={(every) => {
+                    if (every === CUSTOM_STEP) {
+                      setCustomKind(value.kind);
+                      return;
+                    }
+                    const step = Number(every);
+                    if (Number.isInteger(step) && step > 0) {
+                      setCustomKind(null);
+                      onChange({ ...value, every: step });
+                    }
+                  }}
+                >
+                  <Select.Trigger size="small" aria-label={t('schedules.repeat.every', 'Every')}>
+                    <Select.Value />
+                  </Select.Trigger>
+                  <Select.Content>
+                    {stepItems.map((item) => (
+                      <Select.Item key={item.value} value={item.value}>
+                        {item.label}
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select.Root>
+              </div>
             </PropertyRow>
+            {targetIsCloudMachine && isShortIntervalForCloudRecurrence(value) ? (
+              <p role="note" {...stylex.props(styles.shortIntervalNote)}>
+                {t(
+                  'schedules.cloudMachineShortIntervalHint',
+                  'Cloud machines sleep automatically after 5 minutes of idle time. Intervals under 10 minutes will keep this cloud machine running continuously.'
+                )}
+              </p>
+            ) : null}
           </Reveal>
         ) : null}
 
@@ -300,7 +452,7 @@ export function ScheduleRecurrenceEditor({
                 required
                 disabled={disabled}
                 aria-label={t('schedules.repeat.at', 'At')}
-                className={cn(ghostValueClass, manualTimeInputClass)}
+                {...stylex.props(ghostValueStyles, styles.manualTimeInput)}
                 value={timeValue}
                 onChange={(event) => {
                   const [hour, minute] = event.target.value.split(':');
@@ -320,7 +472,7 @@ export function ScheduleRecurrenceEditor({
                 required
                 disabled={disabled}
                 aria-label={t('schedules.repeat.runAt', 'Run at')}
-                className={cn(ghostValueClass, manualTimeInputClass)}
+                {...stylex.props(ghostValueStyles, styles.manualTimeInput)}
                 value={instantToZonedLocalInput(Date.parse(value.at), timeZone)}
                 onChange={(event) => {
                   const at = zonedLocalInputToInstant(event.target.value, timeZone);

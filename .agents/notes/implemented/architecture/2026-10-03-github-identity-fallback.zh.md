@@ -16,7 +16,7 @@ Git 在传输前执行原生只读访问通告；gh 不重放复合写入或结�
 ## 决策与取舍
 
 [契约草案](../../../../specs/github-identity-fallback.zh.md)替代
-[旧策略恢复](../bug-fix/2026-10-01-github-policy-recovery.zh.md)中的策略故障禁止降级决定。
+旧策略恢复中的策略故障禁止降级决定。
 低优先级凭据可能具有更宽权限，这是本次要求的可用性策略，不代表原身份服务故障已修复。
 机器资格仍来自可信对话 owner 与机器 owner 匹配；故障不能授予资格。
 网络身份属于对话 owner；turn 的 commit 作者归属不变。
@@ -45,7 +45,7 @@ checkout filter 脱离托管选择。原测试 fixture 手动补装了缺失的 
 不能证明生产准备正确。
 
 owner 刷新现在同时更新 shell 资格和上下文。实际 owner 改变时终止旧运行实例，
-包括持有旧 token 环境的 terminal，并明确中止当前操作；下一轮可创建新实例。
+包括持有旧 token 环境的 terminal，同一轮可在新实例通过校验后提交待发送的 prompt。
 仅切换参与者而未转移 owner 不终止实例。session 和宿主准备均安装固定上下文的
 managed helper，覆盖 LFS 路径；非 owner 宿主子进程还清除继承的 GitHub token
 和机器 shell 启动配置。测试直接使用生产准备输出，并放置不得进入非 owner filter

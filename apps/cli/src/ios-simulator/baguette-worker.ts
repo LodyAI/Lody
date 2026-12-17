@@ -1,89 +1,63 @@
-import { startProcessLegacy, type ProcessHandleLegacy } from '@lody/shared/node/process';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { IosSimulatorDeviceControlSchema } from '@lody/shared';
-import { createGuestButtons } from './guest-buttons';
-import { runSimulatorHostControl } from './host-controls';
+import { IosSimulatorDeviceControlSchema, IosSimulatorUdidSchema } from '@lody/shared';
+import { startProcessLegacy, type ProcessHandleLegacy } from '@lody/shared/node/process';
+import { createGuestButtons, runSimulatorHostControl, type SimulatorHostControl } from './controls';
+
+const ReqSchema = z.strictObject({
+  type: z.literal('control'),
+  id: z.number().int().positive(),
+  udid: IosSimulatorUdidSchema,
+  control: z.union([
+    z.strictObject({ kind: z.enum(['prepare-keyboard', 'prepare-buttons']) }),
+    z.strictObject({ kind: z.literal('button'), button: z.enum(['home', 'app-switcher', 'lock']) }),
+    IosSimulatorDeviceControlSchema.refine((c) => c.kind !== 'button' && c.kind !== 'rotate'),
+  ]),
+});
 
 // IPC is ownership: losing the daemon always reaps the native server.
 const abort = new AbortController();
 const stop = () => abort.abort();
 const buttons = createGuestButtons(abort.signal);
-process.on('disconnect', stop);
-let pendingHostControl: Promise<void> | undefined;
+let pendingHost: Promise<void> | undefined;
+
 const onMessage = (raw: unknown) => {
-  const request = z
-    .object({
-      type: z.literal('control'),
-      id: z.number().int().positive(),
-      udid: z.string().uuid(),
-      control: z.union([
-        IosSimulatorDeviceControlSchema,
-        z.object({ kind: z.enum(['prepare-keyboard', 'prepare-buttons']) }).strict(),
-      ]),
-    })
-    .strict()
-    .safeParse(raw);
-  if (!request.success || pendingHostControl || abort.signal.aborted) {
-    stop();
-    return;
-  }
-  const { id, udid, control } = request.data;
-  if (
-    !(control.kind === 'button' && ['home', 'app-switcher', 'lock'].includes(control.button)) &&
-    control.kind !== 'text' &&
-    control.kind !== 'appearance' &&
-    control.kind !== 'open-url' &&
-    control.kind !== 'shake' &&
-    control.kind !== 'prepare-buttons' &&
-    control.kind !== 'prepare-keyboard'
-  ) {
-    stop();
-    return;
-  }
-  pendingHostControl = (
+  const p = ReqSchema.safeParse(raw);
+  if (!p.success || pendingHost || abort.signal.aborted) return stop();
+  const { id, udid, control } = p.data;
+  const sig = AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]);
+  const run =
     control.kind === 'prepare-buttons'
       ? buttons.prepare(udid)
       : control.kind === 'button'
-        ? buttons.press(udid, z.enum(['home', 'app-switcher', 'lock']).parse(control.button))
-        : runSimulatorHostControl(
-            udid,
-            control,
-            AbortSignal.any([abort.signal, AbortSignal.timeout(10000)])
-          )
-  )
+        ? buttons.press(udid, control.button)
+        : runSimulatorHostControl(udid, control as SimulatorHostControl, sig);
+  const reply = (ok: boolean) =>
+    void (process.connected && process.send?.({ type: 'control-result', id, success: ok }));
+  pendingHost = run
     .then(
-      () => {
-        if (process.connected) process.send?.({ type: 'control-result', id, success: true });
-      },
-      () => {
-        if (process.connected) process.send?.({ type: 'control-result', id, success: false });
-      }
+      () => reply(true),
+      () => reply(false)
     )
-    .finally(() => {
-      pendingHostControl = undefined;
-    });
+    .finally(() => (pendingHost = undefined));
 };
-process.on('message', onMessage);
-process.once('SIGTERM', stop);
-process.once('SIGINT', stop);
+
+process.on('disconnect', stop).on('message', onMessage).once('SIGTERM', stop).once('SIGINT', stop);
+
 let owned: ProcessHandleLegacy | undefined;
 let exited: Promise<void> | undefined;
 try {
-  if (!process.connected) throw new Error('Missing lifecycle owner');
-  const binary = z.string().min(1).parse(process.argv[2]);
-  const reservation = createServer();
-  await new Promise<void>((resolve, reject) => {
-    reservation.once('error', reject);
-    reservation.listen(0, '127.0.0.1', resolve);
+  const binary = process.argv[2];
+  if (!process.connected || !binary) throw Error('Missing lifecycle owner');
+  const port = await new Promise<number>((res, rej) => {
+    const s = createServer().once('error', rej);
+    s.listen(0, '127.0.0.1', () => {
+      const a = s.address();
+      const p = a && typeof a !== 'string' ? a.port : 0;
+      s.close((e) => (e || !p ? rej(e ?? Error('Port allocation failed')) : res(p)));
+    });
   });
-  const address = reservation.address();
-  if (!address || typeof address === 'string') throw new Error('Port allocation failed');
-  const port = address.port;
-  await new Promise<void>((resolve, reject) =>
-    reservation.close((error) => (error ? reject(error) : resolve()))
-  );
   abort.signal.throwIfAborted();
   owned = startProcessLegacy({
     command: binary,
@@ -91,50 +65,31 @@ try {
     processGroup: true,
     options: { stdio: 'ignore', env: process.env },
   });
-  const child = owned.child;
-  exited = new Promise<void>((resolve) => {
-    child?.once('error', () => {
-      stop();
-      resolve();
-    });
-    child?.once('exit', () => {
-      stop();
-      resolve();
-    });
+  exited = new Promise<void>((r) => {
+    const done = () => (stop(), r());
+    owned?.child?.once('error', done).once('exit', done);
   });
   const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
-  while (true) {
+  const polls = [20, 30, 50, 100];
+  for (let i = 0; ; i++) {
     signal.throwIfAborted();
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/simulators`, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(1000)]),
-      });
-      await response.body?.cancel();
-      if (response.ok) break;
-    } catch {
-      signal.throwIfAborted();
-    }
-    await delay(100, undefined, { signal });
+    const res = await fetch(`http://127.0.0.1:${port}/simulators`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(1000)]),
+    }).catch(() => null);
+    await res?.body?.cancel();
+    if (res?.ok) break;
+    await delay(polls[Math.min(i, polls.length - 1)]!, undefined, { signal });
   }
   process.send?.({ type: 'ready', port });
-  await new Promise<void>((resolve) => {
-    if (abort.signal.aborted) resolve();
-    else abort.signal.addEventListener('abort', () => resolve(), { once: true });
-  });
+  if (!abort.signal.aborted)
+    await new Promise<void>((r) =>
+      abort.signal.addEventListener('abort', () => r(), { once: true })
+    );
 } catch {
   process.exitCode = 1;
 } finally {
-  stop();
-  await pendingHostControl;
-  await buttons.close().catch(() => {
-    process.exitCode = 1;
-  });
-  if (owned) {
-    // Keep IPC ownership through whole-tree cleanup, even if the leader exited.
-    await owned.terminate({ graceMs: 3000, killWaitMs: 2000 });
-    await exited;
-  }
-  process.removeListener('disconnect', stop);
-  process.removeListener('message', onMessage);
+  (stop(), await pendingHost, await buttons.close().catch(() => (process.exitCode = 1)));
+  if (owned) (await owned.terminate({ graceMs: 3000, killWaitMs: 2000 }), await exited);
+  process.removeListener('disconnect', stop).removeListener('message', onMessage);
   if (process.connected) process.disconnect();
 }

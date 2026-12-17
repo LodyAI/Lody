@@ -1,16 +1,44 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, type CSSProperties, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
+import { cn } from '@lody/views/lib/cn';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { scopedConversationTheme } from '@/components/ai-gui/conversation.tokens.stylex';
+import { scopedConversationTheme } from '@lody/views/conversation/tokens.stylex';
+import { scopedThemeColors as scopedViewsThemeColors } from '@lody/views/tokens/theme-colors.stylex';
+import { scopedThemeSpace as scopedViewsThemeSpace } from '@lody/views/tokens/theme-scale.stylex';
+import {
+  getMentionKindIcon,
+  MENTION_CHIP_CLASS_NAME,
+  MENTION_ICON_CLASS_NAME,
+} from '@/components/mentions/mention-chips';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { ensureShareThemeScopes } from '@/components/share-theme-scope';
+import { scopedThemeColors, themeColors } from '../../style/theme-colors.stylex';
+import {
+  scopedThemeSpace,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import lodyLogo from '@/assets/lody-icon.png';
+
+export interface ChatShareCardImage {
+  /** Stable identity for the message+image pair. */
+  key: string;
+  /** Data URL; the capture pipeline serializes data URLs, never live refs. */
+  src: string;
+  width?: number;
+  height?: number;
+}
 
 export interface ChatShareCardMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** Already-resolved image data URLs, in message order. Unresolved or
+   * failed references are absent — the card never renders a placeholder. */
+  images?: ChatShareCardImage[];
+  spans?: MessageTextSpan[];
 }
 
 /**
@@ -98,28 +126,30 @@ export interface ChatShareCardProps {
 interface CardLayout {
   /** Card width in CSS pixels; the mat adds to it on every side. */
   width: number;
-  radius: string;
+  /** Horizontal inset shared across bands, in CSS pixels. */
+  gutterPx: number;
+  radius: stylex.StyleXStyles;
   /**
    * The one horizontal inset every band uses — title, conversation and caption
    * share a left edge, and nothing in the card is allowed a private gutter.
    */
-  gutter: string;
+  gutter: stylex.StyleXStyles;
   /** First band's top inset, whichever band that is. */
-  top: string;
-  titleSize: string;
+  top: stylex.StyleXStyles;
+  titleSize: stylex.StyleXStyles;
   /** Title band to conversation. */
-  afterTitle: string;
+  afterTitle: stylex.StyleXStyles;
   /** Conversation to the caption rule. */
-  bottom: string;
+  bottom: stylex.StyleXStyles;
   /** Between one exchange and the next: the card's largest interior gap. */
   exchangeGap: number;
   /** Between a prompt and the reply it belongs to; half the exchange gap. */
   replyGap: number;
-  promptRadius: string;
-  promptPad: string;
-  captionPad: string;
+  promptRadius: stylex.StyleXStyles;
+  promptPad: stylex.StyleXStyles;
+  captionPad: stylex.StyleXStyles;
   /** Card to the sign-off printed on the backdrop below it. */
-  signature: string;
+  signature: stylex.StyleXStyles;
 }
 
 /**
@@ -133,38 +163,51 @@ interface CardLayout {
  * prompt to its reply, which is what makes a tall card scannable without
  * speaker labels.
  */
+const chatLayoutStyles = stylex.create({
+  radius: { borderRadius: '22px' },
+  gutter: { paddingInline: 'calc(var(--spacing) * 5)' },
+  top: { paddingTop: 'calc(var(--spacing) * 6)' },
+  titleSize: { fontSize: '17px' },
+  afterTitle: { paddingTop: 'calc(var(--spacing) * 4)' },
+  bottom: { paddingBottom: 'calc(var(--spacing) * 5)' },
+  promptRadius: { borderRadius: '14px' },
+  promptPad: {
+    paddingInline: 'calc(var(--spacing) * 3.5)',
+    paddingBlock: 'calc(var(--spacing) * 2.5)',
+  },
+  captionPad: { paddingBlock: 'calc(var(--spacing) * 3.5)' },
+  signature: { marginTop: 'calc(var(--spacing) * 4)' },
+});
+
+const postLayoutStyles = stylex.create({
+  radius: { borderRadius: '26px' },
+  gutter: { paddingInline: 'calc(var(--spacing) * 7)' },
+  top: { paddingTop: 'calc(var(--spacing) * 7)' },
+  titleSize: { fontSize: '20px' },
+  afterTitle: { paddingTop: 'calc(var(--spacing) * 5)' },
+  bottom: { paddingBottom: 'calc(var(--spacing) * 6)' },
+  promptRadius: { borderRadius: '16px' },
+  promptPad: {
+    paddingInline: 'calc(var(--spacing) * 4)',
+    paddingBlock: 'calc(var(--spacing) * 3)',
+  },
+  captionPad: { paddingBlock: 'calc(var(--spacing) * 4)' },
+  signature: { marginTop: 'calc(var(--spacing) * 5)' },
+});
+
 const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
-  chat: {
-    width: 360,
-    radius: 'rounded-[22px]',
-    gutter: 'px-5',
-    top: 'pt-6',
-    titleSize: 'text-[17px]',
-    afterTitle: 'pt-4',
-    bottom: 'pb-5',
-    exchangeGap: 24,
-    replyGap: 12,
-    promptRadius: 'rounded-[14px]',
-    promptPad: 'px-3.5 py-2.5',
-    captionPad: 'py-3.5',
-    signature: 'mt-4',
-  },
-  post: {
-    width: 560,
-    radius: 'rounded-[26px]',
-    gutter: 'px-7',
-    top: 'pt-7',
-    titleSize: 'text-[20px]',
-    afterTitle: 'pt-5',
-    bottom: 'pb-6',
-    exchangeGap: 28,
-    replyGap: 14,
-    promptRadius: 'rounded-[16px]',
-    promptPad: 'px-4 py-3',
-    captionPad: 'py-4',
-    signature: 'mt-5',
-  },
+  chat: { ...chatLayoutStyles, width: 360, gutterPx: 20, exchangeGap: 24, replyGap: 12 },
+  post: { ...postLayoutStyles, width: 560, gutterPx: 28, exchangeGap: 28, replyGap: 14 },
 };
+
+/**
+ * The conversation band's content width per destination: the card width less
+ * its shared gutter. Image budget planning measures against this, because the
+ * display height of a screenshot depends on the width the card gives it.
+ */
+export function chatShareCardContentWidth(destination: ChatShareCardDestination): number {
+  return LAYOUT[destination].width - LAYOUT[destination].gutterPx * 2;
+}
 
 /**
  * The canvas the card is printed on. It is part of the exported image, not a
@@ -235,7 +278,7 @@ const CODE_SCOPE = 'lody-chat-share-card';
  * than derived: it is absolutely positioned against the code block while this
  * padding sits on the `pre` inside the block's and the body's own insets, so the
  * arithmetic is not local to either file. A label that changes height in
- * src/tailwind/index.css changes this.
+ * src/style/index.css changes this.
  */
 const CODE_LABEL_CLEARANCE = '1.5rem';
 
@@ -274,7 +317,178 @@ const CODE_CSS = [
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block][data-language]:not([data-language=''])` +
     ` [data-streamdown=code-block-body] pre{padding-block-start:${CODE_LABEL_CLEARANCE};}`,
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block-actions]{display:none;}`,
+  `.${CODE_SCOPE} .markdown-renderer [data-markdown-table-frame] > button{display:none;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :first-child{margin-block-start:0;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :last-child{margin-block-end:0;}`,
 ].join('');
+
+type SharePromptSegment =
+  | { kind: 'quote'; snapshot: string }
+  | { kind: 'text'; text: string; spans: MessageTextSpan[]; followsQuote: boolean };
+
+function splitSharePromptSegments(
+  text: string,
+  spans: readonly MessageTextSpan[] | undefined
+): SharePromptSegment[] | null {
+  const valid = sanitizeMessageTextSpans(text, spans);
+  if (!valid?.length) return null;
+
+  const quoteSpans = valid.filter((span) => span.kind === 'message_quote');
+  const mentionSpans = valid.filter(
+    (span) => span.kind !== 'message_quote' && span.kind !== 'pasted_text'
+  );
+
+  if (quoteSpans.length === 0) {
+    if (mentionSpans.length === 0) return null;
+    return [{ kind: 'text', text, spans: mentionSpans, followsQuote: false }];
+  }
+
+  const segments: SharePromptSegment[] = [];
+  const pushTextSlice = (from: number, to: number, followsQuote: boolean) => {
+    let start = from;
+    let end = to;
+    const minStart = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.min(acc, span.start) : acc),
+      to
+    );
+    const maxEnd = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.max(acc, span.end) : acc),
+      from
+    );
+    while (start < minStart && /\s/.test(text[start]!)) start += 1;
+    while (end > maxEnd && /\s/.test(text[end - 1]!)) end -= 1;
+    if (start >= end) return;
+    const sliceSpans = mentionSpans
+      .filter((span) => span.start >= start && span.end <= end)
+      .map((span) => ({
+        ...span,
+        start: span.start - start,
+        end: span.end - start,
+      }));
+    segments.push({
+      kind: 'text',
+      text: text.slice(start, end),
+      spans: sliceSpans,
+      followsQuote,
+    });
+  };
+
+  let cursor = 0;
+  for (const quote of quoteSpans) {
+    const snapshot = readMessageQuote(text.slice(quote.start, quote.end), quote.quoteVersion);
+    if (snapshot === undefined) continue;
+    pushTextSlice(cursor, quote.start, segments.at(-1)?.kind === 'quote');
+    segments.push({ kind: 'quote', snapshot });
+    cursor = quote.end;
+  }
+  pushTextSlice(cursor, text.length, segments.at(-1)?.kind === 'quote');
+
+  return segments.length > 0 ? segments : null;
+}
+
+function SharePromptTextWithMentions({
+  text,
+  spans,
+}: {
+  text: string;
+  spans: readonly MessageTextSpan[];
+}) {
+  if (spans.length === 0) return <>{text}</>;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      nodes.push(<Fragment key={`t-${cursor}`}>{text.slice(cursor, span.start)}</Fragment>);
+    }
+    const icon = span.mark ? (
+      <span
+        aria-hidden="true"
+        className={stylex.props(styles.mentionMark, styles.mentionIcon).className}
+      >
+        {span.mark}
+      </span>
+    ) : (
+      getMentionKindIcon(span.kind, {
+        path: span.kind === 'attachment' ? span.label : span.target,
+        className: cn(MENTION_ICON_CLASS_NAME, stylex.props(styles.mentionIcon).className),
+      })
+    );
+    const displayLabel =
+      span.kind === 'attachment'
+        ? span.label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1')
+        : span.label;
+    nodes.push(
+      <span
+        key={`m-${span.start}`}
+        data-share-mention-kind={span.kind}
+        className={cn(stylex.props(styles.mentionChip).className, MENTION_CHIP_CLASS_NAME)}
+      >
+        {icon}
+        {displayLabel}
+      </span>
+    );
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key="t-end">{text.slice(cursor)}</Fragment>);
+  }
+  return <>{nodes}</>;
+}
+
+function SharePromptContent({ text, spans }: { text: string; spans?: readonly MessageTextSpan[] }) {
+  const segments = splitSharePromptSegments(text, spans);
+  if (!segments) {
+    return (
+      <div
+        className={stylex.props(styles.promptText).className}
+        style={{ fontSize: BODY_FONT_SIZE }}
+      >
+        {text}
+      </div>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.promptSegments)}>
+      {segments.map((segment, index) => {
+        const gapStyle =
+          index === 0
+            ? undefined
+            : segment.kind === 'text' && segment.followsQuote
+              ? styles.segmentCommentGap
+              : styles.segmentBlockGap;
+        if (segment.kind === 'quote') {
+          return (
+            <div
+              key={`q-${index}`}
+              data-share-quote-block=""
+              {...stylex.props(styles.quoteBlock, gapStyle)}
+            >
+              <div aria-hidden="true" {...stylex.props(styles.quoteBar)} />
+              <div {...stylex.props(styles.quoteBody)}>
+                <MarkdownRenderer
+                  text={segment.snapshot}
+                  size={BODY_FONT_SIZE}
+                  isStreaming={false}
+                  muted
+                  flush
+                />
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={`p-${index}`}
+            className={stylex.props(styles.promptText, gapStyle).className}
+            style={{ fontSize: BODY_FONT_SIZE }}
+          >
+            <SharePromptTextWithMentions text={segment.text} spans={segment.spans} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /**
  * Static, full-height conversation card for capturing a chat as one shareable
@@ -311,48 +525,45 @@ export function ChatShareCard({
     theme === 'light' ? 'light-scope' : 'dark-scope',
     stylex.props(
       theme === 'light' ? productLightPalette : productDarkPalette,
-      scopedConversationTheme
+      scopedConversationTheme,
+      scopedThemeColors,
+      scopedThemeSpace,
+      scopedViewsThemeColors,
+      scopedViewsThemeSpace
     ).className
   );
   const captionParams = meta?.params?.filter((param) => param.trim().length > 0) ?? [];
+  const visibleMessages = messages.filter(
+    (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+  );
 
   const card = (
     <>
       <style>{CODE_CSS}</style>
       <div
-        className={cn(
-          'relative overflow-hidden bg-card text-card-foreground',
+        {...stylex.props(
+          styles.card,
           layout.radius,
-          // A drop shadow needs a ground to fall on. Without one — or with a mat
-          // too thin to catch it — it would only darken the image's own edge.
-          matPx >= MIN_SIGN_OFF_MAT && 'shadow-[0_28px_70px_-20px_rgba(2,10,18,0.6)]',
-          'ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.10]'
+          styles.cardRing,
+          matPx >= MIN_SIGN_OFF_MAT && styles.cardLift
         )}
         style={{ width: layout.width }}
       >
         {title ? (
-          <div className={cn(layout.gutter, layout.top)}>
-            <div
-              className={cn(
-                layout.titleSize,
-                'line-clamp-2 font-semibold leading-snug tracking-tight text-foreground'
-              )}
-            >
-              {title}
-            </div>
+          <div {...stylex.props(layout.gutter, layout.top)}>
+            <div {...stylex.props(styles.title, layout.titleSize)}>{title}</div>
           </div>
         ) : null}
 
         <div
           className={cn(
             CODE_SCOPE,
-            layout.gutter,
-            title ? layout.afterTitle : layout.top,
-            layout.bottom
+            stylex.props(layout.gutter, title ? layout.afterTitle : layout.top, layout.bottom)
+              .className
           )}
         >
-          {messages.map((message, index) => {
-            const previous = index === 0 ? undefined : messages[index - 1];
+          {visibleMessages.map((message, index) => {
+            const previous = index === 0 ? undefined : visibleMessages[index - 1];
             // A reply belongs to the prompt above it; anything else opens a new
             // exchange and gets the wider gap.
             const marginTop =
@@ -361,26 +572,45 @@ export function ChatShareCard({
                 : message.role === 'assistant' && previous.role === 'user'
                   ? layout.replyGap
                   : layout.exchangeGap;
+            const hasText = message.text.trim().length > 0;
+            const images = message.images ?? [];
             return (
               <div key={message.id} style={{ marginTop }}>
-                {message.role === 'user' ? (
+                {hasText ? (
+                  message.role === 'user' ? (
+                    <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
+                      <SharePromptContent text={message.text} spans={message.spans} />
+                    </div>
+                  ) : (
+                    <MarkdownRenderer
+                      text={message.text}
+                      size={BODY_FONT_SIZE}
+                      isStreaming={false}
+                    />
+                  )
+                ) : null}
+                {images.length > 0 ? (
                   <div
-                    className={cn(
-                      layout.promptRadius,
-                      layout.promptPad,
-                      'border border-foreground/[0.07] bg-foreground/[0.045]'
+                    {...stylex.props(
+                      styles.messageImages,
+                      hasText && styles.messageImagesAfterText
                     )}
                   >
-                    <div
-                      className="whitespace-pre-wrap leading-[1.55] text-foreground [overflow-wrap:anywhere]"
-                      style={{ fontSize: BODY_FONT_SIZE }}
-                    >
-                      {message.text}
-                    </div>
+                    {images.map((image) => (
+                      <img
+                        key={image.key}
+                        src={image.src}
+                        alt=""
+                        {...stylex.props(styles.messageImage)}
+                        style={
+                          image.width && image.height
+                            ? { aspectRatio: `${image.width} / ${image.height}` }
+                            : undefined
+                        }
+                      />
+                    ))}
                   </div>
-                ) : (
-                  <MarkdownRenderer text={message.text} size={BODY_FONT_SIZE} isStreaming={false} />
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -391,38 +621,20 @@ export function ChatShareCard({
             right. The brand mark is normally the ground's job; a card with no
             ground, or too thin a one to sign, takes the sign-off onto the second
             line of the left column rather than a band of its own. */}
-        <div
-          className={cn(
-            'flex items-center gap-2.5 border-t border-border/70',
-            layout.gutter,
-            layout.captionPad
-          )}
-        >
-          <div className="shrink-0">
-            {meta?.icon ?? <img src={lodyLogo} alt="" className="size-5 scale-[1.64] rounded-md" />}
+        <div {...stylex.props(styles.captionBand, layout.gutter, layout.captionPad)}>
+          <div {...stylex.props(styles.captionMark)}>
+            {meta?.icon ?? <img src={lodyLogo} alt="" {...stylex.props(styles.captionMarkImage)} />}
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-foreground">
-              {meta?.name ?? 'Lody'}
-            </div>
-            {signOffOnMat ? null : (
-              <div className="mt-0.5 truncate text-[10.5px] leading-tight text-muted-foreground">
-                lody.ai
-              </div>
-            )}
+          <div {...stylex.props(styles.captionBody)}>
+            <div {...stylex.props(styles.captionName)}>{meta?.name ?? 'Lody'}</div>
+            {signOffOnMat ? null : <div {...stylex.props(styles.captionSub)}>lody.ai</div>}
           </div>
           {captionParams.length > 0 || meta?.date ? (
-            <div className="min-w-0 max-w-[62%] text-right">
+            <div {...stylex.props(styles.captionParams)}>
               {captionParams.length > 0 ? (
-                <div className="truncate text-[12px] font-medium text-foreground">
-                  {captionParams.join(' · ')}
-                </div>
+                <div {...stylex.props(styles.captionParamsText)}>{captionParams.join(' · ')}</div>
               ) : null}
-              {meta?.date ? (
-                <div className="mt-0.5 truncate text-[10.5px] leading-tight text-muted-foreground">
-                  {meta.date}
-                </div>
-              ) : null}
+              {meta?.date ? <div {...stylex.props(styles.captionSub)}>{meta.date}</div> : null}
             </div>
           ) : null}
         </div>
@@ -433,23 +645,24 @@ export function ChatShareCard({
   // Without a ground there is nothing to inset from and nothing to sign on: the
   // card itself is the whole exported image. Its width still follows the
   // destination.
+  const rootProps = stylex.props(styles.root);
   if (backdrop === 'none') {
-    return <div className={cn('w-fit', themeScopeClass, className)}>{card}</div>;
+    return <div className={cn(themeScopeClass, rootProps.className, className)}>{card}</div>;
   }
 
   return (
     <div
-      className={cn('w-fit', themeScopeClass, className)}
+      className={cn(themeScopeClass, rootProps.className, className)}
       style={{ ...CHAT_SHARE_BACKDROP_STYLES[backdrop], padding: matPx }}
     >
       {card}
       {!signOffOnMat ? null : (
-        <div className={cn(layout.signature, 'flex items-center justify-center gap-2')}>
-          <img src={lodyLogo} alt="" className="size-4 scale-[1.64] rounded" />
+        <div {...stylex.props(styles.signOff, layout.signature)}>
+          <img src={lodyLogo} alt="" {...stylex.props(styles.signOffMark)} />
           <span
-            className={cn(
-              'text-[12px] font-medium tracking-wide',
-              LIGHT_BACKDROPS.has(backdrop) ? 'text-[rgba(32,66,76,0.78)]' : 'text-white/85'
+            {...stylex.props(
+              styles.signOffText,
+              LIGHT_BACKDROPS.has(backdrop) ? styles.signOffTextLight : styles.signOffTextDark
             )}
           >
             lody.ai
@@ -459,3 +672,212 @@ export function ChatShareCard({
     </div>
   );
 }
+
+/**
+ * The look of the card, in the theme variables. The template's interior
+ * dimensions stay in `LAYOUT`; these are the parts every size shares.
+ */
+const styles = stylex.create({
+  cardRing: {
+    boxShadow: {
+      default: 'inset 0 0 0 1px color-mix(in oklab, var(--color-black) 6%, transparent)',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'inset 0 0 0 1px color-mix(in oklab, var(--color-white) 10%, transparent)',
+    },
+  },
+  cardLift: {
+    boxShadow: {
+      default:
+        'inset 0 0 0 1px color-mix(in oklab, var(--color-black) 6%, transparent), 0 28px 70px -20px rgba(2,10,18,0.6)',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'inset 0 0 0 1px color-mix(in oklab, var(--color-white) 10%, transparent), 0 28px 70px -20px rgba(2,10,18,0.6)',
+    },
+  },
+  /** The card itself: the ground the conversation is printed on. */
+  card: {
+    position: 'relative',
+    overflow: 'hidden',
+    backgroundColor: themeColors.card,
+    color: themeColors.cardForeground,
+  },
+  /** The name of the card, at the size the destination gives it. */
+  title: {
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1.375,
+    letterSpacing: '-0.025em',
+    color: themeColors.foreground,
+  },
+  /** A prompt: a tint over the card, with no edge of its own beyond a hairline. */
+  prompt: {
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 7.0%, transparent)',
+    },
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 4.5%, transparent)',
+    },
+  },
+  promptText: {
+    whiteSpace: 'pre-wrap',
+    lineHeight: '1.55',
+    overflowWrap: 'anywhere',
+    color: themeColors.foreground,
+  },
+  /** Screenshots attached to a turn: full content width, natural aspect. */
+  messageImages: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  messageImagesAfterText: {
+    marginTop: themeSpace[2],
+  },
+  messageImage: {
+    boxSizing: 'border-box',
+    display: 'block',
+    width: '100%',
+    height: 'auto',
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
+    },
+  },
+  promptSegments: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  segmentCommentGap: {
+    marginTop: themeSpace[1.5],
+  },
+  segmentBlockGap: {
+    marginTop: themeSpace[3],
+  },
+  quoteBlock: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: themeSpace[2.5],
+  },
+  quoteBar: {
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.22)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 24%, transparent)',
+    },
+  },
+  quoteBody: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+  },
+  mentionChip: {
+    overflowWrap: 'anywhere',
+  },
+  mentionIcon: {
+    marginRight: 'calc(var(--spacing) * 1)',
+    display: 'inline-block',
+    verticalAlign: 'middle',
+  },
+  mentionMark: {
+    fontSize: '1.05em',
+    lineHeight: 1,
+  },
+  /** The caption band, camera-style: the runtime on the left, its parameters
+      and the capture date on the right. */
+  captionBand: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2.5],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--border) / 1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
+    },
+  },
+  captionMark: { flexShrink: 0 },
+  captionMarkImage: {
+    width: themeSpace[5],
+    height: themeSpace[5],
+    scale: '1.64',
+    borderRadius: themeRadius.md,
+  },
+  captionBody: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+  },
+  captionName: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '13px',
+    fontWeight: themeFontWeight.semibold,
+    color: themeColors.foreground,
+  },
+  captionSub: {
+    marginTop: themeSpace[0.5],
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '10.5px',
+    lineHeight: 1.25,
+    color: themeColors.mutedForeground,
+  },
+  captionParams: { minWidth: 0, maxWidth: '62%', textAlign: 'right' },
+  captionParamsText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  /** The sign-off on the ground. */
+  signOff: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: themeSpace[2],
+  },
+  signOffMark: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    scale: '1.64',
+    borderRadius: themeRadius.sm,
+  },
+  signOffText: {
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    letterSpacing: '0.025em',
+  },
+  /** The ink of the pale ground: the sign-off reads dark there. */
+  signOffTextLight: { color: 'rgba(32, 66, 76, 0.78)' },
+  /** Every other ground is dark enough to carry white. */
+  signOffTextDark: {
+    color: {
+      default: '#ffffffd9',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, var(--color-white) 85%, transparent)',
+    },
+  },
+  /** The exported image hugs its content. */
+  root: { width: 'fit-content' },
+});

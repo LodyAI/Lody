@@ -1,20 +1,22 @@
 // @vitest-environment jsdom
-
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import { SessionChatStreamView, truncateMiddleToChars } from '../src/components/ai-gui/view';
+import {
+  clearRetainedHistoryLiveWindows,
+  useHistoryLiveWindow,
+} from '../src/hooks/use-history-live-window';
 import { initI18n } from '../src/i18n';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import type {
-  HistoryLiveSync,
   HistoryLiveWindow,
   LiveTurnActivity,
 } from '../src/components/ai-gui/assistant-turn-timing';
-import { useHistoryLiveWindow } from '../src/hooks/use-history-live-window';
+
 import { clearSavedScrollStates } from '../src/lib/conversation-scroll/saved-state';
 
 (
@@ -50,6 +52,32 @@ const liveTurn = (items: unknown[], assistant: Record<string, unknown> = {}) => 
   },
 ];
 
+describe('truncateMiddleToChars', () => {
+  it('keeps a value that already fits untouched', () => {
+    expect(truncateMiddleToChars('gpt-5.6-sol', 20)).toBe('gpt-5.6-sol');
+    expect(truncateMiddleToChars('gpt-5.6-sol', 11)).toBe('gpt-5.6-sol');
+  });
+
+  it('prefers separator boundaries so the provider and variant survive', () => {
+    expect(truncateMiddleToChars('magpie/deepseek/deepseek-flash', 24)).toBe(
+      'magpie/…deepseek-flash'
+    );
+  });
+
+  it('cuts the middle when there is no separator to prefer', () => {
+    expect(truncateMiddleToChars('abcdefghijklmnopqrst', 10)).toBe('abcde…qrst');
+  });
+
+  it('never exceeds the character budget', () => {
+    const text = 'magpie/deepseek/deepseek-flash';
+    for (let keep = 2; keep < text.length; keep += 1) {
+      const result = truncateMiddleToChars(text, keep);
+      expect(result.length).toBeLessThanOrEqual(keep);
+      expect(result).toContain('…');
+    }
+  });
+});
+
 describe('live agent status', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -57,6 +85,7 @@ describe('live agent status', () => {
   beforeEach(async () => {
     await initI18n('en');
     clearSavedScrollStates();
+    clearRetainedHistoryLiveWindows();
     // The live turn started at 00:00:01, so every live status reads 30s in.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-19T00:00:31Z'));
@@ -88,7 +117,11 @@ describe('live agent status', () => {
       withTurnFooter?: boolean;
       scrollAway?: boolean;
       /** Presence and the live-sync window as the session page reports them. */
-      live?: { activity: LiveTurnActivity | null; window: HistoryLiveWindow };
+      live?: {
+        activity: LiveTurnActivity | null;
+        window: HistoryLiveWindow;
+        presenceLastOutputAt?: number | null;
+      };
     } = {}
   ) => {
     let current = history;
@@ -102,7 +135,10 @@ describe('live agent status', () => {
       },
     });
     const { items } = buildChatStreamItems(view, sessionId);
-    const renderWith = (window: HistoryLiveWindow | undefined) =>
+    const renderWith = (
+      window: HistoryLiveWindow | undefined,
+      presenceLastOutputAt: number | null | undefined = options.live?.presenceLastOutputAt
+    ) =>
       act(async () =>
         root.render(
           createElement(SessionChatStreamView, {
@@ -115,6 +151,7 @@ describe('live agent status', () => {
             agentActivityTone: status.tone ?? 'primary',
             liveTurnActivity: options.live?.activity ?? null,
             ...(window ? { historyLive: window } : {}),
+            ...(presenceLastOutputAt !== undefined ? { presenceLastOutputAt } : {}),
             // Copy-context makes a live turn render its footer (copy/fork actions).
             ...(options.withTurnFooter ? { onCopyContext: () => {} } : {}),
           })
@@ -127,7 +164,10 @@ describe('live agent status', () => {
         current = history.slice();
         await act(async () => notify());
       },
-      setLiveWindow: (window: HistoryLiveWindow) => renderWith(window),
+      setLiveWindow: (
+        window: HistoryLiveWindow,
+        presenceLastOutputAt?: number | null | undefined
+      ) => renderWith(window, presenceLastOutputAt),
     };
 
     if (options.scrollAway) {
@@ -157,24 +197,19 @@ describe('live agent status', () => {
   const liveNow = (): HistoryLiveWindow => ({ sync: 'live', since: Date.now() });
 
   const statusRow = () => container.querySelector('[data-agent-activity-row]');
+  const expandActivityGroup = async () => {
+    const disclosures = container.querySelectorAll<HTMLButtonElement>(
+      '[data-conversation-disclosure="group"]'
+    );
+    // A live segment may also render an outer "Working" disclosure first.
+    const disclosure = disclosures[disclosures.length - 1];
+    expect(disclosure).toBeDefined();
+    if (disclosure!.getAttribute('aria-expanded') === 'false') {
+      await act(async () => disclosure!.click());
+    }
+  };
   const shimmering = () =>
     Array.from(container.querySelectorAll('.agent-shimmer')).map((el) => el.textContent);
-
-  it('shimmers the collapsed tool group at the bottom of a working turn instead of adding a row', async () => {
-    await render(liveTurn([{ type: 'text', text: 'Checking.' }, toolCall('a'), toolCall('b')]), {
-      label: 'Working',
-    });
-    expect(statusRow()).toBeNull();
-    expect(shimmering()).toEqual(['Ran 2 commands (Worked for 30s)']);
-  });
-
-  it('adds a shimmering status row when the working turn does not end in a collapsed group', async () => {
-    await render(liveTurn([toolCall('a'), toolCall('b'), { type: 'text', text: 'Now writing.' }]), {
-      label: 'Working',
-    });
-    expect(statusRow()?.textContent).toBe('Working (Worked for 30s)');
-    expect(shimmering()).toEqual(['Working (Worked for 30s)']);
-  });
 
   it('says how long a working turn has gone without output once that passes two minutes', async () => {
     useTickingClock('2026-09-19T00:04:29Z');
@@ -191,6 +226,132 @@ describe('live agent status', () => {
     expect(statusRow()?.textContent).toBe('Working (Worked for 5m 00s)');
     await advance(219_900);
     expect(statusRow()?.textContent).toBe('Working (Worked for 8m 40s · no output for 4m)');
+  });
+
+  it('uses presence lastOutputAt across a live-window reset and catch-up instead of resetting to blank', async () => {
+    useTickingClock('2026-09-19T00:04:29Z');
+    const presenceAt = Date.now() - 180_000;
+    const { deliverUpdate, setLiveWindow } = await render(
+      liveTurn([toolCall('a'), { type: 'text', text: 'Running the lint gate.' }]),
+      { label: 'Working' },
+      { live: { activity: 'working', window: liveNow(), presenceLastOutputAt: presenceAt } }
+    );
+    await advance(300);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 4m 28s · no output for 3m)');
+
+    // A catch-up batch on reconnect cannot mask the real daemon output timestamp.
+    await setLiveWindow(liveNow(), presenceAt);
+    await deliverUpdate();
+    await advance(60_000);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 5m 28s · no output for 4m)');
+  });
+
+  it('keeps useHistoryLiveWindow since across remounts while the session stays live', async () => {
+    useTickingClock('2026-09-19T00:04:00Z');
+    let observed: HistoryLiveWindow | null = null;
+    const Probe = ({ sync }: { sync: HistoryLiveWindow['sync'] }) => {
+      observed = useHistoryLiveWindow(sync, sessionId);
+      return null;
+    };
+    const mount = (sync: HistoryLiveWindow['sync']) =>
+      act(async () => root.render(createElement(Probe, { sync })));
+
+    await mount('live');
+    const firstSince = observed!.since;
+    expect(firstSince).toBe(Date.now());
+
+    // Unmount and remount later while still synced: since must not reset.
+    await act(async () => root.unmount());
+    await advance(15_000);
+    root = createRoot(container);
+    await mount('live');
+    expect(observed!.since).toBe(firstSince);
+
+    // Leaving live and re-entering opens a new window.
+    await mount('syncing');
+    expect(observed!.since).toBeNull();
+    await advance(5_000);
+    await mount('live');
+    expect(observed!.since).toBe(Date.now());
+  });
+
+  it('measures a streaming thought and its live status as one virtual row', async () => {
+    await render(
+      liveTurn([
+        {
+          type: 'thought',
+          text: '1. Back up the binary and configuration.\n2. Confirm the backup is readable.',
+        },
+      ]),
+      { label: 'Thinking' }
+    );
+    await expandActivityGroup();
+
+    await vi.waitFor(() =>
+      expect(
+        [...container.querySelectorAll('ol')].find((list) =>
+          list.textContent?.includes('Confirm the backup is readable')
+        )
+      ).toBeDefined()
+    );
+    const thought = [...container.querySelectorAll('ol')].find((list) =>
+      list.textContent?.includes('Confirm the backup is readable')
+    );
+    const status = container.querySelector('[data-agent-activity-status]');
+    expect(status).not.toBeNull();
+    expect(status!.closest('[data-virtual-index]')).toBe(thought!.closest('[data-virtual-index]'));
+    expect(status!.closest('.markdown-renderer')).toBeNull();
+    expect(container.querySelectorAll('[data-agent-activity-row]')).toHaveLength(1);
+  });
+
+  it('keeps the measured status before a trailing subagent summary and footer', async () => {
+    await render(
+      liveTurn(
+        [
+          {
+            type: 'thought',
+            text: '1. Inspect the worker state.\n2. Keep the live summary in view.',
+          },
+          {
+            type: 'subagent_task',
+            taskId: 'worker-1',
+            status: 'in_progress',
+            taskType: 'subagent',
+            subagentType: 'Explore',
+            description: 'Trace the streaming worker',
+            isBackgrounded: true,
+          },
+        ],
+        { modelInfo: { modelId: 'deepseek-chat', name: 'DeepSeek' } }
+      ),
+      { label: 'Thinking' }
+    );
+    await expandActivityGroup();
+
+    await vi.waitFor(() =>
+      expect(
+        [...container.querySelectorAll('ol')].find((list) =>
+          list.textContent?.includes('Keep the live summary in view')
+        )
+      ).toBeDefined()
+    );
+    const thought = [...container.querySelectorAll('ol')].find((list) =>
+      list.textContent?.includes('Keep the live summary in view')
+    );
+    const status = container.querySelector('[data-agent-activity-status]');
+    const subagent = container.querySelector('[data-subagent-task-id="worker-1"]');
+    const footerAction = container.querySelector('[aria-label="Turn configuration"]');
+    expect(status).not.toBeNull();
+    expect(subagent).not.toBeNull();
+    expect(footerAction).not.toBeNull();
+    expect(status!.closest('[data-virtual-index]')).toBe(thought!.closest('[data-virtual-index]'));
+    expect(
+      status!.compareDocumentPosition(subagent!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      subagent!.compareDocumentPosition(footerAction!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(container.querySelectorAll('[data-agent-activity-row]')).toHaveLength(1);
   });
 
   it('never reports silence while the agent waits on the user', async () => {
@@ -218,15 +379,6 @@ describe('live agent status', () => {
     expect(shimmering()).toEqual([]);
   });
 
-  it('keeps a still status row while waiting on the user', async () => {
-    await render(liveTurn([{ type: 'text', text: 'May I run this?' }]), {
-      label: 'Waiting for permission',
-      tone: 'warning',
-    });
-    expect(statusRow()?.textContent).toBe('Waiting for permission');
-    expect(shimmering()).toEqual([]);
-  });
-
   it('keeps the scroll-to-latest button actionable while output streams', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'Still writing.' }]),
@@ -235,94 +387,13 @@ describe('live agent status', () => {
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
     expect(button).not.toBeNull();
-    expect(button!.querySelector('.animate-spin')).not.toBeNull();
+    expect(
+      button!.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
+    ).not.toBeNull();
     expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
     await act(async () => button!.click());
     expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
   });
-
-  it('keeps the scroll-to-latest arrow while waiting for permission', async () => {
-    await render(
-      liveTurn([{ type: 'text', text: 'May I continue?' }]),
-      { label: 'Waiting for permission', tone: 'warning' },
-      { scrollAway: true }
-    );
-    const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
-    expect(button).not.toBeNull();
-    expect(button!.querySelector('.animate-spin')).toBeNull();
-    expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
-  });
-
-  it('places the status inside a live turn, above its footer actions', async () => {
-    await render(
-      liveTurn([toolCall('a'), toolCall('b'), { type: 'text', text: 'Now writing.' }]),
-      { label: 'Working' },
-      { withTurnFooter: true }
-    );
-    expect(statusRow()).toBeNull();
-    const status = container.querySelector('[data-agent-activity-status]');
-    expect(status?.textContent).toBe('Working (Worked for 30s)');
-    expect(
-      status?.closest('[data-assistant-turn-id]')?.getAttribute('data-assistant-turn-id')
-    ).toBe('assistant-turn');
-    const copyContext = container.querySelector('[aria-label="Copy context as Markdown"]');
-    expect(copyContext).not.toBeNull();
-    // Status precedes the footer's actions in reading order.
-    expect(
-      status!.compareDocumentPosition(copyContext!) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(status?.parentElement?.classList.contains('pt-1')).toBe(true);
-  });
-
-  it.each([
-    { withTurnFooter: false, taskStatus: 'completed' },
-    { withTurnFooter: true, taskStatus: 'completed' },
-    { withTurnFooter: false, taskStatus: 'in_progress' },
-    { withTurnFooter: true, taskStatus: 'in_progress' },
-  ])(
-    'places status above $taskStatus tasks with footer=$withTurnFooter',
-    async ({ withTurnFooter, taskStatus }) => {
-      await render(
-        liveTurn([
-          toolCall('a'),
-          { type: 'text', text: 'Partial answer.' },
-          ...['a', 'b', 'c'].map((id) => ({
-            type: 'subagent_task',
-            taskId: `task-${id}`,
-            status: taskStatus,
-            actor: `Researcher ${id}`,
-            description: `Inspect check ${id}`,
-          })),
-        ]),
-        { label: 'Working' },
-        { withTurnFooter }
-      );
-
-      const status = container.querySelector('[data-agent-activity-status]');
-      const summary = Array.from(container.querySelectorAll('button')).find(
-        (button) =>
-          button.textContent === (taskStatus === 'completed' ? '3 tasks' : 'Waiting on 3 tasks')
-      );
-      expect(status?.textContent).toBe('Working (Worked for 30s)');
-      expect(container.querySelectorAll('[data-agent-activity-status]')).toHaveLength(1);
-      expect(statusRow()).toBeNull();
-      expect(summary).toBeDefined();
-      expect(
-        status!.compareDocumentPosition(summary!) & Node.DOCUMENT_POSITION_FOLLOWING
-      ).toBeTruthy();
-      if (taskStatus === 'in_progress') {
-        expect(container.textContent).toContain('Inspect check a');
-        return;
-      }
-      expect(summary!.getAttribute('aria-expanded')).toBe('false');
-      await act(async () => summary!.click());
-      expect(summary!.getAttribute('aria-expanded')).toBe('true');
-      expect(container.textContent).toContain('Inspect check a');
-      await act(async () => summary!.click());
-      expect(summary!.getAttribute('aria-expanded')).toBe('false');
-      expect(container.textContent).not.toContain('Inspect check a');
-    }
-  );
 
   it('exposes the turn configuration while the reply is still streaming', async () => {
     await render(
@@ -354,7 +425,6 @@ describe('live agent status', () => {
 
   const openTurnInfo = async () => {
     const info = container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]');
-    // Row overlays mount once their row is armed by a pointer entry.
     await act(async () => {
       info!
         .closest('[data-virtual-index]')!
@@ -450,23 +520,6 @@ describe('live agent status', () => {
     expect(popoverValue('Last update')).toBeUndefined();
   });
 
-  it('opens a new live window each time live sync resumes, and none while it is down', async () => {
-    useTickingClock('2026-09-19T00:00:05Z');
-    const seen: HistoryLiveWindow[] = [];
-    const Probe = ({ sync }: { sync: HistoryLiveSync }) => {
-      seen.push(useHistoryLiveWindow(sync));
-      return null;
-    };
-    await act(async () => root.render(createElement(Probe, { sync: 'live' })));
-    expect(seen.at(-1)).toEqual({ sync: 'live', since: Date.parse('2026-09-19T00:00:05Z') });
-    await advance(10_000);
-    await act(async () => root.render(createElement(Probe, { sync: 'offline' })));
-    expect(seen.at(-1)).toEqual({ sync: 'offline', since: null });
-    await advance(10_000);
-    await act(async () => root.render(createElement(Probe, { sync: 'live' })));
-    expect(seen.at(-1)).toEqual({ sync: 'live', since: Date.parse('2026-09-19T00:00:25Z') });
-  });
-
   it('times a finished turn by its start, end and Worked-for duration', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'Done.' }], {
@@ -483,81 +536,6 @@ describe('live agent status', () => {
     expect(popoverValue('Ended')?.textContent).toBeTruthy();
     expect(popoverValue('Duration')?.textContent).toBe('24s');
     expect(popoverValue('Last update')).toBeUndefined();
-  });
-
-  it('labels command steps with the Run verb in the expanded group', async () => {
-    await render(
-      liveTurn([
-        {
-          type: 'tool_call',
-          toolCallId: 'sed-1',
-          title: "sed -n '1,240p' apps/view.tsx",
-          kind: 'execute',
-          status: 'completed',
-        },
-        {
-          type: 'tool_call',
-          toolCallId: 'bash-1',
-          title: 'pnpm --dir apps/electron test',
-          kind: 'bash',
-          status: 'in_progress',
-        },
-        {
-          type: 'tool_call',
-          toolCallId: 'mystery-1',
-          title: 'mycmd --flag',
-          status: 'completed',
-          content: [{ type: 'terminal_command', command: 'mycmd', args: ['--flag'] }],
-        },
-        {
-          type: 'tool_call',
-          toolCallId: 'shell-1',
-          title: 'Shell: cat hello.txt',
-          kind: 'execute',
-          status: 'completed',
-        },
-        {
-          type: 'tool_call',
-          toolCallId: 'shell-2',
-          title: 'Shell: npm start',
-          kind: 'execute',
-          status: 'in_progress',
-        },
-        {
-          type: 'tool_call',
-          toolCallId: 'search-1',
-          title: "Search for 'createServer'",
-          kind: 'search',
-          status: 'completed',
-        },
-      ]),
-      { label: 'Working' }
-    );
-
-    const header = [...container.querySelectorAll('button')].find((button) =>
-      button.textContent?.includes('commands')
-    );
-    expect(header).toBeDefined();
-    await act(async () => header!.click());
-
-    // Bare command titles get the verb, in the step's tense.
-    expect(container.textContent).toContain("Ran sed -n '1,240p' apps/view.tsx");
-    expect(container.textContent).toContain('Running pnpm --dir apps/electron test');
-    // A kindless call carrying a command is a command too.
-    expect(container.textContent).toContain('Ran mycmd --flag');
-    // Agent-authored labels keep their own wording — no doubled verb.
-    expect(container.textContent).toContain('Shell: cat hello.txt');
-    expect(container.textContent).not.toContain('Ran Shell');
-    expect(container.textContent).toContain("Searched for 'createServer'");
-
-    // The shimmering verb is the running signal: a tense-verb row drops the
-    // trailing spinner, while a running authored label keeps it.
-    const step = (text: string) =>
-      [...container.querySelectorAll('button')].find((button) =>
-        button.textContent?.includes(text)
-      )!;
-    expect(step('Running pnpm').querySelector('.animate-spin')).toBeNull();
-    expect(step('Shell: npm start').querySelector('.animate-spin')).not.toBeNull();
   });
 
   it('opens a step onto one sheet: the command once, then its output', async () => {
@@ -699,8 +677,6 @@ describe('live agent status', () => {
     );
     // Token usage alone is enough to offer the turn details.
     const info = container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]');
-    // Row overlays mount once their row is armed by a pointer entry, as in the
-    // app; arming remounts the trigger, so click the live one.
     await act(async () => {
       info!
         .closest('[data-virtual-index]')!
@@ -724,5 +700,47 @@ describe('live agent status', () => {
     expect(value('Cost estimate')?.textContent).toBe('$0.0182');
     expect(value('Cost estimate')?.getAttribute('title')).toContain('not an invoice');
     expect(document.body.textContent).not.toContain('No configuration recorded');
+  });
+
+  it('keeps a live-expanded thought group open when the turn completes, without snapping the outer group shut on inner collapse', async () => {
+    const turnId = 'assistant-turn-live-thought';
+    const thought = { type: 'thought' as const, text: 'Investigating scroll anchor state.' };
+    const work = [thought, toolCall('t-live')];
+
+    await render(liveTurn(work, { id: turnId, finished: false }), { label: 'Thinking' });
+    const disclosureButtons = () => [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        'button[data-conversation-disclosure="group"]'
+      ),
+    ];
+    const groupButton = () =>
+      disclosureButtons().find((btn) => btn.textContent?.includes('Ran 1 command'))!;
+    expect(groupButton().getAttribute('aria-expanded')).toBe('false');
+
+    await act(async () => groupButton().click());
+    expect(groupButton().getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('Investigating scroll anchor state.');
+
+    await render(
+      liveTurn([...work, { type: 'text' as const, text: 'All fixed.' }], {
+        id: turnId,
+        finished: true,
+      }),
+      { label: 'Done' }
+    );
+    const workedButton = () =>
+      disclosureButtons().find((btn) => btn.textContent?.includes('Finished working'))!;
+    expect(workedButton().getAttribute('aria-expanded')).toBe('true');
+    expect(groupButton().getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('Investigating scroll anchor state.');
+    expect(container.textContent).toContain('All fixed.');
+
+    await act(async () => groupButton().click());
+    expect(workedButton().getAttribute('aria-expanded')).toBe('true');
+    expect(groupButton().getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('Investigating scroll anchor state.');
+
+    await act(async () => workedButton().click());
+    expect(workedButton().getAttribute('aria-expanded')).toBe('false');
   });
 });

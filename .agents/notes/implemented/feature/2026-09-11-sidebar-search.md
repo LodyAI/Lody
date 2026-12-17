@@ -18,5 +18,5 @@ entry consistent with the sidebar; search behavior stays owned by the palette.
 The [sidebar](../../../../packages/components/src/components/loro-sidebar.tsx)
 sets the existing palette state to open, making repeated activation idempotent.
 It adds no route or synthetic keyboard event. The
-[Spec](../../../../specs/sidebar-search.md) records the requested placement and
+Spec records the requested placement and
 behavior. Validation results and any environment limits are recorded in the PR.

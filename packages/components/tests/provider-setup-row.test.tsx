@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +24,10 @@ vi.mock('../src/lib/clipboard', () => ({
 
 vi.mock('../src/lib/native-browser', () => ({
   openExternalUrl: (url: string) => mocks.openExternalUrl(url),
+}));
+
+vi.mock('../src/components/settings/acp-authentication-panel', () => ({
+  AcpAuthenticationPanel: () => <div>Sign in with MiniMax</div>,
 }));
 
 const machineId = 'machine-bub-setup' as MachineId;
@@ -146,25 +149,136 @@ describe('ProviderSetupRow installation recovery', () => {
     expect(container.querySelector('button[aria-label="Copy"]') !== null).toBe(!success);
   });
 
-  it('preserves a focused Dimcode copy button across setup row updates', async () => {
-    await renderSetup('runtime-unavailable', 'dimcode');
-    const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')!;
-    act(() => copy.focus());
-    await renderSetup('runtime-unavailable', 'dimcode');
+  it('shows MiniMax Code install hint and copies npm command', async () => {
+    mocks.writeClipboard.mockResolvedValue(true);
+    await renderSetup('runtime-unavailable', 'minimax');
 
-    expect(document.activeElement).toBe(copy);
-    expect(container.querySelector('button[aria-label="Copy"]')).toBe(copy);
-    await act(async () => copy.click());
-    expect(container.querySelector('button[aria-label="Copied"]')).toBe(copy);
+    expect(container.querySelector('code')?.textContent).toBe('npm install -g @minimax-ai/code');
+    expect(container.textContent).toContain(
+      'MiniMax Code CLI (mcode) not detected. Install it with npm install -g @minimax-ai/code'
+    );
+    const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy"]');
+    expect(copy).not.toBeNull();
+    await act(async () => {
+      copy?.click();
+    });
+    expect(mocks.writeClipboard).toHaveBeenCalledWith('npm install -g @minimax-ai/code');
+    expect(container.querySelector('button[aria-label="Copied"]')).not.toBeNull();
+  });
+});
 
-    await renderSetup('runtime-unavailable', 'dimcode');
-    expect(container.querySelector('button[aria-label="Copied"]')).toBe(copy);
-    expect(document.activeElement).toBe(copy);
+function createSetupWithStatus(
+  status: ProviderSetupTask['status'],
+  agentType = 'minimax'
+): ProviderSetupTask {
+  const id = `provider-setup-${agentType}` as AgentConfigId;
+  return {
+    v: 1,
+    id,
+    machineId,
+    config: {
+      id,
+      machineId,
+      name: agentType === 'minimax' ? 'MiniMax Code' : agentType,
+      cliType: 'builtin',
+      agentType,
+      env: {},
+    },
+    status,
+    attempt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+describe('ProviderSetupRow awaiting-auth recheck', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
   });
 
-  it('keeps unrelated Dimcode verification failures visible without an installation command', async () => {
-    await renderSetup('verification-failed', 'dimcode');
-    expect(container.textContent).toContain('Provider verification failed. Try again.');
-    expect(container.querySelector('code')).toBeNull();
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('retries once when an already awaiting-auth row mounts, not again until remount', async () => {
+    const onRetry = vi.fn(async () => {});
+    const setup = createSetupWithStatus('awaiting-auth');
+
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith(setup);
+    expect(container.textContent).toContain('Sign in to finish this provider setup.');
+
+    const laterRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={{ ...setup, attempt: 2, updatedAt: 2 }}
+          machine={machine}
+          onRetry={laterRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(laterRetry).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    const remountRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={remountRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(remountRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-retry when a row transitions from verifying into awaiting-auth', async () => {
+    const onRetry = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={createSetupWithStatus('verifying')}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={createSetupWithStatus('awaiting-auth')}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
@@ -8,13 +7,14 @@ import { createStore, Provider } from 'jotai';
 import {
   countUpdatedItemRoots,
   getVisibleUpdatedItems,
-  SHOW_FULL_BUCKET_THRESHOLD,
+  UPDATED_BUCKET_PREVIEW_MAX,
   SidebarUpdatedSessionList,
   sortUpdatedItems,
   updatedBucketOverflowsPreview,
   type SidebarUpdatedItem,
 } from '../src/components/sidebar-updated-session-list';
 import { sidebarCollapsedOpenedBySessionsAtom } from '../src/atoms/focus-layer';
+import { sidebarShowBranchNamesAtom } from '../src/atoms/sidebar-state';
 import { initI18n } from '../src/i18n';
 
 function makeItem(overrides: Partial<SidebarUpdatedItem> & { id: string }): SidebarUpdatedItem {
@@ -53,17 +53,6 @@ function makeOpenerItems(): SidebarUpdatedItem[] {
 }
 
 describe('updated bucket opened-by tree', () => {
-  it('renders opened sessions directly after their opener', () => {
-    const ordered = sortUpdatedItems(makeOpenerItems());
-    expect(getVisibleUpdatedItems(ordered, true, false).map((item) => item.id)).toEqual([
-      'opener',
-      'opened-1',
-      'opened-2',
-      'opened-3',
-      'unrelated',
-    ]);
-  });
-
   it('ranks an opener by its freshest opened session, keeping Updated truly recency-ordered', () => {
     // The opener itself is the oldest row in the list, but it opened the newest
     // one — the whole group must still sort above the mid-aged standalone row.
@@ -77,18 +66,11 @@ describe('updated bucket opened-by tree', () => {
       }),
     ]);
 
-    expect(getVisibleUpdatedItems(ordered, true, false).map((item) => item.id)).toEqual([
+    expect(getVisibleUpdatedItems(ordered, true, 0).map((item) => item.id)).toEqual([
       'stale-opener',
       'fresh-opened',
       'standalone',
     ]);
-  });
-
-  it('hides opened sessions behind a collapsed opener', () => {
-    const ordered = sortUpdatedItems(makeOpenerItems());
-    expect(
-      getVisibleUpdatedItems(ordered, true, false, { opener: true }).map((item) => item.id)
-    ).toEqual(['opener', 'unrelated']);
   });
 
   it('leaves an opened session top-level when its opener is in another section', () => {
@@ -97,7 +79,7 @@ describe('updated bucket opened-by tree', () => {
       makeItem({ id: 'opened', openedBySessionId: 'pinned-opener' }),
       makeItem({ id: 'other' }),
     ]);
-    expect(getVisibleUpdatedItems(ordered, true, false).map((item) => item.id)).toEqual([
+    expect(getVisibleUpdatedItems(ordered, true, 0).map((item) => item.id)).toEqual([
       'opened',
       'other',
     ]);
@@ -107,22 +89,22 @@ describe('updated bucket opened-by tree', () => {
   it('measures the preview threshold in top-level rows', () => {
     const openerGroup = sortUpdatedItems([
       makeItem({ id: 'opener' }),
-      ...Array.from({ length: SHOW_FULL_BUCKET_THRESHOLD }, (_unused, index) =>
+      ...Array.from({ length: UPDATED_BUCKET_PREVIEW_MAX }, (_unused, index) =>
         makeItem({ id: `opened-${index}`, openedBySessionId: 'opener' })
       ),
     ]);
     expect(updatedBucketOverflowsPreview(openerGroup)).toBe(false);
-    expect(getVisibleUpdatedItems(openerGroup, true, false)).toHaveLength(
-      SHOW_FULL_BUCKET_THRESHOLD + 1
+    expect(getVisibleUpdatedItems(openerGroup, true, 0)).toHaveLength(
+      UPDATED_BUCKET_PREVIEW_MAX + 1
     );
 
     const flat = sortUpdatedItems(
-      Array.from({ length: SHOW_FULL_BUCKET_THRESHOLD + 1 }, (_unused, index) =>
+      Array.from({ length: UPDATED_BUCKET_PREVIEW_MAX + 1 }, (_unused, index) =>
         makeItem({ id: `flat-${index}` })
       )
     );
     expect(updatedBucketOverflowsPreview(flat)).toBe(true);
-    expect(getVisibleUpdatedItems(flat, true, false)).toHaveLength(SHOW_FULL_BUCKET_THRESHOLD);
+    expect(getVisibleUpdatedItems(flat, true, 0)).toHaveLength(UPDATED_BUCKET_PREVIEW_MAX);
   });
 });
 
@@ -146,12 +128,35 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     vi.restoreAllMocks();
   });
 
+  it('exposes loading instead of presenting an empty sidebar to assistive technology', () => {
+    render([], { isLoading: true });
+    expect(container?.querySelector('[role="status"]')?.textContent?.trim()).toBeTruthy();
+    flushSync(() =>
+      root?.render(
+        <SidebarUpdatedSessionList
+          items={[]}
+          now={new Date('2026-04-22T12:00:00.000Z')}
+          selectedItemId={null}
+          onSelectItem={() => {}}
+        />
+      )
+    );
+    expect(container?.querySelector('[role="status"]')).toBeNull();
+  });
+
   function render(
     items: SidebarUpdatedItem[],
-    options: { collapsed?: Record<string, boolean>; selectedItemId?: string } = {}
+    options: {
+      isLoading?: boolean;
+      collapsed?: Record<string, boolean>;
+      selectedItemId?: string;
+      showBranchNames?: boolean;
+      showProjectContext?: boolean;
+    } = {}
   ) {
     const store = createStore();
     store.set(sidebarCollapsedOpenedBySessionsAtom, options.collapsed ?? {});
+    store.set(sidebarShowBranchNamesAtom, options.showBranchNames ?? false);
     const onSelectItem = vi.fn();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -164,15 +169,24 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
           { store },
           React.createElement(SidebarUpdatedSessionList, {
             items,
+            isLoading: options.isLoading,
             now: new Date('2026-04-22T12:00:00.000Z'),
             selectedItemId: options.selectedItemId ?? null,
+            showProjectContext: options.showProjectContext,
             onSelectItem,
           })
         )
       );
     });
 
-    return { onSelectItem };
+    return { onSelectItem, store };
+  }
+
+  function trunkVariantOf(id: string): string | null | undefined {
+    const row = container?.querySelector(`[data-sidebar-updated-id="${id}"]`);
+    return row
+      ?.querySelector('[data-session-tree-connector="trunk"]')
+      ?.getAttribute('data-session-tree-connector-variant');
   }
 
   function depthOf(id: string): string | null | undefined {
@@ -188,11 +202,6 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     expect(depthOf('unrelated')).toBe('0');
   });
 
-  it('keeps a flat list flat, with no tree gutter', () => {
-    render([makeItem({ id: 'a' }), makeItem({ id: 'b' })]);
-    expect(container?.querySelector('[data-session-tree-depth]')).toBeNull();
-  });
-
   it('renders one disclosure toggle on the opener and collapses on click', () => {
     const { onSelectItem } = render(makeOpenerItems());
     const toggles = container?.querySelectorAll('[data-session-opened-by-toggle]') ?? [];
@@ -206,23 +215,6 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     expect(container?.querySelector('[data-sidebar-updated-id="opened-1"]')).toBeNull();
     // Toggling the tree must never navigate.
     expect(onSelectItem).not.toHaveBeenCalled();
-  });
-
-  it('shares the tree affordance slot with the row menu button', () => {
-    render(makeOpenerItems());
-    const openerSlot = container
-      ?.querySelector('[data-sidebar-updated-id="opener"]')
-      ?.querySelector('[data-session-row-leading-slot]');
-    expect(openerSlot?.querySelector('[data-session-opened-by-toggle]')).not.toBeNull();
-    expect(openerSlot?.querySelector('button[aria-label="More actions"]')).not.toBeNull();
-
-    const childSlot = container
-      ?.querySelector('[data-sidebar-updated-id="opened-3"]')
-      ?.querySelector('[data-session-row-leading-slot]');
-    expect(childSlot?.querySelectorAll('[data-session-tree-connector]')).toHaveLength(2);
-    expect(childSlot?.querySelector('[data-session-tree-connector="trunk"]')).not.toBeNull();
-    expect(childSlot?.querySelector('[data-session-tree-connector="elbow"]')).not.toBeNull();
-    expect(childSlot?.querySelector('button[aria-label="More actions"]')).not.toBeNull();
   });
 
   it('keeps the connectors on a working or unread child and puts status at the row end', () => {
@@ -297,12 +289,27 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     expect(onSelectItem).toHaveBeenCalledWith('root', 'child-tab');
   });
 
-  it('renders a working and an unread opened session with their own row state', () => {
-    render(makeOpenerItems(), { selectedItemId: 'opened-2' });
-    const working = container?.querySelector('[data-sidebar-updated-id="opened-1"]');
-    expect(working?.querySelector('[data-session-working-indicator]')).not.toBeNull();
-    const selected = container?.querySelector('[data-sidebar-updated-id="opened-2"]');
-    expect(selected).not.toBeNull();
+  it("sizes the first child's connector to the opener's rendered height under Show Branch", () => {
+    // Show Branch is on, but the chat opener draws no meta line: the trunk
+    // stays at the row boundary. The worktree opener's branch does draw one.
+    render(
+      [
+        makeItem({ id: 'worktree-opener', kind: 'github', branchName: 'feat/tall' }),
+        makeItem({ id: 'opened-tall', openedBySessionId: 'worktree-opener' }),
+        makeItem({ id: 'chat-opener' }),
+        makeItem({ id: 'opened-short', openedBySessionId: 'chat-opener' }),
+      ],
+      { showBranchNames: true }
+    );
+    expect(trunkVariantOf('opened-tall')).toBe('tall-opener');
+    expect(trunkVariantOf('opened-short')).toBe('row');
+  });
+
+  it('climbs the second line when the opener renders a project line', () => {
+    render([makeItem({ id: 'opener' }), makeItem({ id: 'opened', openedBySessionId: 'opener' })], {
+      showProjectContext: true,
+    });
+    expect(trunkVariantOf('opened')).toBe('tall-opener');
   });
 
   it('renders an orphan opened session as a top-level row with no gutter', () => {

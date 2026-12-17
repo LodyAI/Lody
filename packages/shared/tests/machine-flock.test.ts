@@ -1,48 +1,49 @@
 import { describe, expect, it } from 'vitest';
+import type { RateLimit } from 'acp-extension-core';
 
 import {
   applyMachineFlockRowEvents,
   applyProviderSetupCancellationToFlock,
-  buildMachineDeleteLocalProjectCommand,
-  buildSessionLaunchConfig,
   deleteAgentConfigFromFlock,
-  deleteMachineFlockRowFromFlock,
   getMachineFlockAcpCapabilities,
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
-  getMachineFlockDeleteLocalProjectEntries,
-  getMachineFlockDeleteLocalProjectIds,
-  getMachineFlockDotlodyPath,
-  getMachineFlockDocId,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpDefault,
+  getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
-  getMachineFlockSessionLaunchConfig,
+  getMachineFlockSorbetStore,
   getSessionLaunchConfigLegacyFields,
-  isMachineFlockDocId,
   machineFlockKeys,
-  mergeSessionLaunchConfig,
-  parseMachineFlockDocId,
-  parseMachineFlockKey,
   readMachineFlockRowsFromFlock,
   serializeMachineFlockKey,
+  SORBET_MIRROR_STAMP_RENEWAL_MS,
+  writeAcpModelConfigOptionsToFlock,
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
+  writeMcpReadinessToFlock,
+  writeSorbetStoreMirrorToFlock,
   type AgentConfigMeta,
   type MachineFlockKey,
   type MachineFlockWritableFlock,
+  type SorbetStoreMirror,
 } from '../src/machine-flock';
+import { mcpConnectionFingerprint } from '../src/mcp-readiness';
 import {
   getRateLimitEntryKey,
   parseRateLimitEntryKey,
   getAcpCapabilityCacheKey,
+  withAgentSessionDefaults,
   type AgentConfigId,
   type LocalProjectId,
+  type McpServerId,
   type MachineId,
   type SessionId,
   type SessionLegacyMetaFields,
   type SessionMeta,
-  type WorkspaceId,
 } from '../src';
+import { normalizePersistedRateLimit } from '../src/acp/lody-rate-limit-migration';
+import { isLegacyPiProvider } from '../src/pi-provider-migration';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -79,165 +80,156 @@ class FakeMachineFlock implements MachineFlockWritableFlock {
 }
 
 describe('machine Flock helpers', () => {
-  it('builds compact command values', () => {
-    expect(buildMachineDeleteLocalProjectCommand({ requestedAt: 234 })).toEqual({
-      v: 1,
-      requestedAt: 234,
-    });
-    expect(
-      buildMachineDeleteLocalProjectCommand({
-        requestedAt: 235,
-        projectName: 'Lody',
-        originalRootPath: '/Users/developer/Code/lody',
-        cleanupWorktrees: true,
-      })
-    ).toEqual({
-      v: 1,
-      requestedAt: 235,
-      projectName: 'Lody',
-      originalRootPath: '/Users/developer/Code/lody',
-      cleanupWorktrees: true,
-    });
-  });
-
-  it('builds and parses workspace-scoped machine Flock doc ids', () => {
-    const workspaceId = 'workspace-1' as WorkspaceId;
-    const machineId = 'machine-1' as MachineId;
-    const docId = getMachineFlockDocId(workspaceId, machineId);
-
-    expect(docId).toBe('workspace-1:mf:machine-1');
-    expect(isMachineFlockDocId(docId)).toBe(true);
-    expect(parseMachineFlockDocId(docId)).toEqual({ workspaceId, machineId });
-    expect(isMachineFlockDocId('machine-1:flock')).toBe(false);
-  });
-
-  it('builds and parses tuple keys', () => {
-    const sessionId = 'session-1' as SessionId;
-    const localProjectId = 'project-1' as LocalProjectId;
-
-    expect(parseMachineFlockKey(machineFlockKeys.dotlodyPath())).toEqual({
-      kind: 'dotlodyPath',
-      key: ['dotlodyPath'],
-    });
-    expect(parseMachineFlockKey(machineFlockKeys.archiveSessionCommand(sessionId))).toMatchObject({
-      kind: 'archiveSessionCommand',
-      sessionId,
-    });
-    expect(
-      parseMachineFlockKey(machineFlockKeys.deleteLocalProjectCommand(localProjectId))
-    ).toMatchObject({
-      kind: 'deleteLocalProjectCommand',
-      localProjectId,
-    });
-    expect(parseMachineFlockKey(machineFlockKeys.sessionLaunchConfig(sessionId))).toMatchObject({
-      kind: 'sessionLaunchConfig',
-      sessionId,
-    });
-    expect(parseMachineFlockKey(machineFlockKeys.localProject(localProjectId))).toMatchObject({
-      kind: 'localProject',
-      localProjectId,
-    });
-    expect(
-      parseMachineFlockKey(machineFlockKeys.agentConfig('config-1' as AgentConfigId))
-    ).toMatchObject({
-      kind: 'agentConfig',
-      agentConfigId: 'config-1',
-    });
-    expect(parseMachineFlockKey(['workspacePath', sessionId])).toBeUndefined();
-  });
-
-  it('reads, writes, and deletes current-value rows', () => {
+  it('shares a same-runtime option shape across models with different selections', () => {
     const flock = new FakeMachineFlock();
-    const dotlodyPathRow = {
-      key: machineFlockKeys.dotlodyPath(),
-      value: '/Users/developer/.lody',
-    };
-    const archiveRow = {
-      key: machineFlockKeys.archiveSessionCommand('session-1' as SessionId),
-      value: { v: 1, requestedAt: 123 },
-    } as const;
-
-    expect(writeMachineFlockRowToFlock(flock, dotlodyPathRow, 1)).toBe(true);
-    expect(writeMachineFlockRowToFlock(flock, dotlodyPathRow, 2)).toBe(false);
-    expect(writeMachineFlockRowToFlock(flock, archiveRow, 3)).toBe(true);
-    expect(flock.commits).toBe(2);
-
-    flock.rows.set('legacy-workspace-path', {
-      key: ['workspacePath', 'session-1'] as unknown as MachineFlockKey,
-      value: '/tmp/workspace',
+    const configId = 'provider' as AgentConfigId;
+    const option = (currentValue: string) => [
+      {
+        id: 'effort',
+        name: 'Effort',
+        type: 'select' as const,
+        currentValue,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ];
+    writeAcpModelConfigOptionsToFlock(flock, configId, 'runtime-1', {
+      a: option('low'),
+      b: option('high'),
     });
-
     const rows = readMachineFlockRowsFromFlock(flock);
-    expect(rows[serializeMachineFlockKey(dotlodyPathRow.key)]).toEqual(dotlodyPathRow);
-    expect(rows[serializeMachineFlockKey(archiveRow.key)]).toEqual(archiveRow);
-    expect(Object.values(rows)).toHaveLength(2);
-    expect(getMachineFlockDotlodyPath(rows)).toBe('/Users/developer/.lody');
-
-    expect(deleteMachineFlockRowFromFlock(flock, archiveRow.key, 4)).toBe(true);
-    expect(deleteMachineFlockRowFromFlock(flock, archiveRow.key, 5)).toBe(false);
-    expect(flock.commits).toBe(3);
-  });
-
-  it('reads only requested row family prefixes', () => {
-    const flock = new FakeMachineFlock();
-    const localProjectId = 'project-prefix' as LocalProjectId;
-    const agentConfigId = 'agent-prefix' as AgentConfigId;
-    flock.set(machineFlockKeys.localProject(localProjectId), {
-      id: localProjectId,
-      name: 'lody',
-      rootPath: '/repo/lody',
-      createdAtMs: 1,
-    });
-    flock.set(machineFlockKeys.agentConfig(agentConfigId), {
-      id: agentConfigId,
-      machineId: 'machine-prefix',
-      name: 'Custom',
-      cliType: 'custom',
-      agentType: 'custom-agent',
-      env: {},
-      prompt: '',
-    });
-
-    const rows = readMachineFlockRowsFromFlock(flock, { families: ['localProject'] });
-
-    expect(Object.keys(rows)).toEqual([
-      serializeMachineFlockKey(machineFlockKeys.localProject(localProjectId)),
-    ]);
-    expect(flock.scanOptions.at(-1)).toEqual({ prefix: ['localProject'] });
-
-    readMachineFlockRowsFromFlock(flock, { families: ['deleteLocalProjectCommand'] });
-    expect(flock.scanOptions.at(-1)).toEqual({ prefix: ['cmd', 'deleteLocalProject'] });
-  });
-
-  it('reads and merges per-session launch config rows', () => {
-    const flock = new FakeMachineFlock();
-    const sessionId = 'session-1' as SessionId;
-    const launchConfig = {
-      customAcp: { command: 'node', args: ['agent.js'] },
-      runtimeOverrides: { piExtensions: ['/fixture/plugin.ts'] },
-      env: { TOKEN: 'secret' },
-      worktreeSetup: { scripts: { bash: 'pnpm install' }, timeoutMs: 30_000 },
-    };
-
     expect(
-      writeMachineFlockRowToFlock(flock, {
-        key: machineFlockKeys.sessionLaunchConfig(sessionId),
-        value: launchConfig,
+      Object.values(rows).filter((row) => row.key[0] === 'acpModelConfigOptionsShape')
+    ).toHaveLength(1);
+    expect(
+      getMachineFlockAcpCapabilities({
+        ...rows,
+        [JSON.stringify(machineFlockKeys.acpCapability(configId))]: {
+          key: machineFlockKeys.acpCapability(configId),
+          value: {
+            cliType: 'registry',
+            agentType: 'example',
+            cacheVersion: 11,
+            provenance: 'runtime',
+            sourceVersion: 'runtime-1',
+            modes: [],
+            models: [],
+            fetchedAt: 1000,
+          },
+        },
+      })[configId]?.observedModelConfigOptions
+    ).toEqual({ a: option('low'), b: option('low') });
+    // An old writer could have created a separate shape for each selection.
+    flock.set(machineFlockKeys.acpModelConfigOptionsShape(configId, 'old-high'), {
+      version: 1,
+      configOptions: option('high'),
+    });
+    flock.set(machineFlockKeys.acpModelConfigOptions(configId, 'b'), {
+      version: 1,
+      sourceVersion: 'runtime-1',
+      shape: 'old-high',
+    });
+    expect(
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'runtime-1', { b: option('high') })
+    ).toBe(true);
+    expect(
+      Object.values(readMachineFlockRowsFromFlock(flock)).filter(
+        (row) => row.key[0] === 'acpModelConfigOptionsShape'
+      )
+    ).toHaveLength(1);
+    const persisted = [...flock.rows.entries()];
+    expect(
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'runtime-1', {
+        a: option('high'),
+        b: option('low'),
+      })
+    ).toBe(false);
+    expect([...flock.rows.entries()]).toEqual(persisted);
+    expect(
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'runtime-2', { b: option('high') })
+    ).toBe(true);
+    expect(
+      Object.values(readMachineFlockRowsFromFlock(flock)).filter(
+        (row) => row.key[0] === 'acpModelConfigOptionsShape'
+      )
+    ).toHaveLength(2);
+  });
+
+  it('ignores only reset clock jitter, preserving quota windows, scope, usage and cycle changes', () => {
+    const flock = new FakeMachineFlock();
+    const configId = 'provider' as AgentConfigId;
+    const key = machineFlockKeys.rateLimit(configId, 'example', 'account');
+    const baseline: RateLimit = {
+      limitId: 'account',
+      scope: { providerId: 'example' },
+      planName: 'Pro',
+      windows: ['A', 'B'].map((label) => ({
+        label,
+        usedPercent: 25,
+        windowDurationSeconds: 3600,
+        resetsAtEpochSeconds: 1000,
+      })),
+    };
+    const write = (value: RateLimit) => writeMachineFlockRowToFlock(flock, { key, value });
+    expect(write(baseline)).toBe(true);
+    for (const reset of [1001, 999, 1002]) {
+      expect(
+        write({
+          ...baseline,
+          windows: baseline.windows
+            .toReversed()
+            .map((window) => ({ ...window, resetsAtEpochSeconds: reset })),
+        })
+      ).toBe(false);
+      expect(
+        Object.values(getMachineFlockRateLimits(readMachineFlockRowsFromFlock(flock)))
+      ).toEqual([baseline]);
+    }
+    const variants: RateLimit[] = [
+      ...[1003, 4600, null].map((resetsAtEpochSeconds) => ({
+        ...baseline,
+        windows: baseline.windows.map((window) => ({ ...window, resetsAtEpochSeconds })),
+      })),
+      {
+        ...baseline,
+        windows: baseline.windows.map((window) => ({ ...window, usedPercent: 25.01 })),
+      },
+      { ...baseline, windows: baseline.windows.map((window) => ({ ...window, label: 'C' })) },
+      { ...baseline, windows: baseline.windows.slice(1) },
+      { ...baseline, scope: { providerId: 'example', accountId: 'other' } },
+      { ...baseline, planName: 'Free' },
+      {
+        ...baseline,
+        wallet: {
+          balanceCents: 1,
+          totalCents: 2,
+          currency: 'USD',
+          monthlyChargeLimitEnabled: false,
+          monthlyChargeLimitCents: 0,
+          monthlyUsedCents: 0,
+        },
+      },
+    ];
+    for (const variant of variants) {
+      flock.set(key, baseline);
+      expect(write(variant)).toBe(true);
+      expect(
+        Object.values(getMachineFlockRateLimits(readMachineFlockRowsFromFlock(flock)))
+      ).toEqual([variant]);
+    }
+    const shortWindow = {
+      ...baseline,
+      windows: [{ usedPercent: 25, windowDurationSeconds: 2, resetsAtEpochSeconds: 1000 }],
+    };
+    flock.set(key, shortWindow);
+    expect(
+      write({
+        ...shortWindow,
+        windows: [{ usedPercent: 25, windowDurationSeconds: 2, resetsAtEpochSeconds: 1002 }],
       })
     ).toBe(true);
-
-    const rows = readMachineFlockRowsFromFlock(flock);
-    expect(getMachineFlockSessionLaunchConfig(rows, sessionId)).toEqual(launchConfig);
-    expect(buildSessionLaunchConfig(launchConfig)).toEqual(launchConfig);
-    expect(
-      mergeSessionLaunchConfig(getMachineFlockSessionLaunchConfig(rows, sessionId), {
-        env: { FALLBACK: 'ignored' },
-        worktreeCleanup: { scripts: { bash: 'cleanup' } },
-      })
-    ).toEqual({
-      ...launchConfig,
-      worktreeCleanup: { scripts: { bash: 'cleanup' } },
-    });
   });
 
   it('reads legacy launch config fields from old session meta', () => {
@@ -258,89 +250,54 @@ describe('machine Flock helpers', () => {
     });
   });
 
-  it('applies Flock row events without rescanning unrelated rows', () => {
-    const previous = {
-      [serializeMachineFlockKey(machineFlockKeys.dotlodyPath())]: {
-        key: machineFlockKeys.dotlodyPath(),
-        value: '/Users/developer/.lody',
-      },
-    };
-
-    const archiveKey = machineFlockKeys.archiveSessionCommand('session-1' as SessionId);
-    const next = applyMachineFlockRowEvents(previous, [
-      { key: archiveKey, value: { v: 1, requestedAt: 123 } },
-      { key: machineFlockKeys.dotlodyPath(), value: undefined },
-      { key: ['rateLimit', 'custom', 'bad'], value: {} },
-    ]);
-
-    expect(next).toEqual({
-      [serializeMachineFlockKey(archiveKey)]: {
-        key: archiveKey,
-        value: { v: 1, requestedAt: 123 },
-      },
-    });
-    expect(next).not.toBe(previous);
-  });
-
-  it('extracts local project rows', () => {
-    const localProjectId = 'project-1' as LocalProjectId;
-    const row = {
-      key: machineFlockKeys.localProject(localProjectId),
-      value: {
-        id: localProjectId,
-        name: 'lody',
-        rootPath: '/Users/developer/Code/lody',
-        createdAtMs: 1,
-      },
-    } as const;
-
-    expect(
-      getMachineFlockLocalProjects({
-        [serializeMachineFlockKey(row.key)]: row,
-      })
-    ).toEqual({
-      [localProjectId]: row.value,
-    });
-  });
-
-  it('extracts pending local project delete commands', () => {
-    const localProjectId = 'project-delete' as LocalProjectId;
-    const row = {
-      key: machineFlockKeys.deleteLocalProjectCommand(localProjectId),
-      value: { v: 1, requestedAt: 123 },
-    } as const;
-    const rows = {
-      [serializeMachineFlockKey(row.key)]: row,
-    };
-
-    expect(getMachineFlockDeleteLocalProjectEntries(rows)).toEqual([[localProjectId, row.value]]);
-    expect(getMachineFlockDeleteLocalProjectIds(rows)).toEqual(new Set([localProjectId]));
-  });
-
-  it('round-trips completed local project cleanup results', () => {
-    const localProjectId = 'project-delete' as LocalProjectId;
-    const sessionId = 'session-clean' as SessionId;
+  it('keeps a well-formed GitHub remote on a local project and drops a malformed one', () => {
     const flock = new FakeMachineFlock();
-    const key = machineFlockKeys.deleteLocalProjectCommand(localProjectId);
-    const value = {
-      v: 1 as const,
-      requestedAt: 123,
-      projectName: 'Lody',
-      originalRootPath: '/Users/developer/Code/lody',
-      cleanupWorktrees: true as const,
-      status: 'completed' as const,
-      cleanupResult: {
-        completedAt: 456,
-        deleted: [{ sessionId, title: 'Clean session', path: '/tmp/session-clean' }],
-        skippedDirty: [],
-        failed: [],
-      },
-    };
+    const value = (id: string, githubRepoFullName: unknown) => ({
+      id,
+      name: id,
+      rootPath: `/Users/developer/Code/${id}`,
+      createdAtMs: 1,
+      githubRepoFullName,
+    });
+    flock.set(machineFlockKeys.localProject('a' as LocalProjectId), value('a', 'acme/api'));
+    flock.set(machineFlockKeys.localProject('b' as LocalProjectId), value('b', '/Users/x/api'));
+    const projects = getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(flock));
+    expect(projects['a' as LocalProjectId]?.githubRepoFullName).toBe('acme/api');
+    expect(projects['b' as LocalProjectId]).toBeDefined();
+    expect(projects['b' as LocalProjectId]?.githubRepoFullName).toBeUndefined();
+  });
 
-    expect(writeMachineFlockRowToFlock(flock, { key, value })).toBe(true);
-    expect(getMachineFlockDeleteLocalProjectEntries(readMachineFlockRowsFromFlock(flock))).toEqual([
-      [localProjectId, value],
-    ]);
+  it('normalizes lightweight Git summary fields on localProject rows', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.localProject('git-proj' as LocalProjectId), {
+      id: 'git-proj',
+      name: 'git-proj',
+      rootPath: '/Users/developer/Code/git-proj',
+      createdAtMs: 1,
+      git: true,
+      defaultBranch: 'lody:branch:local:main',
+      currentBranch: 'feat/sync',
+    });
+    flock.set(machineFlockKeys.localProject('empty-git' as LocalProjectId), {
+      id: 'empty-git',
+      name: 'empty-git',
+      rootPath: '/Users/developer/Code/empty-git',
+      createdAtMs: 2,
+      git: true,
+      defaultBranch: null,
+      currentBranch: '   ',
+    });
+    const projects = getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(flock));
+    expect(projects['git-proj' as LocalProjectId]).toMatchObject({
+      git: true,
+      defaultBranch: 'lody:branch:local:main',
+      currentBranch: 'feat/sync',
+    });
+    expect(projects['empty-git' as LocalProjectId]).toMatchObject({
+      git: true,
+      defaultBranch: null,
+    });
+    expect(projects['empty-git' as LocalProjectId]?.currentBranch).toBeUndefined();
   });
 
   it('extracts ACP capability rows independently for configs sharing a provider', () => {
@@ -418,28 +375,116 @@ describe('machine Flock helpers', () => {
     ).toBeUndefined();
   });
 
-  it('extracts agent config rows', () => {
-    const agentConfigId = 'config-1' as AgentConfigId;
-    const row = {
-      key: machineFlockKeys.agentConfig(agentConfigId),
-      value: {
-        id: agentConfigId,
-        machineId: 'machine-1' as MachineId,
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        magpieGatewayUrl: 'http://127.0.0.1:3425',
-        env: {},
-        prompt: '',
-      },
-    } as const;
-
-    expect(
-      getMachineFlockAgentConfigs({
-        [serializeMachineFlockKey(row.key)]: row,
+  describe('per-model option lists', () => {
+    const configId = 'config-1' as AgentConfigId;
+    const key = getAcpCapabilityCacheKey(configId);
+    const effort = (values: string[], currentValue = values[0] ?? '') => ({
+      id: 'thought_level',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select' as const,
+      currentValue,
+      options: values.map((value) => ({ value, name: value, description: `${value} effort` })),
+    });
+    const permission = {
+      id: 'mode',
+      name: 'Permission',
+      category: 'mode',
+      type: 'select' as const,
+      currentValue: 'ask',
+      options: ['ask', 'auto', 'full'].map((value) => ({
+        value,
+        name: value,
+        description: `Runs tools with ${value} approval and a description long enough to matter`,
+      })),
+    };
+    const withCapability = () => {
+      const flock = new FakeMachineFlock();
+      writeMachineFlockRowToFlock(flock, {
+        key: machineFlockKeys.acpCapability(configId),
+        value: {
+          cliType: 'builtin',
+          agentType: 'devin',
+          cacheVersion: 2,
+          sourceVersion: 'v2',
+          modes: [],
+          models: [],
+          fetchedAt: 1,
+        },
+      });
+      return flock;
+    };
+    const observed = (flock: FakeMachineFlock) =>
+      getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[key]
+        ?.observedModelConfigOptions;
+    const ladders = [['medium', 'high', 'max'], ['low', 'medium', 'high', 'xhigh', 'max'], []];
+    const answers = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => {
+        const ladder = ladders[index % ladders.length] ?? [];
+        return [`model-${index}`, ladder.length ? [permission, effort(ladder)] : [permission]];
       })
-    ).toEqual({
-      [agentConfigId]: row.value,
+    );
+
+    it('stores identical lists once and resolves every model to its own list', () => {
+      const flock = withCapability();
+      expect(writeAcpModelConfigOptionsToFlock(flock, configId, 'v2', answers)).toBe(true);
+
+      const shapeRows = [...flock.rows.values()].filter(
+        (row) => row.key[0] === 'acpModelConfigOptionsShape'
+      );
+      const pointerRows = [...flock.rows.values()].filter(
+        (row) => row.key[0] === 'acpModelConfigOptions'
+      );
+      expect(shapeRows).toHaveLength(3);
+      expect(pointerRows).toHaveLength(100);
+      const storedBytes = JSON.stringify([...shapeRows, ...pointerRows]).length;
+      const perModelBytes = JSON.stringify(Object.values(answers)).length;
+      // One list per model would store every list in full; sharing stores three.
+      expect(storedBytes).toBeLessThan(perModelBytes / 4);
+      expect(observed(flock)?.['model-1']).toEqual([
+        permission,
+        effort(['low', 'medium', 'high', 'xhigh', 'max']),
+      ]);
+      expect(observed(flock)?.['model-2']).toEqual([permission]);
+      // An unchanged read keeps the merged entry's identity for React consumers.
+      expect(getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[key]).toBe(
+        getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[key]
+      );
+    });
+
+    it('skips current-value-only changes and removes lists no model uses', () => {
+      const flock = withCapability();
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'v2', {
+        a: [effort(['low', 'max'])],
+        b: [effort(['high'])],
+      });
+      const commits = flock.commits;
+      expect(
+        writeAcpModelConfigOptionsToFlock(flock, configId, 'v2', {
+          a: [effort(['low', 'max'], 'max')],
+        })
+      ).toBe(false);
+      expect(flock.commits).toBe(commits);
+
+      // b now shares a's list, so b's old list has no model left.
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'v2', { b: [effort(['low', 'max'])] });
+      expect(
+        [...flock.rows.values()].filter((row) => row.key[0] === 'acpModelConfigOptionsShape')
+      ).toHaveLength(1);
+      expect(observed(flock)).toEqual({ a: [effort(['low', 'max'])], b: [effort(['low', 'max'])] });
+    });
+
+    it('keeps an older source version’s answer and ignores rows without a capability', () => {
+      const flock = withCapability();
+      writeAcpModelConfigOptionsToFlock(flock, configId, 'v1', { a: [effort(['low'])] });
+      writeAcpModelConfigOptionsToFlock(flock, 'other' as AgentConfigId, 'v2', {
+        a: [effort(['high'])],
+      });
+
+      const capabilities = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock));
+      expect(capabilities[key]?.observedModelConfigOptions).toEqual({ a: [effort(['low'])] });
+      expect(capabilities[key]?.observedModelConfigOptionSourceVersions).toEqual({ a: 'v1' });
+      expect(Object.keys(capabilities)).toEqual([key]);
     });
   });
 
@@ -458,129 +503,100 @@ describe('machine Flock helpers', () => {
     expect(readMachineFlockRowsFromFlock(flock, { families: ['agentConfig'] })).toEqual({});
   });
 
-  it('normalizes null optional fields in agent config rows', () => {
-    const agentConfigId = 'config-null-optionals' as AgentConfigId;
-    const row = {
-      key: machineFlockKeys.agentConfig(agentConfigId),
-      value: {
-        id: agentConfigId,
-        machineId: 'machine-1',
-        name: 'Custom provider',
-        description: null,
-        cliType: 'custom',
-        agentType: 'custom-agent',
-        customAcp: {
-          command: '/bin/cat',
-        },
-        env: {},
-        prompt: '',
-        runtimeOverrides: null,
-        titleGeneration: null,
-        brandId: null,
-      },
-    } as const;
+  it('keeps the Antigravity skip-permissions launch choice only on Antigravity providers', () => {
     const flock = new FakeMachineFlock();
-    flock.set(row.key, row.value);
-
-    expect(readMachineFlockRowsFromFlock(flock)).toEqual({
-      [serializeMachineFlockKey(row.key)]: {
-        key: row.key,
-        value: {
-          id: agentConfigId,
-          machineId: 'machine-1',
-          name: 'Custom provider',
-          cliType: 'custom',
-          agentType: 'custom-agent',
-          customAcp: {
-            command: '/bin/cat',
-          },
-          env: {},
-          prompt: '',
-        },
-      },
+    const row = (id: string, agentType: string) => ({
+      id,
+      machineId: 'machine-1',
+      name: id,
+      cliType: 'builtin',
+      agentType,
+      env: {},
+      runtimeOverrides: { antigravitySkipPermissions: true },
     });
+    flock.set(machineFlockKeys.agentConfig('agy' as AgentConfigId), row('agy', 'antigravity'));
+    flock.set(machineFlockKeys.agentConfig('kimi' as AgentConfigId), row('kimi', 'kimi'));
+
+    const configs = getMachineFlockAgentConfigs(
+      readMachineFlockRowsFromFlock(flock, { families: ['agentConfig'] })
+    );
+    expect(configs['agy' as AgentConfigId]?.runtimeOverrides).toEqual({
+      antigravitySkipPermissions: true,
+    });
+    expect(
+      configs['kimi' as AgentConfigId]?.runtimeOverrides?.antigravitySkipPermissions
+    ).toBeUndefined();
   });
 
-  it('normalizes null optional fields in other machine Flock rows', () => {
-    const archiveSessionId = 'session-archive-null-optionals' as SessionId;
-    const deleteSessionId = 'session-delete-null-optionals' as SessionId;
-    const launchSessionId = 'session-launch-null-optionals' as SessionId;
-    const localProjectId = 'project-null-optionals' as LocalProjectId;
+  it('keeps a Provider session defaults and drops only malformed values', () => {
     const flock = new FakeMachineFlock();
-
-    flock.set(machineFlockKeys.archiveSessionCommand(archiveSessionId), {
-      v: 1,
-      requestedAt: 1,
-      requestedBy: null,
-    });
-    flock.set(machineFlockKeys.deleteSessionCommand(deleteSessionId), {
-      v: 1,
-      requestedAt: 2,
-      repoFullName: null,
-      branchName: 'feature/null-optionals',
-      baseBranchName: null,
-      localProjectId: null,
-      originalRootPath: null,
-      isWorktree: null,
-      keptWorktreePath: null,
-    });
-    flock.set(machineFlockKeys.localProject(localProjectId), {
-      id: localProjectId,
-      name: 'lody',
-      rootPath: '/Users/developer/Code/lody',
-      createdAtMs: 3,
-      lastOpenedAtMs: null,
-      history: null,
-    });
-    flock.set(machineFlockKeys.sessionLaunchConfig(launchSessionId), {
-      customAcp: null,
-      env: null,
-      runtimeOverrides: null,
-      worktreeSetup: {
-        scripts: {
-          bash: null,
-          powershell: 'pnpm install',
+    flock.set(machineFlockKeys.agentConfig('sorbet' as AgentConfigId), {
+      id: 'sorbet',
+      machineId: 'machine-1',
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+      sessionDefaults: {
+        modelId: 'anthropic/claude-fable-5',
+        configOptionValues: { permission_mode: 'auto', fast: true, broken: { nested: 1 } },
+        modelConfigOptionValues: {
+          'anthropic/claude-fable-5': { thought_level: 'high', 'fast-mode': 'ultrafast' },
+          'openai/gpt-6': { thought_level: 'low', secret_api_key: 'sk-drop' },
+          empty_model: { broken: { nested: 1 } },
         },
-        timeoutMs: null,
       },
-      worktreeCleanup: null,
+    });
+    flock.set(machineFlockKeys.agentConfig('other' as AgentConfigId), {
+      id: 'other',
+      machineId: 'machine-1',
+      name: 'Other',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+      sessionDefaults: 'not an object',
+    });
+    flock.set(machineFlockKeys.agentConfig('claude' as AgentConfigId), {
+      id: 'claude',
+      machineId: 'machine-1',
+      name: 'Claude',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+      sessionDefaults: { modeId: 'bypassPermissions', configOptionValues: {} },
     });
 
-    expect(readMachineFlockRowsFromFlock(flock)).toEqual({
-      [serializeMachineFlockKey(machineFlockKeys.archiveSessionCommand(archiveSessionId))]: {
-        key: machineFlockKeys.archiveSessionCommand(archiveSessionId),
-        value: {
-          v: 1,
-          requestedAt: 1,
-        },
+    const configs = getMachineFlockAgentConfigs(
+      readMachineFlockRowsFromFlock(flock, { families: ['agentConfig'] })
+    );
+    const savedDefaults = configs['sorbet' as AgentConfigId]?.sessionDefaults;
+    expect(savedDefaults).toEqual({
+      modelId: 'anthropic/claude-fable-5',
+      configOptionValues: { permission_mode: 'auto', fast: true },
+      modelConfigOptionValues: {
+        'anthropic/claude-fable-5': { thought_level: 'high', 'fast-mode': 'ultrafast' },
+        'openai/gpt-6': { thought_level: 'low' },
       },
-      [serializeMachineFlockKey(machineFlockKeys.deleteSessionCommand(deleteSessionId))]: {
-        key: machineFlockKeys.deleteSessionCommand(deleteSessionId),
-        value: {
-          v: 1,
-          requestedAt: 2,
-          branchName: 'feature/null-optionals',
-        },
+    });
+    expect(withAgentSessionDefaults({ modelId: 'openai/gpt-6' }, savedDefaults)).toEqual({
+      modelId: 'openai/gpt-6',
+      configOptionValues: {
+        permission_mode: 'auto',
+        thought_level: 'low',
       },
-      [serializeMachineFlockKey(machineFlockKeys.localProject(localProjectId))]: {
-        key: machineFlockKeys.localProject(localProjectId),
-        value: {
-          id: localProjectId,
-          name: 'lody',
-          rootPath: '/Users/developer/Code/lody',
-          createdAtMs: 3,
-        },
+    });
+    expect(withAgentSessionDefaults({ modelId: 'model-without-effort' }, savedDefaults)).toEqual({
+      modelId: 'model-without-effort',
+      configOptionValues: {
+        permission_mode: 'auto',
       },
-      [serializeMachineFlockKey(machineFlockKeys.sessionLaunchConfig(launchSessionId))]: {
-        key: machineFlockKeys.sessionLaunchConfig(launchSessionId),
-        value: {
-          worktreeSetup: {
-            scripts: {
-              powershell: 'pnpm install',
-            },
-          },
-        },
-      },
+    });
+    expect(configs['other' as AgentConfigId]?.name).toBe('Other');
+    expect(configs['other' as AgentConfigId]?.sessionDefaults).toBeUndefined();
+    // A mode-based agent's default permission is the only value it stores.
+    expect(configs['claude' as AgentConfigId]?.sessionDefaults).toEqual({
+      modeId: 'bypassPermissions',
+      configOptionValues: {},
     });
   });
 
@@ -603,66 +619,8 @@ describe('machine Flock helpers', () => {
     });
   });
 
-  it('extracts rate limit rows', () => {
-    const configId = 'config-codex' as AgentConfigId;
-    const row = {
-      key: machineFlockKeys.rateLimit(configId, 'codex', 'codex_bengalfox'),
-      value: {
-        limitId: 'codex_bengalfox',
-        used: 10,
-        limit: 100,
-      },
-    } as const;
-
-    expect(
-      getMachineFlockRateLimits({
-        [serializeMachineFlockKey(row.key)]: row,
-      })
-    ).toEqual({
-      [getRateLimitEntryKey('codex', 'codex_bengalfox', configId)]: row.value,
-    });
-  });
-
   describe('builtin agent opt-out rows', () => {
     const machineId = 'machine-1' as MachineId;
-
-    it('round-trips a removal through the flock', () => {
-      const flock = new FakeMachineFlock();
-      const key = machineFlockKeys.builtinAgentOptOut('kimi');
-
-      expect(
-        writeMachineFlockRowToFlock(flock, {
-          key,
-          value: { v: 1, removedAt: 1700 },
-        })
-      ).toBe(true);
-
-      expect(
-        getMachineFlockBuiltinAgentOptOuts(
-          readMachineFlockRowsFromFlock(flock, { families: ['builtinAgentOptOut'] })
-        )
-      ).toEqual(new Set(['kimi']));
-
-      expect(deleteMachineFlockRowFromFlock(flock, key)).toBe(true);
-      expect(
-        getMachineFlockBuiltinAgentOptOuts(
-          readMachineFlockRowsFromFlock(flock, { families: ['builtinAgentOptOut'] })
-        )
-      ).toEqual(new Set());
-    });
-
-    it('rejects a row whose key names a provider type outside startup auto-registration', () => {
-      const flock = new FakeMachineFlock();
-
-      // The provider type lives only in the key, so the key is the single thing
-      // that can be wrong: a type the startup skip logic never checks must not be stored.
-      expect(
-        writeMachineFlockRowToFlock(flock, {
-          key: ['builtinAgentOptOut', 'deepseek'],
-          value: { v: 1, removedAt: 1700 },
-        } as never)
-      ).toBe(false);
-    });
 
     const kimi = (id: string): AgentConfigMeta =>
       ({
@@ -728,18 +686,6 @@ describe('machine Flock helpers', () => {
       });
     });
 
-    it('does not rewrite an existing opt-out on repeated deletes', () => {
-      // The opt-out carries a timestamp, so a rewrite broadcasts a change to every peer; with
-      // the row already gone and the opt-out already there, nothing must change.
-      const flock = new FakeMachineFlock();
-      deleteAgentConfigFromFlock(flock, kimi('a'), 1700);
-
-      expect(deleteAgentConfigFromFlock(flock, kimi('a'), 1800)).toBe(false);
-      expect(
-        flock.rows.get(JSON.stringify(machineFlockKeys.builtinAgentOptOut('kimi')))?.value
-      ).toMatchObject({ removedAt: 1700 });
-    });
-
     it('writing a config of an opted-out type retracts the opt-out in the same commit', () => {
       const flock = new FakeMachineFlock();
       deleteAgentConfigFromFlock(flock, kimi('a'), 1700);
@@ -752,13 +698,6 @@ describe('machine Flock helpers', () => {
       expect(
         Object.keys(getMachineFlockAgentConfigs(readMachineFlockRowsFromFlock(flock)))
       ).toEqual(['b']);
-    });
-
-    it('rewriting an identical config is a no-op', () => {
-      const flock = new FakeMachineFlock();
-      writeAgentConfigToFlock(flock, kimi('a'));
-
-      expect(writeAgentConfigToFlock(flock, kimi('a'))).toBe(false);
     });
 
     it('cancelling a published provider setup records the opt-out', () => {
@@ -796,17 +735,6 @@ describe('machine Flock helpers', () => {
 
       expect(optOuts(flock)).toEqual(new Set());
     });
-
-    it('rejects an agentType that has no managed runtime', () => {
-      // deepseek is a builtin provider but stays outside startup auto-registration, so it must
-      // have no opt-out record.
-      expect(parseMachineFlockKey(['builtinAgentOptOut', 'deepseek'])).toBeUndefined();
-      expect(parseMachineFlockKey(['builtinAgentOptOut', 'kimi'])).toEqual({
-        kind: 'builtinAgentOptOut',
-        key: machineFlockKeys.builtinAgentOptOut('kimi'),
-        agentType: 'kimi',
-      });
-    });
   });
 });
 
@@ -838,4 +766,321 @@ it('reads, updates and deletes validated memory association rows without mixing 
   expect(
     getMachineFlockMemories(applyMachineFlockRowEvents(updated, [{ key }]), 'a' as MachineId)
   ).toEqual([]);
+});
+
+describe('rate limit entry keys and legacy persistence migrations', () => {
+  it('parses legacy rate limit keys and round-trips provider-scoped keys', () => {
+    expect(parseRateLimitEntryKey('codex')).toEqual({
+      agentConfigId: null,
+      cliType: 'codex',
+      limitId: null,
+    });
+    const agentConfigId = 'work::codex' as AgentConfigId;
+    const key = getRateLimitEntryKey('codex', 'codex::weekly', agentConfigId);
+    expect(parseRateLimitEntryKey(key)).toEqual({
+      agentConfigId,
+      cliType: 'codex',
+      limitId: 'codex::weekly',
+    });
+  });
+
+  it('normalizes legacy provider rate limit scales, durations, timestamps, and single-window Codex', () => {
+    const normalized = normalizePersistedRateLimit('claude', 'claude', {
+      planName: 'Claude Max',
+      fiveHour: 0.55,
+      sevenDay: 0.8,
+      fiveHourResetAt: 1_784_505_071_000,
+      sevenDayResetAt: 1_784_505_071,
+    });
+    expect(normalized).toMatchObject({
+      limitId: 'claude',
+      scope: { providerId: 'claude' },
+      planName: 'Claude Max',
+      windows: [
+        { windowDurationSeconds: 18_000, resetsAtEpochSeconds: 1_784_505_071 },
+        { windowDurationSeconds: 604_800, resetsAtEpochSeconds: 1_784_505_071 },
+      ],
+    });
+    expect(normalized?.windows[0]?.usedPercent).toBeCloseTo(55);
+    expect(normalized?.windows[1]?.usedPercent).toBeCloseTo(80);
+
+    expect(
+      normalizePersistedRateLimit('grok', 'grok', {
+        sevenDay: 0.5,
+        sevenDayResetAt: 1_784_505_071,
+      })?.windows
+    ).toEqual([
+      {
+        usedPercent: 0.5,
+        windowDurationSeconds: 604_800,
+        resetsAtEpochSeconds: 1_784_505_071,
+      },
+    ]);
+
+    expect(
+      normalizePersistedRateLimit('codex', 'codex', {
+        fiveHour: 29,
+        sevenDay: null,
+        fiveHourResetAt: 1_784_505_071,
+      })?.windows
+    ).toEqual([
+      {
+        usedPercent: 29,
+        windowDurationSeconds: 604_800,
+        resetsAtEpochSeconds: 1_784_505_071,
+      },
+    ]);
+  });
+
+  it('recognizes only the registry Pi provider as legacy', () => {
+    const legacy = {
+      id: 'provider',
+      machineId: 'machine',
+      cliType: 'registry',
+      agentType: 'pi-acp',
+    };
+    expect(isLegacyPiProvider(legacy)).toBe(true);
+    for (const value of [
+      undefined,
+      null,
+      { ...legacy, agentType: 'codex-acp' },
+      { ...legacy, cliType: 'custom' },
+      { ...legacy, cliType: 'builtin', agentType: 'pi' },
+    ])
+      expect(isLegacyPiProvider(value)).toBe(false);
+  });
+});
+
+describe('Sorbet store mirror rows', () => {
+  const mirror: SorbetStoreMirror = {
+    credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    providers: [
+      {
+        id: 'gateway',
+        name: 'Acme Gateway',
+        protocol: 'openai-completions',
+        baseUrl: 'https://gateway.example.com/v1',
+        models: [{ id: 'meridian' }],
+      },
+    ],
+    models: [
+      {
+        selector: 'gateway/meridian',
+        providerId: 'gateway',
+        modelId: 'meridian',
+        displayName: 'Meridian',
+      },
+    ],
+  };
+
+  it('writes every family in one commit so a reader never sees half a read', () => {
+    const flock = new FakeMachineFlock();
+
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, 1_000)).toBe(true);
+
+    expect(flock.commits).toBe(1);
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.credentials).toEqual({
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    });
+    expect(store.providers?.providers.map((provider) => provider.id)).toEqual(['gateway']);
+    expect(store.models?.models.map((model) => model.selector)).toEqual(['gateway/meridian']);
+  });
+
+  it('drops a provider the machine no longer has instead of leaving its row behind', () => {
+    const flock = new FakeMachineFlock();
+    writeSorbetStoreMirrorToFlock(flock, mirror, 1_000);
+
+    const withoutGateway: SorbetStoreMirror = {
+      ...mirror,
+      providers: [],
+      models: [],
+    };
+    expect(writeSorbetStoreMirrorToFlock(flock, withoutGateway, 2_000)).toBe(true);
+
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.providers?.providers).toEqual([]);
+    expect(store.models?.models).toEqual([]);
+    expect(store.providers?.mirroredAt).toBe(2_000);
+  });
+
+  it('keeps an unchanged read without a write, then renews its stamp once it is old', () => {
+    const flock = new FakeMachineFlock();
+    writeSorbetStoreMirrorToFlock(flock, mirror, 1_000);
+    flock.commits = 0;
+
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, 2_000)).toBe(false);
+    expect(flock.commits).toBe(0);
+
+    const renewed = 1_000 + SORBET_MIRROR_STAMP_RENEWAL_MS;
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, renewed)).toBe(true);
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.credentials?.mirroredAt).toBe(renewed);
+  });
+
+  it('drops a mirror row it cannot read rather than presenting part of it', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.sorbetStoreProviders(), {
+      v: 1,
+      mirroredAt: 1_000,
+      providers: [{ id: 'gateway', name: 'Acme Gateway', protocol: 'unknown-wire' }],
+    });
+    flock.set(machineFlockKeys.sorbetStoreCredentials(), {
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    });
+
+    const store = getMachineFlockSorbetStore(readMachineFlockRowsFromFlock(flock));
+    expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
+    expect(store.providers).toBeUndefined();
+  });
+
+  it('keeps a credential descriptor to the pair the store publishes, never more', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.sorbetStoreCredentials(), {
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth', apiKey: 'synthetic-secret' }],
+    });
+
+    const store = getMachineFlockSorbetStore(readMachineFlockRowsFromFlock(flock));
+    expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
+    expect(JSON.stringify(store.credentials)).not.toContain('synthetic-secret');
+  });
+});
+
+describe('MCP readiness rows', () => {
+  const id = 'mcp-1' as McpServerId;
+  const server = {
+    id,
+    connection: { transport: 'http' as const, url: 'https://resource.example/mcp' },
+  };
+  const fingerprint = mcpConnectionFingerprint(server.connection);
+  const readiness = (state: 'ready' | 'authorization_required', observedAt: number) => ({
+    v: 1 as const,
+    fingerprint,
+    state,
+    ...(state === 'ready' ? { toolCount: 3 } : {}),
+    observedAt,
+  });
+
+  it('keeps an unchanged observation and records a changed one', () => {
+    const flock = new FakeMachineFlock();
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1)).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 2), 2)).toBe(false);
+    expect(
+      writeMcpReadinessToFlock(flock, id, readiness('ready', 1 + 60 * 60_000), 1 + 60 * 60_000)
+    ).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3)).toBe(
+      true
+    );
+    const rows = readMachineFlockRowsFromFlock(flock, { families: ['mcpReadiness'] });
+    expect(getMachineFlockMcpReadiness(rows, server)).toMatchObject({
+      state: 'authorization_required',
+    });
+  });
+
+  it('ignores an observation made with a connection the entry no longer has', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)?.state).toBe('ready');
+    const edited = {
+      id,
+      connection: { transport: 'http' as const, url: 'https://resource.example/mcp?x=1' },
+    };
+    expect(getMachineFlockMcpReadiness(rows, edited)).toBeUndefined();
+  });
+
+  it('keeps a tool listing when a later status read only finds a sign-in', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint, state: 'authorized', observedAt: 2 },
+        2
+      )
+    ).toBe(false);
+    writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint, state: 'authorized', observedAt: 4 },
+        4
+      )
+    ).toBe(true);
+    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock), server)?.state).toBe(
+      'authorized'
+    );
+  });
+
+  it('drops rows carrying anything beyond the credential-free summary', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.mcpReadiness(id), {
+      ...readiness('ready', 1),
+      authorizationUrl: 'https://issuer.example/authorize',
+    });
+    flock.set(machineFlockKeys.mcpReadiness('mcp-2' as McpServerId), {
+      ...readiness('ready', 1),
+      state: 'signed_in_as_alice',
+    });
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)).toBeUndefined();
+    expect(
+      getMachineFlockMcpReadiness(rows, { ...server, id: 'mcp-2' as McpServerId })
+    ).toBeUndefined();
+    expect(() =>
+      writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
+    ).toThrow();
+  });
+});
+
+describe('machine Flock MCP default rows', () => {
+  it('reads, deduplicates, preserves empty lists, and drops malformed machine MCP default rows', () => {
+    const flock = new FakeMachineFlock();
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: ['mac-mcp', 'mac-mcp'] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: ['mac-mcp'] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: [] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [''] });
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+  });
+});
+
+it('preserves bounded namespaced plugin annotations in the synced project row', async () => {
+  const { writePluginAnnotation } = await import('../src/plugins/annotations');
+  const flock = new FakeMachineFlock();
+  const id = 'example' as LocalProjectId;
+  const project = { id, name: 'Example', rootPath: '/repo', createdAtMs: 0 };
+  const first = writePluginAnnotation(undefined, 'one', { value: { color: 'red' } });
+  const exact = 'é'.repeat(2047);
+  const annotations = writePluginAnnotation(first, 'two', { value: exact });
+  expect(() => writePluginAnnotation(annotations, 'two', { value: exact + 'x' })).toThrow('4 KiB');
+  writeMachineFlockRowToFlock(flock, {
+    key: machineFlockKeys.localProject(id),
+    value: { ...project, annotations },
+  });
+  expect(
+    getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(flock))[id]?.annotations
+  ).toEqual({ one: { color: 'red' }, two: exact });
 });

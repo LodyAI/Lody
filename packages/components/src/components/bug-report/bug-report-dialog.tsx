@@ -10,6 +10,7 @@ import { Dialog } from '@/ui/dialog';
 import { Button } from '@lody/ui/button';
 import { Field as UiField } from '@lody/ui/field';
 import { Textarea } from '@lody/ui/textarea';
+import { Checkbox } from '@lody/ui/checkbox';
 import { CopyButton } from '@/ui/copy-button';
 import { Select } from '@lody/ui/select';
 
@@ -25,7 +26,9 @@ export type BugReportSubmitState =
       status: 'success';
       bugReportId: string;
       withLogs: boolean;
-      clientDiagnostics: 'uploading' | 'uploaded' | 'failed';
+      clientDiagnostics: 'uploading' | 'uploaded' | 'failed' | 'omitted';
+      /** Which attachment `clientDiagnostics` reports on; client diagnostics by default. */
+      attachment?: 'client' | 'native';
     }
   | { status: 'error'; message: string };
 
@@ -35,11 +38,21 @@ export type BugReportDialogProps = {
   machines: BugReportMachineOption[];
   /** Machine preselected when the dialog opens (e.g. the user's most recently used online machine). */
   initialMachineId?: MachineId | null;
+  descriptionOnly?: 'encrypted' | 'pending';
   state: BugReportSubmitState;
   /** `machineId: null` files a report with client diagnostics and no machine logs. */
   onSubmit: (args: { machineId: MachineId | null; description: string }) => void;
   onClose: () => void;
   onRetryClientDiagnostics?: () => void;
+  /**
+   * Encrypted workspaces on the desktop: the native engine diagnostics to attach.
+   * `preview` is exactly the text that is sent.
+   */
+  nativeDiagnostics?: {
+    preview: string;
+    included: boolean;
+    onIncludedChange: (included: boolean) => void;
+  };
 };
 
 const NO_MACHINE_VALUE = '__no_machine__';
@@ -86,6 +99,19 @@ const styles = stylex.create({
     color: colors.label,
   },
   body: { display: 'grid', gap: space[4] },
+  include: { display: 'flex', alignItems: 'center', gap: space[2] },
+  preview: {
+    margin: 0,
+    maxHeight: '200px',
+    overflow: 'auto',
+    padding: space[2],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    whiteSpace: 'pre',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+  },
   field: { display: 'grid', gap: space[1.5] },
   hint: {
     margin: 0,
@@ -105,10 +131,12 @@ export function BugReportDialog({
   open,
   machines,
   initialMachineId,
+  descriptionOnly,
   state,
   onSubmit,
   onClose,
   onRetryClientDiagnostics,
+  nativeDiagnostics,
 }: BugReportDialogProps) {
   const { t } = useTranslation();
   const [description, setDescription] = useState('');
@@ -125,7 +153,9 @@ export function BugReportDialog({
   }, [open]);
 
   const machineId =
-    selectedMachineId != null && machines.some((machine) => machine.id === selectedMachineId)
+    descriptionOnly === undefined &&
+    selectedMachineId != null &&
+    machines.some((machine) => machine.id === selectedMachineId)
       ? selectedMachineId
       : null;
   // `Select.Value` reads the label of the current value from `items` rather than
@@ -196,22 +226,42 @@ export function BugReportDialog({
               <code {...stylex.props(styles.reportIdText)}>{state.bugReportId}</code>
               <CopyButton value={state.bugReportId} />
             </div>
-            <p
-              role="status"
-              {...stylex.props(state.clientDiagnostics === 'failed' ? styles.error : styles.hint)}
-            >
-              {state.clientDiagnostics === 'uploading'
-                ? t(
-                    'bugReport.clientDiagnosticsUploading',
-                    'Client diagnostics are uploading. You can close this window.'
-                  )
-                : state.clientDiagnostics === 'failed'
-                  ? t(
-                      'bugReport.clientDiagnosticsFailed',
-                      'Your report is saved, but client diagnostics could not be attached. Retry to upload them.'
-                    )
-                  : t('bugReport.clientDiagnosticsUploaded', 'Client diagnostics were uploaded.')}
-            </p>
+            {state.clientDiagnostics === 'omitted' ? null : (
+              <p
+                role="status"
+                {...stylex.props(state.clientDiagnostics === 'failed' ? styles.error : styles.hint)}
+              >
+                {state.attachment === 'native'
+                  ? state.clientDiagnostics === 'uploading'
+                    ? t(
+                        'bugReport.nativeDiagnosticsUploading',
+                        'Native engine diagnostics are uploading. You can close this window.'
+                      )
+                    : state.clientDiagnostics === 'failed'
+                      ? t(
+                          'bugReport.nativeDiagnosticsFailed',
+                          'Your report is saved, but native engine diagnostics could not be attached. Retry to upload them.'
+                        )
+                      : t(
+                          'bugReport.nativeDiagnosticsUploaded',
+                          'Native engine diagnostics were uploaded.'
+                        )
+                  : state.clientDiagnostics === 'uploading'
+                    ? t(
+                        'bugReport.clientDiagnosticsUploading',
+                        'Client diagnostics are uploading. You can close this window.'
+                      )
+                    : state.clientDiagnostics === 'failed'
+                      ? t(
+                          'bugReport.clientDiagnosticsFailed',
+                          'Your report is saved, but client diagnostics could not be attached. Retry to upload them.'
+                        )
+                      : t(
+                          'bugReport.clientDiagnosticsUploaded',
+                          'Client diagnostics were uploaded.'
+                        )}
+              </p>
+            )}
             <Dialog.Footer>
               {state.clientDiagnostics === 'failed' && onRetryClientDiagnostics ? (
                 <Button variant="secondary" onClick={onRetryClientDiagnostics}>
@@ -226,10 +276,20 @@ export function BugReportDialog({
             <Dialog.Header>
               <Dialog.Title>{t('bugReport.title', 'Report a bug')}</Dialog.Title>
               <Dialog.Description>
-                {t(
-                  'bugReport.dialogDescription',
-                  "Your report includes this client's version, system, device/browser information and recent errors. Select a machine to also include its recent CLI logs."
-                )}
+                {descriptionOnly === 'encrypted'
+                  ? t(
+                      'bugReport.dialogDescriptionEncrypted',
+                      'This workspace is end-to-end encrypted, so your report includes only your description and the app build. No client diagnostics or machine logs are attached.'
+                    )
+                  : descriptionOnly === 'pending'
+                    ? t(
+                        'bugReport.dialogDescriptionPending',
+                        "This workspace's encryption mode is not confirmed yet, so your report includes only your description and the app build. No client diagnostics or machine logs are attached."
+                      )
+                    : t(
+                        'bugReport.dialogDescription',
+                        "Your report includes this client's version, system, device/browser information and recent errors. Select a machine to also include its recent CLI logs."
+                      )}
               </Dialog.Description>
               <p {...stylex.props(styles.hint)}>
                 {t(
@@ -255,53 +315,83 @@ export function BugReportDialog({
                   onChange={(event) => setDescription(event.target.value)}
                 />
               </div>
-              <div {...stylex.props(styles.field)}>
-                <UiField.Label htmlFor="bug-report-machine">
-                  {t('bugReport.machineLabel', 'Machine')}
-                </UiField.Label>
-                {machines.length === 0 ? (
+              {nativeDiagnostics ? (
+                <div {...stylex.props(styles.field)}>
+                  <label {...stylex.props(styles.include)}>
+                    <Checkbox
+                      checked={nativeDiagnostics.included}
+                      disabled={submitting}
+                      onCheckedChange={(checked) =>
+                        nativeDiagnostics.onIncludedChange(checked === true)
+                      }
+                    />
+                    {t('bugReport.nativeDiagnosticsInclude', 'Include native engine diagnostics')}
+                  </label>
                   <p {...stylex.props(styles.hint)}>
                     {t(
-                      'bugReport.noMachines',
-                      'No machines are online. Client diagnostics will still be uploaded.'
+                      'bugReport.nativeDiagnosticsHint',
+                      'Counts, minutes since events and states only: no content, keys, tokens or IDs. This is exactly what is sent.'
                     )}
                   </p>
-                ) : (
-                  <>
-                    <Select.Root
-                      items={machineOptions}
-                      value={machineId ?? NO_MACHINE_VALUE}
-                      disabled={submitting}
-                      onValueChange={(value) =>
-                        setSelectedMachineId(
-                          value === NO_MACHINE_VALUE ? null : (value as MachineId)
-                        )
-                      }
-                    >
-                      <Select.Trigger id="bug-report-machine">
-                        <Select.Value
-                          placeholder={t('bugReport.machinePlaceholder', 'Select a machine')}
-                        />
-                      </Select.Trigger>
-                      <Select.Content>
-                        {machineOptions.map((option) => (
-                          <Select.Item key={option.value} value={option.value}>
-                            {option.label}
-                          </Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select.Root>
-                    {machineId == null ? (
-                      <p {...stylex.props(styles.hint)}>
-                        {t(
-                          'bugReport.noMachineHint',
-                          'Client diagnostics will be uploaded without machine logs.'
-                        )}
-                      </p>
-                    ) : null}
-                  </>
-                )}
-              </div>
+                  <details>
+                    <summary {...stylex.props(styles.hint)}>
+                      {t('bugReport.nativeDiagnosticsPreview', 'Show what will be sent')}
+                    </summary>
+                    <pre data-native-diagnostics-preview="" {...stylex.props(styles.preview)}>
+                      {nativeDiagnostics.preview}
+                    </pre>
+                  </details>
+                </div>
+              ) : null}
+              {descriptionOnly ? null : (
+                <div {...stylex.props(styles.field)}>
+                  <UiField.Label htmlFor="bug-report-machine">
+                    {t('bugReport.machineLabel', 'Machine')}
+                  </UiField.Label>
+                  {machines.length === 0 ? (
+                    <p {...stylex.props(styles.hint)}>
+                      {t(
+                        'bugReport.noMachines',
+                        'No machines are online. Client diagnostics will still be uploaded.'
+                      )}
+                    </p>
+                  ) : (
+                    <>
+                      <Select.Root
+                        items={machineOptions}
+                        value={machineId ?? NO_MACHINE_VALUE}
+                        disabled={submitting}
+                        onValueChange={(value) =>
+                          setSelectedMachineId(
+                            value === NO_MACHINE_VALUE ? null : (value as MachineId)
+                          )
+                        }
+                      >
+                        <Select.Trigger id="bug-report-machine">
+                          <Select.Value
+                            placeholder={t('bugReport.machinePlaceholder', 'Select a machine')}
+                          />
+                        </Select.Trigger>
+                        <Select.Content>
+                          {machineOptions.map((option) => (
+                            <Select.Item key={option.value} value={option.value}>
+                              {option.label}
+                            </Select.Item>
+                          ))}
+                        </Select.Content>
+                      </Select.Root>
+                      {machineId == null ? (
+                        <p {...stylex.props(styles.hint)}>
+                          {t(
+                            'bugReport.noMachineHint',
+                            'Client diagnostics will be uploaded without machine logs.'
+                          )}
+                        </p>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              )}
               {state.status === 'error' ? (
                 <p {...stylex.props(styles.error)}>{state.message}</p>
               ) : null}

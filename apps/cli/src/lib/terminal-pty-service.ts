@@ -1,5 +1,8 @@
+import { observeManagedProcessTree } from './managed-process-observation';
+import { nodeProcessLive } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { IPty } from '@lydell/node-pty';
@@ -19,6 +22,7 @@ import { getCachedLoginShellEnvSyncLegacy } from '@/agent/login-shell-env';
 import { mergeLoginShellEnv, withDefaultAcpPathEntries } from '@/agent/setting';
 import { LODY_GIT_CRED_CONTEXT_TOKEN_ENV } from '@/lib/git-credential-broker';
 import { clearManagedGhTokenEnv, LODY_MANAGED_GH_TOKEN_SHA256_ENV } from '@/lib/gh-token-env';
+import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { makeProcessRunnerLegacy } from '@lody/shared/node/process';
@@ -35,6 +39,8 @@ const OSC_TITLE_REGEX = new RegExp(`${ESC}\\](?:0|2);([^${BEL}${ESC}]*)(?:${BEL}
 const TERMINAL_ENV_BLOCKLIST = new Set([
   'ELECTRON_RUN_AS_NODE',
   'LODY_CLI_TOKEN',
+  // Human terminals must not inherit the daemon's Agent-only command restriction.
+  'LODY_AGENT_SESSION_ID',
   'LODY_ELECTRON_BOOTSTRAP',
   'LODY_ELECTRON_SESSION_TOKEN',
   'LODY_GIT_CRED_BROKER_STATE_FILE',
@@ -71,6 +77,7 @@ export type TerminalReplay = {
 
 export interface TerminalPtyServiceApi {
   list(sessionId: string): TerminalSnapshot[];
+  hasActiveTerminalForWorkdir(workdir: string, sessionId?: string): boolean;
   open(params: TerminalOpenParams): Promise<TerminalOpenResult>;
   attach(terminalId: string, cols: number, rows: number): TerminalReplay;
   input(terminalId: string, data: string): void;
@@ -131,6 +138,7 @@ function buildTerminalEnv(sessionId: string): NodeJS.ProcessEnv {
   for (const key of TERMINAL_ENV_BLOCKLIST) {
     delete merged[key];
   }
+  applyRyugiHostsConfigEnv(merged);
   return merged;
 }
 
@@ -204,6 +212,27 @@ class TerminalPtyServiceImpl implements TerminalPtyServiceApi {
     });
   }
 
+  hasActiveTerminalForWorkdir(workdir: string, sessionId?: string): boolean {
+    if (this.pendingSessionOpens.size > 0) {
+      return true;
+    }
+    const targetDir = canonicalPathOrResolve(workdir);
+    for (const record of this.records.values()) {
+      if (sessionId && record.sessionId === sessionId) {
+        return true;
+      }
+      const recordDir = canonicalPathOrResolve(record.cwd);
+      const rel = path.relative(targetDir, recordDir);
+      if (
+        rel === '' ||
+        (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async open(params: TerminalOpenParams): Promise<TerminalOpenResult> {
     const sessionId = params.sessionId as SessionId;
     this.reserveSessionOpen(params.sessionId);
@@ -219,6 +248,8 @@ class TerminalPtyServiceImpl implements TerminalPtyServiceApi {
         env: buildTerminalEnv(params.sessionId),
       });
 
+      if (process.platform !== 'win32')
+        observeManagedProcessTree(posixGroupTree(nodeProcessLive, terminal.pid));
       const record: TerminalRecord = {
         sessionId: params.sessionId,
         terminalId,
@@ -395,6 +426,15 @@ class TerminalPtyServiceImpl implements TerminalPtyServiceApi {
     for (const handler of this.handlers) {
       handler(event);
     }
+  }
+}
+
+function canonicalPathOrResolve(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
   }
 }
 

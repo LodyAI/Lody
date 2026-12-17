@@ -1,28 +1,40 @@
+import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { ScheduleMentionForm } from './schedule-mention-form';
+import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
+import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
+import { ScheduledMessageEditor } from './scheduled-message-editor';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
+import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
+import { markMobileBackNavigation } from '@/lib/mobile-back-navigation';
 import { useCommand } from '@/lib/commands';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { toast } from '@/lib/toast';
 import { useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
-import { AlertTriangle } from 'lucide-react';
-import { useCloudQuery } from '@lody/platform/react';
+import { AlertTriangle, MessageSquare, Play, Square, Trash2 } from 'lucide-react';
 import {
   DEFAULT_SCHEDULE_DESTINATION,
   getDeviceTimeZone,
+  getEffectiveDefaultMcpIds,
+  getProjectMcpKey,
   getServerNow,
   machineSupportsSchedulesProtocol,
   scheduleOwnSessionId,
-  ScheduleRepository,
+  type ScheduleRepository,
   type SessionId,
   type SessionMeta,
   type AgentConfigId,
   type MachineId,
   type MachineViewMeta,
+  type McpServerId,
   type AgentConfigMeta,
   type ProjectRef,
   type ScheduleDestination,
@@ -37,7 +49,6 @@ import {
   userAtom,
 } from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
-import { scheduleListColumnWidthsAtom, scheduleSplitListWidthAtom } from '@/atoms/schedules';
 import { mobileHomeReturnTabAtom } from '@/atoms/mobile-home-state';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
@@ -46,42 +57,70 @@ import {
   sessionLiveStatusAtomFamily,
 } from '@/atoms/presence';
 import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
+import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
+import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
+import {
+  buildCloudMachineDisplayInfo,
+  canMachineRunScheduledMessages,
+  canMachineRunSchedules,
+  canUserRunScheduleOnMachine,
+  isHostedCloudMachineTarget,
+} from '@/lib/cloud-machines';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { DesktopMachineMenu } from '@/components/sessions/desktop-run-config-menu';
 import { ProjectRefSelector } from '@/components/shared/project-ref-selector';
 import { WorktreeCheckboxPill } from '@/components/shared/workdir-mode-selector';
 import {
-  ScheduleForm,
   ScheduleListView,
   matchingScheduleRuntime,
   newScheduleFormValue,
   type ScheduleFormValue,
+  type ScheduleRowContext,
 } from './schedule-view';
-import { scheduleCardProps } from './schedule-property-row';
-import { ScheduleDetailToolbar, ScheduleSplitView } from './schedule-split-view';
+import {
+  describeScheduleState,
+  formatUpcoming,
+  scheduleRowTimeZone,
+  triggerTimeZone,
+} from './schedule-format';
+import {
+  ScheduleDetailFrame,
+  ScheduleDetailHeader,
+  ScheduleDetailModal,
+  ScheduleDetailPage,
+  ScheduleRunList,
+  type ScheduleRunEntry,
+} from './schedule-detail';
+import { useScheduleChatRuns } from './use-schedule-chat-runs';
+import type { ScheduleAction } from './schedule-list';
 import { collectScheduleSaveIssues, type ScheduleIssueField } from './schedule-save-blockers';
 import { ScheduleDestinationRows, type PickableSession } from './schedule-destination-rows';
+import { buildScheduleMcpMenu, getMissingScheduleMcpIds } from './schedule-mcp-menu';
+import { AttachmentAddMenu } from '@/components/chat/attachment-add-menu';
 import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
-import { pickScheduleAgent, seedScheduleAgentRunRef } from './schedule-agent-defaults';
+import {
+  pickScheduleAgent,
+  reconcileScheduleAgentRunRef,
+  seedScheduleAgentRunRef,
+} from './schedule-agent-defaults';
+import {
+  inspectBoundSessionBeforeRun,
+  resolveScheduleBoundSessionTarget,
+  type BoundSessionLocalSnapshot,
+  type BoundSessionRunCheckResult,
+} from './schedule-run-check';
 import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 
-const DARK =
-  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
-
 const styles = stylex.create({
-  mobileDetail: {
-    display: 'flex',
-    flexDirection: 'column',
-    boxSizing: 'border-box',
-    height: '100%',
-    minHeight: 0,
-    // Mobile detail owns its top edge; desktop insets belong to the workspace shell.
-    paddingTop: 'var(--safe-area-top, 0px)',
-  },
   loadingMessage: { padding: '20px' },
   readOnlyMessage: {
     width: '100%',
@@ -131,7 +170,6 @@ const styles = stylex.create({
     flexShrink: 0,
     color: 'hsl(var(--status-warning))',
   },
-  detailContent: { minHeight: 0, flex: '1 1 0%', overflow: 'auto' },
   page: {
     display: 'flex',
     height: '100%',
@@ -148,69 +186,9 @@ const styles = stylex.create({
     color: 'hsl(var(--destructive))',
   },
   content: { minHeight: 0, flex: '1 1 0%' },
-  history: {
-    width: '100%',
-    maxWidth: '672px',
-    marginLeft: 'auto',
-    marginRight: 'auto',
-    paddingLeft: {
-      default: '16px',
-      '@media (min-width: 640px)': '24px',
-    },
-    paddingRight: {
-      default: '16px',
-      '@media (min-width: 640px)': '24px',
-    },
-    paddingBottom: '32px',
-  },
-  historyTitle: {
-    marginBottom: '6px',
-    paddingLeft: '12px',
-    paddingRight: '12px',
-    fontSize: '0.8em',
-    fontWeight: 400,
-    color: 'hsl(var(--muted-foreground))',
-  },
-  noRuns: { padding: '12px', fontSize: '0.9em', color: 'hsl(var(--muted-foreground))' },
-  historyRow: {
-    display: 'flex',
-    width: '100%',
-    alignItems: 'center',
-    columnGap: '12px',
-    paddingLeft: '12px',
-    paddingRight: '12px',
-    paddingTop: '8px',
-    paddingBottom: '8px',
-    textAlign: 'left',
-    fontSize: '0.9em',
-    transitionProperty: 'background-color',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': {
-        default: 'hsl(var(--foreground) / 0.03)',
-        [DARK]: 'hsl(0 0% 100% / 0.04)',
-      },
-    },
-  },
-  historyTitleText: {
-    minWidth: 0,
-    flex: '1 1 0%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  historyMeta: { flexShrink: 0, fontSize: '0.85em', color: 'hsl(var(--muted-foreground))' },
-  historyTime: {
-    flexShrink: 0,
-    fontSize: '0.85em',
-    fontVariantNumeric: 'tabular-nums',
-    color: 'hsl(var(--muted-foreground))',
-  },
 });
 
-export function SchedulesWorkspace({
+function SupportedSchedulesWorkspace({
   scheduleId,
   insetSafeArea = false,
   hideHeader = false,
@@ -230,17 +208,27 @@ export function SchedulesWorkspace({
   /** Home header plus button calls this. Assigned while this list is mounted. */
   createScheduleRef?: { current: (() => void) | null };
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const activeRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope();
   const runtime =
     scope.enabled && scope.workspaceId === activeRuntime?.workspaceId ? activeRuntime : null;
   const user = useAtomValue(userAtom);
+  const { members } = useWorkspaceMembers();
   const slug = useAtomValue(currentWorkspaceSlugAtom);
   const navigate = useNavigate();
   const setReturnTab = useSetAtom(mobileHomeReturnTabAtom);
   const registry = useSchedules();
+  const scheduledMessageRows = useMemo(
+    () => registry.rows.filter((row) => row.scheduledMessage),
+    [registry.rows]
+  );
+  const scheduledMessageContents = useScheduledMessageContents(scheduledMessageRows);
+  const displayTitle = (item: ScheduleRegistryRow) =>
+    (item.scheduledMessage ? scheduledMessageContents.get(item.scheduleId)?.trim() : undefined) ||
+    item.title;
   const agents = useAtomValue(getAllAgentConfigAtom);
+  const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   const localProjects = useVisibleLocalProjects({ includeMachineFlock: true });
   const onlineMachines = useAtomValue(onlineMachineIdsAtom);
   const presenceSync = useAtomValue(lodyPresenceSyncStateAtom);
@@ -252,21 +240,57 @@ export function SchedulesWorkspace({
       });
   };
   const mobile = useIsMobile();
+  const { openSettings } = useOpenSettings();
+  const store = useStore();
   const detail = useScheduleDocument(scheduleId);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ message: string; machineId?: MachineId }>();
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
-    accept: () => Promise<void>;
+    accept: () => Promise<void | 'escalated'>;
     /** Red answer for an irreversible action. */
     destructive?: boolean;
     confirmLabel?: string;
   }>();
-  const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
-  const repository = useMemo(
-    () => (runtime ? new ScheduleRepository(runtime.repo, runtime.workspaceId) : null),
-    [runtime]
+  const [confirming, setConfirming] = useState(false);
+  const confirmingRef = useRef(false);
+  const inFlightRunsRef = useRef(new Set<string>());
+  const [inFlightRunIds, setInFlightRunIds] = useState<ReadonlySet<string>>(() => new Set());
+  const runGenerationRef = useRef(0);
+  useEffect(() => {
+    runGenerationRef.current += 1;
+    setConfirmation(undefined);
+  }, [runtime?.workspaceId]);
+  useEffect(
+    () => () => {
+      runGenerationRef.current += 1;
+    },
+    []
   );
+  // ScheduleRepository builds a Mirror over the schedule doc, so the class is
+  // lazy-loaded: a static import would keep `loro-crdt` (WASM) in the boot
+  // chunk. The repository is null until the module resolves; every consumer
+  // already guards on it.
+  const [repository, setRepository] = useState<ScheduleRepository | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (!runtime) {
+      setRepository(null);
+      return;
+    }
+    void import('@lody/shared/schedule-repository').then(({ ScheduleRepository }) => {
+      if (cancelled) return;
+      setRepository(
+        new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+          protectedContent: runtime.contentMode === 'e2ee',
+          signDeclaration: runtime.signScheduleDeclaration,
+        })
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtime]);
   // Phone list lives on the home schedules tab (workspace switch, search,
   // settings, bottom bar). Closing or saving replaces this page with that
   // tab. Desktop still returns to the schedules route.
@@ -290,6 +314,13 @@ export function SchedulesWorkspace({
         : { to: '/$workspaceName/schedules', params: { workspaceName: slug } }
     );
   };
+  useMobileBackHandler(
+    () => {
+      markMobileBackNavigation();
+      open();
+    },
+    { enabled: Boolean(mobile && scheduleId), layer: 'page' }
+  );
   if (createScheduleRef) createScheduleRef.current = () => open('new');
   useEffect(() => {
     if (!createScheduleRef) return undefined;
@@ -297,99 +328,649 @@ export function SchedulesWorkspace({
       createScheduleRef.current = null;
     };
   }, [createScheduleRef]);
-  const mutate = async (action: () => Promise<void>) => {
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
+  const mutate = async <T,>(action: () => Promise<T>): Promise<T | undefined> => {
     try {
       setError(undefined);
-      await action();
+      return await action();
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : t('schedules.saveError', 'The schedule could not be saved.')
-      );
+      setError({
+        message:
+          e instanceof Error
+            ? e.message
+            : t('schedules.saveError', 'The schedule could not be saved.'),
+        machineId:
+          e instanceof Error && 'machineId' in e && typeof e.machineId === 'string'
+            ? (e.machineId as MachineId)
+            : undefined,
+      });
+      return undefined;
     }
   };
   const toggle = (row: ScheduleRegistryRow) => {
     const apply = async () => {
-      if (!repository || !user) return;
-      if (!row.enabled && !machineSupportsSchedulesProtocol(machines.get(row.machineId as never)))
-        throw new Error(
-          t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
-        );
-      await runtime!.withScheduleStore(row.scheduleId, () =>
-        repository.setEnabled({
-          scheduleId: row.scheduleId,
-          enabled: !row.enabled,
-          actorId: user.id,
-          now: getServerNow(),
-          activationId: uuid(),
-          requestId: uuid(),
+      if (!repository || !user || !runtime) return;
+      const savedWorkspaceId = runtime.workspaceId;
+      const isEncrypted = runtime.contentMode === 'e2ee';
+      const targetMachine = machines.get(row.machineId as never);
+      if (
+        !row.enabled &&
+        !canMachineRunSchedules({
+          machine: targetMachine,
+          workspaceId: savedWorkspaceId,
+          cloudMachinesById,
         })
-      );
+      ) {
+        const cloudUpgrade =
+          targetMachine &&
+          isHostedCloudMachineTarget({
+            machine: targetMachine,
+            workspaceId: savedWorkspaceId,
+            cloudMachinesById,
+          }) &&
+          machineSupportsSchedulesProtocol(targetMachine);
+        const failure = new Error(
+          cloudUpgrade
+            ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
+            : t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+        );
+        if (!cloudUpgrade) (failure as Error & { machineId?: string }).machineId = row.machineId;
+        throw failure;
+      }
+      const nextEnabled = !row.enabled;
+      const now = getServerNow();
+      const nextActiveFrom = nextEnabled
+        ? now
+        : row.trigger.kind === 'once'
+          ? Date.parse(row.trigger.at) || now
+          : (row.activeFrom ?? now);
+      const didSyncAlarm = !isEncrypted
+        ? await syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: row.machineId,
+            machineOwnerUserId: targetMachine?.ownerUserId,
+            scheduleId: row.scheduleId,
+            enabled: nextEnabled,
+            trigger: row.trigger,
+            activeFrom: nextActiveFrom,
+          })
+        : false;
+      try {
+        await runtime.withScheduleStore(row.scheduleId, () =>
+          repository.setEnabled({
+            scheduleId: row.scheduleId,
+            enabled: nextEnabled,
+            actorId: user.id,
+            now,
+            activationId: uuid(),
+            requestId: uuid(),
+          })
+        );
+      } catch (err) {
+        if (didSyncAlarm) {
+          void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: row.machineId,
+            machineOwnerUserId: targetMachine?.ownerUserId,
+            scheduleId: row.scheduleId,
+            enabled: row.enabled,
+            trigger: row.trigger,
+            activeFrom: row.activeFrom ?? now,
+          }).catch(() => {});
+        }
+        throw err;
+      }
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
     // shown in the editor; a second dialog here only trained people to confirm
     // without reading. Ownership and machine capability are still enforced above.
     void mutate(apply);
   };
+  const latestRunContextRef = useRef({
+    rows: registry.rows,
+    machines,
+    user,
+    runtime,
+    repository,
+    scheduledMessageContents,
+  });
+  latestRunContextRef.current = {
+    rows: registry.rows,
+    machines,
+    user,
+    runtime,
+    repository,
+    scheduledMessageContents,
+  };
+  const beginRunAttempt = (id: string): boolean => {
+    if (inFlightRunsRef.current.has(id)) return false;
+    inFlightRunsRef.current.add(id);
+    setInFlightRunIds(new Set(inFlightRunsRef.current));
+    return true;
+  };
+  const endRunAttempt = (id: string) => {
+    if (!inFlightRunsRef.current.delete(id)) return;
+    setInFlightRunIds(new Set(inFlightRunsRef.current));
+  };
+  const currentRunnableRow = (expected: ScheduleRegistryRow): ScheduleRegistryRow | null => {
+    const latest = latestRunContextRef.current;
+    if (!latest.user || !latest.repository || !latest.runtime) return null;
+    const liveRow = latest.rows.find((entry) => entry.scheduleId === expected.scheduleId);
+    if (!liveRow) return null;
+    if (
+      liveRow.ownerId !== latest.user.id ||
+      liveRow.activationId !== expected.activationId ||
+      liveRow.machineId !== expected.machineId ||
+      JSON.stringify(liveRow.destination) !== JSON.stringify(expected.destination)
+    ) {
+      return null;
+    }
+    if (
+      !canMachineRunSchedules({
+        machine: latest.machines.get(liveRow.machineId as never),
+        workspaceId: latest.runtime.workspaceId,
+        cloudMachinesById,
+      })
+    ) {
+      return null;
+    }
+    return liveRow;
+  };
+  const readBoundSessionSnapshot = (
+    machineId: MachineId,
+    sessionId: SessionId
+  ): BoundSessionLocalSnapshot => {
+    const allSessions = [...store.get(sessionListAtom), ...store.get(archivedSessionListAtom)];
+    return {
+      liveStatus: store.get(sessionLiveStatusAtomFamily(sessionId)),
+      presenceSyncState: store.get(lodyPresenceSyncStateAtom),
+      machineOnline: store.get(onlineMachineIdsAtom).has(machineId),
+      sessionMeta: allSessions.find((meta) => meta.id === sessionId),
+      nowMs: getServerNow(),
+    };
+  };
+  const boundChatTitle = (item: ScheduleRegistryRow, sessionId: SessionId): string => {
+    const meta = [...store.get(sessionListAtom), ...store.get(archivedSessionListAtom)].find(
+      (entry) => entry.id === sessionId
+    );
+    return (
+      meta?.title ||
+      (item.destination.kind === 'own_session'
+        ? t('schedules.destination.ownSession', 'One chat for this task')
+        : t('schedules.destination.untitledChat', 'Untitled chat'))
+    );
+  };
   const requestRun = (id: string) => async () => {
-    if (!repository || !user) return;
-    await runtime!.withScheduleStore(id, () =>
-      repository.requestRun({
+    const {
+      repository: currentRepository,
+      user: currentUser,
+      runtime: currentRuntime,
+    } = latestRunContextRef.current;
+    if (!currentRepository || !currentUser || !currentRuntime) return;
+    await currentRuntime.withScheduleStore(id, () =>
+      currentRepository.requestRun({
         scheduleId: id,
-        actorId: user.id,
+        actorId: currentUser.id,
         manualRunId: uuid(),
         now: getServerNow(),
       })
     );
   };
+  const dispatchManualRun = async (
+    item: ScheduleRegistryRow,
+    options: { notify: boolean }
+  ): Promise<void> => {
+    const liveRow = currentRunnableRow(item);
+    if (!liveRow) return;
+    void ensureCloudMachineAwake(liveRow.machineId, { reason: 'send' });
+    await requestRun(liveRow.scheduleId)();
+    if (options.notify) {
+      toast.success(
+        t('schedules.runStarted', 'Run requested for “{{title}}”.', {
+          title:
+            (liveRow.scheduledMessage
+              ? latestRunContextRef.current.scheduledMessageContents.get(liveRow.scheduleId)?.trim()
+              : undefined) || liveRow.title,
+        })
+      );
+    }
+  };
+  const checkBoundSession = async (
+    item: ScheduleRegistryRow
+  ): Promise<
+    { kind: 'none' } | { kind: 'checked'; sessionId: SessionId; result: BoundSessionRunCheckResult }
+  > => {
+    const allSessions = [...store.get(sessionListAtom), ...store.get(archivedSessionListAtom)];
+    const sessionIds = new Set(allSessions.map((entry) => entry.id));
+    const target = resolveScheduleBoundSessionTarget(item, {
+      hasSession: (id) => sessionIds.has(id),
+      hasLiveStatus: (id) => store.get(sessionLiveStatusAtomFamily(id)) != null,
+    });
+    if (!target) return { kind: 'none' };
+    const result = await inspectBoundSessionBeforeRun({
+      machineId: item.machineId as MachineId,
+      sessionId: target.sessionId,
+      getSnapshot: () => readBoundSessionSnapshot(item.machineId as MachineId, target.sessionId),
+      requestLiveStatus: latestRunContextRef.current.runtime?.requestSessionLiveStatus,
+    });
+    return { kind: 'checked', sessionId: target.sessionId, result };
+  };
+  const buildBoundSessionRunConfirmation = (
+    item: ScheduleRegistryRow,
+    sessionId: SessionId,
+    check: Exclude<BoundSessionRunCheckResult, { state: 'idle' }>,
+    source: 'list' | 'detail'
+  ) => {
+    const chatTitle = boundChatTitle(item, sessionId);
+    const title = displayTitle(item);
+    if (check.state === 'busy') {
+      return {
+        title: t('schedules.runNowBusyTitle', '“{{chat}}” is currently running', {
+          chat: chatTitle,
+        }),
+        description:
+          source === 'detail'
+            ? t(
+                'schedules.runNowBusyDetailHelp',
+                'Running “{{title}}” now uses the last saved schedule (unsaved edits are excluded) and will send a new turn to this chat using its current queue or steer behavior. Run anyway?',
+                { title }
+              )
+            : t(
+                'schedules.runNowBusyHelp',
+                'Running “{{title}}” now will send a new turn to this chat using its current queue or steer behavior. Run anyway?',
+                { title }
+              ),
+        confirmLabel: t('schedules.runNowConfirm', 'Run anyway'),
+        accept: async () => {
+          await dispatchManualRun(item, { notify: source === 'list' });
+        },
+      };
+    }
+    return {
+      title: t(
+        'schedules.runNowStatusUnknownTitle',
+        'Couldn’t confirm whether “{{chat}}” is running',
+        { chat: chatTitle }
+      ),
+      description:
+        source === 'detail'
+          ? t(
+              'schedules.runNowStatusUnknownDetailHelp',
+              'Live status for this chat is unavailable right now. Running “{{title}}” uses the last saved schedule (unsaved edits are excluded) and may queue or run alongside active work in this chat. Run anyway?',
+              { title }
+            )
+          : t(
+              'schedules.runNowStatusUnknownHelp',
+              'Live status for this chat is unavailable right now. Running “{{title}}” now may queue or run alongside active work in this chat. Run anyway?',
+              { title }
+            ),
+      confirmLabel: t('schedules.runNowConfirm', 'Run anyway'),
+      accept: async () => {
+        await dispatchManualRun(item, { notify: source === 'list' });
+      },
+    };
+  };
+  const startManualRun = (item: ScheduleRegistryRow, source: 'list' | 'detail') => {
+    if (!currentRunnableRow(item)) return;
+    if (!beginRunAttempt(item.scheduleId)) return;
+    const generation = runGenerationRef.current;
+    void (async () => {
+      try {
+        const checked = await checkBoundSession(item);
+        if (runGenerationRef.current !== generation) return;
+        const liveRow = currentRunnableRow(item);
+        if (!liveRow) return;
+        if (checked.kind === 'checked' && checked.result.state !== 'idle') {
+          setConfirmation(
+            buildBoundSessionRunConfirmation(liveRow, checked.sessionId, checked.result, source)
+          );
+          return;
+        }
+        if (source === 'detail') {
+          setConfirmation({
+            title: t('schedules.runNow', 'Run now'),
+            description: t(
+              'schedules.runNowHelp',
+              'Run with the last saved prompt, Agent, Project and permission mode. Unsaved edits are excluded. This may run alongside existing work.'
+            ),
+            accept: async () => {
+              if (runGenerationRef.current !== generation) return;
+              const latest = currentRunnableRow(liveRow);
+              if (!latest) return;
+              if (checked.kind === 'checked') {
+                const recheck = await checkBoundSession(latest);
+                if (runGenerationRef.current !== generation) return;
+                if (recheck.kind === 'checked' && recheck.result.state !== 'idle') {
+                  setConfirmation(
+                    buildBoundSessionRunConfirmation(
+                      latest,
+                      recheck.sessionId,
+                      recheck.result,
+                      'detail'
+                    )
+                  );
+                  return 'escalated';
+                }
+              }
+              await dispatchManualRun(latest, { notify: false });
+            },
+          });
+          return;
+        }
+        await mutate(() => dispatchManualRun(liveRow, { notify: true }));
+      } finally {
+        endRunAttempt(item.scheduleId);
+      }
+    })();
+  };
   const deleteSchedule = (id: string) => async () => {
-    if (!repository || !user) return;
-    await runtime!.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+    if (!repository || !user || !runtime) return;
+    const savedWorkspaceId = runtime.workspaceId;
+    const isEncrypted = runtime.contentMode === 'e2ee';
+    const targetRow = registry.rows.find((entry) => entry.scheduleId === id);
+    const fallbackDef =
+      detail.document?.definition.scheduleId === id ? detail.document.definition : undefined;
+    const rowMachineId = targetRow?.machineId ?? fallbackDef?.machineId;
+    const targetMachine = rowMachineId ? machines.get(rowMachineId as never) : undefined;
+    const didDeleteAlarm =
+      rowMachineId && !isEncrypted
+        ? await syncDeleteScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: rowMachineId,
+            machineOwnerUserId: targetMachine?.ownerUserId,
+            scheduleId: id,
+          })
+        : false;
+    try {
+      await runtime.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+    } catch (err) {
+      if (didDeleteAlarm && rowMachineId) {
+        const previous = targetRow ?? fallbackDef;
+        if (previous) {
+          void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: rowMachineId,
+            machineOwnerUserId: targetMachine?.ownerUserId,
+            scheduleId: id,
+            enabled: previous.enabled,
+            trigger: previous.trigger,
+            activeFrom: previous.activeFrom ?? getServerNow(),
+          }).catch(() => {});
+        }
+      }
+      throw err;
+    }
     if (scheduleId === id) open();
   };
-  // From the list there are no unsaved edits to warn about, so Run starts at
-  // once and says so; the detail dialog still confirms (its edits may be unsaved).
-  const runFromList = (item: ScheduleRegistryRow) =>
-    void mutate(async () => {
-      await requestRun(item.scheduleId)();
-      toast.success(
-        t('schedules.runStarted', 'Run requested for “{{title}}”.', { title: item.title })
+  const cancelMessage = (row: ScheduleRegistryRow) => async () => {
+    if (!repository || !user || !runtime) return;
+    const savedWorkspaceId = runtime.workspaceId;
+    const isEncrypted = runtime.contentMode === 'e2ee';
+    const targetMachine = machines.get(row.machineId as never);
+    const now = getServerNow();
+    const activeFrom =
+      row.trigger.kind === 'once' ? Date.parse(row.trigger.at) || now : (row.activeFrom ?? now);
+    const didSyncAlarm = !isEncrypted
+      ? await syncUpsertScheduleAlarm({
+          workspaceId: savedWorkspaceId,
+          isEncryptedWorkspace: false,
+          lodyMachineId: row.machineId,
+          machineOwnerUserId: targetMachine?.ownerUserId,
+          scheduleId: row.scheduleId,
+          enabled: false,
+          trigger: row.trigger,
+          activeFrom,
+        })
+      : false;
+    try {
+      await runtime.withScheduleStore(row.scheduleId, () =>
+        repository.setEnabled({
+          scheduleId: row.scheduleId,
+          actorId: user.id,
+          enabled: false,
+          now,
+          activationId: uuid(),
+          requestId: uuid(),
+        })
       );
-    });
+    } catch (err) {
+      if (didSyncAlarm) {
+        void syncUpsertScheduleAlarm({
+          workspaceId: savedWorkspaceId,
+          isEncryptedWorkspace: false,
+          lodyMachineId: row.machineId,
+          machineOwnerUserId: targetMachine?.ownerUserId,
+          scheduleId: row.scheduleId,
+          enabled: row.enabled,
+          trigger: row.trigger,
+          activeFrom,
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  };
+  // From the list, idle or new-chat schedules start at once with a toast;
+  // bound chats that are running (or whose live status is unknown) confirm first.
+  const runFromList = (item: ScheduleRegistryRow) => startManualRun(item, 'list');
   const confirmDelete = (item: ScheduleRegistryRow) =>
     setConfirmation({
-      title: t('schedules.deleteTitle', 'Delete “{{title}}”?', { title: item.title }),
-      description: t(
-        'schedules.deleteHelp',
-        'Future runs stop and the schedule is removed. Chats it already started are kept.'
-      ),
+      title: t('schedules.deleteTitle', 'Delete “{{title}}”?', { title: displayTitle(item) }),
+      description: item.scheduledMessage
+        ? t(
+            'schedules.deleteMessageHelp',
+            'The message is removed from this list. Anything already sent stays in the chat.'
+          )
+        : t(
+            'schedules.deleteHelp',
+            'Future runs stop and the schedule is removed. Chats it already started are kept.'
+          ),
       accept: deleteSchedule(item.scheduleId),
       destructive: true,
       confirmLabel: t('schedules.delete', 'Delete'),
     });
-  const [columnWidths, setColumnWidths] = useAtom(scheduleListColumnWidthsAtom);
-  const [splitListWidth, setSplitListWidth] = useAtom(scheduleSplitListWidthAtom);
+  const confirmClearEnded = (items: ScheduleRegistryRow[]) =>
+    setConfirmation({
+      title: t('schedules.clearEndedTitle', 'Clear {{count}} finished scheduled messages?', {
+        count: items.length,
+      }),
+      description: t(
+        'schedules.clearEndedHelp',
+        'They are removed from this list. Anything already sent stays in its chat.'
+      ),
+      // Each deletion stands alone: one failure keeps what was deleted and
+      // does not stop the rest. The first original error is reported.
+      accept: async () => {
+        const results = await Promise.allSettled(
+          items.map((item) => deleteSchedule(item.scheduleId)())
+        );
+        const failures = results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected'
+        );
+        if (failures.length)
+          throw new Error(
+            t('schedules.clearEndedFailed', '{{count}} could not be cleared: {{error}}', {
+              count: failures.length,
+              error:
+                failures[0]!.reason instanceof Error
+                  ? failures[0]!.reason.message
+                  : String(failures[0]!.reason),
+            })
+          );
+      },
+      destructive: true,
+      confirmLabel: t('schedules.clear', 'Clear'),
+    });
+  const sessions = useAtomValue(sessionListAtom);
+  const archivedSessions = useAtomValue(archivedSessionListAtom);
+  // Every row looks up its chat; index once rather than scanning per row.
+  const sessionsById = useMemo(
+    () => new Map([...sessions, ...archivedSessions].map((meta) => [meta.id as string, meta])),
+    [sessions, archivedSessions]
+  );
+  const chatFor = (item: ScheduleRegistryRow): ScheduleRowContext['chat'] => {
+    const id =
+      item.destination.kind === 'existing_session'
+        ? item.destination.sessionId
+        : item.destination.kind === 'own_session'
+          ? scheduleOwnSessionId(item.scheduleId, item.destination.epoch)
+          : undefined;
+    if (!id) return undefined;
+    const meta = sessionsById.get(id);
+    return {
+      title:
+        meta?.title ||
+        (item.destination.kind === 'own_session'
+          ? t('schedules.destination.ownSession', 'One chat for this task')
+          : t('schedules.destination.untitledChat', 'Untitled chat')),
+      // Its own chat exists once a first run created it.
+      sessionId: meta || item.destination.kind === 'existing_session' ? id : undefined,
+    };
+  };
+  const contextForRow = (item: ScheduleRegistryRow): ScheduleRowContext => ({
+    owner: members.find((member) => member.userId === item.ownerId)?.name ?? item.ownerId,
+    machine: machines.get(item.machineId as never)?.name ?? item.machineId,
+    timeZone: machines.get(item.machineId as never)?.timeZone,
+    agent: agents.find((a) => a.id === item.agentConfigId)?.name ?? item.agentConfigId,
+    project: !item.projectKey
+      ? null
+      : item.projectKind === 'local'
+        ? ([...localProjects.projects.values()].find(
+            (entry) => entry.machineId === item.machineId && entry.project.id === item.projectKey
+          )?.project.name ?? item.projectKey)
+        : item.projectKey,
+    presence: onlineMachines.has(item.machineId as never)
+      ? 'online'
+      : presenceSync === 'synced'
+        ? 'offline'
+        : 'unknown',
+    canRun:
+      item.ownerId === user?.id &&
+      canMachineRunSchedules({
+        machine: machines.get(item.machineId as never),
+        workspaceId: runtime?.workspaceId,
+        cloudMachinesById,
+      }),
+    canDelete: item.ownerId === user?.id,
+    canToggle:
+      item.ownerId === user?.id &&
+      (item.enabled ||
+        canMachineRunSchedules({
+          machine: machines.get(item.machineId as never),
+          workspaceId: runtime?.workspaceId,
+          cloudMachinesById,
+        })),
+    chat: chatFor(item),
+  });
   const row = registry.rows.find((r) => r.scheduleId === scheduleId);
   const isOwner = !!row && row.ownerId === user?.id;
+  const rowMachine = row ? machines.get(row.machineId as never) : undefined;
   const canManage =
-    isOwner && machineSupportsSchedulesProtocol(machines.get(row.machineId as never));
+    isOwner &&
+    canMachineRunSchedules({
+      machine: rowMachine,
+      workspaceId: runtime?.workspaceId,
+      cloudMachinesById,
+    });
+  const [tab, setTab] = useState<'settings' | 'history'>('settings');
+  useEffect(() => setTab('settings'), [scheduleId]);
   useCommand({
     id: 'schedules.pause',
     title: t('commands.schedules.pause', 'Pause Schedule'),
     category: 'Workspace',
     keybindings: [],
-    when: () => isOwner && row?.enabled === true,
+    when: () => isOwner && row?.enabled === true && !row.scheduledMessage,
     run: () => {
       if (row) toggle(row);
     },
   });
-  // Saving or closing returns to the list: beside the editor on desktop, and
-  // the home schedules tab on a phone.
-  const content = !scheduleId ? null : scheduleId === 'new' ? (
+  const rowRuntime = row ? matchingScheduleRuntime(row, registry.runtimes) : undefined;
+  const rowContext = row ? contextForRow(row) : undefined;
+  const status =
+    row && rowContext
+      ? describeScheduleState(t, row, rowRuntime, {
+          timeZone: scheduleRowTimeZone(row, rowContext.timeZone),
+          now: getServerNow(),
+          locale: i18n.language,
+        })
+      : undefined;
+  const confirmRun = (item: ScheduleRegistryRow) => startManualRun(item, 'detail');
+  const detailActions: ScheduleAction[] = [];
+  if (row && rowContext) {
+    if (!row.scheduledMessage && row.trigger.kind !== 'manual')
+      detailActions.push({
+        key: 'run',
+        label: t('schedules.runNow', 'Run now'),
+        icon: Play,
+        disabled: !canManage || inFlightRunIds.has(row.scheduleId),
+        onClick: () => confirmRun(row),
+      });
+    const chatId = rowContext.chat?.sessionId;
+    if (chatId)
+      detailActions.push({
+        key: 'chat',
+        label: t('schedules.openChat', 'Open chat “{{title}}”', { title: rowContext.chat!.title }),
+        icon: MessageSquare,
+        onClick: () => openSession(chatId),
+      });
+    if (row.scheduledMessage && status && status.group !== 'ended' && row.enabled)
+      detailActions.push({
+        key: 'cancel',
+        label: t('scheduledMessage.cancel', 'Cancel scheduled message'),
+        icon: Square,
+        disabled: !isOwner,
+        onClick: () => void mutate(cancelMessage(row)),
+      });
+    detailActions.push({
+      key: 'delete',
+      label: t('schedules.delete', 'Delete'),
+      icon: Trash2,
+      destructive: true,
+      disabled: !isOwner,
+      onClick: () => confirmDelete(row),
+    });
+  }
+  const header = (
+    <ScheduleDetailHeader
+      kind={row?.scheduledMessage ? 'message' : 'task'}
+      title={
+        row ? displayTitle(row) : scheduleId === 'new' ? t('schedules.new', 'New schedule') : ''
+      }
+      status={status}
+      enabled={
+        !row || row.scheduledMessage || row.trigger.kind === 'manual'
+          ? undefined
+          : {
+              value: row.enabled,
+              disabled: !(row.enabled ? isOwner : canManage),
+              onChange: () => toggle(row),
+            }
+      }
+      run={
+        row && !row.scheduledMessage && row.trigger.kind === 'manual'
+          ? {
+              disabled: !canManage || inFlightRunIds.has(row.scheduleId),
+              onRun: () => confirmRun(row),
+            }
+          : undefined
+      }
+      actions={detailActions}
+      onClose={() => open()}
+      mobile={mobile}
+    />
+  );
+  const showTabs = !!row && !row.scheduledMessage;
+  // Saving and closing return to the full list.
+  const settings = !scheduleId ? null : scheduleId === 'new' ? (
     <ScheduleEditor
       key={`${runtime?.workspaceId}:new`}
       onSaved={() => open()}
+      onCancel={() => open()}
       onOpenSession={openSession}
     />
   ) : !detail.ready ? (
@@ -408,121 +989,102 @@ export function SchedulesWorkspace({
           )}
         </p>
       ) : null}
-      {registry.runtimes
-        .filter((r) => r === matchingScheduleRuntime(row, registry.runtimes) && r.blockedCode)
-        .map((r) => (
-          <p {...stylex.props(styles.blockedMessage)} key={r.machineId}>
-            <AlertTriangle {...stylex.props(styles.warningIcon)} />
-            <span>
-              {t(
-                `schedules.errors.${r.blockedCode}`,
-                'Check the target machine, Agent and Project, then save the schedule again.'
-              )}
-            </span>
-          </p>
-        ))}
-      <ScheduleEditor
-        key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
-        document={detail.document}
-        disabledReason={
-          !isOwner
-            ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
-            : !canManage
-              ? t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
-              : undefined
-        }
-        onSaved={() => open()}
-        onOpenSession={openSession}
-      />
-      <ScheduleSessionHistory scheduleId={scheduleId} />
+      {rowRuntime?.blockedCode ? (
+        <p {...stylex.props(styles.blockedMessage)}>
+          <AlertTriangle {...stylex.props(styles.warningIcon)} />
+          <span>
+            {t(
+              `schedules.errors.${rowRuntime.blockedCode}`,
+              'Check the target machine, Agent and Project, then save the schedule again.'
+            )}
+          </span>
+        </p>
+      ) : null}
+      {detail.document.message ? (
+        <ScheduledMessageEditor
+          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          document={detail.document}
+          disabledReason={
+            !isOwner
+              ? t('schedules.ownerOnly')
+              : !canMachineRunScheduledMessages({
+                    machine: rowMachine,
+                    workspaceId: runtime?.workspaceId,
+                    cloudMachinesById,
+                  })
+                ? rowMachine &&
+                  isHostedCloudMachineTarget({
+                    machine: rowMachine,
+                    workspaceId: runtime?.workspaceId,
+                    cloudMachinesById,
+                  })
+                  ? t(
+                      'cloudMachines.schedules.upgrade',
+                      'Update this Cloud Machine to use schedules.'
+                    )
+                  : t('scheduledMessage.upgrade')
+                : undefined
+          }
+          sent={!!rowRuntime?.lastDispatch}
+          state={rowRuntime?.messageState}
+          onCancel={cancelMessage(row)}
+          onSaved={() => open()}
+        />
+      ) : (
+        <ScheduleEditor
+          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          document={detail.document}
+          disabledReason={
+            !isOwner
+              ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
+              : !canManage
+                ? rowMachine &&
+                  isHostedCloudMachineTarget({
+                    machine: rowMachine,
+                    workspaceId: runtime?.workspaceId,
+                    cloudMachinesById,
+                  }) &&
+                  machineSupportsSchedulesProtocol(rowMachine)
+                  ? t(
+                      'cloudMachines.schedules.upgrade',
+                      'Update this Cloud Machine to use schedules.'
+                    )
+                  : t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+                : undefined
+          }
+          onSaved={() => open()}
+          onCancel={() => open()}
+          onOpenSession={openSession}
+        />
+      )}
     </>
   );
-  const detailPane = (
-    <>
-      <ScheduleDetailToolbar
-        onClose={() => open()}
-        paused={row ? !row.enabled : false}
-        actions={
-          row && scheduleId !== 'new'
-            ? {
-                enabled: row.enabled,
-                canToggle: row.enabled ? isOwner : canManage,
-                canRun: canManage,
-                canDelete: isOwner,
-                onToggle: () => toggle(row),
-                onRun: () =>
-                  setConfirmation({
-                    title: t('schedules.runNow', 'Run now'),
-                    description: t(
-                      'schedules.runNowHelp',
-                      'Run with the last saved prompt, Agent, Project and permission mode. Unsaved edits are excluded. This may run alongside existing work.'
-                    ),
-                    accept: requestRun(row.scheduleId),
-                  }),
-                onDelete: () => confirmDelete(row),
-              }
-            : undefined
-        }
-      />
-      <div data-settings-surface="" {...stylex.props(styles.detailContent)}>
-        {content}
-      </div>
-    </>
+  const body = (
+    <ScheduleDetailFrame header={header} tab={showTabs ? tab : undefined} onTabChange={setTab}>
+      {showTabs && tab === 'history' && row ? (
+        <ScheduleHistory row={row} chat={rowContext?.chat} onOpenSession={openSession} />
+      ) : (
+        settings
+      )}
+    </ScheduleDetailFrame>
   );
   const list = (
     <ScheduleListView
+      currentUserId={user?.id}
       {...registry}
-      onBlankClick={scheduleId && !mobile ? () => open() : undefined}
-      renderBody={
-        mobile
-          ? undefined
-          : (table) => (
-              <ScheduleSplitView
-                open={!!scheduleId}
-                list={table}
-                detail={detailPane}
-                listWidth={splitListWidth ?? undefined}
-                onListWidthChange={setSplitListWidth}
-              />
-            )
-      }
       selectedId={scheduleId}
       onOpen={open}
       onNew={() => open('new')}
       onToggle={toggle}
       onRun={runFromList}
       onDelete={confirmDelete}
-      columnWidths={columnWidths ?? undefined}
-      onColumnWidthsChange={setColumnWidths}
+      onClearEnded={confirmClearEnded}
       onOpenSession={openSession}
       insetSafeArea={mobile && insetSafeArea}
       hideHeader={hideHeader}
       query={query}
-      contextForRow={(item) => ({
-        machine: machines.get(item.machineId as never)?.name ?? item.machineId,
-        timeZone: machines.get(item.machineId as never)?.timeZone,
-        agent: agents.find((a) => a.id === item.agentConfigId)?.name ?? item.agentConfigId,
-        project: !item.projectKey
-          ? null
-          : item.projectKind === 'local'
-            ? ([...localProjects.projects.values()].find(
-                (entry) =>
-                  entry.machineId === item.machineId && entry.project.id === item.projectKey
-              )?.project.name ?? item.projectKey)
-            : item.projectKey,
-        presence: onlineMachines.has(item.machineId as never)
-          ? 'online'
-          : presenceSync === 'synced'
-            ? 'offline'
-            : 'unknown',
-        canRun:
-          item.ownerId === user?.id &&
-          machineSupportsSchedulesProtocol(machines.get(item.machineId as never)),
-        canDelete: item.ownerId === user?.id,
-        canToggle:
-          item.ownerId === user?.id &&
-          (item.enabled || machineSupportsSchedulesProtocol(machines.get(item.machineId as never))),
-      })}
+      contextForRow={contextForRow}
+      contentForRow={(item) => scheduledMessageContents.get(item.scheduleId)}
     />
   );
   return (
@@ -530,7 +1092,7 @@ export function SchedulesWorkspace({
       <AlertDialog.Root
         open={!!confirmation}
         onOpenChange={(isOpen) => {
-          if (!isOpen) setConfirmation(undefined);
+          if (!isOpen && !confirmingRef.current) setConfirmation(undefined);
         }}
       >
         <AlertDialog.Content>
@@ -539,31 +1101,63 @@ export function SchedulesWorkspace({
             <AlertDialog.Description>{confirmation?.description}</AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel>{t('schedules.cancel', 'Cancel')}</AlertDialog.Cancel>
-            <AlertDialog.Action
+            <AlertDialog.Cancel disabled={confirming}>
+              {t('schedules.cancel', 'Cancel')}
+            </AlertDialog.Cancel>
+            <Button
+              type="button"
               variant={confirmation?.destructive ? 'destructive' : 'primary'}
+              disabled={confirming}
               onClick={() => {
-                const action = confirmation?.accept;
-                if (action) void mutate(action);
+                const current = confirmation;
+                if (!current || confirmingRef.current) return;
+                confirmingRef.current = true;
+                setConfirming(true);
+                void (async () => {
+                  try {
+                    const outcome = await mutate(() => current.accept());
+                    if (outcome !== 'escalated') {
+                      setConfirmation((active) => (active === current ? undefined : active));
+                    }
+                  } finally {
+                    confirmingRef.current = false;
+                    setConfirming(false);
+                  }
+                })();
               }}
             >
               {confirmation?.confirmLabel ?? t('schedules.confirm', 'Confirm')}
-            </AlertDialog.Action>
+            </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>
       </AlertDialog.Root>
       {error ? (
         <p {...stylex.props(styles.errorNotice)} role="alert">
-          {error}
+          <span>{error.message}</span>
+          {error.machineId ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => openSettings('machines', { machineId: error.machineId })}
+            >
+              {t('schedules.openMachineSettings', 'Open machine settings')}
+            </Button>
+          ) : null}
         </p>
       ) : null}
       <div {...stylex.props(styles.content)}>
-        {mobile && scheduleId ? (
-          <div {...stylex.props(styles.mobileDetail)}>{detailPane}</div>
-        ) : (
-          list
-        )}
+        {mobile && scheduleId ? <ScheduleDetailPage>{body}</ScheduleDetailPage> : list}
       </div>
+      {mobile ? null : (
+        <ScheduleDetailModal
+          open={!!scheduleId}
+          title={row ? displayTitle(row) : t('schedules.new', 'New schedule')}
+          onClose={() => open()}
+        >
+          {body}
+        </ScheduleDetailModal>
+      )}
     </div>
   );
 }
@@ -572,14 +1166,17 @@ function ScheduleEditor({
   document,
   disabledReason,
   onSaved,
+  onCancel,
   onOpenSession,
 }: {
   document?: ScheduleDocument;
   disabledReason?: string;
   onSaved: (id: string) => void;
+  onCancel: () => void;
   onOpenSession: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const mobile = useIsMobile();
   const activeRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope();
   const runtime =
@@ -587,8 +1184,13 @@ function ScheduleEditor({
   const user = useAtomValue(userAtom);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+    useWorkspaceCloudMachines();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm, ensureCloudAlarmSyncReady } =
+    useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
-  const repos = useCloudQuery(
+  const repos = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
     runtime ? { workspaceId: runtime.workspaceId } : 'skip'
   ) as { repoFullName?: string; fullName?: string }[] | null | undefined;
@@ -602,9 +1204,13 @@ function ScheduleEditor({
       : null
   );
   const [project, setProject] = useState<ProjectRef | null>(document?.definition.project ?? null);
+  const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>(
+    document?.definition.mcpServerIds
+  );
   const [destination, setDestination] = useState<ScheduleDestination>(
     document?.definition.destination ?? DEFAULT_SCHEDULE_DESTINATION
   );
+  const mcpCatalog = useWorkspaceCatalog();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [identity] = useState(() => ({
@@ -613,18 +1219,48 @@ function ScheduleEditor({
     activityId: uuid(),
   }));
   const selected = agents.find((config) => config.id === agent?.agentConfigId);
-  // The machine is its own choice, as on the chat landing; the Agent is picked
-  // among that machine's agents. Until an Agent exists it is chosen directly.
-  // Schedules run only on the person's own machines, so only those are offered.
+  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const machineOptions = useMemo(
     () =>
       [...machines.values()]
         .filter(
           (entry) =>
-            entry.ownerUserId === user?.id && agents.some((config) => config.machineId === entry.id)
+            canUserRunScheduleOnMachine({
+              machine: entry,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace,
+            }) &&
+            canMachineRunSchedules({
+              machine: entry,
+              workspaceId: runtime?.workspaceId,
+              cloudMachinesById,
+            }) &&
+            agents.some((config) => config.machineId === entry.id)
         )
-        .map((entry) => ({ value: entry.id as MachineId, label: entry.name })),
-    [agents, machines, user?.id]
+        .map((entry) => {
+          const cloudMachine = cloudMachinesById.get(entry.id);
+          return {
+            value: entry.id as MachineId,
+            label: entry.name,
+            cloud: cloudMachine
+              ? buildCloudMachineDisplayInfo({
+                  cloudMachine,
+                  isRealOnline: realOnlineMachineIds.has(entry.id),
+                  isWaking: wakingCloudMachineIds.has(entry.id),
+                })
+              : null,
+          };
+        }),
+    [
+      agents,
+      cloudMachinesById,
+      isE2eeWorkspace,
+      machines,
+      realOnlineMachineIds,
+      user?.id,
+      wakingCloudMachineIds,
+    ]
   );
   const [pickedMachineId, setPickedMachineId] = useState<MachineId | null>(null);
   const machineId =
@@ -639,10 +1275,25 @@ function ScheduleEditor({
         .sort((left, right) => left.name.localeCompare(right.name)),
     [agents, machineId]
   );
-  // The person's own machines, the only ones a schedule may run on.
   const ownedMachines = useMemo(
-    () => new Map([...machines].filter(([, entry]) => entry.ownerUserId === user?.id)),
-    [machines, user?.id]
+    () =>
+      new Map(
+        [...machines].filter(
+          ([, entry]) =>
+            canUserRunScheduleOnMachine({
+              machine: entry,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace,
+            }) &&
+            canMachineRunSchedules({
+              machine: entry,
+              workspaceId: runtime?.workspaceId,
+              cloudMachinesById,
+            })
+        )
+      ),
+    [cloudMachinesById, isE2eeWorkspace, machines, user?.id]
   );
   const seedAgentOn = (machineMeta: MachineViewMeta, preferredAgentId?: string | null) => {
     const config = pickScheduleAgent({
@@ -707,6 +1358,7 @@ function ScheduleEditor({
       : ownSessionId
         ? [...sessions, ...archivedSessions].find((meta) => meta.id === ownSessionId)
         : undefined;
+  const mentionProject = destination.kind === 'new_session' ? project : destinationMeta?.project;
   const chooseDestination = (next: ScheduleDestination) => {
     setDestination(next);
     if (next.kind === 'existing_session' && next.sessionId) {
@@ -726,6 +1378,56 @@ function ScheduleEditor({
       ),
     [local.projects, selected?.machineId]
   );
+  const inheritsChatMcp =
+    destination.kind === 'existing_session' ||
+    (destination.kind === 'own_session' && Boolean(destinationMeta));
+  const mcpProjectKey = !inheritsChatMcp ? getProjectMcpKey(project, machineId) : undefined;
+  const projectMcpPreference = mcpProjectKey
+    ? mcpCatalog.projectMcpDefaults[mcpProjectKey]
+    : undefined;
+  const machineMcpDefault = useMachineMcpDefault(
+    !inheritsChatMcp && !projectMcpPreference ? machineId : null
+  );
+  const defaultMcpIds = useMemo(
+    () =>
+      getEffectiveDefaultMcpIds(mcpCatalog.servers, {
+        project: projectMcpPreference,
+        machine: machineMcpDefault.status === 'ready' ? machineMcpDefault.preference : undefined,
+      }),
+    [machineMcpDefault, mcpCatalog.servers, projectMcpPreference]
+  );
+  const missingMcpIds = useMemo(
+    () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
+    [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
+  );
+  const mcpMenu = useMemo(
+    () =>
+      buildScheduleMcpMenu({
+        value: mcpServerIds,
+        onChange: setMcpServerIds,
+        servers: mcpCatalog.servers,
+        defaultIds: defaultMcpIds,
+        inheritsChatSelection: inheritsChatMcp,
+        catalogLoaded: mcpCatalog.loaded,
+        catalogSynced: mcpCatalog.synced,
+        catalogFailed: mcpCatalog.failed,
+        disabled: !!disabledReason,
+        onManageMcp: () => openSettings('mcp', { machineId: machineId ?? undefined }),
+        t,
+      }),
+    [
+      defaultMcpIds,
+      disabledReason,
+      inheritsChatMcp,
+      mcpCatalog.failed,
+      mcpCatalog.loaded,
+      mcpCatalog.servers,
+      mcpCatalog.synced,
+      mcpServerIds,
+      openSettings,
+      t,
+    ]
+  );
   const issues = collectScheduleSaveIssues(
     {
       disabledReason,
@@ -734,9 +1436,27 @@ function ScheduleEditor({
       agent,
       agentConfig: selected ?? null,
       machine,
+      machineIsCloudMachine: Boolean(
+        isHostedCloudMachineTarget({
+          machine,
+          workspaceId: runtime?.workspaceId,
+          cloudMachinesById,
+        })
+      ),
+      machineIsReadyCloudMachine: Boolean(
+        machine &&
+        canUserRunScheduleOnMachine({
+          machine,
+          userId: user?.id,
+          cloudMachinesById,
+          isE2eeWorkspace,
+        }) &&
+        machine.ownerUserId !== user?.id
+      ),
       project,
       machineLocalProjectIds,
       destination,
+      mcpServerIds,
       // A chat with no recorded Agent cannot host appended turns; treat it as
       // driven by nothing, which the mismatch check then reports.
       destinationSession: destinationMeta
@@ -763,32 +1483,116 @@ function ScheduleEditor({
   );
   const save = async (value: ScheduleFormValue) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
+    const savedWorkspaceId = runtime.workspaceId;
+    const isEncrypted = runtime.contentMode === 'e2ee';
+    const targetMachine = machines.get(selected.machineId as never);
+    const previousMachineId = document?.definition.machineId;
+    const previousMachine = previousMachineId
+      ? machines.get(previousMachineId as never)
+      : undefined;
     setSaving(true);
     setError(undefined);
     try {
-      await runtime.withScheduleStore(
-        identity.scheduleId,
-        () =>
-          new ScheduleRepository(runtime.repo, runtime.workspaceId).save({
-            ...identity,
-            actorId: user.id,
-            now: getServerNow(),
-            create: !document,
-            draft: {
-              title: value.title,
-              prompt: value.prompt,
-              trigger: value.trigger,
-              machineId: selected.machineId,
-              agent,
-              ...(project && destination.kind === 'new_session' ? { project } : {}),
-              destination,
-              misfirePolicy: { kind: value.misfire },
-              overlapPolicy: value.overlap,
-              retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
-            },
-          }),
-        { create: !document }
-      );
+      if (!isEncrypted) {
+        ensureCloudAlarmSyncReady({
+          workspaceId: savedWorkspaceId,
+          isEncryptedWorkspace: false,
+          targets: [
+            { lodyMachineId: selected.machineId, machineOwnerUserId: targetMachine?.ownerUserId },
+            ...(previousMachineId && previousMachineId !== selected.machineId
+              ? [
+                  {
+                    lodyMachineId: previousMachineId,
+                    machineOwnerUserId: previousMachine?.ownerUserId,
+                  },
+                ]
+              : []),
+          ],
+        });
+      }
+      const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+      const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
+      const now = getServerNow();
+      const targetEnabled = document?.definition.enabled ?? true;
+      const didSyncAlarm = !isEncrypted
+        ? await syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: selected.machineId,
+            machineOwnerUserId: targetMachine?.ownerUserId,
+            scheduleId: identity.scheduleId,
+            enabled: targetEnabled,
+            trigger: value.trigger,
+            activeFrom: now,
+          })
+        : false;
+      let savedDocument: ScheduleDocument;
+      try {
+        savedDocument = await runtime.withScheduleStore(
+          identity.scheduleId,
+          () =>
+            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+              protectedContent: runtime.contentMode === 'e2ee',
+              signDeclaration: runtime.signScheduleDeclaration,
+            }).save({
+              ...identity,
+              actorId: user.id,
+              now,
+              create: !document,
+              draft: {
+                title: value.title,
+                prompt: value.prompt,
+                trigger: value.trigger,
+                machineId: selected.machineId,
+                agent: savedAgent,
+                ...(project && destination.kind === 'new_session' ? { project } : {}),
+                ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+                destination,
+                misfirePolicy: { kind: value.misfire },
+                overlapPolicy: value.overlap,
+                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+              },
+            }),
+          { create: !document }
+        );
+      } catch (err) {
+        if (didSyncAlarm) {
+          if (!document || document.definition.machineId !== selected.machineId) {
+            void syncDeleteScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: selected.machineId,
+              machineOwnerUserId: targetMachine?.ownerUserId,
+              scheduleId: identity.scheduleId,
+            }).catch(() => {});
+          } else {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: document.definition.machineId,
+              machineOwnerUserId: targetMachine?.ownerUserId,
+              scheduleId: document.definition.scheduleId,
+              enabled: document.definition.enabled,
+              trigger: document.definition.trigger,
+              activeFrom: document.definition.activeFrom,
+            }).catch(() => {});
+          }
+        }
+        throw err;
+      }
+      if (
+        !isEncrypted &&
+        document &&
+        document.definition.machineId !== savedDocument.definition.machineId
+      ) {
+        await syncDeleteScheduleAlarm({
+          workspaceId: savedWorkspaceId,
+          isEncryptedWorkspace: false,
+          lodyMachineId: document.definition.machineId,
+          machineOwnerUserId: previousMachine?.ownerUserId,
+          scheduleId: savedDocument.definition.scheduleId,
+        });
+      }
       onSaved(identity.scheduleId);
     } catch (e) {
       setError(
@@ -813,21 +1617,61 @@ function ScheduleEditor({
       ? describeSession(destinationMeta)
       : null;
   const note =
-    destination.kind !== 'new_session'
-      ? undefined
-      : project?.kind === 'local' && !project.useWorktree
-        ? t(
-            'schedules.originalDirectory',
-            'Runs share the original directory. Work from other Agents may overlap here.'
-          )
-        : !project
+    missingMcpIds.length > 0
+      ? t(
+          'schedules.mcp.removedHint',
+          'Some selected MCP servers were removed from this workspace. Uncheck them to clean up.'
+        )
+      : destination.kind !== 'new_session'
+        ? undefined
+        : project?.kind === 'local' && !project.useWorktree
           ? t(
-              'schedules.chatOnlyHelp',
-              'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+              'schedules.originalDirectory',
+              'Runs share the original directory. Work from other Agents may overlap here.'
             )
-          : undefined;
+          : !project
+            ? t(
+                'schedules.chatOnlyHelp',
+                'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+              )
+            : undefined;
   return (
-    <ScheduleForm
+    <ScheduleMentionForm
+      mentionSource={
+        mentionProject?.kind === 'github'
+          ? {
+              kind: 'github',
+              repoFullName: mentionProject.repoFullName,
+              issuePrEnabled:
+                repos === undefined ||
+                Boolean(resolveLinkedWorkspaceGitHubRepo(mentionProject.repoFullName, repos)),
+            }
+          : mentionProject?.kind === 'local' && machineId && runtime
+            ? {
+                kind: 'local',
+                machineId,
+                workspaceId: runtime.workspaceId,
+                localProjectId: mentionProject.localProjectId,
+                githubRepoFullName: resolveLinkedWorkspaceGitHubRepo(
+                  mentionProject.githubRepoFullName,
+                  repos
+                )?.fullName,
+              }
+            : undefined
+      }
+      skillAgent={
+        selected?.cliType && selected.agentType
+          ? {
+              magpieGatewayUrl: selected.magpieGatewayUrl,
+              cliType: selected.cliType,
+              agentType: selected.agentType,
+              machineId: selected.machineId,
+            }
+          : undefined
+      }
+      stickyFooter
+      targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
+      onCancel={onCancel}
       initial={initial}
       saving={saving}
       error={error}
@@ -839,6 +1683,14 @@ function ScheduleEditor({
       onSave={(value) => void save(value)}
       agentBar={({ revealMissing }) => (
         <>
+          <AttachmentAddMenu
+            isMobile={mobile}
+            isLanding
+            menuSide="bottom"
+            disabled={!!disabledReason}
+            mcp={mcpMenu}
+          />
+          <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
           <ScheduleAgentControls
             machine={machine}
             agentConfigs={machineAgents}
@@ -864,6 +1716,16 @@ function ScheduleEditor({
             disabled={!!disabledReason}
           />
           <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
+          {machine && !machineSupportsSchedulesProtocol(machine) ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => openSettings('machines', { machineId: machine.id })}
+            >
+              {t('schedules.openMachineSettings', 'Open machine settings')}
+            </Button>
+          ) : null}
           {destination.kind === 'new_session' ? (
             <>
               <ProjectRefSelector
@@ -884,7 +1746,9 @@ function ScheduleEditor({
                     ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
                     : []
                 )}
-                onAddLocalProject={() => openSettings('projects')}
+                onAddLocalProject={() =>
+                  openSettings('projects', { machineId: machineId ?? undefined })
+                }
                 onConnectGitRepo={() => openSettings('github')}
               />
             </>
@@ -914,63 +1778,66 @@ function ScheduleEditor({
   );
 }
 
-function ScheduleSessionHistory({ scheduleId }: { scheduleId: string }) {
-  const { t } = useTranslation();
+/**
+ * Every run of the open schedule. A new chat per run lists those chats (they
+ * carry `SessionMeta.scheduleId`); a schedule that posts into one chat reads
+ * its runs from that chat, where each run's turn carries `scheduleRun`.
+ */
+function ScheduleHistory({
+  row,
+  chat,
+  onOpenSession,
+}: {
+  row: ScheduleRegistryRow;
+  chat?: ScheduleRowContext['chat'];
+  onOpenSession: (id: string) => void;
+}) {
+  const { t, i18n } = useTranslation();
   const sessions = useAtomValue(sessionListAtom);
   const archived = useAtomValue(archivedSessionListAtom);
-  const slug = useAtomValue(currentWorkspaceSlugAtom);
-  const navigate = useNavigate();
-  const linked = [...sessions, ...archived]
-    .filter((s) => s.scheduleId === scheduleId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  // Under the editor, at the bottom of the open schedule.
+  const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const zone = triggerTimeZone(row.trigger, machines.get(row.machineId as never)?.timeZone);
+  const now = getServerNow();
+  const when = (at: number) => formatUpcoming(at, zone, now, i18n.language);
+  const inChat = row.destination.kind !== 'new_session';
+  const chatRuns = useScheduleChatRuns(chat?.sessionId, row.scheduleId, inChat);
+  const runs: ScheduleRunEntry[] = inChat
+    ? chatRuns.runs.map((run, index) => ({
+        id: run.turnId,
+        title: t('schedules.history.runNumber', 'Run {{count}}', {
+          count: chatRuns.runs.length - index,
+        }),
+        when: when(Date.parse(run.timestamp)),
+        state: run.state,
+        sessionId: chat!.sessionId!,
+      }))
+    : [...sessions, ...archived]
+        .filter((s) => s.scheduleId === row.scheduleId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 100)
+        .map((s) => ({
+          id: s.id,
+          title: s.title || t('schedules.openRun', 'Open run'),
+          when: when(Date.parse(s.createdAt)),
+          state: s.processingUserMsgId ? 'running' : 'done',
+          sessionId: s.id,
+        }));
   return (
-    <section {...stylex.props(styles.history)}>
-      <h2 {...stylex.props(styles.historyTitle)}>{t('schedules.history', 'Run history')}</h2>
-      {linked.length === 0 ? (
-        <p {...scheduleCardProps(stylex.props(styles.noRuns).className)}>
-          {t('schedules.noRuns', 'No Sessions have been created yet.')}
-        </p>
-      ) : (
-        <div {...scheduleCardProps()}>
-          {linked.slice(0, 100).map((s) => (
-            <ScheduleHistoryRow
-              key={s.id}
-              session={s}
-              onOpen={() => {
-                if (slug)
-                  void navigate({
-                    to: '/$workspaceName/sessions/$sessionId',
-                    params: { workspaceName: slug, sessionId: s.id },
-                  });
-              }}
-            />
-          ))}
-        </div>
-      )}
-    </section>
+    <ScheduleRunList
+      runs={runs}
+      loading={inChat && chatRuns.loading}
+      chat={inChat ? chat : undefined}
+      onOpen={onOpenSession}
+    />
   );
 }
 
-function ScheduleHistoryRow({ session: s, onOpen }: { session: SessionMeta; onOpen: () => void }) {
-  const { t } = useTranslation();
-  const liveStatus = useAtomValue(sessionLiveStatusAtomFamily(s.id));
-  return (
-    <button key={s.id} {...stylex.props(styles.historyRow)} onClick={onOpen}>
-      <span {...stylex.props(styles.historyTitleText)}>
-        {s.title || t('schedules.openRun', 'Open run')}
-      </span>
-      <span {...stylex.props(styles.historyMeta)}>
-        {liveStatus
-          ? t(`schedules.sessionState.${liveStatus.type}`, liveStatus.type)
-          : t('schedules.sessionState.inactive', 'Inactive')}
-      </span>
-      <time {...stylex.props(styles.historyTime)}>
-        {new Date(s.createdAt).toLocaleString(undefined, {
-          dateStyle: 'short',
-          timeStyle: 'short',
-        })}
-      </time>
-    </button>
+/** Also guards deep links, before the editor can subscribe or start writes. */
+export function SchedulesWorkspace(props: Parameters<typeof SupportedSchedulesWorkspace>[0]) {
+  const allowed = useWorkspaceFeature('schedules');
+  return allowed ? (
+    <SupportedSchedulesWorkspace {...props} />
+  ) : (
+    <WorkspaceFeatureNotice feature="schedules" />
   );
 }

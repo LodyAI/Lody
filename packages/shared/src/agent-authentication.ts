@@ -1,7 +1,7 @@
 /**
  * Which provider configs can use a built-in agent's interactive sign-in flow.
  *
- * Only the managed built-in agents (Claude Code / Codex / Kimi Code / Grok) have one.
+ * Only the managed built-in agents (Claude Code / Codex / Kimi Code / Grok / Antigravity) have one.
  * A config that carries its own credentials in `env` — every preset such as
  * DeepSeek, MiniMax, MiMo, or GLM, plus hand-rolled configs pointed at an
  * OpenRouter/Ollama-style endpoint — authenticates through those variables
@@ -21,7 +21,7 @@ import { isAgentBrandId, type AgentBrandId } from './agent-brand';
  * is reported by the agent itself (Codex custom model providers may set
  * `requires_openai_auth = false`), never inferred from environment variables.
  */
-const CLAUDE_ENV_AUTH_KEYS = [
+export const CLAUDE_ENV_AUTH_KEYS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_CUSTOM_HEADERS',
@@ -36,6 +36,14 @@ const CLAUDE_ENV_AUTH_KEYS = [
   'CLAUDE_CODE_USE_FOUNDRY',
   'AWS_BEARER_TOKEN_BEDROCK',
   'ANTHROPIC_VERTEX_PROJECT_ID',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+  'CLAUDE_CODE_HOST_CREDS_FILE',
+  'CLAUDE_CODE_HOST_AUTH_ENV_VAR',
 ] as const;
 
 /** True when `env` already authenticates the built-in agent by itself. */
@@ -70,11 +78,14 @@ export const supportsBuiltinAuthentication = (input: {
 
 /**
  * True when the config uses agent-driven authentication (registry, custom, or
- * builtin Devin), which authenticates
- * through the standard ACP `initialize` → `authenticate` exchange. The methods
- * are advertised by the agent itself, so support cannot be known for certain
- * until it is asked — callers pair this with a live `authRequired` signal rather
- * than offering a sign-in nothing asked for.
+ * builtin Devin or Sorbet), which authenticates
+ * through the standard ACP `initialize` → `authenticate` exchange.
+ *
+ * The methods are advertised by the agent itself, so the list cannot be known
+ * before the daemon has initialized it once. Callers show the advertised
+ * methods themselves rather than waiting for a live `authRequired` signal:
+ * `initialize` lists every way to sign in, whether or not the current
+ * credentials still work, and a reader may want to switch accounts on purpose.
  */
 export const usesAcpProtocolAuthentication = (
   cliType: AgentConfigCliType | null | undefined,
@@ -82,7 +93,8 @@ export const usesAcpProtocolAuthentication = (
 ): boolean =>
   cliType === 'registry' ||
   cliType === 'custom' ||
-  (cliType === 'builtin' && agentType === 'devin');
+  (cliType === 'builtin' &&
+    (agentType === 'devin' || agentType === 'minimax' || agentType === 'sorbet'));
 
 /**
  * True when Lody has any sign-in flow to offer for this config after the agent

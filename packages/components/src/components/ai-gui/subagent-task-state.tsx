@@ -1,7 +1,7 @@
 import type { SubagentRunHistorySource } from '@/lib/conversation-view/types';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import type { MessageContent } from '@lody/shared';
+import { formatAgentModelIdFallback, type MessageContent } from '@lody/shared';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -18,6 +18,28 @@ type SubagentRunItem = NonNullable<SubagentTask['run']>['items'][number];
 
 const isBashTask = (task: SubagentTask): boolean =>
   task.actor === 'local_bash' || task.taskType === 'local_bash';
+
+/**
+ * Provider task types that run a command or watch something rather than an
+ * agent. `taskKind` cannot tell these apart: Claude publishes `background` for
+ * any backgrounded run, an agent's included, and `subagent` for the rest.
+ */
+const NON_AGENT_TASK_TYPES = new Set(['local_bash', 'mcp_task', 'monitor_mcp']);
+
+/** Which tab of the panel a task belongs on. */
+export type TaskGroup = 'subagents' | 'tasks';
+
+/**
+ * An agent run is a subagent; a shell command, MCP task, monitor or scheduled
+ * wakeup is a task. An unrecognised type stays with the subagents, where the
+ * panel listed every task before it was split.
+ */
+export const groupOf = (task: SubagentTask): TaskGroup => {
+  if (task.taskKind === 'scheduled') return 'tasks';
+  if (task.subagentType || task.run) return 'subagents';
+  const type = task.taskType ?? task.actor;
+  return type && NON_AGENT_TASK_TYPES.has(type) ? 'tasks' : 'subagents';
+};
 
 /**
  * A task's state. A task carrying a normalized run reads its snapshot, which
@@ -145,6 +167,22 @@ export const actorOf = (task: SubagentTask, t: TFunction): string =>
       task.subagentType ||
       task.workflowName ||
       t('sessions.subagentTasks.defaultActor', 'Task');
+
+export const configurationLabelOf = (task: SubagentTask, t: TFunction): string => {
+  const snapshot = task.run?.snapshot;
+  const modelId = snapshot ? snapshot.modelId : task.modelId;
+  const model = typeof modelId === 'string' ? formatAgentModelIdFallback(modelId.trim()) : '';
+  const effort =
+    typeof snapshot?.reasoningEffort === 'string' ? snapshot.reasoningEffort.trim() : '';
+  const labels: string[] = [];
+  if (model) labels.push(t('sessions.subagentTasks.model', 'Model: {{value}}', { value: model }));
+  if (effort) {
+    labels.push(
+      t('sessions.subagentTasks.reasoningEffort', 'Effort: {{value}}', { value: effort })
+    );
+  }
+  return labels.join(' · ');
+};
 
 export const durationOf = (task: SubagentTask): number | null =>
   typeof task.startedAtEpochSeconds === 'number' && typeof task.endedAtEpochSeconds === 'number'

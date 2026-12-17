@@ -7,11 +7,30 @@ pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
 this page is the full text of the rules summarised there.
 
+## Composer contracts
+
+- Keep cluster order and one nonempty stage when items exist. Hide only without
+  items or ambient content. Machine (desktop name/mobile icon) stays unstaged;
+  ownership appears only in details. Scheduled drafts live in the composer, never the bar.
+- Stage icons stay inert; reserve colour for genuine status; no pulses.
+- Reported preview requests enable simulator actions. One platform opens directly;
+  iOS + Android share a chooser on desktop and mobile, targeting the main conversation.
+- Open preview stays gated on a real reported target; repository actions are
+  priority-ordered (dirty ⇒ Commit & Push), collapse into one, never duplicated
+  below the reply.
+- Workspace diff presence follows the complete changed-file count when available,
+  with line-count fallback for older daemons. Display positive text totals normally
+  and file counts for zero-line changes.
+
 The execution-machine control sits before the canonical cluster and never
 takes the stage. `session-machine-info.tsx` shows a monitor icon and machine name
 on desktop, or a compact icon-only button on mobile (`compactMachineInfo`).
 Its tap/click popover (also hover on desktop) exposes ownership from machine
-metadata, device identity when known, and connection status. Unknown presence
+metadata, device identity when known, connection status, and—when the target is
+online (or awake for a Cloud Machine) and fresh presence resource telemetry
+exists—live CPU, memory, and available disk usage via `MachineResourceSummary`,
+subscribed lazily only while the popover is open (or supplied via
+`machine.resources`). Unknown presence
 stays neutral, while confirmed offline presence tints the control. Unknown local
 identity omits the device row.
 Below a 360px bar the desktop control also drops its name (icon only), and the
@@ -21,7 +40,22 @@ repository action label, and the ±diff chip clips last inside itself.
 Mobile controls remain in the same 32px row. With only machine information the bar
 is a transparent row; existing items and actions retain the raised bar surface. The
 [draft Spec](../../specs/composer-machine-owner.md) owns the presentation intent.
-The parent passes already-resolved metadata and presence without new subscriptions.
+The parent passes already-resolved metadata and presence without new subscriptions;
+live resource meters subscribe per machine inside the open popover only.
+The workspace diff entry uses the complete changed-path count (`diffStats.allChange.files`)
+when supplied, including binary, empty-file and permission changes. Positive text
+additions/deletions remain the visible summary for text-only and mixed comparisons;
+zero-line comparisons show the localized file count. Older daemons without `files`
+retain their positive-line-count behavior. Counts come from the complete comparison,
+not the bounded shared index; per-turn edited-file cards keep their independent scope.
+After a live Changes list completes, its totals supply the bar's workspace summary.
+If that list has unknown line counts, the bar shows its file count. Initial rendering
+uses durable session statistics. Project Member selection retains its Member scope.
+
+Scheduled-message drafts must not add an info-bar item. Their state is the
+composer's secondary action beside Send; the bar only carries machine, status,
+goal, schedule, and context. This is distinct from the pending Agent task countdown
+and the schedule that created the conversation.
 With the compact mobile control, a private-access label collapses to its lock icon
 at container widths up to 420px, leaving room for repository actions. Its full
 access description remains in the accessible name/title, and tap still opens
@@ -83,7 +117,10 @@ labelClassName`) so the stage diffstat never clips. Wired from
   content, right after the PR number, so it is only visible when the PR is
   expanded; one click toggles its check-run popover (`PrCiRun[]` is
   presentational; production maps the active PR's live GitHub check-run fetch
-  into it via `mapGitHubCheckRunToPrCiRun`). The verdict reads only the newest
+  into it via `mapGitHubCheckRunToPrCiRun`; live runs only list checks, while the
+  PR status mark, CI verdict and action gating read session metadata through the
+  same [read model](../notes/implemented/architecture/2026-11-02-session-pr-read-model.md)
+  as the sidebar). When live runs are listed, their summary reads only the newest
   attempt of each check (`selectLatestCheckRuns` keys by app + name, highest id
   wins), so a re-run that went green clears an earlier failure; cancelled/stale
   runs render as `cancelled` and never make CI "failed" nor enter the Fix CI
@@ -102,6 +139,15 @@ labelClassName`) so the stage diffstat never clips. Wired from
   the PR marker opens the PR tab, branch copies the current branch, and ±diff
   opens the existing fixed All Changes side-panel tab; file-row and comment-reference
   actions may still create a diff viewer because they carry a precise file/comment focus.
+  A conversation can hold several PRs, including ones in other repositories and
+  ones its agent created on another branch. When the Session's links are manageable,
+  the PR marker keeps showing the primary PR and opens the linked-PR list
+  (`resolveSessionPullRequestLinkList`): the primary first, other associations newest
+  first, then links GitHub has not confirmed with their reason. The primary row opens
+  the PR tab; other rows open on GitHub because the PR tab is bound to the primary PR.
+  Each row's menu opens it on GitHub, copies its link, or unlinks it; the renderer
+  writes only unlink `prLink:*` records. Links come from the `gh` shim and agents,
+  not from a UI entry ([decision](../notes/implemented/feature/2026-11-21-session-explicit-pr-links.md)).
   The context stage is also the single owner of agent-driven GitHub/worktree actions:
   a changed GitHub-capable workspace without a PR shows `Create PR` + `Commit & Push`,
   including a direct Local Project with a resolved GitHub repository. For an open
@@ -122,8 +168,15 @@ labelClassName`) so the stage diffstat never clips. Wired from
   and promotes Merge against a stale remote head. `workspaceDirty` alone still gates
   the no-PR `Commit & Push`, where there is no remote branch to be behind. Below it, conflicts show
   `Resolve Conflicts` (an immediate agent prompt), failed/error CI shows
-  `Fix CI Errors` (refresh details, include a bounded failed-check snapshot, then send
-  an agent prompt), and proven readiness shows the shared Merge split-button. Its
+  `Fix CI Errors` (an immediate agent prompt naming only the PR; the agent reads the
+  failing checks itself). Quick-action prompts carry only the request and facts
+  ([decision](../notes/implemented/simplification/2026-11-11-agent-prompts-without-workflow.md));
+  Create PR keeps a one-sentence per-turn upkeep instruction, with the Commit & Push
+  ranking as its fallback
+  ([why](../notes/implemented/architecture/2026-09-12-pr-branch-upkeep-without-auto-commit.md)), and any merge state GitHub would accept (clean, or unstable:
+  checks still running or failing but not required) shows the shared Merge
+  split-button, so it appears while CI runs; blocked, behind, conflicting or unknown
+  states do not. List "ready to merge" indicators keep the stricter readiness. Its
   dropdown selects merge/squash/rebase without merging; the primary half performs the
   selected method. A terminal (merged/closed) PR offers nothing. Do not infer that PR
   review comments are actionable, so there is no automatic `Fix PR Comments` action.
@@ -132,7 +185,7 @@ labelClassName`) so the stage diffstat never clips. Wired from
   when more actions exist, a small chevron beside it opens the remaining actions in an
   upward-opening menu. A DEMOTED merge action must stay in that menu (as one item that
   performs the already-selected method) instead of being filtered out — dropping it
-  would make proven readiness unreachable on exactly the dirty sessions that rank
+  would make Merge unreachable on exactly the dirty sessions that rank
   Commit & Push first. Regression coverage: `tests/session-info-bar-actions.test.tsx`
   - the `DirtyWorktreeOutranksMerge` story. The primary action + chevron form one subtle, borderless background
     surface with a low-contrast internal divider (single actions use the same surface without the chevron). Neither half
@@ -163,10 +216,11 @@ labelClassName`) so the stage diffstat never clips. Wired from
     must preventDefault onPointerDownOutside when the target is the anchor,
     or dismiss + click-toggle cancel out. GoalChip's popover reuses
     `GoalActionButton`/`formatTokensCompact` from `session-goal-banner.tsx`.
-    Goal controls are transport-gated: the current `/goal …` prompt bridge is
-    Codex-only, so provider-neutral snapshots remain read-only until their advertised
-    `_session/goal` method is routed through the session control plane; Stop must never
-    synthesize `pause` for those providers. Paused and blocked Codex goals both expose
+    Goal controls are transport-gated by the agent's advertised Core goal capability
+    (`apps/cli/src/agent/goal-control.ts`: the `_lody/session/goal` request, a
+    `_meta.lody.goalControl` prompt, or the older `/goal …` bridge); goals from an agent
+    that advertises no control stay read-only, and Stop must never synthesize `pause`
+    for it. Paused and blocked Codex goals both expose
     Resume; a blocked goal is waiting for explicit user continuation, not terminal.
     An `active` goal is persistent session state,
     not proof that an ACP prompt is running: current busy/running UI, message queue routing,
@@ -198,14 +252,16 @@ plain action, never staged: one click toggles `PopoverActionChip`'s popover,
 which anchors to the pill (the `@lody/ui` Popover `anchor` resolving the enclosing
 `[data-info-bar-surface]`) and takes its width.
 
-The popover shows the complete tree: every ancestor from the topmost live
-opener down, and every descendant. Edges connect rows (root Sessions); a Tab
-opener resolves to its root like the sidebar tree, without the sidebar's depth
-cap. A row is its root Session plus its top Tabs as equal pills; closed Tabs
-are hidden unless current. Each pill is agent icon, live title, and the sidebar's
-`SessionRowStatusIndicator` (waiting > working > unread); the current Session is
-highlighted. Tab pills navigate with root + exact tab ids. The page reads only
-a boolean (`useHasSessionRelations`); the chip builds the tree in the leaf.
+The popover shows the complete logical tree (following `parentConversationId`, falling back
+to `openedBySessionId` when `undefined`): every ancestor from the topmost live parent down,
+and every descendant. Edges connect rows (root Sessions); a Tab opener resolves to its root
+like the sidebar tree, without the sidebar's depth cap. A row is its root Session plus its
+top Tabs as equal pills; closed Tabs are hidden unless current. Each pill is agent icon,
+live title, and the sidebar's `SessionRowStatusIndicator` (`waiting > working > failed > unread`);
+the current Session is highlighted. Tab pills navigate with root + exact tab ids. In writable
+views (`!readOnly` on active root sessions), the tree header also exposes **Parent…** to open
+the workspace-singleton `ParentConversationPickerHost`. The page reads only a boolean
+(`useHasSessionRelations`); the chip builds the tree in the leaf.
 Decision: [relations note](../notes/implemented/feature/2026-09-24-session-relations-chip.md).
 
 The tree header provides **Stop all conversation collaboration**, with a nested
@@ -218,6 +274,30 @@ the requester. **Restore collaboration** explicitly removes the barrier. Offline
 machines act after metadata sync; this is not an instantaneous cross-machine stop.
 The scope follows creation/containment edges, not every unrelated session that
 has exchanged a message. See the [decision](../notes/implemented/feature/2026-10-11-stop-conversation-tree.md).
+
+## Repositories panel and the active repository
+
+`session-project-members-chip.tsx` renders a multi-repository conversation's
+Repositories chip through the bar's `projectMembers` slot. Like Relations it is a
+plain cluster action, never staged. Its popover lists every frozen Member in
+placement order (each root followed by its submodules, siblings in snapshot
+order), indented by depth, with the repository identity, directory, branch or
+registered absolute directory for an in-place local Member, and current PR when one exists.
+The directory comes from the matching machine/project catalog; absent metadata keeps
+the in-place label. The full path and non-isolation notice remain in its hover title
+and accessible selection label. A repository without a PR
+leaves the slot empty, and unpublished work gets no separate dot. CI is the PR
+glyph's tone (green passing, red failing, amber running) while its shape keeps
+the PR status. Clicking a row selects that repository and closes the panel.
+
+Selection is view state in `atoms/session-project-member-selection.ts`, keyed by
+the workspace-owner Session so a child tab and its root agree. The context stage,
+the PR tab, live PR details/actions, and the diff stat describe the selected
+Member. With no selection the legacy first-Member projection is used, preserving
+existing conversations. A Member with no GitHub remote explicitly clears the
+repository/PR/actions instead of borrowing another Member's PR. Create PR and
+Commit & Push remain conversation-scoped because their prompt publishes every
+changed Member.
 
 ## Type
 

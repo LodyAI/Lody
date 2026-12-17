@@ -1,4 +1,12 @@
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
+  sidebarSectionHeaderMarker,
+  sidebarSectionMenuMarker,
+} from './sidebar-section-markers.stylex';
+import { sidebar } from './sidebar.tokens.stylex';
+import {
+  createContext,
+  useContext,
   useId,
   useState,
   type CSSProperties,
@@ -21,7 +29,11 @@ import {
   CornerLeftUp,
   Github,
   GitBranch,
+  GitBranchPlus,
   Hand,
+  MoreHorizontal,
+  Moon,
+  Unlink,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -31,18 +43,25 @@ import {
   sessionSendStatusAtomFamily,
   sessionUnsentNewConversationAtomFamily,
 } from '@/atoms/session-send-status';
+import {
+  sessionPrMergeStatusAtomFamily,
+  type SessionPrMergePhase,
+  type SessionPrMergeStatus,
+} from '@/atoms/session-pr-merge-status';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import type { PrStatus, SessionPullRequestCiState } from '@lody/shared';
-import { cn } from '@/lib/utils';
-import { Tooltip } from '@lody/ui/tooltip';
+import type { PrDisplayStatus, SessionPullRequestCiState } from '@lody/shared';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import * as stylex from '@stylexjs/stylex';
-import { text } from '@lody/ui/tokens/scales.stylex';
 import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
-import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import {
+  getGitHostPresentation,
+  resolveGitHostPresentationFromUrl,
+  type GitHostIconComponent,
+} from '@/lib/git-host-presentation';
+import type { GitHostKind } from '@lody/shared';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
@@ -50,7 +69,433 @@ import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { getGitHubOwnerAvatarUrl } from '@/lib/github-avatar';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
+import { SidebarShortcutPill, useSidebarRowShortcut } from './sidebar-shortcut-pill';
 import { sidebarSurface } from './sidebar-surface';
+import { cn } from '@lody/views/lib/cn';
+import { withClassName } from '@/lib/stylex';
+import { themeColors } from '../style/theme-colors.stylex';
+import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
+
+const sendSpin = stylex.keyframes({ to: { transform: 'rotate(360deg)' } });
+
+const GROUP_HOVER = ':is(:where(.group):hover *)';
+const GROUP_OPEN = ':is(:where(.group)[data-menu-open] *)';
+
+const rowParts = stylex.create({
+  sectionEnd: { display: 'flex', flexShrink: 0, alignItems: 'center', marginRight: themeSpace[2] },
+  sectionEndAction: { gap: themeSpace[1] },
+  sectionEndMark: { marginRight: '9px' },
+  sectionMenu: {
+    position: 'relative',
+    display: 'flex',
+    height: themeSpace[5],
+    width: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionMenuWide: { width: themeSpace[6] },
+  sectionActivity: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    transitionProperty: 'opacity',
+    transitionDuration: themeDuration[100],
+  },
+  sectionActivityHide: {
+    opacity: {
+      default: 1,
+      [stylex.when.ancestor(':hover', sidebarSectionHeaderMarker)]: 0,
+      [stylex.when.ancestor(':has(:focus-visible, [data-popup-open])', sidebarSectionMenuMarker)]:
+        0,
+    },
+    pointerEvents: {
+      default: 'auto',
+      [stylex.when.ancestor(':hover', sidebarSectionHeaderMarker)]: 'none',
+      [stylex.when.ancestor(':has(:focus-visible, [data-popup-open])', sidebarSectionMenuMarker)]:
+        'none',
+    },
+  },
+  sectionMenuOverlay: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 10,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  menuButton: {
+    display: 'flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    opacity: 0,
+    pointerEvents: 'none',
+    outline: { default: null, ':focus-visible': 'none' },
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      ':hover': 'hsl(var(--sidebar-foreground))',
+      [GROUP_OPEN]: 'hsl(var(--sidebar-foreground))',
+      ':is(:where(.group\\/row)[data-menu-open] *)': 'hsl(var(--sidebar-foreground))',
+    },
+    boxShadow: {
+      default: null,
+      ':hover': 'inset 0 0 0 20px hsl(var(--sidebar-foreground) / 0.15)',
+      [GROUP_OPEN]: 'inset 0 0 0 20px hsl(var(--sidebar-foreground) / 0.15)',
+      ':is(:where(.group\\/row)[data-menu-open] *)':
+        'inset 0 0 0 20px hsl(var(--sidebar-foreground) / 0.15)',
+    },
+    transitionProperty: 'opacity,color,box-shadow',
+    transitionDuration: themeDuration[100],
+  },
+  actionButton: {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    zIndex: 20,
+    display: 'inline-flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      ':hover': 'hsl(var(--sidebar-foreground))',
+    },
+    opacity: 0,
+    pointerEvents: 'none',
+    transitionProperty: 'opacity,color,background-color',
+    transitionDuration: themeDuration[100],
+    outline: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: null, ':focus-visible': '0 0 0 2px hsl(var(--sidebar-ring) / 0.4)' },
+  },
+  menuSlot: {
+    position: 'absolute',
+    top: 0,
+    zIndex: 20,
+    display: 'flex',
+    height: themeSpace[5],
+    alignItems: 'center',
+  },
+  menuBeforeArchive: { right: themeSpace[5] },
+  menuAtEnd: { right: 0 },
+  prAnchor: {
+    display: 'inline-flex',
+    width: '20px',
+    height: '20px',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unsentTitle: { color: sidebar.mutedText },
+  groupLabelInk: {
+    color: sidebar.mutedText,
+  },
+  compactPr: { filter: 'saturate(0.55)' },
+  prOpen: { color: themeColors.githubOpen },
+  prClosed: { color: themeColors.githubClosed },
+  prDraft: { color: themeColors.githubDraft },
+  prMerged: { color: themeColors.githubMerged },
+  prQueued: { color: themeColors.githubQueued },
+  reveal: {
+    opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 1 }, [GROUP_OPEN]: 1 },
+    pointerEvents: {
+      default: null,
+      [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
+      [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
+    },
+  },
+  fade: {
+    opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 0 }, [GROUP_OPEN]: 0 },
+  },
+  chevronReveal: { opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 1 } } },
+  menuPressed: {
+    backgroundColor: {
+      default: null,
+      [GROUP_OPEN]: 'color-mix(in oklab, hsl(var(--muted) / 1) 30%, transparent)',
+    },
+    color: { default: null, [GROUP_OPEN]: 'hsl(var(--foreground) / 1)' },
+  },
+  sectionHover: {
+    color: {
+      default: null,
+      ':hover': { '@media (hover: hover)': 'hsl(var(--sidebar-foreground) / 1)' },
+    },
+  },
+  treeFocus: {
+    boxShadow: {
+      default: null,
+      ':has([role="button"]:focus-visible)': 'inset 0 0 0 1px hsl(var(--primary) / 0.5)',
+    },
+  },
+  hoverAction: {
+    display: 'inline-flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    color: { default: 'hsl(var(--muted-foreground) / 0.7)', ':hover': themeColors.foreground },
+    backgroundColor: { default: null, ':hover': 'hsl(var(--muted) / 0.3)' },
+    transitionProperty: 'opacity,background-color,color',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+    opacity: {
+      default: 0,
+      [GROUP_HOVER]: { '@media (hover: hover)': 1 },
+      [GROUP_OPEN]: 1,
+      ':focus-visible': 1,
+    },
+    pointerEvents: {
+      default: 'none',
+      [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
+      [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
+    },
+  },
+  hoverActionFocus: {
+    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
+  },
+  verdictSuccess: { color: themeColors.statusSuccess },
+  verdictFailure: { color: themeColors.destructive },
+  verdictWarning: { color: themeColors.statusWarning },
+  primary: { color: themeColors.primary },
+  smallPr: { height: themeSpace[3], width: themeSpace[3] },
+  fullPr: { height: themeSpace[3.5], width: themeSpace[3.5] },
+  mergedPr: { translate: '1px' },
+  shrink: { flexShrink: 0 },
+  sendSpinning: {
+    animationName: { default: sendSpin, '@media (prefers-reduced-motion: reduce)': 'none' },
+    animationDuration: '1.2s',
+    animationTimingFunction: 'linear',
+    animationIterationCount: 'infinite',
+  },
+  sendShimmer: { display: { default: null, '@media (prefers-reduced-motion: reduce)': 'none' } },
+  menuChevron: {
+    transitionProperty: 'transform, translate, scale, rotate',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  expanded: { rotate: '0deg' },
+  collapsed: { rotate: '-90deg' },
+  rowList: { display: 'flex', flexDirection: 'column', gap: '1px' },
+  archive: {
+    position: 'absolute',
+    zIndex: 20,
+    right: 0,
+    top: 0,
+    opacity: 0,
+    pointerEvents: 'none',
+  },
+  endSlot: {
+    position: 'relative',
+    display: 'flex',
+    height: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    pointerEvents: 'none',
+  },
+  endReserve: { minWidth: themeSpace[5] },
+  endReserveMultiple: { minWidth: themeSpace[10] },
+  emptySlot: { width: 0 },
+  rest: { display: 'flex' },
+  restStatus: { width: themeSpace[5], justifyContent: 'center' },
+  restFade: {
+    transitionProperty: 'opacity',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  groupActivity: {
+    position: 'relative',
+    display: 'flex',
+    height: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  groupActivityWidth: { width: themeSpace[5] },
+  sectionButton: {
+    position: 'relative',
+    display: 'flex',
+    height: sidebar.sectionHeaderHeight,
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+    textAlign: 'left',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    backgroundColor: 'transparent',
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  clickable: { cursor: 'pointer' },
+  inert: { cursor: 'default' },
+  sectionChevron: {
+    height: themeSpace[3.5],
+    width: themeSpace[3.5],
+    flexShrink: 0,
+    color: 'currentColor',
+    opacity: 0,
+    transitionProperty: 'opacity, translate, scale, rotate',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing.out,
+  },
+  visibleChevron: { opacity: 1 },
+  spacer: { flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  skeletonHeaderRow: { display: 'flex', height: themeSpace[7], alignItems: 'center' },
+  /** The verdict mark of a pull request: a fixed 16px box. */
+  prIcon: { width: themeSpace[4], height: themeSpace[4], flexShrink: 0 },
+  /** The send ring's own box. */
+  sendRing: {
+    display: 'flex',
+    height: themeSpace[3],
+    width: themeSpace[3],
+    color: themeColors.primary,
+  },
+  /** The ring's canvas. */
+  sendCanvas: { width: '100%', height: '100%' },
+  /** The filled arc of the send ring. */
+  sendArc: {
+    transitionProperty: 'stroke-dashoffset',
+    transitionDuration: themeDuration[300],
+    transitionTimingFunction: themeEasing.out,
+  },
+  /** Under reduced motion the arc does not sweep. */
+  sendArcStill: {
+    transitionProperty: {
+      default: 'stroke-dashoffset',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+  },
+  /** A row's status mark: a fixed box the glyph sits in. */
+  statusMark: {
+    display: 'flex',
+    height: themeSpace[3.5],
+    width: themeSpace[3.5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  destructiveGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.destructive },
+  primaryGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.primary },
+  idleMark: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1],
+  },
+  idleGlyph: { width: themeSpace[3], height: themeSpace[3], color: sidebar.faintText },
+  warningGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.statusWarning },
+  smallGlyph: { width: themeSpace[3], height: themeSpace[3], flexShrink: 0 },
+  /** A row's trailing meta: a quiet line that never wraps. */
+  trailingMeta: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    color: sidebar.faintText,
+  },
+  /** A clipped label. */
+  clipped: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  /** The owner's avatar in a row's meta line. */
+  ownerAvatar: { borderRadius: themeRadius.sm, objectFit: 'cover' },
+  /** The branch segment of a row's meta line. */
+  branchRow: { display: 'flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1] },
+  /** A number that never changes width. */
+  tabular: { flexShrink: 0, userSelect: 'none', fontVariantNumeric: 'tabular-nums' },
+  /** The tree row's own box. */
+  treeRow: {
+    display: 'flex',
+    height: sidebar.sectionHeaderHeight,
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+  },
+  /** The tree row's trailing slot. */
+  treeAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  loadingStatus: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
+  listStack: { display: 'flex', flexDirection: 'column' },
+  listSpacing: { marginBottom: { default: themeSpace[2.5], ':last-child': 0 } },
+  /** The tree trunk's own pixel: it owns the list's 1px gap. */
+  treeTrunk: {
+    position: 'relative',
+    minWidth: 0,
+    paddingBottom: '1px',
+    marginBottom: '-1px',
+  },
+  /** A row's meta line. */
+  metaLine: { display: 'flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
+  /** The skeleton: the section's own shape, empty. */
+  skeletonSection: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+  skeletonHeader: {
+    position: 'relative',
+    display: 'flex',
+    height: themeSpace[7],
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+  },
+  skeletonIconBox: {
+    display: 'flex',
+    height: themeSpace[5],
+    width: themeSpace[5],
+    flexShrink: 0,
+    alignItems: 'center',
+  },
+  skeletonIcon: { width: themeSpace[3.5], height: themeSpace[3.5], borderRadius: themeRadius.sm },
+  skeletonTitle: { height: themeSpace[3], width: '6rem' },
+  skeletonRows: { display: 'flex', flexDirection: 'column', gap: '1px' },
+  skeletonRow: {
+    display: 'flex',
+    height: themeSpace[7],
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[2],
+  },
+  skeletonAvatar: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+  },
+  skeletonLine: { height: themeSpace[3], minWidth: 0 },
+  skeletonTail: { marginLeft: 'auto', height: themeSpace[3], width: themeSpace[8], flexShrink: 0 },
+});
 
 /**
  * Shared building blocks for the single-line sidebar session rows. All three
@@ -58,10 +503,11 @@ import { sidebarSurface } from './sidebar-surface';
  * flat Updated list in `sidebar-updated-task-list.tsx`) render the same anatomy,
  * so the pieces live here once instead of being copied three times.
  *
- * Row anatomy: `[① tree affordance | more][② author avatar? + title][③ status | mergeable? + worktree? + PR icon? | archive]`.
+ * Row anatomy: `[① tree affordance][② author avatar? + title][③ status | mergeable? + worktree? + PR icon? | ⋯ archive]`.
  * The author avatar (`SessionRowAuthorAvatar`) only appears in team ("All Tasks") scope on a
  * multi-member workspace; otherwise the title owns the leading edge of slot ②. The leading slot
- * stays reserved even when empty (the ⋯ menu button reveals there on hover). A local worktree
+ * stays reserved even when empty so flat and nested rows keep one title edge; the ⋯ menu button
+ * now reveals in the end slot, immediately before Archive. A local worktree
  * session shows a faint worktree glyph (`SessionRowWorktreeIndicator`) inside the metric cluster,
  * immediately before the PR icon (taking the PR's right-edge spot when there is no PR);
  * GitHub sessions are always worktrees so they never show it. The full
@@ -72,8 +518,8 @@ import { sidebarSurface } from './sidebar-surface';
  * REPLACES the whole resting metric cluster there, so an active row reads
  * `[title][status]` and nothing else competes with it. Only a resting row shows
  * metrics, where PR status owns the right edge when present. Line totals stay
- * off the row (hover card only). Archive replaces the trailing content on hover, so the
- * row's rightmost mark never shifts. The leading slot (①) is therefore free to
+ * off the row (hover card only). The ⋯ and Archive actions replace the trailing content on
+ * hover, so the row's rightmost mark never shifts. The leading slot (①) is therefore free to
  * ALWAYS draw the opened-by tree: a running or unread child keeps its ├/└ and an
  * active opener keeps its disclosure.
  */
@@ -94,7 +540,7 @@ function MaskedPrCiIcon({
   verdict,
   className,
 }: {
-  BaseIcon: LucideIcon;
+  BaseIcon: GitHostIconComponent;
   VerdictIcon: LucideIcon | null;
   baseToneClassName: string;
   verdict: PrCiVerdict;
@@ -102,19 +548,20 @@ function MaskedPrCiIcon({
 }) {
   const maskId = `pr-ci-${verdict}-${useId().replaceAll(':', '')}`;
   const isRunning = verdict === 'pending';
-  const verdictToneClassName =
+  const verdictToneClassName = stylex.props(
     verdict === 'success'
-      ? 'text-status-success'
+      ? rowParts.verdictSuccess
       : verdict === 'failure'
-        ? 'text-destructive'
-        : 'text-status-warning';
+        ? rowParts.verdictFailure
+        : rowParts.verdictWarning
+  ).className;
 
   return (
     <svg
       viewBox="0 0 16 16"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={cn('h-4 w-4 shrink-0', className)}
+      className={cn(stylex.props(rowParts.prIcon).className, className)}
       data-pr-ci-verdict={verdict}
       aria-hidden="true"
     >
@@ -156,7 +603,15 @@ const SEND_RING_SHIMMER_LENGTH = 5;
  * size the same ring turns with a quarter arc. The turn rides an HTML wrapper,
  * like `@lody/ui`'s Spinner: a rotating svg does not composite at DPR≠1.
  */
-export function SessionSendProgressRing({ progress }: { progress?: number }) {
+export function SessionSendProgressRing({
+  progress,
+  className,
+  xstyle,
+}: {
+  progress?: number;
+  className?: string;
+  xstyle?: stylex.StyleXStyles;
+}) {
   const known = typeof progress === 'number';
   const filled = known ? Math.min(100, Math.max(4, progress)) : 25;
   const maskId = `session-send-ring-${useId().replace(/:/g, '')}`;
@@ -172,13 +627,19 @@ export function SessionSendProgressRing({ progress }: { progress?: number }) {
   };
   return (
     <span
-      className={cn(
-        'flex h-3 w-3 text-primary',
-        !known && 'animate-spin [animation-duration:1.2s] motion-reduce:animate-none'
+      {...withClassName(
+        stylex.props(rowParts.sendRing, !known && rowParts.sendSpinning, xstyle),
+        className
       )}
+
       data-session-send-ring={known ? 'determinate' : 'indeterminate'}
     >
-      <svg viewBox="0 0 12 12" className="h-full w-full" fill="none" aria-hidden="true">
+      <svg
+        viewBox="0 0 12 12"
+        {...stylex.props(rowParts.sendCanvas)}
+        fill="none"
+        aria-hidden="true"
+      >
         <circle
           cx="6"
           cy="6"
@@ -190,7 +651,7 @@ export function SessionSendProgressRing({ progress }: { progress?: number }) {
         <circle
           {...arc}
           stroke="currentColor"
-          className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+          {...stylex.props(rowParts.sendArc, rowParts.sendArcStill)}
         />
         {known ? (
           <>
@@ -208,7 +669,7 @@ export function SessionSendProgressRing({ progress }: { progress?: number }) {
               strokeDasharray={`${SEND_RING_SHIMMER_LENGTH} ${SEND_RING_CIRCUMFERENCE}`}
               transform="rotate(-90 6 6)"
               mask={`url(#${maskId})`}
-              className="motion-reduce:hidden"
+              {...stylex.props(rowParts.sendShimmer)}
               data-session-send-shimmer=""
             >
               <animate
@@ -229,9 +690,10 @@ export function SessionSendProgressRing({ progress }: { progress?: number }) {
 /**
  * ③ The 14px status mark, rendered at the row's TRAILING edge inside
  * {@link SidebarRowEndSlot}. Single-mark priority:
- * `sendFailed > waitingPermission > isWorking > sending > hasUnread`. A failed
- * local send outranks everything because nothing else will retry it; an upload
- * in progress yields to the agent's own activity. Returns `null` when the
+ * `sendFailed > waitingPermission > needsAttention > isWorking > sending > hasFailedTurn > hasUnread`. A failed
+ * local send outranks everything because nothing else will retry it; live agent activity
+ * (`waitingPermission`, `isWorking`) outranks an unseen failed turn so active work in another
+ * tab is never masked. Returns `null` when the
  * session is idle and read, which is what lets the end slot fall back to its
  * resting metric cluster (diff / worktree / PR) — a row shows one or the other,
  * never both.
@@ -243,14 +705,23 @@ export function SessionSendProgressRing({ progress }: { progress?: number }) {
  */
 export function SessionRowStatusIndicator({
   isWaitingPermission,
+  needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
   sendProgress,
   sendLabel,
+  prMergePhase,
+  prMergeLabel,
+  statusLabel,
 }: {
   isWaitingPermission?: boolean;
+  /** Something Lody ran for this session stopped and needs the person (Auto delivery). */
+  needsAttention?: boolean;
   isWorking?: boolean;
+  /** Latest finished turn failed and has not been closed or viewed yet. */
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   /** Renderer-local state of this session's held (in-memory) sends. */
   sendState?: SessionSendState | null;
@@ -258,28 +729,51 @@ export function SessionRowStatusIndicator({
   sendProgress?: number;
   /** Spoken name of the send mark ("Sending · 12.4 MB / 38.0 MB"). */
   sendLabel?: string;
+  prMergePhase?: Exclude<SessionPrMergePhase, 'merged'> | null;
+  prMergeLabel?: string;
+  /** Fallback accessible label & hover title (e.g. folded children summary). */
+  statusLabel?: string;
 }) {
   let icon: ReactNode = null;
   let label: string | undefined;
+  let showingFailedTurn = false;
 
   if (sendState === 'failed') {
-    icon = <CircleAlert className="h-3 w-3 text-destructive" strokeWidth={2.25} />;
-    label = sendLabel;
+    icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
+    label = sendLabel ?? statusLabel;
+  } else if (prMergePhase === 'failed') {
+    icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
+    label = prMergeLabel ?? statusLabel;
   } else if (isWaitingPermission === true) {
-    icon = <Hand className="h-3 w-3 text-primary" />;
+    icon = <Hand {...stylex.props(rowParts.primaryGlyph)} />;
+    label = statusLabel;
+  } else if (needsAttention === true && isWorking !== true) {
+    icon = <CircleAlert {...stylex.props(rowParts.warningGlyph)} strokeWidth={2.25} />;
+    label = statusLabel;
   } else if (isWorking !== true && sendState === 'sending') {
     icon = <SessionSendProgressRing progress={sendProgress} />;
-    label = sendLabel;
-  } else if (isWorking === true || hasUnreadMessages === true) {
+    label = sendLabel ?? statusLabel;
+  } else if (isWorking !== true && prMergePhase === 'merging') {
+    icon = <SessionSendProgressRing xstyle={rowParts.prMerged} />;
+    label = prMergeLabel ?? statusLabel;
+  } else if (isWorking === true) {
     // Working grid, the working → unread "done" transition, and the unread dot
     // are one component so it stays mounted across that change and can see it.
     icon = (
       <WorkingStatusMark
-        working={isWorking === true}
+        working={true}
         unread={hasUnreadMessages === true}
-        className="text-primary"
+        {...stylex.props(rowParts.primary)}
       />
     );
+    label = statusLabel;
+  } else if (hasFailedTurn === true) {
+    icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
+    label = statusLabel;
+    showingFailedTurn = true;
+  } else if (hasUnreadMessages === true) {
+    icon = <WorkingStatusMark working={false} unread={true} {...stylex.props(rowParts.primary)} />;
+    label = statusLabel;
   }
 
   if (!icon) return null;
@@ -288,9 +782,12 @@ export function SessionRowStatusIndicator({
     <div
       data-session-row-indicator=""
       data-session-send-state={sendState ?? undefined}
+      data-session-pr-merge-phase={prMergePhase ?? undefined}
+      data-session-failed-turn={showingFailedTurn ? '' : undefined}
       role={label ? 'img' : undefined}
       aria-label={label}
-      className="flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+      title={label}
+      {...stylex.props(rowParts.statusMark)}
     >
       {icon}
     </div>
@@ -300,11 +797,44 @@ export function SessionRowStatusIndicator({
 /** True when {@link SessionRowStatusIndicator} would draw a mark for this row. */
 function hasSessionRowStatus({
   isWaitingPermission,
+  needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
-}: SessionRowStatusFlags): boolean {
-  return Boolean(isWaitingPermission || isWorking || hasUnreadMessages || sendState);
+  prMergePhase,
+}: SessionRowStatusFlags & {
+  needsAttention?: boolean;
+  hasFailedTurn?: boolean;
+  prMergePhase?: Exclude<SessionPrMergePhase, 'merged'> | null;
+}): boolean {
+  return Boolean(
+    isWaitingPermission ||
+    needsAttention ||
+    isWorking ||
+    hasFailedTurn ||
+    hasUnreadMessages ||
+    sendState ||
+    prMergePhase
+  );
+}
+
+function useSessionPrMergeLabel(status: SessionPrMergeStatus | null): string | undefined {
+  const { t } = useTranslation();
+  if (!status || status.phase === 'merged') return undefined;
+  if (status.phase === 'merging') {
+    return status.prNumber
+      ? t('sessions.prMergeStatus.mergingNumber', 'Merging PR #{{number}}…', {
+          number: status.prNumber,
+        })
+      : t('sessions.prMergeStatus.merging', 'Merging PR…');
+  }
+  const base = status.prNumber
+    ? t('sessions.prMergeStatus.failedNumber', 'Failed to merge PR #{{number}}', {
+        number: status.prNumber,
+      })
+    : t('sessions.prMergeStatus.failed', 'Failed to merge PR');
+  return status.error ? `${base}: ${status.error}` : base;
 }
 
 /**
@@ -333,7 +863,7 @@ export function useSessionUnsentNewConversation(sessionId: string | undefined): 
 }
 
 /** Title colour for a row whose conversation has not been sent yet. */
-export const SIDEBAR_UNSENT_TITLE_CLASS = 'text-sidebar-foreground-muted';
+export const SIDEBAR_UNSENT_TITLE_CLASS = stylex.props(rowParts.unsentTitle).className ?? '';
 
 /** A row title span that mutes itself while its conversation is unsent. */
 export function SidebarSessionTitleText({
@@ -366,18 +896,20 @@ export function SidebarSessionTitleText({
  * CI verdict badge read identically on both platforms.
  */
 /** A filter, not opacity: the mark keeps its full lightness, only its hue is muted. */
-const SIDEBAR_PR_ICON_COMPACT_CLASS = 'saturate-[0.55]';
-/** Sidebar PR marks read as one quiet glyph; only the CI verdict keeps a hue. */
-const SIDEBAR_PR_ICON_COMPACT_TONE_CLASS = 'text-sidebar-foreground-muted';
+const SIDEBAR_PR_ICON_COMPACT_CLASS = stylex.props(rowParts.compactPr).className;
 
 export function SessionPrIcon({
   prStatus,
   prCiState,
+  provider,
+  prUrl,
   compact = false,
   className,
 }: {
-  prStatus: PrStatus;
+  prStatus: PrDisplayStatus;
   prCiState?: SessionPullRequestCiState | null;
+  provider?: GitHostKind | null;
+  prUrl?: string | null;
   /**
    * Sidebar rows: a 12px mark (14px with a CI verdict) at reduced saturation, so
    * the GitHub status hues stay readable without outshining the titles.
@@ -385,8 +917,23 @@ export function SessionPrIcon({
   compact?: boolean;
   className?: string;
 }) {
-  const meta = PR_STATUS_META[prStatus] ?? PR_STATUS_META.open;
+  const presentation = provider
+    ? getGitHostPresentation(provider)
+    : resolveGitHostPresentationFromUrl(prUrl);
+  const meta = presentation.getStatusVisual(prStatus);
   const BaseIcon = meta.icon;
+  const toneClassName =
+    stylex.props(
+      prStatus === 'merged'
+        ? rowParts.prMerged
+        : prStatus === 'closed'
+          ? rowParts.prClosed
+          : prStatus === 'draft'
+            ? rowParts.prDraft
+            : prStatus === 'queued'
+              ? rowParts.prQueued
+              : rowParts.prOpen
+    ).className ?? '';
   const verdict: PrCiVerdict | null =
     prCiState === 's'
       ? 'success'
@@ -406,33 +953,43 @@ export function SessionPrIcon({
           ? CircleDot
           : null;
 
-  if (verdict && (VerdictIcon || verdict === 'pending')) {
-    return (
+  const mark =
+    verdict && (VerdictIcon || verdict === 'pending') ? (
       <MaskedPrCiIcon
         BaseIcon={BaseIcon}
         VerdictIcon={VerdictIcon}
-        baseToneClassName={compact ? SIDEBAR_PR_ICON_COMPACT_TONE_CLASS : meta.iconColorClassName}
+        baseToneClassName={toneClassName}
         verdict={verdict}
         className={cn(
           compact && SIDEBAR_PR_ICON_COMPACT_CLASS,
-          compact && 'h-3.5 w-3.5',
-          prStatus === 'merged' && 'translate-x-px',
+          compact && stylex.props(rowParts.fullPr).className,
+          prStatus === 'merged' && stylex.props(rowParts.mergedPr).className,
           className
         )}
       />
+    ) : (
+      <BaseIcon
+        className={cn(
+          stylex.props(compact ? rowParts.smallPr : rowParts.fullPr, rowParts.shrink).className,
+          compact && SIDEBAR_PR_ICON_COMPACT_CLASS,
+          toneClassName,
+          className
+        )}
+        strokeWidth={2.25}
+        aria-hidden="true"
+      />
     );
-  }
+
+  // Sidebar rows park this mark in `SidebarRowEndSlot`, which right-aligns
+  // anything narrower than its reserve (the archive target). A Mergeable
+  // pill widens that cluster past the reserve and the mark keeps the trailing
+  // edge. Hold the compact mark in a box the same size as the reserve so the
+  // pill grows to the left and the mark stays put.
+  if (!compact) return mark;
   return (
-    <BaseIcon
-      className={cn(
-        compact ? ['h-3 w-3', SIDEBAR_PR_ICON_COMPACT_CLASS] : 'h-3.5 w-3.5',
-        'shrink-0',
-        compact ? SIDEBAR_PR_ICON_COMPACT_TONE_CLASS : meta.iconColorClassName,
-        className
-      )}
-      strokeWidth={2.25}
-      aria-hidden="true"
-    />
+    <span data-session-pr-icon-anchor="" {...stylex.props(rowParts.prAnchor)}>
+      {mark}
+    </span>
   );
 }
 
@@ -474,7 +1031,7 @@ export function SessionRowAuthorAvatar({
   author?: { name?: string | null; image?: string | null } | null;
 }) {
   if (!author) return null;
-  return <UserAvatar user={author} size="small" className="shrink-0" />;
+  return <UserAvatar user={author} size="small" {...stylex.props(rowParts.shrink)} />;
 }
 
 /**
@@ -492,7 +1049,18 @@ export function SessionRowAuthorAvatar({
  * just be noise — the GitHub row surface (`task-list.tsx`) never renders it, and the
  * mixed Updated list gates it on the local row kind. Renders nothing otherwise.
  */
-export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boolean }) {
+export function SessionRowWorktreeIndicator({
+  isWorktree,
+  atEnd = false,
+}: {
+  isWorktree?: boolean;
+  /**
+   * The glyph is the cluster's last mark (no PR icon after it). It then takes the
+   * PR icon's centred 20px column, so its centre lines up with the PR icons and
+   * status marks of the rows around it instead of sitting flush right.
+   */
+  atEnd?: boolean;
+}) {
   const { t } = useTranslation();
   if (!isWorktree) return null;
   const label = t('sessions.infoCard.worktree', 'Worktree');
@@ -500,8 +1068,8 @@ export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boole
     <Tooltip.Root>
       <Tooltip.Trigger
         render={
-          <span className="inline-flex shrink-0 items-center text-sidebar-foreground-muted/45">
-            <WorktreeIcon className="h-3 w-3" aria-label={label} />
+          <span {...stylex.props(rowParts.trailingMeta, atEnd && rowParts.prAnchor)}>
+            <WorktreeIcon {...stylex.props(rowParts.smallGlyph)} aria-label={label} />
           </span>
         }
       />
@@ -540,12 +1108,49 @@ export function SessionRowOpenedByMenuItems({
         <ContextMenu.Item
           icon={
             <ChevronDown
-              className={cn('transition-transform', opener.expanded ? 'rotate-0' : '-rotate-90')}
+              {...stylex.props(
+                rowParts.menuChevron,
+                opener.expanded ? rowParts.expanded : rowParts.collapsed
+              )}
             />
           }
           onClick={opener.onToggle}
         >
           {opener.label}
+        </ContextMenu.Item>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Context-menu actions for adjusting a root conversation's logical parent
+ * (`SessionMeta.parentConversationId`): attach/change parent via the picker
+ * dialog, or detach an attached conversation as standalone.
+ */
+export function SessionRowParentMenuItems({
+  hasParent,
+  onSetParent,
+  onDetachParent,
+}: {
+  hasParent: boolean;
+  onSetParent?: () => void;
+  onDetachParent?: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!onSetParent && !(hasParent && onDetachParent)) return null;
+  return (
+    <>
+      {onSetParent ? (
+        <ContextMenu.Item icon={GitBranchPlus} onClick={onSetParent}>
+          {hasParent
+            ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+            : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…')}
+        </ContextMenu.Item>
+      ) : null}
+      {hasParent && onDetachParent ? (
+        <ContextMenu.Item icon={Unlink} onClick={onDetachParent}>
+          {t('sessions.contextMenu.detachFromParent', 'Detach as standalone')}
         </ContextMenu.Item>
       ) : null}
     </>
@@ -559,9 +1164,25 @@ export function SessionRowOpenedByMenuItems({
  * layout and paint for rows scrolled out of the sidebar: a full-app restyle
  * measured 25ms before and 8.6ms after. Rows must keep drawing inside their own
  * box (focus rings are `ring-inset`), because the property also applies paint
- * containment. The rule lives in `tailwind/index.css` (`sidebar-row-list`).
+ * containment. The rule lives in `style/index.css` (`sidebar-row-list`).
  */
-export const SIDEBAR_ROW_LIST_CLASS = 'flex flex-col gap-px sidebar-row-list';
+export const SIDEBAR_ROW_LIST_CLASS = `${stylex.props(rowParts.rowList).className} sidebar-row-list`;
+
+/**
+ * A project-like row's hover controls (⋯, new chat, drag handle): hidden until
+ * the row is hovered or its menu is open. Shared by local projects and
+ * Project groups so the two rows behave alike.
+ */
+export const SIDEBAR_HOVER_ACTION_CLASS = stylex.props(
+  rowParts.hoverAction,
+  rowParts.hoverActionFocus
+).className;
+
+/**
+ * The trigger itself stays pressed-looking while its menu is open, not just the
+ * row around it. Only the ⋯ opens a menu — the compose button beside it does not.
+ */
+export const SIDEBAR_MENU_TRIGGER_OPEN_CLASS = stylex.props(rowParts.menuPressed).className;
 
 /**
  * Marks one flat-list row with opened-by tree depth. `gutter={false}` leaves
@@ -585,12 +1206,52 @@ export function SessionOpenedByTreeRow({
       // at every row. The wrapper owns that pixel as its own padding and gives it
       // back with a negative margin, so the pitch is unchanged and the trunk's last
       // pixel lands inside the box that clips it.
-      className="relative min-w-0 pb-px -mb-px"
+      {...stylex.props(rowParts.treeTrunk)}
       data-session-tree-depth={depth}
       data-session-tree-indent={depth === 1 ? 'child' : undefined}
     >
       {children}
     </div>
+  );
+}
+
+/**
+ * ③ The hover-revealed ⋯ action. It opens the row's ordinary right-click menu from
+ * a left click by re-dispatching `contextmenu` at its own corner, so the button and
+ * the right-click gesture can never diverge. `SidebarRowEndSlot` reserves its own
+ * 20px column left of Archive, so the trigger sits on the row's own fill with the
+ * title already truncated before it. The pressed tint is an inset shadow.
+ */
+export function SessionRowMenuButton({
+  label,
+  /** Which group's hover reveals the button — e.g. 'group-hover/row:...' for named groups. */
+  revealClassName = stylex.props(rowParts.reveal).className,
+}: {
+  label: string;
+  revealClassName?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      onClick={(event) => {
+        // Open the row's existing right-click menu from a left click on ⋯.
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        event.currentTarget.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: Math.round(rect.left),
+            clientY: Math.round(rect.bottom),
+          })
+        );
+      }}
+      className={cn(stylex.props(rowParts.menuButton).className, revealClassName)}
+    >
+      <MoreHorizontal {...stylex.props(rowParts.fullPr)} />
+    </button>
   );
 }
 
@@ -607,7 +1268,7 @@ export function SidebarRowArchiveButton({
   confirmLabel,
   onConfirm,
   /** Which group's hover reveals the button — e.g. 'group-hover/row:...' for named groups. */
-  revealClassName = 'group-hover:opacity-100 group-hover:pointer-events-auto group-data-[menu-open]:opacity-100 group-data-[menu-open]:pointer-events-auto',
+  revealClassName,
 }: {
   label: string;
   confirmLabel: string;
@@ -622,16 +1283,81 @@ export function SidebarRowArchiveButton({
           <SidebarConfirmArchiveButton
             label={label}
             confirmLabel={confirmLabel}
-            className={cn(
-              'absolute right-0 top-0 z-20 opacity-0 pointer-events-none',
-              revealClassName
-            )}
+            // Override the shared button's confirming-state relative positioning.
+            xstyle={rowParts.archive}
+            className={revealClassName ?? stylex.props(rowParts.reveal).className}
             onConfirm={onConfirm}
           />
         }
       />
       <Tooltip.Content side="top">{label}</Tooltip.Content>
     </Tooltip.Root>
+  );
+}
+
+/**
+ * A single-click counterpart to {@link SidebarRowArchiveButton} for a
+ * non-destructive row action (for example the Status view's "mark as
+ * completed"): same right-edge slot and hover reveal, but one press commits —
+ * nothing here needs the archive button's two-step confirm.
+ */
+export function SidebarRowActionButton({
+  label,
+  icon,
+  onConfirm,
+  /** Which group's hover reveals the button — e.g. 'group-hover/row:...' for named groups. */
+  revealClassName = stylex.props(rowParts.reveal).className,
+}: {
+  label: string;
+  icon: ReactNode;
+  onConfirm: () => void;
+  revealClassName?: string;
+}) {
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        delay={500}
+        render={
+          <button
+            type="button"
+            aria-label={label}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onConfirm();
+            }}
+            className={cn(stylex.props(rowParts.actionButton).className, revealClassName)}
+          >
+            {icon}
+          </button>
+        }
+      />
+      <Tooltip.Content side="top">{label}</Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
+/**
+ * Conversations that draw the display-only idle mark (Focus or pinned, quiet for
+ * seven days, not working and not waiting). `loro-app-sidebar.tsx` provides it,
+ * stable by content, from the shared Status view rule; rows read it in the end
+ * slot so every organize mode marks the same conversations.
+ */
+export const SidebarIdleSessionsContext = createContext<ReadonlySet<string>>(new Set());
+
+/** The low-emphasis idle mark: a faint moon left of the row's resting content. */
+export function SessionRowIdleMark() {
+  const { t } = useTranslation();
+  return (
+    <span
+      data-session-idle=""
+      role="img"
+      aria-label={t('sidebar.status.idle', 'Idle')}
+      title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
+      {...stylex.props(rowParts.statusMark)}
+    >
+      <Moon {...stylex.props(rowParts.idleGlyph)} aria-hidden="true" />
+    </span>
   );
 }
 
@@ -645,75 +1371,195 @@ export function SidebarRowArchiveButton({
  * info card, and collapsing them keeps the right edge to a single 14px mark
  * instead of a cluster that competes with it and eats the title.
  *
- * Archive is absolutely overlaid on hover, so a wide rest cluster never causes
- * layout movement. When the rest content is absent but Archive is available, it still
- * reserves the action's 20px hit target.
+ * The hover actions (the ⋯ menu, then Archive) are absolutely overlaid on hover, so a
+ * wide rest cluster never causes layout movement. The slot reserves one 20px
+ * column per action even when no rest content shows, so the ⋯ stays inside the
+ * row's trailing edge instead of overlaying the title. The slot paints no fill
+ * of its own: the title is a flex sibling that truncates before it, so the
+ * actions sit directly on the row's hover or selection fill.
  */
 export function SidebarRowEndSlot({
   sessionId,
+  selected = false,
   isWaitingPermission,
+  needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
+  foldedChildrenActivity,
+  prStatus,
   restIcon,
+  menu,
   archive,
   /** Fade the rest icon while hovering (match the row's group, e.g. 'group-hover/row:opacity-0'). */
-  fadeClassName = 'group-hover:opacity-0 group-data-[menu-open]:opacity-0',
+  fadeClassName = stylex.props(rowParts.fade).className,
 }: {
   /**
    * Reads this session's local send status here, in the leaf, so upload
    * progress re-renders only the slot and never the memoized row around it.
    */
   sessionId?: string;
+  /** Whether the hosting row is currently selected, used to tune pill contrast. */
+  selected?: boolean;
   isWaitingPermission?: boolean;
+  needsAttention?: boolean;
   isWorking?: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
+  /** Status of hidden sub-conversations when this opener row is folded. */
+  foldedChildrenActivity?: SidebarGroupActivity | null;
+  prStatus?: PrDisplayStatus | null;
   restIcon?: ReactNode;
+  /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
+  menu?: ReactNode;
   archive?: ReactNode;
   fadeClassName?: string;
 }) {
+  const foldedDescription = useSidebarGroupActivityDescription(foldedChildrenActivity);
+  const foldedFlags = sidebarGroupActivityToStatusFlags(foldedChildrenActivity);
+
+  const effectiveWaiting = isWaitingPermission === true || foldedFlags.isWaitingPermission;
+  const effectiveWorking = isWorking === true || foldedFlags.isWorking;
+  const effectiveFailedTurn = hasFailedTurn === true || foldedFlags.hasFailedTurn;
+  const effectiveUnread = hasUnreadMessages === true || foldedFlags.hasUnreadMessages;
+
   // The end slot outlives the status mark, so the hand-over hold lives here.
-  const drawWorking = useWorkingHandOver(isWorking === true, hasUnreadMessages === true);
+  const drawWorking = useWorkingHandOver(effectiveWorking, effectiveUnread, effectiveFailedTurn);
   const sendStatus = useAtomValue(sessionSendStatusAtomFamily(sessionId ?? ''));
+  const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
+  const shortcut = useSidebarRowShortcut(sessionId);
   const sendLabel = useSessionSendLabel(sendStatus);
-  const restContent = hasSessionRowStatus({
+  const prMergeLabel = useSessionPrMergeLabel(prMergeStatus);
+  const effectiveSendState: SessionSendState | null =
+    sendStatus?.state === 'failed' || foldedFlags.sendState === 'failed'
+      ? 'failed'
+      : (sendStatus?.state ?? foldedFlags.sendState);
+  const activePrMergePhase =
+    prMergeStatus?.phase === 'merging' || prMergeStatus?.phase === 'failed'
+      ? prMergeStatus.phase
+      : null;
+  // Only attribute the indicator's hover/aria label to folded children when their
+  // winning priority matches or outranks the parent's own mark.
+  const ownPriority = sessionRowStatusPriority({
     isWaitingPermission,
-    isWorking: drawWorking,
+    isWorking,
+    hasFailedTurn,
     hasUnreadMessages,
-    sendState: sendStatus?.state,
-  }) ? (
+    sendState: sendStatus?.state ?? null,
+  });
+  const foldedPriority = sessionRowStatusPriority(foldedFlags);
+  const statusLabel =
+    foldedDescription && foldedPriority > 0 && foldedPriority >= ownPriority
+      ? foldedDescription
+      : undefined;
+  const showStatus =
+    !shortcut &&
+    hasSessionRowStatus({
+      isWaitingPermission: effectiveWaiting,
+      needsAttention,
+      isWorking: drawWorking,
+      hasFailedTurn: effectiveFailedTurn,
+      hasUnreadMessages: effectiveUnread,
+      sendState: effectiveSendState,
+      prMergePhase: activePrMergePhase,
+    });
+  // Idle is the quietest fact a row carries: any status mark replaces it, and it
+  // sits beside (never instead of) the resting metrics.
+  const idle = useContext(SidebarIdleSessionsContext).has(sessionId ?? '');
+  const restWithIdle =
+    idle && restIcon ? (
+      <span {...stylex.props(rowParts.idleMark)}>
+        <SessionRowIdleMark />
+        {restIcon}
+      </span>
+    ) : idle ? (
+      <SessionRowIdleMark />
+    ) : (
+      restIcon
+    );
+  const restContent = shortcut ? (
+    <SidebarShortcutPill index={shortcut.index} platform={shortcut.platform} selected={selected} />
+  ) : showStatus ? (
     <SessionRowStatusIndicator
-      isWaitingPermission={isWaitingPermission}
+      isWaitingPermission={effectiveWaiting}
+      needsAttention={needsAttention}
       isWorking={drawWorking}
-      hasUnreadMessages={hasUnreadMessages}
-      sendState={sendStatus?.state}
-      sendProgress={sendStatus && sendStatus.totalBytes > 0 ? sendStatus.progress : undefined}
+      hasFailedTurn={effectiveFailedTurn}
+      hasUnreadMessages={effectiveUnread}
+      sendState={effectiveSendState}
+      sendProgress={
+        sendStatus?.state === 'sending' && sendStatus.totalBytes > 0
+          ? sendStatus.progress
+          : undefined
+      }
       sendLabel={sendLabel}
+      prMergePhase={activePrMergePhase}
+      prMergeLabel={prMergeLabel}
+      statusLabel={statusLabel}
     />
+  ) : prMergeStatus?.phase === 'merged' ? (
+    <SessionPrIcon compact prStatus="merged" />
+  ) : prMergeStatus?.phase === 'queued' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued' ? (
+    <SessionPrIcon compact prStatus="queued" />
   ) : (
-    restIcon
+    restWithIdle
   );
   const hasRest = Boolean(restContent);
+  const showActions = !shortcut && (Boolean(menu) || Boolean(archive));
   // Reserve the action hit target whenever something can occupy it; otherwise the
-  // slot sizes to its resting content (for example, a PR icon).
-  const reserve = hasRest || Boolean(archive);
+  // slot sizes to its resting content (for example, a PR icon). Each revealed
+  // action owns one 20px column: ⋯ parks left of Archive, so a pair needs two —
+  // one column would leave the ⋯ absolutely positioned over the title's tail.
+  const actionColumns = showActions ? (menu ? 1 : 0) + (archive ? 1 : 0) : 0;
+  const reserve = hasRest || showActions;
+  const endSlotStyle = stylex.props(
+    rowParts.endSlot,
+    reserve
+      ? actionColumns > 1
+        ? rowParts.endReserveMultiple
+        : rowParts.endReserve
+      : rowParts.emptySlot
+  );
   return (
     // pointer-events-none so the resting PR icon area still passes clicks through to
-    // the row's navigation; the Archive button re-enables pointer events on hover.
-    <div
-      data-session-row-end-slot=""
-      className={cn(
-        'relative flex h-5 shrink-0 items-center justify-center pointer-events-none',
-        reserve ? 'min-w-5' : 'w-0'
-      )}
-    >
+    // the row's navigation; the hover action buttons re-enable pointer events on hover.
+    // justify-end keeps a narrower resting mark's right edge exactly where the
+    // revealed action lands, so the row's rightmost mark never shifts on hover.
+    <div data-session-row-end-slot="" {...endSlotStyle}>
       {hasRest ? (
+        // A status mark centres in one 20px column, the same column the revealed
+        // actions and a folded group's mark centre their 14px icons in, so it
+        // lines up with both instead of sitting 3px right of them.
         <span
-          className={cn('flex', archive && cn('transition-opacity duration-100', fadeClassName))}
+          className={cn(
+            stylex.props(
+              rowParts.rest,
+              showStatus && rowParts.restStatus,
+              showActions && rowParts.restFade
+            ).className,
+            showActions && fadeClassName
+          )}
         >
           {restContent}
         </span>
       ) : null}
-      {archive}
+      {!shortcut && menu ? (
+        // The ⋯ shares Archive's 20px column when Archive is absent, and parks one
+        // column to its left when both reveal — the pair stays flush at the right edge.
+        <span
+          data-session-row-menu=""
+          {...stylex.props(
+            rowParts.menuSlot,
+            archive ? rowParts.menuBeforeArchive : rowParts.menuAtEnd
+          )}
+        >
+          {menu}
+        </span>
+      ) : null}
+      {!shortcut ? archive : null}
     </div>
   );
 }
@@ -721,21 +1567,23 @@ export function SidebarRowEndSlot({
 type SessionRowStatusFlags = {
   isWaitingPermission?: boolean;
   isWorking?: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   sendState?: SessionSendState | null;
 };
 
 /**
- * What a folded group hides, counted by the mark each hidden row would draw:
- * a row counts once, under its own priority
- * (`failed > waiting > working > sending > unread`), so the numbers add up to
- * the rows that are asking for attention.
+ * What a folded group or folded opener hides, counted by the mark each hidden
+ * row would draw: a row counts once, under its own priority
+ * (`failed > waiting > working > sending > failedTurn > unread`), so the
+ * numbers add up to the rows that are asking for attention.
  */
 export type SidebarGroupActivity = {
   failed: number;
   waiting: number;
   working: number;
   sending: number;
+  failedTurn: number;
   unread: number;
 };
 
@@ -744,54 +1592,134 @@ export const EMPTY_SIDEBAR_GROUP_ACTIVITY: SidebarGroupActivity = Object.freeze(
   waiting: 0,
   working: 0,
   sending: 0,
+  failedTurn: 0,
   unread: 0,
 });
 
-/**
- * Joins each row with the local send state of its session. Group summaries take
- * the progress-free `sessionSendStatesAtom` map, so a layout-level group
- * re-renders on send start, failure and completion, never on upload progress.
- */
-export function withSessionSendStates<Row extends SessionRowStatusFlags>(
-  rows: Iterable<Row>,
-  getSessionId: (row: Row) => string,
-  sendStates: Readonly<Record<string, SessionSendState>>
-): Row[] {
-  const joined: Row[] = [];
-  for (const row of rows) {
-    const sendState = sendStates[getSessionId(row)];
-    joined.push(sendState ? { ...row, sendState } : row);
-  }
-  return joined;
+export type ResolvedSessionRowStatusFlags = {
+  isWaitingPermission: boolean;
+  isWorking: boolean;
+  hasFailedTurn: boolean;
+  hasUnreadMessages: boolean;
+  sendState: SessionSendState | null;
+};
+
+/** Single authoritative conversion from aggregated counts to row status flags. */
+export function sidebarGroupActivityToStatusFlags(
+  activity: SidebarGroupActivity | null | undefined
+): ResolvedSessionRowStatusFlags {
+  return {
+    isWaitingPermission: (activity?.waiting ?? 0) > 0,
+    isWorking: (activity?.working ?? 0) > 0,
+    hasFailedTurn: (activity?.failedTurn ?? 0) > 0,
+    hasUnreadMessages: (activity?.unread ?? 0) > 0,
+    sendState: activity?.failed ? 'failed' : activity?.sending ? 'sending' : null,
+  };
 }
 
-export function summarizeSidebarGroupActivity(
-  rows: Iterable<SessionRowStatusFlags>
+function sessionRowStatusPriority(flags: SessionRowStatusFlags): number {
+  if (flags.sendState === 'failed') return 6;
+  if (flags.isWaitingPermission) return 5;
+  if (flags.isWorking) return 4;
+  if (flags.sendState === 'sending') return 3;
+  if (flags.hasFailedTurn) return 2;
+  if (flags.hasUnreadMessages) return 1;
+  return 0;
+}
+
+export function mergeSidebarGroupActivities(
+  ...activities: ReadonlyArray<SidebarGroupActivity | null | undefined>
 ): SidebarGroupActivity {
   let failed = 0;
   let waiting = 0;
   let working = 0;
   let sending = 0;
+  let failedTurn = 0;
+  let unread = 0;
+  for (const activity of activities) {
+    if (!activity) continue;
+    failed += activity.failed;
+    waiting += activity.waiting;
+    working += activity.working;
+    sending += activity.sending;
+    failedTurn += activity.failedTurn;
+    unread += activity.unread;
+  }
+  if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
+    return EMPTY_SIDEBAR_GROUP_ACTIVITY;
+  }
+  return { failed, waiting, working, sending, failedTurn, unread };
+}
+
+export function summarizeSidebarGroupActivity<Row extends SessionRowStatusFlags>(
+  rows: Iterable<Row>,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
+): SidebarGroupActivity {
+  let failed = 0;
+  let waiting = 0;
+  let working = 0;
+  let sending = 0;
+  let failedTurn = 0;
   let unread = 0;
   for (const row of rows) {
-    if (row.sendState === 'failed') failed += 1;
+    const sendState =
+      sendStates && getSessionId ? (sendStates[getSessionId(row)] ?? row.sendState) : row.sendState;
+    if (sendState === 'failed') failed += 1;
     else if (row.isWaitingPermission) waiting += 1;
     else if (row.isWorking) working += 1;
-    else if (row.sendState === 'sending') sending += 1;
+    else if (sendState === 'sending') sending += 1;
+    else if (row.hasFailedTurn) failedTurn += 1;
     else if (row.hasUnreadMessages) unread += 1;
   }
-  if (!failed && !waiting && !working && !sending && !unread) return EMPTY_SIDEBAR_GROUP_ACTIVITY;
-  return { failed, waiting, working, sending, unread };
+  if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
+    return EMPTY_SIDEBAR_GROUP_ACTIVITY;
+  }
+  return { failed, waiting, working, sending, failedTurn, unread };
+}
+
+/**
+ * Summarizes hidden children for every collapsed opener node in a tree into a
+ * memoizable map (`openerId -> SidebarGroupActivity`) without allocating fresh
+ * objects during per-row render (preserving `React.memo` on row components).
+ */
+export function buildFoldedChildrenActivityMap<
+  Item,
+  Row extends SessionRowStatusFlags = SessionRowStatusFlags,
+>(
+  nodes: ReadonlyArray<{ id: string; expanded: boolean; collapsedChildren?: readonly Item[] }>,
+  toRow: (item: Item) => Row,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
+): Map<string, SidebarGroupActivity> {
+  const result = new Map<string, SidebarGroupActivity>();
+  for (const node of nodes) {
+    if (node.expanded || !node.collapsedChildren?.length) continue;
+    const summary = summarizeSidebarGroupActivity(
+      node.collapsedChildren.map(toRow),
+      sendStates,
+      getSessionId
+    );
+    if (hasSidebarGroupActivity(summary)) {
+      result.set(node.id, summary);
+    }
+  }
+  return result;
 }
 
 export function hasSidebarGroupActivity(activity: SidebarGroupActivity | null | undefined) {
   return Boolean(
     activity &&
-    (activity.failed || activity.waiting || activity.working || activity.sending || activity.unread)
+    (activity.failed ||
+      activity.waiting ||
+      activity.working ||
+      activity.sending ||
+      activity.failedTurn ||
+      activity.unread)
   );
 }
 
-/** "1 not sent · 1 waiting for approval · 2 working · 1 sending · 3 unread", omitting zeros. */
+/** "1 not sent · 1 waiting for approval · 2 working · 1 sending · 1 failed · 3 unread", omitting zeros. */
 export function useSidebarGroupActivityDescription(
   activity: SidebarGroupActivity | null | undefined
 ): string | null {
@@ -816,6 +1744,11 @@ export function useSidebarGroupActivityDescription(
   if (activity.sending) {
     parts.push(t('sidebar.groupActivity.sending', { count: activity.sending }));
   }
+  if (activity.failedTurn) {
+    parts.push(
+      t('sidebar.groupActivity.failedTurn', '{{count}} failed', { count: activity.failedTurn })
+    );
+  }
   if (activity.unread) {
     parts.push(t('sidebar.groupActivity.unread', '{{count}} unread', { count: activity.unread }));
   }
@@ -826,7 +1759,7 @@ export function useSidebarGroupActivityDescription(
  * The status a FOLDED group (project, repo, machine, section) draws for the
  * Sessions it hides: the one 14px mark a row would draw, in the same trailing
  * column as the rows, chosen by the rows' own priority. Folding therefore never
- * hides that something is waiting on the user, running, or finished unread —
+ * hides that something is waiting on the user, running, failed, or finished unread —
  * and an expanded group draws nothing, because its rows already say it.
  *
  * One mark, never a count or a stack: the glance answers "does anything in
@@ -847,17 +1780,13 @@ export function SidebarGroupActivityMark({
   describe?: boolean;
 }) {
   const description = useSidebarGroupActivityDescription(activity);
-  const isWaitingPermission = (activity?.waiting ?? 0) > 0;
-  const hasUnreadMessages = (activity?.unread ?? 0) > 0;
-  const drawWorking = useWorkingHandOver((activity?.working ?? 0) > 0, hasUnreadMessages);
-  const sendState: SessionSendState | null = activity?.failed
-    ? 'failed'
-    : activity?.sending
-      ? 'sending'
-      : null;
+  const { isWaitingPermission, isWorking, hasFailedTurn, hasUnreadMessages, sendState } =
+    sidebarGroupActivityToStatusFlags(activity);
+  const drawWorking = useWorkingHandOver(isWorking, hasUnreadMessages, hasFailedTurn);
   const hasStatus = hasSessionRowStatus({
     isWaitingPermission,
     isWorking: drawWorking,
+    hasFailedTurn,
     hasUnreadMessages,
     sendState,
   });
@@ -867,15 +1796,16 @@ export function SidebarGroupActivityMark({
       data-sidebar-group-activity=""
       role={hasStatus && description ? 'img' : undefined}
       aria-label={hasStatus && description ? description : undefined}
-      className={cn(
-        'relative flex h-5 shrink-0 items-center justify-center',
-        hasStatus ? 'w-5' : 'w-0'
+      {...stylex.props(
+        rowParts.groupActivity,
+        hasStatus ? rowParts.groupActivityWidth : rowParts.emptySlot
       )}
     >
       {hasStatus ? (
         <SessionRowStatusIndicator
           isWaitingPermission={isWaitingPermission}
           isWorking={drawWorking}
+          hasFailedTurn={hasFailedTurn}
           hasUnreadMessages={hasUnreadMessages}
           sendState={sendState}
         />
@@ -922,7 +1852,7 @@ export function GitHubOwnerIcon({
       src={getGitHubOwnerAvatarUrl(ownerHandle)}
       alt=""
       aria-hidden="true"
-      className={cn('rounded-sm object-cover', className)}
+      className={cn(stylex.props(rowParts.ownerAvatar).className, className)}
       style={style}
       crossOrigin={crossOrigin}
       onLoad={onImageLoad}
@@ -948,7 +1878,7 @@ export function GitHubOwnerIcon({
  * matched the icons and details beside it and stopped reading as a heading over
  * the rows, while the earlier 70% (1.9:1) read as disabled.
  */
-export const SIDEBAR_GROUP_LABEL_COLOR_CLASS = 'text-sidebar-foreground-muted/80';
+export const SIDEBAR_GROUP_LABEL_COLOR_CLASS = stylex.props(rowParts.groupLabelInk).className ?? '';
 const sidebarTypography = stylex.create({
   group: { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading },
   row: { fontSize: text.subheadlineSize, lineHeight: text.subheadlineLeading },
@@ -972,6 +1902,40 @@ export const SIDEBAR_GROUP_LABEL_CLASS = cn(
   SIDEBAR_GROUP_LABEL_COLOR_CLASS
 );
 
+const sidebarStickySection = stylex.create({
+  header: {
+    position: 'sticky',
+    top: 0,
+    // Above row controls (z 20) that scroll beneath it.
+    zIndex: 30,
+    backgroundColor: themeColors.sidebar,
+  },
+  // Below the section header, so a subsection pushed out slides beneath it.
+  subheader: {
+    position: 'sticky',
+    top: sidebar.sectionHeaderHeight,
+    zIndex: 29,
+    backgroundColor: themeColors.sidebar,
+  },
+});
+/**
+ * A top-level section header that sticks to the top of the sidebar viewport
+ * while its rows scroll beneath it. Apply it to the header's element that is a
+ * direct child of the section's own container: sticky positioning is bounded by
+ * that parent, so the next section's header pushes this one out as it arrives.
+ * The pinned box must be exactly the header's height (spacing goes in margins),
+ * because subsection headers pin directly below it.
+ */
+export const SIDEBAR_STICKY_SECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.header).className ?? '';
+/**
+ * A second-level header (a machine's project folder, a GitHub repository or
+ * project group) that pins directly below its section's header, under the same
+ * direct-child rule as {@link SIDEBAR_STICKY_SECTION_HEADER_CLASS}.
+ */
+export const SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.subheader).className ?? '';
+
 /**
  * One branch segment of a row meta line: the GitBranch mark and the
  * truncating branch name. Shared by Workspace rows (`SidebarSessionMetaLine`)
@@ -982,9 +1946,9 @@ export function SidebarBranchSegment({ branchName }: { branchName?: string | nul
   const branch = typeof branchName === 'string' ? branchName.trim() : '';
   if (!branch) return null;
   return (
-    <span className="flex min-w-0 items-center gap-1">
-      <GitBranch className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-      <span className="min-w-0 truncate">{branch}</span>
+    <span {...stylex.props(rowParts.branchRow)}>
+      <GitBranch {...stylex.props(rowParts.smallGlyph)} strokeWidth={1.75} aria-hidden="true" />
+      <span {...stylex.props(rowParts.clipped)}>{branch}</span>
     </span>
   );
 }
@@ -1010,31 +1974,16 @@ export function SidebarSessionMetaLine({
     <div
       data-sidebar-session-meta=""
       className={cn(
-        'flex min-w-0 items-center gap-1.5',
+        stylex.props(rowParts.metaLine).className,
         SIDEBAR_CAPTION_TEXT_CLASS,
         stylex.props(sidebarSurface.meta).className
       )}
     >
       <SidebarBranchSegment branchName={branchName} />
-      <span className="shrink-0 select-none tabular-nums">{relativeTime}</span>
+      <span {...stylex.props(rowParts.tabular)}>{relativeTime}</span>
     </div>
   );
 }
-
-const SECTION_HEADER_BUTTON_CLASS = cn(
-  'relative flex h-[26px] min-w-0 flex-1 select-none items-center gap-1.5 rounded-md px-2 text-left',
-  'border border-transparent bg-transparent',
-  SIDEBAR_GROUP_LABEL_CLASS,
-  'transition-colors',
-  // The outer row paints the focus ring; suppress the global :focus-visible
-  // box-shadow here so the ring wraps the whole row (label + action).
-  'focus-visible:shadow-none'
-);
-
-const SECTION_HEADER_CHEVRON_CLASS = cn(
-  'h-3.5 w-3.5 shrink-0 text-current opacity-0',
-  'transition-[opacity,translate,scale,rotate] duration-150 ease-out'
-);
 
 /**
  * The ONE section header shared by every sidebar organize mode, so section labels
@@ -1047,6 +1996,7 @@ export function SidebarSectionHeader({
   icon,
   label,
   collapsed,
+  menu,
   action,
   activity,
   describeActivity = true,
@@ -1058,8 +2008,7 @@ export function SidebarSectionHeader({
   icon?: ReactNode;
   label: ReactNode;
   collapsed?: boolean;
-  /** @deprecated The collapsed count badge has been removed; this prop is ignored. */
-  count?: number;
+  menu?: ReactNode;
   action?: ReactNode;
   /**
    * Status of the Sessions this section hides. Drawn only while collapsed, as
@@ -1081,6 +2030,13 @@ export function SidebarSectionHeader({
   const handleToggle = () => {
     if (canToggle) onToggleCollapsed?.();
   };
+  const activityMark =
+    collapsed && activity ? (
+      <SidebarGroupActivityMark activity={activity} describe={describeActivity} />
+    ) : null;
+  const trailingActivityMark = menu && activityMark ? activityMark : null;
+  const toggleActivityMark = !menu && activityMark ? activityMark : null;
+  const overlayMenuOnHover = Boolean(menu) && !isMobile;
   const toggle = (
     <div
       role={canToggle ? 'button' : undefined}
@@ -1098,48 +2054,94 @@ export function SidebarSectionHeader({
           : undefined
       }
       className={cn(
-        SECTION_HEADER_BUTTON_CLASS,
-        canToggle
-          ? cn('cursor-pointer', !isMobile && 'hover:text-sidebar-foreground')
-          : 'cursor-default'
+        stylex.props(rowParts.sectionButton, canToggle ? rowParts.clickable : rowParts.inert)
+          .className,
+        SIDEBAR_GROUP_LABEL_CLASS,
+        canToggle && !isMobile && stylex.props(rowParts.sectionHover).className
       )}
     >
       {icon}
-      <span className="min-w-0 truncate">{label}</span>
+      <span {...stylex.props(rowParts.clipped)}>{label}</span>
       {canToggle ? (
         <ChevronDown
           className={cn(
-            SECTION_HEADER_CHEVRON_CLASS,
+            stylex.props(
+              rowParts.sectionChevron,
+              (collapsed || isMobile) && rowParts.visibleChevron,
+              collapsed ? rowParts.collapsed : rowParts.expanded
+            ).className,
             // This shared header is reserved for top-level sections (Chats,
             // machine names, GitHub Worktrees), whose folded affordance stays visible.
-            collapsed || isMobile ? 'opacity-100' : 'group-hover:opacity-100',
-            // Collapsed points right (the platform-wide convention).
-            collapsed ? '-rotate-90' : 'rotate-0'
+            !collapsed && !isMobile && stylex.props(rowParts.chevronReveal).className
           )}
           aria-hidden="true"
         />
       ) : null}
-      <span className="flex-1" aria-hidden="true" />
-      {collapsed && activity ? (
-        <SidebarGroupActivityMark activity={activity} describe={describeActivity} />
-      ) : null}
+      <span {...stylex.props(rowParts.spacer)} aria-hidden="true" />
+      {toggleActivityMark}
     </div>
   );
   return (
-    <div className="group flex h-[26px] items-center gap-1 rounded-md has-[[role=button]:focus-visible]:shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.5)]">
+    <div
+      data-sidebar-section-header=""
+      {...withClassName(
+        stylex.props(rowParts.treeRow, rowParts.treeFocus, sidebarSectionHeaderMarker),
+        'group'
+      )}
+    >
       {wrapToggle ? wrapToggle(toggle) : toggle}
-      {action ? <div className="mr-2 shrink-0">{action}</div> : null}
+      {menu || trailingActivityMark || action ? (
+        <div
+          {...stylex.props(
+            rowParts.sectionEnd,
+            Boolean(action) && rowParts.sectionEndAction,
+            !action && (overlayMenuOnHover || trailingActivityMark) && rowParts.sectionEndMark
+          )}
+        >
+          {overlayMenuOnHover ? (
+            <span
+              data-sidebar-section-menu=""
+              {...stylex.props(
+                rowParts.sectionMenu,
+                Boolean(action) && rowParts.sectionMenuWide,
+                sidebarSectionMenuMarker
+              )}
+            >
+              {trailingActivityMark ? (
+                <span
+                  onClick={canToggle ? handleToggle : undefined}
+                  {...stylex.props(
+                    rowParts.sectionActivity,
+                    canToggle && rowParts.clickable,
+                    rowParts.sectionActivityHide
+                  )}
+                >
+                  {trailingActivityMark}
+                </span>
+              ) : null}
+              <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
+            </span>
+          ) : (
+            <>
+              {menu}
+              {trailingActivityMark ? (
+                <span
+                  onClick={canToggle ? handleToggle : undefined}
+                  {...stylex.props(rowParts.sectionActivity, canToggle && rowParts.clickable)}
+                >
+                  {trailingActivityMark}
+                </span>
+              ) : null}
+            </>
+          )}
+          {action}
+        </div>
+      ) : null}
     </div>
   );
 }
 
-const SIDEBAR_SKELETON_ROW_WIDTHS = [
-  'w-[68%]',
-  'w-[56%]',
-  'w-[74%]',
-  'w-[62%]',
-  'w-[70%]',
-] as const;
+const SIDEBAR_SKELETON_ROW_WIDTHS = ['68%', '56%', '74%', '62%', '70%'] as const;
 
 /**
  * Loading state for the sidebar lists. Keep this anatomy in sync with the
@@ -1148,32 +2150,42 @@ const SIDEBAR_SKELETON_ROW_WIDTHS = [
  */
 export function SidebarListSkeleton({
   className,
+  xstyle,
   showHeaderIcon = true,
-  sectionClassName = 'mb-2.5 last:mb-0',
+  sectionClassName = stylex.props(rowParts.listSpacing).className,
 }: {
   className?: string;
+  xstyle?: stylex.StyleXStyles;
   showHeaderIcon?: boolean;
   sectionClassName?: string;
 }) {
+  const { t } = useTranslation();
   return (
-    <div className={cn('flex flex-col', className)} data-sidebar-loading-skeleton="">
-      <div className={cn('flex flex-col gap-0.5', sectionClassName)}>
-        <div className="group flex h-7 items-center">
-          <div className="relative flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-2">
+    <div
+      className={cn(stylex.props(rowParts.listStack, xstyle).className, className)}
+      style={stylex.props(rowParts.listStack, xstyle).style}
+      data-sidebar-loading-skeleton=""
+    >
+      <span role="status" {...stylex.props(rowParts.loadingStatus)}>
+        {t('common.loading', 'Loading…')}
+      </span>
+      <div className={cn(stylex.props(rowParts.skeletonSection).className, sectionClassName)}>
+        <div className={cn('group', stylex.props(rowParts.skeletonHeaderRow).className)}>
+          <div {...stylex.props(rowParts.skeletonHeader)}>
             {showHeaderIcon ? (
-              <span className="flex h-5 w-5 shrink-0 items-center">
-                <Skeleton className="h-3.5 w-3.5 rounded-sm" />
+              <span {...stylex.props(rowParts.skeletonIconBox)}>
+                <Skeleton {...stylex.props(rowParts.skeletonIcon)} />
               </span>
             ) : null}
-            <Skeleton className="h-3 w-24" />
+            <Skeleton {...stylex.props(rowParts.skeletonTitle)} />
           </div>
         </div>
-        <div className="flex flex-col gap-px">
+        <div {...stylex.props(rowParts.skeletonRows)}>
           {SIDEBAR_SKELETON_ROW_WIDTHS.map((width, index) => (
-            <div key={index} className="flex h-7 min-w-0 items-center gap-1.5 rounded-md px-2">
-              <Skeleton className="h-3.5 w-3.5 shrink-0 rounded-full" />
-              <Skeleton className={cn('h-3 min-w-0', width)} />
-              <Skeleton className="ml-auto h-3 w-8 shrink-0" />
+            <div key={index} {...stylex.props(rowParts.skeletonRow)}>
+              <Skeleton {...stylex.props(rowParts.skeletonAvatar)} />
+              <Skeleton className={stylex.props(rowParts.skeletonLine).className} width={width} />
+              <Skeleton {...stylex.props(rowParts.skeletonTail)} />
             </div>
           ))}
         </div>

@@ -95,4 +95,57 @@ describe('acknowledged steer protocol', () => {
       )
     ).toContain('model requested gpt-5.3');
   });
+
+  it('ignores inherited selectors that match the active turn or are omitted on the steer offer', () => {
+    const liveOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select' as const,
+        currentValue: 'gpt-5.4-fallback',
+        options: [],
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning',
+        category: 'thought_level',
+        type: 'select' as const,
+        currentValue: 'high',
+        options: [],
+      },
+    ];
+    const activeTurnInputConfig = {
+      modelId: 'gpt-5.4-requested',
+      modeId: 'agent',
+      configOptionValues: { reasoning_effort: 'high' },
+    };
+
+    expect(
+      findActiveSteerConfigMismatch({ prompt: 'Continue' }, liveOptions, 'gpt-5.4-fallback')
+    ).toBeNull();
+    expect(
+      findActiveSteerConfigMismatch(
+        {
+          modelId: 'gpt-5.4-requested',
+          modeId: 'agent',
+          configOptionValues: { reasoning_effort: 'high' },
+        },
+        liveOptions,
+        'gpt-5.4-fallback',
+        activeTurnInputConfig
+      )
+    ).toBeNull();
+    expect(
+      findActiveSteerConfigMismatch(
+        {
+          modelId: 'gpt-5.3',
+          modeId: 'plan',
+        },
+        liveOptions,
+        'gpt-5.4-fallback',
+        activeTurnInputConfig
+      )
+    ).toContain('model requested gpt-5.3');
+  });
 });

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAtomValue, useStore } from 'jotai';
 import {
   getServerNow,
   GitHubPermissionError,
   githubBranchExists,
   githubCreatePRIssueComment,
   githubDeleteBranch,
+  githubDequeuePullRequest,
+  githubDisablePullRequestAutoMerge,
+  githubEnablePullRequestAutoMerge,
   githubFetchCheckRuns,
   githubFetchPRIssueComments,
   githubFetchPRReviewComments,
@@ -13,6 +17,7 @@ import {
   githubMarkPullRequestReadyForReview,
   githubMergePullRequest,
   githubSetPullRequestState,
+  isGitHubAutoMergeCleanStatusError,
   type GitHubCheckRunsSummary,
   type GitHubIssueComment,
   type GitHubMergeMethod,
@@ -21,7 +26,18 @@ import {
   type GitHubReview,
   type GitHubReviewThread,
 } from '@lody/shared';
-import { isGitHubUnauthorizedTokenError } from '@/lib/github-token';
+import {
+  clearSessionPrMergeStatus,
+  sessionPrMergeStatusAtomFamily,
+  setSessionPrMergeFailed,
+  setSessionPrMergedOptimistic,
+  setSessionPrMerging,
+  setSessionPrQueuedOptimistic,
+} from '@/atoms/session-pr-merge-status';
+import {
+  isGitHubOperationTokenConnectionLostError,
+  isGitHubUnauthorizedTokenError,
+} from '@/lib/github-token';
 import { runWithRetry } from '@/lib/async-retry';
 import {
   EMPTY_PR_CACHE_VERSIONS,
@@ -65,34 +81,41 @@ export interface GitHubPrDetailsData {
   checkRuns: GitHubCheckRunsSummary;
 }
 
-export interface UseGitHubPrDetailsResult {
+export type PrAutoMergeOutcome = 'auto-merge-enabled' | 'enqueued' | 'merged';
+
+export interface PrDetailsBaseResult {
   canWrite: boolean;
   state: GitHubPrDetailsState;
   data: GitHubPrDetailsData | null;
   error: Error | null;
-  checksPermissionError: boolean;
   /** True while any slice is being revalidated in the background. */
   isRevalidating: boolean;
-  /** Fetch every slice from GitHub while bypassing the browser HTTP cache. */
+  /** Fetch fresh PR/MR details from the host. */
   refresh: () => Promise<GitHubPrDetailsData | null>;
-  /** Fetch a fresh PR head + its check runs. Rejects instead of returning
-   * cached checks when either GitHub read fails. */
+  /** Fetch fresh PR/MR head + checks. Rejects instead of returning cached checks on failure. */
   refreshCheckRuns: () => Promise<GitHubPrDetailsData | null>;
   postComment: (body: string) => Promise<void>;
   isPostingComment: boolean;
-  mergePullRequest: (method: GitHubMergeMethod) => Promise<void>;
+  /** Resolves true when merged, 'enqueued' when added to a merge queue, or false if not merged. */
+  mergePullRequest: (method: GitHubMergeMethod) => Promise<boolean | 'enqueued'>;
   isMerging: boolean;
   setPullRequestState: (state: 'open' | 'closed') => Promise<void>;
   isUpdatingState: boolean;
-  markReadyForReview: () => Promise<void>;
+  /** Resolves true only when the ready-for-review transition landed. */
+  markReadyForReview: () => Promise<boolean>;
   isMarkingReady: boolean;
   deleteBranch: () => Promise<void>;
   isDeletingBranch: boolean;
-  /** `null` while we haven't checked yet (or the check doesn't apply — PR
-   *  still open, etc.), `true` when the head ref is confirmed present on
-   *  GitHub, `false` when the branch is gone (never existed, already
-   *  deleted, or we just deleted it via `deleteBranch`). */
+  /** `null` while unchecked/inapplicable, `true` when confirmed present, `false` when gone. */
   branchExists: boolean | null;
+}
+
+export interface UseGitHubPrDetailsResult extends PrDetailsBaseResult {
+  checksPermissionError: boolean;
+  enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
+  disableAutoMerge: () => Promise<boolean>;
+  dequeuePullRequest: () => Promise<boolean>;
+  isUpdatingMergeQueue: boolean;
 }
 
 export interface UseGitHubPrDetailsInput {
@@ -130,6 +153,7 @@ const READY_FOR_REVIEW_SETTLE_TIMEOUT_MS = 15000;
 // stop at the first settled verdict; it only tears down when the PR merges/closes
 // or the tab is hidden.
 const CHECK_RUNS_POLL_INTERVAL_MS = 15000;
+const FRESH_READ: GitHubReadRequestOptions = { cache: 'reload' };
 
 /**
  * Thrown when GitHub is still reporting the PR as a draft after the
@@ -302,6 +326,8 @@ export function useGitHubPrDetails({
   const canFetch =
     enabledWithInputs && (publicRead || canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated));
 
+  const store = useStore();
+  const sharedMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
   const [payload, setPayload] = useState<PrCachePayload | null>(null);
   // The PR `payload`/`state` describe. A switched view keeps the previous PR's
   // values until its cache read lands; they must not render (or enable Merge)
@@ -312,11 +338,20 @@ export function useGitHubPrDetails({
   const [error, setError] = useState<Error | null>(null);
   const [checksPermissionError, setChecksPermissionError] = useState(false);
   const [isPostingComment, setIsPostingComment] = useState(false);
-  const [isMerging, setIsMerging] = useState(false);
+  const [localIsMerging, setLocalIsMerging] = useState(false);
+  const [isUpdatingMergeQueue, setIsUpdatingMergeQueue] = useState(false);
   const [isUpdatingState, setIsUpdatingState] = useState(false);
   const [isMarkingReady, setIsMarkingReady] = useState(false);
   const [isDeletingBranch, setIsDeletingBranch] = useState(false);
   const [branchExists, setBranchExists] = useState<boolean | null>(null);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const payloadRef = useRef<PrCachePayload | null>(null);
   const versionsRef = useRef<PrCacheSliceTimestamps>(EMPTY_PR_CACHE_VERSIONS);
@@ -367,7 +402,8 @@ export function useGitHubPrDetails({
       setError(null);
       setChecksPermissionError(false);
       setIsPostingComment(false);
-      setIsMerging(false);
+      setLocalIsMerging(false);
+      setIsUpdatingMergeQueue(false);
       setIsUpdatingState(false);
       setIsMarkingReady(false);
       setIsDeletingBranch(false);
@@ -379,7 +415,8 @@ export function useGitHubPrDetails({
     setError(null);
     setChecksPermissionError(false);
     setIsPostingComment(false);
-    setIsMerging(false);
+    setLocalIsMerging(false);
+    setIsUpdatingMergeQueue(false);
     setIsUpdatingState(false);
     setIsMarkingReady(false);
     setIsDeletingBranch(false);
@@ -512,11 +549,11 @@ export function useGitHubPrDetails({
   }, [runBranchProbe]);
 
   const fetchSlice = useCallback(
-    function fetchSliceOnce(
-      slice: Slice,
-      requestOptions?: GitHubReadRequestOptions,
-      sharing: GitHubReadSharing = 'join'
-    ): Promise<void> {
+    function fetchSliceOnce(slice: Slice, sharing: GitHubReadSharing = 'join'): Promise<void> {
+      // Every slice read bypasses the browser HTTP cache: GitHub answers
+      // `max-age=60`, so a cached body would be recorded as a fresh read and a
+      // newer server version would never be fetched.
+      const requestOptions = FRESH_READ;
       if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) {
         return Promise.resolve();
       }
@@ -525,7 +562,7 @@ export function useGitHubPrDetails({
       if (existing) {
         if (sharing === 'join' || existing.sharing === 'fresh') return existing.promise;
         // A fresh read starts after this one, which may predate a write.
-        return existing.promise.then(() => fetchSliceOnce(slice, requestOptions, sharing));
+        return existing.promise.then(() => fetchSliceOnce(slice, sharing));
       }
       setIsRevalidating(true);
       let promise: Promise<void>;
@@ -539,7 +576,7 @@ export function useGitHubPrDetails({
               switch (slice) {
                 case 'prDetails': {
                   const fetchedPullRequest = await shareGitHubRead(
-                    `prDetails:${cacheKey}:${normalizedRepoFullName}#${prNumber}:${requestOptions?.cache ?? ''}`,
+                    `prDetails:${cacheKey}:${normalizedRepoFullName}#${prNumber}`,
                     () =>
                       githubFetchPullRequestDetails(
                         token,
@@ -565,7 +602,7 @@ export function useGitHubPrDetails({
                 }
                 case 'reviewComments': {
                   const reviewThreads = await shareGitHubRead(
-                    `reviewComments:${cacheKey}:${normalizedRepoFullName}#${prNumber}:${requestOptions?.cache ?? ''}`,
+                    `reviewComments:${cacheKey}:${normalizedRepoFullName}#${prNumber}`,
                     () =>
                       githubFetchPRReviewComments(
                         token,
@@ -587,7 +624,7 @@ export function useGitHubPrDetails({
                 }
                 case 'reviews': {
                   const reviews = await shareGitHubRead(
-                    `reviews:${cacheKey}:${normalizedRepoFullName}#${prNumber}:${requestOptions?.cache ?? ''}`,
+                    `reviews:${cacheKey}:${normalizedRepoFullName}#${prNumber}`,
                     () =>
                       githubFetchPullRequestReviews(
                         token,
@@ -609,7 +646,7 @@ export function useGitHubPrDetails({
                 }
                 case 'issueComments': {
                   const issueComments = await shareGitHubRead(
-                    `issueComments:${cacheKey}:${normalizedRepoFullName}#${prNumber}:${requestOptions?.cache ?? ''}`,
+                    `issueComments:${cacheKey}:${normalizedRepoFullName}#${prNumber}`,
                     () =>
                       githubFetchPRIssueComments(
                         token,
@@ -636,7 +673,7 @@ export function useGitHubPrDetails({
                   if (!ref) return;
                   try {
                     const checkRuns = await shareGitHubRead(
-                      `checkRuns:${cacheKey}:${normalizedRepoFullName}@${ref}:${requestOptions?.cache ?? ''}`,
+                      `checkRuns:${cacheKey}:${normalizedRepoFullName}@${ref}`,
                       () =>
                         githubFetchCheckRuns(token, normalizedRepoFullName, ref, requestOptions),
                       sharing
@@ -770,8 +807,8 @@ export function useGitHubPrDetails({
     let intervalId: number | null = null;
     const poll = () => {
       void (async () => {
-        await fetchSlice('prDetails', { cache: 'reload' });
-        await fetchSlice('checkRuns', { cache: 'reload' });
+        await fetchSlice('prDetails');
+        await fetchSlice('checkRuns');
       })();
     };
     const isWatched = () => visible && !document.hidden;
@@ -834,31 +871,33 @@ export function useGitHubPrDetails({
       await retryIdentity();
       return null;
     }
-    const requestOptions: GitHubReadRequestOptions = { cache: 'reload' };
-    await fetchSlice('prDetails', requestOptions, 'fresh');
+    await fetchSlice('prDetails', 'fresh');
     await Promise.all([
-      fetchSlice('reviewComments', requestOptions, 'fresh'),
-      fetchSlice('reviews', requestOptions, 'fresh'),
-      fetchSlice('issueComments', requestOptions, 'fresh'),
-      fetchSlice('checkRuns', requestOptions, 'fresh'),
+      fetchSlice('reviewComments', 'fresh'),
+      fetchSlice('reviews', 'fresh'),
+      fetchSlice('issueComments', 'fresh'),
+      fetchSlice('checkRuns', 'fresh'),
     ]);
     return payloadToData(payloadRef.current);
   }, [enabledWithInputs, fetchSlice, retryIdentity]);
 
   const fetchCurrentPullRequestDetails = useCallback(
-    async (targetCacheKey: string): Promise<GitHubPullRequestDetails | null> => {
+    async (
+      targetCacheKey: string,
+      options?: { allowStaleView?: boolean }
+    ): Promise<GitHubPullRequestDetails | null> => {
       if (!workspaceId || !normalizedRepoFullName || !prNumber) return null;
       const fetchedPullRequest = await withGitHubOperationTokenRetry(
         workspaceId,
         normalizedRepoFullName,
         'read',
         (token) =>
-          githubFetchPullRequestDetails(token, normalizedRepoFullName, prNumber, {
-            cache: 'reload',
-          }),
+          githubFetchPullRequestDetails(token, normalizedRepoFullName, prNumber, FRESH_READ),
         repositoryId
       );
-      if (cacheKeyRef.current !== targetCacheKey) return null;
+      if (cacheKeyRef.current !== targetCacheKey) {
+        return options?.allowStaleView ? fetchedPullRequest : null;
+      }
       const prev = payloadRef.current ?? createEmptyPayload();
       const pullRequest = mergePullRequestDetailsState(prev.pullRequest, fetchedPullRequest);
       const next: PrCachePayload = { ...prev, pullRequest };
@@ -981,76 +1020,384 @@ export function useGitHubPrDetails({
     ]
   );
 
+  const applyOptimisticPrUpdate = useCallback(
+    (
+      target: {
+        cacheKey: string;
+        workspaceId: string;
+        repoFullName: string;
+        prNumber: number;
+        repositoryId: number | undefined;
+        initialPayload: PrCachePayload | null;
+        initialVersions: PrCacheSliceTimestamps;
+      },
+      patch: (pullRequest: GitHubPullRequestDetails) => GitHubPullRequestDetails
+    ): boolean => {
+      const stillViewingSamePr = mountedRef.current && cacheKeyRef.current === target.cacheKey;
+      const prev = stillViewingSamePr ? payloadRef.current : target.initialPayload;
+      const baseVersions = stillViewingSamePr ? versionsRef.current : target.initialVersions;
+      if (!prev?.pullRequest) return stillViewingSamePr;
+      const next: PrCachePayload = { ...prev, pullRequest: patch(prev.pullRequest) };
+      const nextVersions: PrCacheSliceTimestamps = {
+        ...baseVersions,
+        prDetailsFetchedAt: getServerNow(),
+      };
+      if (stillViewingSamePr) {
+        writeCache(next, nextVersions, target.workspaceId, target.repoFullName, target.prNumber);
+      } else if (!publicRead) {
+        void writePrCacheEntry({
+          repositoryId: target.repositoryId,
+          workspaceId: target.workspaceId,
+          repoFullName: target.repoFullName,
+          prNumber: target.prNumber,
+          payload: next,
+          versions: nextVersions,
+          lastWriteAt: Date.now(),
+        });
+      }
+      return stillViewingSamePr;
+    },
+    [publicRead, writeCache]
+  );
+
+  const commitMergedPr = useCallback(
+    (target: {
+      cacheKey: string;
+      sessionId: string | undefined;
+      workspaceId: string;
+      repoFullName: string;
+      prNumber: number;
+      repositoryId: number | undefined;
+      initialPayload: PrCachePayload | null;
+      initialVersions: PrCacheSliceTimestamps;
+    }): boolean => {
+      if (target.sessionId) {
+        setSessionPrMergedOptimistic(store, target.sessionId, {
+          prNumber: target.prNumber,
+          repoFullName: target.repoFullName,
+        });
+      }
+      // Apply the authoritative merged signal from PUT /merge without calling
+      // refresh(): GitHub's GET /pulls/{n} has a short cache window where it
+      // still returns merged=false right after a merge succeeds.
+      const mergedAt = new Date().toISOString();
+      const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
+        ...pr,
+        merged: true,
+        state: 'closed',
+        mergedAt,
+        closedAt: pr.closedAt ?? mergedAt,
+      }));
+      if (stillViewingSamePr) {
+        branchProbeGenerationRef.current += 1;
+        scheduleBranchProbe(BRANCH_PROBE_DELAY_MS);
+      }
+      return stillViewingSamePr;
+    },
+    [applyOptimisticPrUpdate, scheduleBranchProbe, store]
+  );
+
   const mergePullRequest = useCallback(
     async (method: GitHubMergeMethod) => {
-      if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return;
-      const targetCacheKey = cacheKey;
-      setIsMerging(true);
+      if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return false;
+      const target = {
+        cacheKey,
+        sessionId,
+        workspaceId,
+        repoFullName: normalizedRepoFullName,
+        prNumber,
+        repositoryId,
+        initialPayload: payloadRef.current,
+        initialVersions: versionsRef.current,
+      };
+
+      setLocalIsMerging(true);
+      if (target.sessionId) {
+        setSessionPrMerging(store, target.sessionId, {
+          prNumber: target.prNumber,
+          repoFullName: target.repoFullName,
+        });
+      }
       try {
-        const currentPullRequest = await fetchCurrentPullRequestDetails(targetCacheKey);
-        if (!currentPullRequest) return;
+        const currentPullRequest = await fetchCurrentPullRequestDetails(target.cacheKey, {
+          allowStaleView: true,
+        });
+        if (!currentPullRequest) {
+          if (target.sessionId) clearSessionPrMergeStatus(store, target.sessionId, 'merging');
+          return false;
+        }
+        if (currentPullRequest.stack) throw new Error('Merge this stack on GitHub.');
         const result = await withGitHubOperationTokenRetry(
-          workspaceId,
-          normalizedRepoFullName,
+          target.workspaceId,
+          target.repoFullName,
           'write',
           (token) =>
-            githubMergePullRequest(token, normalizedRepoFullName, prNumber, {
+            githubMergePullRequest(token, target.repoFullName, target.prNumber, {
               method,
               sha: currentPullRequest.headSha,
+              ...(currentPullRequest.mergeQueue?.enabled ? { mergeQueue: true } : {}),
             }),
-          repositoryId
+          target.repositoryId
         );
-        if (cacheKeyRef.current !== targetCacheKey) return;
-        // Apply the authoritative merged signal from PUT /merge. We deliberately
-        // do NOT call refresh() here: GitHub's GET /pulls/{n} has a short cache
-        // window where it still returns merged=false right after the merge
-        // succeeds, which would clobber this update. The webhook-driven Convex
-        // subscription pulls fresh data once GitHub catches up.
-        const prev = payloadRef.current;
-        if (prev?.pullRequest && result.merged) {
-          const mergedAt = new Date().toISOString();
-          const next: PrCachePayload = {
-            ...prev,
-            pullRequest: {
-              ...prev.pullRequest,
-              merged: true,
-              state: 'closed',
-              mergedAt,
-              closedAt: prev.pullRequest.closedAt ?? mergedAt,
+        if (!result.merged) {
+          if (target.sessionId) clearSessionPrMergeStatus(store, target.sessionId, 'merging');
+          if (!result.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
+          const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
+            ...pr,
+            mergeQueue: {
+              ...pr.mergeQueue,
+              enabled: true,
+              inQueue: true,
+              entry: pr.mergeQueue?.entry ?? null,
             },
-          };
-          const nextVersions: PrCacheSliceTimestamps = {
-            ...versionsRef.current,
-            prDetailsFetchedAt: getServerNow(),
-          };
-          writeCache(next, nextVersions, workspaceId, normalizedRepoFullName, prNumber);
-          // The merge may have triggered GitHub's auto-delete of the head
-          // branch. Re-probe (deferred, so the delete has time to land) to
-          // refresh the delete-branch button now that the PR is merged.
-          branchProbeGenerationRef.current += 1;
-          scheduleBranchProbe(BRANCH_PROBE_DELAY_MS);
+          }));
+          return stillViewingSamePr ? ('enqueued' as const) : false;
         }
+        return commitMergedPr(target);
       } catch (err) {
-        if (cacheKeyRef.current !== targetCacheKey) return;
+        const stillViewingSamePr = mountedRef.current && cacheKeyRef.current === target.cacheKey;
+        if (target.sessionId) {
+          if (isGitHubOperationTokenConnectionLostError(err) || stillViewingSamePr) {
+            clearSessionPrMergeStatus(store, target.sessionId, 'merging');
+          } else {
+            setSessionPrMergeFailed(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
         throw err;
       } finally {
-        if (cacheKeyRef.current === targetCacheKey) {
-          setIsMerging(false);
+        if (cacheKeyRef.current === target.cacheKey) {
+          setLocalIsMerging(false);
         }
       }
     },
     [
+      applyOptimisticPrUpdate,
       cacheKey,
+      commitMergedPr,
       fetchCurrentPullRequestDetails,
       normalizedRepoFullName,
       prNumber,
-      scheduleBranchProbe,
-      workspaceId,
-      writeCache,
       repositoryId,
+      sessionId,
+      store,
       withGitHubOperationTokenRetry,
+      workspaceId,
     ]
   );
+
+  const enableAutoMerge = useCallback(
+    async (method: GitHubMergeMethod): Promise<PrAutoMergeOutcome | false> => {
+      if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return false;
+      const target = {
+        cacheKey,
+        sessionId,
+        workspaceId,
+        repoFullName: normalizedRepoFullName,
+        prNumber,
+        repositoryId,
+        initialPayload: payloadRef.current,
+        initialVersions: versionsRef.current,
+      };
+
+      setIsUpdatingMergeQueue(true);
+      try {
+        const currentPullRequest = await fetchCurrentPullRequestDetails(target.cacheKey, {
+          allowStaleView: true,
+        });
+        if (!currentPullRequest?.nodeId) return false;
+        if (currentPullRequest.stack) throw new Error('Merge this stack on GitHub.');
+        const useMergeQueue = Boolean(currentPullRequest.mergeQueue?.enabled);
+        const allowedMethods = currentPullRequest.allowedMergeMethods;
+        const effectiveMethod: GitHubMergeMethod = useMergeQueue
+          ? (currentPullRequest.mergeQueue?.mergeMethod ?? allowedMethods?.[0] ?? method)
+          : allowedMethods && allowedMethods.length > 0 && !allowedMethods.includes(method)
+            ? (allowedMethods[0] ?? method)
+            : method;
+
+        try {
+          const result = await withGitHubOperationTokenRetry(
+            target.workspaceId,
+            target.repoFullName,
+            'write',
+            (token) =>
+              githubEnablePullRequestAutoMerge(token, currentPullRequest.nodeId, {
+                method: effectiveMethod,
+                expectedHeadOid: currentPullRequest.headSha,
+              }),
+            target.repositoryId
+          );
+          if (result.queued && target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
+          const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
+            ...pr,
+            ...(result.queued
+              ? {
+                  mergeQueue: {
+                    ...pr.mergeQueue,
+                    enabled: true,
+                    inQueue: true,
+                    entry: pr.mergeQueue?.entry ?? null,
+                  },
+                }
+              : {}),
+            autoMerge: {
+              ...pr.autoMerge,
+              enabled: true,
+              mergeMethod: result.mergeMethod,
+              viewerCanEnable: false,
+              viewerCanDisable: true,
+            },
+          }));
+          if (!stillViewingSamePr) return false;
+          return result.queued ? 'enqueued' : 'auto-merge-enabled';
+        } catch (err) {
+          if (!isGitHubAutoMergeCleanStatusError(err)) throw err;
+          const mergeResult = await withGitHubOperationTokenRetry(
+            target.workspaceId,
+            target.repoFullName,
+            'write',
+            (token) =>
+              githubMergePullRequest(token, target.repoFullName, target.prNumber, {
+                method: effectiveMethod,
+                sha: currentPullRequest.headSha,
+                ...(useMergeQueue ? { mergeQueue: true } : {}),
+              }),
+            target.repositoryId
+          );
+          if (mergeResult.merged) {
+            return commitMergedPr(target) ? 'merged' : false;
+          }
+          if (!mergeResult.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
+          const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
+            ...pr,
+            mergeQueue: {
+              ...pr.mergeQueue,
+              enabled: true,
+              inQueue: true,
+              entry: pr.mergeQueue?.entry ?? null,
+            },
+          }));
+          return stillViewingSamePr ? 'enqueued' : false;
+        }
+      } finally {
+        if (cacheKeyRef.current === target.cacheKey) {
+          setIsUpdatingMergeQueue(false);
+        }
+      }
+    },
+    [
+      applyOptimisticPrUpdate,
+      cacheKey,
+      commitMergedPr,
+      fetchCurrentPullRequestDetails,
+      normalizedRepoFullName,
+      prNumber,
+      repositoryId,
+      sessionId,
+      withGitHubOperationTokenRetry,
+      workspaceId,
+    ]
+  );
+
+  const runPullRequestNodeMutation = useCallback(
+    async (
+      mutate: (token: string, pullRequestNodeId: string) => Promise<void>,
+      patch: (pullRequest: GitHubPullRequestDetails) => GitHubPullRequestDetails
+    ): Promise<boolean> => {
+      if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return false;
+      const pullRequestNodeId = payloadRef.current?.pullRequest?.nodeId;
+      if (!pullRequestNodeId) return false;
+      const target = {
+        cacheKey,
+        workspaceId,
+        repoFullName: normalizedRepoFullName,
+        prNumber,
+        repositoryId,
+        initialPayload: payloadRef.current,
+        initialVersions: versionsRef.current,
+      };
+      setIsUpdatingMergeQueue(true);
+      try {
+        await withGitHubOperationTokenRetry(
+          target.workspaceId,
+          target.repoFullName,
+          'write',
+          (token) => mutate(token, pullRequestNodeId),
+          target.repositoryId
+        );
+        return applyOptimisticPrUpdate(target, patch);
+      } finally {
+        if (cacheKeyRef.current === target.cacheKey) {
+          setIsUpdatingMergeQueue(false);
+        }
+      }
+    },
+    [
+      applyOptimisticPrUpdate,
+      cacheKey,
+      normalizedRepoFullName,
+      prNumber,
+      repositoryId,
+      withGitHubOperationTokenRetry,
+      workspaceId,
+    ]
+  );
+
+  const disableAutoMerge = useCallback(
+    () =>
+      runPullRequestNodeMutation(githubDisablePullRequestAutoMerge, (pr) => ({
+        ...pr,
+        autoMerge: {
+          ...pr.autoMerge,
+          enabled: false,
+          mergeMethod: null,
+          viewerCanEnable: true,
+          viewerCanDisable: false,
+        },
+      })),
+    [runPullRequestNodeMutation]
+  );
+
+  const dequeuePullRequest = useCallback(() => {
+    const targetSessionId = sessionId;
+    return runPullRequestNodeMutation(
+      async (token, pullRequestNodeId) => {
+        await githubDequeuePullRequest(token, pullRequestNodeId);
+        if (targetSessionId) {
+          clearSessionPrMergeStatus(store, targetSessionId, 'queued');
+        }
+      },
+      (pr) => ({
+        ...pr,
+        mergeQueue: {
+          ...pr.mergeQueue,
+          enabled: true,
+          inQueue: false,
+          entry: null,
+        },
+      })
+    );
+  }, [runPullRequestNodeMutation, sessionId, store]);
 
   const setPullRequestState = useCallback(
     async (nextState: 'open' | 'closed') => {
@@ -1095,12 +1442,12 @@ export function useGitHubPrDetails({
     ]
   );
 
-  const markReadyForReview = useCallback(async () => {
-    if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return;
+  const markReadyForReview = useCallback(async (): Promise<boolean> => {
+    if (!workspaceId || !normalizedRepoFullName || !prNumber || !cacheKey) return false;
     const targetCacheKey = cacheKey;
     const currentPullRequest = payloadRef.current?.pullRequest;
     const pullRequestNodeId = currentPullRequest?.nodeId;
-    if (!pullRequestNodeId) return;
+    if (!pullRequestNodeId) return false;
     setIsMarkingReady(true);
     try {
       await withGitHubOperationTokenRetry(
@@ -1110,27 +1457,27 @@ export function useGitHubPrDetails({
         (token) => githubMarkPullRequestReadyForReview(token, pullRequestNodeId),
         repositoryId
       );
-      if (cacheKeyRef.current !== targetCacheKey) return;
+      if (cacheKeyRef.current !== targetCacheKey) return false;
 
       const startedAt = getServerNow();
       for (;;) {
         const pullRequest = await fetchCurrentPullRequestDetails(targetCacheKey);
-        if (cacheKeyRef.current !== targetCacheKey) return;
+        if (cacheKeyRef.current !== targetCacheKey) return false;
         const latestPullRequest = pullRequest ?? payloadRef.current?.pullRequest ?? null;
-        if (!isPullRequestReadyForReviewTransitionPending(latestPullRequest)) return;
+        if (!isPullRequestReadyForReviewTransitionPending(latestPullRequest)) return true;
 
         if (getServerNow() - startedAt >= READY_FOR_REVIEW_SETTLE_TIMEOUT_MS) {
           if (latestPullRequest != null && isDraftPr(latestPullRequest)) {
             throw new ReadyForReviewStillDraftError();
           }
-          return;
+          return true;
         }
 
         await delay(MERGEABILITY_POLL_INTERVAL_MS);
-        if (cacheKeyRef.current !== targetCacheKey) return;
+        if (cacheKeyRef.current !== targetCacheKey) return false;
       }
     } catch (err) {
-      if (cacheKeyRef.current !== targetCacheKey) return;
+      if (cacheKeyRef.current !== targetCacheKey) return false;
       throw err;
     } finally {
       if (cacheKeyRef.current === targetCacheKey) {
@@ -1271,6 +1618,12 @@ export function useGitHubPrDetails({
     };
   }, [cacheKey, enabledWithInputs, recoverableAuthError, refresh]);
 
+  const isSharedMerging =
+    Boolean(sessionId) &&
+    sharedMergeStatus?.phase === 'merging' &&
+    sharedMergeStatus.prNumber === prNumber &&
+    sharedMergeStatus.repoFullName === normalizedRepoFullName;
+
   return {
     canWrite: identity.ready,
     state: identity.error ? 'error' : effectiveState,
@@ -1284,7 +1637,11 @@ export function useGitHubPrDetails({
     postComment,
     isPostingComment,
     mergePullRequest,
-    isMerging,
+    isMerging: localIsMerging || isSharedMerging,
+    enableAutoMerge,
+    disableAutoMerge,
+    dequeuePullRequest,
+    isUpdatingMergeQueue,
     setPullRequestState,
     isUpdatingState,
     markReadyForReview,

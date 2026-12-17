@@ -1,24 +1,149 @@
-import { useState } from 'react';
+import { useFoldAwareSheetHeight } from './use-vertical-division';
+import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
+import { useAtomValue } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudQuery } from '@lody/platform/react';
+import * as stylex from '@stylexjs/stylex';
+import { useCloudQuery, usePlatform, usePlatformSession } from '@lody/platform/react';
+import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
+import { useE2eeAccountId } from '@/lib/e2ee-account';
+import {
+  createPreparedE2eeWorkspace,
+  e2eeCreateRefusalReasonKey,
+  e2eeCreationErrorCode,
+  isE2eeCreationNotEnabled,
+  reconcilePendingE2eeWorkspaces,
+} from '../../lib/create-e2ee-workspace';
+import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
+import {
+  clearPendingE2eeWorkspace,
+  listPendingE2eeWorkspaces,
+  savePendingE2eeWorkspace,
+  type PendingE2eeWorkspace,
+} from '@/lib/e2ee-workspace-storage';
+import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
+import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { Alert } from '@lody/ui/alert';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
-import { cn } from '@/lib/utils';
+import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useStableSession } from '@/hooks/useStableSession';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontWeight, themeSpace, themeRadius } from '../../style/theme-scale.stylex';
+import { sheetSurface } from './sheet-surface';
 
 export type MobileCreateWorkspaceSheetProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Fired with the new workspace's slug after a successful create.
-     Caller is expected to navigate the user into the new workspace. */
+     Caller is expected to navigate the user into the new workspace.
+     `workspaceId` is present for an encrypted create so the caller can open
+     its device/ledger control page instead of an ordinary chat route. */
   onCreated?: (slug: string) => void;
 };
+
+/** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
+const TRANSITION_COLORS = {
+  transitionProperty: 'color, background-color, border-color, text-decoration-color, fill, stroke',
+  transitionDuration: '150ms',
+  transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+} as const;
+
+const styles = stylex.create({
+  encryptedOption: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: '16px',
+    borderRadius: themeRadius.xl,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 60%, transparent)',
+    padding: '12px',
+  },
+  encryptedText: {
+    minWidth: 0,
+    ':is(*) > :not(:last-child)': { marginBlockStart: 0, marginBlockEnd: '4px' },
+  },
+  encryptedLabel: { fontSize: '0.78rem', fontWeight: 500 },
+  encryptedHint: { fontSize: '0.72rem', lineHeight: 1.375, color: themeColors.mutedForeground },
+
+  formAlert: { flexShrink: 0, paddingInline: '16px', paddingBottom: '12px' },
+  sheet: {
+    height: 'auto',
+    maxHeight: '92dvh',
+    bottom: 'var(--native-keyboard-height,0px)',
+  },
+  fieldSpacing: {
+    ':is(*) > :not(:last-child)': {
+      'margin-block-start': 0,
+      'margin-block-end': 'calc(var(--spacing) * 1.5)',
+    },
+  },
+
+  fieldLabel: {
+    [field.labelSize]: '0.78rem',
+    [field.labelWeight]: 'var(--font-weight-medium)',
+  },
+  /** The sheet's description, under the header. */
+  description: {
+    whiteSpace: 'pre-line',
+    textAlign: 'center',
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[3],
+    color: themeColors.mutedForeground,
+  },
+  /** The sheet's body. */
+  body: {
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflowY: 'auto',
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[2],
+  },
+  /** The form's fields, set apart from each other. */
+  fields: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[4],
+  },
+  /** The slug row: its label, and the action that restores the suggestion. */
+  slugHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  /** The action that restores the suggested slug. */
+  slugReset: {
+    fontSize: '0.72rem',
+    fontWeight: themeFontWeight.medium,
+    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
+    scale: { default: null, ':active': '0.97' },
+    ...TRANSITION_COLORS,
+  },
+  /** The slug's hint line. */
+  slugHint: {
+    fontSize: '0.72rem',
+  },
+  slugHintError: { color: themeColors.destructive },
+  slugHintChecking: { color: themeColors.mutedForeground },
+  slugHintAvailable: { color: themeColors.primary },
+  slugBorderError: { borderColor: 'hsl(var(--destructive) / 1)' },
+  action: { flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+});
 
 /**
  * Bottom-sheet workspace creation form on mobile. Replaces the old
@@ -33,8 +158,7 @@ export type MobileCreateWorkspaceSheetProps = {
  * `mobile-filter-drawer`):
  *   - vaul `Drawer` with `rounded-t-2xl border-border/60`
  *   - Centered title + close button on the right
- *   - `bottom-[var(--native-keyboard-height,0px)]!` so the sheet
- *     rises with the soft keyboard on iOS Capacitor
+ *   - The shared keyboard-aware sheet contract lifts and scrolls the form
  *   - Safe-area aware footer
  *   - Single shared validation hook (`useWorkspaceSlugField`) so
  *     the slug rules / availability check match the desktop dialog
@@ -44,26 +168,91 @@ export function MobileCreateWorkspaceSheet({
   onOpenChange,
   onCreated,
 }: MobileCreateWorkspaceSheetProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const keyboard = useKeyboardAwareSheet({ chromeHeight: '9rem' });
+  const maxHeight = useFoldAwareSheetHeight(92, true);
   const { createOrganization } = useOrganization();
+  const platform = usePlatform();
+  const accountConfirmed = usePlatformSession().status === 'authenticated';
+  const sessionCheckFailed = Boolean(useStableSession().error);
+  const { isAuthenticated: isConvexAuthenticated } = useAuthenticatedConvex();
+  const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
+  const accountId = useE2eeAccountId(creationEnabled);
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
+  const [encrypted, setEncrypted] = useState(false);
+  const submitInFlight = useRef(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const accountRef = useRef(accountId);
+  accountRef.current = accountId;
   const creationAvailability = useCloudQuery(
     cloudOperations.billing.getWorkspaceCreationAvailability
   );
   const creationAvailable = creationAvailability?.canCreateFree === true;
   const creationBlocked = creationAvailability?.canCreateFree === false;
+  const encryptionSupported = Boolean(platform.e2eeWorkspaces?.prepareCreation);
   const { slug, setSlug, resetSlug, canReset, isChecking, isAvailable, error } =
     useWorkspaceSlugField(name);
+  const onCreatedRef = useRef(onCreated);
+  onCreatedRef.current = onCreated;
+  const handleClose = (next: boolean) => {
+    onOpenChange(next);
+    if (!next) {
+      /* Reset on close so reopening starts fresh — otherwise the
+         previously-typed name would still be there. The slug field's
+         own reset is wired separately so it follows the name. */
+      setName('');
+      setEncrypted(false);
+      setCreateError(null);
+      resetSlug();
+    }
+  };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
 
+  // A reply that arrives while the account is unconfirmed is refused although the server may
+  // have saved the workspace, so run again each time the session check recovers.
+  useEffect(() => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !open ||
+      !accountId ||
+      !accountConfirmed ||
+      !isConvexAuthenticated ||
+      !port?.prepareCreation
+    )
+      return undefined;
+    let active = true;
+    void reconcilePendingE2eeWorkspaces(
+      port,
+      localStorage,
+      accountId,
+      () => active && accountRef.current === accountId && !submitInFlight.current
+    ).then((created) => {
+      if (!created || !active || accountRef.current !== accountId || submitInFlight.current) return;
+      handleCloseRef.current(false);
+      onCreatedRef.current?.(created.slug);
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    accountId,
+    accountConfirmed,
+    sessionCheckFailed,
+    isConvexAuthenticated,
+    open,
+    platform.e2eeWorkspaces,
+  ]);
+
+  const wasmUnavailable = !isElectronRenderer() && !isWebAssemblyCryptoAvailable();
+  const slugReady = !!slug && !error && !isChecking && isAvailable;
   const canSubmit =
     creationAvailable &&
     !!name.trim() &&
-    !!slug &&
-    !error &&
-    !isChecking &&
-    isAvailable &&
-    !creating;
+    slugReady &&
+    !creating &&
+    (!encrypted || (encryptionSupported && !wasmUnavailable));
 
   /* While the create mutation is in flight (and during the close
      animation right after success), suppress the slug field's error
@@ -79,32 +268,82 @@ export function MobileCreateWorkspaceSheet({
      `creating` is true bridges that window cleanly — the canSubmit
      check above already rules out re-submitting from this state, so
      hiding the message has no functional risk. */
-  const showError = !creating && error;
+  // An untouched form has nothing to correct yet: "required" only appears once
+  // a typed name produced no usable slug (or the slug was cleared).
+  const showError = !creating && error && (error !== 'required' || name.trim().length > 0);
   const showCheckingHint = !creating && slug && isChecking;
   const showAvailableHint = !creating && slug && isAvailable && !error;
 
-  const handleClose = (next: boolean) => {
-    onOpenChange(next);
-    if (!next) {
-      /* Reset on close so reopening starts fresh — otherwise the
-         previously-typed name would still be there. The slug field's
-         own reset is wired separately so it follows the name. */
-      setName('');
-      resetSlug();
-    }
-  };
-
   const handleSubmit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submitInFlight.current) return;
+    submitInFlight.current = true;
     setCreating(true);
+    setCreateError(null);
+    let submitted: PendingE2eeWorkspace | null = null;
+    let isFreshIntent = false;
     try {
+      if (encrypted) {
+        const port = platform.e2eeWorkspaces;
+        if (!port?.prepareCreation || !accountId) throw new Error('e2ee_creation_unavailable');
+        const trimmedName = name.trim();
+        const existingIntent = listPendingE2eeWorkspaces(localStorage, accountId).find(
+          (item) => item.name === trimmedName && item.slug === slug
+        );
+        const intent: PendingE2eeWorkspace = existingIntent ?? {
+          accountId,
+          requestId: crypto.randomUUID(),
+          name: trimmedName,
+          slug,
+        };
+        submitted = intent;
+        isFreshIntent = !existingIntent;
+        if (isFreshIntent) savePendingE2eeWorkspace(localStorage, intent);
+        const created = await createPreparedE2eeWorkspace(port, localStorage, intent);
+        handleClose(false);
+        onCreated?.(created.slug);
+        return;
+      }
       const created = await createOrganization(name.trim(), slug);
       const targetSlug = created?.slug ?? slug;
       handleClose(false);
       onCreated?.(targetSlug);
     } catch (err) {
+      if (
+        encrypted &&
+        submitted &&
+        isFreshIntent &&
+        err instanceof Error &&
+        err.message === 'e2ee_creation_cancelled'
+      ) {
+        try {
+          clearPendingE2eeWorkspace(localStorage, submitted);
+        } catch {
+          // Best-effort cleanup on failure.
+        }
+      }
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      if (encrypted) {
+        const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
+        const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
+        setCreateError(
+          isWasmUnavailableError(err)
+            ? t('e2ee.failure.wasmUnavailable.body')
+            : isE2eeCreationNotEnabled(err)
+              ? t('e2ee.create.notEnabled')
+              : isE2eeActionTimeoutError(err)
+                ? t('e2ee.create.timeout')
+                : isLocalStorageFailure(err)
+                  ? t(localStorageFailureKey('create'))
+                  : refusalReason
+                    ? t('e2ee.create.requestRemoved', { code: refusalReason })
+                    : t('e2ee.create.failed')
+        );
+      } else {
+        setCreateError(t('organization.createFailed'));
+      }
       console.error('Failed to create organization:', err);
     } finally {
+      submitInFlight.current = false;
       setCreating(false);
     }
   };
@@ -112,22 +351,15 @@ export function MobileCreateWorkspaceSheet({
   return (
     <Drawer open={open} onOpenChange={handleClose} repositionInputs={false}>
       <DrawerContent
-        className={cn(
-          'mobile-create-workspace-sheet',
-          'h-auto! max-h-[92dvh]! rounded-t-2xl border-border/60',
-          'bottom-[var(--native-keyboard-height,0px)]!'
-        )}
+        className="mobile-create-workspace-sheet"
+        xstyle={[styles.sheet, keyboard.contentXstyle]}
         style={{
-          /* Match the new-chat sheet's keyboard-rise easing so the
-             two bottom-sheets feel like the same family when the user
-             toggles between them. */
-          transition: 'bottom 320ms cubic-bezier(0.32, 0.72, 0, 1)',
-          willChange: 'bottom',
+          maxHeight: `min(${maxHeight}, calc(100dvh - var(--native-keyboard-height, 0px)))`,
         }}
       >
-        <div className="flex max-h-full min-h-0 flex-col">
-          <header className="relative flex items-center px-4 pb-2 pt-2">
-            <DrawerTitle className="mx-auto text-[0.95rem] font-semibold tracking-tight">
+        <div {...stylex.props(sheetSurface.columnAuto)}>
+          <header {...stylex.props(sheetSurface.header)}>
+            <DrawerTitle {...stylex.props(sheetSurface.title, sheetSurface.titleCentered)}>
               {creationBlocked
                 ? t('organization.mobileWorkspaceLimitReachedTitle')
                 : t('organization.createNewWorkspace', 'Create New Workspace')}
@@ -136,28 +368,29 @@ export function MobileCreateWorkspaceSheet({
               <button
                 type="button"
                 aria-label={t('common.close', 'Close')}
-                className={cn(
-                  'absolute right-3 top-1.5 inline-flex h-9 w-9 items-center justify-center rounded-full',
-                  'text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground'
-                )}
+                {...stylex.props(sheetSurface.iconButton, sheetSurface.iconButtonRight)}
               >
-                <X className="h-5 w-5" aria-hidden="true" strokeWidth={1.8} />
+                <X {...stylex.props(sheetSurface.glyph20)} aria-hidden="true" strokeWidth={1.8} />
               </button>
             </DrawerClose>
           </header>
-          <DrawerDescription className="whitespace-pre-line px-4 pb-3 text-[0.78rem] text-muted-foreground">
+          <DrawerDescription {...stylex.props(styles.description)} fontSize="0.78rem">
             {creationBlocked
               ? t('organization.mobileWorkspaceLimitReachedDescription')
               : t('organization.createNewWorkspaceDescription')}
           </DrawerDescription>
 
           {creationAvailable ? (
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-2">
-              <div className="flex flex-col gap-4">
-                <div className="space-y-1.5">
+            <div
+              ref={keyboard.scrollRef}
+              style={{ ...keyboard.scrollStyle, paddingBottom: '0.5rem' }}
+              {...stylex.props(styles.body)}
+            >
+              <div {...stylex.props(styles.fields)}>
+                <div {...stylex.props(styles.fieldSpacing)}>
                   <UiField.Label
                     htmlFor="mobile-create-workspace-name"
-                    className="text-[0.78rem] font-medium"
+                    className={stylex.props(styles.fieldLabel).className}
                   >
                     {t('organization.workspaceName', 'Workspace name')}
                   </UiField.Label>
@@ -172,23 +405,20 @@ export function MobileCreateWorkspaceSheet({
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
+                <div {...stylex.props(styles.fieldSpacing)}>
+                  <div {...stylex.props(styles.slugHead)}>
                     <UiField.Label
                       htmlFor="mobile-create-workspace-slug"
-                      className="text-[0.78rem] font-medium"
+                      className={stylex.props(styles.fieldLabel).className}
                     >
                       {t('organization.workspaceSlug', 'Workspace slug')}
                     </UiField.Label>
-                    {canReset ? (
+                    {canReset && !creating ? (
                       <button
                         type="button"
                         onClick={resetSlug}
                         disabled={creating}
-                        className={cn(
-                          'text-[0.72rem] font-medium transition-colors',
-                          'text-muted-foreground hover:text-foreground active:scale-[0.97]'
-                        )}
+                        {...stylex.props(styles.slugReset)}
                       >
                         {t('organization.workspaceSlugReset', 'Use suggestion')}
                       </button>
@@ -200,7 +430,7 @@ export function MobileCreateWorkspaceSheet({
                     onChange={(event) => setSlug(event.target.value)}
                     placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
                     disabled={creating}
-                    className={showError ? 'border-destructive' : ''}
+                    {...stylex.props(showError && styles.slugBorderError)}
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
@@ -213,39 +443,47 @@ export function MobileCreateWorkspaceSheet({
                     }}
                   />
                   {showError ? (
-                    <p className="text-[0.72rem] text-destructive">
+                    <p {...stylex.props(styles.slugHint, styles.slugHintError)}>
                       {t(`organization.workspaceSlugError.${error}`)}
                     </p>
                   ) : showCheckingHint ? (
-                    <p className="text-[0.72rem] text-muted-foreground">
+                    <p {...stylex.props(styles.slugHint, styles.slugHintChecking)}>
                       {t('organization.workspaceSlugChecking', 'Checking availability...')}
                     </p>
                   ) : showAvailableHint ? (
-                    <p className="text-[0.72rem] text-primary">
+                    <p {...stylex.props(styles.slugHint, styles.slugHintAvailable)}>
                       {t('organization.workspaceSlugAvailable', 'Slug available')}
                     </p>
                   ) : null}
                 </div>
+
+                {creationEnabled ? (
+                  <E2eeWorkspaceCreationOption
+                    selected={encrypted}
+                    supported={encryptionSupported}
+                    disabled={creating || !accountId}
+                    paidRequired={false}
+                    onChange={setEncrypted}
+                    encryptedChoiceTestId="mobile-create-workspace-encrypted"
+                  />
+                ) : null}
               </div>
             </div>
           ) : null}
 
-          <div
-            className={cn(
-              'flex shrink-0 items-center gap-2 border-t border-border/40 px-4 pt-3',
-              /* Keyboard-aware bottom padding: when the soft keyboard
-                 is up the home indicator is hidden behind it, so the
-                 safe-area inset is dead weight. Collapse it to 12px in
-                 that case while keeping the full safe-area when the
-                 keyboard is down. Mirrors the new-chat sheet's same
-                 trick. */
-              'pb-[calc(12px+max(0px,var(--safe-area-bottom,0px)-var(--native-keyboard-height,0px)))]'
-            )}
-          >
+          {createError != null ? (
+            <div {...stylex.props(styles.formAlert)}>
+              <Alert.Root tone="danger">
+                <Alert.Description>{createError}</Alert.Description>
+              </Alert.Root>
+            </div>
+          ) : null}
+
+          <div {...stylex.props(sheetSurface.footer, sheetSurface.footerPadKeyboard)}>
             <Button
               type="button"
               variant={creationBlocked ? 'primary' : 'secondary'}
-              className="flex-1"
+              {...stylex.props(styles.action)}
               onClick={() => handleClose(false)}
               disabled={creating}
             >
@@ -254,11 +492,15 @@ export function MobileCreateWorkspaceSheet({
             {creationAvailable ? (
               <Button
                 type="button"
-                className="flex-1"
+                {...stylex.props(styles.action)}
                 onClick={() => void handleSubmit()}
                 disabled={!canSubmit}
               >
-                {creating ? t('common.creating', 'Creating...') : t('common.create', 'Create')}
+                {creating
+                  ? encrypted
+                    ? t('e2ee.create.creating')
+                    : t('common.creating', 'Creating...')
+                  : t('common.create', 'Create')}
               </Button>
             ) : null}
           </div>

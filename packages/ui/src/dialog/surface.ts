@@ -16,6 +16,22 @@ import { dialog } from './dialog.tokens.stylex';
  * than merely sit behind something.
  */
 export const modal = stylex.create({
+  srOnly: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: 0,
+    margin: '-1px',
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+    borderWidth: 0,
+  },
+  // The title reserves logical end space for the close control. A hidden
+  // title must clear that owner key as well as srOnly's physical padding.
+  hiddenTitleInset: { paddingInlineEnd: 0 },
+  noPadding: { padding: 0 },
+  noGap: { gap: 0 },
   /**
    * The overlay. It is `position: fixed` with `min-height: 100dvh` because on
    * iOS the visual viewport and the layout viewport disagree while the URL bar
@@ -96,6 +112,7 @@ export const modal = stylex.create({
     maxHeight: `calc(100dvh - ${dialog.inset} - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`,
     padding: dialog.padding,
     backgroundColor: dialog.background,
+    backgroundImage: dialog.backgroundImage,
     boxShadow: dialog.shadow,
     borderRadius: dialog.radius,
     cornerShape: corner.shape,
@@ -187,6 +204,7 @@ export const modal = stylex.create({
     gap: dialog.gap,
     padding: dialog.padding,
     backgroundColor: dialog.background,
+    backgroundImage: dialog.backgroundImage,
     boxShadow: dialog.shadow,
     borderRadius: dialog.radius,
     cornerShape: corner.shape,

@@ -1,3 +1,5 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import { concat } from '../../src/internal/foundation/concat';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,9 +8,10 @@ import { Effect, Result, Deferred, Fiber, Scope, Exit } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeSqliteRecipientMailbox, type RecipientMailboxRemote } from './harness';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
-import { envelopeFixture, recipientPair } from './fixture';
+import { envelopeFixture, recipientPair, withSignDevice } from './fixture';
 import { synthetic } from './protection-fixture';
-import { prepareEpochEnvelope } from '@lody/e2ee-core/protocol';
+import { ContentError, prepareEpochEnvelope } from '@lody/e2ee-core/protocol';
+import { admitDeviceOperation, testDevice } from '../ledger-devices';
 import { mailboxDigest } from '@lody/e2ee-core/protocol';
 const ok = Result.getOrThrow,
   hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -33,6 +36,93 @@ const inspect = (file: string) => {
   }
 };
 describe('real recipient receive/repair/fetch composition', () => {
+  it.each(['retired', 'unknown'] as const)(
+    'skips a %s sender without installing it or starving the next row; unknown bytes retry after ledger refresh',
+    async (kind) => {
+      const f = envelopeFixture(),
+        dir = directory(),
+        pair = await recipientPair();
+      const third = testDevice(12);
+      const membershipId = deviceByTransportKey(f.view().inspectState(), f.owner.raw)!.membershipId;
+      const admit = () =>
+        f.append(
+          admitDeviceOperation(third, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: membershipId.toBytes(),
+            kind: 'personal',
+          })
+        );
+      const oldView = f.view();
+      admit();
+      const senderFrame = await Effect.runPromise(
+        prepareEpochEnvelope({
+          context: { ...f.context, sender: third.deviceId },
+          key: f.secret,
+          signer: third.ledgerSigner,
+          ledger: f.ledger,
+        })
+      );
+      if (kind === 'retired') f.append([5, third.deviceId.toBytes()]);
+      let local = kind === 'unknown' ? oldView : f.view();
+      const good = await Effect.runPromise(f.prepare());
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const host = yield* makeSqliteKeyMailbox({
+              path: path.join(dir, 'host.sqlite'),
+              mode: 'create',
+              genesis: f.context.genesis,
+              ledger: f.ledger,
+            });
+            const bound = ok(host.bind(f.phone.deviceId));
+            const client = yield* makeSqliteRecipientMailbox({
+              path: path.join(dir, 'receive.sqlite'),
+              mode: 'create',
+              genesis: f.context.genesis,
+              signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
+              pair,
+              ledger: () => Effect.sync(() => local),
+              remote: {
+                ...bound,
+                fetch: () =>
+                  Effect.succeed({
+                    items: [
+                      { sender: hex(third.deviceId.toBytes()), frame: senderFrame },
+                      { sender: hex(f.owner.deviceId.toBytes()), frame: good },
+                    ],
+                    next: 'later-page',
+                  }),
+              },
+              repairStore: { path: path.join(dir, 'repair.sqlite'), mode: 'create' },
+              keyStore: {
+                path: path.join(dir, 'keys.sqlite'),
+                mode: 'create',
+                protector: synthetic().protector,
+              },
+            });
+            const page = yield* client.fetchAndInstall();
+            expect(page).toMatchObject({ processed: 2, next: 'later-page' });
+            expect(inspect(path.join(dir, 'receive.sqlite'))).toHaveLength(1);
+            expect(page.retiredDigests ?? []).toEqual(
+              kind === 'retired' ? [mailboxDigest(senderFrame)] : []
+            );
+            expect(page.refreshRequired ?? false).toBe(kind === 'unknown');
+            const db = new Database(path.join(dir, 'host.sqlite'));
+            expect(db.prepare('SELECT COUNT(*) AS n FROM mailbox_rejected').get()).toEqual({
+              n: 0,
+            });
+            db.close();
+            if (kind === 'unknown') {
+              local = f.view();
+              yield* client.fetchAndInstall();
+              expect(inspect(path.join(dir, 'receive.sqlite'))).toHaveLength(2);
+            }
+          })
+        )
+      );
+    }
+  );
   it('fetches through the actual bound mailbox, installs protected keys/reports, and performs durable repair with retained usable ciphertext', async () => {
     const f = envelopeFixture(),
       dir = directory(),
@@ -47,14 +137,15 @@ describe('real recipient receive/repair/fetch composition', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            remote = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            remote = ok(host.bind(f.phone.deviceId));
           yield* sender.put('aa'.repeat(16), frame);
           const client = yield* makeSqliteRecipientMailbox({
             path: path.join(dir, 'receive.sqlite'),
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote,
@@ -71,7 +162,7 @@ describe('real recipient receive/repair/fetch composition', () => {
           const target = {
             genesis: hex(f.context.genesis.toBytes()),
             epoch: 0,
-            recipient: hex(f.phone.raw),
+            recipient: hex(f.phone.deviceId.toBytes()),
           };
           expect((yield* remote.status(target)).status).toBe('InstallationReported');
           const lost = new Database(path.join(dir, 'keys.sqlite'));
@@ -96,23 +187,11 @@ describe('real recipient receive/repair/fetch composition', () => {
       )
     );
   });
-  it('identifies a signed unopenable first envelope for durable targeted repair without skipping the page', async () => {
+  it('does not authorize rejecting an envelope when local report signing fails', async () => {
     const f = envelopeFixture(),
       dir = directory(),
       pair = await recipientPair();
-    const original = await Effect.runPromise(f.prepare());
-    original[original.length - 65] ^= 1;
-    const bad = f.resign(original);
-    // Fixed synthetic sender keys determine the actual SQL order, independent of HPKE randomness.
-    expect(hex(f.owner.raw) < hex(f.phone.raw)).toBe(true);
-    const good = await Effect.runPromise(
-      prepareEpochEnvelope({
-        context: { ...f.context, sender: f.phone.publicKey },
-        key: f.secret,
-        signer: f.phone.signer,
-        ledger: f.ledger,
-      })
-    );
+    const frame = await Effect.runPromise(f.prepare());
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -122,19 +201,90 @@ describe('real recipient receive/repair/fetch composition', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            remote = ok(host.bind(f.phone.publicKey));
-          yield* sender.put('af'.repeat(16), bad);
-          yield* remote.put('bf'.repeat(16), good);
+          const sender = ok(host.bind(f.owner.deviceId)),
+            remote = ok(host.bind(f.phone.deviceId));
+          yield* sender.put('ac'.repeat(16), frame);
+          const client = yield* makeSqliteRecipientMailbox({
+            path: path.join(dir, 'receive.sqlite'),
+            mode: 'create',
+            genesis: f.context.genesis,
+            signer: f.phone.signer,
+            ledgerSigner: withSignDevice(f.phone, () =>
+              Effect.fail(new ContentError({ code: 'bad-signature' }))
+            ),
+            pair,
+            ledger: f.ledger,
+            remote,
+            repairStore: { path: path.join(dir, 'repair.sqlite'), mode: 'create' },
+            keyStore: {
+              path: path.join(dir, 'keys.sqlite'),
+              mode: 'create',
+              protector: synthetic().protector,
+            },
+          });
+          const result = yield* Effect.result(client.fetchAndInstall());
+          expect(Result.isFailure(result)).toBe(true);
+          if (Result.isSuccess(result)) throw new Error('expected report signing failure');
+          expect(result.failure).toMatchObject({
+            cryptographicRejection: false,
+            cause: { code: 'bad-signature' },
+          });
+          expect((yield* remote.fetch(0, null, 100)).items).toHaveLength(1);
+          expect(inspect(path.join(dir, 'receive.sqlite'))).toMatchObject([
+            { phase: 'Install', report: null },
+          ]);
+        })
+      )
+    );
+  });
+
+  it('identifies a signed unopenable first envelope for durable targeted repair without skipping the page', async () => {
+    const f = envelopeFixture(),
+      dir = directory(),
+      pair = await recipientPair();
+    // Fixed synthetic deviceIds determine the actual SQL order, independent of HPKE randomness:
+    // the phone's own (corrupted) envelope sorts before the owner's good one.
+    expect(hex(f.phone.deviceId.toBytes()) < hex(f.owner.deviceId.toBytes())).toBe(true);
+    const original = await Effect.runPromise(
+      prepareEpochEnvelope({
+        context: { ...f.context, sender: f.phone.deviceId },
+        key: f.secret,
+        signer: f.phone.ledgerSigner,
+        ledger: f.ledger,
+      })
+    );
+    original[original.length - 97] ^= 1;
+    const bad = concat([
+      original.subarray(0, -96),
+      f.phone.device(
+        new TextEncoder().encode('lody-e2ee/epoch-env/v3\0'),
+        original.subarray(0, -96)
+      ),
+    ]);
+    const good = await Effect.runPromise(f.prepare());
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* makeSqliteKeyMailbox({
+            path: path.join(dir, 'host.sqlite'),
+            mode: 'create',
+            genesis: f.context.genesis,
+            ledger: f.ledger,
+          });
+          const sender = ok(host.bind(f.owner.deviceId)),
+            remote = ok(host.bind(f.phone.deviceId));
+          yield* remote.put('af'.repeat(16), bad);
+          yield* sender.put('bf'.repeat(16), good);
           expect((yield* remote.fetch(0, null, 100)).items.map((row) => row.sender)).toEqual([
-            hex(f.owner.raw),
-            hex(f.phone.raw),
+            hex(f.phone.deviceId.toBytes()),
+            hex(f.owner.deviceId.toBytes()),
           ]);
           const config = {
             path: path.join(dir, 'receive.sqlite'),
             mode: 'create' as const,
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote,
@@ -155,9 +305,10 @@ describe('real recipient receive/repair/fetch composition', () => {
             _tag: 'MailboxInstallError',
             genesis: hex(f.context.genesis.toBytes()),
             epoch: 0,
-            recipient: hex(f.phone.raw),
-            sender: hex(f.owner.raw),
+            recipient: hex(f.phone.deviceId.toBytes()),
+            sender: hex(f.phone.deviceId.toBytes()),
             frameDigest: mailboxDigest(bad),
+            cryptographicRejection: true,
           });
           expect(failed.failure).not.toHaveProperty('next');
           expect(inspect(config.path)).toEqual([{ phase: 'Install', report: null }]);
@@ -189,7 +340,7 @@ describe('real recipient receive/repair/fetch composition', () => {
             (yield* remote.status({
               genesis: hex(f.context.genesis.toBytes()),
               epoch: 0,
-              recipient: hex(f.phone.raw),
+              recipient: hex(f.phone.deviceId.toBytes()),
             })).status
           ).toBe('InstallationReported');
           const db = new Database(path.join(dir, 'host.sqlite'));
@@ -212,7 +363,7 @@ describe('real recipient receive/repair/fetch composition', () => {
         pair = await recipientPair(),
         frame = await Effect.runPromise(f.prepare());
       const good = new Uint8Array(frame);
-      frame[frame.length - 65] ^= 1;
+      frame[frame.length - 97] ^= 1;
       const bad = f.resign(frame);
       await Effect.runPromise(
         Effect.scoped(
@@ -223,8 +374,8 @@ describe('real recipient receive/repair/fetch composition', () => {
                 genesis: f.context.genesis,
                 ledger: f.ledger,
               }),
-              sender = ok(host.bind(f.owner.publicKey)),
-              remote = ok(host.bind(f.phone.publicKey));
+              sender = ok(host.bind(f.owner.deviceId)),
+              remote = ok(host.bind(f.phone.deviceId));
             yield* sender.put('ab'.repeat(16), bad);
             if (goodFirst) yield* sender.put('ad'.repeat(16), good);
             const client = yield* makeSqliteRecipientMailbox({
@@ -232,6 +383,7 @@ describe('real recipient receive/repair/fetch composition', () => {
               mode: 'create',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               ledger: f.ledger,
               remote: {
@@ -283,7 +435,7 @@ describe('real recipient receive/repair/fetch composition', () => {
               (yield* remote.status({
                 genesis: hex(f.context.genesis.toBytes()),
                 epoch: 0,
-                recipient: hex(f.phone.raw),
+                recipient: hex(f.phone.deviceId.toBytes()),
               })).status
             ).toBe('EnvelopeStored');
           })
@@ -315,19 +467,20 @@ describe('real recipient receive/repair/fetch composition', () => {
                 genesis: f.context.genesis,
                 ledger: f.ledger,
               }),
-              bound = ok(host.bind(f.phone.publicKey));
+              bound = ok(host.bind(f.phone.deviceId));
             const client = yield* makeSqliteRecipientMailbox({
               path: path.join(dir, 'receive.sqlite'),
               mode: 'create',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               ledger: f.ledger,
               remote: {
                 ...bound,
                 fetch: () =>
                   Effect.sync(() => {
-                    const row = { sender: hex(f.owner.raw), frame };
+                    const row = { sender: hex(f.owner.deviceId.toBytes()), frame };
                     if (fault === 'shrink-rows' || fault === 'grow-rows') {
                       const items: { sender: string; frame: Uint8Array }[] = [];
                       items.push({
@@ -339,17 +492,20 @@ describe('real recipient receive/repair/fetch composition', () => {
                         frame,
                       });
                       if (fault === 'shrink-rows')
-                        items.push({ sender: row.sender, frame: new Uint8Array(513) });
+                        items.push({ sender: row.sender, frame: new Uint8Array(2049) });
                       return { items, next: 'unchecked-next' };
                     }
                     if (fault === 'revoked-during-fetch') {
-                      f.append([5, f.phone.raw]);
+                      f.append([5, f.phone.deviceId.toBytes()]);
                       return { items: [row], next: null };
                     }
                     if (fault === 'empty-next') return { items: [], next: 'unproven-next' };
                     if (fault === 'too-many')
                       return { items: Array.from({ length: 101 }, () => row), next: null };
-                    const items = [row, { sender: hex(f.owner.raw), frame: new Uint8Array(513) }];
+                    const items = [
+                      row,
+                      { sender: hex(f.owner.deviceId.toBytes()), frame: new Uint8Array(2049) },
+                    ];
                     if (fault === 'hidden-bad-row')
                       Object.defineProperty(items, Symbol.iterator, {
                         value: function* () {
@@ -402,6 +558,7 @@ describe('real recipient receive/repair/fetch composition', () => {
         mode: 'create' as const,
         genesis: f.context.genesis,
         signer: f.phone.signer,
+        ledgerSigner: f.phone.ledgerSigner,
         pair,
         ledger,
         repairStore: { path: path.join(dir, 'repair.sqlite'), mode: 'create' as const },
@@ -421,12 +578,12 @@ describe('real recipient receive/repair/fetch composition', () => {
                 genesis: f.context.genesis,
                 ledger: () => Effect.succeed(initial),
               }),
-              sender = ok(host.bind(f.owner.publicKey));
-            remote = ok(host.bind(f.phone.publicKey));
+              sender = ok(host.bind(f.owner.deviceId));
+            remote = ok(host.bind(f.phone.deviceId));
             const client = yield* makeSqliteRecipientMailbox({ ...config, remote });
             expect(yield* client.fetchAndInstall()).toEqual({ processed: 0, next: null });
             yield* sender.put('bd'.repeat(16), frame);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             view = f.view();
             if (fault !== 'none') {
               const broken = new Database(pinPath);
@@ -478,7 +635,7 @@ describe('real recipient receive/repair/fetch composition', () => {
             view = initial;
             expect(Result.isFailure(yield* Effect.result(client.fetchAndInstall()))).toBe(true);
             expect(
-              Result.isFailure(yield* Effect.result(client.receive(f.owner.publicKey, frame)))
+              Result.isFailure(yield* Effect.result(client.receive(f.owner.deviceId, frame)))
             ).toBe(true);
             expect(
               Result.isFailure(yield* Effect.result(client.enqueueRepair('known-revoked')))
@@ -510,7 +667,7 @@ describe('real recipient receive/repair/fetch composition', () => {
                 mode: 'open',
                 repairStore: { ...config.repairStore, mode: 'open' },
                 keyStore: { ...config.keyStore, mode: 'open' },
-                remote: ok(host.bind(f.phone.publicKey)),
+                remote: ok(host.bind(f.phone.deviceId)),
               });
               return yield* client.fetchAndInstall();
             })
@@ -535,8 +692,8 @@ describe('real recipient receive/repair/fetch composition', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            bound = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            bound = ok(host.bind(f.phone.deviceId));
           yield* sender.put('ac'.repeat(16), frame);
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
@@ -550,7 +707,7 @@ describe('real recipient receive/repair/fetch composition', () => {
               }
               return yield* f.ledger();
             });
-          const row = { sender: hex(f.owner.raw), frame: new Uint8Array(frame) },
+          const row = { sender: hex(f.owner.deviceId.toBytes()), frame: new Uint8Array(frame) },
             remote: { fetch: RecipientMailboxRemote['fetch'] } & Omit<
               RecipientMailboxRemote,
               'fetch'
@@ -567,6 +724,7 @@ describe('real recipient receive/repair/fetch composition', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger,
             remote,
@@ -603,7 +761,7 @@ describe('real recipient receive/repair/fetch composition', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            bound = ok(host.bind(f.phone.publicKey));
+            bound = ok(host.bind(f.phone.deviceId));
           const scope = yield* Scope.make(),
             entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
@@ -612,6 +770,7 @@ describe('real recipient receive/repair/fetch composition', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: {
@@ -620,7 +779,10 @@ describe('real recipient receive/repair/fetch composition', () => {
                 Effect.gen(function* () {
                   yield* Deferred.succeed(entered, undefined);
                   yield* Deferred.await(release);
-                  return { items: [{ sender: hex(f.owner.raw), frame }], next: null };
+                  return {
+                    items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
+                    next: null,
+                  };
                 }),
             },
             repairStore: { path: path.join(dir, 'repair.sqlite'), mode: 'create' },

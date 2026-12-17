@@ -1,8 +1,18 @@
+import { usageSharingAllowed } from '@/lib/usage-sharing';
+import { writePluginAnnotation } from '@lody/shared/plugins/annotations';
+import { lifecycleCommandInputs } from '@lody/shared/commands/host-commands';
+import { executeSessionLifecycle } from '../commands/session-lifecycle';
+import { userAtom } from '../atoms';
+import { lodyCommands, type WorkspaceRef } from '@lody/plugin-sdk';
+import { clientPluginEvents } from '../plugins/client-events';
+import { createWorkspaceCommandExecutor } from '../commands/workspace-command-executor';
+import { useSessionOwnerAccess } from './use-session-owner-access';
+import { useSessionManagementGuard } from './use-session-management-guard';
+import { useEnsureCloudMachineAwake } from './use-ensure-cloud-machine-awake';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
-import { useCallback, useMemo } from 'react';
-import { useCloudMutation } from '@lody/platform/react';
+import { useCallback, useMemo, useRef } from 'react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudQuery } from '@lody/platform/react';
+import { useCloudQuery, useCloudMutation } from '@lody/platform/react';
 import type {
   Session,
   SessionStatus,
@@ -24,11 +34,11 @@ import {
   getMachineFlockDeleteLocalProjectIds,
   getMachineFlockLocalProjects,
   getSessionRoomId,
-  getSessionCancelRequestMarker,
   machineFlockKeys,
   SessionStatusFactory,
   getLocalProjectHistoryProviderKey,
   getServerNow,
+  hasUnseenFailedLatestTurn,
   LEGACY_SESSION_HISTORY_BACKEND,
   ROOST_SESSION_HISTORY_BACKEND,
   evaluateSessionCreateQuota,
@@ -39,18 +49,20 @@ import {
   sanitizeMessageTextSpans,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  OPERATION_INBOX_PROTOCOL_VERSION,
+  planStatusViewCommand,
+  resolveSessionEffectiveUnreadAt,
+  resolveSessionTreeParentId,
+  validateSetParentConversation,
+  type StatusViewCommand,
+  type StatusViewState,
+  type StatusViewWrite,
 } from '@lody/shared';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
-import {
-  activeWorkspaceRuntimeAtom,
-  type SessionDocDraft,
-  type WorkspaceRuntime,
-} from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
@@ -70,11 +82,14 @@ import { recordClientError } from '@/lib/client-log';
 import { sendIpc } from '@/lib/electron-ipc-client';
 import { useAuthenticatedConvex } from './use-authenticated-convex';
 import { roostHistoryFeatureEnabledAtom } from '@/atoms/settings';
+import { statusViewPatchToMeta, statusViewSessionsFromMetas } from '@/lib/status-view-state';
+import { deleteWorkspacePinSection, writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
 import {
   createSessionSubmission,
   type CreateSessionResult,
   type StartSessionResult,
 } from '@/lib/session-submission';
+import { cancelSessionTurn } from '@/lib/session-send-delivery';
 
 const log = debug('lody:session-actions');
 
@@ -121,7 +136,12 @@ export function countSessionMentions(items: SessionHistoryInput['items']): Sessi
   for (const item of items ?? []) {
     if (item.type !== 'text' || typeof item.text !== 'string') continue;
     for (const span of sanitizeMessageTextSpans(item.text, item.spans) ?? []) {
-      if (span.kind === 'pasted_text') continue;
+      if (
+        span.kind === 'pasted_text' ||
+        span.kind === 'message_quote' ||
+        span.kind === 'attachment'
+      )
+        continue;
       counts[span.kind] += 1;
     }
   }
@@ -245,10 +265,12 @@ function archiveLifecycle(runtime: WorkspaceRuntime): ArchiveLifecycle {
   return lifecycle;
 }
 
-async function writeSessionArchived(runtime: WorkspaceRuntime, sessionId: SessionId) {
+type SessionMetadataWrite = (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
+
+async function writeSessionArchived(write: SessionMetadataWrite, sessionId: SessionId) {
   // The archived state is the whole request: the owning machine observes
   // it, releases the runtime, and reconciles the worktree directory.
-  await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), {
+  await write(sessionId, {
     isArchived: true,
     status: SessionStatusFactory.idle(),
   } as Partial<SessionMeta>);
@@ -271,7 +293,8 @@ async function archiveLateCreatedTabs(
   runtime: WorkspaceRuntime,
   archived: readonly [SessionMeta, ...SessionMeta[]],
   operation: 'archive' | 'archive-tree',
-  stillArchived: () => boolean
+  stillArchived: () => boolean,
+  write: SessionMetadataWrite
 ): Promise<void> {
   const root = await runtime.repo.getDocMeta(getSessionRoomId(archived[0].id));
   if (isLoroRepoDocDeleted(root) || root?.meta?.isArchived !== true || !stillArchived()) return;
@@ -280,7 +303,7 @@ async function archiveLateCreatedTabs(
   for (const tab of tabs) {
     if (known.has(tab.id) || tab.isArchived === true) continue;
     if (!stillArchived()) return;
-    await writeSessionArchived(runtime, tab.id);
+    await writeSessionArchived(write, tab.id);
   }
 }
 
@@ -301,10 +324,23 @@ async function deleteMachineFlockRowsBestEffort(
 }
 
 export type SessionActions = {
+  executePluginSessionCommand: (
+    workspaceId: string,
+    machineId: string,
+    id: SessionId,
+    command: string,
+    input: unknown,
+    signal: AbortSignal,
+    pluginId?: string
+  ) => Promise<
+    | void
+    | import('@lody/plugin-sdk').SendSessionMessageReceipt
+    | import('@lody/plugin-sdk').SessionRef
+  >;
   createSession: (payload: SessionToCreate) => Promise<CreateSessionResult>;
   startSession: (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ) => Promise<StartSessionResult>;
   addSessionHistory: (
@@ -320,9 +356,23 @@ export type SessionActions = {
   requestSessionDispatch: (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => Promise<void>;
-  requestSessionCancel: (sessionId: SessionId, turnId: string) => Promise<void>;
+  /**
+   * Stop by default. `interrupt` only ends the turn so queued input runs next
+   * (interrupt-and-send): it carries no Stop identity, so no daemon pauses the
+   * Inbox or cancels the queued input's eligibility.
+   */
+  requestSessionCancel: (
+    sessionId: SessionId,
+    turnId: string,
+    options?: { interrupt?: boolean }
+  ) => Promise<void>;
   requestSessionSteer: (
     sessionId: SessionId,
     expectedTurnId: string,
@@ -343,9 +393,16 @@ export type SessionActions = {
   touchSessionActivity: (sessionId: SessionId) => Promise<void>;
   updateSessionStatus: (sessionId: SessionId, status: SessionStatus) => Promise<void>;
   updateSessionTitle: (sessionId: SessionId, title: string) => Promise<void>;
+  updateSessionMetadata: (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
   /** Reassign `SessionMeta.userId` to another workspace member. */
   transferSessionOwner: (sessionId: SessionId, nextUserId: string) => Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  setSessionParentConversation: (
+    sessionId: SessionId,
+    parentConversationId: SessionId | null
+  ) => Promise<void>;
   markSessionRead: (sessionId: SessionId, lastMessageAt?: number | null) => Promise<void>;
+  acknowledgeSessionFailure: (sessionId: SessionId, failedUserMsgId: string) => Promise<void>;
   markSessionUnread: (sessionId: SessionId) => Promise<void>;
   /** Delete exactly the supplied Sessions without discovering related Sessions. */
   deleteSessions: (sessionIds: SessionId[]) => Promise<void>;
@@ -359,7 +416,43 @@ export type SessionActions = {
   restoreSession: (sessionId: SessionId) => Promise<void>;
   deleteArchivedSession: (sessionId: SessionId) => Promise<void>;
   setSessionPinned: (sessionId: SessionId, isPinned: boolean) => Promise<void>;
+  /**
+   * Plan a Status view or pin-section command with the shared planner and
+   * write the result. `state` is what the caller's list shows (order, presence,
+   * permissions); opened sub-conversations and the target's own metadata are
+   * read from the Repo. Every affected Session passes the guard before any write.
+   */
+  runStatusViewCommand: (
+    command: StatusViewCommand,
+    state?: StatusViewState
+  ) => Promise<StatusViewWrite[]>;
+  /** Snooze a session until `snoozedUntil` (epoch ms) in the Status view's Later section. */
+  snoozeSession: (
+    sessionId: SessionId,
+    snoozedUntil: number,
+    options?: { includeOpenedSessions?: boolean }
+  ) => Promise<void>;
+  /** Mark a session as settled in the Status view's Settled section. */
+  settleSession: (
+    sessionId: SessionId,
+    options?: { includeOpenedSessions?: boolean }
+  ) => Promise<void>;
+  /** Restore a snoozed or settled session back to Focus. */
+  moveSessionToFocus: (
+    sessionId: SessionId,
+    options?: { includeOpenedSessions?: boolean }
+  ) => Promise<void>;
 };
+
+const randomByte = () => Math.floor(Math.random() * 256);
+
+const emptyStatusViewState = (): StatusViewState => ({
+  sessions: [],
+  sections: [],
+  sectionsLoaded: false,
+  canManageSections: true,
+  nowMs: getServerNow(),
+});
 
 const extractSessionStatus = (value: unknown): Session['status'] | undefined => {
   if (!value || typeof value !== 'object') {
@@ -388,6 +481,7 @@ const extractSessionStatus = (value: unknown): Session['status'] | undefined => 
 type SessionActivityProposal = {
   lastMessageAt?: number;
   lastReadAt?: number;
+  lastSeenFailedUserMsgId?: string;
 };
 
 function getFiniteTimestamp(value: unknown): number | null {
@@ -411,13 +505,21 @@ function buildSessionActivityPatch(
       patch.lastReadAt = proposal.lastReadAt;
     }
   }
+  if (
+    proposal.lastSeenFailedUserMsgId !== undefined &&
+    proposal.lastSeenFailedUserMsgId.length > 0 &&
+    meta?.lastSeenFailedUserMsgId !== proposal.lastSeenFailedUserMsgId
+  ) {
+    patch.lastSeenFailedUserMsgId = proposal.lastSeenFailedUserMsgId;
+  }
   return patch;
 }
 
 async function upsertSessionActivityPatch(
   runtime: WorkspaceRuntime,
   sessionId: SessionId,
-  proposal: SessionActivityProposal
+  proposal: SessionActivityProposal,
+  assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<SessionMeta | undefined> {
   const roomId = getSessionRoomId(sessionId);
   const existing = await runtime.repo.getDocMeta(roomId);
@@ -428,6 +530,7 @@ async function upsertSessionActivityPatch(
   if (!meta?.id && runtime.pendingSends?.hasPendingCreation(sessionId)) return undefined;
   const patch = buildSessionActivityPatch(meta, proposal);
   if (Object.keys(patch).length > 0) {
+    await assertCanManage?.([sessionId]);
     await runtime.writer.upsertDocMeta(roomId, patch as RepoDocMetaPatch);
   }
   return meta;
@@ -436,17 +539,37 @@ async function upsertSessionActivityPatch(
 export async function touchSessionActivityMeta(
   runtime: WorkspaceRuntime,
   sessionId: SessionId,
-  proposal: SessionActivityProposal
+  proposal: SessionActivityProposal,
+  assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<void> {
-  const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal);
+  const rollsUpToParent = proposal.lastMessageAt !== undefined || proposal.lastReadAt !== undefined;
+  if (assertCanManage) {
+    const target = (await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as
+      | SessionMeta
+      | undefined;
+    await assertCanManage(
+      rollsUpToParent && target?.parentSessionId ? [sessionId, target.parentSessionId] : [sessionId]
+    );
+  }
+  const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
   const parentSessionId = meta?.parentSessionId;
-  if (parentSessionId && parentSessionId !== sessionId) {
-    await upsertSessionActivityPatch(runtime, parentSessionId, proposal);
+  if (rollsUpToParent && parentSessionId && parentSessionId !== sessionId) {
+    await upsertSessionActivityPatch(
+      runtime,
+      parentSessionId,
+      {
+        ...(proposal.lastMessageAt !== undefined ? { lastMessageAt: proposal.lastMessageAt } : {}),
+        ...(proposal.lastReadAt !== undefined ? { lastReadAt: proposal.lastReadAt } : {}),
+      },
+      assertCanManage
+    );
   }
 }
 
 export function useSessionActions(): SessionActions {
+  const getOwnerAccessReason = useSessionOwnerAccess();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const assertCanManageSessions = useSessionManagementGuard(runtime);
   const roostHistoryEnabled = useAtomValue(roostHistoryFeatureEnabledAtom);
   const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
   const store = useStore();
@@ -461,11 +584,13 @@ export function useSessionActions(): SessionActions {
   const recordMyWorkspaceDailyActiveUser = useCloudMutation(
     cloudOperations.activity.recordMyWorkspaceDailyActiveUser
   );
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
 
   const recordWorkspaceActivity = useCallback(
     (workspaceId: string | undefined) => {
       if (!workspaceId || !isConvexAuthenticated) return;
       // Best-effort DAU recording: never block the chat/session flow.
+      if (!usageSharingAllowed()) return;
       void recordMyWorkspaceDailyActiveUser({ workspaceId }).catch((error: unknown) => {
         if (isConvexUnauthenticatedError(error)) {
           requestAuthRecovery();
@@ -515,10 +640,25 @@ export function useSessionActions(): SessionActions {
           ? ROOST_SESSION_HISTORY_BACKEND
           : LEGACY_SESSION_HISTORY_BACKEND,
         assertSessionCreateAllowed,
+        assertSessionEditable: (sessionId) => assertCanManageSessions([sessionId]),
         recordWorkspaceActivity,
         publishSessionMeta: setDocMetaByRoomId,
         readSessionMeta: (sessionId) =>
           store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)],
+        // Key below every existing orderKey so a new top-level conversation
+        // lands at the top of Status Focus; child Sessions get none (they
+        // render nested under their opener row).
+        planNewSessionOrderKey: () => {
+          const write = planStatusViewCommand(
+            {
+              ...emptyStatusViewState(),
+              related: statusViewSessionsFromMetas(Object.values(store.get(sessionMetaCacheAtom))),
+            },
+            { type: 'newSessionOrder', sessionId: '' },
+            { nowMs: getServerNow(), randomByte }
+          )[0];
+          return write?.type === 'session' ? write.patch.orderKey : undefined;
+        },
         onRpcDelivered: (sessionId, turnId) =>
           store.set(rpcDeliveredTurnsAtom, (previous) =>
             addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, turnId))
@@ -542,11 +682,43 @@ export function useSessionActions(): SessionActions {
       runtime,
       roostHistoryEnabled,
       assertSessionCreateAllowed,
+      assertCanManageSessions,
       recordWorkspaceActivity,
       setDocMetaByRoomId,
       store,
       postHog,
     ]
+  );
+
+  const updateSessionMetadata = useCallback(
+    async (sessionId: SessionId, patch: Record<string, unknown>) => {
+      if (!runtime) throw new Error('Runtime not ready');
+      await assertCanManageSessions([sessionId]);
+      await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), patch);
+    },
+    [runtime, assertCanManageSessions]
+  );
+
+  const assertReadablePreferences = useCallback(
+    (ids: readonly SessionId[]) => assertCanManageSessions(ids, true),
+    [assertCanManageSessions]
+  );
+  const updateSessionPreference = useCallback(
+    async (
+      sessionId: SessionId,
+      patch: {
+        isPinned?: boolean;
+        pinSectionId?: string | undefined;
+        orderKey?: string | undefined;
+        lastReadAt?: number;
+        unreadMessageAt?: number | null;
+      }
+    ) => {
+      if (!runtime) throw new Error('Runtime not ready');
+      await assertReadablePreferences([sessionId]);
+      await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), patch);
+    },
+    [runtime, assertReadablePreferences]
   );
 
   const updateSessionStatus = useCallback(
@@ -572,59 +744,22 @@ export function useSessionActions(): SessionActions {
       if (prevStatus && nextStatus === prevStatus) {
         return;
       }
-      await runtime.writer.upsertDocMeta(roomId, { status: nextStatus } as Partial<SessionMeta>);
+      await updateSessionMetadata(sessionId, { status: nextStatus } as Partial<SessionMeta>);
     },
-    [runtime]
+    [runtime, updateSessionMetadata]
   );
 
   const requestSessionCancel = useCallback(
-    async (sessionId: SessionId, turnId: string) => {
+    async (sessionId: SessionId, turnId: string, options?: { interrupt?: boolean }) => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      const roomId = getSessionRoomId(sessionId);
-      const existing = await runtime.repo.getDocMeta(roomId);
-      if (isLoroRepoDocDeleted(existing)) return;
-      const meta = existing?.meta as SessionMeta | undefined;
-      const machineId = meta?.machineId;
-      const machine = machineId
-        ? await runtime.repo.getDocMeta(getMachineRoomId(machineId))
-        : undefined;
-      const supportsInbox = machineSupportsProtocolCapability(
-        machine?.meta,
-        MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
-        OPERATION_INBOX_PROTOCOL_VERSION
-      );
-      const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
-      if (machineId) {
-        // RPC and the durable control request share an identity, even if either arrives late.
-        void runtime
-          .requestSessionCancel(machineId, sessionId, turnId, {
-            timeoutMs: 2_000,
-            ...(cancelId ? { cancelId } : {}),
-          })
-          .then((response) => {
-            if (response && !response.success) {
-              log('session cancel rpc failed for %s/%s: %s', sessionId, turnId, response.error);
-            }
-          })
-          .catch((error) => {
-            log('session cancel rpc threw for %s/%s: %o', sessionId, turnId, error);
-          });
-      }
-      if (cancelId) {
-        await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
-          sessionStore.setState((draft: SessionDocDraft) => {
-            draft.cancelRequest = { id: cancelId, turnId };
-          });
-        });
-        await runtime.repo.flush();
-      }
-      await runtime.writer.upsertDocMeta(roomId, {
-        lastCanceledTurn: cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
-      } as Partial<SessionMeta>);
+      await assertCanManageSessions([sessionId]);
+      await cancelSessionTurn(runtime, sessionId, turnId, {
+        mode: options?.interrupt === true ? 'interrupt' : 'stop',
+      });
     },
-    [runtime]
+    [runtime, assertCanManageSessions]
   );
 
   const requestSessionGoal = useCallback(
@@ -636,6 +771,7 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      await assertCanManageSessions([sessionId]);
       const roomId = getSessionRoomId(sessionId);
       const existing = await runtime.repo.getDocMeta(roomId);
       const meta = isLoroRepoDocDeleted(existing)
@@ -653,7 +789,7 @@ export function useSessionActions(): SessionActions {
         userId,
       });
     },
-    [runtime]
+    [runtime, assertCanManageSessions]
   );
 
   const touchSessionActivity = useCallback(
@@ -662,9 +798,16 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
       const now = getServerNow();
-      await touchSessionActivityMeta(runtime, sessionId, { lastMessageAt: now, lastReadAt: now });
+      await assertCanManageSessions([sessionId]);
+      await touchSessionActivityMeta(
+        runtime,
+        sessionId,
+        { lastMessageAt: now, lastReadAt: now },
+        assertCanManageSessions
+      );
+      await runStatusViewCommandRef.current({ type: 'touchOnSend', sessionId });
     },
-    [runtime]
+    [runtime, assertCanManageSessions]
   );
 
   const updateSessionTitle = useCallback(
@@ -679,19 +822,18 @@ export function useSessionActions(): SessionActions {
       const roomId = getSessionRoomId(sessionId);
       const existing = await runtime.repo.getDocMeta(roomId);
       if (isLoroRepoDocDeleted(existing)) return;
-      await runtime.writer.upsertDocMeta(roomId, {
+      await updateSessionMetadata(sessionId, {
         title: nextTitle,
         titleSource: 'user',
       } as Partial<SessionMeta>);
     },
-    [runtime]
+    [runtime, updateSessionMetadata]
   );
 
   /**
    * Hand a session to another workspace member. `SessionMeta.userId` is the
    * owner: it drives the My/Team scope split, the sidebar author avatar, and
-   * CLI-side owner checks (Code Collab writes, usage attribution). Anyone in
-   * the workspace may transfer, mirroring task owner assignment.
+   * CLI-side owner checks (Code Collab writes, usage attribution). Assignment never changes machine/project sharing.
    */
   const transferSessionOwner = useCallback(
     async (sessionId: SessionId, nextUserId: string) => {
@@ -705,11 +847,79 @@ export function useSessionActions(): SessionActions {
       const roomId = getSessionRoomId(sessionId);
       const existing = await runtime.repo.getDocMeta(roomId);
       if (isLoroRepoDocDeleted(existing)) return;
-      await runtime.writer.upsertDocMeta(roomId, {
+      if (!existing) throw new Error('Session not found');
+      await assertCanManageSessions([sessionId]);
+      const reason = getOwnerAccessReason(existing?.meta as SessionMeta, userId);
+      if (reason) throw new Error(reason);
+      await updateSessionMetadata(sessionId, {
         userId,
       } as Partial<SessionMeta>);
     },
-    [runtime]
+    [runtime, updateSessionMetadata, assertCanManageSessions, getOwnerAccessReason]
+  );
+
+  const setSessionParentConversation = useCallback(
+    async (sessionId: SessionId, parentConversationId: SessionId | null) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      await assertCanManageSessions([sessionId]);
+      const sessionsById = new Map<SessionId, SessionMeta>();
+      for (const cached of Object.values(store.get(sessionMetaCacheAtom))) {
+        if (cached?.id) sessionsById.set(cached.id, cached);
+      }
+
+      const loadFreshMeta = async (id: SessionId): Promise<SessionMeta | undefined> => {
+        const entry = await runtime.repo.getDocMeta(getSessionRoomId(id));
+        if (isLoroRepoDocDeleted(entry)) {
+          sessionsById.delete(id);
+          return undefined;
+        }
+        if (entry?.meta) {
+          const meta = { ...(entry.meta as SessionMeta), id };
+          sessionsById.set(id, meta);
+          return meta;
+        }
+        return sessionsById.get(id);
+      };
+
+      const targetMeta = await loadFreshMeta(sessionId);
+      if (!targetMeta) {
+        throw new Error('Session not found');
+      }
+
+      if (parentConversationId !== null) {
+        let cursor: SessionId | null = parentConversationId;
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const meta = await loadFreshMeta(cursor);
+          if (!meta) break;
+          cursor = (resolveSessionTreeParentId(meta) as SessionId | undefined) ?? null;
+        }
+      }
+
+      if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
+        throw new Error('Workspace changed before updating parent conversation');
+      }
+
+      const validation = validateSetParentConversation({
+        sessionId,
+        parentConversationId,
+        sessionsById,
+      });
+      if (!validation.ok) {
+        throw new Error(validation.error.message);
+      }
+      if (validation.resolvedParentId !== null) {
+        await assertCanManageSessions([sessionId, validation.resolvedParentId]);
+      }
+
+      await updateSessionMetadata(sessionId, {
+        parentConversationId: validation.resolvedParentId,
+      });
+    },
+    [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
   const markSessionRead = useCallback(
@@ -717,10 +927,65 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      const readAt = getFiniteTimestamp(lastMessageAt) ?? getServerNow();
-      await touchSessionActivityMeta(runtime, sessionId, { lastReadAt: readAt });
+      const now = getServerNow();
+      const baseReadAt = getFiniteTimestamp(lastMessageAt) ?? now;
+      const roomId = getSessionRoomId(sessionId);
+      const cachedMeta = store.get(sessionMetaCacheAtom)[roomId] as SessionMeta | undefined;
+      const unreadMessageAt = getFiniteTimestamp(cachedMeta?.unreadMessageAt) ?? 0;
+      const snoozedUntil = getFiniteTimestamp(cachedMeta?.snoozedUntil);
+      const expiredSnoozeAt = snoozedUntil !== null && snoozedUntil <= now ? snoozedUntil : 0;
+      const readAt = Math.max(baseReadAt, unreadMessageAt, expiredSnoozeAt);
+      const seenFailedUserMsgId =
+        cachedMeta && hasUnseenFailedLatestTurn(cachedMeta)
+          ? cachedMeta.lastFailedUserMsgId
+          : undefined;
+      await assertReadablePreferences([sessionId]);
+      await touchSessionActivityMeta(
+        runtime,
+        sessionId,
+        {
+          lastReadAt: readAt,
+          ...(seenFailedUserMsgId ? { lastSeenFailedUserMsgId: seenFailedUserMsgId } : {}),
+        },
+        assertReadablePreferences
+      );
+      const rootId = cachedMeta?.parentSessionId;
+      const rootMeta = rootId
+        ? (store.get(sessionMetaCacheAtom)[getSessionRoomId(rootId)] as SessionMeta | undefined)
+        : undefined;
+      const rootSnoozedUntil = getFiniteTimestamp(rootMeta?.snoozedUntil);
+      if (
+        rootId &&
+        rootSnoozedUntil !== null &&
+        rootSnoozedUntil <= now &&
+        rootSnoozedUntil > readAt
+      ) {
+        await touchSessionActivityMeta(
+          runtime,
+          rootId,
+          { lastReadAt: rootSnoozedUntil },
+          assertReadablePreferences
+        );
+      }
     },
-    [runtime]
+    [runtime, store, assertReadablePreferences]
+  );
+
+  const acknowledgeSessionFailure = useCallback(
+    async (sessionId: SessionId, failedUserMsgId: string) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      if (!failedUserMsgId) return;
+      await assertReadablePreferences([sessionId]);
+      await upsertSessionActivityPatch(
+        runtime,
+        sessionId,
+        { lastSeenFailedUserMsgId: failedUserMsgId },
+        assertReadablePreferences
+      );
+    },
+    [runtime, assertReadablePreferences]
   );
 
   const markSessionUnread = useCallback(
@@ -739,16 +1004,31 @@ export function useSessionActions(): SessionActions {
       const lastMessageAt =
         getFiniteTimestamp(repoMeta?.lastMessageAt) ??
         getFiniteTimestamp(cachedMeta?.lastMessageAt);
-      if (lastMessageAt === null) return;
+      const now = getServerNow();
+      const snoozedUntil =
+        getFiniteTimestamp(repoMeta?.snoozedUntil) ?? getFiniteTimestamp(cachedMeta?.snoozedUntil);
+      const expiredSnoozeAt = snoozedUntil !== null && snoozedUntil <= now ? snoozedUntil : null;
+      const effectiveLastMessageAt =
+        lastMessageAt !== null && expiredSnoozeAt !== null
+          ? Math.max(lastMessageAt, expiredSnoozeAt)
+          : (lastMessageAt ?? expiredSnoozeAt);
+      if (effectiveLastMessageAt === null) return;
 
-      // Unread is the durable comparison `lastMessageAt > lastReadAt`. Move
-      // only this receipt behind the latest known message; do not touch the
-      // activity timestamp, which would reorder the sidebar.
-      await runtime.writer.upsertDocMeta(roomId, {
-        lastReadAt: lastMessageAt - 1,
-      } as Partial<SessionMeta>);
+      // Unread is the durable comparison `effectiveUnreadAt > lastReadAt`. Move
+      // this receipt behind the latest known activity, and if this session had
+      // quiet Agent-consumed turns (`unreadMessageAt: null` or lagging), lift
+      // `unreadMessageAt` so the manual unread mark actually shows without
+      // touching `lastMessageAt` (which would reorder the sidebar).
+      const sourceMeta = repoMeta ?? cachedMeta;
+      const currentUnreadAt = sourceMeta ? resolveSessionEffectiveUnreadAt(sourceMeta) : null;
+      const needsUnreadWatermark =
+        currentUnreadAt === null || currentUnreadAt < effectiveLastMessageAt;
+      await updateSessionPreference(sessionId, {
+        lastReadAt: effectiveLastMessageAt - 1,
+        ...(needsUnreadWatermark ? { unreadMessageAt: effectiveLastMessageAt } : {}),
+      });
     },
-    [runtime, store]
+    [runtime, store, updateSessionPreference]
   );
 
   const invalidateExternalHistoryCatalog = useCallback(
@@ -815,6 +1095,7 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
 
+      await assertCanManageSessions([sessionId]);
       const draftOwner = store.get(sessionRunConfigDraftAccountAtom);
       const sessionRoomId = getSessionRoomId(sessionId);
       const sessionMeta = (await runtime.repo.getDocMeta(sessionRoomId))?.meta as
@@ -832,6 +1113,7 @@ export function useSessionActions(): SessionActions {
 
       // Held sends never write after this: cancellation joins any in-flight write.
       await runtime.pendingSends?.cancelSessions([sessionId]);
+      await assertCanManageSessions([sessionId]);
       await runtime.writer.deleteDoc(sessionRoomId);
       if (runtime.accountId) {
         store.set(clearSessionRunConfigDraftsAtom, {
@@ -844,7 +1126,7 @@ export function useSessionActions(): SessionActions {
       await runtime.repo.flush();
       await runtime.releaseSessionStore(sessionId);
     },
-    [invalidateExternalHistoryCatalog, runtime, store]
+    [invalidateExternalHistoryCatalog, runtime, store, assertCanManageSessions]
   );
 
   const deleteSessions = useCallback(
@@ -852,15 +1134,17 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      await assertCanManageSessions(sessionIds);
       await Promise.all(sessionIds.map((id) => deleteSessionDocuments(id)));
     },
-    [runtime, deleteSessionDocuments]
+    [runtime, deleteSessionDocuments, assertCanManageSessions]
   );
 
   const setTreeCollaborationStopped = useCallback(
     async (sessionId: SessionId, stopped: boolean) => {
       if (!runtime) throw new Error('Runtime not ready');
       const targets = await runtime.readSessionOperationTargets(sessionId, 'collaboration');
+      await assertCanManageSessions(targets.map((target) => target.id));
       for (const machineId of new Set(targets.map((target) => target.machineId))) {
         const machine = await runtime.repo.getDocMeta(getMachineRoomId(machineId));
         if (
@@ -878,13 +1162,13 @@ export function useSessionActions(): SessionActions {
       }
       // Stop the root first, so late descendants inherit its barrier. Restore it last.
       for (const target of stopped ? targets : [...targets].reverse()) {
-        await runtime.writer.upsertDocMeta(getSessionRoomId(target.id), {
+        await updateSessionMetadata(target.id, {
           collaborationStopped: stopped,
         } as Partial<SessionMeta>);
       }
       if (stopped) await runtime.pendingSends?.cancelSessions(targets.map((target) => target.id));
     },
-    [runtime, store]
+    [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
   const archiveSession = useCallback(
@@ -904,6 +1188,9 @@ export function useSessionActions(): SessionActions {
         runtime.pendingSends?.hasPendingCreation(sessionId) === true &&
         !(await metadataWritten())
       ) {
+        // Only a runtime-owned, uncommitted creation is cancelled here; no Repo mutation.
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime)
+          throw new Error('Workspace changed before archiving');
         await runtime.pendingSends.cancelSessions([sessionId]);
         if (!(await metadataWritten())) {
           log('[session-archive] canceled unwritten conversation', { sessionId });
@@ -912,6 +1199,7 @@ export function useSessionActions(): SessionActions {
       }
       const operation = includeOpenedSessions ? 'archive-tree' : 'archive';
       const archiveTargets = await runtime.readSessionOperationTargets(sessionId, operation);
+      await assertCanManageSessions(archiveTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before archiving');
       }
@@ -955,13 +1243,19 @@ export function useSessionActions(): SessionActions {
           for (const id of targetIds)
             if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
           if (lateTabPossible)
-            await archiveLateCreatedTabs(runtime, archiveTargets, operation, stillArchived);
+            await archiveLateCreatedTabs(
+              runtime,
+              archiveTargets,
+              operation,
+              stillArchived,
+              updateSessionMetadata
+            );
         })
         .catch((error: unknown) => {
           recordClientError('session.archive_late_tabs_failed', error, { sessionId }, 'warn');
         });
       try {
-        for (const id of targetIds) await writeSessionArchived(runtime, id);
+        for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
       } finally {
         // Start persistence now rather than after the meta debounce; nothing waits
         // for it, so unrelated dirty documents never delay the archive.
@@ -974,7 +1268,7 @@ export function useSessionActions(): SessionActions {
         targetSessionIds: archiveTargets.map((session) => session.id),
       });
     },
-    [runtime, store]
+    [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
   const restoreSession = useCallback(
@@ -989,6 +1283,7 @@ export function useSessionActions(): SessionActions {
       lifecycle.restores.set(sessionId, (lifecycle.restores.get(sessionId) ?? 0) + 1);
 
       const restoreTargets = await runtime.readSessionOperationTargets(sessionId, 'restore');
+      await assertCanManageSessions(restoreTargets.map((target) => target.id));
       const [sessionMeta] = restoreTargets;
       await assertArchivedLocalProjectCanRestore(runtime, sessionMeta);
       // Archive cancels pending input only after its commit. Only a cleanup this
@@ -1013,7 +1308,7 @@ export function useSessionActions(): SessionActions {
       }
       // Restore is a lifecycle change only; every tab keeps its close flag.
       for (const session of restoreTargets) {
-        await runtime.writer.upsertDocMeta(getSessionRoomId(session.id), {
+        await updateSessionMetadata(session.id, {
           isArchived: false,
         } as Partial<SessionMeta>);
       }
@@ -1022,7 +1317,7 @@ export function useSessionActions(): SessionActions {
         targetSessionIds: restoreTargets.map((session) => session.id),
       });
     },
-    [runtime, store]
+    [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
   const setSessionTabClosed = useCallback(
@@ -1033,9 +1328,9 @@ export function useSessionActions(): SessionActions {
       if (isLoroRepoDocDeleted(entry)) throw new Error('Session was deleted');
       const meta = entry?.meta ?? store.get(sessionMetaCacheAtom)[roomId];
       if (!meta) throw new Error('Session metadata is still loading');
-      await runtime.writer.upsertDocMeta(roomId, { isTabClosed: closed });
+      await updateSessionMetadata(sessionId, { isTabClosed: closed });
     },
-    [runtime, store]
+    [runtime, store, updateSessionMetadata]
   );
 
   const deleteArchivedSessionMeta = useCallback(
@@ -1053,6 +1348,7 @@ export function useSessionActions(): SessionActions {
       log('[session-delete] start', { sessionId });
       if (!runtime) throw new Error('Runtime not ready');
       const deleteTargets = await runtime.readSessionOperationTargets(sessionId, 'delete');
+      await assertCanManageSessions(deleteTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before deleting');
       }
@@ -1065,25 +1361,229 @@ export function useSessionActions(): SessionActions {
         targetSessionIds: deleteTargets.map((session) => session.id),
       });
     },
-    [runtime, store, deleteArchivedSessionMeta]
+    [runtime, store, deleteArchivedSessionMeta, assertCanManageSessions]
   );
 
-  const setSessionPinned = useCallback(
-    async (sessionId: SessionId, isPinned: boolean) => {
-      if (!runtime) {
-        throw new Error('Runtime not ready');
+  const readSessionMetas = useCallback(
+    async (sessionId: SessionId, includeOpened: boolean): Promise<SessionMeta[]> => {
+      if (!runtime) throw new Error('Runtime not ready');
+      if (includeOpened) {
+        const tree = await runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
+          throw new Error('Workspace changed during session operation');
+        }
+        return tree;
       }
       const roomId = getSessionRoomId(sessionId);
       const existing = await runtime.repo.getDocMeta(roomId);
-      if (isLoroRepoDocDeleted(existing)) return;
-      await runtime.writer.upsertDocMeta(roomId, {
-        isPinned,
-      } as Partial<SessionMeta>);
+      if (isLoroRepoDocDeleted(existing)) return [];
+      const meta =
+        (existing?.meta as SessionMeta | undefined) ??
+        (store.get(sessionMetaCacheAtom)[roomId] as SessionMeta | undefined);
+      return meta ? [{ ...meta, id: sessionId }] : [];
     },
-    [runtime]
+    [runtime, store]
   );
 
+  /** Every affected Session passes its guard before the first write. */
+  const applyStatusViewWrites = useCallback(
+    async (writes: readonly StatusViewWrite[]) => {
+      if (!runtime) throw new Error('Runtime not ready');
+      const managed: SessionId[] = [];
+      const preferred: SessionId[] = [];
+      for (const write of writes) {
+        if (write.type !== 'session') continue;
+        (write.access === 'manage' ? managed : preferred).push(write.sessionId as SessionId);
+      }
+      if (managed.length > 0) await assertCanManageSessions(managed);
+      if (preferred.length > 0) await assertReadablePreferences(preferred);
+      for (const write of writes) {
+        if (write.type === 'session') {
+          await runtime.writer.upsertDocMeta(
+            getSessionRoomId(write.sessionId as SessionId),
+            statusViewPatchToMeta(write.patch) as RepoDocMetaPatch
+          );
+        } else if (write.type === 'putSection') {
+          await writeWorkspacePinSection(runtime, write.section);
+        } else {
+          await deleteWorkspacePinSection(runtime, write.sectionId);
+        }
+      }
+    },
+    [runtime, assertCanManageSessions, assertReadablePreferences]
+  );
+
+  const runStatusViewCommand = useCallback(
+    async (requested: StatusViewCommand, state?: StatusViewState) => {
+      if (!runtime) throw new Error('Runtime not ready');
+      let command = requested;
+      const base = state ?? emptyStatusViewState();
+      const listed = new Set(base.sessions.map((session) => session.id));
+      let reached: SessionMeta[] = [];
+      switch (command.type) {
+        case 'snooze':
+        case 'settle':
+        case 'moveToFocus':
+          reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          break;
+        case 'move':
+          // A row dropped into Focus brings its opened sub-conversations along.
+          reached = await readSessionMetas(
+            command.sessionId as SessionId,
+            command.to.area === 'focus'
+          );
+          break;
+        case 'touchOnSend': {
+          reached = await readSessionMetas(command.sessionId as SessionId, false);
+          const rootId = reached[0]?.parentSessionId;
+          if (rootId) {
+            command = { type: 'touchOnSend', sessionId: rootId };
+            reached = await readSessionMetas(rootId, false);
+          }
+          break;
+        }
+        case 'setPinned': {
+          const pinnedId = command.sessionId;
+          const target = await readSessionMetas(pinnedId as SessionId, false);
+          if (target.length === 0) return [];
+          // The new pin's key is planned against every pin in the default section.
+          reached = [
+            ...Object.values(store.get(sessionMetaCacheAtom)).filter(
+              (meta) => meta.isArchived !== true && meta.id !== pinnedId
+            ),
+            ...target,
+          ];
+          break;
+        }
+        default:
+          break;
+      }
+      const related = statusViewSessionsFromMetas(reached, {
+        keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
+      }).filter((session) => !listed.has(session.id));
+      const writes = planStatusViewCommand(
+        { ...base, related: [...(base.related ?? []), ...related] },
+        command,
+        { nowMs: getServerNow(), randomByte }
+      );
+      await applyStatusViewWrites(writes);
+      return writes;
+    },
+    [runtime, store, readSessionMetas, applyStatusViewWrites]
+  );
+  const runStatusViewCommandRef = useRef(runStatusViewCommand);
+  runStatusViewCommandRef.current = runStatusViewCommand;
+
+  const dispatch = useMemo(
+    () =>
+      createWorkspaceCommandExecutor({
+        runStatusViewCommand,
+        markSessionRead,
+        markSessionUnread,
+        updateSessionTitle,
+      }),
+    [runStatusViewCommand, markSessionRead, markSessionUnread, updateSessionTitle]
+  );
+  const execute = useCallback(
+    async (...args: Parameters<typeof dispatch>) => {
+      await dispatch(...args);
+      if (runtime)
+        clientPluginEvents.publish('ui.command.invoked', {
+          workspace: { workspaceId: String(runtime.workspaceId) } as WorkspaceRef,
+          commandId: args[1],
+        });
+    },
+    [runtime, dispatch]
+  );
+  const triage = useMemo<
+    Pick<
+      SessionActions,
+      | 'updateSessionTitle'
+      | 'markSessionRead'
+      | 'markSessionUnread'
+      | 'setSessionPinned'
+      | 'snoozeSession'
+      | 'settleSession'
+      | 'moveSessionToFocus'
+    >
+  >(
+    () => ({
+      updateSessionTitle: (id, title) => execute(id, lodyCommands.sessionUpdateTitle.id, { title }),
+      markSessionRead: (id, at) => execute(id, lodyCommands.sessionMarkRead.id, undefined, at),
+      markSessionUnread: (id) => execute(id, lodyCommands.sessionMarkUnread.id),
+      setSessionPinned: (id, pinned) => execute(id, lodyCommands.sessionSetPinned.id, { pinned }),
+      snoozeSession: (id, until, opts) =>
+        execute(id, lodyCommands.sessionSnooze.id, { until, ...opts }),
+      settleSession: (id, opts) => execute(id, lodyCommands.sessionSettle.id, opts),
+      moveSessionToFocus: (id, opts) => execute(id, lodyCommands.sessionMoveToFocus.id, opts),
+    }),
+    [execute]
+  );
   return {
+    ...triage,
+    executePluginSessionCommand: async (
+      workspaceId,
+      machineId,
+      id,
+      command,
+      input,
+      signal,
+      pluginId
+    ) => {
+      signal.throwIfAborted();
+      if (
+        !runtime ||
+        runtime.workspaceId !== workspaceId ||
+        store.get(activeWorkspaceRuntimeAtom) !== runtime
+      )
+        throw Object.assign(Error('Workspace unavailable'), { code: 'forbidden' });
+      const [meta] = await readSessionMetas(id, false);
+      signal.throwIfAborted();
+      if (meta?.machineId !== machineId || store.get(activeWorkspaceRuntimeAtom) !== runtime)
+        throw Object.assign(Error('Session outside installation'), { code: 'forbidden' });
+      if (command === 'sessionSetAnnotation') {
+        await assertCanManageSessions([id]);
+        const [current] = await readSessionMetas(id, false);
+        signal.throwIfAborted();
+        if (
+          !pluginId ||
+          !current ||
+          current.machineId !== machineId ||
+          store.get(activeWorkspaceRuntimeAtom) !== runtime ||
+          store.get(userAtom)?.id !== current.userId
+        )
+          throw Error('Session annotation forbidden');
+        await runtime.writer.upsertDocMeta(getSessionRoomId(id), {
+          annotations: writePluginAnnotation(current.annotations, pluginId, input),
+        });
+        return;
+      }
+      if (Object.hasOwn(lifecycleCommandInputs, command)) {
+        await assertCanManageSessions([id]);
+        signal.throwIfAborted();
+        const actor = store.get(userAtom)?.id;
+        if (!actor || store.get(activeWorkspaceRuntimeAtom) !== runtime)
+          throw Object.assign(Error('Authenticated member required'), { code: 'forbidden' });
+        const result = await executeSessionLifecycle(
+          command as keyof typeof lifecycleCommandInputs,
+          input,
+          meta,
+          runtime,
+          actor,
+          { archiveSession, restoreSession, requestSessionCancel },
+          signal
+        );
+        if (command === 'sessionRespondInteraction' || command === 'sessionSend') {
+          void ensureCloudMachineAwake(machineId, { reason: 'send' });
+        }
+        clientPluginEvents.publish('ui.command.invoked', {
+          workspace: { workspaceId } as WorkspaceRef,
+          commandId: command,
+        });
+        return result;
+      }
+      await execute(id, command, input);
+    },
     createSession,
     startSession,
     addSessionHistory,
@@ -1093,16 +1593,16 @@ export function useSessionActions(): SessionActions {
     requestSessionGoal,
     touchSessionActivity,
     updateSessionStatus,
-    updateSessionTitle,
+    updateSessionMetadata,
+    acknowledgeSessionFailure,
     setSessionTabClosed,
     transferSessionOwner,
-    markSessionRead,
-    markSessionUnread,
+    setSessionParentConversation,
     deleteSessions,
     archiveSession,
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,
-    setSessionPinned,
+    runStatusViewCommand,
   };
 }

@@ -2,14 +2,13 @@ import { Immer, type Draft } from 'immer';
 import { Mirror } from 'loro-mirror';
 import type { LoroDoc } from 'loro-crdt';
 import {
-  sessionDocSchema,
   type SessionDocMeta,
   type SessionHistory,
   type SessionPreviewDocState,
   type SessionExternalHistoryCursorDocState,
-  type SessionRoostHistoryCursorDocState,
   type SessionAcpRuntimeConfigSnapshot,
 } from './schema';
+import { sessionDocSchema } from './session-doc-schemas';
 import { createHistoryWriter, historyValuesEqual, type HistoryWriter } from './history-writer';
 import { HistoryEntryWriteSchema, parseHistoryWrite } from './history-write-schema';
 import type { SessionForkOperation } from './message-schemas';
@@ -17,12 +16,11 @@ import type { SessionForkOperation } from './message-schemas';
 const immer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
 export type SessionWriteState = Omit<
   SessionDocMeta,
-  'forkOperation' | 'preview' | 'externalHistoryCursor' | 'roostHistoryCursor' | 'acpRuntimeConfig'
+  'forkOperation' | 'preview' | 'externalHistoryCursor' | 'acpRuntimeConfig'
 > & {
   forkOperation?: SessionForkOperation;
   preview?: SessionPreviewDocState;
   externalHistoryCursor?: SessionExternalHistoryCursorDocState;
-  roostHistoryCursor?: SessionRoostHistoryCursorDocState;
   acpRuntimeConfig?: SessionAcpRuntimeConfigSnapshot;
 };
 export type SessionWriteUpdater =

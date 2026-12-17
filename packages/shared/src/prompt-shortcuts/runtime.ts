@@ -1,28 +1,19 @@
 import {
-  getShortcutIndexStreamId,
-  type ShortcutAccessDomain,
-  type ShortcutResource,
+  getWorkspaceShortcutBodyStreamId,
+  getWorkspaceShortcutIndexStreamId,
+  type WorkspaceShortcutResource,
 } from './access';
 import { InFlightDedupe } from '../in-flight-dedupe';
 import { PromptShortcutCatalog, type PromptShortcutIndexEntry } from './catalog';
-import {
-  LocalShortcutStore,
-  type ShortcutLocalRecord,
-  type ShortcutDirectoryEntry,
-} from './local-store';
+import { PromptShortcutDocument } from './document';
+import { LocalShortcutStore, type ShortcutLocalRecord } from './local-store';
 import { PromptShortcutError, type PromptShortcut } from './model';
-import type { ShortcutSyncLease } from './sync';
+import { type ShortcutSyncLease } from './sync';
 import { ShortcutLifetime } from './lifetime';
 
-export type { ShortcutDirectoryEntry } from './local-store';
 export type ShortcutPublicationPort = {
-  acquire(resource: ShortcutResource, write: boolean): Promise<ShortcutSyncLease>;
-  stage(record: ShortcutLocalRecord): Promise<'staged' | 'active'>;
-  activate(record: ShortcutLocalRecord): Promise<void>;
-  /** Atomically fence an obsolete staged job, or report that activation won.
-   * A lost response is retried with exactly the same immutable identity. */
-  settle(record: ShortcutLocalRecord): Promise<'active' | 'cancelled'>;
-  revoke(entry: PromptShortcutIndexEntry): Promise<void>;
+  canWrite?: () => boolean;
+  acquire(resource: WorkspaceShortcutResource, write: boolean): Promise<ShortcutSyncLease>;
   dispose(): Promise<void>;
 };
 export type ShortcutRuntimeSnapshot = {
@@ -37,18 +28,18 @@ export class PromptShortcutRuntime {
   private readonly lifetime = new ShortcutLifetime();
   private disposed = false;
   private listeners = new Set<() => void>();
-  private remoteEntries: PromptShortcutIndexEntry[] = [];
-  private directory: readonly ShortcutDirectoryEntry[] = [];
-  private directoryVersion = 0;
+  private workspaceEntries = new Map<string, PromptShortcutIndexEntry>();
+  private workspaceDeletedIds = new Set<string>();
   private tasks = new Set<Promise<unknown>>();
   private flushing: Promise<void> | null = null;
   private errors: Record<string, unknown> = {};
   private snapshot: ShortcutRuntimeSnapshot;
-  private indexes = new Map<
-    string,
-    { domain: ShortcutAccessDomain; catalog: PromptShortcutCatalog; close(): Promise<void> }
-  >();
-  private openingIndexes = new Map<string, Promise<void>>();
+  private workspaceIndex: {
+    catalog: PromptShortcutCatalog;
+    write: boolean;
+    close(): Promise<void>;
+  } | null = null;
+  private openingWorkspaceIndex: Promise<void> | null = null;
   private readonly bodyReads = new InFlightDedupe<string, PromptShortcut>();
   private readonly warmBodies = new Set<string>();
   private prefetchTail: Promise<void> = Promise.resolve();
@@ -58,19 +49,22 @@ export class PromptShortcutRuntime {
     private readonly remote?: ShortcutPublicationPort
   ) {
     const cached = store.discovery();
-    this.directory = cached.directory;
-    this.remoteEntries = cached.entries;
+    for (const entry of cached.workspaceEntries ?? []) {
+      if (entry.workspaceId === this.workspaceId) this.workspaceEntries.set(entry.id, entry);
+    }
+    for (const id of cached.workspaceDeletedIds ?? []) this.workspaceDeletedIds.add(id);
     this.snapshot = { entries: [], pendingIds: [], errors: {}, loading: false };
     this.publish();
+    if (this.remote && typeof this.store.repo?.acquireFlockDoc === 'function') {
+      void this.start();
+    }
   }
+
   get workspaceId() {
     return this.store.workspaceId;
   }
   get userId() {
     return this.store.userId;
-  }
-  get canShare() {
-    return !!this.remote;
   }
   getSnapshot = (): ShortcutRuntimeSnapshot => this.snapshot;
   subscribe = (listener: () => void): (() => void) => {
@@ -79,40 +73,52 @@ export class PromptShortcutRuntime {
       this.listeners.delete(listener);
     };
   };
+
+  get canWrite(): boolean {
+    return this.remote?.canWrite?.() ?? true;
+  }
+
+  private assertWritable() {
+    this.assertActive();
+    if (!this.canWrite)
+      throw new PromptShortcutError('forbidden', 'Workspace prompts are read-only');
+  }
+
   private assertActive() {
     if (this.disposed) throw new Error('Shortcut runtime disposed');
   }
+
   private track<T>(task: Promise<T>): Promise<T> {
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task)).catch(() => undefined);
     return task;
   }
+
   private authorized(entry: PromptShortcutIndexEntry) {
+    if (entry.workspaceId !== this.workspaceId || this.workspaceDeletedIds.has(entry.id))
+      return false;
+    const workspaceEntry = this.workspaceEntries.get(entry.id);
+    if (!workspaceEntry) return false;
     return (
-      entry.workspaceId === this.workspaceId &&
-      this.directory.some(
-        (row) =>
-          row.shortcutId === entry.id &&
-          !row.deleted &&
-          row.bodyDocId === entry.bodyDocId &&
-          row.ownerUserId === entry.ownerUserId &&
-          row.visibility === entry.visibility &&
-          row.revision === entry.revision
-      )
+      workspaceEntry.bodyDocId === entry.bodyDocId &&
+      workspaceEntry.ownerUserId === entry.ownerUserId &&
+      workspaceEntry.revision === entry.revision
     );
   }
+
+  private isRemotelyDeleted(shortcutId: string) {
+    return this.workspaceDeletedIds.has(shortcutId);
+  }
+
   private publish() {
     if (this.disposed) return;
-    const entries = new Map(
-      this.remoteEntries.filter((entry) => this.authorized(entry)).map((entry) => [entry.id, entry])
-    );
+    const entries = new Map<string, PromptShortcutIndexEntry>();
+    for (const [id, entry] of this.workspaceEntries) {
+      if (!this.workspaceDeletedIds.has(id)) entries.set(id, entry);
+    }
     const records = this.store.list();
     for (const row of records) {
-      if (
-        row.deleted ||
-        (!row.operation &&
-          this.directory.some((item) => item.shortcutId === row.entry.id && item.deleted))
-      )
+      if (row.deleted || (!row.operation && this.isRemotelyDeleted(row.entry.id)))
         entries.delete(row.entry.id);
       else if (
         !entries.has(row.entry.id) ||
@@ -134,40 +140,18 @@ export class PromptShortcutRuntime {
     for (const listener of this.listeners) listener();
   }
 
-  private wantsIndex(domain: ShortcutAccessDomain) {
-    return (
-      !this.disposed &&
-      this.directory.some(
-        (row) =>
-          !row.deleted &&
-          row.ownerUserId === domain.ownerUserId &&
-          row.visibility === domain.visibility
-      )
-    );
-  }
-
   private refreshIndexes() {
     if (this.disposed) return;
     try {
-      const live = [...this.indexes.values()].flatMap(({ domain, catalog }) =>
-        catalog
+      if (this.workspaceIndex) {
+        const deleted = this.workspaceIndex.catalog.deletedIds();
+        const active = this.workspaceIndex.catalog
           .list()
-          .filter(
-            (entry) =>
-              entry.workspaceId === domain.workspaceId &&
-              entry.ownerUserId === domain.ownerUserId &&
-              entry.visibility === domain.visibility
-          )
-      );
-      // Keep cached domains while their remote room is unavailable. An explicit
-      // directory revocation, not a failed network request, removes access.
-      this.remoteEntries = [
-        ...new Map(
-          [...this.remoteEntries, ...live]
-            .filter((entry) => this.authorized(entry))
-            .map((entry) => [entry.id, entry])
-        ).values(),
-      ];
+          .filter((entry) => entry.workspaceId === this.workspaceId);
+        this.workspaceDeletedIds = deleted;
+        this.workspaceEntries = new Map(active.map((entry) => [entry.id, entry]));
+        void this.store.applyRemoteDeletions(this.workspaceDeletedIds).catch(() => undefined);
+      }
       void this.cacheDiscovery().catch(() => undefined);
       this.publish();
     } catch (error) {
@@ -180,8 +164,8 @@ export class PromptShortcutRuntime {
     return this.track(
       this.store
         .cacheDiscovery({
-          directory: [...this.directory],
-          entries: this.remoteEntries.filter((entry) => this.authorized(entry)),
+          workspaceEntries: [...this.workspaceEntries.values()],
+          workspaceDeletedIds: [...this.workspaceDeletedIds],
         })
         .then(() => {
           if (this.errors.storage) {
@@ -197,98 +181,80 @@ export class PromptShortcutRuntime {
     );
   }
 
-  private openIndex(domain: ShortcutAccessDomain): Promise<void> {
-    const id = getShortcutIndexStreamId(domain);
-    if (this.indexes.has(id)) return Promise.resolve();
-    const opening = this.openingIndexes.get(id);
-    if (opening) return opening;
-    const next = (async () => {
-      const sync = await this.remote!.acquire(
-        { kind: 'index', domain },
-        domain.ownerUserId === this.userId
-      );
-      let releaseReplica: (() => Promise<void>) | undefined;
-      let unsubscribe: (() => void) | undefined;
-      let retained = false;
-      try {
-        const lease = await this.store.repo.acquireFlockDoc(id);
-        releaseReplica = () => lease.release();
-        const catalog = new PromptShortcutCatalog(lease.flock);
-        unsubscribe = lease.flock.subscribe(() => this.refreshIndexes());
-        await sync.sync();
-        await sync.join();
-        if (!this.wantsIndex(domain)) return;
-        this.indexes.set(id, {
-          domain,
-          catalog,
-          close: async () => {
-            unsubscribe?.();
-            await sync.release();
-            await lease.release();
-          },
-        });
-        retained = true;
-        this.refreshIndexes();
-      } finally {
-        if (!retained) {
-          unsubscribe?.();
-          await sync.release();
-          await releaseReplica?.();
-        }
-      }
-    })().finally(() => {
-      this.openingIndexes.delete(id);
-    });
-    this.openingIndexes.set(id, next);
-    return next;
+  start(): Promise<void> {
+    if (!this.remote || typeof this.store.repo?.acquireFlockDoc !== 'function')
+      return Promise.resolve();
+    return this.track(
+      this.openWorkspaceIndex()
+        .then(() => {
+          if (!this.disposed && this.errors.directory) {
+            delete this.errors.directory;
+            this.publish();
+          }
+        })
+        .catch((error) => {
+          if (!this.disposed) {
+            this.errors.directory = error;
+            this.publish();
+          }
+        })
+    );
   }
 
-  /** Directory controls authorization; live index rooms close the activation →
-   * index-upload race. Releasing a one-shot read here can miss publication forever. */
-  setDirectory(rows: readonly ShortcutDirectoryEntry[]): Promise<void> {
-    this.assertActive();
-    this.directory = rows;
-    const version = ++this.directoryVersion;
-    this.publish(); // Revocation hides stale cache synchronously, before any I/O.
-    if (!this.remote) return Promise.resolve();
-    return this.track(
-      (async () => {
-        await this.store.applyRemoteDeletions(rows);
-        await this.cacheDiscovery(); // Persist learned revocations before network I/O.
-        const domains = new Map(
-          rows
-            .filter((row) => !row.deleted)
-            .map((row) => {
-              const domain: ShortcutAccessDomain = {
-                workspaceId: this.workspaceId,
-                ownerUserId: row.ownerUserId,
-                visibility: row.visibility,
-              };
-              return [getShortcutIndexStreamId(domain), domain];
-            })
+  private async openWorkspaceIndex(): Promise<void> {
+    while (!this.disposed) {
+      const desiredWrite = this.canWrite;
+      if (this.workspaceIndex && this.workspaceIndex.write === desiredWrite) return;
+      if (this.openingWorkspaceIndex) {
+        await this.openingWorkspaceIndex.catch(() => undefined);
+        continue;
+      }
+      const next = (async () => {
+        const previous = this.workspaceIndex;
+        const id = getWorkspaceShortcutIndexStreamId(this.workspaceId);
+        const sync = await this.remote!.acquire(
+          { kind: 'workspace-index', workspaceId: this.workspaceId },
+          desiredWrite
         );
-        for (const [id, index] of this.indexes) {
-          if (!domains.has(id)) {
-            this.indexes.delete(id);
-            await index.close();
+        let releaseReplica: (() => Promise<void>) | undefined;
+        let unsubscribe: (() => void) | undefined;
+        let retained = false;
+        try {
+          const lease = await this.store.repo.acquireFlockDoc(id);
+          releaseReplica = () => lease.release();
+          const catalog = new PromptShortcutCatalog(lease.flock);
+          unsubscribe = lease.flock.subscribe(() => this.refreshIndexes());
+          await sync.join();
+          if (this.disposed) return;
+          this.workspaceIndex = {
+            catalog,
+            write: desiredWrite,
+            close: async () => {
+              unsubscribe?.();
+              await sync.release();
+              await lease.release();
+            },
+          };
+          retained = true;
+          if (previous) {
+            await previous.close();
+          }
+          this.refreshIndexes();
+        } finally {
+          if (!retained) {
+            unsubscribe?.();
+            await sync.release();
+            await releaseReplica?.();
           }
         }
-        for (const domain of domains.values()) {
-          this.assertActive();
-          if (version !== this.directoryVersion) return;
-          await this.openIndex(domain);
+      })().finally(() => {
+        if (this.openingWorkspaceIndex === next) {
+          this.openingWorkspaceIndex = null;
         }
-        if (!this.disposed && version === this.directoryVersion) {
-          delete this.errors.directory;
-          this.refreshIndexes();
-        }
-      })().catch((error) => {
-        if (!this.disposed && version === this.directoryVersion) {
-          this.errors.directory = error;
-          this.publish();
-        }
-      })
-    );
+      });
+      this.openingWorkspaceIndex = next;
+      await next;
+    }
   }
 
   private bodyKey(entry: PromptShortcutIndexEntry): string {
@@ -304,11 +270,7 @@ export class PromptShortcutRuntime {
           if (!this.remote && entry.ownerUserId !== this.userId)
             throw new PromptShortcutError('forbidden', 'Wrong local identity');
           const own = this.store.get(entry.id);
-          if (
-            own?.deleted ||
-            (!own?.operation &&
-              this.directory.some((row) => row.shortcutId === entry.id && row.deleted))
-          )
+          if (own?.deleted || (!own?.operation && this.isRemotelyDeleted(entry.id)))
             throw new PromptShortcutError('not_found', 'Shortcut was deleted');
           const isWorkingCopy =
             entry.ownerUserId === this.userId &&
@@ -331,15 +293,19 @@ export class PromptShortcutRuntime {
               )
                 throw error;
             }
-            // Only a cache miss needs cloud authorization and transport.
-            const sync = await this.remote.acquire(
-              { kind: 'body', bodyDocId: entry.bodyDocId },
+            // Read `{workspaceId}:shortcut:{bodyDocId}` via workspace token.
+            const workspaceSync = await this.remote.acquire(
+              {
+                kind: 'workspace-body',
+                workspaceId: this.workspaceId,
+                bodyDocId: entry.bodyDocId,
+              },
               false
             );
             try {
-              await sync.sync();
+              await workspaceSync.sync();
             } finally {
-              await sync.release();
+              await workspaceSync.release();
             }
             this.assertActive();
             if (!this.authorized(entry))
@@ -381,8 +347,6 @@ export class PromptShortcutRuntime {
         try {
           await this.read(current);
         } catch {
-          // Warming must not surface background connectivity or authorization
-          // failures. A later catalog publication or online edge schedules retry.
           if (cancelled()) return;
         }
       }
@@ -394,17 +358,21 @@ export class PromptShortcutRuntime {
   async save(input: {
     value: PromptShortcut;
     base: PromptShortcutIndexEntry | null;
-    bodyDocId: string;
+    bodyDocId?: string;
   }): Promise<PromptShortcutIndexEntry> {
-    this.assertActive();
-    if (!this.remote && input.value.visibility !== 'private')
-      throw new PromptShortcutError('forbidden', 'Sharing is not supported');
+    this.assertWritable();
     if (
       input.base &&
       JSON.stringify(this.snapshot.entries.find((row) => row.id === input.base!.id)) !==
         JSON.stringify(input.base)
     )
       throw new PromptShortcutError('conflict', 'Shortcut changed since editing started');
+    if (
+      this.snapshot.entries.some(
+        (row) => row.id !== input.value.id && row.slug === input.value.slug
+      )
+    )
+      throw new PromptShortcutError('conflict', 'Shortcut slug is already in use');
     return this.track(
       (async () => {
         const record = await this.store.save(input);
@@ -417,7 +385,7 @@ export class PromptShortcutRuntime {
   }
 
   remove(entry: PromptShortcutIndexEntry): Promise<void> {
-    this.assertActive();
+    this.assertWritable();
     return this.track(
       (async () => {
         await this.store.remove(entry);
@@ -433,7 +401,7 @@ export class PromptShortcutRuntime {
     this.flushing = this.track(
       (async () => {
         const attempted = new Set<string>();
-        while (!this.disposed) {
+        while (!this.disposed && this.canWrite) {
           const record = this.store
             .list()
             .find(
@@ -445,25 +413,11 @@ export class PromptShortcutRuntime {
           attempted.add(`${record.entry.id}:${record.entry.revision}:${record.operation}`);
           try {
             this.assertActive();
-            let job = await this.store.preparePublication(record.entry.id);
+            const job = await this.store.preparePublication(record.entry.id);
             if (!job) continue;
-            if (
-              this.remote &&
-              job.operation === 'save' &&
-              (record.deleted || job.entry.revision !== record.entry.revision)
-            ) {
-              const status = await this.lifetime.wait(this.remote.settle(job));
-              this.assertActive();
-              if (status === 'cancelled') {
-                await this.store.acknowledge(job, true);
-                job = await this.store.preparePublication(record.entry.id);
-                if (!job) continue;
-              }
-            }
             if (this.remote) await this.publishRecord(job);
             this.assertActive();
             await this.store.acknowledge(job);
-            // Finishing an older job must immediately drain the newer local head.
             if (this.store.get(record.entry.id)?.operation)
               attempted.delete(`${record.entry.id}:${record.entry.revision}:${record.operation}`);
             delete this.errors[record.entry.id];
@@ -480,25 +434,22 @@ export class PromptShortcutRuntime {
   }
 
   async retry(): Promise<void> {
+    await this.start();
     await this.flush();
-    if (this.remote) await this.setDirectory(this.directory);
   }
 
-  private async mutateIndex(
-    entry: PromptShortcutIndexEntry,
-    mutate: (catalog: PromptShortcutCatalog) => void
-  ) {
-    this.assertActive();
-    const domain: ShortcutAccessDomain = {
-      workspaceId: this.workspaceId,
-      ownerUserId: this.userId,
-      visibility: entry.visibility,
-    };
-    const sync = await this.remote!.acquire({ kind: 'index', domain }, true);
+  private async mutateWorkspaceIndex(mutate: (catalog: PromptShortcutCatalog) => void) {
+    this.assertWritable();
+    await this.openWorkspaceIndex();
+    this.assertWritable();
+    const sync = await this.remote!.acquire(
+      { kind: 'workspace-index', workspaceId: this.workspaceId },
+      true
+    );
     try {
       await sync.sync();
-      this.assertActive();
-      const id = getShortcutIndexStreamId(domain);
+      this.assertWritable();
+      const id = getWorkspaceShortcutIndexStreamId(this.workspaceId);
       const lease = await this.store.repo.acquireFlockDoc(id);
       try {
         mutate(new PromptShortcutCatalog(lease.flock));
@@ -516,56 +467,45 @@ export class PromptShortcutRuntime {
     const remote = this.remote!;
     const { entry, published } = record;
     if (record.operation === 'delete') {
-      await this.lifetime.wait(remote.revoke(entry));
-      this.assertActive();
-      // Tombstone both domains, including old visibility generations.
-      for (const visibility of ['private', 'workspace'] as const)
-        await this.mutateIndex({ ...entry, visibility }, (catalog) =>
-          catalog.remove(entry.id, entry.revision)
-        );
-      this.directory = this.directory.filter((row) => row.shortcutId !== entry.id);
-      this.remoteEntries = this.remoteEntries.filter((row) => row.id !== entry.id);
+      await this.mutateWorkspaceIndex((catalog) => catalog.remove(entry.id, entry.revision));
+      this.workspaceDeletedIds.add(entry.id);
+      this.workspaceEntries.delete(entry.id);
       await this.cacheDiscovery();
       return;
     }
-    const status = await this.lifetime.wait(remote.stage(record));
-    this.assertActive();
-    if (status === 'staged') {
-      const body = await remote.acquire({ kind: 'body', bodyDocId: entry.bodyDocId }, true);
+
+    const value = await this.store.read(entry);
+    const bodyStreamId = getWorkspaceShortcutBodyStreamId(this.workspaceId, entry.bodyDocId);
+    const body = await remote.acquire(
+      { kind: 'workspace-body', workspaceId: this.workspaceId, bodyDocId: entry.bodyDocId },
+      true
+    );
+    try {
+      await body.sync();
+      this.assertWritable();
+      const lease = await this.store.repo.acquireDoc(bodyStreamId);
       try {
-        await body.sync();
-        this.assertActive();
-        // A remote branch may have arrived during upload. Do not advertise a
-        // field-wise winner or silently activate an unresolved conflict.
-        await this.store.read(entry);
-        // Ensure the index stream exists (with NO staged projection) before a
-        // reader learns its domain. Read-only clients cannot create missing rooms.
-        await this.mutateIndex(entry, () => {});
-        await this.lifetime.wait(remote.activate(record));
+        const remoteDoc = new PromptShortcutDocument(lease.doc);
+        const heads = remoteDoc.heads();
+        const alreadySaved = heads.length === 1 && heads[0]?.revision === value.revision;
+        if (!alreadySaved) {
+          const expectedParents = heads.length === 0 ? [] : published ? [published.revision] : [];
+          remoteDoc.save(value, expectedParents);
+          await this.store.repo.persistDocNow(bodyStreamId, lease.doc);
+          await body.sync();
+        }
       } finally {
-        await body.release();
+        await lease.release();
       }
+    } finally {
+      await body.release();
     }
+
     this.assertActive();
-    if (this.directory.some((row) => row.shortcutId === entry.id && row.deleted))
+    if (this.workspaceDeletedIds.has(entry.id))
       throw new PromptShortcutError('conflict', 'Shortcut was deleted remotely');
-    await this.mutateIndex(entry, (catalog) => catalog.put(entry));
-    if (published && published.visibility !== entry.visibility)
-      await this.mutateIndex(published, (catalog) =>
-        catalog.withdraw(entry.id, published.bodyDocId)
-      );
-    // Keep the acknowledged local result visible until the reactive query catches up.
-    this.remoteEntries = [...this.remoteEntries.filter((row) => row.id !== entry.id), entry];
-    this.directory = [
-      ...this.directory.filter((row) => row.shortcutId !== entry.id),
-      {
-        shortcutId: entry.id,
-        bodyDocId: entry.bodyDocId,
-        ownerUserId: entry.ownerUserId,
-        visibility: entry.visibility,
-        revision: entry.revision,
-      },
-    ];
+    await this.mutateWorkspaceIndex((catalog) => catalog.put(entry));
+    this.workspaceEntries.set(entry.id, entry);
     await this.cacheDiscovery();
   }
 
@@ -576,8 +516,8 @@ export class PromptShortcutRuntime {
     this.listeners.clear();
     await this.remote?.dispose();
     await Promise.allSettled([...this.tasks]);
-    await Promise.all([...this.indexes.values()].map((index) => index.close()));
-    this.indexes.clear();
+    await this.workspaceIndex?.close();
+    this.workspaceIndex = null;
     await this.store.dispose();
   }
 }

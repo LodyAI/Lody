@@ -1,7 +1,18 @@
 // @vitest-environment jsdom
-
+import { createElement, act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Spinner } from '@lody/ui/spinner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectBrowserLanguage } from '../src/i18n';
+import {
+  detectBrowserLanguage,
+  parseStoredLanguageValue,
+  LanguageProvider,
+  setAppLanguage,
+} from '../src/i18n';
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 type GlobalWindow = typeof window & {
   __LODY_ELECTRON__?: true;
@@ -13,6 +24,7 @@ type GlobalWindow = typeof window & {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   const w = window as GlobalWindow;
   delete w.__LODY_ELECTRON__;
@@ -20,30 +32,11 @@ afterEach(() => {
 });
 
 function setLanguages(languages: string[] | undefined, language?: string) {
-  // jsdom provides navigator.language by default; replace it per test.
-  Object.defineProperty(navigator, 'languages', {
-    configurable: true,
-    value: languages,
-  });
-  if (language !== undefined) {
-    Object.defineProperty(navigator, 'language', {
-      configurable: true,
-      value: language,
-    });
-  }
+  vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages ?? []);
+  if (language !== undefined) vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
 }
 
 describe('detectBrowserLanguage', () => {
-  it('returns zh_CN for an explicit zh-CN navigator.languages entry', () => {
-    setLanguages(['zh-CN', 'en-US'], 'zh-CN');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-  });
-
-  it('returns en for a non-Chinese navigator.languages list', () => {
-    setLanguages(['en-US', 'fr-FR'], 'en-US');
-    expect(detectBrowserLanguage()).toBe('en');
-  });
-
   // Regression: an English-primary browser with Chinese as a secondary fallback
   // used to walk past `en-US` (which the old code normalized to `en_US` — not a
   // supported key) and incorrectly resolve to `zh_CN`. The fix matches the BCP-47
@@ -53,63 +46,69 @@ describe('detectBrowserLanguage', () => {
     expect(detectBrowserLanguage()).toBe('en');
   });
 
-  it('treats any Chinese variant as zh_CN', () => {
-    setLanguages(['zh-Hant-HK'], 'zh-Hant-HK');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-
-    setLanguages(['zh'], 'zh');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-  });
-
-  it('matches BCP-47 base subtags for any region (en-GB, en-AU, en, ...)', () => {
-    for (const tag of ['en', 'en-GB', 'en-AU', 'en-us', 'EN-US']) {
+  it('distinguishes Traditional Chinese from Simplified Chinese', () => {
+    for (const tag of ['zh-Hant', 'zh-Hant-TW', 'zh-Hant-HK', 'zh-TW', 'zh-HK', 'zh-MO', 'zh_TW']) {
       setLanguages([tag], tag);
-      expect(detectBrowserLanguage(), `tag=${tag}`).toBe('en');
+      expect(detectBrowserLanguage()).toBe('zh_Hant');
+    }
+
+    for (const tag of ['zh', 'zh-Hans', 'zh-Hans-CN', 'zh-CN', 'zh-SG', 'zh_CN']) {
+      setLanguages([tag], tag);
+      expect(detectBrowserLanguage()).toBe('zh_CN');
     }
   });
 
-  // Regression: BCP-47 is case-insensitive. Older code compared the tag
-  // case-sensitively, so `ZH-CN` or `EN-US` would fall through to `en` even
-  // when the user prefers Chinese. The detector now lowercases before matching.
-  it('matches BCP-47 tags case-insensitively', () => {
-    setLanguages(['ZH-CN'], 'ZH-CN');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-
-    setLanguages(['EN-US'], 'EN-US');
-    expect(detectBrowserLanguage()).toBe('en');
+  it.each([
+    ['ja-JP', 'ja'],
+    ['ja', 'ja'],
+    ['ko-KR', 'ko'],
+    ['es-MX', 'es'],
+    ['fr-CA', 'fr'],
+    ['ru-RU', 'ru'],
+    ['en-GB', 'en'],
+    ['de-DE', null],
+  ] as const)('maps browser tag %s to %s', (tag, expected) => {
+    setLanguages([tag], tag);
+    expect(detectBrowserLanguage()).toBe(expected);
   });
 
-  it('walks the languages list in order', () => {
-    setLanguages(['fr-FR', 'zh-CN', 'en-US'], 'fr-FR');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-  });
-
-  it('returns null when no language matches a supported locale', () => {
-    setLanguages(['fr-FR', 'de-DE'], 'fr-FR');
-    expect(detectBrowserLanguage()).toBeNull();
-  });
-
-  it('falls back to navigator.language when navigator.languages is empty', () => {
-    setLanguages([], 'zh-CN');
-    expect(detectBrowserLanguage()).toBe('zh_CN');
+  it('normalizes exact supported codes and BCP-47 aliases in stored language preferences', () => {
+    expect(parseStoredLanguageValue(JSON.stringify('zh_Hant'))).toBe('zh_Hant');
+    expect(parseStoredLanguageValue('zh-Hant')).toBe('zh_Hant');
+    expect(parseStoredLanguageValue('zh-CN')).toBe('zh_CN');
+    expect(parseStoredLanguageValue(JSON.stringify('ja'))).toBe('ja');
+    expect(parseStoredLanguageValue(JSON.stringify('ko'))).toBe('ko');
+    expect(parseStoredLanguageValue(JSON.stringify('es'))).toBe('es');
+    expect(parseStoredLanguageValue(JSON.stringify('fr'))).toBe('fr');
+    expect(parseStoredLanguageValue(JSON.stringify('ru'))).toBe('ru');
+    expect(parseStoredLanguageValue('de-DE')).toBeNull();
   });
 
   it.each([
-    ['macOS', 'darwin', 'zh-Hans-CN'],
-    ['Windows', 'win32', 'zh-CN'],
-    ['Linux', 'linux', 'zh_CN'],
-  ])('uses the %s system language passed by Electron main', (_label, os, language) => {
-    setLanguages(['en-US'], 'en-US');
-    const electronWindow = window as GlobalWindow;
-    electronWindow.__LODY_ELECTRON__ = true;
-    electronWindow.__LODY_PLATFORM__ = {
-      os,
-      homeDir: '/home/test',
-      preferredSystemLanguages: [language, 'en-US'],
-    };
+    ['macOS', 'darwin', 'zh-Hans-CN', 'zh_CN'],
+    ['macOS Traditional', 'darwin', 'zh-Hant-TW', 'zh_Hant'],
+    ['Windows', 'win32', 'zh-CN', 'zh_CN'],
+    ['Linux', 'linux', 'zh_CN', 'zh_CN'],
+    ['Japanese', 'darwin', 'ja-JP', 'ja'],
+    ['Korean', 'win32', 'ko-KR', 'ko'],
+    ['Spanish', 'linux', 'es-ES', 'es'],
+    ['French', 'darwin', 'fr-FR', 'fr'],
+    ['Russian', 'linux', 'ru-RU', 'ru'],
+  ] as const)(
+    'uses the %s system language passed by Electron main',
+    (_label, os, language, expected) => {
+      setLanguages(['en-US'], 'en-US');
+      const electronWindow = window as GlobalWindow;
+      electronWindow.__LODY_ELECTRON__ = true;
+      electronWindow.__LODY_PLATFORM__ = {
+        os,
+        homeDir: '/home/test',
+        preferredSystemLanguages: [language, 'en-US'],
+      };
 
-    expect(detectBrowserLanguage()).toBe('zh_CN');
-  });
+      expect(detectBrowserLanguage()).toBe(expected);
+    }
+  );
 
   it('does not fall back to Chromium locale packs when Electron system languages are absent', () => {
     setLanguages(['zh-CN'], 'zh-CN');
@@ -118,5 +117,90 @@ describe('detectBrowserLanguage', () => {
     electronWindow.__LODY_PLATFORM__ = { os: 'linux', homeDir: '/home/test' };
 
     expect(detectBrowserLanguage()).toBeNull();
+  });
+});
+
+describe('i18n synchronous bootstrap', () => {
+  it('registers react-i18next before async locale loading so components mounted immediately survive re-render', async () => {
+    setLanguages(['zh-CN'], 'zh-CN');
+    vi.resetModules();
+
+    const [
+      { act: freshAct, createElement: h, useState: freshUseState },
+      { createRoot: freshRoot },
+    ] = await Promise.all([import('react'), import('react-dom/client')]);
+    const { getI18n, useTranslation } = await import('react-i18next');
+    const { initI18n } = await import('../src/i18n');
+
+    // Immediately after importing ../src/i18n — before awaiting initI18n or
+    // zh_CN.json — react-i18next must already have an initialized instance.
+    expect(getI18n()).toBeDefined();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = freshRoot(container);
+
+    function Probe({ tick }: { tick: number }) {
+      const { t } = useTranslation();
+      const [items] = freshUseState<string[]>([]);
+      return h('span', null, `${tick}:${items.length}:${t('common.close')}`);
+    }
+
+    try {
+      freshAct(() => {
+        root.render(h(Probe, { tick: 1 }));
+      });
+      expect(container.textContent).toBe('1:0:Close');
+
+      await freshAct(async () => {
+        await initI18n('zh_CN');
+        root.render(h(Probe, { tick: 2 }));
+      });
+
+      expect(container.textContent).toContain('2:0:');
+      expect(container.textContent).not.toBe('2:0:Close');
+    } finally {
+      freshAct(() => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+});
+
+it('updates mounted product spinner announcements when language changes', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      await setAppLanguage('en');
+      root.render(createElement(LanguageProvider, { children: createElement(Spinner) }));
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('Loading...');
+    await act(async () => {
+      await setAppLanguage('zh_CN');
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('加载中...');
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await setAppLanguage('en');
+    });
+    container.remove();
+  }
+});
+
+describe('document language', () => {
+  it('tracks committed product languages and repairs an unchanged language', async () => {
+    await setAppLanguage('zh_CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    document.documentElement.lang = 'en';
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    await setAppLanguage('unsupported');
+    expect(document.documentElement.lang).toBe('en');
   });
 });

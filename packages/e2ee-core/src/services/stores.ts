@@ -315,7 +315,7 @@ export interface LedgerFeedContents {
  * Durable local copy of a workspace's ledger: an origin plus the original
  * records after it, so a restart re-verifies locally instead of downloading the
  * whole history. Holds no secrets; the `LedgerFeed` workflow re-verifies every
- * suffix byte on open (retained origins restore local v2 state) and decides what to append.
+ * suffix byte on open (retained origins restore local v5 state) and decides what to append.
  *
  * Each write is atomic and conditional on the stored tail, so two writers can
  * never interleave appends.
@@ -325,10 +325,20 @@ export interface LedgerFeedContents {
 export class LedgerFeedStore extends Context.Service<
   LedgerFeedStore,
   {
-    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords`. */
-    load(maxRecords: number): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
+    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords` or `maxBytes`. */
+    load(
+      maxRecords: number,
+      maxBytes?: number
+    ): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
     /** The stored tail only, or `null` if never initialized. */
     tail(): Effect.Effect<LedgerFeedTail | null, LocalStoreError>;
+    /**
+     * The stored original record that ends the ledger at `count` records, or
+     * `null` when the origin covers it or the tail has not reached it. Optional;
+     * `LedgerSubmission` uses it to decide an append by exact bytes without
+     * re-reading history after a restart.
+     */
+    recordAt?(count: number): Effect.Effect<Uint8Array | null, LocalStoreError>;
     /** Store the origin of an empty feed (`conflict` if already initialized). */
     initialize(
       origin: Uint8Array,
@@ -337,6 +347,14 @@ export class LedgerFeedStore extends Context.Service<
     ): Effect.Effect<void, LocalStoreError>;
     /** Replace the cached origin and discard its covered records atomically, only at expectedTail; the caller must persist its pin first. */
     rebase(
+      expectedTail: LedgerFeedTail,
+      origin: Uint8Array,
+      originCount: number,
+      tail: LedgerFeedTail
+    ): Effect.Effect<void, LocalStoreError>;
+    /** Atomically replace a damaged cache after independent replay has proved its highest checkpoint.
+     * Optional for custom stores; no pin or workflow journal may be reset by this operation. */
+    rebuild?(
       expectedTail: LedgerFeedTail,
       origin: Uint8Array,
       originCount: number,

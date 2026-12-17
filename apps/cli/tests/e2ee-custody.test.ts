@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { Effect, Result, Fiber, Exit } from 'effect';
 import {
   mkdtempSync,
   rmSync,
   readFileSync,
+  writeFileSync,
   statSync,
   chmodSync,
   renameSync,
@@ -16,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { Bytes } from '@lody/e2ee-core/protocol';
+import { NodeE2eeCustodyError } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody, type MachineKeyring } from '../src/lib/e2ee/custody';
 const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(7)));
 
@@ -61,9 +64,167 @@ describe('machine E2EE custody', () => {
     }
   });
 
+  it('names credentials by deviceId per identity and refuses a corrupt keyed original', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'machine-credential-identities-'));
+    const keyring: MachineKeyring = async () => {
+      throw new Error('synthetic unavailable');
+    };
+    const genesisHex = Buffer.from(genesis.toBytes()).toString('hex');
+    const pathFor = (key: string) =>
+      join(directory, `device-credential-${genesisHex}-${key}.sealed`);
+    try {
+      const first = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({ directory, keyring });
+            const device = yield* custody.createDevice(genesis);
+            return {
+              key: device.deviceId,
+              credential: yield* custody.prepareDeviceCredential(genesis, device.deviceId),
+            };
+          })
+        )
+      );
+      const firstHex = Buffer.from(first.key).toString('hex');
+      unlinkSync(join(directory, `${genesisHex}.machine.device`));
+      const second = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({ directory, keyring });
+            const device = yield* custody.createDevice(genesis);
+            expect(
+              Result.isFailure(
+                yield* Effect.result(custody.deviceCredential(genesis, device.deviceId))
+              )
+            ).toBe(true);
+            const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId);
+            expect(yield* custody.deviceCredential(genesis, first.key)).toBe(
+              first.credential.credential
+            );
+            return { key: device.deviceId, credential };
+          })
+        )
+      );
+      const secondHex = Buffer.from(second.key).toString('hex');
+      expect(secondHex).not.toBe(firstHex);
+      expect(second.credential).not.toEqual(first.credential);
+      expect(existsSync(pathFor(secondHex))).toBe(true);
+      const original = readFileSync(pathFor(firstHex));
+      const bad = Buffer.from(original);
+      bad.writeUInt8(bad.readUInt8(bad.length - 1) ^ 1, bad.length - 1);
+      writeFileSync(pathFor(firstHex), bad, { mode: 0o600 });
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({ directory, keyring });
+            const found = yield* Effect.result(custody.deviceCredential(genesis, first.key));
+            expect(found).toMatchObject({ _tag: 'Failure', failure: { code: 'corrupt' } });
+            const prepared = yield* Effect.result(
+              custody.prepareDeviceCredential(genesis, first.key)
+            );
+            expect(prepared).toMatchObject({ _tag: 'Failure', failure: { code: 'corrupt' } });
+          })
+        )
+      );
+      expect(readFileSync(pathFor(firstHex))).toEqual(bad);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['kek.safe-storage', 'protection'])(
+    'retains a surviving credential when device and %s are missing without recreating protection',
+    async (missing) => {
+      const directory = mkdtempSync(join(tmpdir(), 'machine-credential-protection-loss-'));
+      const keyring: MachineKeyring = async () => {
+        throw new Error('synthetic unavailable');
+      };
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const custody = yield* makeCliE2eeCustody({ directory, keyring });
+              const device = yield* custody.createDevice(genesis);
+              yield* custody.prepareDeviceCredential(genesis, device.deviceId);
+            })
+          )
+        );
+        unlinkSync(
+          join(directory, `${Buffer.from(genesis.toBytes()).toString('hex')}.machine.device`)
+        );
+        unlinkSync(join(directory, missing));
+        const originals = new Map(
+          readdirSync(directory).map((name) => [name, readFileSync(join(directory, name))])
+        );
+        const result = await Effect.runPromise(
+          Effect.scoped(
+            Effect.result(
+              makeCliE2eeCustody({
+                directory,
+                keyring: async () => {
+                  throw new Error('must not probe or reselect protection');
+                },
+              })
+            )
+          )
+        );
+        expect(result).toMatchObject({ _tag: 'Failure', failure: { code: 'identity-lost' } });
+        expect(existsSync(join(directory, missing))).toBe(false);
+        for (const [name, bytes] of originals)
+          expect(readFileSync(join(directory, name))).toEqual(bytes);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('finishes ACL initialization for an interrupted empty directory, but never repairs originals', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'machine-acl-interrupted-'));
+    let restricted = false;
+    const directoryAcl = (_directory: string, initialize: boolean) =>
+      Effect.suspend(() => {
+        if (initialize) restricted = true;
+        return restricted
+          ? Effect.void
+          : Effect.fail(new NodeE2eeCustodyError({ code: 'unavailable' }));
+      });
+    const keyring: MachineKeyring = async () => {
+      throw new Error('synthetic unavailable');
+    };
+    try {
+      // The process that made this directory exited before it restricted access.
+      const identity = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({ directory, keyring, directoryAcl });
+            return (yield* custody.createDevice(genesis)).publicKey.toBytes();
+          })
+        )
+      );
+      expect(restricted).toBe(true);
+      restricted = false;
+      const originals = new Map(
+        readdirSync(directory).map((name) => [name, readFileSync(join(directory, name))])
+      );
+      const reopened = await Effect.runPromise(
+        Effect.scoped(Effect.result(makeCliE2eeCustody({ directory, keyring, directoryAcl })))
+      );
+      expect(Result.isFailure(reopened)).toBe(true);
+      expect(restricted).toBe(false);
+      expect(identity).toHaveLength(32);
+      for (const [name, original] of originals)
+        expect(readFileSync(join(directory, name))).toEqual(original);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a symlink KEK and never downgrades an existing OS-protected custody', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'machine-keyring-'));
-    const secrets = new Map<string, string>();
+    const account = createHash('sha256').update(directory).digest('hex');
+    // An existing v1 password entry must remain readable by both old and new CLI.
+    const legacyPassword = 'a5'.repeat(32);
+    const secrets = new Map<string, string>([[account, legacyPassword]]);
     let locked = false;
     const keyring: MachineKeyring = async (account) => ({
       getPassword: async () => {
@@ -78,17 +239,44 @@ describe('machine E2EE custody', () => {
         secrets.delete(account);
       },
     });
+    const allocations = vi.spyOn(Buffer, 'from');
     try {
-      await Effect.runPromise(
+      const retained = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({ directory, keyring });
             expect(custody.protection).toBe('os-keystore');
-            yield* custody.createDevice(genesis);
+            const device = yield* custody.createDevice(genesis);
+            return {
+              key: device.publicKey.toBytes(),
+              credential: yield* custody.prepareDeviceCredential(genesis, device.deviceId),
+            };
           })
         )
       );
       const original = readFileSync(join(directory, 'kek.safe-storage'));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({ directory, keyring });
+            const device = yield* custody.openDevice(genesis);
+            expect(device.publicKey.toBytes()).toEqual(retained.key);
+            expect(yield* custody.prepareDeviceCredential(genesis, device.deviceId)).toEqual(
+              retained.credential
+            );
+          })
+        )
+      );
+      // Inspect real buffers allocated while decoding the retained wrapping key.
+      for (let i = 0; i < allocations.mock.calls.length; i++) {
+        const args = allocations.mock.calls[i];
+        if (args?.[0] === legacyPassword && args[1] === 'hex') {
+          const result = allocations.mock.results[i];
+          if (result?.type === 'return') expect(result.value).toEqual(Buffer.alloc(32));
+        }
+      }
+      expect(secrets).toEqual(new Map([[account, legacyPassword]]));
+      expect(readFileSync(join(directory, 'kek.safe-storage'))).toEqual(original);
       locked = true;
       expect(
         Result.isFailure(
@@ -110,6 +298,7 @@ describe('machine E2EE custody', () => {
         )
       ).toBe(true);
     } finally {
+      allocations.mockRestore();
       rmSync(directory, { recursive: true, force: true });
     }
   });
@@ -195,8 +384,9 @@ effectIt.effect(
       yield* Effect.promise(() => started.promise);
       yield* TestClock.adjust('10 seconds');
       const identity = yield* Fiber.join(opening);
-      expect(input.join('')).toContain('"operation":"set"');
-      expect(table.spawned[0]!.args.join(' ')).not.toContain('probe:');
+      expect(input.join('')).toContain('"operation":"get-or-create"');
+      // The timed-out helper was the only one: first setup costs at most one timeout.
+      expect(table.spawned).toHaveLength(1);
       const reopened = yield* Effect.scoped(
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
@@ -209,6 +399,118 @@ effectIt.effect(
         })
       );
       expect(reopened).toEqual(identity);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => rmSync(directory, { recursive: true, force: true })))
+    );
+  }
+);
+
+effectIt.effect('creates and reopens OS custody with one keyring helper process per open', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'machine-keyring-single-'));
+  const table = new FakeProcessTable('linux');
+  const stored = new Map<string, string>();
+  const operations: string[] = [];
+  const nodeProcess = {
+    ...table.api,
+    spawn: (...args: Parameters<typeof table.api.spawn>) => {
+      const child = table.api.spawn(...args);
+      let input = '';
+      child.stdin!.on('data', (bytes) => {
+        input += String(bytes);
+        let request: { account: string; operation: string; value?: string };
+        try {
+          request = JSON.parse(input);
+        } catch {
+          return;
+        }
+        operations.push(request.operation);
+        if (request.operation === 'get-or-create' && !stored.has(request.account))
+          stored.set(request.account, request.value!);
+        queueMicrotask(() => {
+          child.stdout!.write(JSON.stringify(stored.get(request.account) ?? null));
+          table.exitOnItsOwn(child.pid!);
+        });
+      });
+      return child;
+    },
+  };
+  const open = Effect.scoped(
+    Effect.gen(function* () {
+      const custody = yield* makeCliE2eeCustody({ directory, nodeProcess });
+      expect(custody.protection).toBe('os-keystore');
+      return (yield* custody
+        .openDevice(genesis)
+        .pipe(Effect.catch(() => custody.createDevice(genesis)))).publicKey.toBytes();
+    })
+  );
+  return Effect.gen(function* () {
+    const created = yield* open;
+    expect(operations).toEqual(['get-or-create']);
+    expect(readFileSync(join(directory, 'protection'), 'utf8')).toBe('os-keystore');
+    const reopened = yield* open;
+    expect(reopened).toEqual(created);
+    // The wrapped KEK exists, so a reopen only reads and never creates a replacement.
+    expect(operations).toEqual(['get-or-create', 'get']);
+    expect(stored.size).toBe(1);
+  }).pipe(Effect.ensuring(Effect.sync(() => rmSync(directory, { recursive: true, force: true }))));
+});
+
+effectIt.effect(
+  'a daemon reopening OS custody reuses the KEK it read, yet a missing wrapped KEK still reports lost identity',
+  () => {
+    // One local agent activation opens the same custody several times; each extra
+    // helper process is a cold Node start plus a native keyring call.
+    const directory = mkdtempSync(join(tmpdir(), 'machine-keyring-remembered-'));
+    const table = new FakeProcessTable('linux');
+    const stored = new Map<string, string>();
+    const operations: string[] = [];
+    const nodeProcess = {
+      ...table.api,
+      spawn: (...args: Parameters<typeof table.api.spawn>) => {
+        const child = table.api.spawn(...args);
+        let input = '';
+        child.stdin!.on('data', (bytes) => {
+          input += String(bytes);
+          let request: { account: string; operation: string; value?: string };
+          try {
+            request = JSON.parse(input);
+          } catch {
+            return;
+          }
+          operations.push(request.operation);
+          if (request.operation === 'get-or-create' && !stored.has(request.account))
+            stored.set(request.account, request.value!);
+          queueMicrotask(() => {
+            child.stdout!.write(JSON.stringify(stored.get(request.account) ?? null));
+            table.exitOnItsOwn(child.pid!);
+          });
+        });
+        return child;
+      },
+    };
+    const open = Effect.scoped(
+      Effect.gen(function* () {
+        const custody = yield* makeCliE2eeCustody({
+          directory,
+          nodeProcess,
+          rememberKeyring: true,
+        });
+        return (yield* custody
+          .openDevice(genesis)
+          .pipe(Effect.catch(() => custody.createDevice(genesis)))).publicKey.toBytes();
+      })
+    );
+    return Effect.gen(function* () {
+      const created = yield* open;
+      expect(yield* open).toEqual(created);
+      expect(yield* open).toEqual(created);
+      expect(operations).toEqual(['get-or-create']);
+      // The remembered KEK never stands in for the wrapped KEK on disk.
+      unlinkSync(join(directory, 'kek.safe-storage'));
+      const lost = yield* Effect.exit(open);
+      expect(Exit.isFailure(lost)).toBe(true);
+      expect(JSON.stringify(lost)).toContain('identity-lost');
+      expect(operations).toEqual(['get-or-create']);
     }).pipe(
       Effect.ensuring(Effect.sync(() => rmSync(directory, { recursive: true, force: true })))
     );

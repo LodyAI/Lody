@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
+import { WorktreeCheckboxPill } from '@lody/views/shared/workdir-mode-selector';
 import {
   Bot,
-  Check,
   ChevronDown,
   Compass,
   Eye,
@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 import { Button } from './button';
 import { AgentIcon } from './icons';
 import type { ReplicaAgent, ReplicaLocale } from './types';
@@ -46,6 +47,17 @@ export function ReplicaMachineMenuTrigger({ label }: { label: string }) {
     </button>
   );
 }
+
+const CONTROL_COPY: Record<ReplicaLocale, { selectProject: string; branch: string }> = {
+  en: { selectProject: 'Select a project', branch: 'Branch' },
+  zh: { selectProject: '选择项目', branch: '分支' },
+  'zh-hant': { selectProject: '選擇專案', branch: '分支' },
+  ja: { selectProject: 'プロジェクトを選択', branch: 'ブランチ' },
+  ko: { selectProject: '프로젝트 선택', branch: '브랜치' },
+  es: { selectProject: 'Seleccionar proyecto', branch: 'Rama' },
+  fr: { selectProject: 'Choisir un projet', branch: 'Branche' },
+  ru: { selectProject: 'Выбрать проект', branch: 'Ветка' },
+};
 
 /** `UnifiedProjectSelectorView` chip trigger. `label` is ignored for `none`. */
 export function ReplicaProjectSelectorTrigger({
@@ -94,7 +106,7 @@ export function ReplicaProjectSelectorTrigger({
           {icon}
         </span>
         <span className="min-w-0 flex-1 truncate text-left">
-          {kind === 'none' ? (locale === 'zh' ? '选择项目' : 'Select a project') : label}
+          {kind === 'none' ? CONTROL_COPY[locale].selectProject : label}
         </span>
       </button>
     </div>
@@ -115,7 +127,6 @@ export function ReplicaBranchWorktreePill({
   showWorktree: boolean;
   locale: ReplicaLocale;
 }) {
-  const state = worktree ? 'checked' : 'unchecked';
   return (
     <div className="flex h-6 min-w-0 max-w-full items-center overflow-hidden rounded-md bg-[hsl(var(--composer))] dark:bg-foreground/[0.08]">
       <span className="inline-flex min-w-0 items-center" data-demo="branch">
@@ -125,9 +136,7 @@ export function ReplicaBranchWorktreePill({
         >
           <span className="flex min-w-0 flex-1 items-center gap-2">
             <GitBranch className="h-4 w-4 shrink-0 opacity-70" />
-            <span className="truncate font-medium">
-              {branch ?? (locale === 'zh' ? '分支' : 'Branch')}
-            </span>
+            <span className="truncate font-medium">{branch ?? CONTROL_COPY[locale].branch}</span>
           </span>
           <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
         </Button>
@@ -136,28 +145,9 @@ export function ReplicaBranchWorktreePill({
         <>
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
           <span data-demo="workdir" className="inline-flex shrink-0">
-            <label className="flex h-6 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-none bg-transparent px-2 text-xs font-normal text-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={worktree}
-                aria-label="Use worktree"
-                data-state={state}
-                data-slot="checkbox"
-                className="peer size-3 shrink-0 rounded-[3px] border border-transparent bg-muted-foreground/15 shadow-none outline-hidden transition-shadow dark:bg-muted-foreground/15 data-[state=checked]:border-transparent data-[state=checked]:bg-muted-foreground/25 data-[state=checked]:text-foreground/80 dark:data-[state=checked]:bg-muted-foreground/25 [&_svg]:size-3"
-              >
-                {worktree ? (
-                  <span
-                    data-state={state}
-                    data-slot="checkbox-indicator"
-                    className="flex items-center justify-center text-current transition-none"
-                  >
-                    <Check />
-                  </span>
-                ) : null}
-              </button>
-              <span>worktree</span>
-            </label>
+            <SiteViewsPreviewScope locale={locale}>
+              <WorktreeCheckboxPill checked={worktree} onCheckedChange={() => {}} />
+            </SiteViewsPreviewScope>
           </span>
         </>
       ) : null}

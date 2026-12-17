@@ -1,17 +1,15 @@
-import { memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useReducedMotion } from 'framer-motion';
 import { useLocation } from '@tanstack/react-router';
+import * as stylex from '@stylexjs/stylex';
 import { LoroAppSidebar } from './loro-app-sidebar';
-import {
-  DEFAULT_DESKTOP_SIDEBAR_WIDTH,
-  MAX_DESKTOP_SIDEBAR_WIDTH,
-  MIN_DESKTOP_SIDEBAR_WIDTH,
-} from './loro-sidebar';
+import { DEFAULT_DESKTOP_SIDEBAR_WIDTH, MAX_DESKTOP_SIDEBAR_WIDTH } from './loro-sidebar';
 import { ErrorBoundary } from './error-boundary';
 import { useKeyboardNavigation } from '../hooks/use-keyboard-navigation';
 import { useIsCompactDesktop } from '../hooks/use-mobile';
 import {
+  compactDesktopLayoutAtom,
   navigationSidebarVisibleAtom,
   sidebarCollapsedAtom,
   sidebarLastWidthAtom,
@@ -20,20 +18,34 @@ import {
 import { getWebWorkspaceLayoutRootClassName, isSettingsRoute } from './workspace-layout-utils';
 import { FocusScope } from '@/ui/focus-scope';
 import { WindowDragStrip } from '@/ui/window-drag-region';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
+import {
+  getNavigationSidebarDefaultWidth,
+  getNavigationSidebarMinWidth,
+} from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
 import { WorkspaceCard } from './workspace-frame';
+import { todayPinnedAtom } from '@/atoms/sidebar-state';
+
+const TodayPinnedColumn = lazy(async () => {
+  const module = await import('./today/today-pinned-column');
+  return { default: module.TodayPinnedColumn };
+});
+import { useVerticalDivision } from './mobile/use-vertical-division';
 
 const DesktopSidebarContent = memo(function DesktopSidebarContent({
   pathname,
+  fitDivision,
 }: {
   pathname: string;
+  fitDivision: boolean;
 }) {
   return (
     <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
       <LoroAppSidebar
         pauseSidebarSourcesWhenHidden
-        className="h-full transition-shadow duration-150"
+        overlay={fitDivision}
+        xstyle={[styles.desktopSidebar, fitDivision && styles.fitDivision]}
       />
     </ErrorBoundary>
   );
@@ -45,9 +57,18 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // whole workspace shell.
   const pathname = useLocation({ select: (l) => l.pathname });
   const compact = useIsCompactDesktop();
+  const todayPinned = useAtomValue(todayPinnedAtom);
+  const todayColumnShown = !compact && todayPinned;
+  const division = useVerticalDivision();
   // Effective on-screen visibility: compact may auto-suppress the sidebar even
   // while the persisted preference says open — see atoms/layout-state.ts.
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
+  // The viewport hook knows the window is compact one commit before the layout bridge
+  // syncs that into atom state, and only the synced state applies the compact
+  // auto-hide. Until then the navigation would mount open and close again before its
+  // opening frame, an exit Base UI never finishes. Open it only once they agree.
+  const compactSynced = useAtomValue(compactDesktopLayoutAtom);
+  const compactNavigationOpen = compact && compactSynced && sidebarVisible;
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
@@ -80,7 +101,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
     return (
       <div className={getWebWorkspaceLayoutRootClassName({ settingsRoute: true })}>
         <WindowDragStrip />
-        <div className="min-h-0 flex-1 overflow-hidden">
+        <div {...stylex.props(styles.settingsPane)}>
           <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
             {children}
           </ErrorBoundary>
@@ -96,35 +117,51 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // that same actual width, or an old out-of-range preference leaves a gap.
   const sidebarSlideWidth = Math.min(
     Math.max(
-      sidebarLastWidth > 0 ? sidebarLastWidth : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
-      MIN_DESKTOP_SIDEBAR_WIDTH
+      sidebarLastWidth > 0
+        ? sidebarLastWidth
+        : getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH),
+      getNavigationSidebarMinWidth()
     ),
     MAX_DESKTOP_SIDEBAR_WIDTH
   );
+  const rootProps = stylex.props(styles.root);
+  // Only use a division when each side can hold its own usable surface.
+  const fold =
+    !compact &&
+    division &&
+    division.left >= 240 &&
+    division.viewportWidth - division.left - division.width >= 240
+      ? division
+      : null;
+  const visibleSidebarWidth = fold?.left ?? sidebarSlideWidth;
   return (
-    // `bg-sidebar` after the base class: the sidebar's colour is the window's ground.
     <div
       ref={setLayoutRoot}
-      className={cn(getWebWorkspaceLayoutRootClassName(), 'relative bg-sidebar')}
+      {...rootProps}
+      className={cn(
+        getWebWorkspaceLayoutRootClassName({ surface: 'sidebar' }),
+        rootProps.className
+      )}
     >
       {compact ? (
         <CompactNavigationDialog
-          open={sidebarVisible}
+          open={compactNavigationOpen}
           onOpenChange={(open) => setSidebarCollapsed(!open)}
           container={layoutRoot}
           returnFocus={returnFocusRef}
         >
           <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
-            <LoroAppSidebar overlay className="h-full border-r border-sidebar-border shadow-xl" />
+            <LoroAppSidebar overlay xstyle={styles.overlaySidebar} />
           </ErrorBoundary>
         </CompactNavigationDialog>
       ) : (
         <div
           ref={sidebarRef}
-          className="relative z-10 h-full shrink-0"
+          {...stylex.props(styles.sidebarColumn)}
           style={{
-            transform: `translateX(${sidebarVisible ? 0 : -sidebarSlideWidth}px)`,
-            marginRight: sidebarVisible ? 0 : -sidebarSlideWidth,
+            width: fold ? visibleSidebarWidth : undefined,
+            transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
+            marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
             transitionProperty: 'transform, margin-right',
             transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
             transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
@@ -132,24 +169,81 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
           aria-hidden={!sidebarVisible}
           inert={!sidebarVisible}
         >
-          <DesktopSidebarContent pathname={pathname} />
+          <DesktopSidebarContent pathname={pathname} fitDivision={fold !== null} />
         </div>
       )}
+      {todayColumnShown ? (
+        // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
+        <ErrorBoundary name="TodayColumn" variant="section">
+          <Suspense fallback={null}>
+            <TodayPinnedColumn />
+          </Suspense>
+        </ErrorBoundary>
+      ) : null}
       <FocusScope
         ref={contentRef}
         id={WORKSPACE_FOCUS_SCOPES.content}
-        inert={compact && sidebarVisible}
+        inert={compactNavigationOpen}
         onFocusCapture={(event) => {
           // Capture before inert can blur the opener during the open commit.
           returnFocusRef.current = event.target;
         }}
-        className="relative flex min-w-0 flex-1 overflow-hidden"
+        style={fold && !sidebarVisible ? { marginLeft: fold.left + fold.width } : undefined}
+        className={stylex.props(styles.content).className}
       >
         <WindowDragStrip />
         <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
-          <WorkspaceCard anchored={sidebarVisible && !compact}>{children}</WorkspaceCard>
+          {/* Beside a pinned Today card the main card anchors to it, as it does to the
+              sidebar: the Today card's own rim keeps 4px of ground between them. */}
+          <WorkspaceCard anchored={(sidebarVisible || todayColumnShown) && !compact}>
+            {children}
+          </WorkspaceCard>
         </ErrorBoundary>
       </FocusScope>
     </div>
   );
 }
+
+const styles = stylex.create({
+  fitDivision: { width: '100%' },
+  desktopSidebar: {
+    height: '100%',
+    transitionProperty: 'box-shadow',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  overlaySidebar: {
+    height: '100%',
+    borderRightWidth: '1px',
+    borderRightStyle: 'solid',
+    borderColor: 'hsl(var(--sidebar-border) / 1)',
+    boxShadow: 'var(--shadow-xl)',
+  },
+  /** The settings route's single pane, under the window drag strip. */
+  settingsPane: {
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+  },
+  /** The content pane shrinks beside the sidebar and clips its own viewport. */
+  content: {
+    position: 'relative',
+    display: 'flex',
+    minWidth: 'calc(var(--spacing) * 0)',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+  },
+  /** The layout root: the sidebar's plane, with the content beside it. */
+  root: { position: 'relative' },
+  /** The sidebar's own column, slid out of view when it is closed. */
+  sidebarColumn: {
+    position: 'relative',
+    zIndex: 10,
+    height: '100%',
+    flexShrink: 0,
+  },
+});

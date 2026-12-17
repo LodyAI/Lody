@@ -18,9 +18,17 @@ import { Schema } from 'effect';
  * @category Errors
  */
 export class LocalStoreError extends Schema.TaggedError<LocalStoreError>()('LocalStoreError', {
-  /** Stable store name, for diagnostics only. */
+  /** Stable store name, for diagnostics only. `incompatible`: local data written by an older, unsupported format. */
   store: Schema.String,
-  reason: Schema.Literals(['storage', 'corrupt', 'closed', 'conflict', 'capacity', 'missing']),
+  reason: Schema.Literals([
+    'storage',
+    'corrupt',
+    'closed',
+    'conflict',
+    'capacity',
+    'missing',
+    'incompatible',
+  ]),
 }) {}
 
 /**
@@ -28,11 +36,15 @@ export class LocalStoreError extends Schema.TaggedError<LocalStoreError>()('Loca
  *
  * This is a transport outcome, not a verdict: after an append fails the record
  * may or may not have been committed, so callers reconcile by reading back the
- * original bytes rather than re-signing.
+ * original bytes rather than re-signing. The explicit self-service-rate-limited
+ * reason is the sole pre-CAS refusal exception and carries the host's retryAt.
  *
  * @category Errors
  */
 export class LedgerLogError extends Schema.TaggedError<LedgerLogError>()('LedgerLogError', {
+  /** Only an explicit host refusal before CAS dispatch; never infer this from a timeout or generic HTTP 429. */
+  reason: Schema.optional(Schema.Literal('self-service-rate-limited')),
+  retryAt: Schema.optional(Schema.Number),
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
@@ -74,4 +86,22 @@ export class BackendError extends Schema.TaggedError<BackendError>()('BackendErr
 export class KeyProtectorError extends Schema.TaggedError<KeyProtectorError>()(
   'KeyProtectorError',
   { cause: Schema.optional(Schema.Defect()) }
+) {}
+
+/**
+ * The local native engine connection refused or lost an engine keyring request.
+ *
+ * Retrying the whole {@link EngineKeyringSink} sync is safe: every request is
+ * idempotent. A failure never means the engine holds partial authority; it holds
+ * keys only to seal and open, and an uninstalled key or signer holds its rows.
+ *
+ * @category Errors
+ */
+export class EngineKeyringSinkError extends Schema.TaggedError<EngineKeyringSinkError>()(
+  'EngineKeyringSinkError',
+  {
+    /** Stable request name, for diagnostics only. */
+    operation: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  }
 ) {}

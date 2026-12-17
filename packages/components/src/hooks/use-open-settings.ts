@@ -1,21 +1,30 @@
+import { preloadSettings as preloadSettingsCode } from '@/components/settings/settings-code';
 import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
+  lodyAgentFeatureEnabledAtom,
   settingsActiveTabAtom,
+  settingsActionIntentAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsSelectedProjectKeyAtom,
+  nextSettingsActionIntent,
+  settingsContextAtom,
+  type EncryptionSettingsSection,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
-import { useAppCapability } from '@/lib/app-platform';
 import { useIsMobile } from './use-mobile';
 
-type OpenSettingsOptions = {
+export type SettingsLinkAction = Extract<AppActionLink, { kind: 'settings' }>;
+
+type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   machineId?: MachineId;
-  projectKey?: string;
+  projectKey?: T extends 'projects' | 'github' ? string : never;
+  machineOwnerUserId?: T extends 'machines' ? string : never;
+  encryptionSection?: T extends 'encryption' ? EncryptionSettingsSection : never;
+  action?: Extract<SettingsLinkAction, { tab: T }>;
 };
 
 /**
@@ -32,20 +41,33 @@ export function useOpenSettings() {
   const isMobile = useIsMobile();
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
-  const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
-  const cloudAccountAvailable = useAppCapability('cloudAccount');
+  const setContext = useSetAtom(settingsContextAtom);
+  const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
   const openSettings = useCallback(
-    (tab?: SettingsTabId, options?: OpenSettingsOptions) => {
+    <T extends SettingsTabId>(tab?: T, options?: OpenSettingsOptions<T>) => {
       if (!workspaceSlug) return;
 
-      const resolvedTab = tab ?? (cloudAccountAvailable ? SETTINGS_DEFAULT_TAB : 'preferences');
-      if (options) {
-        setSelectedMachineId(options.machineId ?? null);
-        setSelectedProjectKey(options.projectKey ?? null);
+      const requestedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      const resolvedTab: SettingsTabId =
+        requestedTab === 'lody-agent' && !lodyAgentEnabled ? 'agents' : requestedTab;
+      // Every call rewrites all settings context; absent values reset to null.
+      // The machine defaults to the action's machine so deep links name one target.
+      const action = options?.action;
+      const machineId =
+        options?.machineId ??
+        (action && 'machineId' in action ? (action.machineId as MachineId | undefined) : undefined);
+      setContext({
+        machineId: machineId ?? null,
+        projectKey: options?.projectKey ?? null,
+        machineOwnerUserId: options?.machineOwnerUserId ?? null,
+        encryptionSection: options?.encryptionSection ?? null,
+      });
+      if (options?.action) {
+        setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
@@ -64,14 +86,18 @@ export function useOpenSettings() {
         case 'preferences':
           void router.navigate({ to: '/$workspaceName/settings/preferences', params });
           return;
-        case 'appearance':
-          void router.navigate({ to: '/$workspaceName/settings/appearance', params });
-          return;
         case 'workspace':
           void router.navigate({ to: '/$workspaceName/settings/workspace', params });
           return;
         case 'people':
           void router.navigate({ to: '/$workspaceName/settings/people', params });
+          return;
+        case 'encryption':
+          void router.navigate({
+            to: '/$workspaceName/settings/encryption',
+            params,
+            search: { section: options?.encryptionSection },
+          });
           return;
         case 'ai-usage':
           void router.navigate({ to: '/$workspaceName/settings/ai-usage', params });
@@ -81,7 +107,7 @@ export function useOpenSettings() {
             to: '/$workspaceName/settings/projects',
             params,
             search: {
-              machine: options?.machineId,
+              machine: machineId,
               project: options?.projectKey,
             },
           });
@@ -90,24 +116,45 @@ export function useOpenSettings() {
           void router.navigate({
             to: '/$workspaceName/settings/machines',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId, owner: options?.machineOwnerUserId },
           });
           return;
         case 'agents':
           void router.navigate({
             to: '/$workspaceName/settings/agents',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: machineId },
           });
           return;
         case 'agent-roles':
           void router.navigate({ to: '/$workspaceName/settings/agent-roles', params });
+          return;
+        case 'lody-agent':
+          void router.navigate({ to: '/$workspaceName/settings/lody-agent', params });
+          return;
+        case 'memory':
+          void router.navigate({ to: '/$workspaceName/settings/memory', params });
+          return;
+        case 'mcp':
+          void router.navigate({ to: '/$workspaceName/settings/mcp', params });
+          return;
+        case 'prompt-shortcuts':
+          void router.navigate({ to: '/$workspaceName/settings/prompt-shortcuts', params });
+          return;
+        case 'shares':
+          void router.navigate({ to: '/$workspaceName/settings/shares', params });
+          return;
+        case 'data':
+          void router.navigate({ to: '/$workspaceName/settings/data', params });
           return;
         case 'github':
           void router.navigate({ to: '/$workspaceName/settings/github', params });
           return;
         case 'keyboard-shortcuts':
           void router.navigate({ to: '/$workspaceName/settings/keyboard-shortcuts', params });
+          return;
+        case 'plugins':
+          void router.navigate({ to: '/$workspaceName/settings/plugins', params });
           return;
         case 'about':
           void router.navigate({ to: '/$workspaceName/settings/about', params });
@@ -120,13 +167,13 @@ export function useOpenSettings() {
       }
     },
     [
-      cloudAccountAvailable,
       isMobile,
+      lodyAgentEnabled,
       router,
+      setActionIntent,
       setActiveTab,
       setOpen,
-      setSelectedMachineId,
-      setSelectedProjectKey,
+      setContext,
       workspaceSlug,
     ]
   );
@@ -135,5 +182,12 @@ export function useOpenSettings() {
     setOpen(false);
   }, [setOpen]);
 
-  return { openSettings, closeSettings };
+  const preloadSettings = useCallback(
+    (tab?: SettingsTabId) => {
+      if (!workspaceSlug) return;
+      void preloadSettingsCode(tab ?? SETTINGS_DEFAULT_TAB, isMobile).catch(() => {});
+    },
+    [workspaceSlug, isMobile]
+  );
+  return { openSettings, closeSettings, preloadSettings };
 }

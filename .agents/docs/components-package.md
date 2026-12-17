@@ -4,6 +4,12 @@ Scope: `packages/components`. The binding rules live in
 [that package's AGENTS.md](../../packages/components/AGENTS.md) and its child scopes;
 this page keeps the reasoning that would otherwise crowd them out.
 
+Native and opted-in browser notifications use the authenticated host operations
+in `lib/push-notifications.ts`, selecting OneSignal unless the hosted configuration
+explicitly enables direct delivery; local Electron notifications remain host-owned.
+The [direct push client decision](../notes/implemented/architecture/2026-10-16-direct-push-client.md)
+explains registration ownership, logout fencing and the provider boundary.
+
 Workspace durable synchronization is composed by `providers/workspace-streams-transport.ts`.
 Its [content boundary](../../specs/workspace-streams-content.md) keeps ordinary SDK bytes
 and persistence intact while exposing protection and snapshot handling to future callers.
@@ -15,13 +21,142 @@ and durable state/cursor retention. This [P10 preparation](../notes/implemented/
 does not supply historical-author authorization, a production signer, host snapshot
 admission or client recovery from an unusable remote snapshot.
 
+Prompt Shortcuts use their own Repo. Ordinary workspaces retain legacy dual-read
+and the `lody` bucket. Encrypted workspaces use only workspace-prefixed shortcut
+rooms, the verified content token and dedicated encrypted bucket, and room-bound
+AAD for updates and snapshots. Guest or missing ledger role permits reads only;
+local save/delete and background publication also enforce this role. Their
+IndexedDB name includes account, workspace, genesis, signing key and window.
+Credential-confirmed removal/revocation closes that exact shortcut writer before
+deleting its database; ordinary cache clearing still preserves shortcut data.
+The settings GitHub scope picker uses the GitHub admission wrapper, including
+verified encrypted member roles; guests cannot access that integration.
+Shortcut analytics contains only scope enums and structural counts.
+
+## Cloud room recovery
+
+The dual-plane renderer enumerates every `cloud` binding, including rooms whose
+readiness comes from cloud. `cloud-room-recovery.ts` selects room-local repairs
+when errors exist: even an SDK reconnect with `resetBackoff: false` revives every
+failed adapter session, bypassing a backed-off room's deadline. Each continuously
+errored `kind:id` waits 30s, 60s, 120s, 240s, then at most five minutes between
+attempts. Leaving error or losing the room clears its record. Disconnected and
+newly failing rooms remain eligible independently; untouched sweep leftovers
+retain eligibility. Batch width and total sweep time stay bounded.
+
+The existing Effect-based reconnect loop waits until the earliest room deadline
+when all problem rooms are backing off. Status updates can shorten that wait for
+a new problem; visibility, online and token edges force immediate recovery while
+preserving retry history. Periodic reconnects in both cloud-only and dual-plane
+runtimes pass `resetBackoff: false`. The workspace runtime retains raw SDK rejoin
+promises after waiter timeouts and joins them before Repo destruction. This fix
+keeps the published Promise Repo boundary described in the
+[Effect selection guide](cli-effect-ts.md#small-migrations-during-feature-and-fix-work);
+it changes retry selection rather than migrating the Repo owner.
+
+## Encrypted-workspace feature availability
+
+`workspaceSupports` owns ordinary-channel capability verdicts. UI reads the existing admission-mode
+atom through `useWorkspaceFeature` and gets localized reasons from
+`useWorkspaceFeatureReason`; operations still check their explicit content/runtime.
+Protected remote execution requires the host's real dispatch pair; feature reads
+additionally require its feature pair (`protectedRpcAvailable`). This is not a blanket UI grant:
+ordinary RPC/provider writes remain unavailable. Supported calls use the existing
+signed request/response bridge, dedicated RPC grants and final receiving-machine
+execution checks. A missing optional host port keeps protected dispatch unavailable.
+Unsupported composer and conversation actions and remote-machine controls
+explain the restriction before users begin editing or transfer. Presence
+uses a neutral status-slot message; Code Collab reports unavailable rather than
+waiting for an intentionally disabled index. Schedules use the protected Repo, including
+the workspace Registry, and retain ordinary machine/readiness validation. Confirmed local desktop file preview
+and prepared local file receipts keep their IPC paths. Same-computer local-project directory control (browse, create and prepare-add) also keeps its Electron `localProjects.control` path; other machines stay on the encrypted write lane. [Decision](../notes/implemented/bug-fix/2026-12-10-e2ee-local-project-control-latency.md). Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
+[availability decision](../notes/implemented/bug-fix/2026-10-27-e2ee-feature-availability.md).
+
+Legacy cloud machine/project visibility, inbox and content-bearing usage queries require
+an explicit ordinary or legacy descriptor from `workspaceContentModeAtom`, bound
+to the current account, workspace ID and routed slug. Unknown mode, including
+`descriptor: null` on a provisional runtime, keeps those catalogs pending. No
+query starts another describe or mode cache; runtime admission publishes the one
+verdict, including after recovery. `useLegacyWorkspaceQuery`,
+`useLegacyWorkspaceMutation` and `useLegacyWorkspaceAction` own these reads and
+writes. Imperative writes recheck the live atoms at invocation and bind retained
+callbacks to their original account and workspace; the GitHub token adapter also
+checks after responses and before an auth retry. `pnpm check:legacy-cloud-access`
+rejects direct legacy API references, including newly added operations in the
+protected protocol families. Its `--inventory` output lists every client entry
+and the exact non-React/control exceptions with their safety basis. Numeric usage timelines,
+calendar and day details use the separately authorized accounting API in encrypted
+workspaces; GitHub runtime admission does not gate that accounting scope.
+
+Prompt Shortcuts waits before opening a cloud store/sync lifetime; its local store
+needs no cloud admission. Retiring the mode immediately hides the old instance,
+and its existing identity checks stop late initialization and pending sync calls.
+The onboarding Projects step keeps unknown remote catalogs pending and local projects
+and Back available. GitHub repository metadata and personal authorization use the narrow
+`useGithubWorkspaceQuery`/mutation/action wrappers. Encrypted runtimes publish their
+host-verified ledger role through the existing status subscription: owner/admin may manage
+repositories, member may list/use them, and guest cannot access the integration. Retained
+mutations and token requests recheck account, route, workspace and live role. Hosted PR
+caches and legacy repository identity repair still require ordinary admission.
+Local runtime opening, reading and composer input remain available while verification
+runs. Encrypted workspaces keep the legacy content queries off, including paired desktops. Visibility retains only the
+existing local owner projection; absent legacy access rows never grant another
+member's machine. Account/control, billing and encrypted publication APIs retain
+their own supported paths. Ordinary query failures still reach their owning error
+boundary. Devices without an admitted encrypted runtime open the workspace control
+route for pairing; paired runtimes retain the chat route.
+
+Portable personal hosts expose requester-only pairing without desktop endorsement
+methods. The control route shows desktop approval guidance for their typed missing
+identity/approval outcomes, while public ledger verification remains available.
+Only a successful host read-open offers the workspace entry; entering it rechecks
+content readiness in RuntimeProvider. Control reads capture account and reader
+labels, fence preallocated cold opens and retain incomplete closes across route
+changes. Unknown-genesis cold readers block only the same account/workspace until
+their actual close finishes; independent workspaces remain usable.
+Runtime close cancels auth, joins attach/reconnect work, then destroys Repo.
+Recoverable renderer close failures retry only unfinished stages through the retained
+owner; retired runtimes stay fenced. A failed terminal Repo destroy is not retryable
+when the SDK only exposes a destroyed flag and a subsequent no-op, rather than a
+confirmed drain receipt. See the [close recovery decision](../notes/implemented/bug-fix/2026-11-03-workspace-close-retry.md).
+Retirement joins native acquisition and confirmed close, never the subsequent
+public describe/history refresh. Portable hosts close a preallocated label before
+and after settlement; Electron's readers are an unlabeled count per window and
+workspace, so a settled Electron acquisition is closed once. A second close would
+release the other reader of that window, such as RuntimeProvider's content reader
+or the control page that replaced it. A closed reader can reopen while an obsolete
+public request remains pending; disposed results cannot ingest records, publish
+a view or update observed checkpoints.
+
+The onboarding tour uses the real session composer. Scheduled-message draft atoms
+keep their identity while React reattaches subscriptions, and across simultaneous
+observers in separate Jotai stores. The last release evicts only after a microtask
+confirms there was no reattachment. Durable draft text remains in its existing
+storage; the transient saving flag expires with its last observer.
+
+Schedule mutations share the runtime's mode-admission gate before acquiring a
+write store and recheck retirement before invoking the domain write. Provisional
+local reading/input remains available; accepting a plan cannot clear its draft
+into an ordinary namespace that an encrypted verdict would retire. The remote
+machine owns timing and its durable occurrence ledger. An authorization-blocked
+message displays the owner's review/save action instead of promising delivery;
+the original signed-definition and actual-start checks remain in the CLI.
+
 ## Startup frame and handoff
 
 The [startup intent](../../specs/app-startup-landing.md) keeps destination selection
 and workspace readiness separate. Static BootShell and real `WorkspaceCard` share
-`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: an 8px gutter,
-10px radius, 0.5px border and shadow, with the real card's values mapped to UI StyleX
-tokens. The shadow is a single 1px-down, 2px-blur black layer at 3% opacity.
+`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim and
+14px concentric radius, with the real card's values mapped to UI StyleX tokens. The
+card has no border; page content reaches the frame edge, so separation comes from a
+tight two-layer drop shadow on the shell ground plus a rim light over the card's
+outermost pixels. The rim is an `::after` overlay — inset shadows on the card itself
+would paint under the content that fills it — and follows the same overhead light as
+the rest of the material: stronger on the top edge, weaker on the sides, all alphas so
+custom themes need no per-theme values. Plain and mobile boot layouts suppress both
+shadow and rim (`--lody-frame-rim: 0`) since the card fills the window there.
+On macOS, frame-aware top rows compensate for the 4px origin so their controls retain
+the native traffic lights' y=23 centreline.
 `DocumentStyle` renders mutable React style elements and retires the inline
 first-paint sheet in a layout effect after its replacement commits. A hoisted
 `style href` ignores later content changes, so it must not own these live styles.
@@ -43,6 +178,12 @@ later ordinary session navigation cannot revive the fullscreen boot overlay. `Bo
 hints destination geometry before navigation completes. Login's `BrowserRedirect`
 uses BootShell during asynchronous handoff; Electron completion uses the boot variant.
 
+The router's optional `StartupAssets` lets a host recover required imports
+during the first workspace open. The runtime provider reports only an import
+rejection when the module is consumed. Layout code reports from a committed
+consumer. Each owner cancels its request on retirement. The first ready layout
+closes recovery for that document. BootShell still owns only presentation.
+
 Presentation proceeds from static shell through React gates, redirect hints and
 `PreloadedMainLayout`'s lazy fallback to the actual card. Content readiness keeps
 its existing `LoadingPlaceholder`, using the same mark. No workspace UI or provider
@@ -57,7 +198,9 @@ The outer error boundary unmounts the coordinator on failure, and
 The [handoff decision](../notes/implemented/feature/2026-10-19-boot-shell-layout-handoff.md)
 explains the retained DOM and owner-protocol trade-off, partially revising the
 [first-paint note](../notes/implemented/feature/2026-09-26-boot-shell-first-paint.md)'s
-overlay decision without changing startup guarantees.
+overlay decision without changing startup guarantees. The
+[thin-frame correction](../notes/implemented/bug-fix/2026-10-23-thin-workspace-frame.md)
+owns the current geometry and traffic-light alignment.
 
 ## Crash surfaces
 
@@ -67,6 +210,15 @@ Recovery and diagnostic contracts, including callers outside `lib/`, are owned b
 A crash the user cannot read or copy is a crash we never hear about, which is why the
 `ErrorBoundary` fallback shows the real error text and offers a one-click copy of the
 full report on every build rather than only in development.
+
+Automatic boundary diagnostics use the existing fixed error categories in every scope.
+The mounted boundary owns one report through re-renders and failed retries; a healthy
+commit permits the next independent failure. There is no companion
+`app/error_boundary_triggered` analytics event. Use `$exception` with
+`source=errorBoundary` for the product failure count, deduplicated by event UUID
+across transport retries. Older dashboard queries for the retired event need to
+move to that signal; raw error text, custom names/codes and message hashes stay out
+of automatic diagnostics. User-initiated support copies retain their full details.
 
 Crash screens wait for explicit user recovery; `resetKeys` cannot clear an error.
 Authenticated cloud queries retry opaque server failures before reaching a boundary,
@@ -78,7 +230,10 @@ provider has its own page boundary because it sits above the Outlet boundary. Se
 Both cache-recovery levels defer their asynchronous deletes to the next boot because
 `deleteDatabase()` blocks while the runtime still holds a connection; synchronous
 storage is cleared first so the boot flag is never written over a half-cleared state.
-The localStorage sweep is an explicit DELETE list rather than a keep-allowlist so that
+The IndexedDB pass targets known rebuildable cache names and replica/cursor
+families. Unknown stores survive, including custody, installation receipts and
+unresolved originals; late caller-supplied names use the same policy. Full reset
+retains its explicit destructive semantics. The localStorage sweep is an explicit DELETE list rather than a keep-allowlist so that
 the failure mode of forgetting a key is a surviving cache entry, not a wiped user
 preference.
 
@@ -145,13 +300,65 @@ Clears take effect at the next boot:
 A spent workspace-list retry burst retries again on `online`, on return to the
 foreground and every 30s while the page is visible. [Decision](../notes/implemented/bug-fix/2026-10-13-workspace-open-recovery.md).
 
+## Published Roost history
+
+A remote Roost session (both plaintext and encrypted) reads and writes directly
+through the browser `RoostHistoryReplica` (`roost-history-replica.ts`) synced
+over workspace Loro Streams (`{workspaceId}:sh:{sessionId}`, using
+`@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
+`tail-join` and `allowMissingStream: true`). Plaintext workspaces use bucket
+`lody`; encrypted workspaces use bucket `lody-ec` with `LSCE v2`
+(`roost-update`, update batches only — never snapshots) provided by
+`desktop-e2ee-content.ts` (`resolveRoost`), fail closed if the bucket is absent
+or `'lody'`, and store local state in an incarnation-isolated IndexedDB
+(`lody-roost-replica-v2:<instance>`) that `removeEncryptedWorkspaceLocalData`
+erases after `replica.close()` drains open connections. Guests and non-writable
+roles are enforced read-only before local commits (`canWrite`). Remote sessions
+never fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) ends that read/write route. The plaintext replica
+purges the refused stream. The encrypted replica retains the stream and any
+pending local writes. Verified workspace access loss triggers encrypted local
+data erasure.
+
+Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
+via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
+through the single Web Locks–elected leader tab, while follower tabs delegate
+older-page fetches, full backfills, and upload-ack waits over `BroadcastChannel`.
+On-demand backward paging and automatic same-turn sequence-gap backfill use
+`readBackwardMessages` without fetching unrelated older prefixes.
+
+Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
+between local IPC (`local`, backed by `roost-history-cache.ts` and live
+checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
+machine plane changes, expiring cursors across plane switches. Encrypted
+workspaces always use the `cloud` plane through the same unified factory.
+
 ## Locally accepted messages
+
+Child-tab draft promotion uses the same first-message acceptance unit as other
+new conversations. `handleSendDraft` in `sessions/session-detail.tsx` commits the
+metadata and first turn together through `startSession`, then promotes the tab.
+This order prevents a visible promoted tab without its locally durable message;
+a ref flushed after mount would reverse that boundary. The input draft cache
+carries preserved composer text across promotion, while `requestSessionDispatch`
+accelerates the already durable pointer. Binding draft and close rules remain in
+[the product-surface instructions](../../packages/components/src/components/AGENTS.md#entry-points-drafts-and-layout).
+
+`createWorkspaceAcceptedInputs` owns ready Roost input for browser and native
+hosts through their existing document and RPC ports. `createWorkspacePendingSends`
+adds the browser's held-attachment projection over that same coordinator. Hosts
+can supply device-local attachment admission and guide-outcome presentation;
+the shared coordinator retains input identity, acceptance lookup and delivery.
+`createSessionOperationScope` owns cancellable work independently of the browser's
+session-store cache; `createSessionSendResources` adds the existing cache borrows.
 
 Loro ready messages commit to the live local history document. A ready Roost
 input instead appears from the workspace's immutable input projection and saves
-to account/workspace-scoped IndexedDB without waiting for owner RPC. Normal rows
-reuse `UserChatBubble`, including ready media and mention spans, with the ordinary
-pending delivery circle and no separate acceptance badge. The circle remains
+to account/workspace-scoped IndexedDB without waiting for owner RPC. Its write
+transactions request strict durability because the pending record can hold the
+only copy until the owner accepts the input. Normal rows reuse `UserChatBubble`,
+including ready media and mention spans, with the ordinary pending delivery
+circle and no separate acceptance badge. The circle remains
 through local saving and unconfirmed owner work. A positive active owner receipt
 publishes the existing delivery overlay; both the local row and authoritative row
 use it, so history handoff cannot flash back to sending. A persisted `confirmed`
@@ -186,6 +393,16 @@ opening its history store on that path. Background delivery persists the trusted
 and control queues preserve the same provenance-before-activation ordering.
 Receipt lookup stays read-only.
 
+Encrypted Roost syncs directly through the protected `lody-ec` Streams replica
+rather than encrypted history RPC (`e2eeRoostHistory` and `session/history-read`
+/ `session/history-write` are removed), gated on `e2eeRoostStreams` v1 so clients
+never strand turns against pre-Streams daemons. Attachment preparation completes before
+the device signs the input (`entry.e2eeIntent`), and the durable input record
+retains this signature across retries. Both the Roost replica DB
+(`lody-roost-replica-v2:<instance>`) and local cache belong to the account,
+workspace, genesis, and device; authenticated access loss records cleanup before
+disposal, closes open replicas, deletes them, and retries on the next open.
+
 Ordinary Roost sends negotiate `sessionInputDispatch` v1 and use one
 `accept_input_and_dispatch` owner request. The native writer queue commits trusted
 human provenance and immutable history, checks current status/metadata, and publishes
@@ -211,6 +428,13 @@ and wait behind earlier input under the same lease. Unprepared attachments remai
 in the existing memory queue. Cache recovery preserves saved input; full reset
 may delete it. See the [owning decision](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
+An unresolved input holds every later input of its conversation, in every window,
+because they share storage and the session lease. The client log records this
+without input content: `session_input.stalled` (input ID, state, failed stage,
+error, count waiting behind it; once per distinct state), `session_input.slow`
+(a lease or owner step still unsettled after 15 s, not interrupted) and
+`session_input.resolved` when an earlier stall is confirmed.
+
 ## File preview versus Code Collab
 
 File routing, cache, and caller contracts live in
@@ -218,13 +442,10 @@ File routing, cache, and caller contracts live in
 [File identity background](components-file-paths.md) explains path provenance,
 cache aliases, and the existing inspection gaps.
 
-Opening a file to look at it is not a collaboration session. File Preview v3 answers with
-a plain read — no workspace watch, no All Changes recompute, no Flock publish — which is
-why the file index is only a hint there: a path the index has never seen (an
-agent-produced temporary file, say) is still worth sending to the machine, and "too large
-to preview" is mostly a remote verdict rather than a fact about a file on this machine,
-since the local IPC path reads to `FILE_PREVIEW_V3_LOCAL_LIMITS` derived from the 16 MiB
-local response cap.
+File Preview v3 uses a plain read without activating Code Collab. The machine
+can open an unindexed file. The [session viewer](sessions-file-surfaces.md)
+can request paid download ranges for a supported binary file that exceeds the
+single-response budget. Same-machine Electron uses local resources directly.
 
 Preview reads a wider path set than `save-text` writes, which stay inside the session
 workspace. Without forcing `external: true` results readonly the editor would show a Save
@@ -255,6 +476,11 @@ renderer starts. Keep those sources aligned when changing this palette. The
 [neutral gray decision](../notes/implemented/bug-fix/2026-10-17-neutral-light-grays.md)
 records the color correction and its verification limits.
 
+The [sidebar tree background](components-sidebar-session-tree.md) explains row
+geometry and opener navigation. The
+[folded-group status decision](../notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)
+explains why a folded header uses one activity mark instead of counts.
+
 Settings' `CompactRow` keeps its label and helper in separate text nodes. Its
 optional `labelId` and `helperId` let a caller associate a control with those
 nodes through `aria-labelledby` and `aria-describedby`; visual adjacency alone
@@ -275,6 +501,36 @@ the field and page colors, which keeps a dark theme's raised fill and lifts a li
 theme's field onto the page. Keeping gray exclusively for `disabled:bg-muted` is what
 makes disabled state legible at all.
 
+## Text selection
+
+Every host (Electron, browser and the native mobile shells) renders text as
+unselectable by default, so dragging or double-clicking across navigation,
+toolbars, menus, tabs and titles never paints a highlight. The base rule in
+`src/style/index.css` re-enables selection inside text fields, editable
+`contenteditable` regions and any subtree marked `data-text-selectable`.
+Buttons and `[role='button']` elements inside a marked subtree stay
+unselectable so a drag across prose does not pick up control labels.
+
+The marker belongs on the container whose text a reader copies. Current owners:
+conversation message bodies and attachments (`ai-gui/view.tsx`, including notice
+detail), every `MarkdownRenderer` (so PR descriptions, review comments, skills
+and changelogs inherit it), `@lody/ui` Dialog and AlertDialog panels (and so the
+desktop Settings modal), the Pierre diff host, file viewers (Shiki source, paged
+text, rendered Markdown, DOCX, document capture), `StatusPage` descriptions and
+code blocks, and the Usage and Billing settings views. Session and page titles,
+the sidebar, chips and popovers are deliberately not marked.
+
+A `select-text` utility or StyleX `userSelect: 'text'` only reaches the element
+it is on: its descendants still match the base rule, so use the attribute for
+any subtree. Spreadsheet viewers (CSV, XLSX) keep their own cell selection and
+copy, and toasts stay unmarked because their swipe-to-dismiss gesture competes
+with a text drag. Monaco, xterm and the PDF.js text layer manage selection
+themselves. The Pierre diff renders in a shadow root that the base selector
+cannot reach, so its content follows the marked host.
+
+On native mobile shells, the same marked subtrees also restore the long-press
+callout, except on links ([iOS link preview note](../notes/implemented/bug-fix/2026-10-14-ios-link-preview-sticky-open.md)).
+
 ## Emoji picker dataset
 
 `frimousse` fetches its dataset from a public CDN by default, which leaves the picker
@@ -285,23 +541,85 @@ plugin ships an empty picker. Anchoring on `document.baseURI` fails for the same
 reason — the router uses browser history, so a deep route resolves the dataset path
 against the route and the dev server answers with the SPA fallback HTML.
 
-## Codex reset forecast
+## Provider quota overview
 
-`SessionUsagePopover` is mounted per open tab and side chat, hidden ones included, and
-`ProviderRow` per provider, so a mount-time fetch of the third-party forecast was a
-request storm. Loading only when a user opens a surface, coalescing concurrent callers
-onto one in-flight request, and clamping the served `Cache-Control: max-age` to 1m–5m
-(the endpoint's CDN-shaped 4h is wrong for someone who just opened the panel) keep it to
-roughly one 304 per interaction. Settings puts a stable read-only remaining-quota
-summary, a flat direct Reset forecast action, and a Provider action menu in the row.
-The action opens the existing forecast dialog in one step; there is no quota-details
-interstitial repeating visible data. Forecast probabilities appear only in that
-dialog, never beside the row's remaining-quota percentages. See the
-[provider quota overview draft](../../specs/provider-quota-overview.md).
-An always-visible composer band was rejected because it would have to load in the
-background to know whether to render at all.
+Settings puts a stable read-only remaining-quota summary and a persistent named Provider action menu in the row, without a quota-details interstitial repeating visible data. See the [provider quota overview draft](../../specs/provider-quota-overview.md).
 
-The parser also normalizes `scheduled_reset` independently of `active_watch`. Both entry
-points and the dialog prioritize an announced schedule over the forecast probability.
-The local scheduled time is optional; crossing it shows pending execution confirmation.
-See the [API compatibility decision](../notes/implemented/bug-fix/2026-10-02-codex-scheduled-reset.md).
+## Direct folder project creation
+
+The Project editor uses the shared directory browser to prepare local folders
+without writing catalog rows. Its draft keeps the canonical path and daemon
+inspection; saving revalidates those selections, registers missing directories,
+and then persists the complete Project. The `projectFolderSelection` capability
+keeps older daemons on the existing-source path. GitHub-backed directories retain
+portable repository-member semantics.
+
+Machine-local registrations carry optional `standaloneVisible` (legacy default:
+true). Lists use the standalone projection; member sources, repository-copy
+selection and session access use all accessible registrations. Explicit Add
+promotes the same identity. Settings deletion directly submits the existing durable
+command without a confirmation surface. The daemon retains registrations needed by
+Project members or existing group runs and disables standalone display; otherwise
+it runs normal deletion. Dependency checks stay internal. Cleanup-result notifications
+remain available for earlier commands that explicitly requested cleanup. Behavior and scope:
+[Spec](../../specs/multi-repo-projects.md#direct-folder-selection-and-standalone-visibility).
+
+## Streams WebSocket rollout
+
+Foreground workspace runtimes default to HTTP. An explicit
+`streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
+opts in only with `true` or `1`. Durable, ephemeral, ordinary RPC, and shortcut transports
+then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
+`authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
+otherwise) so different accounts never share a pooled connection.
+Encrypted machine RPC (`ensureEncryptedRpc` in `create-workspace-runtime.ts`) uses an
+isolated `${authPoolKey}:e2ee-rpc:${signingPublicKey}` WebSocket pool so its narrowed
+`rpcOnly` token never collides with workspace content streams or a replaced device
+identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms its
+`autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
+`online`) when WS and dispatch are enabled.
+Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
+and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
+liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
+WS default off. Physical connection reuse is not proven by HTTP compatibility
+tests.
+
+## Session metadata bootstrap and bucketed cache
+
+`docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
+preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
+
+## Sidebar render cost
+
+The `AGENTS.md` rules on layout subscriptions and memoized sidebar rows exist because
+re-rendering every row costs 130–150 ms on a full desktop sidebar: each row mounts its
+own context menu, ⋯ menu, tooltip and hover card. A December 2026 desktop trace (v0.121.0)
+spent 15 s of 71 s in such long tasks, triggered by clicks, pointer moves between
+scopes and background metadata updates. Three leaks caused them:
+
+- `activeFocusScopeAtom` changes on every press or focus move between scopes, and
+  `LoroAppSidebar` and `WebWorkspaceLayout` subscribed to it through the keyboard
+  navigation hooks. `ui/focus-scope.tsx` now reads it with `store.get` in key handlers.
+- `useConfirmedSessionAction` returned a new archive action whenever its caller passed
+  an inline `run`, and every row receives that action. It now holds `run` in a ref.
+- Row objects were rebuilt from every session, presence or sharing change. Sharing
+  states carry per-resolve closures, so content comparison never matched.
+  `lib/sidebar-row-identity.ts` strips those actions from what rows receive, reuses
+  unchanged row objects by id, and gives rows a `memo` comparator for per-render tree
+  slots. The Status view clock advances only on its tick or wake, not on every session
+  change.
+
+`tests/encrypted-chat-landing.test.tsx` observes row renders through React's devtools
+hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
+session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
+applied to sidebar rows yet, so a change that does reach every row is still expensive.

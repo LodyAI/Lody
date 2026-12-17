@@ -1,12 +1,14 @@
+import type { CloudMachineSummary } from '@lody/cloud-api';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { isReadyCloudMachineLifecycle } from './cloud-machines';
 
 export type MachineVisibilityAccess = {
   machineId: string;
   ownerUserId: string;
   sharedWithTeam: boolean;
   /**
-   * `updatedAt` as returned by Convex `workspaceMachines`. For rows synthesized locally under
-   * BC-2026-04-16-MACHINE-VISIBILITY-OWNER-FALLBACK this is `0` (sentinel for "unknown"): the
+   * `updatedAt` as returned by Convex `workspaceMachines`. For rows synthesized locally by the
+   * owner fallback in `buildVisibleMachineIndex` this is `0` (sentinel for "unknown"): the
    * record has no real last-updated time because it never reached Convex.
    */
   updatedAt: number;
@@ -17,12 +19,15 @@ type BuildArgs = {
   convexAccessRows: ReadonlyArray<MachineVisibilityAccess>;
   currentUserId: string | null;
   isLoading: boolean;
+  cloudMachines?: ReadonlyArray<CloudMachineSummary>;
 };
 
 export type VisibleMachineIndex = {
   machines: Map<MachineId, MachineViewMeta>;
   accessByMachineId: Map<MachineId, MachineVisibilityAccess>;
   isLoading: boolean;
+  /** Encrypted only: owner-signed shared project ids of other members' visible machines. */
+  sharedProjectIdsByMachineId?: ReadonlyMap<MachineId, readonly string[]>;
 };
 
 function selectAccessRow(
@@ -36,7 +41,7 @@ function selectAccessRow(
 /**
  * Build the visible-machine index exposed by `useVisibleMachineMetas`.
  *
- * BC-2026-04-16-MACHINE-VISIBILITY-OWNER-FALLBACK:
+ * Owner fallback:
  * Machines introduced in PR #1806 require a `workspaceMachines` row to be visible. Older CLI
  * versions never write that row, so their owners' own machines (and sessions) disappear from the
  * UI until the CLI is upgraded and restarted. This helper additionally synthesizes an implicit
@@ -49,6 +54,7 @@ export function buildVisibleMachineIndex({
   convexAccessRows,
   currentUserId,
   isLoading,
+  cloudMachines,
 }: BuildArgs): VisibleMachineIndex {
   // Apply the privacy filter in both loading and settled states: passing raw
   // Loro machines through during the Convex load window leaks teammates'
@@ -75,17 +81,45 @@ export function buildVisibleMachineIndex({
     }
   }
 
+  const readyCloudById = new Map<MachineId, CloudMachineSummary>();
+  if (cloudMachines) {
+    for (const cloudMachine of cloudMachines) {
+      if (isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)) {
+        readyCloudById.set(cloudMachine.lodyMachineId as MachineId, cloudMachine);
+      }
+    }
+  }
+
   const machines = new Map<MachineId, MachineViewMeta>();
   for (const machineId of accessByMachineId.keys()) {
     const machine = rawMachines.get(machineId);
     const access = accessByMachineId.get(machineId);
+    const cloudMachine = readyCloudById.get(machineId);
     if (machine) {
+      const nextOwnerUserId =
+        access && access.ownerUserId !== machine.ownerUserId ? access.ownerUserId : undefined;
+      const nextHostType = cloudMachine && !machine.hostType ? 'cloud' : undefined;
       machines.set(
         machineId,
-        access && access.ownerUserId !== machine.ownerUserId
-          ? { ...machine, ownerUserId: access.ownerUserId }
+        nextOwnerUserId || nextHostType
+          ? {
+              ...machine,
+              ...(nextOwnerUserId ? { ownerUserId: nextOwnerUserId } : {}),
+              ...(nextHostType ? { hostType: nextHostType } : {}),
+            }
           : machine
       );
+    } else if (cloudMachine && access) {
+      machines.set(machineId, {
+        id: machineId,
+        name: cloudMachine.displayName,
+        ownerUserId: access.ownerUserId,
+        hostType: 'cloud',
+        cliVersion: '',
+        os: 'linux',
+        sessions: [],
+        raceLimits: {},
+      });
     }
   }
 
@@ -94,4 +128,17 @@ export function buildVisibleMachineIndex({
     accessByMachineId,
     isLoading,
   };
+}
+
+/**
+ * Encrypted shared machines are exposed for selection and execution only. Surfaces
+ * that write to a machine's catalog automatically or need ordinary machine RPC
+ * (fenced in encrypted workspaces) use this view of the index.
+ */
+export function withoutEncryptedSharedMachines<A>(
+  machines: ReadonlyMap<MachineId, A>,
+  index: Pick<VisibleMachineIndex, 'sharedProjectIdsByMachineId'>
+): Map<MachineId, A> {
+  const shared = index.sharedProjectIdsByMachineId;
+  return new Map([...machines].filter(([machineId]) => !shared?.has(machineId)));
 }

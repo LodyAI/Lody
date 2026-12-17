@@ -1,11 +1,14 @@
+import { isContainedSession } from '@/lib/session-visibility';
 import { atom, type createStore, type PrimitiveAtom } from 'jotai';
 
 type JotaiStore = ReturnType<typeof createStore>;
-import { atomFamily } from 'jotai/utils';
+import { atomFamily, selectAtom } from 'jotai/utils';
 import { atomEffect } from 'jotai-effect';
 import type { LoroRepo } from 'loro-repo';
 import {
   isLoroRepoDocDeleted,
+  resolveSessionLogicalParentId,
+  resolveSessionPullRequests,
   getSessionRoomId,
   isAgentConfigDocRoomId,
   isMachineDocRoomId,
@@ -27,8 +30,19 @@ import { listDocMetaEntries, type DocMetaCacheSnapshot } from '@/lib/doc-meta-ba
 import { jsonValueEqual } from '@/lib/json-value-equal';
 import { getDocMetaRoomKind, withDerivedDocMetaId } from '@/lib/doc-meta-room';
 import { describeErrorType } from '@/lib/workspace-data-scope';
+import {
+  createSessionListAtom,
+  getCachedSessionMeta,
+  getVisibleSessionMeta,
+  listRelatedSessionMetas,
+  pendingSendSessionMetasAtom,
+  sessionMetaCacheAtom,
+  updateSessionMetasAtom,
+  visibleSessionCountAtom,
+} from './session-meta-cache';
 
-// ---------------------------------------------------------------------------
+export { pendingSendSessionMetasAtom, sessionMetaCacheAtom };
+
 // Runtime guard for metadata entering the cache.
 //
 // The CRDT metadata store may not always include the `id` field — it can be
@@ -39,7 +53,6 @@ import { describeErrorType } from '@/lib/workspace-data-scope';
 //
 // When the data is not even a valid object, the entry is dropped and an async
 // error is reported so it surfaces in monitoring without crashing the render.
-// ---------------------------------------------------------------------------
 
 function stringifyForReport(data: unknown): string {
   try {
@@ -110,6 +123,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'status',
   'lastRunningSeen',
   'lastMessageAt',
+  'unreadMessageAt',
   'lastReadAt',
   'createdAt',
   'userId',
@@ -117,24 +131,34 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'isArchived',
   'isTabClosed',
   'isPinned',
+  'pinSectionId',
+  'orderKey',
+  'snoozedUntil',
+  'settledAt',
+  'focusRestoredAt',
   'diffStats',
   'pullRequests',
   'pullRequestState',
   'project',
   'parentSessionId',
   'childSessionPlacement',
+  'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
   'latestUserMsgId',
+  'lastHandledUserMsgId',
+  'lastFailedUserMsgId',
+  'lastSeenFailedUserMsgId',
   'awaitingUserSince',
   'lastCanceledTurn',
 ] as const;
 const DOC_META_EVENT_FLUSH_BATCH_SIZE = 50;
 
 function sessionListEntryEqual(a: SessionMeta, b: SessionMeta): boolean {
+  if (a === b) return true;
   for (const key of SESSION_LIST_VISIBLE_KEYS) {
-    const av = a[key];
-    const bv = b[key];
+    const av = key === 'pullRequests' ? resolveSessionPullRequests(a) : a[key];
+    const bv = key === 'pullRequests' ? resolveSessionPullRequests(b) : b[key];
     if (av === bv) continue;
     if (!jsonValueEqual(av, bv)) return false;
   }
@@ -171,6 +195,28 @@ function sessionMetaEqual(a: SessionMeta, b: SessionMeta): boolean {
   return true;
 }
 
+function keepEqualSessionMeta(
+  _roomId: string,
+  previous: SessionMeta | undefined,
+  meta: Record<string, unknown> | undefined
+): SessionMeta | undefined {
+  if (!meta) return undefined;
+  return metaRecordEqual(previous, meta) ? previous : (meta as SessionMeta);
+}
+
+function patchSessionMeta(
+  roomId: string,
+  previous: SessionMeta | undefined,
+  normalizedPatch: Record<string, unknown> | undefined
+): SessionMeta | undefined {
+  if (!previous || !normalizedPatch) return previous;
+  return keepEqualSessionMeta(
+    roomId,
+    previous,
+    mergeNormalizedDocMetaPatch(roomId, previous, normalizedPatch)
+  );
+}
+
 function sessionMetaArrayEqual(a: readonly SessionMeta[], b: readonly SessionMeta[]): boolean {
   return (
     a.length === b.length &&
@@ -197,6 +243,7 @@ function isTrackedMetaDocRoomId(roomId: string): boolean {
 const sessionListEntryByMeta = new WeakMap<SessionMeta, SessionListEntry>();
 
 function toSessionListEntry(roomId: string, meta: SessionMeta): SessionListEntry {
+  if (meta.id) return meta as SessionListEntry;
   const cached = sessionListEntryByMeta.get(meta);
   if (cached) return cached;
   const entry: SessionListEntry = {
@@ -207,32 +254,16 @@ function toSessionListEntry(roomId: string, meta: SessionMeta): SessionListEntry
   return entry;
 }
 
-function listSessionEntries(
-  cache: Record<string, SessionMeta>,
-  include: (meta: SessionMeta) => boolean
-): SessionListEntry[] {
-  return Object.entries(cache)
-    .filter(([, meta]) => include(meta))
-    .map(([roomId, meta]) => toSessionListEntry(roomId, meta));
-}
-
-// 分类缓存
-export const sessionMetaCacheAtom = atom<Record<string, SessionMeta>>({});
-/** Placeholders for new conversations held in memory until their first send is written; never authored into repo metadata. */
-export const pendingSendSessionMetasAtom = atom<Record<string, SessionMeta>>({});
-const visibleSessionMetaCacheAtom = atom((get) => ({
-  ...get(pendingSendSessionMetasAtom),
-  ...get(sessionMetaCacheAtom),
-}));
 export const machineMetaCacheAtom = atom<Record<string, MachineMeta>>({});
 export const agentConfigMetaCacheAtom = atom<Record<string, AgentConfigMeta>>({});
 export const docMetaCacheReadyAtom = atom(false);
 const docMetaProjectionPendingAtomFamily = atomFamily((_docId: string) => atom(false));
+
 // Absence waits only for this session's projection, never unrelated metadata reads.
 export const sessionMetaCacheSettledAtomFamily = atomFamily((sessionId: SessionId) =>
   atom((get) => {
     const roomId = getSessionRoomId(sessionId);
-    if (get(sessionMetaCacheAtom)[roomId]) return true;
+    if (getCachedSessionMeta(get, roomId)) return true;
     return get(docMetaCacheReadyAtom) && !get(docMetaProjectionPendingAtomFamily(roomId));
   })
 );
@@ -252,6 +283,49 @@ export type DocMetaCacheScope = {
 /** Identifies which runtime owns the current singleton metadata projection. */
 export const docMetaCacheScopeAtom = atom<DocMetaCacheScope | null>(null);
 
+/** Public-ID-only automation projection. This names an expected execution
+ * target; it is not a write, persistence or execution receipt. */
+export const sessionMetaIdentityAtomFamily = atomFamily((sessionId: SessionId) => {
+  let previous: {
+    workspaceId: WorkspaceRuntime['workspaceId'];
+    sessionId: SessionId;
+    machineId: NonNullable<SessionMeta['machineId']>;
+  } | null = null;
+  return atom((get) => {
+    const runtime = get(activeWorkspaceRuntimeAtom);
+    const scope = get(docMetaCacheScopeAtom);
+    const roomId = getSessionRoomId(sessionId);
+    const meta = getCachedSessionMeta(get, roomId);
+    if (
+      !runtime ||
+      !scope?.ready ||
+      scope.runtime !== runtime ||
+      scope.workspaceId !== runtime.workspaceId ||
+      scope.workspaceSlug !== runtime.workspaceSlug ||
+      get(docMetaProjectionPendingAtomFamily(roomId)) ||
+      !meta ||
+      meta.id !== sessionId ||
+      typeof meta.machineId !== 'string' ||
+      !meta.machineId.trim()
+    ) {
+      previous = null;
+      return null;
+    }
+    if (
+      previous?.workspaceId === scope.workspaceId &&
+      previous.sessionId === meta.id &&
+      previous.machineId === meta.machineId
+    )
+      return previous;
+    previous = {
+      workspaceId: scope.workspaceId,
+      sessionId: meta.id,
+      machineId: meta.machineId,
+    };
+    return previous;
+  });
+});
+
 /**
  * The ready projection for `repo`, or null while it bootstraps or belongs to
  * another runtime. Lets runtime startup readers skip a second full meta scan.
@@ -265,6 +339,43 @@ export function readReadyDocMetaCache(
   return { sessions: store.get(sessionMetaCacheAtom), machines: store.get(machineMetaCacheAtom) };
 }
 
+/** Background readers can share an active bootstrap for this same Repo. */
+export async function waitForDocMetaCache(
+  store: Pick<JotaiStore, 'get' | 'sub'>,
+  repo: LoroRepo,
+  signal?: AbortSignal
+): Promise<DocMetaCacheSnapshot | null> {
+  const read = () => {
+    const scope = store.get(docMetaCacheScopeAtom);
+    if (scope?.runtime.repo !== repo || scope.scanFailure) return null;
+    return scope.ready ? readReadyDocMetaCache(store, repo) : undefined;
+  };
+  signal?.throwIfAborted();
+  const current = read();
+  if (current !== undefined) return current;
+
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      unsubscribe();
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      finish();
+      reject(signal?.reason);
+    };
+    const check = () => {
+      const cache = read();
+      if (cache === undefined) return;
+      finish();
+      resolve(cache);
+    };
+    const unsubscribe = store.sub(docMetaCacheScopeAtom, check);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    else check();
+  });
+}
+
 // 兼容层
 // Doc-meta atoms expose durable CRDT state only. Live signals (machine online,
 // session working state) come from the presence atoms; the old
@@ -272,7 +383,8 @@ export function readReadyDocMetaCache(
 // heartbeat.
 export const docMetaCacheAtom = atom<Record<string, unknown>>((get) => {
   return {
-    ...get(visibleSessionMetaCacheAtom),
+    ...get(pendingSendSessionMetasAtom),
+    ...get(sessionMetaCacheAtom),
     ...get(machineMetaCacheAtom),
     ...get(agentConfigMetaCacheAtom),
   };
@@ -286,25 +398,16 @@ export const docMetaCacheAtom = atom<Record<string, unknown>>((get) => {
  * unrelated meta ticks.
  */
 export const sessionMetaCountAtom = atom((get) =>
-  get(docMetaCacheReadyAtom) ? Object.keys(get(visibleSessionMetaCacheAtom)).length : null
+  get(docMetaCacheReadyAtom) ? get(visibleSessionCountAtom) : null
 );
 
-// 精确订阅 - 使用普通 atom 而非 selectAtom，确保缓存更新时正确触发订阅者
-export const sessionMetaAtomFamily = atomFamily((roomId: string) => {
-  let previous: SessionMeta | undefined;
-  return atom((get) => {
-    const next = get(visibleSessionMetaCacheAtom)[roomId];
-    if (!next) {
-      previous = undefined;
-      return undefined;
-    }
-    if (previous && sessionMetaEqual(previous, next)) {
-      return previous;
-    }
-    previous = next;
-    return next;
-  });
-});
+export const sessionMetaAtomFamily = atomFamily((roomId: string) =>
+  selectAtom(
+    atom((get) => getVisibleSessionMeta(get, roomId)),
+    (meta) => meta,
+    (a, b) => a === b || (!!a && !!b && sessionMetaEqual(a, b))
+  )
+);
 export const machineMetaAtomFamily = atomFamily((roomId: string) =>
   atom((get) => get(machineMetaCacheAtom)[roomId])
 );
@@ -312,92 +415,46 @@ export const agentConfigMetaAtomFamily = atomFamily((roomId: string) =>
   atom((get) => get(agentConfigMetaCacheAtom)[roomId])
 );
 
-// Session 列表 (active sessions only) — stabilized with structural equality
-let _prevSessionList: SessionListEntry[] = [];
-export const sessionListAtom = atom((get) => {
-  const cache = get(visibleSessionMetaCacheAtom);
-  const next = listSessionEntries(
-    cache,
-    (session) => !session.isArchived && !session.parentSessionId
-  );
+export const sessionListAtom = createSessionListAtom(
+  (session) => !session.isArchived && !session.parentSessionId,
+  toSessionListEntry,
+  sessionListEntryEqual
+);
+export const archivedSessionListAtom = createSessionListAtom(
+  (session) => !!session.isArchived && !session.parentSessionId,
+  toSessionListEntry,
+  sessionListEntryEqual
+);
+export const allActiveSessionsAtom = createSessionListAtom(
+  (session) => !session.isArchived,
+  (_roomId, session) => session,
+  sessionMetaEqual
+);
 
-  // Structural equality: return previous reference if nothing visible changed
-  if (
-    next.length === _prevSessionList.length &&
-    next.every((entry, i) => {
-      const prev = _prevSessionList[i];
-      return (
-        prev === entry ||
-        (prev !== undefined && prev.id === entry.id && sessionListEntryEqual(prev, entry))
-      );
-    })
-  ) {
-    return _prevSessionList;
-  }
-  _prevSessionList = next;
-  return next;
-});
-
-// Archived session 列表 — stabilized with structural equality
-let _prevArchivedSessionList: SessionListEntry[] = [];
-export const archivedSessionListAtom = atom((get) => {
-  const cache = get(visibleSessionMetaCacheAtom);
-  const next = listSessionEntries(
-    cache,
-    (session) => !!session.isArchived && !session.parentSessionId
-  );
-
-  if (
-    next.length === _prevArchivedSessionList.length &&
-    next.every((entry, i) => {
-      const prev = _prevArchivedSessionList[i];
-      return (
-        prev === entry ||
-        (prev !== undefined && prev.id === entry.id && sessionListEntryEqual(prev, entry))
-      );
-    })
-  ) {
-    return _prevArchivedSessionList;
-  }
-  _prevArchivedSessionList = next;
-  return next;
-});
-
-// All active sessions (including children) — used for child status aggregation
-let _prevAllActiveSessions: SessionMeta[] = [];
-export const allActiveSessionsAtom = atom((get) => {
-  const cache = get(visibleSessionMetaCacheAtom);
-  const next = Object.values(cache).filter((session) => !session.isArchived);
-  if (sessionMetaArrayEqual(_prevAllActiveSessions, next)) {
-    return _prevAllActiveSessions;
-  }
-  _prevAllActiveSessions = next;
-  return next;
-});
-
-// Every per-parent child projection is the same memoized filter over the meta
-// cache; only the predicate (and optional ordering) differs.
 function createChildSessionsAtomFamily(
-  match: (session: SessionMeta, parentId: SessionId) => boolean,
+  relationship: 'contained' | 'opened',
+  match: (session: SessionMeta, ownerId: SessionId, owner: SessionMeta | undefined) => boolean,
   compare?: (left: SessionMeta, right: SessionMeta) => number
 ) {
-  return atomFamily((parentId: SessionId) => {
-    let previous: SessionMeta[] = [];
-    return atom((get) => {
-      const cache = get(visibleSessionMetaCacheAtom);
-      const next = Object.values(cache).filter((session) => match(session, parentId));
-      if (compare) next.sort(compare);
-      if (sessionMetaArrayEqual(previous, next)) {
-        return previous;
-      }
-      previous = next;
-      return next;
-    });
-  });
+  return atomFamily((ownerId: SessionId) =>
+    selectAtom(
+      atom((get) => {
+        const owner =
+          relationship === 'contained'
+            ? getVisibleSessionMeta(get, getSessionRoomId(ownerId))
+            : undefined;
+        const id = relationship === 'contained' ? owner?.id : ownerId;
+        const next = listRelatedSessionMetas(get, id, (session) => match(session, ownerId, owner));
+        return compare ? next.sort(compare) : next;
+      }),
+      (rows) => rows,
+      sessionMetaArrayEqual
+    )
+  );
 }
 
-const isTopTabChild = (session: SessionMeta, parentId: SessionId): boolean =>
-  session.parentSessionId === parentId && session.childSessionPlacement !== 'side-panel';
+const isTopTabChild = (session: SessionMeta, parent: SessionMeta | undefined): boolean =>
+  isContainedSession(session, parent) && session.childSessionPlacement !== 'side-panel';
 
 // `createdAt` is an ISO string, so byte order is chronological order; Intl
 // collation would only add cost.
@@ -406,13 +463,15 @@ const byCreatedAtAscending = (left: SessionMeta, right: SessionMeta): number =>
 
 // Child sessions for a given parent session — used by the multi-tab UI
 export const childSessionsAtomFamily = createChildSessionsAtomFamily(
-  (session, parentId) => isTopTabChild(session, parentId) && !session.isArchived,
+  'contained',
+  (session, _parentId, parent) => isTopTabChild(session, parent) && !session.isArchived,
   byCreatedAtAscending
 );
 
 // Archived child sessions for a given parent — used by the tab archive popover
 export const archivedChildSessionsAtomFamily = createChildSessionsAtomFamily(
-  (session, parentId) => isTopTabChild(session, parentId) && !!session.isArchived
+  'contained',
+  (session, _parentId, parent) => isTopTabChild(session, parent) && !!session.isArchived
 );
 
 /**
@@ -423,8 +482,9 @@ export const archivedChildSessionsAtomFamily = createChildSessionsAtomFamily(
  * excluded so a Session is never presented in both relationships at once.
  */
 export const openedSessionsAtomFamily = createChildSessionsAtomFamily(
+  'opened',
   (session, openerId) =>
-    session.openedBySessionId === openerId &&
+    resolveSessionLogicalParentId(session) === openerId &&
     !session.parentSessionId &&
     session.id !== openerId &&
     !session.isArchived,
@@ -434,8 +494,9 @@ export const openedSessionsAtomFamily = createChildSessionsAtomFamily(
 // Durable side-session conversations share the parent workspace like ordinary
 // child tabs, but are projected only into the right panel.
 export const sideSessionsAtomFamily = createChildSessionsAtomFamily(
-  (session, parentId) =>
-    session.parentSessionId === parentId &&
+  'contained',
+  (session, _parentId, parent) =>
+    isContainedSession(session, parent) &&
     session.childSessionPlacement === 'side-panel' &&
     !session.isArchived,
   byCreatedAtAscending
@@ -449,11 +510,7 @@ export const setDocMetaByRoomIdAtom = atom(null, (_get, set, roomId: string, met
   const nextMeta = normalizeDocMetaForCache(roomId, meta);
   if (isSessionDocRoomId(roomId)) {
     console.debug('[doc-meta] setDocMeta:', roomId, 'id=' + String(nextMeta.id));
-    set(sessionMetaCacheAtom, (p) =>
-      metaRecordEqual(p[roomId] as Record<string, unknown> | undefined, nextMeta)
-        ? p
-        : { ...p, [roomId]: nextMeta as SessionMeta }
-    );
+    set(updateSessionMetasAtom, [[roomId, nextMeta]], keepEqualSessionMeta);
   } else if (isMachineDocRoomId(roomId))
     set(machineMetaCacheAtom, (p) =>
       metaRecordEqual(p[roomId] as Record<string, unknown> | undefined, nextMeta)
@@ -478,12 +535,7 @@ export const patchDocMetaByRoomIdAtom = atom(null, (_get, set, roomId: string, p
   if (!normalizedPatch) return;
 
   if (isSessionDocRoomId(roomId))
-    set(sessionMetaCacheAtom, (p) => {
-      if (!p[roomId]) return p;
-      const merged = mergeNormalizedDocMetaPatch(roomId, p[roomId], normalizedPatch) as SessionMeta;
-      if (metaRecordEqual(p[roomId] as Record<string, unknown>, merged)) return p;
-      return { ...p, [roomId]: merged };
-    });
+    set(updateSessionMetasAtom, [[roomId, normalizedPatch]], patchSessionMeta);
   else if (isMachineDocRoomId(roomId))
     set(machineMetaCacheAtom, (p) => {
       if (!p[roomId]) return p;
@@ -511,28 +563,20 @@ export const clearDocMetaCacheAtom = atom(null, (_get, set) => {
 });
 
 // 初始扫描
-async function buildDocMetaCache(repo: LoroRepo) {
+async function buildDocMetaCache(repo: LoroRepo, signal: AbortSignal) {
   const sessions: Record<string, SessionMeta> = {};
   const machines: Record<string, MachineMeta> = {};
   const agents: Record<string, AgentConfigMeta> = {};
 
-  const entries = await listDocMetaEntries(repo);
-  if (typeof window !== 'undefined') {
-    const sessionEntries = entries.filter((e) => isSessionDocRoomId(e.docId));
-    console.debug(
-      '[doc-meta] buildDocMetaCache: listDoc returned',
-      entries.length,
-      'entries,',
-      sessionEntries.length,
-      'sessions',
-      sessionEntries.map((e) => ({
-        docId: e.docId,
-        deleted: isLoroRepoDocDeleted(e),
-        metaKeys: Object.keys(e.meta),
-      }))
-    );
-  }
-  for (const entry of entries) {
+  const entries = await listDocMetaEntries(repo, signal);
+  let sliceStarted = performance.now();
+  for (let i = 0; i < entries.length; i++) {
+    if (i > 0 && i % 1024 === 0 && performance.now() - sliceStarted >= 8) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal.throwIfAborted();
+      sliceStarted = performance.now();
+    }
+    const entry = entries[i]!;
     const { docId, meta } = entry;
     if (isLoroRepoDocDeleted(entry) || Object.keys(meta).length === 0) continue;
     if (!isMetaObject(meta)) {
@@ -558,7 +602,14 @@ async function fetchDocMeta(
   return Object.keys(entry.meta).length > 0 ? entry.meta : null;
 }
 
+export const DOC_META_SCAN_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+export const docMetaRescanNonceAtom = atom(0);
+export const triggerDocMetaRescanAtom = atom(null, (_get, set) => {
+  set(docMetaRescanNonceAtom, (nonce) => nonce + 1);
+});
+
 export const docMetaSubscriptionAtom = atomEffect((get, set) => {
+  get(docMetaRescanNonceAtom);
   const runtime = get(activeWorkspaceRuntimeAtom);
   if (!runtime) {
     set(clearDocMetaCacheAtom);
@@ -568,6 +619,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   }
 
   let cancelled = false;
+  const initialScan = new AbortController();
   const draftOwner = get.peek(sessionRunConfigDraftAccountAtom);
   const clearDeletedSessionDraft = (
     sessionId: string,
@@ -611,8 +663,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
 
   /**
    * Full metadata reads resolve one document at a time; opening a session or a
-   * reconnect resolves many in the same turn. Each write to a cache atom
-   * recomputes every derived session list, so reads that resolve together are
+   * reconnect resolves many in the same turn. Reads that resolve together are
    * written together, once per microtask — before any later task, so a patch
    * flushed by the timer below still lands after the read it follows.
    */
@@ -648,7 +699,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
         return next;
       });
     };
-    write(sessionMetaCacheAtom, sessions);
+    if (sessions.length) set(updateSessionMetasAtom, sessions, keepEqualSessionMeta);
     write(machineMetaCacheAtom, machines);
     write(agentConfigMetaCacheAtom, agents);
   };
@@ -656,14 +707,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   const clearCachedDocMeta = (docId: string) => {
     pendingFullMetas.delete(docId);
     if (isSessionDocRoomId(docId)) {
-      console.debug('[doc-meta] clearCachedDocMeta:', docId);
-      set(sessionMetaCacheAtom, (p) => {
-        if (!(docId in p)) return p;
-        console.warn('[doc-meta] CLEARING existing session from cache:', docId);
-        const n = { ...p };
-        delete n[docId];
-        return n;
-      });
+      set(updateSessionMetasAtom, [[docId, undefined]], keepEqualSessionMeta);
     } else if (isMachineDocRoomId(docId)) {
       set(machineMetaCacheAtom, (p) => {
         if (!(docId in p)) return p;
@@ -694,9 +738,10 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   };
 
   const hasCachedDocMeta = (docId: string): boolean => {
-    if (isSessionDocRoomId(docId)) return !!get(sessionMetaCacheAtom)[docId];
-    if (isMachineDocRoomId(docId)) return !!get(machineMetaCacheAtom)[docId];
-    if (isAgentConfigDocRoomId(docId)) return !!get(agentConfigMetaCacheAtom)[docId];
+    // A watch callback needs the current projection, not a dependency that restarts the workspace scan on publication.
+    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get.peek, docId);
+    if (isMachineDocRoomId(docId)) return !!get.peek(machineMetaCacheAtom)[docId];
+    if (isAgentConfigDocRoomId(docId)) return !!get.peek(agentConfigMetaCacheAtom)[docId];
     return false;
   };
 
@@ -778,7 +823,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   // `set` (one re-render per atom per flush), instead of per-doc dispatch via
   // patchDocMetaByRoomIdAtom — which would re-render once per doc and reintroduce
   // the reconnect-burst cascade this batching exists to avoid.
-  const applyPatchesToCacheAtom = <T extends SessionMeta | MachineMeta | AgentConfigMeta>(
+  const applyPatchesToCacheAtom = <T extends MachineMeta | AgentConfigMeta>(
     cacheAtom: PrimitiveAtom<Record<string, T>>,
     patches: Array<[string, Record<string, unknown>]>
   ) => {
@@ -815,7 +860,13 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
       else if (isAgentConfigDocRoomId(docId)) agentPatches.push(entry);
     }
 
-    applyPatchesToCacheAtom(sessionMetaCacheAtom, sessionPatches);
+    if (sessionPatches.length) {
+      set(updateSessionMetasAtom, sessionPatches, (docId, current, patch) => {
+        if (!current) return undefined;
+        const normalized = normalizeDocMetaPatchForCache('livePatch', docId, patch);
+        return normalized ? patchSessionMeta(docId, current, normalized) : current;
+      });
+    }
     applyPatchesToCacheAtom(machineMetaCacheAtom, machinePatches);
     applyPatchesToCacheAtom(agentConfigMetaCacheAtom, agentPatches);
   };
@@ -986,46 +1037,68 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   // later partial live patch must not clobber complete metadata already present in
   // the flock snapshot, and a resolving snapshot must not undo an archive/restore
   // already observed live.
-  void buildDocMetaCache(runtime.repo).then(
-    (cache) => {
-      if (cancelled) return;
-      set(sessionMetaCacheAtom, (prev) =>
-        mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId)
-      );
-      set(machineMetaCacheAtom, (prev) =>
-        mergeBootstrapMetaCache(cache.machines, prev, existenceStateByDocId)
-      );
-      set(agentConfigMetaCacheAtom, (prev) =>
-        mergeBootstrapMetaCache(cache.agents, prev, existenceStateByDocId)
-      );
-      set(docMetaCacheReadyAtom, true);
-      set(docMetaCacheScopeAtom, {
-        runtime,
-        workspaceId: runtime.workspaceId,
-        workspaceSlug: runtime.workspaceSlug,
-        ready: true,
-      });
-    },
-    (error: unknown) => {
-      if (cancelled) return;
-      // The scope stays not ready (the workspace keeps reading as syncing), so
-      // record why: the stuck-sync report names this failure instead of a hang.
-      console.warn('[doc-meta] initial metadata scan failed', {
-        workspaceId: runtime.workspaceId,
-        error,
-      });
-      set(docMetaCacheScopeAtom, {
-        runtime,
-        workspaceId: runtime.workspaceId,
-        workspaceSlug: runtime.workspaceSlug,
-        ready: false,
-        scanFailure: { errorType: describeErrorType(error) },
-      });
-    }
-  );
+  let scanRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const runInitialScan = (attempt: number) => {
+    void buildDocMetaCache(runtime.repo, initialScan.signal).then(
+      (cache) => {
+        if (cancelled) return;
+        set(sessionMetaCacheAtom, (prev) =>
+          mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId)
+        );
+        set(machineMetaCacheAtom, (prev) =>
+          mergeBootstrapMetaCache(cache.machines, prev, existenceStateByDocId)
+        );
+        set(agentConfigMetaCacheAtom, (prev) =>
+          mergeBootstrapMetaCache(cache.agents, prev, existenceStateByDocId)
+        );
+        set(docMetaCacheReadyAtom, true);
+        set(docMetaCacheScopeAtom, {
+          runtime,
+          workspaceId: runtime.workspaceId,
+          workspaceSlug: runtime.workspaceSlug,
+          ready: true,
+        });
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        const retryDelayMs = DOC_META_SCAN_RETRY_DELAYS_MS[attempt];
+        if (retryDelayMs !== undefined) {
+          console.warn('[doc-meta] initial metadata scan failed; scheduling retry', {
+            workspaceId: runtime.workspaceId,
+            attempt: attempt + 1,
+            retryDelayMs,
+            error,
+          });
+          scanRetryTimer = setTimeout(() => {
+            scanRetryTimer = null;
+            if (!cancelled) runInitialScan(attempt + 1);
+          }, retryDelayMs);
+          return;
+        }
+        // Exhausted bounded automatic retries; record the failure for manual rescan/diagnostics.
+        console.warn('[doc-meta] initial metadata scan failed', {
+          workspaceId: runtime.workspaceId,
+          error,
+        });
+        set(docMetaCacheScopeAtom, {
+          runtime,
+          workspaceId: runtime.workspaceId,
+          workspaceSlug: runtime.workspaceSlug,
+          ready: false,
+          scanFailure: { errorType: describeErrorType(error) },
+        });
+      }
+    );
+  };
+  runInitialScan(0);
 
   return () => {
     cancelled = true;
+    initialScan.abort();
+    if (scanRetryTimer) {
+      clearTimeout(scanRetryTimer);
+      scanRetryTimer = null;
+    }
     for (const docId of markedPendingDocIds) set(docMetaProjectionPendingAtomFamily(docId), false);
     if (flushTimer) {
       clearTimeout(flushTimer);

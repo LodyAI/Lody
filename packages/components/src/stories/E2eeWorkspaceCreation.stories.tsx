@@ -25,7 +25,6 @@ export const Available: Story = {
       <E2eeWorkspaceCreationOption
         selected
         supported
-        pending={false}
         disabled={false}
         paidRequired={false}
         onChange={fn()}
@@ -39,43 +38,9 @@ export const UnsupportedHost: Story = {
       <E2eeWorkspaceCreationOption
         selected={false}
         supported={false}
-        pending={false}
         disabled={false}
         paidRequired={false}
         onChange={fn()}
-      />
-    ),
-  },
-};
-export const PendingRequests: Story = {
-  args: {
-    fieldsDisabled: true,
-    retryPendingCreation: true,
-    creationOptions: (
-      <E2eeWorkspaceCreationOption
-        selected
-        supported
-        pending
-        disabled={false}
-        paidRequired={false}
-        onChange={fn()}
-        requests={[
-          {
-            accountId: 'synthetic-account',
-            requestId: 'request-1',
-            name: 'Synthetic',
-            slug: 'synthetic',
-          },
-          {
-            accountId: 'synthetic-account',
-            requestId: 'request-2',
-            name: 'Research',
-            slug: 'research',
-          },
-        ]}
-        selectedRequestId="request-1"
-        onSelectRequest={fn()}
-        onNewRequest={fn()}
       />
     ),
   },

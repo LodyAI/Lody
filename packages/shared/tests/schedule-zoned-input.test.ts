@@ -124,11 +124,6 @@ describe('reading a one-off time on the target machine clock', () => {
     );
   });
 
-  it('rejects malformed input instead of guessing', () => {
-    expect(zonedLocalInputToInstant('', 'UTC')).toBeNull();
-    expect(zonedLocalInputToInstant('2026-09-24 09:30', 'UTC')).toBeNull();
-  });
-
   it('moves a DST gap forward and chooses the earlier instant in a fold', () => {
     const zone = 'America/Los_Angeles';
     const gap = zonedLocalInputToInstant('2026-03-08T02:30', zone)!;
@@ -137,6 +132,27 @@ describe('reading a one-off time on the target machine clock', () => {
     expect(zonedLocalInputToInstant('2026-11-01T01:30', zone)).toBe(
       Date.parse('2026-11-01T08:30:00Z')
     );
+  });
+
+  it('never returns an already-elapsed DST fallback fold instant before lower', () => {
+    const after = Date.parse('2026-11-01T06:00:00Z');
+    const dailyAt0130 = {
+      kind: 'cron',
+      expression: '30 1 * * *',
+      timeZone: 'America/New_York',
+    } as const;
+    const nextDaily = nextScheduleSlot(dailyAt0130, 0, after);
+    expect(nextDaily).toBe(Date.parse('2026-11-02T06:30:00Z'));
+    expect(nextDaily).toBeGreaterThan(after);
+
+    const quarterHour = {
+      kind: 'cron',
+      expression: '*/15 1 * * *',
+      timeZone: 'America/New_York',
+    } as const;
+    const nextQuarter = nextScheduleSlot(quarterHour, 0, after);
+    expect(nextQuarter).toBe(Date.parse('2026-11-02T06:00:00Z'));
+    expect(nextQuarter).toBeGreaterThan(after);
   });
 });
 

@@ -1,5 +1,5 @@
 /**
- * The user's login-shell environment, probed once through the process layer.
+ * The user's login-shell environment, cached through the process layer.
  *
  * GUI and daemon launches (macOS launchd, Linux .desktop, systemd, npx) inherit
  * a minimal PATH without the directories users install tools into (Homebrew,
@@ -27,6 +27,7 @@ import {
 import { ChildProcessSpawner } from 'effect/process';
 
 import {
+  CommandOutputTooLarge,
   CommandTimedOut,
   ProcessReleaseFailed,
   READ_ONLY_ABANDON_POLICY,
@@ -47,8 +48,20 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
  * past this is stuck. One budget for the whole probe, fallbacks included.
  */
 const DEFAULT_TIMEOUT = Duration.seconds(15);
+/** Cap `-ilc` below the full budget so a hung interactive rc still leaves room for `-lc`. */
+const INTERACTIVE_BUDGET_CAP_MS = 8_000;
+const NON_INTERACTIVE_RESERVE_MS = 4_000;
+const TIMEOUT_RETRY_BACKOFF_MS = [5_000, 30_000, 120_000, 300_000] as const;
 /** POSIX shells to try when the default one fails (for example Nushell). */
 const FALLBACK_SHELLS = ['/bin/zsh', '/bin/bash'];
+
+const interactiveAttemptBudgetMs = (remainingMs: number): number => {
+  if (remainingMs <= 1) return remainingMs;
+  if (remainingMs >= INTERACTIVE_BUDGET_CAP_MS + NON_INTERACTIVE_RESERVE_MS) {
+    return INTERACTIVE_BUDGET_CAP_MS;
+  }
+  return Math.max(1, Math.floor((remainingMs * 2) / 3));
+};
 
 /**
  * The script each shell runs. `command env` skips aliases and functions named
@@ -56,20 +69,53 @@ const FALLBACK_SHELLS = ['/bin/zsh', '/bin/bash'];
  * without it (BusyBox); the delimiters separate the environment from whatever
  * the rc files print. They go through `printf`: macOS `/bin/sh` prints
  * `echo -n X` as `-n X` plus a newline. Interactive login bash reads
- * `~/.bash_profile` but not `~/.bashrc`, where most PATH edits live.
+ * `~/.bash_profile` but not `~/.bashrc`, where most PATH edits live; the
+ * non-interactive fallback deliberately skips `~/.bashrc`.
  */
-const probeScript = (shell: string): string =>
-  `${shell.endsWith('/bash') ? 'source ~/.bashrc >/dev/null 2>&1 || true; ' : ''}` +
+const probeScript = (shell: string, interactive: boolean): string =>
+  `${interactive && shell.endsWith('/bash') ? 'source ~/.bashrc >/dev/null 2>&1 || true; ' : ''}` +
   `printf '%s' "${DELIMITER}"; command env -0 2>/dev/null || command env; printf '%s' "${DELIMITER}"; exit`;
 
-/**
- * Keep rc files from blocking the probe (oh-my-zsh auto-update, tmux
- * autostart). The shell prints them back; they are not the user's settings.
- */
+const hasCompleteLoginShellEnvOutput = (stdout: Buffer): boolean => {
+  const first = stdout.indexOf(DELIMITER);
+  if (first === -1) return false;
+  return stdout.indexOf(DELIMITER, first + DELIMITER.length) !== -1;
+};
+
+/** Keep interactive rc prompts/updaters from blocking the probe; `withoutProbeEnv` restores originals. */
 const PROBE_ENV: Record<string, string> = {
   DISABLE_AUTO_UPDATE: 'true',
   ZSH_TMUX_AUTOSTARTED: 'true',
   ZSH_TMUX_AUTOSTART: 'false',
+  ZSH_DISABLE_COMPFIX: 'true',
+  POWERLEVEL9K_INSTANT_PROMPT: 'off',
+  LODY_SHELL_ENV_PROBE: '1',
+};
+
+/** True only for a clean `CommandTimedOut` with confirmed tree release (no defects). */
+export const isRecoverableLoginShellProbeTimeout = (cause: Cause.Cause<unknown>): boolean => {
+  if (cause.reasons.length !== 1) return false;
+  const error = Cause.findErrorOption(cause);
+  return Option.isSome(error) && error.value instanceof CommandTimedOut;
+};
+
+const isOptionalShellFallback = (cause: Cause.Cause<unknown>): boolean => {
+  if (cause.reasons.length !== 1) return false;
+  const error = Cause.findErrorOption(cause);
+  return (
+    Option.isSome(error) &&
+    (error.value instanceof CommandFailed ||
+      (error.value instanceof SpawnFailed && errnoCode(error.value.cause) === 'ENOENT'))
+  );
+};
+
+const isInteractiveFallbackTrigger = (cause: Cause.Cause<unknown>): boolean => {
+  if (cause.reasons.length !== 1) return false;
+  const error = Cause.findErrorOption(cause);
+  return (
+    Option.isSome(error) &&
+    (error.value instanceof CommandTimedOut || error.value instanceof CommandOutputTooLarge)
+  );
 };
 
 export const parseLoginShellEnvOutput = (stdout: string): NodeJS.ProcessEnv | null => {
@@ -167,28 +213,42 @@ export const LoginShellEnvironmentLive = Layer.effect(
                   message: `Login shell environment probe timed out after ${budgetMs}ms`,
                 })
               );
-            const output = yield* runCommandOk({
-              command: shell,
-              args: ['-ilc', probeScript(shell)],
-              env: { ...baseEnv, ...PROBE_ENV },
-              timeout: remainingMs,
-              abandonPolicy: READ_ONLY_ABANDON_POLICY,
-              maxOutputBytes: MAX_OUTPUT_BYTES,
-            }).pipe(
-              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            const runAttempt = (interactive: boolean, timeoutMs: number) =>
+              runCommandOk({
+                command: shell,
+                args: [interactive ? '-ilc' : '-lc', probeScript(shell, interactive)],
+                env: { ...baseEnv, ...PROBE_ENV },
+                timeout: timeoutMs,
+                abandonPolicy: READ_ONLY_ABANDON_POLICY,
+                maxOutputBytes: MAX_OUTPUT_BYTES,
+                completeWhenStdout: hasCompleteLoginShellEnvOutput,
+              }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+            const output = yield* runAttempt(true, interactiveAttemptBudgetMs(remainingMs)).pipe(
               Effect.catchCause(
-                (cause): Effect.Effect<undefined, RunCommandError | CommandFailed> => {
-                  const error = Cause.findErrorOption(cause);
-                  // Only completed exits or an absent candidate are optional fallback.
-                  // Timeout, stream/startup errors and mixed release defects stay failures.
-                  if (
-                    cause.reasons.length === 1 &&
-                    Option.isSome(error) &&
-                    (error.value instanceof CommandFailed ||
-                      (error.value instanceof SpawnFailed &&
-                        errnoCode(error.value.cause) === 'ENOENT'))
-                  )
-                    return Effect.succeed(undefined);
+                (
+                  cause
+                ): Effect.Effect<
+                  { readonly stdout: Buffer } | undefined,
+                  RunCommandError | CommandFailed
+                > => {
+                  if (isOptionalShellFallback(cause)) return Effect.succeed(undefined);
+                  if (isInteractiveFallbackTrigger(cause)) {
+                    return Effect.gen(function* () {
+                      const fallbackRemainingMs = deadline - (yield* Clock.currentTimeMillis);
+                      if (fallbackRemainingMs <= 0) return yield* Effect.failCause(cause);
+                      return yield* runAttempt(false, fallbackRemainingMs).pipe(
+                        Effect.catchCause(
+                          (
+                            fallbackCause
+                          ): Effect.Effect<undefined, RunCommandError | CommandFailed> =>
+                            isOptionalShellFallback(fallbackCause)
+                              ? Effect.succeed(undefined)
+                              : Effect.failCause(fallbackCause)
+                        )
+                      );
+                    });
+                  }
                   return Effect.failCause(cause);
                 }
               )
@@ -247,6 +307,8 @@ export const LoginShellCacheLive = Layer.effect(
     const probe = yield* Ref.make<Fiber.Fiber<NodeJS.ProcessEnv | null, ProbeError> | undefined>(
       undefined
     );
+    const retryAt = yield* Ref.make(0);
+    const consecutiveTimeouts = yield* Ref.make(0);
     const closed = yield* Ref.make(false);
     const receipt = yield* Ref.make<
       Deferred.Deferred<void, LoginShellCacheShutdownFailed> | undefined
@@ -256,14 +318,42 @@ export const LoginShellCacheLive = Layer.effect(
         Effect.gen(function* () {
           if (yield* Ref.get(closed)) return yield* Effect.fail(new LoginShellCacheClosed());
           const existing = yield* Ref.get(probe);
-          if (existing) return existing;
+          if (existing) {
+            const exit = existing.pollUnsafe();
+            // A completed Fiber includes command-scope cleanup. Never replace an
+            // unresolved process owner, or let frequent reads spin failed probes.
+            if (
+              !exit ||
+              Exit.isSuccess(exit) ||
+              exit.cause.reasons.some(
+                (reason) =>
+                  Cause.isDieReason(reason) && reason.defect instanceof ProcessReleaseFailed
+              ) ||
+              (yield* Clock.currentTimeMillis) < (yield* Ref.get(retryAt))
+            )
+              return existing;
+          }
           const fiber = yield* Effect.forkIn(
             source.probe().pipe(
               Effect.interruptible,
+              Effect.tap(() => Ref.set(consecutiveTimeouts, 0)),
               Effect.tapCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.void
-                  : report(cause).pipe(Effect.catchCause(() => Effect.void))
+                Effect.gen(function* () {
+                  let delayMs = 5_000;
+                  if (isRecoverableLoginShellProbeTimeout(cause)) {
+                    const count = yield* Ref.updateAndGet(consecutiveTimeouts, (n) => n + 1);
+                    delayMs =
+                      TIMEOUT_RETRY_BACKOFF_MS[
+                        Math.min(count - 1, TIMEOUT_RETRY_BACKOFF_MS.length - 1)
+                      ]!;
+                  } else {
+                    yield* Ref.set(consecutiveTimeouts, 0);
+                  }
+                  yield* Ref.set(retryAt, (yield* Clock.currentTimeMillis) + delayMs);
+                  if (!Cause.hasInterruptsOnly(cause)) {
+                    yield* report(cause).pipe(Effect.catchCause(() => Effect.void));
+                  }
+                })
               )
             ),
             owner

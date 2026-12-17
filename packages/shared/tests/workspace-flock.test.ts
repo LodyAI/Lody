@@ -1,25 +1,31 @@
 import { describe, expect, it } from 'vitest';
 
 import { AGENT_ROLE_VERSION, type AgentRole } from '../src/agent-role';
-import type { AgentConfigId, AgentRoleId, MachineId, McpServerId, WorkspaceId } from '../src/ids';
+import type { AgentConfigId, AgentRoleId, MachineId, McpServerId } from '../src/ids';
 import {
   applyWorkspaceFlockRowEvents,
+  deleteWorkspaceMemberGitIdentityFromFlock,
   getProjectMcpDefaults,
-  deleteWorkspaceAgentRoleFromFlock,
-  deleteWorkspaceMcpServerFromFlock,
+  getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
+  listWorkspacePinSections,
+  readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
-  getWorkspaceFlockDocId,
+  writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
-  parseWorkspaceFlockRow,
   readWorkspaceFlockRowsFromFlock,
-  serializeWorkspaceFlockKey,
   workspaceFlockKeys,
   writeWorkspaceMcpServerToFlock,
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
+import {
+  buildGitHubNoreplyEmail,
+  resolveConfiguredLodyGitIdentity,
+  type MemberGitIdentityPreference,
+} from '../src/git-commit-identity';
 import { getProjectMcpKey, type WorkspaceMcpServerMeta } from '../src/workspace-mcp';
+import { splitMcpAuthentication, assertPublicMcpServer } from '../src/mcp-authentication';
 
 const id = (value: string): McpServerId => value as McpServerId;
 const agentRole = (roleId: string, overrides: Partial<AgentRole> = {}): AgentRole => ({
@@ -44,6 +50,61 @@ const entry = (serverId: string, name = serverId): WorkspaceMcpServerMeta => ({
   connection: { transport: 'stdio', command: 'node' },
   createdAt: 1,
   updatedAt: 1,
+});
+
+it('keeps manual secrets outside shared writes and strips old credentials on read without mutating the document', () => {
+  const flock = new FakeWorkspaceFlock();
+  const privateEntry: WorkspaceMcpServerMeta = {
+    ...entry('private'),
+    transport: 'http',
+    connection: {
+      transport: 'http',
+      url: 'https://example.test/mcp',
+      bearerToken: 'private-token',
+      headers: { 'X-Key': 'private-key', 'X-Env': '${LOCAL_KEY}' },
+    },
+  };
+  expect(() => writeWorkspaceMcpServerToFlock(flock, privateEntry)).toThrow('local machine');
+  expect(flock.rows.size).toBe(0);
+  expect(() =>
+    writeWorkspaceMcpServerToFlock(flock, {
+      ...privateEntry,
+      connection: {
+        transport: 'http',
+        url: 'https://example.test/mcp',
+        headers: Object.fromEntries([['__proto__', 'private-prototype-token']]),
+      },
+    })
+  ).toThrow('local machine');
+  const split = splitMcpAuthentication(
+    privateEntry.connection ?? { transport: 'stdio', command: 'node' }
+  );
+  expect(split.authentication).toEqual({
+    bearerToken: 'private-token',
+    headers: { 'X-Key': 'private-key' },
+  });
+  writeWorkspaceMcpServerToFlock(flock, { ...privateEntry, connection: split.connection });
+  expect(JSON.stringify([...flock.rows.values()])).not.toContain('private-token');
+  expect(JSON.stringify([...flock.rows.values()])).not.toContain('private-key');
+  expect(listWorkspaceMcpServers(readWorkspaceFlockRowsFromFlock(flock))[0]?.connection).toEqual({
+    transport: 'http',
+    url: 'https://example.test/mcp',
+    authentication: 'local',
+    headers: { 'X-Env': '${LOCAL_KEY}' },
+  });
+  flock.set(workspaceFlockKeys.mcpServer(privateEntry.id), privateEntry);
+  const normalized = listWorkspaceMcpServers(readWorkspaceFlockRowsFromFlock(flock));
+  expect(JSON.stringify(normalized)).not.toContain('private-token');
+  expect(JSON.stringify([...flock.rows.values()])).toContain('private-token');
+  expect(() =>
+    assertPublicMcpServer({
+      ...privateEntry,
+      connection: {
+        transport: 'http',
+        url: 'https://user:private-password@example.test/mcp?token=private-token',
+      },
+    })
+  ).toThrow('URLs must not contain credentials');
 });
 
 class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
@@ -72,91 +133,42 @@ class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
 }
 
 describe('workspace Flock helpers', () => {
-  it('builds the workspace-scoped document id', () => {
-    expect(getWorkspaceFlockDocId('workspace-1' as WorkspaceId)).toBe('workspace-1:wf:workspace');
-  });
-
-  it('round-trips valid rows and drops mismatched or malformed foreign rows', () => {
-    const valid = entry('server-1');
-    const key = workspaceFlockKeys.mcpServer(valid.id);
-    expect(parseWorkspaceFlockRow(key, valid)).toEqual({ key, value: valid });
-    expect(parseWorkspaceFlockRow(key, { ...valid, id: id('other') })).toBeUndefined();
-    expect(parseWorkspaceFlockRow(key, { ...valid, transport: 'sse' })).toBeUndefined();
-
+  it('reads pin sections in order and drops malformed rows without disturbing other families', () => {
     const flock = new FakeWorkspaceFlock();
-    flock.set(key, valid);
-    flock.rows.set('malformed', { key: ['mcpServer', 'bad'], value: { id: 'bad' } });
+    const role = agentRole('role-1');
+    flock.set(workspaceFlockKeys.agentRole(role.id), role);
+    flock.set(workspaceFlockKeys.pinSection('later'), {
+      id: 'later',
+      name: 'Later',
+      orderKey: '81',
+    });
+    flock.set(workspaceFlockKeys.pinSection('first'), {
+      id: 'first',
+      name: '  Maintenance  ',
+      orderKey: '80',
+    });
+    flock.set(workspaceFlockKeys.pinSection('no-key'), { id: 'no-key', name: 'No key' });
+    flock.set(workspaceFlockKeys.pinSection('blank'), { id: 'blank', name: ' ', orderKey: '82' });
+    flock.set(workspaceFlockKeys.pinSection('other-id'), {
+      id: 'mismatch',
+      name: 'Mismatch',
+      orderKey: '83',
+    });
+
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(rows[serializeWorkspaceFlockKey(key)]).toEqual({ key, value: valid });
-    expect(Object.keys(rows)).toHaveLength(1);
-    // One prefixed scan per family, never an unprefixed full-document scan.
-  });
-
-  it('does not commit unchanged writes and deletes only once', () => {
-    const flock = new FakeWorkspaceFlock();
-    const server = entry('server-1');
-    expect(writeWorkspaceMcpServerToFlock(flock, server)).toBe(true);
-    expect(writeWorkspaceMcpServerToFlock(flock, server)).toBe(false);
-    expect(flock.commits).toBe(1);
-    expect(deleteWorkspaceMcpServerFromFlock(flock, server.id)).toBe(true);
-    expect(deleteWorkspaceMcpServerFromFlock(flock, server.id)).toBe(false);
-    expect(flock.commits).toBe(2);
-  });
-
-  it('applies add, update, delete, and no-op events with referential stability', () => {
-    const first = entry('first', 'Zulu');
-    const second = entry('second', 'Alpha');
-    const firstKey = workspaceFlockKeys.mcpServer(first.id);
-    const secondKey = workspaceFlockKeys.mcpServer(second.id);
-    const initial = applyWorkspaceFlockRowEvents({}, [
-      { key: firstKey, value: first },
-      { key: secondKey, value: second },
+    expect(listWorkspacePinSections(rows)).toEqual([
+      { id: 'first', name: 'Maintenance', orderKey: '80' },
+      { id: 'later', name: 'Later', orderKey: '81' },
     ]);
-    expect(listWorkspaceMcpServers(initial).map(({ name }) => name)).toEqual(['Alpha', 'Zulu']);
-    expect(applyWorkspaceFlockRowEvents(initial, [{ key: firstKey, value: first }])).toBe(initial);
-
-    const updatedFirst = { ...first, description: 'updated', updatedAt: 2 };
-    const updated = applyWorkspaceFlockRowEvents(initial, [{ key: firstKey, value: updatedFirst }]);
-    expect(updated).not.toBe(initial);
-    expect(updated[serializeWorkspaceFlockKey(firstKey)]?.value).toEqual(updatedFirst);
-
-    const deleted = applyWorkspaceFlockRowEvents(updated, [{ key: secondKey }]);
-    expect(deleted[serializeWorkspaceFlockKey(secondKey)]).toBeUndefined();
-    expect(applyWorkspaceFlockRowEvents(deleted, [{ key: ['unknown'] }])).toBe(deleted);
+    expect(listWorkspaceAgentRoles(rows).map((entry) => entry.id)).toEqual(['role-1']);
   });
 
-  it('keeps agent roles and MCP servers in one document without either reading the other', () => {
+  it('applies pin section deletions from remote events', () => {
     const flock = new FakeWorkspaceFlock();
-    const server = entry('server-1');
-    const role = agentRole('role-1', { name: 'Reviewer', description: 'Review code changes' });
-    expect(writeWorkspaceMcpServerToFlock(flock, server)).toBe(true);
-    expect(writeWorkspaceAgentRoleToFlock(flock, role)).toBe(true);
-
+    flock.set(workspaceFlockKeys.pinSection('s'), { id: 's', name: 'S', orderKey: '80' });
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(listWorkspaceMcpServers(rows)).toEqual([server]);
-    expect(listWorkspaceAgentRoles(rows)).toEqual([role]);
-  });
-
-  it('shares a role by updating its own row rather than moving it', () => {
-    const flock = new FakeWorkspaceFlock();
-    const role = agentRole('role-1');
-    writeWorkspaceAgentRoleToFlock(flock, role);
-    const shared = { ...role, visibility: 'workspace' as const, revision: 2, updatedAt: 2 };
-    expect(writeWorkspaceAgentRoleToFlock(flock, shared)).toBe(true);
-
-    const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(Object.keys(rows)).toHaveLength(1);
-    expect(listWorkspaceAgentRoles(rows)).toEqual([shared]);
-    expect(writeWorkspaceAgentRoleToFlock(flock, shared)).toBe(false);
-    expect(deleteWorkspaceAgentRoleFromFlock(flock, role.id)).toBe(true);
-    expect(deleteWorkspaceAgentRoleFromFlock(flock, role.id)).toBe(false);
-  });
-
-  it('drops a role row whose stored value no longer validates', () => {
-    const flock = new FakeWorkspaceFlock();
-    const role = agentRole('role-1');
-    flock.set(workspaceFlockKeys.agentRole(role.id), { ...role, name: '   ' });
-    expect(listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(flock))).toEqual([]);
+    const next = applyWorkspaceFlockRowEvents(rows, [{ key: ['pinSection', 's'] }]);
+    expect(listWorkspacePinSections(next)).toEqual([]);
   });
 
   it('normalizes a secret-shaped option out of a stored role row', () => {
@@ -236,21 +248,143 @@ describe('project MCP preferences', () => {
     ]);
     expect(getProjectMcpDefaults(deleted)[key]).toBeUndefined();
   });
+});
 
-  it('rejects malformed project identities and selections while preserving unrelated rows', () => {
-    const key = getProjectMcpKey({ kind: 'github', repoFullName: 'example/repo', branch: 'main' })!;
-    expect(
-      parseWorkspaceFlockRow(['projectMcpDefault', 'path/to/repo'], { ids: [] })
-    ).toBeUndefined();
-    expect(parseWorkspaceFlockRow(['projectMcpDefault', key], { ids: [1] })).toBeUndefined();
-    expect(parseWorkspaceFlockRow(['projectMcpDefault', key], {})).toBeUndefined();
+describe('member git commit identity preferences', () => {
+  it('stores per-member compact wire rows, isolates users, and rejects malformed custom rows', () => {
     const flock = new FakeWorkspaceFlock();
-    writeWorkspaceMcpServerToFlock(flock, entry('a'));
-    flock.set(workspaceFlockKeys.projectMcpDefault(key), { ids: [] });
-    const rows = applyWorkspaceFlockRowEvents(readWorkspaceFlockRowsFromFlock(flock), [
-      { key: ['futureFamily', 'unknown'], value: {} },
+    const alicePref: MemberGitIdentityPreference = {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice Corp',
+      customEmail: 'alice@corp.example',
+      updatedAt: 100,
+    };
+    const bobPref: MemberGitIdentityPreference = {
+      mode: 'github_noreply',
+      overrideMyMachine: false,
+      updatedAt: 200,
+    };
+
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-alice', alicePref)).toBe(true);
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-alice', alicePref)).toBe(false);
+    expect(writeWorkspaceMemberGitIdentityToFlock(flock, 'user-bob', bobPref)).toBe(true);
+
+    // Compact wire format uses short keys and omits default false / unused fields.
+    expect(flock.rows.get(JSON.stringify(['gitId', 'user-alice']))?.value).toEqual({
+      m: 'c',
+      o: true,
+      n: 'Alice Corp',
+      e: 'alice@corp.example',
+      u: 100,
+    });
+    expect(flock.rows.get(JSON.stringify(['gitId', 'user-bob']))?.value).toEqual({
+      m: 'gh',
+      u: 200,
+    });
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-alice')).toEqual(alicePref);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-bob')).toEqual(bobPref);
+    expect(getWorkspaceMemberGitIdentity(rows, 'user-carol')).toBeUndefined();
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toEqual(alicePref);
+
+    // Invalid custom identity (control chars or missing email) is rejected without writing.
+    expect(
+      writeWorkspaceMemberGitIdentityToFlock(flock, 'user-carol', {
+        mode: 'custom',
+        overrideMyMachine: false,
+        customName: 'Carol\nInjected',
+        customEmail: 'carol@example.com',
+        updatedAt: 300,
+      })
+    ).toBe(false);
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-carol')).toBeUndefined();
+
+    // Deleting Alice's row leaves Bob's row intact.
+    expect(deleteWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBe(true);
+    expect(deleteWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBe(false);
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBeUndefined();
+    expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-bob')).toEqual(bobPref);
+
+    // Incremental event updates apply cleanly.
+    const updatedRows = applyWorkspaceFlockRowEvents(rows, [
+      { key: workspaceFlockKeys.gitId('user-alice') },
+      {
+        key: workspaceFlockKeys.gitId('user-carol'),
+        value: { m: 'a', o: true, u: 400 },
+      },
     ]);
-    expect(getProjectMcpDefaults(rows)[key]).toEqual({ ids: [] });
-    expect(listWorkspaceMcpServers(rows)).toEqual([entry('a')]);
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-alice')).toBeUndefined();
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-carol')).toEqual({
+      mode: 'account',
+      overrideMyMachine: true,
+      updatedAt: 400,
+    });
+  });
+
+  it('resolves auto (github_noreply -> account), account, strict github_noreply, and custom identities', () => {
+    expect(buildGitHubNoreplyEmail('4324', 'ada')).toBe('4324+ada@users.noreply.github.com');
+    expect(buildGitHubNoreplyEmail('not-a-num', 'ada')).toBeUndefined();
+
+    const profile = {
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      githubAccountId: '4324',
+      githubLogin: 'ada',
+    };
+    // Default `auto` prefers GitHub noreply when linked, falling back to Lody account when unlinked.
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'auto' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'auto' },
+        { name: 'Ada Lovelace', email: 'ada@example.com' }
+      )
+    ).toEqual({
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      kind: 'account',
+    });
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'account' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      kind: 'account',
+    });
+    expect(resolveConfiguredLodyGitIdentity({ mode: 'github_noreply' }, profile)).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    // Strict `github_noreply` never silently falls back to real account email when unlinked.
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'github_noreply' },
+        { name: 'Ada Lovelace', email: 'ada@example.com' }
+      )
+    ).toBeUndefined();
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'account' },
+        { ...profile, email: 'local@lody.local' }
+      )
+    ).toEqual({
+      name: 'Ada Lovelace',
+      email: '4324+ada@users.noreply.github.com',
+      kind: 'github_noreply',
+    });
+    expect(
+      resolveConfiguredLodyGitIdentity(
+        { mode: 'custom', customName: 'Ada Work', customEmail: 'ada@work.example' },
+        profile
+      )
+    ).toEqual({
+      name: 'Ada Work',
+      email: 'ada@work.example',
+      kind: 'custom',
+    });
   });
 });

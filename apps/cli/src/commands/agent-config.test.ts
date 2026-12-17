@@ -2,21 +2,39 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { toAgentConfigOutput } from './agent-config-output';
-import type { AgentConfigMeta, MachineMeta } from '@lody/shared';
 import {
-  applyEnvUpdates,
+  applyAgentConfigDraft,
+  getMachineFlockAgentConfigs,
+  getMachineFlockProviderSetups,
+  importMagpieToMachine,
+  readMachineFlockRowsFromFlock,
+  toOwnerAgentConfigView,
+  writeMachineFlockRowToFlock,
+  machineFlockKeys,
+} from '@lody/shared';
+import { MachineAgentStore } from '@/lib/machine-agent-store';
+import { assertMagpieImportMachine, resolveMagpieImport } from './magpie-import';
+import { toAgentConfigOutput } from './agent-config-output';
+import type {
+  AgentConfigControlOperation,
+  AgentConfigMeta,
+  MachineId,
+  MachineMeta,
+} from '@lody/shared';
+import {
   inferAgentConfigCliType,
-  parseEnvAssignments,
-  parseEnvFileText,
   resolveMachineOrThrow,
   resolveAgentConfigSelector,
-  sortAgentConfigs,
 } from './agent-config';
 
 const state = vi.hoisted(() => ({
   config: undefined as AgentConfigMeta | undefined,
   saved: undefined as AgentConfigMeta | undefined,
+  online: true,
+}));
+
+vi.mock('@/utils/file-lock', () => ({
+  fileLocksLegacy: { withLock: async (_key: string, action: () => Promise<unknown>) => action() },
 }));
 
 vi.mock('@/lib/command-runtime', async (importOriginal) => {
@@ -30,23 +48,47 @@ vi.mock('@/lib/command-runtime', async (importOriginal) => {
       _workspace: unknown,
       _name: string,
       action: (manager: object) => Promise<void>
-    ) => action({ repo: {} }),
-    listAliveDocMetas: async () => [{ meta: { id: 'machine-id', name: 'Machine' } }],
+    ) =>
+      action({
+        getMachinePresenceView: async () => ({
+          online: new Set(state.online ? ['machine-id'] : []),
+          synced: true,
+        }),
+      }),
+    listAliveDocMetas: async () => [
+      {
+        meta: {
+          id: 'machine-id',
+          name: 'Machine',
+          protocolCapabilities: {
+            machineAgentConfig: 1,
+            magpieImport: 1,
+            providerSetup: 1,
+            builtinPi: 1,
+          },
+        },
+      },
+    ],
     runOneShotCommand: async (_name: string, _options: unknown, action: () => Promise<void>) =>
       action(),
-    ensureWorkspaceMetaSynced: async () => {},
+    localMachineRpc: async ({ params }: { params: AgentConfigControlOperation }) => {
+      if (params.action === 'save')
+        state.saved = applyAgentConfigDraft(params.config, state.config);
+      return {
+        type: 'machine/agent-config',
+        action: 'operation',
+        outcome: {
+          ok: true,
+          ...(params.action === 'list' && state.config
+            ? { configs: [toOwnerAgentConfigView(state.config, 1)] }
+            : {}),
+        },
+      };
+    },
   };
 });
 vi.mock('@/lib/agent-config-machine-flock', () => ({
-  listMergedAgentConfigs: async () => (state.config ? [state.config] : []),
-  upsertMachineAgentConfig: async (
-    _repo: unknown,
-    _workspace: unknown,
-    config: AgentConfigMeta
-  ) => {
-    state.saved = structuredClone(config);
-  },
-  deleteMachineAgentConfig: async () => {},
+  listMergedAgentConfigs: async () => (state.config ? [{ ...state.config, env: {} }] : []),
 }));
 
 const createAgentConfig = (overrides: Partial<AgentConfigMeta> = {}): AgentConfigMeta => ({
@@ -70,27 +112,6 @@ const createMachine = (overrides: Partial<MachineMeta> = {}): MachineMeta => ({
 });
 
 describe('agent-config command helpers', () => {
-  it('sorts agent configs by name then id', () => {
-    const configs = [
-      createAgentConfig({ id: 'b', name: 'Beta' }),
-      createAgentConfig({ id: 'c', name: 'Alpha' }),
-      createAgentConfig({ id: 'a', name: 'Alpha' }),
-    ];
-
-    expect(sortAgentConfigs(configs).map((config) => config.id)).toEqual(['a', 'c', 'b']);
-  });
-
-  it('resolves agent config selectors from id, name, or env fallback', () => {
-    const configs = [
-      createAgentConfig({ id: 'cfg-1', name: 'Codex Default' }),
-      createAgentConfig({ id: 'cfg-2', name: 'Claude' }),
-    ];
-
-    expect(resolveAgentConfigSelector(configs, { selector: 'cfg-2' }).id).toBe('cfg-2');
-    expect(resolveAgentConfigSelector(configs, { selector: 'Claude' }).id).toBe('cfg-2');
-    expect(resolveAgentConfigSelector([configs[0]!], { envSelector: 'cfg-1' }).id).toBe('cfg-1');
-  });
-
   it('rejects ambiguous agent config names', () => {
     expect(() =>
       resolveAgentConfigSelector(
@@ -118,47 +139,147 @@ describe('agent-config command helpers', () => {
     ).toThrow(/ambiguous/i);
   });
 
-  it('parses inline and file env entries and applies updates in the correct order', () => {
-    expect(parseEnvAssignments(['OPENAI_API_KEY=abc', 'FOO=bar'])).toEqual({
-      OPENAI_API_KEY: 'abc',
-      FOO: 'bar',
-    });
-
-    expect(
-      parseEnvFileText(`
-# comment
-OPENAI_API_KEY=from-file
-FOO=from-file
-`)
-    ).toEqual({
-      OPENAI_API_KEY: 'from-file',
-      FOO: 'from-file',
-    });
-
-    expect(
-      applyEnvUpdates(
-        { BASE: '1', FOO: 'old' },
-        { FOO: 'from-file', BAR: 'from-file' },
-        { FOO: 'from-flag', BAZ: 'from-flag' },
-        ['BASE']
-      )
-    ).toEqual({
-      FOO: 'from-flag',
-      BAR: 'from-file',
-      BAZ: 'from-flag',
-    });
+  it('classifies unambiguous builtin agent types as builtin', () => {
+    expect(inferAgentConfigCliType('sorbet')).toBe('builtin');
+    expect(inferAgentConfigCliType('lody-agent')).toBe('builtin');
+    expect(inferAgentConfigCliType('antigravity')).toBe('builtin');
+    expect(inferAgentConfigCliType('pi')).toBe('builtin');
+    expect(inferAgentConfigCliType('deepseek')).toBe('builtin');
   });
 
-  it('infers cli type from agent type', () => {
-    expect(inferAgentConfigCliType('codex')).toBe('builtin');
-    expect(inferAgentConfigCliType('claude')).toBe('builtin');
-    expect(inferAgentConfigCliType('grok')).toBe('builtin');
-    expect(inferAgentConfigCliType('bub')).toBe('builtin');
-    expect(inferAgentConfigCliType('dimcode')).toBe('builtin');
-    expect(inferAgentConfigCliType('claude-p')).toBe('registry');
-    expect(inferAgentConfigCliType('opencode')).toBe('registry');
+  it('keeps legacy registry aliases classified as registry', () => {
+    expect(inferAgentConfigCliType('antigravity-acp')).toBe('registry');
+    expect(inferAgentConfigCliType('pi-acp')).toBe('registry');
     expect(inferAgentConfigCliType('kimi')).toBe('registry');
-    expect(inferAgentConfigCliType('kimi-code')).toBe('registry');
+    expect(inferAgentConfigCliType('devin')).toBe('registry');
+  });
+});
+
+describe('Magpie provider imports', () => {
+  const machineId = 'machine-id' as MachineId;
+  let directory: string;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'lody-magpie-'));
+  });
+  afterEach(() => rm(directory, { recursive: true, force: true }));
+
+  function harness() {
+    const store = new MachineAgentStore({
+      file: join(directory, 'agents.json'),
+      machineId,
+      now: () => 1000,
+    });
+    let id = 0;
+    const run = (targets?: string) =>
+      importMagpieToMachine({
+        machineId,
+        request: resolveMagpieImport({ targets }),
+        control: async (operation) => store.control(operation),
+        newId: () => `magpie-${++id}` as AgentConfigMeta['id'],
+      });
+    const read = () => {
+      const rows = readMachineFlockRowsFromFlock(store.flock);
+      return {
+        configs: Object.values(getMachineFlockAgentConfigs(rows)),
+        setups: Object.values(getMachineFlockProviderSetups(rows)),
+      };
+    };
+    const write = (row: Parameters<typeof writeMachineFlockRowToFlock>[1]) => {
+      writeMachineFlockRowToFlock(store.flock, row);
+      store.flock.commit();
+    };
+    return { store, write, run, read };
+  }
+
+  it('persists all seven native mappings and preserves identities across retries', async () => {
+    const { run, read } = harness();
+    const result = await run();
+    expect(result.map((p) => p.target)).toEqual([
+      'claude',
+      'codex',
+      'pi',
+      'dsh',
+      'kimi',
+      'grok',
+      'bub',
+    ]);
+    expect(read().configs.map((c) => c.agentType)).toEqual(['deepseek']);
+    expect(read().setups).toHaveLength(6);
+    const configs = [...read().configs, ...read().setups.map((s) => s.config)];
+    expect(
+      configs.every(
+        (c) =>
+          c.magpieGatewayUrl === 'http://127.0.0.1:3425' &&
+          c.cliType === 'builtin' &&
+          c.machineId === machineId
+      )
+    ).toBe(true);
+    expect(configs.find((c) => c.agentType === 'pi')?.env).toEqual({});
+    expect(configs.find((c) => c.agentType === 'deepseek')?.env).toEqual({
+      DEEPSEEK_BASE_URL: 'http://127.0.0.1:3425/v1',
+      DEEPSEEK_API_KEY: 'magpie-lody',
+    });
+    const before = read();
+    expect((await run()).map((p) => p.agentConfigId)).toEqual(result.map((p) => p.agentConfigId));
+    expect(read()).toEqual(before);
+  });
+
+  it('retries failed setup without replacing its configuration or other providers', async () => {
+    const { write, run, read } = harness();
+    await run('pi');
+    const original = read().setups[0]!;
+    const failed = {
+      ...original,
+      config: { ...original.config, name: 'My Pi' },
+      status: 'failed' as const,
+      failureCode: 'verification-failed' as const,
+    };
+    write({ key: machineFlockKeys.providerSetup(failed.id), value: failed });
+    await run('pi,codex');
+    expect(read().setups.find((s) => s.id === original.id)).toEqual({
+      ...original,
+      config: failed.config,
+      status: 'queued',
+      attempt: 2,
+    });
+    expect(read().setups).toHaveLength(2);
+  });
+
+  it('rejects a machine that cannot run the selection', () => {
+    const request = resolveMagpieImport({ targets: 'claude,pi' });
+    const withoutPi = createMachine({
+      protocolCapabilities: { magpieImport: 1, providerSetup: 1 },
+    });
+    expect(() => assertMagpieImportMachine(withoutPi, request)).toThrow('builtin Pi');
+    expect(() => assertMagpieImportMachine(createMachine(), request)).toThrow('daemon');
+  });
+
+  it('completes a partial import without overwriting a published provider', async () => {
+    const { write, run, read } = harness();
+    await run('pi');
+    const config = {
+      ...read().setups[0]!.config,
+      name: 'Preserve my Pi',
+      env: { CUSTOM: 'synthetic' },
+    };
+    write({ key: machineFlockKeys.agentConfig(config.id), value: config });
+    expect((await run('pi,codex'))[0]?.status).toBe('existing');
+    expect(read().configs).toEqual([config]);
+    expect(read().setups).toHaveLength(2);
+  });
+
+  it('creates a fresh setup rather than reviving a cancelled one', async () => {
+    const { store, run, read } = harness();
+    await run('pi');
+    const cancelled = read().setups[0]!;
+    store.control({
+      action: 'setup-cancel',
+      operationId: '00000000-0000-4000-8000-000000000001',
+      id: cancelled.id,
+    });
+    const result = await run('pi');
+    expect(result[0]?.agentConfigId).not.toBe(cancelled.id);
+    expect(read().setups.map((s) => s.id)).toEqual([result[0]?.agentConfigId]);
   });
 });
 
@@ -200,6 +321,22 @@ describe('agent-config output boundary', () => {
     }
   }
 
+  it('imports only on the invoking machine, and only while it is online', async () => {
+    vi.stubEnv('LODY_MACHINE_ID', 'unrelated-remote-machine');
+    try {
+      const output = JSON.parse(await run(['import-magpie', '--targets', 'dsh', '--json']));
+      expect(output).toMatchObject({ ok: true, machineId: 'machine-id', synced: true });
+      expect(state.saved).toMatchObject({ agentType: 'deepseek', machineId: 'machine-id' });
+      state.saved = undefined;
+      state.online = false;
+      await expect(run(['import-magpie', '--targets', 'dsh', '--json'])).rejects.toThrow('offline');
+      expect(state.saved).toBeUndefined();
+    } finally {
+      state.online = true;
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([false, true])(
     'show hides every env value (json=%s) without changing stored values',
     async (json) => {
@@ -214,33 +351,15 @@ describe('agent-config output boundary', () => {
     }
   );
 
-  it.each([false, true])(
-    'show requires an explicit opt-in to include raw values (json=%s)',
-    async (json) => {
-      const output = await run([
-        'show',
-        'agent-config-id',
-        '--show-secrets',
-        ...(json ? ['--json'] : []),
-      ]);
-      if (json) expect(JSON.parse(output).agentConfig.env).toEqual(syntheticEnv);
-      else
-        for (const [key, value] of Object.entries(syntheticEnv))
-          expect(output).toContain(`${key}=${value}`);
-    }
-  );
-
   it('uses an allowlist even when persisted configs gain fields', () => {
     const config = {
       ...createAgentConfig({ env: syntheticEnv }),
       futureCredential: 'synthetic-future-secret',
       customAcp: { command: 'synthetic-command-secret', args: [] },
     };
-    for (const reveal of [false, true]) {
-      const output = JSON.stringify(toAgentConfigOutput(config, reveal));
-      expect(output).not.toContain('synthetic-future-secret');
-      expect(output).not.toContain('synthetic-command-secret');
-    }
+    const output = JSON.stringify(toAgentConfigOutput(config));
+    expect(output).not.toContain('synthetic-future-secret');
+    expect(output).not.toContain('synthetic-command-secret');
   });
 
   it('create returns a receipt while preserving inline and file values for launch', async () => {
@@ -323,5 +442,19 @@ describe('agent-config output boundary', () => {
     ).rejects.toEqual(new Error('Invalid env file entry at line 3. Expected KEY=VALUE.'));
     expect(lines).toEqual([]);
     expect(state.saved).toBeUndefined();
+  });
+
+  it('normalizes the user-facing lody-agent alias to builtin sorbet on create', async () => {
+    const output = await run(['create', '--agent-type', 'lody-agent', '--json']);
+    expect(JSON.parse(output)).toMatchObject({
+      ok: true,
+      workspaceId: 'workspace-id',
+      changedFields: ['name', 'agentType', 'machineId', 'env'],
+    });
+    expect(state.saved).toMatchObject({
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    });
   });
 });

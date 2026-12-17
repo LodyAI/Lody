@@ -1,3 +1,4 @@
+import { SessionFileRootIdSchema } from './project-path';
 import { z } from 'zod';
 
 /**
@@ -25,7 +26,9 @@ import { z } from 'zod';
 export const FILE_PREVIEW_PROTOCOL_VERSION = 3;
 
 /**
- * Byte budgets for one preview response.
+ * Wire ceilings for one preview response. The machine further limits remote
+ * binary reads to 2 MiB without a confirmed paid plan. A capable paid viewer
+ * can request larger originals separately through file/download-chunk.
  *
  * `maxTextBytes` matches the Code Collab raw-text ceiling so a file that opens
  * in the editor also previews. `maxBinaryBytes` is smaller on purpose: binary
@@ -57,6 +60,26 @@ export const FILE_PREVIEW_V3_LIMITS = {
   maxCompressedBytes: 1024 * 1024,
 } as const;
 export type FilePreviewV3Limits = typeof FILE_PREVIEW_V3_LIMITS;
+
+const audioTypes = new Map(
+  Object.entries({
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    flac: 'audio/flac',
+    ogg: 'audio/ogg',
+    oga: 'audio/ogg',
+    opus: 'audio/ogg; codecs=opus',
+    weba: 'audio/webm',
+  })
+);
+
+/** Audio previews are binary even when the sniff window contains valid UTF-8. */
+export function getAudioMimeTypeForPath(path: string): string | undefined {
+  const extension = /\.([^./\\]+)$/u.exec(path)?.[1]?.toLowerCase();
+  return extension ? audioTypes.get(extension) : undefined;
+}
 
 export const FilePreviewV3DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 export type FilePreviewV3Digest = z.infer<typeof FilePreviewV3DigestSchema>;
@@ -101,6 +124,7 @@ export type FilePreviewV3Content = z.infer<typeof FilePreviewV3ContentSchema>;
 
 export const FilePreviewV3RequestSchema = z
   .object({
+    rootId: SessionFileRootIdSchema.optional(),
     v: z.literal(FILE_PREVIEW_PROTOCOL_VERSION),
     sessionId: z.string().trim().min(1),
     /**
@@ -189,6 +213,52 @@ export const FilePreviewV3ErrorSchema = z
   })
   .strict();
 export type FilePreviewV3Error = z.infer<typeof FilePreviewV3ErrorSchema>;
+
+/** `file/list-dir` (capability `sessionDirectoryListing` v1). */
+export const SESSION_DIRECTORY_LIST_MAX_ENTRIES = 10_000;
+
+/**
+ * One folder of a session's own workspace (its worktree when it has one), the
+ * same root `file/preview` reads from. A plain read: it must never activate
+ * Code Collab, and it travels in the same owner-session envelope.
+ */
+export const SessionDirectoryListRequestSchema = z
+  .object({
+    v: z.literal(FILE_PREVIEW_PROTOCOL_VERSION),
+    sessionId: z.string().trim().min(1),
+    /** Workspace-relative folder; the empty string is the workspace root. */
+    path: z.string().max(4096),
+    limit: z.number().int().positive().max(SESSION_DIRECTORY_LIST_MAX_ENTRIES).optional(),
+  })
+  .strict();
+export type SessionDirectoryListRequest = z.infer<typeof SessionDirectoryListRequestSchema>;
+
+export const SessionDirectoryEntrySchema = z
+  .object({
+    name: z.string().min(1),
+    type: z.enum(['file', 'directory']),
+  })
+  .strict();
+export type SessionDirectoryEntry = z.infer<typeof SessionDirectoryEntrySchema>;
+
+export const SessionDirectoryListOkSchema = z
+  .object({
+    status: z.literal('ok'),
+    v: z.literal(FILE_PREVIEW_PROTOCOL_VERSION),
+    /** The listed folder, workspace-relative ('' for the root). */
+    path: z.string(),
+    /** Folders first, then files, each by name. */
+    entries: z.array(SessionDirectoryEntrySchema),
+    truncated: z.boolean(),
+  })
+  .strict();
+export type SessionDirectoryListOk = z.infer<typeof SessionDirectoryListOkSchema>;
+
+export const SessionDirectoryListResponseSchema = z.union([
+  SessionDirectoryListOkSchema,
+  FilePreviewV3ErrorSchema,
+]);
+export type SessionDirectoryListResponse = z.infer<typeof SessionDirectoryListResponseSchema>;
 
 export const FileLinkCandidateSchema = z
   .object({

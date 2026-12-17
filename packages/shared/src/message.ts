@@ -1,3 +1,5 @@
+import type { ManagedDaemonUpdateStatus, ManagedDaemonUpgradeOptions } from './daemon-update';
+import type { ProjectLocalMemberProbe, SessionProjectRun } from './workspace-project';
 import type {
   MachineId,
   ACPSessionConfig,
@@ -5,6 +7,7 @@ import type {
   WorkspaceId,
   ProjectRef,
   LocalProjectId,
+  LocalProjectBranchListResult,
   LocalProjectGitState,
   LocalProjectHistoryCatalogItem,
   LocalProjectHistoryProvider,
@@ -19,6 +22,7 @@ import type {
   SessionHistoryChange,
   SessionTurnInputConfig,
   AcpCapabilityCacheEntry,
+  AcpAuthMethodSummary,
   SessionGoalAction,
 } from '.';
 import type {
@@ -32,7 +36,7 @@ import type {
   SessionPreviewStatusResponse,
 } from './preview';
 import type { ProjectSkillsResult } from './acp/skills';
-import type { RpcSecretPublicKey } from './rpc-secret';
+import type { RpcSecretPublicKeyV2 } from './rpc-secret';
 import type { SessionHistoryContentPatch } from './session-data/history-patches';
 import type { BugReportClientLog } from './bug-report';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
@@ -54,21 +58,17 @@ export type {
   SessionPreviewStatusResponse,
 } from './preview';
 
-// ============================================
-// CONTROL PROTOCOL MESSAGES
-// ============================================
-
 export type SessionStartMeta = {
   fromFeedbackPostId?: string;
 };
 
-// Session Create Messages
 export interface SessionCreateRequest {
   type: 'session/create';
   sessionId: SessionId;
   machineId: MachineId;
   workspaceId: WorkspaceId;
   project?: ProjectRef;
+  projectRun?: SessionProjectRun;
   meta?: SessionStartMeta;
   acpSessionConfig: ACPSessionConfig;
   worktreeSetup?: WorktreeSetupScriptConfig;
@@ -90,7 +90,6 @@ export type SessionCreateResponse = {
   error?: string;
 };
 
-// Session Create Ack - sent immediately when local control accepts the request
 export type SessionCreateAck = {
   type: 'session/create_ack';
   sessionId: SessionId;
@@ -126,7 +125,6 @@ export interface SessionChatResponse {
   error?: string;
 }
 
-// Session Chat Ack - sent immediately when local control accepts the request
 export type SessionChatAck = {
   type: 'session/chat_ack';
   sessionId: SessionId;
@@ -207,7 +205,6 @@ export interface SessionGoalResponse {
   error?: string;
 }
 
-// Permission Messages
 export interface PermissionRequestMessage {
   type: 'session/permission_request';
   sessionId: SessionId;
@@ -222,11 +219,6 @@ export interface PermissionResponseMessage {
   outcome: PermissionOutcome;
 }
 
-// ============================================
-// MACHINE STATUS AND CONTROL MESSAGES
-// ============================================
-
-// Machine resource information
 export interface MachineResourceInfo {
   totalMemoryGB: number;
   usedMemoryGB: number;
@@ -235,11 +227,13 @@ export interface MachineResourceInfo {
   cpuUsagePercent: number;
 }
 
-// Machine Status Request (Client -> Server -> Machine)
 export interface MachineStatusRequest {
   type: 'machine/status';
   machineId: MachineId;
   workspaceId: WorkspaceId;
+  /** Only for daemons advertising `machineDiskStatus`. */
+  includeDisk?: true;
+  includeDaemonUpdate?: true;
 }
 
 export type MachineLifecycleLaunchMode = 'daemon' | 'foreground' | 'electron' | 'unknown';
@@ -253,13 +247,15 @@ export interface MachineLifecycleCapability {
   reason?: MachineLifecycleUnsupportedReason;
 }
 
-// Machine Status Response (Machine -> Server -> Client)
 export interface MachineStatusResponse {
   type: 'machine/status_response';
   machineId: MachineId;
   success: boolean;
   resources?: MachineResourceInfo;
+  /** Sent only when the request asked with `includeDisk`. */
+  disk?: { totalGB: number; freeGB: number; usedPercent: number };
   lifecycle?: MachineLifecycleCapability;
+  daemonUpdate?: ManagedDaemonUpdateStatus | null;
   error?: string;
 }
 
@@ -298,6 +294,8 @@ export type MachineLifecycleDisposition =
 
 export interface MachineRestartRequest {
   type: 'machine/restart';
+  /** Restore an owned, retired installation identity before the next worker starts. */
+  restoreMachineId?: MachineId;
   machineId: MachineId;
   workspaceId: WorkspaceId;
   requesterUserId: string;
@@ -328,6 +326,7 @@ export interface MachineUpgradeRequest {
   requestId: string;
   /** Defaults to `latest`; exact semver-like versions are also accepted. */
   targetVersion?: string;
+  upgrade?: ManagedDaemonUpgradeOptions;
 }
 
 export interface MachineUpgradeResponse {
@@ -368,6 +367,13 @@ export interface MachineAcpCapabilitiesRefreshRequest {
    * default path answers from the cache when it can.
    */
   force?: boolean;
+  /**
+   * Switch the probe session to every advertised model and record each model's
+   * own option list, reporting `reading-model-options` progress. Sent only to
+   * daemons that advertise `acpModelOptionsRead`; the strict schema of older
+   * daemons rejects the key.
+   */
+  readModelOptions?: true;
 }
 
 export interface MachineAcpCapabilitiesRefreshResponse {
@@ -396,10 +402,12 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   }>;
   /** Complete persisted entry for immediate renderer convergence after the refresh RPC. */
   capability?: AcpCapabilityCacheEntry;
-  /** Available slash commands advertised by the agent. */
+  /** Available slash commands and agent skills advertised by the agent. */
   availableCommands?: Array<{
     name: string;
     description?: string;
+    kind?: 'command' | 'skill';
+    inputHint?: string;
   }>;
   /** True when initialize succeeded but session creation requires login. */
   authRequired?: boolean;
@@ -407,14 +415,7 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   error?: string;
 }
 
-export interface MachineAcpAuthMethodSummary {
-  type: 'agent' | 'env_var' | 'terminal';
-  id?: string;
-  name?: string;
-  description?: string;
-  /** Display-only. The machine resolves the trusted executable and arguments. */
-  args?: string[];
-}
+export interface MachineAcpAuthMethodSummary extends AcpAuthMethodSummary {}
 
 export type MachineAcpAuthenticationFormField =
   | {
@@ -461,6 +462,12 @@ export type MachineAcpAuthenticateRequest = MachineAcpAuthenticateRequestBase &
         action: 'start';
         /** Daemon-authoritative persisted Provider config. No launch fields cross RPC. */
         configId: AgentConfigId;
+        /**
+         * Sign-in method the reader picked from the agent's advertised list.
+         * The daemon still validates it against what the agent advertises now,
+         * and falls back to its own picker when the cached list is stale.
+         */
+        methodId?: string;
       }
     | {
         action: 'cancel';
@@ -536,9 +543,9 @@ export interface MachineAcpAuthenticationProgressMessage {
   /** The provider may return a code that must be submitted back to the CLI. */
   acceptsAuthorizationCode?: boolean;
   /** Ephemeral target-machine key used only to encrypt the one-time browser code. */
-  authorizationCodePublicKey?: RpcSecretPublicKey;
+  authorizationCodePublicKey?: RpcSecretPublicKeyV2;
   /** Ephemeral target-machine key for generic authentication interaction input. */
-  authenticationInputPublicKey?: RpcSecretPublicKey;
+  authenticationInputPublicKey?: RpcSecretPublicKeyV2;
   /** URL-mode ACP elicitation requires an explicit user action before navigation. */
   requiresAuthorizationConsent?: boolean;
   expiresInSeconds?: number;
@@ -560,6 +567,8 @@ export interface MachineAcpBinaryStatusRequest {
   machineId: MachineId;
   workspaceId: WorkspaceId;
   agentType: string;
+  /** Opt in only on machines advertising managedRuntimeUpdates. */
+  includeRuntimeUpdate?: true;
 }
 
 export interface MachineAcpBinaryStatusResponse {
@@ -577,7 +586,14 @@ export interface MachineAcpBinaryStatusResponse {
   command?: string;
   platformArch?: string;
   installPath?: string;
+  /** Launchable version when installed, otherwise the pin for a missing runtime. */
   version?: string;
+  /** Only present when this host can install a missing or replacement runtime. */
+  runtimeUpdate?: {
+    targetVersion: string;
+    phase: 'available' | 'downloading' | 'verifying' | 'extracting' | 'publishing' | 'failed';
+    percent?: number;
+  };
   current?: string;
   required?: string;
   error?: string;
@@ -615,7 +631,9 @@ export type MachineAcpBinaryProgressStatus =
   | 'installed'
   | 'unsupported-platform'
   | 'incompatible-host'
-  | 'error';
+  | 'error'
+  /** Not a binary phase: a forced refresh is reading one model's options. */
+  | 'reading-model-options';
 
 export interface MachineAcpBinaryProgressMessage {
   type: 'machine/acp-binary-progress';
@@ -631,6 +649,15 @@ export interface MachineAcpBinaryProgressMessage {
   required?: string;
   command?: string;
   error?: string;
+  /**
+   * `reading-model-options` only: the config being refreshed and the model
+   * whose options are being read, `modelIndex` of `modelCount` (1-based).
+   */
+  configId?: string;
+  modelId?: string;
+  modelName?: string;
+  modelIndex?: number;
+  modelCount?: number;
 }
 
 /**
@@ -664,39 +691,6 @@ export interface MachineBugReportResponse {
   success: boolean;
   bugReportId?: string;
   error?: string;
-}
-
-/**
- * @deprecated Legacy compatibility only. Code Collab v1's session-scoped host
- * runtime has been removed; v2 file operations use machine RPC methods under
- * `code-collab/*`.
- */
-export interface SessionCodeCollabHostStartRequest {
-  type: 'session/code-collab-host-start';
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  sessionId: SessionId;
-  requestedByUserId: string;
-}
-
-export type SessionCodeCollabHostStartStatus =
-  | 'started'
-  | 'already-running'
-  | 'disabled'
-  | 'failed'
-  | 'stopped';
-
-/**
- * @deprecated Legacy compatibility response for `session/code-collab-host-start`.
- * Current CLIs return `success: false` / `status: 'disabled'`.
- */
-export interface SessionCodeCollabHostStartResponse {
-  type: 'session/code-collab-host-start_response';
-  sessionId: SessionId;
-  success: boolean;
-  status?: SessionCodeCollabHostStartStatus;
-  error?: string;
-  message?: string;
 }
 
 export interface SessionImageUploadRequest {
@@ -762,6 +756,37 @@ export interface SessionFileUploadResponse {
  *
  * Mirrors `SessionFileUploadRequest`; the only difference is the message type.
  */
+export type SessionImagePrepareLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').SessionImagePrepareLocalRequestSchema
+>;
+export type SessionImagePrepareLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').SessionImagePrepareLocalResponseSchema
+>;
+export type SessionImageResolveLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').SessionImageResolveLocalRequestSchema
+>;
+export type SessionImageResolveLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').SessionImageResolveLocalResponseSchema
+>;
+
+export type SessionAttachmentPrepareRequest = {
+  type: 'session/attachment-prepare';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  path: string;
+  kind: 'file' | 'image';
+  fileName: string;
+  mimeType: string;
+};
+export type SessionAttachmentPrepareResponse = {
+  type: 'session/attachment-prepare_response';
+  sessionId: SessionId;
+  success: boolean;
+  error?: string;
+  attachment?: import('./ai').SessionLocalAttachment;
+};
+
 export interface SessionFileSendLocalRequest {
   type: 'session/file-send-local';
   machineId: MachineId;
@@ -800,27 +825,51 @@ export interface SessionHistoryReadRequest {
 
 /** Bounded logical reads over the owner session's active history branch. */
 export type SessionHistoryReadQuery =
-  | {
-      readonly kind: 'watchChanges';
-      readonly checkpoint: string;
-      readonly includeBodiesFrom?: number;
-      readonly withPatches?: true;
-      readonly waitMs: number;
-    }
+  | SessionHistoryInspectionQuery
   | { readonly kind: 'inputAcceptance'; readonly entry: unknown }
-  | { readonly kind: 'count' }
+  | { readonly kind: 'count'; readonly withCheckpoint?: true }
   | { readonly kind: 'readAt'; readonly position: number }
   | { readonly kind: 'readTurn'; readonly turnId: string; readonly atCheckpoint?: string }
+  | {
+      readonly kind: 'readTurns';
+      readonly turnIds: readonly string[];
+      readonly atCheckpoint?: string;
+    }
   | {
       readonly kind: 'readRange';
       readonly from: number;
       readonly to: number;
       readonly atCheckpoint?: string;
     }
-  | { readonly kind: 'readDirectory'; readonly from: number; readonly to: number }
-  | { readonly kind: 'readLatestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readDirectory';
+      readonly from: number;
+      readonly to: number;
+      readonly atCheckpoint?: string;
+    }
+  | {
+      readonly kind: 'readQuery';
+      readonly from: number;
+      readonly to: number;
+      readonly transcriptVisibility?: boolean;
+      readonly atCheckpoint?: string;
+    }
+  | {
+      readonly kind: 'readLatestPage';
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
   | {
       readonly kind: 'readOlderPage';
+      readonly cursor: string;
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
+  | { readonly kind: 'readOldestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readNewerPage';
       readonly cursor: string;
       readonly limit: number;
       readonly withCheckpoint?: boolean;
@@ -829,10 +878,31 @@ export type SessionHistoryReadQuery =
       readonly kind: 'readChanges';
       readonly checkpoint: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly kind: 'readAll' }
   | { readonly kind: 'readTurnOutput'; readonly userTurnId: string };
+
+/** Coherent owner queries negotiated by sessionHistoryInspection v2. */
+export type SessionHistoryInspectionQuery =
+  | { readonly kind: 'readMetadata' }
+  | { readonly kind: 'readLatestGoal' }
+  | { readonly kind: 'readTranscript'; readonly limit?: number; readonly reverse?: boolean }
+  | {
+      readonly kind: 'readQuerySnapshot';
+      readonly from?: number;
+      readonly to?: number;
+      readonly transcriptVisibility?: boolean;
+    }
+  | {
+      readonly kind: 'readSelection';
+      readonly positions: readonly number[];
+      readonly token: string;
+      readonly transcriptVisibility?: boolean;
+    }
+  | { readonly kind: 'readReplayPrompt'; readonly excludeTurnId?: string };
 
 /** Complete logical changes since one owner-issued durable observation. */
 export type SessionHistoryChanges =
@@ -840,7 +910,9 @@ export type SessionHistoryChanges =
       readonly state: 'ready';
       readonly checkpoint: string;
       readonly from?: number;
+      readonly structure?: true;
       readonly ids: readonly string[];
+      readonly removedIds?: readonly string[];
       readonly patches?: {
         readonly baseCheckpoint: string;
         readonly turns: readonly {
@@ -851,7 +923,9 @@ export type SessionHistoryChanges =
       readonly bodies?: {
         readonly changed: readonly SessionHistoryInput[];
         readonly from?: number;
-        readonly suffix: readonly SessionHistoryInput[];
+        readonly suffix?: readonly SessionHistoryInput[];
+        readonly latestPage?: import('./session-data/types').SessionHistoryDirectoryPage;
+        readonly latestTurns?: readonly SessionHistoryInput[];
       };
     }
   | { readonly state: 'reset'; readonly checkpoint: string };
@@ -869,6 +943,50 @@ export interface SessionHistoryReadResponse {
   pageTurns?: readonly SessionHistoryInput[];
   error?: string;
 }
+
+export type SessionHistorySubscription = {
+  readonly id: string;
+} & (
+  | {
+      readonly action: 'open';
+      readonly checkpoint?: string;
+      readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
+      readonly withPatches?: true;
+    }
+  | { readonly action: 'close' }
+);
+
+export interface SessionHistoryPublication {
+  readonly checkpoint: string;
+  readonly revision: number;
+  readonly delta?: {
+    readonly baseCheckpoint: string;
+    readonly includeBodiesFrom?: number;
+    readonly includeBodies?: boolean;
+    readonly latestLimit?: number;
+    readonly withPatches?: true;
+    readonly response: SessionHistoryReadResponse;
+  };
+}
+
+export interface SessionHistorySubscriptionRequest {
+  readonly type: 'session/history-subscription';
+  readonly workspaceId: WorkspaceId;
+  readonly machineId: MachineId;
+  readonly sessionId: SessionId;
+  readonly subscription: SessionHistorySubscription;
+}
+
+export type SessionHistorySubscriptionResponse = {
+  readonly type: 'session/history-subscription_response';
+  readonly sessionId: SessionId;
+  readonly subscriptionId: string;
+} & (
+  | { readonly event: 'publication'; readonly publication: SessionHistoryPublication }
+  | { readonly event: 'closed'; readonly error?: string }
+);
 
 export type SessionHistoryWriteOperation =
   | 'accept_input'
@@ -902,8 +1020,14 @@ export interface SessionHistoryWriteResponse {
   error?: string;
 }
 
-// Local CLI control (Electron -> local CLI) message subsets
+export type DshProvidersRequest = { type: 'machine/dsh-providers'; machineId: MachineId };
+export type DshProvidersResponse = {
+  type: 'machine/dsh-providers_response';
+  providers: Array<{ id: string; name: string }>;
+};
+
 export type LocalSessionControlRequest =
+  | DshProvidersRequest
   | SessionCreateRequest
   | SessionChatRequest
   | SessionCancelRequest
@@ -917,11 +1041,14 @@ export type LocalSessionControlRequest =
   | MachineAcpAuthenticateRequest
   | MachineAcpBinaryStatusRequest
   | MachineAcpBinaryInstallRequest
-  | SessionCodeCollabHostStartRequest
   | SessionImageUploadRequest
   | SessionFileUploadRequest
   | SessionFileSendLocalRequest
+  | SessionImagePrepareLocalRequest
+  | SessionImageResolveLocalRequest
+  | SessionAttachmentPrepareRequest
   | SessionHistoryReadRequest
+  | SessionHistorySubscriptionRequest
   | SessionHistoryWriteRequest
   | PreviewCandidateReportRequest
   | SessionPreviewCreateRequest
@@ -929,6 +1056,7 @@ export type LocalSessionControlRequest =
   | SessionPreviewStatusRequest;
 
 export type LocalSessionControlResponse =
+  | DshProvidersResponse
   | SessionCreateAck
   | SessionCreateResponse
   | SessionChatAck
@@ -947,11 +1075,14 @@ export type LocalSessionControlResponse =
   | MachineAcpBinaryStatusResponse
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage
-  | SessionCodeCollabHostStartResponse
   | SessionImageUploadResponse
   | SessionFileUploadResponse
   | SessionFileSendLocalResponse
+  | SessionImagePrepareLocalResponse
+  | SessionImageResolveLocalResponse
+  | SessionAttachmentPrepareResponse
   | SessionHistoryReadResponse
+  | SessionHistorySubscriptionResponse
   | SessionHistoryWriteResponse
   | PreviewCandidateReportResponse
   | SessionPreviewCreateResponse
@@ -960,6 +1091,13 @@ export type LocalSessionControlResponse =
 
 export type LocalProjectFileListResult = {
   paths: string[];
+  truncated: boolean;
+};
+
+export type LocalProjectFileSearchResult = {
+  /** Best matches first, at most the requested limit. */
+  paths: string[];
+  /** The host's file index hit its size cap, so a match may be missing. */
   truncated: boolean;
 };
 
@@ -1101,6 +1239,7 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       rootPath: string;
+      inspect?: boolean;
     }
   | {
       type: 'local-project/list-roots';
@@ -1146,11 +1285,36 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
     }
   | {
+      type: 'local-project/list-branches';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      query?: string;
+      limit?: number;
+      cursor?: string;
+      requestedByUserId?: string;
+    }
+  | {
       type: 'local-project/list-files';
       machineId: MachineId;
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
       maxFiles?: number;
+      requestedByUserId?: string;
+    }
+  | {
+      /**
+       * Host-side path search: the machine matches `query` against its own
+       * file list and returns only the best `limit` paths, so a client never
+       * pulls the full list to filter it. Older daemons reject this type; the
+       * client then falls back to `local-project/list-files`.
+       */
+      type: 'local-project/search-files';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      query: string;
+      limit?: number;
       requestedByUserId?: string;
     }
   | {
@@ -1168,12 +1332,17 @@ export type LocalProjectControlRequest =
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
       skillDirs: string[];
+      knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
       type: 'local-project/list-global-skills';
+      magpieGatewayUrl?: string;
       machineId: MachineId;
       workspaceId: WorkspaceId;
+      knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1271,6 +1440,8 @@ export type LocalProjectControlErrorCode =
   | 'workspace_required'
   | 'workspace_not_found'
   | 'daemon_unavailable'
+  /** Desktop only: **Run local agent** is off, so there is no local machine to address. */
+  | 'local_agent_disabled'
   | 'access_denied'
   | 'local_project_not_found'
   | 'path_invalid'
@@ -1309,6 +1480,7 @@ export type LocalProjectControlResponse =
         name: string;
         rootPath: string;
         alreadyRegistered: boolean;
+        inspection?: ProjectLocalMemberProbe;
       }
     >
   | LocalProjectControlOkResponse<'local-project/list-roots', LocalProjectBrowseRootsResult>
@@ -1332,7 +1504,9 @@ export type LocalProjectControlResponse =
       { workspaces: LocalProjectWorkspaceSummary[] }
     >
   | LocalProjectControlOkResponse<'local-project/git-state', LocalProjectGitState>
+  | LocalProjectControlOkResponse<'local-project/list-branches', LocalProjectBranchListResult>
   | LocalProjectControlOkResponse<'local-project/list-files', LocalProjectFileListResult>
+  | LocalProjectControlOkResponse<'local-project/search-files', LocalProjectFileSearchResult>
   | LocalProjectControlOkResponse<'local-project/list-dir', LocalProjectDirectoryListResult>
   | LocalProjectControlOkResponse<'local-project/list-skills', ProjectSkillsResult>
   | LocalProjectControlOkResponse<'local-project/list-global-skills', ProjectSkillsResult>
@@ -1358,11 +1532,6 @@ export type LocalProjectControlResponse =
   | LocalProjectControlOkResponse<'worktree/read-file', LocalProjectFileReadResult | null>
   | LocalProjectControlErrorResponse;
 
-// ============================================
-// MESSAGE TYPE UNIONS
-// ============================================
-
-// Client to Server Messages
 export type ClientToServer =
   | SessionCreateRequest
   | SessionChatRequest
@@ -1378,7 +1547,6 @@ export type ClientToServer =
   | MachineAcpBinaryStatusRequest
   | MachineAcpBinaryInstallRequest;
 
-// Server to Client Messages
 export type ServerToClient =
   | SessionCreateResponse
   | SessionCreateAck
@@ -1398,7 +1566,6 @@ export type ServerToClient =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage;
 
-// Machine to Server Messages
 export type MachineToServer =
   | PermissionRequestMessage
   | SessionCreateResponse
@@ -1416,7 +1583,6 @@ export type MachineToServer =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage;
 
-// Server to Machine Messages
 export type ServerToMachine =
   | SessionCreateRequest
   | SessionChatRequest
@@ -1432,9 +1598,7 @@ export type ServerToMachine =
   | MachineAcpBinaryStatusRequest
   | MachineAcpBinaryInstallRequest;
 
-// Combined message types
 export type ServerReceiveMessage = ClientToServer | MachineToServer;
 export type ServerSendMessage = ServerToClient | ServerToMachine;
 
-// WebSocket message type for general use
 export type WebSocketMessage = ServerReceiveMessage | ServerSendMessage;

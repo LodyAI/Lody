@@ -12,7 +12,7 @@ import {
 import {
   getDocument,
   GlobalWorkerOptions,
-  type PDFDataRangeTransport,
+  type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from './session-file-pdf.worker.js?worker&url';
@@ -178,17 +178,17 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   const [searchOpen, setSearchOpen] = useState(false);
   const [matchesCount, setMatchesCount] = useState({ current: 0, total: 0 });
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
-  const hasSource = url !== undefined || bytes !== undefined;
+  const source = bytes ?? url;
+  const [failedSource, setFailedSource] = useState<Uint8Array | string>();
+  const loadError = source !== undefined && failedSource === source;
 
   useEffect(() => {
     const container = containerRef.current;
     const viewerElement = viewerElementRef.current;
-    if (!container || !viewerElement || !hasSource) return undefined;
+    if (!container || !viewerElement || source === undefined || loadError) return undefined;
 
     let disposed = false;
-    let rangeTransport: PDFDataRangeTransport | undefined;
-    let loadingTask: ReturnType<typeof getDocument> | undefined;
+    let loadingTask: Pick<PDFDocumentLoadingTask, 'promise' | 'destroy'> | undefined;
     const abortController = new AbortController();
     const eventBus = new EventBus();
     const linkService = new PDFLinkService({
@@ -229,9 +229,27 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     };
     const handleRotationChanging = (event: RotationChangingEvent) =>
       setRotation(event.pagesRotation);
+    // PDF.js does not re-fit preset scales when the panel opens or resizes.
+    // Wait for a usable scrollport, then keep the selected fit mode in sync.
+    const fitToContainer = () => {
+      if (!pdfViewer.pdfDocument || container.clientWidth === 0 || container.clientHeight === 0) {
+        return;
+      }
+      const scaleValue = pdfViewer.currentScaleValue;
+      if (scaleValue === null) {
+        pdfViewer.currentScaleValue = 'page-width';
+      } else if (isFitMode(scaleValue)) {
+        pdfViewer.currentScaleValue = scaleValue;
+      } else {
+        pdfViewer.update();
+      }
+    };
+    const resizeObserver = new ResizeObserver(fitToContainer);
+    resizeObserver.observe(container);
+
     const handlePagesInit = () => {
-      pdfViewer.currentScaleValue = 'page-width';
       setPageCount(pdfViewer.pagesCount);
+      fitToContainer();
     };
     const handleFindMatchesCount = (event: FindMatchesCountEvent) =>
       setMatchesCount(event.matchesCount);
@@ -243,8 +261,8 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     eventBus.on('updatefindmatchescount', handleFindMatchesCount);
     eventBus.on('updatefindcontrolstate', handleFindMatchesCount);
 
+    setFailedSource(undefined);
     setLoading(true);
-    setLoadError(false);
     setPageNumber(1);
     setPageInput('1');
     setPageCount(0);
@@ -256,31 +274,27 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
 
     void (async () => {
       try {
-        let source: { data: Uint8Array } | { range: PDFDataRangeTransport } | { url: string };
-        if (bytes !== undefined) {
-          source = { data: bytes.slice() };
-        } else if (url !== undefined && url.startsWith('lody-resource://')) {
-          rangeTransport = await createLocalPdfRangeTransport({
-            url,
+        if (typeof source === 'string' && source.startsWith('lody-resource://')) {
+          const rangeTransport = await createLocalPdfRangeTransport({
+            url: source,
             signal: abortController.signal,
+            onError: () => {
+              if (!disposed) setFailedSource(source);
+            },
           });
-          source = { range: rangeTransport };
-        } else if (url !== undefined) {
-          source = { url };
+          if (disposed) {
+            rangeTransport.abort();
+            return;
+          }
+          loadingTask = rangeTransport.open(PDF_RANGE_CHUNK_BYTES);
         } else {
-          throw new Error('PDF source is missing.');
+          loadingTask = getDocument({
+            ...(typeof source === 'string' ? { url: source } : { data: source.slice() }),
+            disableStream: true,
+            disableAutoFetch: true,
+            rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
+          });
         }
-        if (disposed) {
-          rangeTransport?.abort();
-          return;
-        }
-
-        loadingTask = getDocument({
-          ...source,
-          disableStream: true,
-          disableAutoFetch: true,
-          rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
-        });
         const loadedDocument = await loadingTask.promise;
         if (disposed) {
           return;
@@ -292,14 +306,14 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       } catch {
         if (!disposed) {
           setLoading(false);
-          setLoadError(true);
+          setFailedSource(source);
         }
       }
     })();
 
     return () => {
       disposed = true;
-      rangeTransport?.abort();
+      resizeObserver.disconnect();
       eventBus.off('pagechanging', handlePageChanging);
       eventBus.off('scalechanging', handleScaleChanging);
       eventBus.off('rotationchanging', handleRotationChanging);
@@ -319,7 +333,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       eventBusRef.current = null;
       if (loadingTask) void loadingTask.destroy().catch(() => {});
     };
-  }, [bytes, hasSource, url]);
+  }, [source, loadError]);
 
   useLayoutEffect(() => {
     const viewer = viewerRef.current;
@@ -386,7 +400,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     setSearchOpen(false);
   };
 
-  if (!hasSource || loadError) {
+  if (source === undefined || loadError) {
     return (
       <SessionFileNoticeCard
         presentation={{
@@ -673,6 +687,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
             <div
               ref={viewerElementRef}
               {...withClassName(stylex.props(styles.viewer), 'pdfViewer')}
+              data-text-selectable
             />
           </div>
           {loading ? (

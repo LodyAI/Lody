@@ -1,8 +1,13 @@
+import {
+  uploadEncryptedAttachment,
+  attachmentSha256,
+  encryptedAttachmentPath,
+  type EncryptedAttachment,
+} from '@lody/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { resolveContainedUploadPath } from './session-file-attachments';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   SessionInputBlockSchema,
@@ -115,8 +120,13 @@ const SESSION_IMAGE_MIME_TYPE_BY_EXTENSION: Record<
 export class SessionAttachmentTransfer {
   constructor(
     private readonly token: string,
-    private readonly serverBaseUrl?: string
+    private readonly serverBaseUrl?: string,
+    private readonly encrypted?: { token(): Promise<string> }
   ) {}
+  get contentMode(): 'plaintext' | 'protected' {
+    return this.encrypted ? 'protected' : 'plaintext';
+  }
+
   private resolveServerBaseUrl(): string {
     const url = this.serverBaseUrl?.trim();
     if (!url) throw new Error('cloud_attachment_upload_unavailable');
@@ -136,7 +146,7 @@ export class SessionAttachmentTransfer {
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -188,7 +198,24 @@ export class SessionAttachmentTransfer {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
     file: UploadableImageFile;
+    signal?: AbortSignal;
   }): Promise<UploadedSessionImage> {
+    if (this.encrypted) {
+      const result = await this.uploadProtected({
+        ...args,
+        kind: 'image',
+        read: async (offset, length) =>
+          new Uint8Array(args.file.bytes.subarray(offset, offset + length)),
+      });
+      return {
+        imageId: result.encryption.parts[0] ?? '',
+        fileName: args.file.fileName,
+        mimeType: args.file.mimeType,
+        sizeBytes: args.file.sizeBytes,
+        encryption: result.encryption,
+        downloadUrl: result.downloadUrl,
+      };
+    }
     const serverBaseUrl = this.resolveServerBaseUrl();
     const uploadUrl = buildSessionImageApiUrl(
       serverBaseUrl,
@@ -207,6 +234,7 @@ export class SessionAttachmentTransfer {
         Authorization: `Bearer ${this.token}`,
       },
       body: formData,
+      signal: args.signal,
     });
 
     if (!response.ok) {
@@ -244,29 +272,24 @@ export class SessionAttachmentTransfer {
   async validateSessionFileUploadPath(
     filePath: string,
     options?: {
-      /**
-       * Reject paths outside this root (realpath-canonicalized, parent-symlink
-       * safe). REQUIRED for the agent-facing MCP channel so the upload tool
-       * cannot bypass the agent's own out-of-workspace read approval gate.
-       * Omitted for the desktop local handoff, whose user-picked files are
-       * staged in tmpdir by the user's own Electron process.
-       */
-      containWithin?: string;
+      /** Base directory used when resolving relative paths. */
+      baseDir?: string;
     }
   ): Promise<ValidatedUploadFile> {
     const trimmed = filePath.trim();
     if (!trimmed) {
       throw new Error('File path is empty');
     }
-    const absolutePath = options?.containWithin
-      ? await resolveContainedUploadPath(trimmed, options.containWithin)
-      : path.resolve(trimmed);
+    const absolutePath =
+      !path.isAbsolute(trimmed) && options?.baseDir
+        ? path.resolve(options.baseDir, trimmed)
+        : path.resolve(trimmed);
 
     let handle: fs.promises.FileHandle;
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -542,6 +565,69 @@ export class SessionAttachmentTransfer {
     );
   }
 
+  private async uploadProtected(args: {
+    workspaceId: WorkspaceId;
+    sessionId: SessionId;
+    file: { fileName: string; mimeType: string; sizeBytes: number };
+    kind: 'image' | 'file';
+    signal?: AbortSignal;
+    read(offset: number, length: number): Promise<Uint8Array>;
+  }): Promise<{ encryption: EncryptedAttachment; sha256: string; downloadUrl: string }> {
+    if (!this.encrypted) throw new Error('e2ee_attachment_unavailable');
+    const token = await this.encrypted.token();
+    const base = this.resolveServerBaseUrl();
+    const result = await uploadEncryptedAttachment({
+      ...args,
+      ...args.file,
+      upload: async (bytes) => {
+        const response = await fetch(
+          buildSessionFileApiUrl(
+            base,
+            encryptedAttachmentPath(getSessionFileUploadApiPath(args.workspaceId), args.kind)
+          ),
+          {
+            method: 'POST',
+            signal: args.signal,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              ...buildSessionFileUploadMetadataHeaders({
+                sessionId: args.sessionId,
+                fileName: 'attachment.bin',
+                mimeType: 'application/octet-stream',
+                sha256: attachmentSha256(bytes),
+                sizeBytes: bytes.length,
+                textPreview: false,
+              }),
+            },
+            body: bytes as Uint8Array<ArrayBuffer>,
+          }
+        );
+        if (!response.ok)
+          throw new Error(`Encrypted attachment upload failed (${response.status})`);
+        const body: unknown = await response.json();
+        const block = SessionInputBlockSchema.parse(
+          body && typeof body === 'object' && 'file' in body ? body.file : undefined
+        );
+        if (block.type !== 'file') throw new Error('Invalid encrypted attachment receipt');
+        return block.fileId;
+      },
+    });
+    return {
+      ...result,
+      downloadUrl: buildSessionFileApiUrl(
+        base,
+        encryptedAttachmentPath(
+          getSessionFileDownloadApiPath(
+            args.workspaceId,
+            args.sessionId,
+            result.encryption.parts[0] ?? ''
+          ),
+          args.kind
+        )
+      ),
+    };
+  }
+
   async uploadValidatedSessionFile(args: {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
@@ -549,6 +635,42 @@ export class SessionAttachmentTransfer {
     /** Cancels the relay upload mid-flight (backfill revoke, S5/D10). */
     signal?: AbortSignal;
   }): Promise<UploadedSessionFile> {
+    if (this.encrypted) {
+      const handle = await fs.promises.open(
+        args.file.absolutePath,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+      );
+      try {
+        const result = await this.uploadProtected({
+          ...args,
+          kind: 'file',
+          read: async (offset, length) => {
+            const bytes = new Uint8Array(length);
+            let filled = 0;
+            while (filled < length) {
+              const next = await handle.read(bytes, filled, length - filled, offset + filled);
+              if (!next.bytesRead) throw new Error('Attachment changed during upload');
+              filled += next.bytesRead;
+            }
+            return bytes;
+          },
+        });
+        if (result.sha256 !== args.file.sha256) throw new Error('Attachment changed during upload');
+        return {
+          type: 'file',
+          fileId: result.encryption.parts[0] ?? '',
+          fileName: args.file.fileName,
+          mimeType: args.file.mimeType,
+          sizeBytes: args.file.sizeBytes,
+          textPreview: args.file.textPreview,
+          transport: 'r2',
+          uploadedAt: Date.now(),
+          ...result,
+        };
+      } finally {
+        await handle.close();
+      }
+    }
     if (shouldUseSingleShotUpload(args.file.sizeBytes)) {
       return await this.uploadSessionFileSingleShot(args);
     }

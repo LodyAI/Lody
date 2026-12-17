@@ -34,7 +34,10 @@ failure / close / cache cleanup -> no deletion
 A shipping safeStorage/keyring adapter was considered but deferred until protocol,
 app signing/ACL and unattended behavior are validated. The Swift implementation is
 a test fixture, not product packaging. Apple documents generic-password storage for
-Curve25519; Secure Enclave P-256 must not replace Ed25519/X25519. Buffer clearing is
+Curve25519; Secure Enclave P-256 must not replace Ed25519/X25519. Under a
+[2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md), the device key set
+would be X-Wing encryption, ECDSA-P384 device and ML-DSA-65 + ECDSA-P384 control keys, and
+an Ed25519 transport key, rather than this pair. Buffer clearing is
 best effort and cannot prove all secret copies erased.
 
 ## Evidence and limits

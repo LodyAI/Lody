@@ -1,24 +1,52 @@
-import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
+import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
+import {
+  getEffectiveSessionLastMessageAt,
+  sessionHasUnreadMessages,
+} from '@/lib/session-read-receipt';
+import {
+  getServerNow,
+  hasUnseenFailedLatestTurn,
+  resolveSessionPrimaryPullRequest,
+} from '@lody/shared';
 import type {
   LocalProjectHistoryProvider,
   MachineId,
-  PrStatus,
+  PrDisplayStatus,
+  SessionId,
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import {
-  deriveSessionPullRequestReadiness,
-  getSessionPullRequestLegacyFields,
-  parseGitHubPrNumber,
-  resolveProjectGitHubRepo,
-  resolveSessionHistoryBackendKind,
-} from '@lody/shared';
+import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
+import {
+  buildSidebarParentLookup,
+  placeOpenedSessionsWithOpeners,
+  resolveSidebarLogicalParentRowId,
+  resolveSidebarOpenerProvenanceRootId,
+  resolveSidebarRowParentId,
+  type SidebarParentLookup,
+} from '@/lib/session-opened-by-tree';
+export { resolveSidebarLogicalParentRowId, resolveSidebarOpenerProvenanceRootId };
 
 export type SessionListScope = 'my' | 'team';
+
+/** Unavailable local-project history has no project section; keep it in Chats. */
+export function selectSidebarTaskSessions(
+  sessions: SessionMeta[],
+  visibleLocalProjects: { has(key: string): boolean },
+  workspaceHistoryReadable = false
+): SessionMeta[] {
+  return sessions.filter(
+    (session) =>
+      session.project?.kind !== 'local' ||
+      session.projectRun !== undefined ||
+      (workspaceHistoryReadable &&
+        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
+  );
+}
 
 export type WorkspaceMember = {
   userId: string;
@@ -30,6 +58,8 @@ export type WorkspaceMember = {
 
 export type BuildSessionListRowsOptions = {
   scope: SessionListScope;
+  /** Team scope only: the owners whose tasks to list; omitted or `null` lists every owner. */
+  ownerIds?: ReadonlySet<string> | null;
   currentUserId: string | null | undefined;
   defaultTitle: string;
   /** Set of online machine IDs - sessions with machines not in this set are considered offline */
@@ -45,6 +75,11 @@ export type BuildSessionListRowsOptions = {
    * Omitted callers get one built here from `allSessions`.
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null;
+  /**
+   * Relation records the parent rule walks (Tabs to owners, archived ancestors
+   * passed over). Omitted callers get one built from `allSessions`.
+   */
+  parentLookup?: SidebarParentLookup;
 };
 
 function normalizeString(value: string | null | undefined): string {
@@ -178,13 +213,16 @@ export type EffectiveSessionActivitySummary = {
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
+  /** The latest turn of the session or one of its child Tabs ended in failure. */
+  hasFailedTurn: boolean;
   latestMessageAt: number;
 };
 
 export function getEffectiveSessionActivitySummary(
   session: SessionMeta,
-  childSessionsByParent?: Map<string, SessionMeta[]>,
-  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>,
+  nowMs: number = getServerNow()
 ): EffectiveSessionActivitySummary {
   const liveStatus = liveSessionStatuses?.get(session.id);
   // Sidebar working state is live presence only. A goal may remain active while
@@ -192,7 +230,8 @@ export function getEffectiveSessionActivitySummary(
   // a spinner from either shows sessions as working long after the prompt finished.
   let isWorking = liveStatus != null;
   let isWaitingPermission = liveStatus?.type === 'requestPermission';
-  let hasUnreadMessages = sessionHasUnreadMessages(session);
+  let hasUnreadMessages = sessionHasUnreadMessages(session, nowMs);
+  let hasFailedTurn = hasUnseenFailedLatestTurn(session);
   let latestMessageAt =
     parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
 
@@ -206,8 +245,11 @@ export function getEffectiveSessionActivitySummary(
       if (!isWaitingPermission && childLiveStatus?.type === 'requestPermission') {
         isWaitingPermission = true;
       }
-      if (!hasUnreadMessages && sessionHasUnreadMessages(child)) {
+      if (!hasUnreadMessages && sessionHasUnreadMessages(child, nowMs)) {
         hasUnreadMessages = true;
+      }
+      if (!hasFailedTurn && hasUnseenFailedLatestTurn(child)) {
+        hasFailedTurn = true;
       }
       const childMs = parseTimestamp(child.lastMessageAt) ?? parseTimestamp(child.createdAt) ?? 0;
       if (childMs > latestMessageAt) {
@@ -220,14 +262,92 @@ export function getEffectiveSessionActivitySummary(
     isWorking,
     isWaitingPermission,
     hasUnreadMessages,
+    hasFailedTurn,
     latestMessageAt,
   };
 }
 
-type LatestPullRequestInfo = {
+export type SidebarMarkReadTarget = {
+  sessionId: SessionId;
+  lastMessageAt: number | null;
+};
+
+function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): number | null {
+  return getEffectiveSessionLastMessageAt(
+    {
+      lastMessageAt: parseTimestamp(session.lastMessageAt),
+      unreadMessageAt:
+        session.unreadMessageAt === null ? null : parseTimestamp(session.unreadMessageAt),
+      snoozedUntil: parseTimestamp(session.snoozedUntil),
+    },
+    nowMs
+  );
+}
+
+/**
+ * Builds per-row read-receipt chains for "Mark all as read" across every
+ * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * Projects, Pinned, Updated, and Status).
+ *
+ * Each returned chain belongs to one unread sidebar row, ordering any unread
+ * open child Tabs before the root Session so sequential execution within a
+ * chain clears child-Tab unread dots without racing parent `DocMeta` rollup.
+ */
+export function planSidebarMarkAllRead(
+  unreadItems: ReadonlyArray<{
+    id: string;
+    latestMessageAt?: number | string | Date | null;
+  }>,
+  sessionById: ReadonlyMap<string, SessionMeta>,
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
+  nowMs: number = getServerNow()
+): SidebarMarkReadTarget[][] {
+  const seenRowIds = new Set<string>();
+  const chains: SidebarMarkReadTarget[][] = [];
+
+  for (const item of unreadItems) {
+    if (!item.id || seenRowIds.has(item.id)) continue;
+    seenRowIds.add(item.id);
+
+    const chain: SidebarMarkReadTarget[] = [];
+    const children = childSessionsByParent?.get(item.id);
+    if (children) {
+      for (const child of children) {
+        if (!sessionHasUnreadMessages(child, nowMs)) continue;
+        chain.push({
+          sessionId: child.id,
+          lastMessageAt: resolveSessionReadWatermark(child, nowMs),
+        });
+      }
+    }
+
+    const meta = sessionById.get(item.id);
+    if (meta) {
+      if (sessionHasUnreadMessages(meta, nowMs)) {
+        chain.push({
+          sessionId: meta.id,
+          lastMessageAt: resolveSessionReadWatermark(meta, nowMs),
+        });
+      }
+    } else if (chain.length === 0) {
+      chain.push({
+        sessionId: item.id as SessionId,
+        lastMessageAt: parseTimestamp(item.latestMessageAt),
+      });
+    }
+
+    if (chain.length > 0) {
+      chains.push(chain);
+    }
+  }
+
+  return chains;
+}
+
+export type LatestPullRequestInfo = {
   url: string | null;
   number: number | null;
-  status: PrStatus | null;
+  status: PrDisplayStatus | null;
   ciState: SessionPullRequestCiState | null;
   readiness: SessionPullRequestReadiness | null;
 };
@@ -247,26 +367,15 @@ export function getLatestPullRequestInfo(session: SessionMeta): LatestPullReques
 }
 
 function computeLatestPullRequestInfo(session: SessionMeta): LatestPullRequestInfo {
-  const pullRequests = session.pullRequests ?? [];
-  if (!pullRequests.length) {
-    return { url: null, number: null, status: null, ciState: null, readiness: null };
-  }
-
-  const latest = pullRequests.some((pr) => getSessionPullRequestLegacyFields(pr).reportedAt)
-    ? [...pullRequests].sort((a, b) =>
-        (getSessionPullRequestLegacyFields(b).reportedAt ?? '').localeCompare(
-          getSessionPullRequestLegacyFields(a).reportedAt ?? ''
-        )
-      )[0]
-    : pullRequests[pullRequests.length - 1];
-  const url = normalizeString(latest?.url ?? '');
-  const legacy = getSessionPullRequestLegacyFields(latest);
+  // The same primary PR the Info Bar describes by default, so a Project group's
+  // row and its conversation never name different PRs.
+  const view = resolveSessionPrimaryPullRequest(session);
   return {
-    url: url ? url : null,
-    number: legacy.number ?? (url ? parseGitHubPrNumber(url) : null),
-    status: latest?.status ?? null,
-    ciState: url ? (session.pullRequestState?.[url]?.s ?? null) : null,
-    readiness: url ? deriveSessionPullRequestReadiness(session.pullRequestState?.[url]) : null,
+    url: view?.url ?? null,
+    number: view?.number ?? null,
+    status: view?.displayStatus ?? null,
+    ciState: view?.ci ?? null,
+    readiness: view?.readiness ?? null,
   };
 }
 
@@ -282,7 +391,9 @@ export function mapSessionMetaToSessionListRow(
    * (see {@link buildSidebarOpenerRowResolver}). Omitted callers keep the
    * precise id, which is correct whenever the opener is already a root.
    */
-  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
+  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null,
+  /** Relation records for the shared parent rule; see {@link buildSidebarParentLookup}. */
+  parentLookup?: SidebarParentLookup
 ): SessionListRow {
   const title = normalizeString(session.title) || defaultTitle;
   // Align with the info bar (`getSessionGitHubState`): the GitHub repo identity
@@ -317,15 +428,11 @@ export function mapSessionMetaToSessionListRow(
     // PRECISE: keeps the exact opener even when that opener is a child Tab with
     // no sidebar row, so navigation back to it stays truthful.
     openedBySessionId: session.openedBySessionId ?? null,
-    // Sidebar row to nest under: the opener's root Session when the opener is a
-    // child Tab, otherwise the opener itself. New Sessions persist that root;
-    // resolving the opener meta keeps pre-existing relationships working.
-    // Nesting only.
-    openedByRowSessionId:
-      session.openedByRootSessionId ??
-      resolveOpenerRowId?.(session.openedBySessionId) ??
-      session.openedBySessionId ??
-      null,
+    openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
+    // Sidebar row to nest under: the shared parent rule (`parentConversationId`,
+    // `null` detaching, else the opener; Tabs map to owners, archived ancestors
+    // are passed over).
+    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
@@ -342,10 +449,15 @@ export function mapSessionMetaToSessionListRow(
     hasUnreadMessages,
     isOffline,
     isWaitingPermission: liveStatus?.type === 'requestPermission',
+    hasFailedTurn: hasUnseenFailedLatestTurn(session),
+    deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,
+    projectGroup: session.projectRun
+      ? { id: session.projectRun.id, name: session.projectRun.name }
+      : null,
   };
 }
 
@@ -378,6 +490,7 @@ function aggregateChildStatus(
     activity.isWorking === task.isWorking &&
     activity.isWaitingPermission === task.isWaitingPermission &&
     activity.hasUnreadMessages === task.hasUnreadMessages &&
+    activity.hasFailedTurn === Boolean(task.hasFailedTurn) &&
     latestMessageAt === task.latestMessageAt
   ) {
     return task;
@@ -388,6 +501,7 @@ function aggregateChildStatus(
     isWorking: activity.isWorking,
     isWaitingPermission: activity.isWaitingPermission,
     hasUnreadMessages: activity.hasUnreadMessages,
+    hasFailedTurn: activity.hasFailedTurn,
     latestMessageAt,
   };
 }
@@ -399,6 +513,7 @@ export function buildSessionListRows(
 ): SessionListRow[] {
   const {
     scope,
+    ownerIds,
     currentUserId,
     defaultTitle,
     onlineMachineIds,
@@ -413,6 +528,7 @@ export function buildSessionListRows(
   // only place the opener→row mapping can be resolved.
   const resolveOpenerRowId =
     options.resolveOpenerRowId ?? buildSidebarOpenerRowResolver(allSessions);
+  const parentLookup = options.parentLookup ?? buildSidebarParentLookup(allSessions);
 
   // Build a map of userId to owner info for efficient lookup
   const membersByUserId = new Map<string, SessionListRowOwner>();
@@ -448,7 +564,8 @@ export function buildSessionListRows(
       owner,
       lineChangeScope,
       liveSessionStatuses?.get(session.id) ?? null,
-      resolveOpenerRowId
+      resolveOpenerRowId,
+      parentLookup
     );
     return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses);
   };
@@ -458,10 +575,131 @@ export function buildSessionListRows(
       return [];
     }
     return sessions
-      .filter((session) => session.userId === currentUserId)
+      .filter((session) => isSessionInMyScope(session, currentUserId))
       .map((session) => mapAndAggregate(session));
   }
 
   // For team scope, include owner info
-  return sessions.map((session) => mapAndAggregate(session, getOwner(session.userId)));
+  return sessions
+    .filter((session) => isSessionInTaskOwnerFilter(session, ownerIds ?? null))
+    .map((session) => mapAndAggregate(session, getOwner(session.userId)));
+}
+
+/** The unpinned rows each Workspace-mode sidebar group renders. */
+export type WorkspaceSidebarGroups = {
+  chatSessions: SessionListRow[];
+  repoSessions: SessionListRow[];
+  projectGroupSessions: SessionListRow[];
+  /** Keyed by `getLocalProjectVisibilityKey`. */
+  localProjectSessionsByKey: ReadonlyMap<string, SessionMeta[]>;
+};
+
+/**
+ * Moves each opened Session into its opener's Workspace group so the tree there
+ * can indent it, across Machines and work contexts: a Role dispatched from a
+ * Local Project to another Machine lands in Chats or a GitHub group otherwise.
+ * Pinned and Updated lists keep their natural membership.
+ *
+ * Only rendered groups participate: a local project outside
+ * `isRenderedLocalProject` neither hosts nor loses rows. A row joining a task
+ * group takes that group's grouping fields; a Local Project Session joining one
+ * becomes a task row through `toTaskRows`, and a task joining a local project
+ * is rendered from its `SessionMeta`.
+ */
+export function placeWorkspaceSessionsWithOpeners(
+  natural: WorkspaceSidebarGroups,
+  options: {
+    sessions: readonly SessionMeta[];
+    isRenderedLocalProject: (projectKey: string) => boolean;
+    parentLookup: SidebarParentLookup;
+    toTaskRows: (sessions: SessionMeta[]) => SessionListRow[];
+    latestMessageAt: (session: SessionMeta) => number;
+  }
+): WorkspaceSidebarGroups {
+  const groupBySessionId = new Map<string, string>();
+  const openerRowBySessionId = new Map<string, string | null>();
+  const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
+  const addTask = (task: SessionListRow, groupKey: string) => {
+    groupBySessionId.set(task.sessionId, groupKey);
+    openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
+    if (!taskGroupFields.has(groupKey)) {
+      taskGroupFields.set(groupKey, {
+        repoFullName: task.repoFullName ?? null,
+        projectGroup: task.projectGroup ?? null,
+      });
+    }
+  };
+  for (const task of natural.chatSessions) addTask(task, 'chats');
+  for (const task of natural.repoSessions)
+    addTask(task, `repo:${(task.repoFullName ?? '').trim()}`);
+  for (const task of natural.projectGroupSessions)
+    addTask(task, `group:${task.projectGroup?.id ?? ''}`);
+  const sessionById = new Map<string, SessionMeta>();
+  for (const [projectKey, sessionsForProject] of natural.localProjectSessionsByKey) {
+    if (!options.isRenderedLocalProject(projectKey)) continue;
+    for (const session of sessionsForProject) {
+      groupBySessionId.set(session.id, `local:${projectKey}`);
+      openerRowBySessionId.set(
+        session.id,
+        resolveSidebarLogicalParentRowId(session, options.parentLookup)
+      );
+      sessionById.set(session.id, session);
+    }
+  }
+  const moved = placeOpenedSessionsWithOpeners(groupBySessionId, (id) =>
+    openerRowBySessionId.get(id)
+  );
+  if (moved.size === 0) return natural;
+
+  for (const session of options.sessions) {
+    if (moved.has(session.id) && !sessionById.has(session.id)) sessionById.set(session.id, session);
+  }
+  const stays = (id: string) => !moved.has(id);
+  const taskById = new Map(
+    [...natural.chatSessions, ...natural.repoSessions, ...natural.projectGroupSessions].map(
+      (task) => [task.sessionId, task]
+    )
+  );
+  const localSessionsToRow = [...moved.entries()]
+    .filter(([id, target]) => !target.startsWith('local:') && !taskById.has(id))
+    .flatMap(([id]) => sessionById.get(id) ?? []);
+  for (const row of options.toTaskRows(localSessionsToRow)) taskById.set(row.sessionId, row);
+  const joining = (inGroup: (target: string) => boolean) =>
+    [...moved.entries()].flatMap(([id, target]) => {
+      const task = inGroup(target) ? taskById.get(id) : undefined;
+      const fields = taskGroupFields.get(target);
+      return task && fields ? [{ ...task, ...fields }] : [];
+    });
+
+  const localProjectSessionsByKey = new Map<string, SessionMeta[]>();
+  for (const [projectKey, sessionsForProject] of natural.localProjectSessionsByKey) {
+    localProjectSessionsByKey.set(
+      projectKey,
+      sessionsForProject.filter((session) => stays(session.id))
+    );
+  }
+  for (const [id, target] of moved) {
+    if (!target.startsWith('local:')) continue;
+    const session = sessionById.get(id);
+    const list = localProjectSessionsByKey.get(target.slice('local:'.length));
+    if (session && list) list.push(session);
+  }
+  for (const list of localProjectSessionsByKey.values()) {
+    list.sort((a, b) => options.latestMessageAt(b) - options.latestMessageAt(a));
+  }
+  return {
+    chatSessions: [
+      ...natural.chatSessions.filter((task) => stays(task.sessionId)),
+      ...joining((target) => target === 'chats'),
+    ],
+    repoSessions: [
+      ...natural.repoSessions.filter((task) => stays(task.sessionId)),
+      ...joining((target) => target.startsWith('repo:')),
+    ],
+    projectGroupSessions: [
+      ...natural.projectGroupSessions.filter((task) => stays(task.sessionId)),
+      ...joining((target) => target.startsWith('group:')),
+    ],
+    localProjectSessionsByKey,
+  };
 }

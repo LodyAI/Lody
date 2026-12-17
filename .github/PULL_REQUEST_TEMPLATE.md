@@ -65,7 +65,9 @@ Capture and privacy guidance: .agents/docs/visual-explanations.md#ui-screenshots
 
 ## Test plan
 
-<!-- Concrete verification: commands run, checks observed, and what was skipped. -->
+<!-- Concrete verification: commands run, checks observed, and what was skipped.
+Desktop flow changes: add a line `E2E: <feature>, ...` naming the affected journeys
+(e2e/README.md#pr-journey-selection); the Desktop E2E PR check runs them. -->
 
 ## Context handoff
 

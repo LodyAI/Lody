@@ -17,6 +17,8 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  LODY_CHAIN_DEPTH_SOFT_LIMIT,
+  LODY_MAX_CHAIN_DEPTH,
   LODY_OPERATION_COMPLETION_MAX_BYTES,
   type AcpCapabilityCacheEntry,
   type MachineId,
@@ -31,6 +33,7 @@ import {
   LodyOperationStoreError,
   runWithOperationStoreBusyRetry,
 } from './operation-store';
+import { previewOutput } from './output-preview';
 
 const queuedResults = (store: LodyOperationStore, workspaceId: WorkspaceId) =>
   (store as unknown as { db: Database.Database }).db
@@ -78,6 +81,62 @@ afterEach(async () => {
 });
 
 describe('LodyOperationStore', () => {
+  it('reports the remaining delegation chain budget once a dispatch passes the soft limit', async () => {
+    const store = await makeStore();
+    try {
+      const snapshotAt = (initiatorChainDepth: number) => {
+        const operationId = `depth-${initiatorChainDepth}`;
+        return store.snapshot(
+          store.accept({
+            ...baseInput(),
+            operationId,
+            initiatorChainDepth,
+            items: [
+              {
+                status: 'active' as const,
+                target: {
+                  sessionId: `target-${operationId}` as SessionId,
+                  userTurnId: operationId,
+                },
+                inputDurable: false,
+              },
+            ],
+          }).operation
+        );
+      };
+      expect(snapshotAt(LODY_CHAIN_DEPTH_SOFT_LIMIT - 1)).not.toHaveProperty('chainBudget');
+      expect(snapshotAt(LODY_CHAIN_DEPTH_SOFT_LIMIT)).toMatchObject({
+        chainBudget: {
+          hop: LODY_CHAIN_DEPTH_SOFT_LIMIT + 1,
+          max: LODY_MAX_CHAIN_DEPTH,
+          remaining: LODY_MAX_CHAIN_DEPTH - LODY_CHAIN_DEPTH_SOFT_LIMIT - 1,
+        },
+      });
+      const last = snapshotAt(LODY_MAX_CHAIN_DEPTH - 1);
+      expect(last).toMatchObject({
+        chainBudget: { hop: LODY_MAX_CHAIN_DEPTH, max: LODY_MAX_CHAIN_DEPTH, remaining: 0 },
+      });
+      if (!('chainBudget' in last) || !last.chainBudget) throw new Error('missing budget');
+      expect(last.chainBudget.warning).toContain(
+        `hop ${LODY_MAX_CHAIN_DEPTH} of ${LODY_MAX_CHAIN_DEPTH}`
+      );
+      expect(last.chainBudget.warning).toContain('0 hops remain');
+      const finished = store.finish(
+        'requester-1' as SessionId,
+        `depth-${LODY_MAX_CHAIN_DEPTH - 1}`,
+        {
+          type: 'result',
+          value: { items: [] },
+        }
+      );
+      expect(store.snapshot(finished)).toMatchObject({
+        state: 'finished',
+        chainBudget: { hop: LODY_MAX_CHAIN_DEPTH, remaining: 0 },
+      });
+    } finally {
+      store.close();
+    }
+  });
   it('memory repositories share the completion transaction and reject asynchronous transaction callbacks', async () => {
     await Effect.runPromise(
       Effect.scoped(
@@ -227,6 +286,100 @@ describe('LodyOperationStore', () => {
     }
   });
 
+  it('backfills pre-existing finished chat operations as progress-settled once without bumping schema_version', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-chat-progress-backfill-'));
+    roots.add(root);
+    const filename = path.join(root, 'operations.sqlite3');
+    const now = () => Date.parse('2026-10-12T00:00:00Z');
+    const base = baseInput();
+
+    const seed = new LodyOperationStore(filename, now);
+    seed.accept({ ...base, operationId: 'old-chat-finished', kind: 'session_chat' });
+    seed.finish(base.requesterSessionId, 'old-chat-finished', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.accept({ ...base, operationId: 'old-chat-many-finished', kind: 'session_chat_many' });
+    seed.finish(base.requesterSessionId, 'old-chat-many-finished', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.accept({ ...base, operationId: 'active-chat', kind: 'session_chat' });
+    seed.accept({ ...base, operationId: 'old-create-unsettled', kind: 'session_create' });
+    seed.finish(base.requesterSessionId, 'old-create-unsettled', {
+      type: 'result',
+      value: { items: [] },
+    });
+    seed.close();
+
+    const preUpgrade = new Database(filename);
+    preUpgrade.exec(`
+      DELETE FROM orchestration_meta WHERE key = 'chat_progress_settlements_backfilled';
+      DELETE FROM operation_progress_settlements;
+      UPDATE inbox_results SET automatic_eligible = 0 WHERE operation_id = 'old-chat-finished';
+    `);
+    preUpgrade.close();
+
+    const upgraded = new LodyOperationStore(filename, now);
+    try {
+      const db = (upgraded as unknown as { db: Database.Database }).db;
+      expect(
+        db.prepare("SELECT value FROM orchestration_meta WHERE key = 'schema_version'").get()
+      ).toEqual({ value: '2' });
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM orchestration_meta WHERE key = 'chat_progress_settlements_backfilled'"
+          )
+          .get()
+      ).toEqual({ value: '1' });
+
+      expect(
+        upgraded
+          .listPendingProgress(base.workspaceId, base.ownerMachineId)
+          .map((op) => op.operationId)
+      ).toEqual(['old-create-unsettled']);
+
+      expect(
+        db
+          .prepare(
+            "SELECT operation_id, automatic_eligible FROM inbox_results WHERE operation_id = 'old-chat-finished'"
+          )
+          .get()
+      ).toEqual({ operation_id: 'old-chat-finished', automatic_eligible: 0 });
+
+      upgraded.finish(base.requesterSessionId, 'active-chat', {
+        type: 'result',
+        value: { items: [] },
+      });
+      expect(
+        upgraded
+          .listPendingProgress(base.workspaceId, base.ownerMachineId)
+          .map((op) => op.operationId)
+      ).toEqual(['active-chat', 'old-create-unsettled']);
+    } finally {
+      upgraded.close();
+    }
+
+    const writer = new Database(filename);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      const reopened = new LodyOperationStore(filename, now, { maintenance: false });
+      try {
+        expect(
+          reopened
+            .listPendingProgress(base.workspaceId, base.ownerMachineId)
+            .map((op) => op.operationId)
+        ).toEqual(['active-chat', 'old-create-unsettled']);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      writer.exec('ROLLBACK');
+      writer.close();
+    }
+  });
+
   it('inherits complete scoped batch provenance and waits for every result or descendant', async () => {
     const store = await makeStore();
     const base = baseInput();
@@ -287,6 +440,23 @@ describe('LodyOperationStore', () => {
       expect(store.pendingNotificationOrigins(input, ['request-a'])).toEqual(
         new Set(['request-a'])
       );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('does not count a running delegated Operation as turn work for its idle requester', async () => {
+    const store = await makeStore();
+    const op = baseInput();
+    try {
+      store.inbox.activate(op.workspaceId, 'owner');
+      store.accept(op);
+      // The requester's own Turn ended; only its delegated child is still running.
+      expect(store.hasPendingWorkForRequester(op.workspaceId, op.requesterSessionId)).toBe(true);
+      expect(store.hasTurnWorkForRequester(op.workspaceId, op.requesterSessionId)).toBe(false);
+      store.finish(op.requesterSessionId, op.operationId, { type: 'cancelled' });
+      // The queued receipt will wake the requester, so it is turn work again.
+      expect(store.hasTurnWorkForRequester(op.workspaceId, op.requesterSessionId)).toBe(true);
     } finally {
       store.close();
     }
@@ -357,16 +527,14 @@ describe('LodyOperationStore', () => {
       store.close();
       now += 10 * 24 * 60 * 60 * 1000;
       store = new LodyOperationStore(filename, () => now);
-      if (kind === 'session_create') {
-        expect(store.listPendingProgress(op.workspaceId, op.ownerMachineId)).toMatchObject([
-          { operationId: op.operationId },
-        ]);
-        expect(store.get(op.requesterSessionId, op.operationId).state).toBe('finished');
-        store.settleProgress(op.requesterSessionId, op.operationId);
-        store.close();
-        now += 2 * 24 * 60 * 60 * 1000;
-        store = new LodyOperationStore(filename, () => now);
-      }
+      expect(store.listPendingProgress(op.workspaceId, op.ownerMachineId)).toMatchObject([
+        { operationId: op.operationId },
+      ]);
+      expect(store.get(op.requesterSessionId, op.operationId).state).toBe('finished');
+      store.settleProgress(op.requesterSessionId, op.operationId);
+      store.close();
+      now += 2 * 24 * 60 * 60 * 1000;
+      store = new LodyOperationStore(filename, () => now);
       try {
         expect(() => store.get(op.requesterSessionId, op.operationId)).toThrow(
           'Operation not found'
@@ -410,7 +578,7 @@ describe('LodyOperationStore', () => {
     store.inbox.begin(input, 'execution');
     const batch = store.inbox.prepare(input, 'owner')!;
     expect(store.inbox.fence(batch, 'execution')).toBe(true);
-    store.inbox.release({ ...input, executionId: 'execution', outcome: 'unreleased' });
+    store.inbox.release({ ...input, executionId: 'execution', outcome: 'failed' });
     store.inbox.pause(input, 'execution', [], 'stop');
     store.close();
     let db = new Database(filename);
@@ -1092,6 +1260,81 @@ describe('LodyOperationStore', () => {
     }
   });
 
+  it('releases only matching claims and preserves concurrent inputDurable flips in updateItems', async () => {
+    const store = await makeStore(() => 1_000);
+    try {
+      const batch = store.accept(
+        {
+          ...baseInput(),
+          kind: 'session_chat_many',
+          items: [
+            {
+              status: 'active',
+              target: { sessionId: 'target-1' as SessionId, userTurnId: 'turn-1' },
+              inputDurable: false,
+            },
+            {
+              status: 'active',
+              target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+              inputDurable: false,
+            },
+          ],
+        },
+        { materializationClaimToken: 'acceptor' }
+      );
+      expect(batch.claimedItemIndexes).toEqual([0, 1]);
+
+      // Wrong token cannot release the active claim; matching token releases it immediately.
+      store.releaseItemMaterializationClaim(
+        'requester-1' as SessionId,
+        'review-round-1',
+        0,
+        'other'
+      );
+      expect(
+        store.claimItemMaterialization(
+          'requester-1' as SessionId,
+          'review-round-1',
+          0,
+          'coordinator'
+        )
+      ).toEqual({ claimed: false, retryAtMs: 61_000 });
+      store.releaseItemMaterializationClaim(
+        'requester-1' as SessionId,
+        'review-round-1',
+        0,
+        'acceptor'
+      );
+      expect(
+        store.claimItemMaterialization(
+          'requester-1' as SessionId,
+          'review-round-1',
+          0,
+          'coordinator'
+        )
+      ).toEqual({ claimed: true });
+
+      // Concurrent materialization marks item 1 durable before an older reconcile snapshot calls updateItems.
+      store.markItemInputDurable('requester-1' as SessionId, 'review-round-1', 1, 'acceptor');
+      const merged = store.updateItems('requester-1' as SessionId, 'review-round-1', [
+        {
+          status: 'succeeded',
+          target: { sessionId: 'target-1' as SessionId, userTurnId: 'turn-1' },
+          assistantTurnId: 'assistant:turn-1',
+        },
+        {
+          status: 'active',
+          target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+          inputDurable: false,
+        },
+      ]);
+      expect(merged.items[0]).toMatchObject({ status: 'succeeded' });
+      expect(merged.items[1]).toMatchObject({ status: 'active', inputDurable: true });
+    } finally {
+      store.close();
+    }
+  });
+
   it('wins cancellation once and preserves the first terminal completion', async () => {
     const store = await makeStore();
     try {
@@ -1212,6 +1455,54 @@ describe('LodyOperationStore', () => {
       );
       expect(item.output).toMatchObject({ truncated: true });
       expect(item.output.text).not.toContain('�');
+    } finally {
+      store.close();
+    }
+  });
+  it('re-bounds output previews for the completion limit and keeps their omitted ranges exact', async () => {
+    const store = await makeStore();
+    try {
+      store.accept(baseInput());
+      const outputs = Array.from({ length: 12 }, (_, index) =>
+        Array.from({ length: 1_500 }, (_, line) => `item ${index} line ${line} 🚀`).join('\n')
+      );
+      const finished = store.finish('requester-1' as SessionId, 'review-round-1', {
+        type: 'result',
+        value: {
+          items: outputs.map((text, index) => ({
+            status: 'succeeded' as const,
+            target: { sessionId: `target-${index}` as SessionId, userTurnId: `turn-${index}` },
+            assistantTurnId: `assistant:turn-${index}`,
+            output: previewOutput(text, 16 * 1024, {
+              sessionId: `target-${index}`,
+              turnId: `assistant:turn-${index}`,
+            }),
+          })),
+        },
+      });
+      expect(Buffer.byteLength(JSON.stringify(finished.completion), 'utf8')).toBeLessThanOrEqual(
+        LODY_OPERATION_COMPLETION_MAX_BYTES
+      );
+      if (finished.completion?.type !== 'result') throw new Error('expected result');
+      expect(finished.completion.truncation).toMatchObject({ truncated: true });
+      finished.completion.value.items.forEach((item, index) => {
+        if (item.status !== 'succeeded' || !item.output?.omitted)
+          throw new Error('expected preview');
+        const original = Array.from(outputs[index] ?? '');
+        const { from, to } = item.output.omitted;
+        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(16 * 1024);
+        expect(item.output).toMatchObject({
+          totalChars: original.length,
+          continue: {
+            sessionId: `target-${index}`,
+            turnId: `assistant:turn-${index}`,
+            offset: from,
+          },
+        });
+        expect(item.output.text).toBe(
+          `${original.slice(0, from).join('')}\n…\n${original.slice(to).join('')}`
+        );
+      });
     } finally {
       store.close();
     }

@@ -1,35 +1,26 @@
+import { resolveSessionPullRequests } from '@lody/shared';
+import { WorkspaceGitService } from './workspace-git-service';
 import {
   getSessionRoomId,
-  resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
   type ProjectRef,
-  type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
 
-import {
-  getGitDiffStats,
-  hasUnpushedCommits,
-  isWorkspaceDirty,
-  type GitRunner,
-  type GitWorkingTreeDiffBaseline,
-} from '@/lib/git/git-diff-stats';
-import { countWorkingTreeTextFileLines } from '@/lib/git/working-tree-line-count';
+import { hasUnpushedCommits, isWorkspaceDirty, type GitRunner } from '@/lib/git/git-diff-stats';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { detectPullRequestForBranch, type DetectedPullRequest } from '@/lib/pr-detector';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type { ISession } from '@/session/session-manager';
 import type { CloudPrAssociationPort } from '@lody/platform';
-import { createSessionBackend } from './session-backend';
 
 export type TurnPostProcessingServiceDeps = {
   logger: Logger;
   workspaceDocument: LoroDocumentManager;
   workspaceId: WorkspaceId;
-  preferredBaseBranch: string;
   prAssociation: CloudPrAssociationPort | null;
 };
 
@@ -37,7 +28,6 @@ type SessionPullRequestMeta = NonNullable<SessionMeta['pullRequests']>[number];
 
 type WorkspaceSessionContext = {
   ownerSessionId: SessionId;
-  ownerDoc: SessionDocument;
   ownerMeta: SessionMeta | undefined;
   /** The active session's own meta, already read to find the owner. */
   activeMeta: SessionMeta | undefined;
@@ -48,15 +38,27 @@ type WorkspaceSessionContext = {
 export class TurnPostProcessingService {
   constructor(private readonly deps: TurnPostProcessingServiceDeps) {}
 
+  private gitRunner(
+    session: ISession,
+    signal?: AbortSignal,
+    cwd = session.getWorkdir()
+  ): GitRunner {
+    return async (args) => {
+      signal?.throwIfAborted();
+      const output = await session.exec('git', args, cwd, false);
+      signal?.throwIfAborted();
+      return output;
+    };
+  }
   private resolvePullRequests(
     ownerMeta: SessionMeta | undefined,
     activeMeta: SessionMeta | undefined
   ): readonly SessionPullRequestMeta[] {
-    const ownerPullRequests = ownerMeta?.pullRequests ?? [];
+    const ownerPullRequests = resolveSessionPullRequests(ownerMeta);
     if (ownerPullRequests.length > 0) {
       return ownerPullRequests;
     }
-    return activeMeta?.pullRequests ?? [];
+    return resolveSessionPullRequests(activeMeta);
   }
 
   private async resolveWorkspaceSessionContext(
@@ -68,7 +70,6 @@ export class TurnPostProcessingService {
     if (ownerSessionId === activeSessionId) {
       return {
         ownerSessionId,
-        ownerDoc: activeDoc,
         ownerMeta: activeMeta,
         activeMeta,
         ownerRoomId: getSessionRoomId(ownerSessionId),
@@ -80,7 +81,6 @@ export class TurnPostProcessingService {
     const ownerMeta = await ownerDoc.getMetaState();
     return {
       ownerSessionId,
-      ownerDoc,
       ownerMeta,
       activeMeta,
       ownerRoomId: getSessionRoomId(ownerSessionId),
@@ -98,10 +98,18 @@ export class TurnPostProcessingService {
    * session's behalf anymore, so leaving stale `false`s here would hide real
    * unpublished work behind a PR that looks current.
    */
-  async syncWorkspaceGitState(sessionId: SessionId, session: ISession): Promise<void> {
+  async syncWorkspaceGitState(
+    sessionId: SessionId,
+    session: ISession,
+    signal?: AbortSignal
+  ): Promise<void> {
     try {
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const workspace = await this.resolveWorkspaceSessionContext(sessionId, sessionDoc);
+      if (workspace.ownerMeta?.projectRun) {
+        await new WorkspaceGitService(this.deps).syncSession(sessionId, session, signal);
+        return;
+      }
       // Gate here rather than at the cancellation callers: they reach this from
       // several sites that carry no `ProjectRef`, and a second copy of the rule
       // is how those routes drift apart. A child Tab's own meta may omit
@@ -111,11 +119,12 @@ export class TurnPostProcessingService {
       if (!resolveProjectGitHubRepo(project)) {
         return;
       }
-      const runGit: GitRunner = (args) => session.exec('git', args, session.getWorkdir(), false);
+      const runGit = this.gitRunner(session, signal);
       const metaPatch = await this.probeWorkspaceGitState(sessionId, runGit);
       if (Object.keys(metaPatch).length === 0) {
         return;
       }
+      signal?.throwIfAborted();
       await this.deps.workspaceDocument.repo.upsertDocMeta(workspace.ownerRoomId, metaPatch);
     } catch (error) {
       this.deps.logger.debug(
@@ -148,83 +157,13 @@ export class TurnPostProcessingService {
     };
   }
 
-  async updateSessionDiffStats(
-    sessionId: SessionId,
-    session: ISession,
-    options: {
-      turnId: string;
-      baseCommitHash?: string;
-      turnStartWorkingTreeDiff?: GitWorkingTreeDiffBaseline | null;
-      preferredBaseBranch?: string;
-      skipHistoryFileDiff?: boolean;
-    }
-  ): Promise<SessionHistoryInput['fileDiff']> {
-    const workdir = session.getWorkdir();
-    const runGit: GitRunner = (args) => session.exec('git', args, workdir, false);
-
-    let fileDiff: SessionHistoryInput['fileDiff'] = [];
-    let diffStats: SessionMeta['diffStats'] = { allChange: { add: 0, del: 0 } };
-
-    // Runs alongside the diff-stats pipeline rather than after it; the two share
-    // nothing but `runGit`, and this one swallows its own failures.
-    const workspaceGitState = this.probeWorkspaceGitState(sessionId, runGit);
-
-    try {
-      const preferredBaseBranch = resolveBaseBranchPreference({
-        preferredBranch: options.preferredBaseBranch,
-        fallbackBranch: this.deps.preferredBaseBranch,
-      });
-      const stats = await getGitDiffStats(runGit, {
-        preferredBaseBranch,
-        baseCommitHash: options.baseCommitHash,
-        turnStartWorkingTreeDiff: options.turnStartWorkingTreeDiff,
-        countWorkingTreeFileLines: (filePath) => countWorkingTreeTextFileLines(workdir, filePath),
-      });
-      if (stats) {
-        fileDiff = stats.commitFileDiff;
-        diffStats = stats.baseDiffStats;
-      }
-    } catch (error) {
-      this.deps.logger.debug(`[${sessionId}] Failed to compute git diff stats:`, error);
-    }
-
-    try {
-      const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-      const workspace = await this.resolveWorkspaceSessionContext(sessionId, sessionDoc);
-      // Only conclusive probes contribute a key. `undefined` means git could not
-      // be queried (transient spawn failure); overwriting the durable value with
-      // a stale `false` would hide Create PR / Commit & Push on a session that
-      // really does have unpublished work, until a later turn recomputes it.
-      const metaPatch: Partial<SessionMeta> = { diffStats, ...(await workspaceGitState) };
-      await this.deps.workspaceDocument.repo.upsertDocMeta(workspace.ownerRoomId, metaPatch);
-    } catch (error) {
-      this.deps.logger.debug(
-        `[${sessionId}] Failed to persist session meta diffStats: ${formatErrorMessage(error)}`
-      );
-    }
-
-    if (options.skipHistoryFileDiff !== true) {
-      try {
-        const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-        const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-        await backend.applyHistoryAction({
-          kind: 'assistant-file-diff',
-          change: { kind: 'set', value: fileDiff },
-          turnId: options.turnId,
-        });
-      } catch (error) {
-        this.deps.logger.debug(`[${sessionId}] Failed to persist history fileDiff:`, error);
-      }
-    }
-    return fileDiff;
-  }
-
   async detectAndAssociatePR(ctx: {
     sessionId: SessionId;
     session: ISession;
     sessionDoc: SessionDocument;
     project?: ProjectRef;
     branchName?: string | null;
+    signal?: AbortSignal;
   }): Promise<DetectedPullRequest | null> {
     const { sessionId, session, sessionDoc, project, branchName } = ctx;
     const githubRepo = resolveProjectGitHubRepo(project);
@@ -255,6 +194,7 @@ export class TurnPostProcessingService {
     }
 
     try {
+      ctx.signal?.throwIfAborted();
       const associated = await this.deps.prAssociation.associatePullRequest({
         repoFullName: detected.repoFullName,
         prNumber: detected.prNumber,
@@ -276,16 +216,8 @@ export class TurnPostProcessingService {
       return detected;
     }
 
-    try {
-      await workspace.ownerDoc.addPullRequest({
-        url: detected.prUrl,
-        status: detected.status,
-      });
-    } catch (error) {
-      this.deps.logger.debug(
-        `[${sessionId}] Failed to write PR to local doc: ${formatErrorMessage(error)}`
-      );
-    }
+    // The reconciler is the only association-list publisher. Turn completion
+    // may establish hosted linkage, but must not race its fresh-meta writeback.
     return detected;
   }
 }

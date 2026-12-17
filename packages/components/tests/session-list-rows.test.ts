@@ -1,16 +1,87 @@
-import { getEffectiveSessionActivitySummary as getTaskActivitySummary } from '../src/components/sessions/session-tasklist-mapping';
+import {
+  getEffectiveSessionActivitySummary as getTaskActivitySummary,
+  mapSessionMetaToTaskListTask,
+} from '../src/components/sessions/session-tasklist-mapping';
+import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
-  getEffectiveLatestMessageAt,
+  getLatestPullRequestInfo,
+  planSidebarMarkAllRead,
+  selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
 
 const machineId = 'machine-1' as MachineId;
+
+test('shows unavailable encrypted local-project history as a chat without adding a project or changing ordinary lists', () => {
+  const chat = makeSession({ id: 'chat' });
+  const project = makeSession({
+    id: 'project-history',
+    project: { kind: 'local', localProjectId: 'private-project' as never },
+  });
+  const projects = new Map();
+  const rows = buildSessionListRows(selectSidebarTaskSessions([chat, project], projects, true), {
+    scope: 'team',
+    currentUserId: 'new-member',
+    defaultTitle: 'History',
+  });
+  expect(rows.map((row) => row.sessionId)).toEqual(['chat', 'project-history']);
+  expect(projects.size).toBe(0);
+  expect(selectSidebarTaskSessions([chat, project], projects)).toEqual([chat]);
+  projects.set(`${machineId}:private-project`, {});
+  expect(selectSidebarTaskSessions([chat, project], projects, true)).toEqual([chat]);
+});
+
+test('lists only the chosen owners tasks when the team view filters by people', () => {
+  const sessions = [
+    makeSession({ id: 'mine', userId: 'me' }),
+    makeSession({ id: 'alice-task', userId: 'alice' }),
+    makeSession({ id: 'bob-task', userId: 'bob' }),
+  ];
+  const rows = buildSessionListRows(sessions, {
+    scope: 'team',
+    ownerIds: new Set(['alice', 'bob']),
+    currentUserId: 'me',
+    defaultTitle: 'Untitled',
+  });
+  expect(rows.map((row) => row.sessionId)).toEqual(['alice-task', 'bob-task']);
+});
+
+test('surfaces cross-repo linked PR info on sidebar rows for sessions without a GitHub remote', () => {
+  const chatWithPr = makeSession({
+    id: 'chat-with-pr',
+    pullRequests: [{ url: 'https://github.com/other/repo/pull/42', status: 'open' }],
+  });
+  const localWithPr = makeSession({
+    id: 'local-with-pr',
+    project: { kind: 'local', localProjectId: 'local-1' as never },
+    pullRequests: [{ url: 'https://github.com/other/repo/pull/99', status: 'draft' }],
+  });
+  const rows = buildSessionListRows([chatWithPr, localWithPr], {
+    scope: 'my',
+    currentUserId: 'user-1',
+    defaultTitle: 'Untitled',
+  });
+  expect(rows[0]).toMatchObject({
+    sessionId: 'chat-with-pr',
+    repoFullName: null,
+    prUrl: 'https://github.com/other/repo/pull/42',
+    prNumber: 42,
+    prStatus: 'open',
+  });
+  expect(rows[1]).toMatchObject({
+    sessionId: 'local-with-pr',
+    repoFullName: null,
+    prUrl: 'https://github.com/other/repo/pull/99',
+    prNumber: 99,
+    prStatus: 'draft',
+  });
+});
 
 function makeSession(overrides: Partial<SessionMeta> & { id: string }): SessionMeta {
   return {
@@ -23,69 +94,6 @@ function makeSession(overrides: Partial<SessionMeta> & { id: string }): SessionM
     ...overrides,
   } as SessionMeta;
 }
-
-describe('getEffectiveLatestMessageAt', () => {
-  test('returns session lastMessageAt when there are no children', () => {
-    const session = makeSession({
-      id: 'parent',
-      lastMessageAt: 1_000,
-    });
-    expect(getEffectiveLatestMessageAt(session, new Map())).toBe(1_000);
-  });
-
-  test('falls back to createdAt when lastMessageAt is missing', () => {
-    const session = makeSession({
-      id: 'parent',
-      createdAt: '2026-05-09T10:00:00.000Z',
-    });
-    const expected = Date.parse('2026-05-09T10:00:00.000Z');
-    expect(getEffectiveLatestMessageAt(session, new Map())).toBe(expected);
-  });
-
-  test('returns the max of the session and its children', () => {
-    const parent = makeSession({ id: 'parent', lastMessageAt: 1_000 });
-    const childA = makeSession({
-      id: 'child-a',
-      parentSessionId: 'parent' as SessionId,
-      lastMessageAt: 5_000,
-    });
-    const childB = makeSession({
-      id: 'child-b',
-      parentSessionId: 'parent' as SessionId,
-      lastMessageAt: 3_000,
-    });
-    const map = buildChildSessionsByParent([parent, childA, childB]);
-    expect(getEffectiveLatestMessageAt(parent, map)).toBe(5_000);
-  });
-
-  test('keeps parent time when no child has a newer message', () => {
-    const parent = makeSession({ id: 'parent', lastMessageAt: 10_000 });
-    const child = makeSession({
-      id: 'child-a',
-      parentSessionId: 'parent' as SessionId,
-      lastMessageAt: 5_000,
-    });
-    const map = buildChildSessionsByParent([parent, child]);
-    expect(getEffectiveLatestMessageAt(parent, map)).toBe(10_000);
-  });
-
-  test('ignores archived children', () => {
-    const parent = makeSession({ id: 'parent', lastMessageAt: 1_000 });
-    const liveChild = makeSession({
-      id: 'child-live',
-      parentSessionId: 'parent' as SessionId,
-      lastMessageAt: 2_000,
-    });
-    const archivedChild = makeSession({
-      id: 'child-archived',
-      parentSessionId: 'parent' as SessionId,
-      lastMessageAt: 9_000,
-      isArchived: true,
-    });
-    const map = buildChildSessionsByParent([parent, liveChild, archivedChild]);
-    expect(getEffectiveLatestMessageAt(parent, map)).toBe(2_000);
-  });
-});
 
 describe('buildSessionListRows child-time aggregation', () => {
   test("parent task's latestMessageAt reflects the most recent child activity", () => {
@@ -129,33 +137,6 @@ describe('buildSessionListRows child-time aggregation', () => {
     );
 
     expect(tasks[0]?.latestMessageAt).toBe(7_000);
-  });
-
-  test('parent task is working when a child has live presence', () => {
-    const parent = makeSession({
-      id: 'parent',
-      title: 'Parent',
-      status: { type: 'idle' },
-    });
-    const child = makeSession({
-      id: 'child',
-      parentSessionId: 'parent' as SessionId,
-      status: { type: 'idle' },
-    });
-    const liveSessionStatuses = new Map<string, SessionStatus>([[child.id, { type: 'running' }]]);
-
-    const tasks = buildSessionListRows(
-      [parent],
-      {
-        scope: 'my',
-        currentUserId: 'user-1',
-        defaultTitle: 'Untitled',
-        liveSessionStatuses,
-      },
-      [parent, child]
-    );
-
-    expect(tasks[0]?.isWorking).toBe(true);
   });
 
   test('does not treat durable running status as working without live presence', () => {
@@ -215,45 +196,6 @@ describe('getEffectiveSessionActivitySummary child-status aggregation', () => {
     expect(activity.latestMessageAt).toBe(permissionChild.lastMessageAt);
   });
 
-  test('marks the parent working when a child session has live presence', () => {
-    const parent = makeSession({
-      id: 'parent',
-      status: { type: 'idle' },
-      lastRunningSeen: 1,
-    });
-    const child = makeSession({
-      id: 'child',
-      parentSessionId: 'parent' as SessionId,
-      status: { type: 'idle' },
-    });
-    const map = buildChildSessionsByParent([parent, child]);
-    const liveSessionStatuses = new Map<string, SessionStatus>([[child.id, { type: 'running' }]]);
-
-    expect(getEffectiveSessionActivitySummary(parent, map, liveSessionStatuses).isWorking).toBe(
-      true
-    );
-  });
-
-  test('marks the parent waiting when a child session has live permission presence', () => {
-    const parent = makeSession({
-      id: 'parent',
-      status: { type: 'idle' },
-    });
-    const child = makeSession({
-      id: 'child',
-      parentSessionId: 'parent' as SessionId,
-      status: { type: 'idle' },
-    });
-    const map = buildChildSessionsByParent([parent, child]);
-    const liveSessionStatuses = new Map<string, SessionStatus>([
-      [child.id, { type: 'requestPermission' }],
-    ]);
-
-    expect(
-      getEffectiveSessionActivitySummary(parent, map, liveSessionStatuses).isWaitingPermission
-    ).toBe(true);
-  });
-
   test('ignores archived child status when building the child lookup', () => {
     const now = Date.now();
     const parent = makeSession({
@@ -276,90 +218,147 @@ describe('getEffectiveSessionActivitySummary child-status aggregation', () => {
       isWorking: false,
       isWaitingPermission: false,
       hasUnreadMessages: false,
+      hasFailedTurn: false,
       latestMessageAt: parent.lastMessageAt,
+    });
+  });
+
+  test('shows a failed latest turn until a later turn finishes, rolling in child Tabs', () => {
+    const failed = makeSession({
+      id: 'failed',
+      title: 'Failed',
+      lastFailedUserMsgId: 'turn-2',
+      lastHandledUserMsgId: 'turn-2',
+    });
+    // A later turn that succeeded or was canceled moved the handled pointer past the failure.
+    const recovered = makeSession({
+      id: 'recovered',
+      title: 'Recovered',
+      lastFailedUserMsgId: 'turn-2',
+      lastHandledUserMsgId: 'turn-3',
+    });
+    const parent = makeSession({ id: 'parent', title: 'Parent', lastHandledUserMsgId: 'turn-1' });
+    const failedTab = makeSession({
+      id: 'failed-tab',
+      parentSessionId: parent.id,
+      lastFailedUserMsgId: 'tab-turn',
+      lastHandledUserMsgId: 'tab-turn',
+    });
+    const seenFailedParent = makeSession({
+      id: 'seen-failed-parent',
+      title: 'Seen Failed Parent',
+      lastFailedUserMsgId: 'turn-1',
+      lastHandledUserMsgId: 'turn-1',
+      lastSeenFailedUserMsgId: 'turn-1',
+    });
+    const closedFailedParent = makeSession({
+      id: 'closed-failed-parent',
+      title: 'Closed Failed Parent',
+      isTabClosed: true,
+      lastFailedUserMsgId: 'turn-1',
+      lastHandledUserMsgId: 'turn-1',
+    });
+    const healthyChild = makeSession({
+      id: 'healthy-child',
+      parentSessionId: closedFailedParent.id,
+      lastHandledUserMsgId: 'child-1',
+    });
+    const closedFailedTabParent = makeSession({
+      id: 'closed-failed-tab-parent',
+      title: 'Closed Failed Tab Parent',
+      lastHandledUserMsgId: 'turn-1',
+    });
+    const closedFailedTab = makeSession({
+      id: 'closed-failed-tab',
+      parentSessionId: closedFailedTabParent.id,
+      isTabClosed: true,
+      lastFailedUserMsgId: 'tab-turn',
+      lastHandledUserMsgId: 'tab-turn',
+    });
+    const refailed = makeSession({
+      id: 'refailed',
+      title: 'Refailed',
+      lastFailedUserMsgId: 'turn-4',
+      lastHandledUserMsgId: 'turn-4',
+      lastSeenFailedUserMsgId: 'turn-2',
+    });
+
+    const rows = buildSessionListRows(
+      [failed, recovered, parent, seenFailedParent, closedFailedParent, closedFailedTabParent, refailed],
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      [
+        failed,
+        recovered,
+        parent,
+        failedTab,
+        seenFailedParent,
+        closedFailedParent,
+        healthyChild,
+        closedFailedTabParent,
+        closedFailedTab,
+        refailed,
+      ]
+    );
+
+    expect(
+      Object.fromEntries(rows.map((row) => [row.sessionId, Boolean(row.hasFailedTurn)]))
+    ).toEqual({
+      failed: true,
+      recovered: false,
+      parent: true,
+      'seen-failed-parent': false,
+      'closed-failed-parent': false,
+      'closed-failed-tab-parent': false,
+      refailed: true,
     });
   });
 });
 
+test('marks only the row whose Auto delivery stopped', () => {
+  const at = { updatedAt: 1, prUrl: 'https://github.com/example/api/pull/7' };
+  const stalled = makeSession({
+    id: 'stalled',
+    autoDelivery: { ...at, state: 'stalled', reason: 'ci_limit' },
+  });
+  const waiting = makeSession({ id: 'waiting', autoDelivery: { ...at, state: 'ci' } });
+  const rows = buildSessionListRows([stalled, waiting], {
+    scope: 'my',
+    currentUserId: 'user-1',
+    defaultTitle: 'Untitled',
+  });
+  expect(Object.fromEntries(rows.map((row) => [row.sessionId, row.deliveryStalled]))).toEqual({
+    stalled: true,
+    waiting: false,
+  });
+});
+
 describe('buildSessionListRows repo + PR mapping', () => {
-  test('resolves repoFullName from a github project when legacy repoFullName is absent', () => {
+  test("shows a Project group's default-repository PR, matching the Info Bar", () => {
+    const api = 'https://github.com/example/api/pull/7';
+    const web = 'https://github.com/example/web/pull/9';
     const session = makeSession({
       id: 'session',
-      title: 'GitHub session',
-      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      title: 'Group session',
+      project: { kind: 'github', repoFullName: 'example/api', branch: 'main' },
+      projectRun: { name: 'group', members: {} } as unknown as SessionMeta['projectRun'],
+      pullRequests: [
+        { url: api, status: 'merged' },
+        { url: web, status: 'open' },
+      ],
+      pullRequestState: { [web]: { s: 'f', t: 1 } },
     });
 
-    const tasks = buildSessionListRows([session], {
+    const [row] = buildSessionListRows([session], {
       scope: 'my',
       currentUserId: 'user-1',
       defaultTitle: 'Untitled',
     });
+    const task = mapSessionMetaToTaskListTask(session, 'Untitled');
+    const infoBar = getSessionGitHubState(session);
 
-    expect(tasks[0]?.repoFullName).toBe('loro-dev/lody');
-  });
-
-  test('resolves repoFullName from a local project linked to a GitHub repo', () => {
-    const session = makeSession({
-      id: 'session',
-      title: 'Local session',
-      project: {
-        kind: 'local',
-        localProjectId: 'project-1',
-        githubRepoFullName: 'loro-dev/lody',
-      },
-    });
-
-    const tasks = buildSessionListRows([session], {
-      scope: 'my',
-      currentUserId: 'user-1',
-      defaultTitle: 'Untitled',
-    });
-
-    expect(tasks[0]?.repoFullName).toBe('loro-dev/lody');
-  });
-
-  test('falls back to the legacy repoFullName when there is no project', () => {
-    const session = makeSession({
-      id: 'session',
-      title: 'Legacy session',
-      repoFullName: 'loro-dev/lody',
-    });
-
-    const tasks = buildSessionListRows([session], {
-      scope: 'my',
-      currentUserId: 'user-1',
-      defaultTitle: 'Untitled',
-    });
-
-    expect(tasks[0]?.repoFullName).toBe('loro-dev/lody');
-  });
-
-  test('maps the latest pull request onto the task', () => {
-    const session = makeSession({
-      id: 'session',
-      title: 'PR session',
-      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
-      pullRequests: [{ url: 'https://github.com/loro-dev/lody/pull/42', status: 'open' }],
-      pullRequestState: {
-        'https://github.com/loro-dev/lody/pull/42': {
-          s: 's',
-          m: 'c',
-          t: 1_752_000_000,
-        },
-      },
-    });
-
-    const tasks = buildSessionListRows([session], {
-      scope: 'my',
-      currentUserId: 'user-1',
-      defaultTitle: 'Untitled',
-    });
-
-    expect(tasks[0]?.prUrl).toBe('https://github.com/loro-dev/lody/pull/42');
-    expect(tasks[0]?.prNumber).toBe(42);
-    expect(tasks[0]?.prStatus).toBe('open');
-    expect(tasks[0]?.prCiState).toBe('s');
-    expect(tasks[0]?.prReadiness).toBe('y');
+    expect(infoBar.latestPr?.url).toBe(api);
+    expect([row?.prUrl, row?.prStatus, row?.prCiState]).toEqual([api, 'merged', null]);
+    expect([task.prUrl, task.prStatus, task.prCiState]).toEqual([api, 'merged', null]);
   });
 
   test('derives no readiness when the PR merge state is not clean', () => {
@@ -387,26 +386,52 @@ describe('buildSessionListRows repo + PR mapping', () => {
 
     expect(tasks[0]?.prReadiness).toBeNull();
   });
-});
 
-describe('buildSessionListRows opened-by provenance', () => {
-  test('carries openedBySessionId onto the row so the sidebar can nest it', () => {
-    const opener = makeSession({ id: 'opener' });
-    const opened = makeSession({
-      id: 'opened',
-      openedBySessionId: 'opener' as SessionId,
+  test('projects m="q" to queued status with null readiness and clears when lifecycle merges', () => {
+    const url = 'https://github.com/loro-dev/lody/pull/42';
+    const queuedSession = makeSession({
+      id: 'queued',
+      title: 'Queued PR',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      pullRequests: [{ url, status: 'open' }],
+      pullRequestState: {
+        [url]: { s: 's', m: 'q', t: 1_752_000_000 },
+      },
     });
-
-    const rows = buildSessionListRows([opener, opened], {
+    expect(getLatestPullRequestInfo(queuedSession)).toMatchObject({
+      url,
+      number: 42,
+      status: 'queued',
+      ciState: 's',
+      readiness: null,
+    });
+    const [row] = buildSessionListRows([queuedSession], {
       scope: 'my',
       currentUserId: 'user-1',
       defaultTitle: 'Untitled',
     });
+    expect(row).toMatchObject({ prStatus: 'queued', prReadiness: null });
 
-    expect(rows.find((row) => row.sessionId === 'opener')?.openedBySessionId).toBeNull();
-    expect(rows.find((row) => row.sessionId === 'opened')?.openedBySessionId).toBe('opener');
+    const mergedWrite = planPullRequestLifecycle(
+      { url, status: 'merged', updatedAt: '2026-07-17T10:05:00Z' },
+      undefined,
+      'webhook'
+    )!;
+    const mergedSession = makeSession({
+      ...queuedSession,
+      [mergedWrite.field]: mergedWrite.value,
+    });
+    expect(getLatestPullRequestInfo(mergedSession).status).toBe('merged');
+    const [mergedRow] = buildSessionListRows([mergedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(mergedRow?.prStatus).toBe('merged');
   });
+});
 
+describe('buildSessionListRows opened-by provenance', () => {
   test('a parentSessionId child keeps its own child aggregation and is not confused with an opened session', () => {
     // The sidebar never receives child sessions (they are filtered upstream by
     // `sessionListAtom`), but a child that also carries `openedBySessionId`
@@ -457,3 +482,117 @@ describe.each([getEffectiveSessionActivitySummary, getTaskActivitySummary])(
     });
   }
 );
+
+test('My rows exclude other members even on my machines', () => {
+  const rows = buildSessionListRows(
+    [
+      makeSession({ id: 'assigned', userId: 'me', machineId: 'other' as MachineId }),
+      makeSession({ id: 'transferred', userId: 'colleague' }),
+      makeSession({ id: 'unrelated', userId: 'colleague', machineId: 'other' as MachineId }),
+    ],
+    {
+      scope: 'my',
+      currentUserId: 'me',
+      defaultTitle: 'Chat',
+    }
+  );
+  expect(rows.map((row) => row.sessionId)).toEqual(['assigned']);
+});
+
+describe('planSidebarMarkAllRead', () => {
+  test('sweeps unread local-project, woken-snooze, manual-unread, and open child-tab rows without touching closed tabs or future snoozes', () => {
+    const nowMs = 10_000;
+    const localUnread = makeSession({
+      id: 'local-unread',
+      project: { kind: 'local', localProjectId: 'proj-1' as never },
+      lastMessageAt: 5_000,
+      lastReadAt: 1_000,
+    });
+    const parentReadWithUnreadChild = makeSession({
+      id: 'parent-read',
+      project: { kind: 'local', localProjectId: 'proj-1' as never },
+      lastMessageAt: 4_000,
+      lastReadAt: 4_000,
+    });
+    const openUnreadChild = makeSession({
+      id: 'open-child',
+      parentSessionId: parentReadWithUnreadChild.id,
+      lastMessageAt: 4_000,
+      lastReadAt: 2_000,
+    });
+    const closedUnreadChild = makeSession({
+      id: 'closed-child',
+      parentSessionId: parentReadWithUnreadChild.id,
+      isTabClosed: true,
+      lastMessageAt: 4_500,
+    });
+    const bothUnreadParent = makeSession({
+      id: 'both-unread',
+      lastMessageAt: 7_000,
+      unreadMessageAt: 7_500,
+      lastReadAt: 1_000,
+    });
+    const bothUnreadChild = makeSession({
+      id: 'both-unread-child',
+      parentSessionId: bothUnreadParent.id,
+      lastMessageAt: 6_000,
+      lastReadAt: 1_000,
+    });
+    const wokenSnooze = makeSession({
+      id: 'woken-snooze',
+      lastMessageAt: 2_000,
+      lastReadAt: 2_000,
+      snoozedUntil: 8_000,
+    });
+    const futureSnoozeWithNewReply = makeSession({
+      id: 'future-snooze',
+      lastMessageAt: 3_500,
+      lastReadAt: 1_000,
+      snoozedUntil: 50_000,
+    });
+
+    const allSessions = [
+      localUnread,
+      parentReadWithUnreadChild,
+      openUnreadChild,
+      closedUnreadChild,
+      bothUnreadParent,
+      bothUnreadChild,
+      wokenSnooze,
+      futureSnoozeWithNewReply,
+    ];
+    const sessionById = new Map(allSessions.map((session) => [session.id, session]));
+    const childSessionsByParent = buildChildSessionsByParent(allSessions);
+
+    const chains = planSidebarMarkAllRead(
+      [
+        { id: localUnread.id, latestMessageAt: localUnread.lastMessageAt },
+        { id: localUnread.id, latestMessageAt: localUnread.lastMessageAt },
+        {
+          id: parentReadWithUnreadChild.id,
+          latestMessageAt: parentReadWithUnreadChild.lastMessageAt,
+        },
+        { id: bothUnreadParent.id, latestMessageAt: bothUnreadParent.lastMessageAt },
+        { id: wokenSnooze.id, latestMessageAt: wokenSnooze.snoozedUntil },
+        {
+          id: futureSnoozeWithNewReply.id,
+          latestMessageAt: futureSnoozeWithNewReply.lastMessageAt,
+        },
+      ],
+      sessionById,
+      childSessionsByParent,
+      nowMs
+    );
+
+    expect(chains).toEqual([
+      [{ sessionId: localUnread.id, lastMessageAt: 5_000 }],
+      [{ sessionId: openUnreadChild.id, lastMessageAt: 4_000 }],
+      [
+        { sessionId: bothUnreadChild.id, lastMessageAt: 6_000 },
+        { sessionId: bothUnreadParent.id, lastMessageAt: 7_500 },
+      ],
+      [{ sessionId: wokenSnooze.id, lastMessageAt: 8_000 }],
+      [{ sessionId: futureSnoozeWithNewReply.id, lastMessageAt: 3_500 }],
+    ]);
+  });
+});

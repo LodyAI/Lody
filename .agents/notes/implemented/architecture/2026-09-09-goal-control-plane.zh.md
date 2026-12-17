@@ -116,7 +116,7 @@ CLI：传输选择对仅改状态的操作优先使用请求；即便 agent 把�
 
 未验证：真实 Codex 会话对真实 goal 的暂停与恢复，以及消费已发布 `acp-extension-core` 的托管运行时构建路径。
 
-后续更正（2026-09-10）：[独立评审与消融](../simplification/2026-09-10-goal-control-ablation.zh.md)发现了启动
+后续更正（2026-09-10）：独立评审与消融发现了启动
 ack、跨传输取代与冷会话状态控制方面的缺口。上文的宿主更正处理了这些结论，以及
 [PR #554](https://github.com/LodyAI/Lody/pull/554) 中报告的「三次等待即丢弃」问题。新的回归测试以延迟的
 provider 执行真实的宿主 turn 生命周期，验证会话历史中的失败记录，并针对冷会话状态控制演练 AgentClient 的

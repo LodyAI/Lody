@@ -3,9 +3,17 @@
 Conversation rendering for a Session: the message stream, assistant turn folding,
 the outline rail, and the markdown/terminal/file content surfaces.
 
-Builtin DeepSeek Harness keeps thought prose in expandable activity groups, including
-a default-open Thought disclosure for groups without tools; explicit collapse is retained. Provider visibility is part of the
-virtual-row cache identity; other providers retain their existing filtering.
+Every provider groups adjacent thoughts and tool calls in one default-closed disclosure.
+Explicit toggles remain respected. Thought prose
+uses the same Markdown typography as ordinary answers, aligned with its disclosure
+label and shown in secondary text color; tool
+labels and details retain their compact process styling. While streaming,
+intermediate prose stays visible in order. When the turn finishes, the final contiguous text run before trailing attachments,
+plans or notices stays visible, and the shared work disclosure folds earlier prose and tools;
+expanding it restores their order and independent disclosure states. Interrupted
+turns without an answer remain visible. Duration follows the shared header/footer
+policy. Group identity follows its first entry, so appended tools and thoughts preserve the reader’s expansion choice. This is
+presentation only: stored thought/text types and provider delivery remain unchanged.
 
 Binding rules live in [AGENTS.md](AGENTS.md); this file is the directory index and
 the reasoning behind those rules.
@@ -14,11 +22,12 @@ the reasoning behind those rules.
 
 | Area                    | Owner                                                                                             | Contract                                                                                |
 | ----------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Stream                  | `view.tsx`, `build-chat-stream-items.ts`                                                          | Stable Virtua rows and scroll.                                                          |
+| Stream                  | `view.tsx`, `build-chat-stream-items.ts`                                                          | Stable rows and the conversation scroll engine.                                         |
 | User rows               | `view.tsx`                                                                                        | Multi-member sender metadata and desktop profile.                                       |
 | Turns                   | `assistant-turn-render-blocks.ts`                                                                 | Activity groups and foldable segments.                                                  |
 | Outline                 | `conversation-outline-*`                                                                          | Round ticks and navigation.                                                             |
 | Image sharing selection | [`message-selection.tsx`](message-selection.tsx)                                                  | Temporary message selection, drag rectangle, range modifiers, and edge scrolling.       |
+| Chat quotes             | [`message-quote-action.tsx`](message-quote-action.tsx)                                            | Portal action over a retained native prose selection, outside viewport layout.          |
 | Typography              | [`conversation-font-size-classes.ts`](conversation-font-size-classes.ts), `markdown-renderer.tsx` | Shared text roles; explicit preview size and compact tool prose without nested scaling. |
 | Spacing and surfaces    | [`conversation.tokens.stylex.ts`](conversation.tokens.stylex.ts), [`surface.ts`](surface.ts)      | Themeable conversation anatomy, activity rows and user bubbles.                         |
 
@@ -41,7 +50,7 @@ the reasoning behind those rules.
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
   Conversation paragraphs use start alignment during and after streaming; see
-  [conversation Markdown alignment](../../../../../specs/conversation-markdown-alignment.md).
+  [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
@@ -69,20 +78,42 @@ the reasoning behind those rules.
   `session-link-context.tsx`'s explicit-target deep-link dispatch for both same-
   and cross-workspace links. Ordinary related-session navigation remains separate
   so its last-active-tab restoration cannot override a resource destination.
+  Trusted HTTP(S) session URLs for the current workspace also dispatch their exact
+  conversation in-app on an ordinary click, including a selected child tab. Other
+  workspaces, external origins and modified clicks retain external navigation.
   Without live navigation, or on a read-only share, the chip is inert.
   Message/plan copy and UI/CLI Markdown exports normalize prose references using
   shared `session-link-export`, preserving code examples and stored history.
   Only a known source workspace supplies a missing ID; anonymous readers do not
   borrow the viewer's workspace.
+- Conversation file links use `agent-file-link-context.ts`: absolute paths render
+  immediately, while relative candidates keep their original text/code until the
+  owning Session's file index confirms an exact path. The conversation boundary
+  borrows the existing shared index only when a relative candidate appears; leaf
+  subscriptions update presentation without reparsing Markdown. Opening goes
+  directly to the known path, retaining anchors. Copy uses the authored path,
+  without worktree discovery; Codex cards retain their original unencoded path.
+  `MarkdownCodexFileCitations.IndexedPaths` shows confirmation and removal.
+- `plan-surface.ts` resolves plan approval text from nonempty `rawInput.plan` first,
+  then the first nonempty content text block. Claude result updates can replace
+  content with a rejection message while retaining the original plan input.
+  This also restores historical rejected cards without rewriting session data.
+  Content-only adapters retain their fallback; a separate `proposed_plan` row
+  still suppresses the card's duplicate. See the
+  [rejected-plan fix](../../../../../.agents/notes/implemented/bug-fix/2026-10-22-claude-rejected-plan-display.md).
 - `message-content-guards.ts` gates which shared `MessageContent` variants render.
 - `assistant-turn-timing.ts` builds the turn popover's timing rows (Started,
   Ended, Duration, and Last update for a running turn) and the live status
   line's "no output for N m" suffix. Durations reuse the "Worked for" resolvers.
   "Running" means presence reports the session active (`liveTurnActivity`),
-  never an unfinished history entry. The age reads `ConversationView.lastUpdateAt`,
-  an in-memory stamp of backend history notifications. It counts only inside the
-  live window from `hooks/use-history-live-window.ts`, which the session page
-  opens each time room sync becomes live. Otherwise the row states a reason:
+  never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
+  (in-memory stamp of backend history notifications, counting inside the live
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
+  (whole seconds since the daemon's last visible output, relative to `updatedAt`,
+  recorded in memory and piggybacked on existing presence heartbeats/transitions
+  so switching windows, reconnecting, or opening cold still shows the real
+  last-update time). Otherwise the row states a reason:
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
@@ -90,7 +121,11 @@ the reasoning behind those rules.
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
   this derived value into parent state through an effect. The query retains the
-  empty-entry and duplicate-id rules and does not hydrate message bodies.
+  empty-entry and duplicate-id rules and does not hydrate message bodies. Post-switch
+  fork blocking (`lastAgentSwitchedTurnIndex`) inspects both hydrated `message`
+  rows and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`,
+  and `InlineNoticeDividerRow` renders both `agent_switched` and
+  `resume_from_external_chat_history` inline dividers.
   [Decision](../../../../../.agents/notes/implemented/simplification/2026-10-13-completed-assistant-derived-state.md).
 - The scroll engine also bounds synchronous unsettled commits across transaction
   restarts. Budget exhaustion records `update-loop`, then reaches the existing
@@ -105,8 +140,7 @@ the reasoning behind those rules.
 - `chat-failed-error-report.ts` owns raw error extraction; `view.tsx`'s
   `AgentNoticeBanner` renders warnings and failures, and
   `build-chat-stream-items.ts` folds them onto the emitting turn. Invariants live
-  in [agent-notices.md](agent-notices.md). `chat-failed-detail-dialog.tsx` is the
-  retired modal, no longer reached from the conversation.
+  in [agent-notices.md](agent-notices.md).
   `terminal-component.tsx` / `terminal-preview.ts` own terminal output;
   `tool-call-detail.tsx` is an expanded tool step's sheet.
   `tool-call-command.ts` formats its command and suppresses text echoes whose
@@ -191,7 +225,7 @@ is streaming or waiting for permission. `AssistantTurnAlignment.stories.tsx`
 provides the same two states as Storybook interaction stories; its play function
 uses a synthetic upward wheel because a real scrollbar gesture is not reliable in
 the Storybook canvas.
-The [compact duration Spec](../../../../../specs/compact-duration-spacing.md)
+The [compact duration note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-compact-duration-spacing.md)
 defines locale-specific spacing for these labels.
 Turn timing is covered by `tests/assistant-turn-timing.test.ts` (rows, liveness
 states, thresholds, local-time formatting) and by `tests/agent-activity-row.test.tsx`
@@ -267,13 +301,70 @@ states, and the "no output" status).
   unmodified wheel is never taken either way:
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
 
+## Manual disclosures
+
+Opening or closing a work group, tool group, command detail or terminal detail
+switches the conversation to reading mode and holds the clicked header at its
+screen position. Expanding an inner activity group also records its segment's
+`WorkedGroup` as open when previously unset, so live-opened thoughts/tools stay
+open when the turn finishes and collapsing the inner group later does not fold
+the outer region out from under the clicked header (explicit outer toggles still win). This also applies at the bottom: manually inspecting work takes
+precedence over following new output. The reader can resume following by scrolling
+to the real bottom or using the scroll-to-latest control.
+
+Mobile also expands in place. If the details would start entirely below the
+viewport, it reveals up to 96px (at most a quarter of the viewport), keeping the
+header visible. Already visible details cause no adjustment. Closing a long body
+near the end may need temporary space below the conversation to avoid a browser
+scroll-range clamp; the engine bounds it to one viewport and shrinks it as the
+reader scrolls or new output fills it.
+
+Headers opt in with `data-conversation-disclosure`: `group` details become sibling
+rows, while `inline` details expand within their row. The scroll adapter captures
+the header before React changes the body, then the engine's ordinary reading
+anchor owns all positioning. Mobile checks the actual detail position after the
+new layout settles, including inline body padding and a group header's removed
+tail reserve. Nested file links remain file actions.
+
+When an expanded work group (`WorkedGroupHeader` or `ActivityGroupHeader`) scrolls
+above the top edge below the session header, `sticky-work-group.ts` resolves the
+innermost active expanded range from virtual row metadata and the scroll handle's
+item-space geometry — including after virtualization unmounts the original header
+row — and pins a matching summary control overlay below `--conversation-top-inset`.
+A worked group's span stops before non-folded prose so final answers are never
+occluded; leaving a group or meeting the next expanded group pushes the bar out
+with a `translateY` transform. Collapsing from the sticky control anchors the
+inline header at the top edge (or directly beneath an active parent sticky header
+for nested activity groups) via `preserveDisclosure` and transfers keyboard focus
+back to the collapsed inline button with `preventScroll: true`.
+
+`tests/conversation-scroll-engine.test.ts` covers header anchoring, sticky
+unmounted-header collapse, later output, bounded collapse space and mobile reveal
+thresholds. `tests/chat-virtual-rows-identity.test.ts` covers sticky work-group
+range bounds, nested handover, and collapse targets.
+`tests/engine-conversation-scroller.test.tsx` covers real click/state commits and
+keyboard focus. `tests/e2e/conversation-scroll-engine.spec.ts` exercises the actual
+command details in the `CommandDisclosureDesktop` and `CommandDisclosureMobile`
+stories and sticky work-group headers in `StickyWorkGroupSummary`. Native device
+touch acceptance remains separate from browser coverage.
+
 ## Subagent tasks
 
 `subagent-task-panel.tsx` renders a turn's `subagent_task` items as one card of
-ruled rows. A row's first line is the task and its time; a running task adds a
-second line with its latest step, taken from the last `run.items` entry, then
-`run.progress`, then the legacy `summary`/`lastToolName`, so older tasks keep
-working. A row opens the panel's ONE dialog by task id (not a snapshot), so a
+ruled rows. A row shows the task and its time, followed by any reported model
+and reasoning effort. The dialog header shows the same configuration alongside
+status and usage. Both surfaces read the child's run snapshot or the model on a
+legacy task row. Each missing field is omitted. A running task also shows its
+latest step from the last `run.items` entry, then `run.progress`, then the legacy
+`summary`/`lastToolName`. While any task is pending or running, the finished turn
+keeps this panel after its answer. Once every task is terminal, the panel returns to the
+folded work details. When a turn has both agent runs and other tasks (shell
+commands, MCP tasks, monitors, scheduled wakeups), the rows split into a Subagents
+tab, selected first, and a Tasks tab; each tab shows a spinner while live and
+carries no count. `groupOf` infers the split from task types because `taskKind`
+marks backgrounding, not agent versus command
+([decision](../../../../../.agents/notes/implemented/feature/2026-10-28-subagent-task-tabs.md)).
+A row opens the panel's ONE dialog by task id (not a snapshot), so a
 streaming run keeps updating inside it and the view follows the end only while
 the reader is there. `subagent-run-history.tsx` groups `run.items` with the conversation's
 `buildAssistantTurnRenderBlocks`; `view.tsx` supplies the same activity headers,
@@ -322,31 +413,50 @@ already complete task data. Export/copy/replay use authoritative full readers.
 
 ## Creation progress
 
-`created-session-operation-card.tsx` owns each navigable child card and its title
-subscription; `view.tsx` renders progress and completion rows. The stable
-`operation_progress` row appears after target materialization and changes in place,
-so a long-running child is reachable before its Operation completes. Status comes
-from the creating Operation's target Turn, not later Session activity. Completion
-rows linked by `progressMessageId` show a summary without creating a second set of
-cards. Older histories without progress rows retain successful-target cards.
+`created-session-operation-card.tsx` owns each navigable target card and its title
+subscription; `view.tsx` renders progress and completion rows. Both `session_create*`
+and `session_chat*` Operations maintain a stable `operation_progress` row after target
+materialization and update it in place, so a long-running target is reachable before
+its Operation completes. Status comes from the originating Operation's target Turn, not
+later Session activity. Creation completion rows linked by `progressMessageId` show a
+summary without creating a second set of cards; `session_chat*` completions never link
+`progressMessageId` and retain `OperationReplyCard` (with reply preview and full-reply
+dialog). Older histories without progress rows retain successful-target cards.
 
 `created-session-list.tsx` uses the Subagent Task panel surface and ruled rows,
-with leading status marks and no repeated “Session created” labels. The header
-reports the total and expands/collapses lists longer than five rows; the default
-viewport holds five compact rows with internal scrolling. Expanded lists retain
-the Subagent Task panel’s 22rem height cap and internal scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure creation records (including
-separate MCP calls) under the first record's key; a different message or an
-unhydrated turn ends the group. The row retains its final turn index so visible
+with leading status marks and no repeated “Session created” labels. Create panels use
+`GitBranchPlus` with child-session counts (`data-created-session-list`); chat panels use
+`MessageSquare` with sent-message counts (`data-sent-message-list`) and announce the
+initial `created` status as “Sent”. The header reports the total and expands/collapses
+lists longer than five rows; the default viewport holds five compact rows with internal
+scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
+scrollbar. Controls use `@lody/ui`.
+`buildChatVirtualRows` combines consecutive pure progress records of the same kind
+(`create` vs `chat`, including separate MCP calls) under the first record's key without
+ever merging create and chat rows together; a different message or an unhydrated turn
+ends the group. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
+Completion summaries aggregate the original item results: all-failed batches show
+failure, all-cancelled batches show cancellation, and mixed outcomes show counts.
+Progress deduplication hides duplicate creation cards without removing successes from those
+counts. A result envelope alone does not imply successful work.
 See the [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-created-session-list.md).
 
 Coverage: `SessionRelationCard.stories.tsx`, `tests/session-relation-card.test.tsx`,
 and CLI `tests/operation-progress-history.test.ts`. The latter uses real Loro Mirror
 validation and snapshot reloads, because schema-free document fakes cannot detect
 a missing persisted-history message variant.
+
+`settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
+written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
+settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
+header, clean title + agent/role rows (no per-row checkmarks, optional deferred label),
+and a centered bottom "Show more" / "Show less" disclosure row when more than five
+targets are present; consecutive pure settled rows coalesce in `buildChatVirtualRows`.
+In a settled child conversation (`sourceSession` present) or self-settle, it renders an
+inline dashed divider notice with clickable parent navigation and ellipsis truncation.
 
 ## Native text selection
 
@@ -357,14 +467,40 @@ follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
+The chat quote action floats above the first visible selected line on desktop,
+centered on that line, and stays beneath modal backdrops and panels. It measures
+its rendered size, flips below the selection when there is no room above, and
+stays inside the conversation and safe viewport bounds. On touch browsers it
+docks at the bottom edge of the message area to stay clear of the OS selection
+callout; in Capacitor native shells (`lodySelectionMenu` on iOS,
+`LodySelectionMenu` on Android) it injects Quote directly into the OS selection
+menu and hides the web floating button. A
+continuous selection may span text rows of the same turn when every intervening
+row is mounted and contains quoteable text. Other cross-region selections request
+separate quotes rather than capturing an incomplete or unrelated interval. The
+[multi-row quote note](../../../../../.agents/notes/implemented/bug-fix/2026-11-04-multi-row-message-quotes.md)
+records the boundary and its trade-off. `message-quote-markdown.ts` converts the
+selected rendered content to a Markdown snapshot, preserving supported formatting,
+code lines and math source for the preview and Agent-bound text. It reconstructs
+Markdown from rendered content; it does not promise byte-identical source syntax.
+Clicking Quote inserts directly at the composer's last used caret and returns focus
+there. Questions are typed in the main composer. Its height follows the committed
+editor layout; after reaching the row limit, internal scrolling keeps the caret
+visible. Clicking a sent quote chip reverse-matches earlier turns via
+`message-quote-navigation.ts`, expands folded work or collapsed user text when
+needed, scrolls to the original passage and highlights it transiently (via CSS
+Custom Highlight API with a block-level fallback), opening a read-only Markdown
+snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
+includes caret/growth and scrollable-draft stories.
+
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.
 
 ## Message authors
 
 `message-author-identity.tsx` renders frozen Agent/Role identity in input avatars.
-Assistant replies do not show an author identity entry or its popover. It reads no catalogs or source documents. Human profiles remain
-in `view.tsx`; execution controls continue to describe the receiving turn. The
+Assistant replies do not show an author identity entry or its popover. It reads no catalogs or source documents. When session navigation is available, `view.tsx` also renders an inline source-conversation return link in the user message metadata row using the cached session title (or the generic source label). Human profiles remain
+in `view.tsx`, shared by `PendingMessageRow` and `UserMessageRowView` across local send, attachment preparation and hydrated history, and gated on multi-member workspaces ([human sender identity](../../../../../.agents/notes/implemented/feature/2026-09-08-chat-sender-identity.md)); execution controls continue to describe the receiving turn. The
 [identity contract](../../../../../specs/message-author-identity.md) defines capture,
 recovery and legacy behavior.
 

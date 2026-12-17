@@ -16,10 +16,43 @@ session's workspace root; absolute/home paths need no root. Remote targets retai
 bounded Machine RPC reads. Indexing and saving still require the daemon. See the
 [implementation decision](../notes/implemented/bug-fix/2026-10-16-daemon-independent-local-file-preview.md).
 
-Relative Markdown links first resolve candidates across the session root and its
-nested Git worktrees: a unique match opens directly, several show a picker, and the
-chosen canonical path becomes the viewer identity. Old daemons and failed Git
-discovery fall back to the session root. Tree/Diff and explicit paths skip this.
+Conversation Markdown treats relative paths as candidates until the owning Session
+confirms an exact file; absolute paths need no index. When the target daemon advertises
+`codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
+`code-collab/check-paths` via `code-collab-on-demand.ts` (`createFileLinkPathCheckController`
+and `checkMultiRootSessionPaths`) without opening the `:fi:` Flock; older daemons fall back
+to the owning Session's file-index Flock. Quick Open, `@` file mentions, and the Files tree
+also use `code-collab/search-files`, `code-collab/list-dir`, and `code-collab/check-paths`
+on demand when supported, skipping eager `:fi:` Flock acquisition when only those queries
+are needed, while keeping one stable `CodeCollabSessionFileProvider` instance across updates
+(syncing Flock snapshots in `useIsomorphicLayoutEffect` before child `useEffect`s run).
+On-demand `searchFiles` and `initializeDirectory` reject explicitly on timeout or transport
+error instead of silently returning `[]` or falling through to Flock-only `initDirectory`,
+so mention caches stay retryable and the Files tree renders an explicit retry control.
+Multi-root on-demand search and path checks use `Promise.allSettled` and wire-limit chunking
+(`maxCheckPaths = 128`) so one unhealthy root never discards answers from healthy roots.
+In `SessionConversationDiffPanel`, `isPathExpanded` is the single source of truth for both
+`useDiffViewport` loading and controlled `DiffFileBlock` open state, preventing desync when
+focus/mode changes reset overrides. `diff-blob-client.ts` binds verified memory-cache skips
+to the exact `CodeCollabDiffBlobKey` (`WeakMap<Uint8Array, CodeCollabDiffBlobKey>`), and
+`DiffBlobCache` drops cached `IDBDatabase` handles on `InvalidStateError` so the next read
+reopens cleanly. Clicking opens the
+known target directly, without Git worktree discovery. Invalid targets copy the
+original path and show copy feedback. The context-menu Copy Path action also copies
+the authored path directly, independent of index/daemon availability. Line anchors
+are navigation metadata, not part of the copied path. The
+[nested-worktree discovery protocol](../notes/implemented/bug-fix/2026-10-21-nested-worktree-file-links.md)
+remains available to explicit protocol callers; conversation clicks and menus do
+not invoke it. A failed conversation index attempt records the original error and
+releases its optional cache lease, so the next Files/Changes acquire can rebuild
+the failed resource. Link confirmation resumes when the conversation is shown
+again; it does not run a background retry loop.
+
+Rendered Markdown file previews enable Session links only when their caller supplies
+the navigation switch. SessionDetail derives it from the same callback used by chat.
+SessionFileContentView wraps both file-provider paths in SessionLinkProvider, which
+dispatches exact destinations through the existing deep-link mechanism. Standalone
+viewers default to inert links. [Decision and limits](../notes/implemented/bug-fix/2026-10-22-markdown-preview-session-links.md).
 
 - Diff page: `session-conversation-diff-panel.tsx`, data from
   `use-session-conversation-diff-data.ts`. Each file title copies the
@@ -29,6 +62,18 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
 - The Changes sidebar's Types view keeps the filename prominent and shows its
   parent workspace path beneath it, so similarly named files remain identifiable
   without relying on a hover-only title.
+  Opening the desktop list or mobile files-level changes sheet requests the complete
+  Branch manifest through the existing paged transport. This also applies to visible
+  split panels and reopening a list. Loading and failed/incomplete comparisons remain
+  explicit; the bounded file index only seeds the provider. File bodies stay deferred
+  until opened. The existing supported-file limit bounds manifest collection, and
+  older daemons retain their inline transport, whose `truncated` flag describes
+  deferred file bodies while its file list remains complete.
+  The legacy client combines the main and additional roots into one displayed
+  path set. Non-Git additional roots are omitted from the uncommitted scope.
+  A completed list supplies its text totals and file count to the composer. Unknown
+  line counts show a file count there. Shared session metadata retains its existing
+  publication path.
   Mobile change-stat presses open this same Types/Files list in
   `SessionMobileDiffDrawer`; selecting a canonical path enters the All Changes diff
   with the full path set and a fresh focus request. First-level browsing does not
@@ -36,13 +81,38 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   diff's state, with its hidden reads paused. Direct conversation-file and comment
   navigation still enters the precise diff directly. Both levels share one modal
   and the existing enclosing-session popup host.
-- All Changes compares the resolved merge-base against disk by default. Its header
-  can switch to an uncommitted scope (`HEAD` against disk, including staged,
-  unstaged and untracked non-ignored files) and names the resolved base in both
-  modes. The control is hidden when the machine does not advertise
-  `codeCollabAllChangesScope`; non-Git and unborn worktrees report an explicit
-  unavailable state
+- For worktree Sessions, All Changes compares the resolved merge-base against disk
+  by default, and its header can switch to an uncommitted scope (`HEAD` against
+  disk, including staged, unstaged and untracked non-ignored files) while naming
+  the resolved base in both modes. For non-worktree Sessions (direct local
+  checkouts, plain chats, and extra `additional`/`link` roots; classified via
+  `isWorktreeSessionMeta` on the workspace owner), change tracking — file index,
+  `diffStats`, Changes list, manifests, and All Changes diffs — defaults to
+  uncommitted-only (`HEAD` against disk in Git repos, still falling back to
+  `diff-store` outside Git or before the first commit); the diff header hides the
+  `Branch`/`Uncommitted` toggle and labels Git comparisons with `HEAD`. For
+  worktree Sessions, the control is hidden when the machine does not advertise
+  `codeCollabAllChangesScope`, and explicit `uncommitted` requests on non-Git or
+  unborn worktrees report an explicit unavailable state
   ([decision](../notes/implemented/feature/2026-10-19-all-changes-diff-scope.md)).
+  Equal text does not establish that a Git file is unchanged: current-diff readers
+  also compare file state against that same repository and pinned base, preserving
+  mode-only changes. Binary placeholders carry no content identity. Git comparison
+  failures remain per-file retryable results instead of hiding the path as unchanged.
+  Historical turn diffs continue to use stored evidence exclusively.
+- Historical diff failures retain the requested turn on Web, Electron, and native
+  iOS/Android. The native runtime passes unavailable reasons/messages to its
+  existing notice UI instead of requesting the current workspace diff. A separate
+  current/All Changes request remains available; later workspace edits cannot
+  replace an unavailable turn. See the [transport decision](../notes/implemented/architecture/2026-10-31-remote-diff-transport.md).
+- The composer and session sidebar's `diffStats` describe the default workspace
+  comparison, including uncommitted edits, independently of PR association. Code
+  Collab summarizes the complete comparison before trimming the shared index and
+  publishes through `WorkspaceGitService.publishDiffStats`; Git branch/status
+  probes do not replace those totals. Turn summaries and their viewable before/after
+  contents come from the same stored Agent edit evidence. A turn without captured
+  edits has no new file card; terminal-only workspace changes still appear in
+  All Changes. The additive `allChange.files` counts complete changed paths independently of text-line availability. The composer shows text totals when positive and a file count for zero-line changes. See [statistics ownership](../notes/implemented/architecture/2026-11-14-workspace-diff-stat-ownership.md).
 - Diffs opened with a precise file focus open only that file by default; the other
   cards start collapsed and remain individually expandable. A base (All Changes)
   diff opened without a focus starts with every card collapsed, while a direct
@@ -61,7 +131,8 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   the default container of every modal.
 - Multi-file diff panels keep filename shells and expansion state mounted, but
   load turn/deferred snapshots and mount code bodies only near the scrollport
-  (600px overscan, with an explicit file focus always included). Hidden panels
+  (600px overscan, with an explicit file focus always included); in All Changes (`base`)
+  mode, collapsed cards defer per-file diff loads until expanded. Hidden panels
   pause new reads. `use-diff-viewport.ts` preserves the visible file's offset when
   earlier bodies grow; at the bottom it anchors the last visible file. Measured
   body placeholders preserve space when code leaves the viewport. Bodies with
@@ -91,6 +162,8 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   the cursor at line 1 and cancel navigation. The line decoration uses Monaco's
   themed `rangeHighlight` class. See the
   [first-click navigation fix](../notes/implemented/bug-fix/2026-10-05-file-link-line-navigation.md).
+  Find action tooltips stay on one line while Find is open to prevent overlap in
+  narrow editors; see the [tooltip decision](../notes/implemented/bug-fix/2026-09-16-session-monaco-find-tooltip.md).
   The save hook compares the complete editor text with the accepted open/refresh
   snapshot or successful save result. Undo to that baseline clears Unsaved, disables
   Save, enables Refresh and releases leave protection; redo restores pending edits.
@@ -151,14 +224,17 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   memoized rows, so they must stay referentially stable, and only FILE rows get
   a menu (`item.children === undefined`; `hasChildren` is false for an empty
   directory too).
-- Videos use the static `SessionFileVideoPreview` with native controls and inline
-  mobile playback. `video-file-preview.ts` recognizes container candidates, not
-  codec guarantees. Provider bytes become typed object URLs; local resource URLs
-  go directly to the media element. Deactivation destroys the player and releases
-  its blob; document visibility pauses background playback without auto-resuming.
-  Media errors preserve the file-action notice. Remote binary limits still apply;
-  the player adds neither a transport nor transcoding. The mobile project file
-  browser shares the player. Intent: [local file links](../../specs/local-file-link-actions.md).
+- An active session viewer opts into [paid ranges](../notes/implemented/bug-fix/2026-10-26-paid-file-download.md)
+  on `too_large` for raster images, audio, video, PDFs and modern Office files.
+  The viewer passes `previewSignal` to `openFile` and aborts on hide or replacement.
+  The provider picks the limit from the resolved path. The collector checks the
+  actual size before allocation and discards late ranges. Binary and paged
+  results evict all text cache aliases. Markdown resources keep the single-response budget.
+  `SessionFileMediaPreview` uses native audio controls and the shared video
+  player. Both consume authorized resource URLs or complete typed blobs.
+  `useMediaSource` pauses playback in the background and releases the decoder on
+  unmount. The preview owns and revokes its blob URL. Decode failures
+  retain file actions. See [local file links](../../specs/local-file-link-actions.md).
 - Session PDFs use the PDF.js paged viewer. Electron's `lody-resource://` URL is a
   custom scheme; PDF.js's URL loader only enables its network range reader for
   HTTP(S), so passing that URL directly can consume the whole file. Use
@@ -166,31 +242,66 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   local resource service classifies `.pdf` paths as binary `application/pdf` and
   exposes `Accept-Ranges` and `Content-Range` to the cross-origin renderer. Do not
   copy local PDF bytes into a renderer snapshot. PDF.js virtualizes page rendering,
-  and the viewer caps each page canvas at 8 megapixels. Remote/provider binary
-  limits remain unchanged; parse and read failures return to the existing binary
+  and the viewer caps each page canvas at 8 megapixels. Remote PDFs use complete bytes.
+  Parse and read failures return to the existing binary
   notice with its file actions. The viewer starts at fit width and offers page
   thumbnails, direct page entry, quarter-turn rotation, zoom modes and percentages,
   and expandable search. Thumbnail rendering follows the visible sidebar range;
-  file actions remain in the existing side-panel menu.
+  file actions remain in the existing side-panel menu. The PDF viewer owns its
+  scrollport in a definite-height panel and reapplies fit zoom on resize; see
+  [PDF side-panel layout](../notes/implemented/bug-fix/2026-10-24-pdf-side-panel-layout.md).
   Keep the project-owned, bundled Worker entry and its `WorkerMessageHandler`
   export for the main-thread fallback. Clear the viewer document before aborting
   its lifetime. The PDF.js patch makes global selection listeners belong to all
   live text layers, so closing one viewer cannot disable another; removing the
   final layer releases them. Preserve these responsibilities on dependency
   upgrades. See [PDF Worker and listener ownership](../notes/implemented/bug-fix/2026-10-17-pdf-worker-build-compatibility.md).
+- Mobile session file viewers open read-only, including when a retained drawer
+  is reopened. The toolbar explicitly enables editing for writable files and can
+  return to read-only without discarding drafts; pending saves and conflicts stay
+  actionable in either mode. Desktop viewers retain their existing editing default.
 - Markdown file viewers copy the latest complete source text (including unsaved
-  editor changes) from the top toolbar. On mobile, source mode uses the native
+  editor changes) from the top toolbar. Detached previews use the popup window
+  for both the Clipboard API and the selection fallback so the copy runs in the
+  focused document. On mobile, source mode uses the native
   text surface instead of Monaco so long-press keeps the OS selection menu;
-  rendered Markdown must opt into native selection through
-  `data-native-selection-allow`.
+  rendered Markdown is selectable through `MarkdownRenderer`'s
+  `data-text-selectable` marker.
 - v2 semantics for file tree, All Changes, refresh/save conflicts, and CLI-local
-  turn diff RPC: `specs/code-collab-v2.md`.
+  turn diff RPC: `packages/shared/src/code-collab.ts`.
+- Content-addressed diff transport is capability-gated by `codeCollabDiffBlobs` v1: paged manifests
+  identify immutable Git/store/disk bytes and leave All Changes bodies deferred
+  until visible. Reads assemble raw byte ranges, verify the full hash, then decode.
+  Whole-list manifests omit patches. Opening a large remote file requests its
+  single-file manifest and bounded partial patch; Pierre's expand action
+  hydrates full files through the same verified cache. Ordinary remote blobs use
+  bounded IndexedDB; protected/local blobs stay in memory. Opaque file generations
+  invalidate individual entries even if line counts stay equal; comparison-base
+  changes and the first publication after restart invalidate changed paths. Opens
+  revalidate metadata even with unchanged index hints. Writer diff activity separately
+  renews index publication; encrypted diff calls retain writer authority and execution claims. Hunk-budget overflow falls back
+  to full blobs. Expired context loaders renew once; changed identities refresh the
+  entire comparison and base header. Other expansion failures offer retry. Unsupported
+  non-regular files, operational errors and file-read containment refusals stay local
+  to their file; request authorization and validation still reject. A descriptor
+  capture retries single-file stale errors once; permission refusals retain their
+  category. Completed Branch manifests update the
+  provider's live Changes list and notify the sidebar summary without awaiting
+  history or writing shared Flock rows. Failed/partial/superseded results and other
+  scopes cannot replace that list. Comparison refresh retains the coherent old
+  batch until its manifest completes, reuses unchanged content/viewer context,
+  preserves card state and viewport anchoring, and remounts only a failed viewer
+  on retry. Partial loaders stay out of the immutable turn cache.
+  Older machines keep the existing RPCs. See the
+  [transport decision](../notes/implemented/architecture/2026-10-31-remote-diff-transport.md)
+  and [protocol/privacy draft](../../specs/remote-diff-delivery.md).
 - DOCX, XLSX, and PPTX enter through the static `SessionFileOfficePreview` shell.
   An active preview schedules a bounded read at idle and then imports only that
   format's renderer and worker-backed engine. The local resource URL is read
-  into at most 25 MiB; remote providers must first pass their own binary limit.
+  into at most 25 MiB. Remote Office transfers enforce the same viewer limit.
   Hiding the panel aborts the read and discards a late import. XLSX uses a
-  read-only virtual grid, DOCX requires worker parsing, and PPTX virtualizes its
+  read-only virtual grid with a bottom worksheet tab bar and an all-sheets menu
+  for multi-sheet workbooks, DOCX requires worker parsing, and PPTX virtualizes its
   slide list. Parse failures return to the file-action notice. Legacy `.doc`,
   `.xls`, and `.ppt` are not parsed.
 - CSV and TSV keep the existing text `Source` tab. Their default table preview
@@ -213,7 +324,10 @@ discovery fall back to the session root. Tree/Diff and explicit paths skip this.
   the surface discards unfinished preparation. Context uses existing expandable
   text drafts and images use existing attachments. These are captured snapshots,
   without revision-aware source navigation. Existing image drafts can be marked
-  up and replaced after acceptance. See the [selection decision](../notes/implemented/feature/2026-10-17-document-selection-and-image-markup.md).
+  up and replaced after acceptance. Markup exports a size-bounded JPEG on white;
+  attachments sent without accepting markup keep their original format, and document crops stay PNG.
+  See the [selection decision](../notes/implemented/feature/2026-10-17-document-selection-and-image-markup.md)
+  and [markup JPEG decision](../notes/implemented/bug-fix/2026-11-03-image-markup-jpeg.md).
 - **Core viewers are intentionally NOT code-split** (file viewer, diff viewer,
   diff panel, inner Monaco/Markdown remain static imports). The old
   `lazy(() => import())` wrappers produced stale-chunk load failures in the

@@ -3,6 +3,38 @@ type DesktopAuthTransport = {
   fetch: (input: string | Request, init?: RequestInit) => Promise<Response>
 }
 
+function isEmptyCookieEntry(name: string, value: unknown): boolean {
+  return name.toLowerCase() === 'cookie' && (typeof value !== 'string' || value.trim().length === 0)
+}
+
+function copyHeadersWithoutEmptyCookie(headers: Headers): Headers | null {
+  if (!headers.has('cookie') || headers.get('cookie')) return null
+  const copy = new Headers(headers)
+  copy.delete('cookie')
+  return copy
+}
+
+function normalizeInitHeaders(headers: HeadersInit | undefined): HeadersInit | undefined {
+  if (headers === undefined) return headers
+  if (headers instanceof Headers) {
+    return copyHeadersWithoutEmptyCookie(headers) ?? headers
+  }
+  if (Array.isArray(headers)) {
+    const kept = headers.filter(([name, value]) => !isEmptyCookieEntry(name, value))
+    return kept.length === headers.length ? headers : kept
+  }
+  const entries = Object.entries(headers)
+  if (!entries.some(([name, value]) => isEmptyCookieEntry(name, value))) {
+    return headers
+  }
+  const cleaned: Record<string, string> = {}
+  for (const [name, value] of entries) {
+    if (isEmptyCookieEntry(name, value)) continue
+    cleaned[name] = value
+  }
+  return cleaned
+}
+
 // Keep Better Auth's response/cookie hooks and AbortSignal intact while using
 // Electron's Chromium transport, which honors system proxy and certificate trust.
 export function createDesktopAuthFetch(transport: DesktopAuthTransport): typeof fetch {
@@ -11,6 +43,16 @@ export function createDesktopAuthFetch(transport: DesktopAuthTransport): typeof 
     const signal =
       init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined
     signal?.throwIfAborted()
-    return transport.fetch(input instanceof URL ? input.toString() : input, init)
+    let request = input
+    if (input instanceof Request && init?.headers === undefined) {
+      const headers = copyHeadersWithoutEmptyCookie(input.headers)
+      if (headers) {
+        request = new Request(input, { headers })
+      }
+    }
+    const normalizedHeaders = init ? normalizeInitHeaders(init.headers) : undefined
+    const normalizedInit =
+      init && normalizedHeaders !== init.headers ? { ...init, headers: normalizedHeaders } : init
+    return transport.fetch(request instanceof URL ? request.toString() : request, normalizedInit)
   }
 }

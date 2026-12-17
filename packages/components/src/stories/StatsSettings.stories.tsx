@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useEffect, useMemo, useState } from 'react';
 import { StatsSettingsView } from '@/components/settings/stats-setting-pure';
@@ -11,6 +12,12 @@ import type {
   SettingsUsageRange,
   SettingsUsageTimelineData,
 } from '@/components/settings/settings-data-cache';
+const storyLayout = stylex.create({
+  section: {
+    'margin-inline': 'auto',
+    'max-width': '56rem',
+  },
+});
 
 /* Deterministic pseudo-usage so the charts render a believable shape without
    Math.random (stable across story reloads / visual regression). */
@@ -182,12 +189,14 @@ function Harness({
   empty = false,
   loading = false,
   noWorkspace = false,
+  partialCost = false,
   initialRange = 'day',
   latencyMs = 0,
 }: {
   empty?: boolean;
   loading?: boolean;
   noWorkspace?: boolean;
+  partialCost?: boolean;
   initialRange?: SettingsUsageRange;
   /** Simulates a slow query: data stays absent for this long, then arrives. */
   latencyMs?: number;
@@ -207,21 +216,24 @@ function Harness({
     [calendar, empty, range]
   );
 
+  const totals = partialCost
+    ? { ...data.totals, unpricedModels: ['demo-model', 'local-llm'] }
+    : data.totals;
   const loadingNow = loading || !settled;
   const resolved = !loadingNow && !noWorkspace;
 
   return (
-    <div className="mx-auto max-w-4xl">
+    <div {...stylex.props(storyLayout.section)}>
       <StatsSettingsView
         workspaceName="Acme Robotics"
         range={range}
         onRangeChange={setRange}
         ready={resolved}
-        totals={resolved ? (empty ? { tokens: 0, costUSD: 0 } : data.totals) : null}
+        totals={resolved ? (empty ? { tokens: 0, costUSD: 0 } : totals) : null}
         byModelBuckets={resolved && !empty ? data.byModelBuckets : []}
         byMemberBuckets={resolved && !empty ? data.byMemberBuckets : []}
         usageCalendar={resolved ? calendar : undefined}
-        usageTimeline={resolved ? timeline : undefined}
+        usageTimeline={resolved ? (partialCost ? { ...timeline, totals } : timeline) : undefined}
         workspaceId={noWorkspace ? null : 'ws_1'}
         loading={loadingNow}
       />
@@ -239,6 +251,7 @@ export default meta;
 type Story = StoryObj<typeof Harness>;
 
 export const Default: Story = { args: {} };
+export const PartialCost: Story = { args: { partialCost: true } };
 export const LongRange: Story = { args: { initialRange: 'total' } };
 export const Loading: Story = { args: { loading: true } };
 /** Loading placeholders resolve into the loaded view, like the real query. */

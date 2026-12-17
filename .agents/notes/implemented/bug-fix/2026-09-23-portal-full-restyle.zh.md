@@ -32,7 +32,7 @@ Translation: current
 
 ## 决策
 
-- `src/tailwind/index.css` 不再 `@source` 扫描 `konsta/react`、`konsta/shared`、`konsta/styles`。
+- `src/style/index.css` 不再 `@source` 扫描 `konsta/react`、`konsta/shared`、`konsta/styles`。
   实际只用到主题、safe-area 工具类和 `safe-areas` 钩子；减少了 417 个类（69KB），所有被标记为
   "仍被引用"的类都是误报，其真实的变体写法仍由我们自己的源码生成。
 - `lib/body-tail-sentinel.ts` 由 `routes/__root.tsx` 调用一次，在 `#root` 之后插入隐藏元素，使将来
@@ -135,4 +135,4 @@ Translation: current
 Konsta 的 `theme.css` 仍会导入全部 Konsta 样式；目前只证实这一条工具类有影响。还没有自动检查拒绝
 编译后 CSS 中未锚定的位置选择器。doc-meta 列表已变便宜（见上），但每次缓存更新仍以 O(会话数) 推导
 全部列表。侧边栏仍在 React 中渲染每一行，只是浏览器跳过了渲染工作。每次切换仍需渲染新对话（约 50ms 脚本）；相对时间的时钟 atom 跳动时仍会重新渲染所有侧边栏行；machine Flock 读取方在每次挂载时都会重新编码 version vector（约 4ms）。初始化的元数据扫描仍是一次同步 Flock 调用（这里约 700ms）；`scan` 没有
-limit/游标，无法在批次之间让出主线程。`includeRaw: false` 可省约 20%。相关滚动工作：[对话跟随模式](../architecture/2026-09-23-conversation-follow-modes.md)。
+limit/游标，无法在批次之间让出主线程。`includeRaw: false` 可省约 20%。相关滚动工作：对话跟随模式。

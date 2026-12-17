@@ -1,4 +1,11 @@
-import type { McpServer, CallToolResult, ToolAnnotations } from '@modelcontextprotocol/server';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import {
+  actionOfCall,
+  commandHelpReminder,
+  type LodyToolConfig,
+  type LodyToolExtra,
+  type LodyToolServer,
+} from './tool-help';
 import { z } from 'zod';
 
 export type SessionToolHandler = (args: unknown) => Promise<CallToolResult>;
@@ -6,24 +13,54 @@ export type SessionToolHandlers = Map<string, SessionToolHandler>;
 
 /** Registration owns validation for both the MCP transport and daemon IPC. */
 export function createSessionToolRegistrar(
-  server: McpServer,
+  server: LodyToolServer,
   route: (
     name: string,
     args: unknown,
     execute: () => Promise<CallToolResult>
   ) => Promise<CallToolResult>,
-  handlers?: SessionToolHandlers
+  handlers?: SessionToolHandlers,
+  afterExecute?: (name: string, result: CallToolResult) => Promise<CallToolResult>
 ) {
   return <T extends z.ZodObject>(
     name: string,
-    config: { title?: string; description?: string; inputSchema: T; annotations?: ToolAnnotations },
-    callback: (args: z.output<T>) => Promise<CallToolResult>
+    config: LodyToolConfig<T> & {
+      /**
+       * Calls that must run in the MCP process that received them (for example, one
+       * that needs this request's abort signal or the CLI account). They never cross
+       * daemon IPC, and a direct daemon call for them is rejected.
+       */
+      executeLocally?: (args: z.output<T>) => boolean;
+    },
+    callback: (args: z.output<T>, extra?: LodyToolExtra) => Promise<CallToolResult>
   ) => {
-    handlers?.set(name, async (args) => callback(await config.inputSchema.parseAsync(args)));
+    const { executeLocally, ...toolConfig } = config;
+    const invoke = async (parsed: z.output<T>, extra?: LodyToolExtra): Promise<CallToolResult> => {
+      const result = await callback(parsed, extra);
+      return afterExecute ? afterExecute(name, result) : result;
+    };
+    handlers?.set(name, async (args) => {
+      const parsed = await config.inputSchema.safeParseAsync(args);
+      if (!parsed.success) {
+        throw new z.ZodError([
+          ...parsed.error.issues,
+          {
+            code: 'custom',
+            path: [],
+            message: commandHelpReminder(name, actionOfCall(config.actions, args)),
+          },
+        ]);
+      }
+      if (executeLocally?.(parsed.data))
+        throw new Error(`Unsupported daemon Session tool call: ${name}`);
+      return invoke(parsed.data);
+    });
     const inputSchema: z.ZodObject = config.inputSchema;
-    return server.registerTool(name, { ...config, inputSchema }, async (args) =>
+    return server.registerTool(name, { ...toolConfig, inputSchema }, async (args, extra) => {
       // The SDK has already parsed MCP input; only direct daemon calls need parsing here.
-      route(name, args, () => callback(args as z.output<T>))
-    );
+      const parsed = args as z.output<T>;
+      if (executeLocally?.(parsed)) return invoke(parsed, extra);
+      return route(name, args, () => invoke(parsed, extra));
+    });
   };
 }

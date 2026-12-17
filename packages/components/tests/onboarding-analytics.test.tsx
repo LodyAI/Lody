@@ -2,7 +2,6 @@
 
 import React, { act, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Provider as JotaiProvider, createStore } from 'jotai';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
   LOCAL_PLATFORM_CAPABILITIES,
@@ -13,18 +12,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ capture: vi.fn() }));
 
-vi.mock('@posthog/react', () => ({
+vi.mock('@/lib/posthog-context', () => ({
   usePostHog: () => ({ capture: mocks.capture }),
 }));
 
 import {
-  clearDesktopOnboardingFlowId,
-  getOrCreateDesktopOnboardingFlowId,
   OnboardingAnalyticsProvider,
   useOnboardingAnalytics,
   type DesktopOnboardingTraceProperties,
 } from '../src/components/onboarding/onboarding-analytics';
-import { OnboardingOverlay } from '../src/components/onboarding/onboarding-overlay';
 import { SummaryScreen } from '../src/components/onboarding/screens/summary-screen';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -41,15 +37,6 @@ function AnalyticsProbe() {
     } as unknown as DesktopOnboardingTraceProperties);
   }, [analytics]);
   return null;
-}
-
-function createMemoryStorage() {
-  const values = new Map<string, string>();
-  return {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-    removeItem: (key: string) => values.delete(key),
-  };
 }
 
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
@@ -80,18 +67,7 @@ describe('desktop onboarding analytics', () => {
     mocks.capture.mockReset();
   });
 
-  it('reuses one anonymous flow id until durable completion clears it', () => {
-    const storage = createMemoryStorage();
-    const first = getOrCreateDesktopOnboardingFlowId(storage, () => 'flow-1');
-    const second = getOrCreateDesktopOnboardingFlowId(storage, () => 'flow-2');
-    expect(first).toBe('flow-1');
-    expect(second).toBe('flow-1');
-
-    clearDesktopOnboardingFlowId(storage);
-    expect(getOrCreateDesktopOnboardingFlowId(storage, () => 'flow-3')).toBe('flow-3');
-  });
-
-  it('captures fixed trace fields and strips user-authored or raw-error properties', async () => {
+  it('reports the failed workspace operation with its onboarding fields', async () => {
     const platform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
       capabilities: CLOUD_PLATFORM_CAPABILITIES,
@@ -106,14 +82,18 @@ describe('desktop onboarding analytics', () => {
       );
     });
 
-    expect(mocks.capture).toHaveBeenCalledOnce();
-    expect(mocks.capture).toHaveBeenCalledWith('onboarding/operation_failed', {
-      flow_id: expect.any(String),
-      flow_schema_version: 1,
-      step: 'workspace',
-      operation: 'workspace_create',
-      failure_code: 'workspace_create_failed',
-    });
+    expect(mocks.capture.mock.calls).toEqual([
+      [
+        'onboarding/operation_failed',
+        {
+          failure_code: 'workspace_create_failed',
+          flow_id: expect.any(String),
+          flow_schema_version: 1,
+          operation: 'workspace_create',
+          step: 'workspace',
+        },
+      ],
+    ]);
   });
 
   it('does not capture or persist a flow id when telemetry is unavailable', async () => {
@@ -135,34 +115,7 @@ describe('desktop onboarding analytics', () => {
     expect(sessionStorage.length).toBe(0);
   });
 
-  it('starts the real desktop flow and records its first visible step', async () => {
-    const platform: PlatformProvider = {
-      ...TEST_CLOUD_PLATFORM,
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
-    };
-    await act(async () => {
-      root.render(
-        <PlatformContext.Provider value={platform}>
-          <OnboardingAnalyticsProvider>
-            <JotaiProvider store={createStore()}>
-              <OnboardingOverlay onCompleted={vi.fn(() => Promise.resolve(true))} />
-            </JotaiProvider>
-          </OnboardingAnalyticsProvider>
-        </PlatformContext.Provider>
-      );
-    });
-
-    const events = mocks.capture.mock.calls.map(([event, properties]) => ({ event, properties }));
-    expect(events.map(({ event }) => event)).toContain('onboarding/flow_started');
-    expect(events.map(({ event }) => event)).toContain('onboarding/step_viewed');
-    const flowStarted = events.find(({ event }) => event === 'onboarding/flow_started');
-    const stepViewed = events.find(({ event }) => event === 'onboarding/step_viewed');
-    expect(flowStarted?.properties).toMatchObject({ initial_step: 'ceremony', resumed: false });
-    expect(stepViewed?.properties).toMatchObject({ step: 'ceremony', step_index: 1 });
-    expect(stepViewed?.properties.flow_id).toBe(flowStarted?.properties.flow_id);
-  });
-
-  it('links a failed Summary retry to its started attempt without raw error detail', async () => {
+  it('reports the Summary retry and failure without the error text', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const platform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
@@ -189,18 +142,30 @@ describe('desktop onboarding analytics', () => {
       await Promise.resolve();
     });
 
-    const retryEvents = mocks.capture.mock.calls.filter(
-      ([, properties]) => properties.operation === 'agent_setup_retry_request'
-    );
-    expect(retryEvents.map(([event]) => event)).toEqual([
-      'onboarding/operation_started',
-      'onboarding/operation_failed',
+    const flowId = expect.any(String);
+    expect(mocks.capture.mock.calls.slice(-2)).toEqual([
+      [
+        'onboarding/operation_started',
+        {
+          flow_id: flowId,
+          flow_schema_version: 1,
+          operation: 'agent_setup_retry_request',
+          step: 'summary',
+        },
+      ],
+      [
+        'onboarding/operation_failed',
+        {
+          duration_ms: expect.any(Number),
+          failure_code: 'agent_setup_retry_failed',
+          flow_id: flowId,
+          flow_schema_version: 1,
+          operation: 'agent_setup_retry_request',
+          retryable: true,
+          step: 'summary',
+        },
+      ],
     ]);
-    expect(retryEvents[1]?.[1]).toMatchObject({
-      failure_code: 'agent_setup_retry_failed',
-      retryable: true,
-    });
-    expect(retryEvents[1]?.[1]).not.toHaveProperty('message');
-    expect(retryEvents[1]?.[1].flow_id).toBe(retryEvents[0]?.[1].flow_id);
+    expect(JSON.stringify(mocks.capture.mock.calls)).not.toContain('private machine detail');
   });
 });

@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ACPSessionId, AcpSessionNotification, SessionId } from '@lody/shared';
-import type { AuthMethod, InitializeResponse, NewSessionResponse } from '@agentclientprotocol/sdk';
+import type {
+  AuthMethod,
+  InitializeResponse,
+  NewSessionResponse,
+} from '@agentclientprotocol/sdk/unstable';
 
 const connectionMocks = vi.hoisted(() => ({
   initialize: vi.fn(),
@@ -11,20 +15,30 @@ const connectionMocks = vi.hoisted(() => ({
   abort: new AbortController(),
 }));
 
-vi.mock('@agentclientprotocol/sdk', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@agentclientprotocol/sdk')>();
-  return {
-    ...actual,
-    ClientSideConnection: class MockClientSideConnection {
-      signal = connectionMocks.abort.signal;
-      initialize = connectionMocks.initialize;
-      newSession = connectionMocks.newSession;
-      loadSession = connectionMocks.loadSession;
-      resumeSession = connectionMocks.resumeSession;
-      request = connectionMocks.request;
-    },
-  };
-});
+vi.mock('../src/agent/drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/agent/drivers/v1/v1-driver')>()),
+  connectV1WireDriver: () => ({
+    protocolVersion: 1 as const,
+    signal: connectionMocks.abort.signal,
+    closed: new Promise<void>(() => {}),
+    close: vi.fn(),
+    rawRequest: connectionMocks.request,
+    request: connectionMocks.request,
+    rawNotify: vi.fn(),
+    initialize: (params: unknown) => connectionMocks.initialize(params),
+    newSession: (params: unknown) => connectionMocks.newSession(params),
+    loadSession: (params: unknown) => connectionMocks.loadSession(params),
+    resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    forkSession: vi.fn(),
+    listSessions: vi.fn(),
+    closeSession: vi.fn(),
+    deleteSession: vi.fn(),
+    setSessionConfigOption: vi.fn(),
+    setSessionMode: vi.fn(),
+    prompt: vi.fn(),
+    cancel: vi.fn(),
+  }),
+}));
 
 import { AcpAuthenticationRequiredError, AgentClient } from '../src/agent/agent-client';
 import type { Logger } from '../src/utils/logger';
@@ -49,13 +63,17 @@ const createSilentLogger = (): Logger => ({
   close: async () => {},
 });
 
-function createClient(agentType = 'kimi'): AgentClient {
+function createClient(
+  agentType = 'kimi',
+  onNativeWorkChanged?: (work: 'running' | 'background' | null) => void
+): AgentClient {
   return new AgentClient({
     sessionId: 'agent-client-auth-test' as SessionId,
     logger: createSilentLogger(),
     terminalManager: {} as never,
     agentConfig: { cliType: 'builtin', agentType },
     onUpdateMessage: vi.fn(),
+    onNativeWorkChanged,
     onRequestPermission: vi.fn(async () => ({
       outcome: { outcome: 'cancelled' as const },
     })),
@@ -84,6 +102,70 @@ describe('AgentClient Kimi authentication and resume', () => {
     connectionMocks.loadSession.mockResolvedValue({});
     connectionMocks.resumeSession.mockResolvedValue({});
     connectionMocks.request.mockResolvedValue({});
+  });
+
+  it.each(['new', 'load', 'resume'] as const)(
+    'publishes %s commands and applies only current-session changes',
+    async (mode) => {
+      const client = new AgentClient({
+        sessionId: 'commands' as SessionId,
+        logger: createSilentLogger(),
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: mode === 'resume' ? 'pi' : 'opencode' },
+        onUpdateMessage: () => {},
+        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      });
+      const availableCommands = [{ name: 'review-a', description: 'Review A' }];
+      connectionMocks.newSession.mockResolvedValue({ sessionId: 'commands-a', availableCommands });
+      connectionMocks.loadSession.mockResolvedValue({ availableCommands });
+      connectionMocks.resumeSession.mockResolvedValue({ availableCommands });
+      await client.startSession(
+        {} as never,
+        '/project-a',
+        mode === 'new' ? undefined : ('commands-a' as ACPSessionId)
+      );
+      expect(client.getAvailableCommands()).toEqual(availableCommands);
+      await client.sessionUpdate({
+        sessionId: 'commands-a',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [],
+        },
+      });
+      expect(client.getAvailableCommands()).toEqual([]);
+      await client.sessionUpdate({
+        sessionId: 'detached',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands,
+        },
+      });
+      expect(client.getAvailableCommands()).toEqual([]);
+      client.adoptPreparedSession({ sessionId: 'replacement' });
+      expect(client.getAvailableCommands()).toBeUndefined();
+    }
+  );
+
+  it('retains notification-only startup commands when the session response omits them', async () => {
+    const client = new AgentClient({
+      sessionId: 'commands' as SessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    connectionMocks.newSession.mockImplementation(async () => {
+      await client.sessionUpdate({
+        sessionId: 'commands-a',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'review-a', description: 'Review A' }],
+        },
+      });
+      return { sessionId: 'commands-a' };
+    });
+    await client.startSession({} as never, '/project-a');
+    expect(client.getAvailableCommands()).toEqual([{ name: 'review-a', description: 'Review A' }]);
   });
 
   it('marks live child observations unknown on transport loss and refuses orphan permissions', async () => {
@@ -170,7 +252,8 @@ describe('AgentClient Kimi authentication and resume', () => {
         state,
         backgroundTaskCount,
       });
-    const client = createClient('claude');
+    const observed: Array<'running' | 'background' | null> = [];
+    const client = createClient('claude', (work) => observed.push(work));
     connectionMocks.initialize.mockResolvedValue({
       ...initializeResponse(),
       agentCapabilities: { _meta: { lody: { sessionActivity: { version: 1 } } } },
@@ -189,6 +272,35 @@ describe('AgentClient Kimi authentication and resume', () => {
     expect(client.getNativeWork()).toBe('running');
     await activity('idle', 0);
     expect(client.getNativeWork()).toBeNull();
+    expect(observed).toEqual(['background', 'running', null]);
+  });
+
+  it('clears old native work when adopting a replacement ACP session', async () => {
+    const observed: Array<'running' | 'background' | null> = [];
+    const client = createClient('claude', (work) => observed.push(work));
+    connectionMocks.initialize.mockResolvedValue({
+      ...initializeResponse(),
+      agentCapabilities: { _meta: { lody: { sessionActivity: { version: 1 } } } },
+    });
+    await client.startSession({} as never, '/tmp');
+    await client.extNotification?.('_lody/session/activity_update', {
+      version: 1,
+      sessionId: 'new-session',
+      state: 'idle',
+      backgroundTaskCount: 1,
+    });
+
+    client.adoptPreparedSession({ sessionId: 'replacement' });
+    expect(client.getNativeWork()).toBeNull();
+    expect(observed).toEqual(['background', null]);
+
+    await client.extNotification?.('_lody/session/activity_update', {
+      version: 1,
+      sessionId: 'replacement',
+      state: 'running',
+      backgroundTaskCount: 0,
+    });
+    expect(observed).toEqual(['background', null, 'running']);
   });
 
   it('ignores activity levels from an agent that did not advertise them', async () => {
@@ -258,13 +370,13 @@ describe('AgentClient Kimi authentication and resume', () => {
     expect(connectionMocks.initialize).toHaveBeenCalledWith(
       expect.objectContaining({
         clientCapabilities: expect.objectContaining({
-          _meta: {
+          _meta: expect.objectContaining({
             'cognition.ai/subagentSupport': true,
-            lody: {
+            lody: expect.objectContaining({
               elicitation: { version: 1, answerNotes: true },
               subagentEvents: { version: 1 },
-            },
-          },
+            }),
+          }),
         }),
       })
     );

@@ -17,6 +17,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 - Put domain services in `src/main/services/*`, IPC handlers and input validation in
   `src/main/ipc/*`, and local-project worker/storage code in
   `src/main/local-project/*`.
+- Exported helpers in `src/main/services/e2ee-recovery-vault.mts` are also consumed across repository boundaries by external test harnesses; retain backward-compatible parameter overloads until external callers migrate.
 - Main starts, awaits and signals processes only through `@lody/shared/node/process`
   (never `child_process` or `kill`); `check:cli-process-boundary` enforces it.
   Rules: [process layer](../../../packages/shared/src/node/AGENTS.md).
@@ -34,9 +35,14 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   become a runtime dependency. Shared push/send maps remain in
   `@lody/shared/electron-ipc`. Preload exposes only `{ invoke, on, send }`, permits invoke
   channels by the service groups in `preload/ipc-invoke-policy.ts`, and keeps push/send
-  allowlists. The IPC registration test keeps that policy aligned with the registered
-  service constructors. There is no `window.api`. Validate foreign input at the IPC class
-  boundary.
+  allowlists. The `e2ee` group alone admits an explicit method list; every `E2eeIpc`
+  `@IpcMethod()` must be on it, which `e2ee-account-runtime.test.mjs` derives from the
+  class. There is no `window.api`. Validate foreign input at the IPC class boundary.
+- The E2E client-loss probe (`e2ee.inspectClientLoss` and `e2ee.clientLossEffects`) is the
+  only channel pair outside the service classes. Main registers it, and preload admits it,
+  only for unpackaged `LODY_E2E=1` windows through the main-supplied argument. It stays
+  read-only and returns counts, booleans and sequences without content, tokens or error text.
+  [Decision](../../../.agents/notes/implemented/testing/2026-10-30-e2ee-client-loss-probe.md).
 - Preload runs under the renderer CSP. Zod schemas used there must pass
   `{ jitless: true }`; do not add `unsafe-eval` to accommodate Zod's JIT path.
 
@@ -52,7 +58,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   Runtime heap is approximate; only the startup override enables precise readings.
 
 - Generic update metadata may carry localized Markdown under
-  `vendor.lodyChangelog.locales.{en,zh_CN}` in addition to the standard English
+  `vendor.lodyChangelog.locales.{en,zh_CN,zh_Hant,ja,ko,es,fr,ru}` in addition to the standard English
   `releaseNotes` fallback. Main validates and bounds those remote strings before
   exposing them through `ElectronUpdaterState`; renderer code must use the shared
   safe Markdown renderer rather than raw HTML.
@@ -82,6 +88,10 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
 - `sessionControl.send` streams intermediate responses on `sessionControl.response`
   keyed by request id. The renderer subscribes before `invoke`, removes the
   listener after settlement, and treats only the final response as completion.
+- Product renderers frame only Today's YouTube no-cookie and X post players beyond local
+  previews (`frame-src`); a Today companion window admits only those subframe navigations
+  and sends their popups to the system browser. YouTube player requests carry the app id
+  as Referer because a packaged `file:` renderer sends none (`embed-frames-core.ts`).
 - Before changing public-browser routing, isolation or its callers, read
   [the service boundary](main/services/AGENTS.md#public-browser).
 - Image preview export (`services/image-export-service.ts`) keeps the native
@@ -92,6 +102,13 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   other right-click and yields to it on images.
 
 ## Local file resources
+
+- Local attachments carry machine identity, a path and display metadata; Electron
+  must not register, resolve or inherit reference IDs or submission bindings.
+  Original files use their paths directly without preparation IPC. Only generated
+  bytes enter attachment preparation and remain staged until it returns the durable path.
+  Read paths through the existing machine-authorized local file boundary. Image
+  snapshots keep their separate preparation and resolution protocol.
 
 - Markdown link discovery uses the shared resolver after disk-machine validation.
   It returns identities without resources; the selected path is reauthorized on read.
@@ -109,3 +126,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   cross-origin readers can inspect `Accept-Ranges` and `Content-Range`.
   Raster header dimensions bound decode cost.
   The scheme never bypasses CSP, executes file content, or authorizes a remote RPC.
+- Direct HTML preview (`local-html-preview.ts`) is the one exception: after user
+  consent it serves local regular files from a random per-preview
+  `lody-html-preview://` origin. Scripts run only when the user allowed them. Preview frames
+  cannot navigate off that scheme and receive no permissions, and tokens share the resource owner's lifetime.

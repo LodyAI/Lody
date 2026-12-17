@@ -46,6 +46,10 @@ must not itself block termination, and a failed flush must not be reported as sa
 A timeout on a waiter does not terminate a writer: cancellation/drain or termination
 of its execution owner must prevent late writes before a replacement starts.
 
+A paired CLI fences execution when its workspace subscription refuses access.
+It verifies device revocation or membership removal with its own credential and waits
+for the recorded erasure result before exit. The receipt preserves cleanup across restarts.
+
 Recovery beyond workspace disposal is optional and needs an explicitly named,
 longer-lived owner that accepts the Repo, storage and outstanding work. Bound its
 retained resources, retry attempts and lifetime, and end recovery at terminal
@@ -80,6 +84,23 @@ not confirm. Preserve a retry/invalidation path and cancellation semantics; prev
 unhandled rejection at background entries. When possible, carry the
 precondition (a version or write receipt) to the owner that can wait for it
 locally, instead of making the caller wait on a second channel.
+
+**A failure is never a cached result.** A shared start, probe or load promise may
+share the in-flight attempt and may cache success. When it fails, the next call or a
+bounded retry starts a new attempt; do not keep the rejected promise, a failed fiber
+or a "started" flag that makes every later call return the same failure until
+restart. The 2026-10-29 availability audit found this shape in the credential
+broker, login-shell probe, workspace catalog room, built-in Provider registration,
+Codex authentication slot and Supervisor OOM fatal state.
+
+**A local proof must not become a global gate.** When a check cannot establish a
+local fact (resources released, defaults read, a cache valid), degrade the dependent
+action and report it; do not turn the uncertainty into a durable block, an unbounded
+wait or a startup failure for unrelated work. Keep only the protection that prevents
+concrete damage, such as never replaying an unknown submission or never prompting a
+busy Agent. Every wait on a user path has an upper bound. The
+[availability decision](../notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md)
+records the incident that made this explicit.
 
 **Diagnostic collections are bounded.** Background failure buffers have a size
 limit or a lifetime. A stream failure observed and recovered an hour ago must not

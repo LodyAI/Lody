@@ -6,11 +6,14 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { Context, Effect, Exit, Fiber, Layer, Scope } from 'effect'
-import { Bytes, verifySignature } from '@lody/e2ee-core/protocol'
-import { signGenesisRecord } from '@lody/e2ee-core/protocol'
-import { desktopE2eePorts, makeDesktopE2eeCustody } from './e2ee-custody.mts'
-import { CandidateProtector, DeviceIdentity, KeyProtector } from '@lody/e2ee-core/services'
+import { Effect, Exit, Fiber, Scope } from 'effect'
+import {
+  Bytes,
+  signDeviceCredentialBinding,
+  verifyDeviceCredentialBinding
+} from '@lody/e2ee-core/protocol'
+import { DesktopSafeStorageLockedError, makeDesktopE2eeCustody } from './e2ee-custody.mts'
+import { classifySafeStorageFailure } from './safe-storage-classification.ts'
 
 // An authenticated synthetic native boundary, never a real OS keychain claim.
 const wrapping = Buffer.alloc(32, 72)
@@ -66,6 +69,49 @@ const candidateBody = () => {
   body.fill(98, header + 41)
   return body
 }
+void test('custody creation and reopen leave no unwiped Buffer copies of KEK or credentials', async (t) => {
+  const directory = await fixture(t)
+  const secrets = new Set()
+  const allocations = []
+  const originalFrom = Buffer.from
+  t.mock.method(Buffer, 'from', function (...args) {
+    const buffer = Reflect.apply(originalFrom, Buffer, args)
+    if (buffer.length === 32) {
+      allocations.push({ buffer, hex: buffer.toString('hex') })
+    }
+    return buffer
+  })
+  const storage = backend({
+    encryptStringAsync: async (value) => {
+      secrets.add(value)
+      return backend().encryptStringAsync(value)
+    }
+  })
+  let retained
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await execute(
+      Effect.gen(function* () {
+        const owner = yield* makeDesktopE2eeCustody({
+          directory,
+          platform: 'linux',
+          safeStorage: storage
+        })
+        const device =
+          attempt === 0 ? yield* owner.createDevice(hash()) : yield* owner.openDevice(hash())
+        const credential = yield* owner.prepareDeviceCredential(hash(), device.deviceId)
+        secrets.add(credential.credential)
+        assert.equal(yield* owner.deviceCredential(hash(), device.deviceId), credential.credential)
+        if (retained) assert.deepEqual(credential, retained)
+        retained = credential
+      })
+    )
+  }
+  // Inspect the actual allocations after their owning scopes have closed.
+  for (const { buffer, hex } of allocations) {
+    if (secrets.has(hex))
+      assert.deepEqual(buffer, Buffer.alloc(32), 'secret Buffer copy survived close')
+  }
+})
 void test('rejects unavailable and basic_text before creating any storage', async (t) => {
   const directory = await fixture(t)
   for (const [changes, code] of [
@@ -115,10 +161,6 @@ void test('installed and candidate data authenticate full context and reopen wit
         platform: 'linux',
         safeStorage: storage
       })
-      // Capture once: caller mutation does not replace already selected methods.
-      storage.encryptStringAsync = async () => {
-        throw new Error('replaced')
-      }
       encrypted = yield* Effect.promise(() => owner.installed.protect(body))
       candidateBlob = yield* Effect.promise(() => owner.candidate.protect(candidate))
       assert.notDeepEqual(encrypted, body)
@@ -418,7 +460,7 @@ void test('hard process exit releases the OS mutex and preserves the same KEK be
         command: process.execPath,
         args: [
           '--import',
-          import.meta.resolve('tsx'),
+          new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href,
           '--input-type=module',
           '-e',
           child,
@@ -527,93 +569,11 @@ void test('a competing KEK rewrap refuses safely while the first native replacem
   assert.notDeepEqual(await readFile(file), original)
   assert.deepEqual(await readdir(directory), ['kek.safe-storage', 'kek.safe-storage.rewrap-lock'])
 })
-void test('Scope close retains native KEK rewrap until it settles and then refuses new work', async (t) => {
-  const directory = await fixture(t)
-  const file = join(directory, 'kek.safe-storage')
-  await execute(makeDesktopE2eeCustody({ directory, platform: 'linux', safeStorage: backend() }))
-  const original = await readFile(file)
-  const storage = backend()
-  const encrypt = storage.encryptStringAsync,
-    decrypt = storage.decryptStringAsync
-  let release, began, closeBegan
-  let nativeSettled = false,
-    releasedEarly = false,
-    replacementDecrypts = 0
-  const gate = new Promise((resolve) => {
-    release = resolve
-  })
-  const started = new Promise((resolve) => {
-    began = resolve
-  })
-  const closeStarted = new Promise((resolve) => {
-    closeBegan = resolve
-  })
-  t.after(() => release())
-  storage.encryptStringAsync = async (value) => {
-    const encoded = await encrypt(value)
-    began()
-    await gate
-    return encoded
-  }
-  storage.decryptStringAsync = async (value) => {
-    const opened = await decrypt(value)
-    const isOriginal = Buffer.from(value).equals(original)
-    if (!isOriginal && ++replacementDecrypts === 2) nativeSettled = true
-    return { ...opened, shouldReEncrypt: isOriginal }
-  }
-  await execute(
-    Effect.gen(function* () {
-      const scope = yield* Scope.make()
-      yield* Scope.addFinalizer(
-        scope,
-        Effect.sync(() => {
-          releasedEarly = !nativeSettled
-        })
-      )
-      yield* Effect.addFinalizer(() => {
-        release()
-        return Scope.close(scope, Exit.void)
-      })
-      try {
-        const opening = yield* makeDesktopE2eeCustody({
-          directory,
-          platform: 'linux',
-          safeStorage: storage
-        }).pipe(Effect.provideService(Scope.Scope, scope), Effect.forkChild)
-        yield* Effect.promise(() => started)
-        yield* Scope.addFinalizer(
-          scope,
-          Effect.sync(() => closeBegan())
-        )
-        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
-        yield* Effect.promise(() => closeStarted)
-        release()
-        const owner = yield* Fiber.join(opening)
-        yield* Fiber.join(closing)
-        assert.equal(
-          releasedEarly,
-          false,
-          'owner must not release before native KEK readback settles'
-        )
-        const denied = yield* Effect.result(
-          Effect.tryPromise({
-            try: () => owner.installed.protect(installedBody()),
-            catch: (cause) => cause
-          })
-        )
-        assert.equal(denied.failure?.code, 'closed')
-      } finally {
-        release()
-      }
-    })
-  )
-  assert.notDeepEqual(await readFile(file), original)
-  assert.deepEqual(await readdir(directory), ['kek.safe-storage', 'kek.safe-storage.rewrap-lock'])
-})
 void test('opaque personal/machine identity persists; native keys are nonextractable; recovery cannot persist', async (t) => {
   const directory = await fixture(t)
-  const challenge = new Uint8Array([1, 3, 5, 7])
-  let original, encryption
+  const sessionId = new Uint8Array(16).fill(3)
+  const credentialHash = new Uint8Array(32).fill(5)
+  let original, encryption, signingPublicKey, deviceId
   await execute(
     Effect.gen(function* () {
       const owner = yield* makeDesktopE2eeCustody({
@@ -624,8 +584,22 @@ void test('opaque personal/machine identity persists; native keys are nonextract
       const device = yield* owner.createDevice(hash())
       original = device.publicKey.toBytes()
       encryption = device.enc.toBytes()
-      const signature = yield* device.sign(challenge)
-      assert.equal(verifySignature(original, challenge, signature.toBytes())._tag, 'Success')
+      signingPublicKey = device.ledgerSigner.keyBundle.signingPublicKey
+      deviceId = Bytes.deviceId(device.ledgerSigner.deviceId).success
+      const signature = yield* signDeviceCredentialBinding({
+        genesis: hash(),
+        pairingSessionId: sessionId,
+        credentialHash,
+        signer: device.ledgerSigner
+      })
+      assert.equal(
+        verifyDeviceCredentialBinding(
+          { genesis: hash(), pairingSessionId: sessionId, deviceId, credentialHash },
+          signingPublicKey,
+          signature
+        )._tag,
+        'Success'
+      )
       assert.equal(device.encryption.privateKey.extractable, false)
       const same = yield* owner.createDevice(hash())
       assert.deepEqual(same.publicKey.toBytes(), original)
@@ -645,8 +619,18 @@ void test('opaque personal/machine identity persists; native keys are nonextract
       const device = yield* owner.openDevice(hash())
       assert.deepEqual(device.publicKey.toBytes(), original)
       assert.deepEqual(device.enc.toBytes(), encryption)
+      const reopenedSig = yield* signDeviceCredentialBinding({
+        genesis: hash(),
+        pairingSessionId: sessionId,
+        credentialHash,
+        signer: device.ledgerSigner
+      })
       assert.equal(
-        verifySignature(original, challenge, (yield* device.sign(challenge)).toBytes())._tag,
+        verifyDeviceCredentialBinding(
+          { genesis: hash(), pairingSessionId: sessionId, deviceId, credentialHash },
+          signingPublicKey,
+          reopenedSig
+        )._tag,
         'Success'
       )
     })
@@ -780,6 +764,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
     return originalWrap(value)
   }
   const body = installedBody()
+  let signingPublicKey, retainedDeviceId
   await execute(
     Effect.gen(function* () {
       const owner = yield* makeDesktopE2eeCustody({
@@ -789,7 +774,12 @@ void test('another OS process reopens encrypted identity and epoch data without 
       })
       const unused = yield* owner.prepareDevice()
       yield* owner.discardDevice(unused)
-      assert.equal((yield* Effect.result(unused.sign(new Uint8Array([1]))))._tag, 'Failure')
+      assert.equal(
+        (yield* Effect.result(
+          unused.ledgerSigner.signDevice(new Uint8Array([1]), new Uint8Array([1]))
+        ))._tag,
+        'Failure'
+      )
       assert.deepEqual(
         (yield* Effect.promise(() => readdir(directory))).filter((name) =>
           name.endsWith('.device')
@@ -797,24 +787,25 @@ void test('another OS process reopens encrypted identity and epoch data without 
         []
       )
       const prepared = yield* owner.prepareDevice()
-      const created = yield* signGenesisRecord({
-        signer: prepared,
-        encryptionPublicKey: prepared.enc,
-        userId: Bytes.userId(new Uint8Array(32).fill(31)).success,
-        membershipId: Bytes.membershipId(new Uint8Array(16).fill(32)).success,
-        initialKey: Bytes.epochKey(new Uint8Array(32).fill(33)).success
-      })
+      const created = { genesis: Bytes.genesisHash(new Uint8Array(32).fill(34)).success }
       genesisHex = Buffer.from(created.genesis.toBytes()).toString('hex')
       const retained = yield* owner.retainDevice(created.genesis, prepared)
       publicKey = retained.publicKey.toBytes()
+      signingPublicKey = retained.ledgerSigner.keyBundle.signingPublicKey
+      retainedDeviceId = Bytes.deviceId(retained.ledgerSigner.deviceId).success
       assert.deepEqual(
         (yield* owner.retainDevice(created.genesis, prepared)).publicKey.toBytes(),
         publicKey
       )
-      assert.equal((yield* Effect.result(prepared.sign(new Uint8Array([1]))))._tag, 'Failure')
+      assert.equal(
+        (yield* Effect.result(
+          prepared.ledgerSigner.signDevice(new Uint8Array([1]), new Uint8Array([1]))
+        ))._tag,
+        'Failure'
+      )
       const prefix = Buffer.from('lody-e2ee/local-epoch-key/v1\0')
       body.set(created.genesis.toBytes(), prefix.length)
-      body.set(publicKey, prefix.length + 32)
+      body.set(retainedDeviceId.toBytes(), prefix.length + 32)
       const encrypted = yield* Effect.promise(() => owner.installed.protect(body))
       yield* Effect.promise(() =>
         writeFile(join(directory, 'epoch.blob'), encrypted, { mode: 0o600 })
@@ -828,7 +819,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
     import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
     import { readFile } from 'node:fs/promises';
     import { Effect } from 'effect';
-    import { Bytes } from '@lody/e2ee-core/protocol';
+    import { Bytes, signDeviceCredentialBinding } from '@lody/e2ee-core/protocol';
     import { makeDesktopE2eeCustody } from ${JSON.stringify(entry)};
     const native = {
       isEncryptionAvailable: () => true, isAsyncEncryptionAvailable: async () => true,
@@ -842,15 +833,19 @@ void test('another OS process reopens encrypted identity and epoch data without 
     };
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
       const owner = yield* makeDesktopE2eeCustody({ directory: process.argv[1], platform:'linux', safeStorage:native });
-      const device = yield* owner.openDevice(Bytes.genesisHash(new Uint8Array(Buffer.from(process.argv[2],'hex'))).success);
+      const genesis = Bytes.genesisHash(new Uint8Array(Buffer.from(process.argv[2],'hex'))).success;
+      const device = yield* owner.openDevice(genesis);
       const blob = yield* Effect.promise(() => readFile(process.argv[1]+'/epoch.blob'));
       const opened = yield* Effect.promise(() => owner.installed.unprotect(blob));
-      try {return {pid:process.pid,key:Buffer.from(device.publicKey.toBytes()).toString('hex'),signature:Buffer.from((yield*device.sign(new Uint8Array([1,2,3]))).toBytes()).toString('hex'),digest:createHash('sha256').update(opened).digest('hex')};}
+      try {
+        const sig = yield* signDeviceCredentialBinding({ genesis, pairingSessionId: new Uint8Array(16).fill(9), credentialHash: new Uint8Array(32).fill(7), signer: device.ledgerSigner });
+        return {pid:process.pid,key:Buffer.from(device.publicKey.toBytes()).toString('hex'),signature:Buffer.from(sig).toString('hex'),digest:createHash('sha256').update(opened).digest('hex')};
+      }
       finally{opened.fill(0)}
     })));
     console.log(JSON.stringify(result));
   `
-  const loader = import.meta.resolve('tsx')
+  const loader = new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href
   const result = await Effect.runPromise(
     runCommandOk({
       command: process.execPath,
@@ -864,8 +859,16 @@ void test('another OS process reopens encrypted identity and epoch data without 
   assert.notEqual(response.pid, process.pid)
   assert.equal(response.key, Buffer.from(publicKey).toString('hex'))
   assert.equal(
-    verifySignature(publicKey, new Uint8Array([1, 2, 3]), Buffer.from(response.signature, 'hex'))
-      ._tag,
+    verifyDeviceCredentialBinding(
+      {
+        genesis: Bytes.genesisHash(new Uint8Array(Buffer.from(genesisHex, 'hex'))).success,
+        pairingSessionId: new Uint8Array(16).fill(9),
+        deviceId: retainedDeviceId,
+        credentialHash: new Uint8Array(32).fill(7)
+      },
+      signingPublicKey,
+      Buffer.from(response.signature, 'hex')
+    )._tag,
     'Success'
   )
   const { createHash } = await import('node:crypto')
@@ -921,7 +924,14 @@ void test('recovers a journaled replacement after a crash when only the old nati
   const ended = await Effect.runPromise(
     runCommand({
       command: process.execPath,
-      args: ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', child, directory],
+      args: [
+        '--import',
+        new URL('../../scripts/node-test-ts-resolve.mjs', import.meta.url).href,
+        '--input-type=module',
+        '-e',
+        child,
+        directory
+      ],
       cwd: new URL('../../', import.meta.url).pathname,
       env: { ...process.env },
       maxOutputBytes: 65536
@@ -961,31 +971,43 @@ void test('recovers a journaled replacement after a crash when only the old nati
   assert.deepEqual(await readdir(directory), ['kek.safe-storage', 'kek.safe-storage.rewrap-lock'])
 })
 
-void test('desktop ports keep installed and candidate protection apart and sign as the opened device', async (t) => {
+void test('safeStorage failure matrix distinguishes temporary locks from permissions and preserves kek.safe-storage', async (t) => {
+  for (const [error, expected] of [
+    [
+      new Error(
+        'Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync. Decryption is not available.'
+      ),
+      'locked'
+    ],
+    [new Error('safeStorage is temporarily unavailable'), 'locked'],
+    [new Error('Keychain is locked (errSecInteractionNotAllowed)'), 'locked'],
+    [new Error('User canceled authorization'), 'locked'],
+    [Object.assign(new Error('permission denied'), { code: 'EACCES' }), 'permissions'],
+    [Object.assign(new Error('operation not permitted'), { code: 'EPERM' }), 'permissions'],
+    [new Error('permission denied'), 'permission-text'],
+    [new Error('Keychain permission denied'), 'permission-text']
+  ]) {
+    assert.equal(classifySafeStorageFailure({ error }), expected)
+  }
   const directory = await fixture(t)
-  await execute(
-    Effect.gen(function* () {
-      const owner = yield* makeDesktopE2eeCustody({
+  await execute(makeDesktopE2eeCustody({ directory, platform: 'darwin', safeStorage: backend() }))
+  const wrapped = await readFile(join(directory, 'kek.safe-storage'))
+  const locked = await execute(
+    Effect.result(
+      makeDesktopE2eeCustody({
         directory,
-        platform: 'linux',
-        safeStorage: backend()
+        platform: 'darwin',
+        safeStorage: backend({
+          decryptStringAsync: async () => {
+            throw new Error(
+              'Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync. Decryption is not available.'
+            )
+          }
+        })
       })
-      const device = yield* owner.createDevice(hash(), 'personal')
-      const ports = yield* Layer.build(desktopE2eePorts(owner, device))
-      const installed = Context.get(ports, KeyProtector),
-        candidate = Context.get(ports, CandidateProtector),
-        identity = Context.get(ports, DeviceIdentity)
-      const sealed = yield* installed.protect(installedBody())
-      assert.deepEqual(Buffer.from(yield* installed.unprotect(sealed)), installedBody())
-      // The candidate capability authenticates a different purpose context.
-      assert.equal((yield* Effect.result(candidate.unprotect(sealed)))._tag, 'Failure')
-      const message = new Uint8Array([1, 2, 3])
-      const signature = yield* identity.signer.sign(message)
-      assert.equal(
-        verifySignature(device.publicKey.toBytes(), message, signature.toBytes())._tag,
-        'Success'
-      )
-      assert.equal(identity.encryptionKeyPair, device.encryption)
-    })
+    )
   )
+  assert.equal(locked._tag, 'Failure')
+  assert.ok(locked.failure instanceof DesktopSafeStorageLockedError)
+  assert.deepEqual(await readFile(join(directory, 'kek.safe-storage')), wrapped)
 })

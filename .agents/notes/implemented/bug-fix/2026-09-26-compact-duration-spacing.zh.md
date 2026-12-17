@@ -19,7 +19,7 @@ Translation: current
 
 [先前分隔符决策](2026-09-25-duration-unit-separator.zh.md)继续解释共享格式化器的
 单位组间距；本次决策调整外层文案。当前行为见
-[紧凑时长 Spec](../../../../specs/compact-duration-spacing.zh.md)。
+紧凑时长 Spec。
 
 ## 验证与范围
 

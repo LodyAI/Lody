@@ -17,7 +17,10 @@ opaque recovered keys transfer into C’s protected store; all temporary copies 
 disposed. Pending/Conflict return no workspace.
 
 The facade owns common close, command serialization, finite key rounds, installed
-history and content bindings. `execute` uses the existing Committed/Conflict/Pending
+history and content bindings. A receive failure still permits reconciliation and
+delivery. `WorkspaceKeyRoundFailure` retains both phase results and their independent
+retry cursors. Unknown sender rows request ledger refresh without digest rejection;
+only verified retired identities can supply deterministic retirement diagnostics. `execute` uses the existing Committed/Conflict/Pending
 P09 outcome and never silently re-signs. `rotate`/`removeMember` use the supplied
 staged publisher; an unconfigured publisher fails explicitly. `document` returns
 seal/open/position-bound snapshot plus the platform's native document owner.
@@ -42,7 +45,7 @@ closes owners. It publishes no Streams EOF and deletes no journal or installed k
 Failed acquisition also closes its child scope. One cached close completion is
 shared by explicit callers and parent release.
 
-Snapshot-first invitations follow the [draft contract](../../../../../specs/e2ee/snapshot-join.md).
+Snapshot-first invitations implement the earlier endorsed join; the [Spec](../../../../../specs/e2ee/snapshot-join.md) now describes the checkpoint joins that replace it in phase 5 of the post-quantum proposal.
 The imported inviter key is independent of mailbox/SQL. The snapshot is endorsed
 state, not a proof of an honest endorser or current server freshness. Retained
 suffixes are still verified one by one; a historical known device may read only

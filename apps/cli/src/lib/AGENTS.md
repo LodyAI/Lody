@@ -1,20 +1,27 @@
 # CLI library
 
-`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only. File index:
+`CLAUDE.md` aliases this file. Index:
 [README.md](README.md). Scoped rules: [acp](acp/AGENTS.md),
 [code-collab](code-collab/AGENTS.md), [file-preview](file-preview/AGENTS.md),
-[loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md).
+[loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md), [today](today/AGENTS.md).
 
-**Before dispatch/sync changes, read context/message-flow.md.** The WS/DO control-plane path is DEPRECATED; do not add to it.
+**Before dispatch/sync read context/message-flow.md; before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
+
+Credential JSON publication creates an exclusive 0600 temporary file and atomically
+replaces its destination on every platform; never write one in place. New state roots
+use 0700; existing custom directories keep their permissions.
+
+Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identity-restore.ts`, read the [machine identity rules](../../../../.agents/docs/cli-lib-machine-identity.md): resolution precedence, default-dir anchor isolation, probe failure containment, telemetry read-only ordering, and offline/online restore boundaries.
 
 ## Composition and transports
 
-- Daemon commands borrow its replica; command cleanup failures never fence.
+- Encrypted local IPC serves iOS simulators and [Roost reads](../session/README.md#encrypted-roost-history). `session/dispatch-turn` stays blocked.
 
-- GitHub auth: conversation-owner personal → matching-owner machine → repo App,
-  once per source. Failures advance without a policy RPC; local context grants
-  machine eligibility. Never persist managed tokens or replay uncertain writes.
-  Checkout/LFS share the pinned helper context. Contract: [identity fallback](../../../../specs/github-identity-fallback.md).
+- `session-command-environment.ts` `resolveDaemonTarget` is the sole binding and local-authority gate for daemon-hosted commands (`sameReplica`, `localHost`, `authority`, `nativeOwnerAccess`): bound ordinary daemon owners act on same-machine Sessions locally, while other accounts, remote targets, and `revoked`/`unauthorized`/`unknown` daemon states require cloud checks or fail closed.
+
+- Daemon commands borrow its replica; command cleanup failures never fence.
+- Before changing GitHub authentication or agent PATH merging, read the
+  [credential broker rules](../session/worktree/AGENTS.md#git-credential-broker).
 
 - `cloud-cli-port.ts` is the sole official-build composition root for cloud clients and
   endpoint-derived adapters. Daemon runtime modules must not construct cloud SDK
@@ -23,12 +30,18 @@
   fail at their public boundary, and only contractually
   best-effort background effects may skip. Both halves are enforced by
   `scripts/check-platform-boundaries.mjs` + `tests/local-platform-zero-cloud.test.ts`.
+- A `--paired-workspace` machine port reads only its own workspace plan, with its device
+  credential (`e2eeMachinePairing.workspaceEntitlement`), for the cooperative quotas;
+  it never borrows an account API key.
 - Client-visible RPC references come from public `@lody/cloud-api`; generated server
   declarations and private workspace packages are forbidden. Prime the token provider
   before reading `getGatewayBaseUrl()`, and never let runtime transports or Machine RPC
   require `LODY_LORO_STREAMS_BASE_URL` as a parallel hidden composition path.
 - `cloud-pr-association.ts`: use `authSiteUrl`, not `authBaseUrl` (internal proxy).
   Six failures/workspace/repo, no eviction; reset on client recreation. Log once.
+- Local control queue cancellation must bypass session main work. Health reads,
+  per-config refreshes and per-agent installs must use independent lanes; restart
+  and upgrade stay serialized together. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-09-20-acp-authenticate-queue-lane.md).
 - Local control negotiates NDJSON or legacy buffered JSON, preserving intermediate
   replies. `MachineRuntime` may collect responses but forwards each as sent. Cancel
   parked history watches before shutdown drain; preserve shared writers.
@@ -41,12 +54,26 @@
   writes against its own repo over its own Streams connection; the CLI authors only
   agent-produced data. The v4-v6 write-intent envelope (`WorkspaceWriteIntentAuthor`,
   `intent`/`intent-ack` frames, CLI preview-comment mirror) is REMOVED; never
-  reintroduce a proxy-authoring path (invariants in `specs/local-first-two-plane.md`).
+  reintroduce a proxy-authoring path (see `specs/communication-architecture.zh.md`
+  and `packages/components/src/providers/AGENTS.md`).
   Local dispatch triggers off the renderer-authored `latestUserMsgId` doc-meta write
   plus the local Machine RPC fast path.
 
-- INVARIANT: agent PATH merges keep the session's `gh` shim dir first
-  ([note](../../../../.agents/notes/implemented/bug-fix/2026-09-26-gh-shim-broker-and-path.md)).
+## Encrypted workspace catalog
+
+- `local-workspace-catalog.ts` keeps encrypted discovery in account/machine-bound
+  `workspace-catalog.json.e2ee`, ordinary rows only in v1 `workspaces`; lock both writes.
+  Ordinary-only mutations never rewrite encrypted rows. Old v1 writers cannot erase
+  the sidecar or account/machine-bound `.e2ee-invalid` marker.
+- A failing workspace list detaches encrypted runtimes only on explicit refusal or revocation, or after 24 unconfirmed hours until reconfirmed.
+- Offline/ordinary writes never replace unreadable sidecars. Only authenticated online-list
+  reconciliation may archive a corrupt `.e2ee` file before rebuilding; permission and marker
+  errors stay errors. Retain originals, failure receipts and usable ordinary rows.
+  Persist ordinary remote-list results; return degraded receipts with current auth/revocation
+  checks. Atomically publish `.e2ee-invalid` BEFORE encrypted updates; retain through failed
+  writes/cleanup until healthy publication. Derive unavailable from the marker, never unknown
+  v1 fields; stale sidecars cannot bootstrap. Fleet keeps scoped recoverable issues, bounded
+  retries and pending signature until healthy receipt.
 
 ## Local Loro data plane
 
@@ -57,11 +84,20 @@ writing machine Flock rows, or reacting to reconnection. Before changing
 `LoroDocumentManager` options, scheduler and bulk-writer limits, sender-enforced
 framing, the RAW-chunk `createJsonLineSplitter` requirement, renderer room lifetime.
 The room engine remains explicitly Legacy; outbound work uses the single native
-process writer facade, and cleanup awaits its release receipt. Two are never negotiable: a renderer joining a Session Doc room must not call
+process writer facade, and cleanup awaits its release receipt. Workspace engines share that
+writer, so Fleet shutdown closes it only after every workspace runtime and data-plane
+connection owner has released, and a retained failed owner keeps it open for recovery
+([ordering](../../../../.agents/notes/implemented/architecture/2026-10-12-effect-local-presence-writer.md)).
+Two are never negotiable: a renderer joining a Session Doc room must not call
 `getOrCreateSessionDoc` or retain a live cloud room, and the CLI's cloud room status is
 never pushed to renderers as local room health.
 
 ## Sessions and turns
+
+- Manual terminal PTYs belong to Fleet, not the agent runtime. Agent termination,
+  cancellation, and idle or memory-pressure GC must preserve them. Close them on
+  explicit terminal close, conversation archive/delete, or Fleet shutdown. ACP
+  agent-owned terminals retain their separate execution lifecycle.
 
 - `session-gc-manager.ts`: `evaluateMemoryPressure` returns TWO verdicts, `evict` and
   `block`, sharing no threshold. Probes fail OPEN; `null` Windows commit growth
@@ -69,12 +105,22 @@ never pushed to renderers as local room health.
   cached sample once pressure appears; re-check briefly before failing a turn; bound
   evictions per call. The threshold is a safety MARGIN, not "what a turn needs".
   [Per-OS signals](../../../../.agents/docs/cli-lib-memory-pressure.md). Idle counts
-  native work: never clean `running`, cap background waits. Post-turn output resets
-  it only for `sessionActivity` agents.
+  native work: never clean `running`, cap background waits. Visible post-turn output
+  resets idle and pulses presence.
+  Eligibility read failures retain only that session; foreground reclamation waits at most 10s.
+  Candidates include every cached Session doc (`combineGCSessionSources`): an untracked
+  doc idles from its last hand-out, unloads with status preserved, and GC checks peek
+  rather than open it. Loro live heap or linear memory near its own ceiling makes the sweep a process-wide recovery pass.
 - **Session attachments**: before changing preparation, transfer, materialization,
   or backfill, read the [lifecycle rules](../../../../.agents/docs/cli-lib-session-files.md).
   CLI/MCP input preparation must finish before history/dispatch; recovery uses frozen
   references, never source paths. [Input contract](../../../../specs/cli-session-attachments.md).
+  Local attachments carry machine-local paths. Prepare generated bytes through local control; authorize actual reads against the machine owner or the existing workspace-contained file RPC. A payload path is never a remote file-read grant.
+  Local images use source paths and upload receipts;
+  retain their local identity after upload for frozen inputs and offline reads.
+  Reconcile durable image receipts into history items, stored input blocks, and
+  queued configs, including references arriving after the upload completes.
+  Never enroll existing `local_attachment` references in image backfill.
   Keep ACP `resource_link` file URIs, workspace-contained agent output, and
   MessageHandler-owned authorization-generation/AbortController backfill fencing.
 - [acp/AGENTS.md](acp/AGENTS.md) specifies ACP buffering/flush in `message-handler.ts`,
@@ -82,6 +128,7 @@ never pushed to renderers as local room health.
   `session-transient-store.ts`, and the `awaitTurnHistoryGate` requirement for
   turn-scoped history LIST writes. Read it before changing any of them. The
   `replay-prompt-builder` resume fallback is in `context/hotspots.md`.
+- External host delivery obeys [Ryugi delivery](../../../../specs/ryugi-feedback-delivery.md): read-only host merge, conflict yield, and unchanged text.
 
 ## Projects, providers, tasks
 
@@ -100,15 +147,19 @@ never pushed to renderers as local room health.
   lists its source; never replace a binding or merge another account's native ID.
   Refresh loads through the import's own binding. Every import write records the
   load-reported selection on the last imported user turn via `applyAcpRuntimeConfigPatch`.
-- Removing a local project archives every unarchived Session for that machine/project
-  before deleting the project row, found through the existence and metadata indexes
-  rather than by opening every Session document; a failed archive keeps the delete
-  command queued for a later scan. Worktree cleanup covers only Lody-created Session
-  worktrees of that project: inspect every worktree before submission and again
-  immediately before deletion, never force-delete or backup-commit a dirty worktree, and
-  record per-worktree deleted/kept/failed results. The original project directory is
-  never a deletion target, and cleanup failures must complete the command with a visible
-  result rather than leave removal pending.
+- Local-project deletion retains registrations referenced by Projects or group runs;
+  disable standalone display without archiving their Sessions. Catalog read/sync
+  failure keeps the command queued. Otherwise archive all unarchived machine/project
+  Sessions via existence/metadata indexes before removing the row; archive failure
+  retains the command. Explicit cleanup covers only Lody-created Session worktrees:
+  inspect before submission and deletion, never force-delete or backup-commit dirty
+  worktrees, record deleted/kept/failed results, and complete with visible results
+  even on cleanup failure. Never delete the original project directory.
+- `MachineAgentStore` owns this machine's Agent rows in every workspace. Open them
+  only through `openMachineAgentRows`; never launch, install or sign in from the shared
+  Machine Flock, which is a published display copy
+  ([Spec](../../../../specs/machine-owned-agent-config.md),
+  [decision](../../../../.agents/notes/implemented/architecture/2026-12-10-machine-owned-agent-config.md)).
 - Before changing `provider-setup-manager.ts`, read its
   [rules](../../../../.agents/docs/cli-lib-provider-setup.md): row ownership and the
   single publish commit, cancellation, when the queue may start in cloud versus OSS

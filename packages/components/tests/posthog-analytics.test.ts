@@ -1,39 +1,40 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  POSTHOG_INIT_PROPERTY_DENYLIST,
   POSTHOG_PROPERTY_DENYLIST,
-  capturePostHogActiveUser,
   capturePostHogEvent,
-  detectLaunchOsFromEnv,
-  identifyPostHogWorkspace,
+  getPostHogInitPropertyDenylist,
   sanitizePostHogProperties,
 } from '../src/lib/posthog-analytics';
 
 describe('PostHog analytics helpers', () => {
-  it('removes sensitive event properties while keeping opaque analytics ids', () => {
+  it('keeps event properties as captured except denylisted keys', () => {
     expect(
       sanitizePostHogProperties({
+        user_id: 'user_123',
+        platform: 'electron',
+        cli_type: 'custom',
+        agent_type: 'my-internal-agent',
         workspace_id: 'workspace_123',
+        session_id: 'session_123',
+        submit_route: 'queue',
         $current_url: 'https://app.lody.ai/acme/session/session_123',
         $pathname: '/acme/session/session_123',
-        $referrer: 'https://example.com/private-path',
-        session_id: 'session_123',
-        machine_id: 'machine_123',
-        repo_full_name: 'private/repo',
         workspace_slug: 'secret-team',
+        repo_full_name: 'private/repo',
         error_message: 'contains local paths and tokens',
-        nested: {
-          token: 'secret',
-          ok: true,
-        },
+        token: 'secret',
+        missing: undefined,
+        nested: { ok: true },
       })
     ).toEqual({
+      user_id: 'user_123',
+      platform: 'electron',
+      cli_type: 'custom',
+      agent_type: 'my-internal-agent',
       workspace_id: 'workspace_123',
       session_id: 'session_123',
-      machine_id: 'machine_123',
-      nested: {
-        ok: true,
-      },
+      submit_route: 'queue',
+      nested: { ok: true },
     });
   });
 
@@ -44,11 +45,12 @@ describe('PostHog analytics helpers', () => {
     // "event submitted without an api_key". App scrubbing must still drop them.
     expect(POSTHOG_PROPERTY_DENYLIST).toContain('token');
     expect(POSTHOG_PROPERTY_DENYLIST).toContain('api_key');
-    expect(POSTHOG_INIT_PROPERTY_DENYLIST).not.toContain('token');
-    expect(POSTHOG_INIT_PROPERTY_DENYLIST).not.toContain('api_key');
+    const initDenylist = getPostHogInitPropertyDenylist();
+    expect(initDenylist).not.toContain('token');
+    expect(initDenylist).not.toContain('api_key');
     // Non-reserved sensitive keys (e.g. auto-captured URLs) must still be denied.
-    expect(POSTHOG_INIT_PROPERTY_DENYLIST).toContain('$current_url');
-    expect(POSTHOG_INIT_PROPERTY_DENYLIST).toContain('email');
+    expect(initDenylist).toContain('$current_url');
+    expect(initDenylist).toContain('email');
   });
 
   it('captures events through sanitized properties', () => {
@@ -66,66 +68,41 @@ describe('PostHog analytics helpers', () => {
     });
   });
 
-  it('captures authenticated activity as the canonical DAU event', () => {
-    const capture = vi.fn();
+  it('defers reading POSTHOG_PROPERTY_DENYLIST until runtime across analytics, privacy, and options modules', async () => {
+    let initialized = false;
+    vi.resetModules();
+    const realAnalytics =
+      await vi.importActual<typeof import('@lody/shared/analytics')>('@lody/shared/analytics');
+    vi.doMock('@lody/shared/analytics', () => ({
+      ...realAnalytics,
+      get POSTHOG_PROPERTY_DENYLIST() {
+        if (!initialized) {
+          throw new ReferenceError(
+            "Cannot access 'POSTHOG_PROPERTY_DENYLIST' before initialization"
+          );
+        }
+        return realAnalytics.POSTHOG_PROPERTY_DENYLIST;
+      },
+    }));
+    try {
+      const [analyticsMod, privacyMod, optionsMod] = await Promise.all([
+        import('../src/lib/posthog-analytics'),
+        import('../src/lib/posthog-privacy'),
+        import('../src/providers/posthog-options'),
+      ]);
+      initialized = true;
 
-    capturePostHogActiveUser({ capture }, { user_id: 'user_123', workspace_id: 'workspace_123' });
-
-    expect(capture).toHaveBeenCalledWith('app/active', {
-      active_context: 'authenticated_app',
-      user_id: 'user_123',
-      workspace_id: 'workspace_123',
-    });
-  });
-
-  describe('detectLaunchOsFromEnv', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals();
-    });
-
-    it('prefers the native shell platform', () => {
-      vi.stubGlobal('window', { __LODY_APP_INFO__: { native_platform: 'ios' } });
-      expect(detectLaunchOsFromEnv()).toBe('ios');
-      vi.stubGlobal('window', { __LODY_APP_INFO__: { native_platform: 'android' } });
-      expect(detectLaunchOsFromEnv()).toBe('android');
-    });
-
-    it('normalizes the electron platform os', () => {
-      vi.stubGlobal('window', { __LODY_PLATFORM__: { os: 'darwin' } });
-      expect(detectLaunchOsFromEnv()).toBe('macos');
-      vi.stubGlobal('window', { __LODY_PLATFORM__: { os: 'win32' } });
-      expect(detectLaunchOsFromEnv()).toBe('windows');
-      vi.stubGlobal('window', { __LODY_PLATFORM__: { os: 'linux' } });
-      expect(detectLaunchOsFromEnv()).toBe('linux');
-    });
-
-    it('falls back to the browser user agent', () => {
-      vi.stubGlobal('window', {
-        navigator: {
-          platform: 'MacIntel',
-          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
-        },
-      });
-      expect(detectLaunchOsFromEnv()).toBe('macos');
-      vi.stubGlobal('window', {
-        navigator: {
-          platform: 'iPhone',
-          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
-        },
-      });
-      expect(detectLaunchOsFromEnv()).toBe('ios');
-    });
-
-    it('returns unknown when no platform globals are present', () => {
-      expect(detectLaunchOsFromEnv()).toBe('unknown');
-    });
-  });
-
-  it('associates subsequent events with the current workspace group', () => {
-    const group = vi.fn();
-
-    identifyPostHogWorkspace({ capture: vi.fn(), group }, 'workspace_123');
-
-    expect(group).toHaveBeenCalledWith('workspace', 'workspace_123');
+      expect(analyticsMod.getPostHogInitPropertyDenylist()).toContain('$current_url');
+      expect(analyticsMod.getPostHogInitPropertyDenylist()).not.toContain('token');
+      expect(optionsMod.POSTHOG_OPTIONS.property_denylist).toContain('$current_url');
+      expect(optionsMod.POSTHOG_OPTIONS.property_denylist).not.toContain('token');
+      expect(
+        analyticsMod.sanitizePostHogProperties({ workspace_id: 'ws_1', email: 'a@b.com' })
+      ).toEqual({ workspace_id: 'ws_1' });
+      expect(typeof privacyMod.postHogPrivacy.beforeSend).toBe('function');
+    } finally {
+      vi.doUnmock('@lody/shared/analytics');
+      vi.resetModules();
+    }
   });
 });

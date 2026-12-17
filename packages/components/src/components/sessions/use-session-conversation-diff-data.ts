@@ -21,6 +21,7 @@ import type { SessionFileProvider } from '@/lib/session-file-provider';
 import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 
 const MAX_CACHE_ENTRIES = 8;
+const MAX_RESOLVED_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_ERROR_RETRIES = 2;
 const RETRY_DELAY_MS = 800;
 const MAX_CONCURRENT_DIFF_LOADS = 4;
@@ -30,8 +31,24 @@ const SMALL_DIFF_MAX_CONCURRENT_DIFF_LOADS = 4;
 const SMALL_DIFF_MAX_PENDING_DIFF_LOADS_PER_EFFECT = 4;
 const DIFF_LOAD_START_DELAY_MS = 1200;
 const DIFF_LOAD_IDLE_TIMEOUT_MS = 1000;
-const resolvedDiffCache = new Map<string, Record<string, FileDiffData>>();
+const resolvedDiffCache = new Map<
+  string,
+  { readonly data: Record<string, FileDiffData>; readonly bytes: number }
+>();
+let resolvedDiffCacheBytes = 0;
 const EMPTY_RESOLVED_DIFFS: Record<string, FileDiffData> = {};
+
+function estimateFileDiffDataBytes(data: FileDiffData): number {
+  if (data.status === 'ready') {
+    const oldLen = data.oldSnapshot.kind === 'text' ? data.oldSnapshot.text.length : 0;
+    const newLen = data.newSnapshot.kind === 'text' ? data.newSnapshot.text.length : 0;
+    return (oldLen + newLen) * 2 + 256;
+  }
+  if (data.status === 'ready-parsed') {
+    return data.oldTextLength + data.newTextLength + 1024;
+  }
+  return 256;
+}
 
 export function getDiffDataLoadScheduling(targetLoadCount: number): {
   maxConcurrentLoads: number;
@@ -93,7 +110,7 @@ const isReadyFileDiffData = (
 export const isCacheableResolvedFileDiffData = (
   data: FileDiffData
 ): data is Extract<FileDiffData, { status: 'ready' | 'ready-parsed' }> =>
-  data.status === 'ready' || data.status === 'ready-parsed';
+  data.status === 'ready' || (data.status === 'ready-parsed' && !data.loadDiffFiles);
 
 const waitForDiffLoadSlot = async (): Promise<void> => {
   if (typeof window === 'undefined') {
@@ -127,14 +144,17 @@ const readCachedResolvedData = (
     return {};
   }
 
-  const cached = resolvedDiffCache.get(cacheKey);
-  if (!cached) {
+  const cachedEntry = resolvedDiffCache.get(cacheKey);
+  if (!cachedEntry) {
     return {};
   }
+  // LRU touch
+  resolvedDiffCache.delete(cacheKey);
+  resolvedDiffCache.set(cacheKey, cachedEntry);
 
   const next: Record<string, FileDiffData> = {};
   for (const filePath of normalizedPaths) {
-    const data = cached[filePath];
+    const data = cachedEntry.data[filePath];
     if (data && isCacheableResolvedFileDiffData(data)) {
       next[filePath] = data;
     }
@@ -150,26 +170,35 @@ const writeCachedResolvedData = (
     return;
   }
 
+  const existing = resolvedDiffCache.get(cacheKey);
+  if (existing) {
+    resolvedDiffCacheBytes -= existing.bytes;
+    resolvedDiffCache.delete(cacheKey);
+  }
+
   const readyOnly: Record<string, FileDiffData> = {};
+  let entryBytes = 0;
   for (const [filePath, data] of Object.entries(resolvedByPath)) {
     if (isCacheableResolvedFileDiffData(data)) {
       readyOnly[filePath] = data;
+      entryBytes += estimateFileDiffDataBytes(data);
     }
   }
 
-  if (Object.keys(readyOnly).length === 0) {
-    resolvedDiffCache.delete(cacheKey);
+  if (Object.keys(readyOnly).length === 0 || entryBytes > MAX_RESOLVED_CACHE_BYTES) {
     return;
   }
 
-  resolvedDiffCache.set(cacheKey, readyOnly);
-  if (resolvedDiffCache.size <= MAX_CACHE_ENTRIES) {
-    return;
-  }
-
-  const oldestKey = resolvedDiffCache.keys().next().value;
-  if (oldestKey) {
-    resolvedDiffCache.delete(oldestKey);
+  resolvedDiffCache.set(cacheKey, { data: readyOnly, bytes: entryBytes });
+  resolvedDiffCacheBytes += entryBytes;
+  while (
+    resolvedDiffCache.size > MAX_CACHE_ENTRIES ||
+    resolvedDiffCacheBytes > MAX_RESOLVED_CACHE_BYTES
+  ) {
+    const oldest = resolvedDiffCache.entries().next().value;
+    if (!oldest) break;
+    resolvedDiffCache.delete(oldest[0]);
+    resolvedDiffCacheBytes -= oldest[1].bytes;
   }
 };
 
@@ -309,13 +338,27 @@ export const useSessionConversationDiffData = ({
   );
   const loadContextRef = useRef(loadContext);
   loadContextRef.current = loadContext;
+  const readControllers = useRef(new Map<AbortController, typeof loadContext>());
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      for (const controller of readControllers.current.keys()) controller.abort();
     };
   }, []);
+
+  useEffect(
+    () => () => {
+      for (const [controller, context] of readControllers.current)
+        if (context === loadContext) controller.abort();
+    },
+    [loadContext]
+  );
+  useEffect(() => {
+    if (!enabled || loadPaused)
+      for (const controller of readControllers.current.keys()) controller.abort();
+  }, [enabled, loadPaused]);
 
   const [resolvedByPath, setResolvedByPath] = useState<Record<string, FileDiffData>>({});
   const [loadSettlements, setLoadSettlements] = useState(0);
@@ -495,6 +538,10 @@ export const useSessionConversationDiffData = ({
         return;
       }
 
+      const controller = fileProvider?.supportsCancellableDiffReads
+        ? new AbortController()
+        : undefined;
+      if (controller) readControllers.current.set(controller, loadContext);
       try {
         const readStartedAt = getDiffPerfNow();
         if (!fileProvider) {
@@ -513,12 +560,21 @@ export const useSessionConversationDiffData = ({
           mode === 'base' ? undefined : turnId,
           matchedFileDiff,
         ];
-        if (mode === 'base' && allChangesScope !== undefined) {
+        if (controller)
+          diffRequestArgs.push({
+            ...(mode === 'base' && allChangesScope !== undefined ? { allChangesScope } : {}),
+            signal: controller.signal,
+          });
+        else if (mode === 'base' && allChangesScope !== undefined) {
           diffRequestArgs.push({ allChangesScope });
         }
         const data = sessionFileProviderDiffResultToFileDiffData(
           await fileProvider.getDiff(...diffRequestArgs)
         );
+        if (controller?.signal.aborted && fileProvider?.supportsCancellableDiffReads) {
+          inFlightPathsRef.current.delete(filePath);
+          return;
+        }
         if (!isCurrentLoad()) {
           if (data.status === 'ready-text-source') data.source.dispose?.();
           return;
@@ -573,6 +629,10 @@ export const useSessionConversationDiffData = ({
           );
         }
       } catch (error) {
+        if (controller?.signal.aborted && fileProvider?.supportsCancellableDiffReads) {
+          inFlightPathsRef.current.delete(filePath);
+          return;
+        }
         if (!isCurrentLoad()) return;
         const message = getSessionDiffErrorMessage(error);
         const attempts = (retryAttemptsRef.current.get(filePath) ?? 0) + 1;
@@ -629,6 +689,7 @@ export const useSessionConversationDiffData = ({
           }
         }
       } finally {
+        if (controller) readControllers.current.delete(controller);
         inFlightPaths.delete(filePath);
         if (mounted.current) setLoadSettlements((version) => version + 1);
       }

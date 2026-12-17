@@ -1,0 +1,2508 @@
+import { Button as AuthButton } from '@lody/ui/button';
+/*
+ * The four configuration panels. Setup walks through them one at a time;
+ * settings shows them as pages. Same components, so what you chose during
+ * setup is exactly what you find later.
+ *
+ * Every panel takes a `scope`: the shared profile, or one device. In device
+ * scope a value that differs from the profile is marked and can be reset.
+ */
+import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
+import { useLayoutEffect, useRef, useMemo, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import * as stylex from '@stylexjs/stylex';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useAtomValue } from 'jotai';
+import {
+  Globe,
+  HardDrive,
+  Lock,
+  LogIn,
+  LogOut,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { Input, Select } from '@lody/ui';
+
+import {
+  describeMcpServer,
+  machineSupportsProviderSetupProtocol,
+  type MachineId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
+
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { SearchableSelect } from '@/components/shared/searchable-select';
+import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
+import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
+import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
+import { formatRuntimeProgress } from '@/components/settings/provider-setup-row';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+
+import {
+  AUTONOMY,
+  // GUARDED_ACTIONS,
+  providerAppearance,
+  providerRows,
+  providerSubtitleKey,
+  type AuthenticationMethod,
+  type Autonomy,
+  type Provider,
+  type ProviderKind,
+} from './catalog';
+import {
+  Button,
+  DrawnCheck,
+  NoticeBanner,
+  ProviderMark,
+  Row,
+  Segmented,
+  SkeletonRows,
+  Spinner,
+  Switch,
+  spring,
+} from './primitives';
+import { useDeviceCapabilities, type HarnessModel } from './device-capabilities';
+import { useHostSettings } from './host-settings';
+import {
+  useSessionDefaults,
+  type SessionDefaultKey,
+  type SessionDefaults,
+  type SessionDefaultsWriteFailureCode,
+  type SessionDefaultsWriteFailureReport,
+} from './session-defaults';
+import { parts } from './parts';
+import { panelStyles as ps } from './panels.styles';
+import { settingsStyles as page } from './settings.styles';
+import {
+  sorbet,
+  captureSorbetActions,
+  supportsSorbetEndpointEdit,
+  useHarnessMachine,
+  useSorbetTarget,
+  useSorbetManagementTarget,
+} from './sorbet';
+import {
+  storeLocked,
+  storeMirrored,
+  storeUnreadable,
+  useHarness,
+  getHarness,
+  type HarnessState,
+  type Scope,
+  type CustomProvider,
+  type EndpointProtocol,
+} from './store';
+import { ENDPOINT_PROTOCOLS, PROTOCOL_LABEL } from './endpoint-models';
+
+/** A titled section: its name, what it is for, and the block under it. */
+export function Section({
+  title,
+  hint,
+  children,
+  aside,
+}: {
+  title?: string;
+  hint?: ReactNode;
+  children: ReactNode;
+  aside?: ReactNode;
+}) {
+  return (
+    <section {...stylex.props(page.section)}>
+      <header {...stylex.props(page.sectionHead)}>
+        <div>
+          {title ? <h3 {...stylex.props(page.sectionTitle)}>{title}</h3> : null}
+          {hint ? <p {...stylex.props(page.sectionHint)}>{hint}</p> : null}
+        </div>
+        {aside}
+      </header>
+      {children}
+    </section>
+  );
+}
+
+/* ── providers ─────────────────────────────────────────────────────────── */
+
+function providerGroups(t: TFunction): { kind: ProviderKind; label: string; hint: string }[] {
+  return [
+    {
+      kind: 'subscription',
+      label: t('harness.providers.groupSubscriptions', 'Subscriptions'),
+      hint: t(
+        'harness.providers.groupSubscriptionsHint',
+        'Sign in once; the runtime keeps the session per device.'
+      ),
+    },
+    {
+      kind: 'token',
+      label: t('harness.providers.groupTokens', 'API keys'),
+      hint: t(
+        'harness.providers.groupTokensHint',
+        'Brand tokens. Pick the endpoint your key belongs to.'
+      ),
+    },
+    {
+      kind: 'local',
+      label: t('harness.providers.groupLocal', 'Local runtimes'),
+      hint: t('harness.providers.groupLocalHint', 'Models on the paired device.'),
+    },
+    {
+      kind: 'custom',
+      label: t('harness.providers.groupCustom', 'Custom endpoints'),
+      hint: t('harness.providers.groupCustomHint', 'Any OpenAI- or Anthropic-compatible base URL.'),
+    },
+  ];
+}
+
+function formatLocalizedMirrorAge(mirroredAt: number, t: TFunction, nowMs = Date.now()): string {
+  const elapsedMs = Math.max(0, nowMs - mirroredAt);
+  if (elapsedMs < 60_000) return t('harness.mirror.ageJustNow', 'just now');
+  const minutes = Math.floor(elapsedMs / 60_000);
+  if (minutes < 60) {
+    return t('harness.mirror.ageMinutes', '{{count}} min ago', { count: minutes });
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return t('harness.mirror.ageHours', '{{count}} h ago', { count: hours });
+  }
+  return t('harness.mirror.ageDays', '{{count}} d ago', { count: Math.floor(hours / 24) });
+}
+
+/**
+ * Why a store's write controls cannot be used from here, in the page's own
+ * words. Two situations look alike and must not be told alike: a store nothing
+ * was published from, and a machine's own read that this client can see but not
+ * write back to.
+ */
+function lockedReason(state: HarnessState, t: TFunction): string {
+  return storeMirrored(state)
+    ? t(
+        'harness.providers.lockedMirrored',
+        'This is the machine’s last synced list; change it on the machine that owns the store.'
+      )
+    : t(
+        'harness.providers.lockedUnreadable',
+        'This machine’s connections cannot be read from this app.'
+      );
+}
+
+/**
+ * The one place this page explains Lody Agent setup on the selected machine.
+ * Setup is machine-shared state, not a property of whichever provider row
+ * was clicked last, so its status, failure code and recovery actions live
+ * here, above the groups, with the machine named. Provider rows only record
+ * which sign-in to auto-start when setup reaches awaiting-auth.
+ */
+function ProviderSetupNotice({
+  machineName,
+  needsSetup,
+  selectedProviderName,
+}: {
+  machineName: string;
+  needsSetup: boolean;
+  selectedProviderName?: string;
+}) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const setup = bootstrap?.setup;
+  const progressRuntime =
+    runtime && typeof runtime.subscribeMachineAcpBinaryProgress === 'function' ? runtime : null;
+  const runtimeProgress = useMachineAcpBinaryProgress(
+    progressRuntime,
+    setup?.machineId ?? null,
+    setup?.config.agentType ?? null
+  );
+  const onlineStatus = useMachineOnlineStatus(setup?.machineId);
+  const [removing, setRemoving] = useState(false);
+  if (!bootstrap) return null;
+  const title = t('harness.bootstrap.title', 'Lody Agent on {{name}}', { name: machineName });
+  const removeButton = setup ? (
+    <Button
+      size="sm"
+      variant="ghost"
+      disabled={removing}
+      onClick={() => {
+        setRemoving(true);
+        void bootstrap.removeSetup().finally(() => setRemoving(false));
+      }}
+    >
+      <Trash2 size={13} />{' '}
+      {setup.status === 'failed'
+        ? t('harness.bootstrap.removeSetup', 'Remove setup')
+        : t('harness.bootstrap.cancelSetup', 'Cancel setup')}
+    </Button>
+  ) : null;
+  if (!setup) {
+    if (bootstrap.failed) {
+      return (
+        <NoticeBanner
+          tone="danger"
+          role="alert"
+          title={title}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null} {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {bootstrap.error ? <>{bootstrap.error.replace(/[.。]\s*$/, '')}. </> : null}
+          {t(
+            'harness.bootstrap.failedOnMachine',
+            'Could not complete setup action on {{name}}. Try again.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      );
+    }
+    if (!needsSetup || !bootstrap.supported) return null;
+    return (
+      <NoticeBanner tone="info" title={title}>
+        {t(
+          'harness.bootstrap.needsSetup',
+          'Adding a key first sets up Lody Agent on {{name}}: it downloads its runtime and checks it on that machine, then the key field opens here.',
+          { name: machineName }
+        )}
+      </NoticeBanner>
+    );
+  }
+  let body: ReactNode;
+  switch (setup.status) {
+    case 'queued':
+      body =
+        machine && !machineSupportsProviderSetupProtocol(machine)
+          ? t(
+              'settings.agent.setup.unsupportedTarget',
+              'Update Lody on the target machine to finish this provider setup.'
+            )
+          : onlineStatus === 'offline'
+            ? t(
+                'settings.agent.setup.machineOffline',
+                'Waiting for the target machine to come online…'
+              )
+            : t('settings.agent.setup.queued', 'Waiting for {{name}}…', { name: machineName });
+      break;
+    case 'preparing-runtime':
+      body = runtimeProgress
+        ? formatRuntimeProgress(t, runtimeProgress)
+        : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
+      break;
+    case 'verifying':
+      body = t(
+        'settings.agent.setup.verifying',
+        'Checking credentials and provider access… on {{name}}',
+        { name: machineName }
+      );
+      break;
+    case 'awaiting-auth':
+      body = (
+        <>
+          {t(
+            'settings.agent.setup.awaitingAuthOnMachine',
+            'Lody Agent is ready on {{name}}. Sign in to finish this provider setup.',
+            { name: machineName }
+          )}
+          {selectedProviderName
+            ? ` ${t('harness.bootstrap.awaitingAuthProvider', 'Enter your credentials in the {{provider}} row below.', { provider: selectedProviderName })}`
+            : null}
+        </>
+      );
+      break;
+    case 'failed':
+      body = (
+        <>
+          {setup.failureCode === 'runtime-unavailable'
+            ? t(
+                'harness.bootstrap.runtimeUnavailableOnMachine',
+                "Lody Agent can't run on {{name}}: its runtime or a system dependency it needs (such as bubblewrap, socat, or ripgrep) is missing or unsupported there. Fix {{name}} first; retrying alone won't help.",
+                { name: machineName }
+              )
+            : setup.failureCode === 'runtime-install-failed'
+              ? t(
+                  'harness.bootstrap.runtimeInstallFailedOnMachine',
+                  "The Lody Agent runtime couldn't be downloaded on {{name}}. Check that machine's connection, then try again.",
+                  { name: machineName }
+                )
+              : t(
+                  'harness.bootstrap.verificationFailedOnMachine',
+                  "Lody Agent on {{name}} didn't pass verification: it may not have started, timed out, or returned no models. This isn't about an API key in a provider row. Check {{name}}, then try again.",
+                  { name: machineName }
+                )}
+          {setup.failureCode ? (
+            <span {...stylex.props(parts.provMeta)}>
+              {' '}
+              {t('harness.bootstrap.failureCode', 'Failure code: {{code}}', {
+                code: setup.failureCode,
+              })}
+            </span>
+          ) : null}
+        </>
+      );
+      break;
+    default:
+      body = setup.status satisfies never;
+  }
+  const failed = setup.status === 'failed';
+  return (
+    <NoticeBanner
+      tone={failed ? 'danger' : setup.status === 'awaiting-auth' ? 'info' : 'neutral'}
+      role={failed ? 'alert' : 'status'}
+      title={title}
+      action={
+        <>
+          {failed ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null}{' '}
+              {setup.failureCode === 'runtime-unavailable'
+                ? t('harness.bootstrap.retryAfterFix', 'Retry after fixing {{name}}', {
+                    name: machineName,
+                  })
+                : t('common.retry', 'Retry')}
+            </Button>
+          ) : null}
+          {removeButton}
+        </>
+      }
+    >
+      {body}
+    </NoticeBanner>
+  );
+}
+
+export function ProvidersPanel() {
+  return (
+    <ProviderBootstrap>
+      <ProvidersContent />
+    </ProviderBootstrap>
+  );
+}
+
+function ProvidersContent() {
+  const { t } = useTranslation();
+  const state = useHarness();
+  const [adding, setAdding] = useState(false);
+  const bootstrap = useProviderBootstrap();
+  const managementTarget = useSorbetManagementTarget();
+  const unreadable = storeUnreadable(state);
+  const mirrored = storeMirrored(state);
+  const locked = storeLocked(state);
+  const { machine } = useHarnessMachine();
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+
+  const allProviders = providerRows(
+    state.authenticationMethods,
+    Object.keys(state.credentials),
+    state.customs.map((custom) => custom.id)
+  );
+  const hasAnyRows = allProviders.length > 0 || state.customs.length > 0;
+  const isLoading = state.status === 'loading' || state.authenticationStatus === 'loading';
+  const hasError = state.status === 'error' || state.authenticationStatus === 'error';
+  const groups = providerGroups(t);
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      {mirrored && state.mirroredAt !== null ? (
+        <NoticeBanner tone="info" icon={<Lock size={14} />}>
+          {t(
+            'harness.mirror.banner',
+            'Read-only · synced from {{name}} {{age}}. Sign in, add or edit a connection on that machine.',
+            {
+              name: machineName,
+              age: formatLocalizedMirrorAge(state.mirroredAt, t),
+            }
+          )}
+        </NoticeBanner>
+      ) : hasError ? (
+        <NoticeBanner
+          tone="danger"
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                void sorbet.refresh().catch(() => undefined);
+              }}
+            >
+              <RefreshCw size={13} /> {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {state.status === 'error'
+            ? t('harness.status.error', 'Could not read connections from {{name}}.', {
+                name: machineName,
+              })
+            : t('agents.acpCapabilities.refreshError', 'Refresh failed')}
+        </NoticeBanner>
+      ) : state.status === 'unreachable' ? (
+        <NoticeBanner tone="warning">
+          {t(
+            'harness.status.unreachable',
+            'Connections on {{name}} can only be read from that device, or from an end-to-end encrypted workspace.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      ) : state.status === 'unsupported' ? (
+        <NoticeBanner tone="warning">
+          {t(
+            'harness.status.unsupported',
+            'Update Lody on {{name}} to view and manage its connections from here.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      ) : state.status === 'no-runtime' ? (
+        <NoticeBanner tone="warning">
+          {t(
+            'harness.status.noRuntime',
+            'Workspace connection unavailable — wait for it to reconnect.'
+          )}
+        </NoticeBanner>
+      ) : state.authenticationStatus === 'unsupported' ? (
+        <NoticeBanner tone="warning">
+          {t(
+            'settings.agent.setup.unsupportedTarget',
+            'Update Lody on the target machine to finish this provider setup.'
+          )}
+        </NoticeBanner>
+      ) : null}
+
+      <ProviderSetupNotice
+        machineName={machineName}
+        needsSetup={state.status === 'no-agent'}
+        selectedProviderName={
+          allProviders.find((provider) => provider.id === bootstrap?.selectedProvider)?.name
+        }
+      />
+
+      {isLoading && !hasAnyRows && !adding ? (
+        <SkeletonRows
+          count={4}
+          label={t('harness.status.loading', 'Reading connections from {{name}}…', {
+            name: machineName,
+          })}
+        />
+      ) : null}
+
+      {groups.map((group) => {
+        const providers = allProviders.filter((provider) => provider.kind === group.kind);
+        const customs = group.kind === 'custom' ? state.customs : [];
+        if (!providers.length && !customs.length && group.kind !== 'custom') return null;
+        return (
+          <section key={group.kind} {...stylex.props(ps.plugroup)}>
+            <header {...stylex.props(ps.plugroupHead)}>
+              <h4 {...stylex.props(ps.plugroupTitle)}>{group.label}</h4>
+              <span {...stylex.props(ps.plugroupHint)}>{group.hint}</span>
+              {group.kind === 'custom' ? (
+                <span style={{ marginInlineStart: 'auto' }}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={locked && !(state.status === 'no-agent' && bootstrap?.supported)}
+                    title={locked && !bootstrap?.supported ? lockedReason(state, t) : undefined}
+                    onClick={() => {
+                      setAdding(true);
+                      if (!managementTarget) void bootstrap?.prepare(null, null);
+                    }}
+                  >
+                    <Plus size={13} /> {t('harness.endpoint.add')}
+                  </Button>
+                </span>
+              ) : null}
+            </header>
+            <div {...stylex.props(parts.list)}>
+              {providers.map((provider, index) => (
+                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
+              ))}
+              {customs.map((custom, index) => (
+                <CustomRow
+                  key={custom.id}
+                  custom={custom}
+                  ruled={index > 0 || providers.length > 0}
+                />
+              ))}
+              {group.kind === 'custom' && adding ? (
+                <AddEndpointForm onDone={() => setAdding(false)} />
+              ) : null}
+              {group.kind === 'custom' && !customs.length && !adding ? (
+                <div {...stylex.props(parts.emptyInline)}>
+                  {mirrored
+                    ? t('harness.providers.emptyCustomMirrored', 'No endpoints on this machine.')
+                    : unreadable
+                      ? t(
+                          'harness.providers.emptyCustomUnreadable',
+                          'Endpoints on this machine cannot be read from this app.'
+                        )
+                      : t(
+                          'harness.providers.emptyCustom',
+                          'No endpoints yet. Add one when your gateway speaks the OpenAI or Anthropic API.'
+                        )}
+                </div>
+              ) : null}
+            </div>
+          </section>
+        );
+      })}
+      <p {...stylex.props(parts.footnote)}>
+        <Lock size={12} {...stylex.props(parts.footnoteGlyph)} />
+        {t(
+          'harness.providers.footnote',
+          'Credentials stay in Lody Agent’s local store on the selected device; Lody never stores your secret.'
+        )}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The button that opens the agent's own sign-in for one method. The panel draws
+ * the key field or the browser hand-off itself — the key never passes through
+ * this row — and the agent's store answers the next read, which settles the row.
+ */
+function SignInAction({
+  provider,
+  method,
+  reauthentication = false,
+}: {
+  provider: Pick<Provider, 'id' | 'name'>;
+  method: AuthenticationMethod;
+  reauthentication?: boolean;
+}) {
+  const { t } = useTranslation();
+  const target = useSorbetTarget();
+  const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
+  const setup = bootstrap?.setup;
+  const authTarget =
+    target ??
+    (setup?.status === 'awaiting-auth'
+      ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
+      : null);
+  if (!authTarget) {
+    const machineName =
+      machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+    const selected =
+      bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id;
+    const settingUp = !!setup && setup.status !== 'failed';
+    const showSpinner =
+      selected &&
+      (bootstrap?.busy ||
+        setup?.status === 'queued' ||
+        setup?.status === 'preparing-runtime' ||
+        setup?.status === 'verifying');
+    const title = !bootstrap?.supported
+      ? t('harness.bootstrap.unsupportedOnMachine', 'Update Lody on {{name}} to add a key here.', {
+          name: machineName,
+        })
+      : setup?.status === 'failed'
+        ? undefined
+        : settingUp
+          ? selected
+            ? t('harness.bootstrap.settingUpOnMachine', 'Setting up Lody Agent on {{name}}…', {
+                name: machineName,
+              })
+            : t(
+                'harness.bootstrap.willOpenOnMachine',
+                'Selecting this row opens its sign-in as soon as Lody Agent is ready on {{name}}.',
+                { name: machineName }
+              )
+          : t(
+              'harness.bootstrap.firstSetupOnMachine',
+              'First sets up Lody Agent on {{name}}, then asks for your key.',
+              { name: machineName }
+            );
+    return (
+      <AuthButton
+        type="button"
+        size="small"
+        variant={reauthentication ? 'ghost' : 'secondary'}
+        disabled={!bootstrap?.supported || (showSpinner && !!bootstrap?.busy)}
+        aria-busy={showSpinner || undefined}
+        onClick={() => void bootstrap?.prepare(provider.id, method.id)}
+        title={title}
+      >
+        {showSpinner ? <Spinner size={13} /> : null}
+        {method.type === 'api_key'
+          ? reauthentication
+            ? t('lodyAgentConnections.updateKey', 'Update API key')
+            : t('lodyAgentConnections.addKey', 'Add API key')
+          : reauthentication
+            ? t('agents.authentication.signInAgain', 'Sign in again')
+            : t('agents.authentication.signInShort', 'Sign in')}
+      </AuthButton>
+    );
+  }
+  return (
+    <AcpAuthenticationPanel
+      key={`${authTarget.machineId}:${authTarget.configId}:${reauthentication ? 'reauth' : 'auth'}`}
+      machineId={authTarget.machineId}
+      configId={authTarget.configId}
+      cliType={authTarget.config.cliType}
+      agentType={authTarget.config.agentType}
+      providerName={provider.name}
+      runtimeOverrides={authTarget.config.runtimeOverrides}
+      env={authTarget.config.env}
+      compact
+      layout="action"
+      actionVariant={reauthentication ? 'ghost' : 'secondary'}
+      reauthentication={reauthentication}
+      onlyMethodId={method.id}
+      onlyMethodType={method.type}
+      autoStart={
+        bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
+      }
+      onAutoStart={bootstrap?.consumeAuthentication}
+      onAuthenticated={sorbet.refresh}
+      onAuthenticatedWithoutCapabilities={sorbet.refresh}
+    />
+  );
+}
+
+function localizeMethodSummary(name: string, t: TFunction): string {
+  if (name === 'API key') return t('harness.providers.methodApiKey', 'API key');
+  if (name === 'Signed in') return t('harness.providers.methodSignedIn', 'Signed in');
+  if (name === 'Local') return t('harness.providers.methodLocal', 'Local');
+  return name;
+}
+
+/** What this row's sign-in offers. Method names are the fallback for rows whose
+ * one method already says it; rows that hold two backends ship their own copy. */
+function providerSubtitle(provider: Provider, t: TFunction): string {
+  const methods = provider.methods.map((method) => localizeMethodSummary(method.name, t));
+  const key = providerSubtitleKey(provider.id);
+  return key === undefined ? methods.join(' · ') : t(key, methods.join(' · '));
+}
+
+function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
+  const state = useHarness();
+  const { t } = useTranslation();
+  const credential = state.credentials[provider.id];
+  const [pending, setPending] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetTarget();
+  const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
+
+  const providerModels = state.models.filter((model) => model.providerId === provider.id).length;
+  const modelsCountText = providerModels
+    ? providerModels === 1
+      ? t('harness.providers.modelsCountOne', '{{count}} model', { count: providerModels })
+      : t('harness.providers.modelsCountMany', '{{count}} models', { count: providerModels })
+    : null;
+
+  return (
+    <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
+      <ProviderMark provider={provider} />
+      <div {...stylex.props(parts.provText)}>
+        <div {...stylex.props(parts.provName)}>
+          {provider.name}
+          <AnimatePresence initial={false}>
+            {credential ? (
+              <motion.span
+                {...stylex.props(parts.tag, parts.tagOk)}
+                initial={{ opacity: 0, x: -4 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0 }}
+                transition={spring}
+              >
+                <DrawnCheck size={10} />
+                {credential.method === 'oauth'
+                  ? t('harness.providers.methodSignedIn', 'Signed in')
+                  : credential.method === 'key'
+                    ? t('harness.providers.methodApiKey', 'API key')
+                    : t('harness.providers.methodLocal', 'Local')}
+              </motion.span>
+            ) : null}
+          </AnimatePresence>
+        </div>
+        <div {...stylex.props(parts.provSub)}>
+          {credential
+            ? [localizeMethodSummary(credential.account, t), modelsCountText]
+                .filter(Boolean)
+                .join(' · ')
+            : providerSubtitle(provider, t)}
+        </div>
+      </div>
+
+      <div {...stylex.props(parts.provActions)}>
+        {credential ? (
+          confirmDisconnect ? (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending}
+                onClick={() => setConfirmDisconnect(false)}
+              >
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={pending || locked}
+                onClick={() => {
+                  setPending(true);
+                  sorbet.disconnect(provider.id).finally(() => {
+                    setPending(false);
+                    setConfirmDisconnect(false);
+                  });
+                }}
+              >
+                {pending ? <Spinner size={12} /> : null}{' '}
+                {t('harness.providers.disconnect', 'Disconnect')}
+              </Button>
+            </>
+          ) : (
+            <>
+              {!locked
+                ? (() => {
+                    const matching = provider.methods.filter((method) =>
+                      credential.method === 'key'
+                        ? method.type === 'api_key'
+                        : credential.method === 'oauth'
+                          ? method.type === 'oauth'
+                          : true
+                    );
+                    const reauthMethods = matching.length ? matching : provider.methods;
+                    return reauthMethods.map((method) => (
+                      <SignInAction
+                        key={method.id}
+                        provider={provider}
+                        method={method}
+                        reauthentication
+                      />
+                    ));
+                  })()
+                : null}
+              <button
+                type="button"
+                {...stylex.props(parts.iconBtn)}
+                aria-label={t('harness.providers.disconnectAria', 'Disconnect {{name}}', {
+                  name: provider.name,
+                })}
+                title={
+                  locked ? lockedReason(state, t) : t('harness.providers.disconnect', 'Disconnect')
+                }
+                disabled={pending || locked}
+                onClick={() => setConfirmDisconnect(true)}
+              >
+                <LogOut size={13} />
+              </button>
+            </>
+          )
+        ) : locked && state.status !== 'error' ? (
+          <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
+            <LogIn size={13} /> {t('agents.authentication.signInShort', 'Sign in')}
+          </Button>
+        ) : (
+          <>
+            {provider.methods.map((method) => (
+              <SignInAction key={method.id} provider={provider} method={method} />
+            ))}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** How many model chips a row draws before it offers the rest. */
+const ENDPOINT_MODEL_PREVIEW = 12;
+
+/**
+ * A provider the user added: its base URL is the row's subtitle, the models
+ * Sorbet discovered on it are the chips. The row refreshes discovery and, on a
+ * daemon that supports it, edits the endpoint in place.
+ */
+function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
+  const bootstrap = useProviderBootstrap();
+  const state = useHarness();
+  const { t } = useTranslation();
+  const credential = state.credentials[custom.id];
+  const { machine } = useHarnessMachine();
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const locked = storeLocked(state);
+  const canEdit = !locked && !!machine && supportsSorbetEndpointEdit(machine, localMachineId);
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [error, setError] = useState('');
+
+  // The machine's model catalog is what the agent can actually select; the
+  // stored definition's own list is only a fallback for older reads.
+  const discovered = state.models
+    .filter((model) => model.providerId === custom.id)
+    .map((model) => ({ id: model.modelId, name: model.displayName }));
+  const models = discovered.length ? discovered : custom.models;
+  const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
+
+  const refresh = async (actions = captureSorbetActions()) => {
+    setRefreshing(true);
+    setError('');
+    try {
+      await actions.refresh(custom.id);
+      if (bootstrap?.setup?.status === 'failed' && captureSorbetActions() === actions) {
+        await bootstrap.prepare(null, null);
+      }
+    } catch {
+      setError(t('harness.endpoint.refreshFailed', 'Could not refresh models on this machine.'));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div {...stylex.props(ruled && parts.listRuled)}>
+        <EndpointForm
+          initial={custom}
+          submitLabel={t('common.save')}
+          busyLabel={t('harness.endpoint.saving')}
+          hint={t('harness.endpoint.editHint')}
+          onCancel={() => setEditing(false)}
+          onSubmit={async (endpoint) => {
+            const actions = captureSorbetActions();
+            await actions.updateEndpoint(custom.id, endpoint);
+            setEditing(false);
+            void refresh(actions);
+          }}
+          failure={t('harness.endpoint.editFailed')}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
+      <ProviderMark
+        provider={{
+          id: custom.id,
+          name: custom.name,
+          mark: custom.name[0] ?? 'E',
+          tint: '#64748b',
+        }}
+      />
+      <div {...stylex.props(parts.provText)}>
+        <div {...stylex.props(parts.provName)}>
+          {custom.name}
+          <span {...stylex.props(parts.tag)}>{PROTOCOL_LABEL[custom.protocol]}</span>
+          {credential ? (
+            <span {...stylex.props(parts.tag, parts.tagOk)}>
+              {t('harness.endpoint.connected', 'Connected')}
+            </span>
+          ) : null}
+        </div>
+        <div {...stylex.props(parts.provSub)} style={{ fontFamily: 'var(--font-mono)' }}>
+          {custom.baseUrl}
+        </div>
+        <div {...stylex.props(ps.provModels)}>
+          {models.length ? (
+            <>
+              {shown.map((model) => (
+                <span key={model.id} {...stylex.props(ps.modelChip)} title={model.id}>
+                  {model.name ?? model.id}
+                </span>
+              ))}
+              {models.length > ENDPOINT_MODEL_PREVIEW ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.link)}
+                  onClick={() => setShowAll((value) => !value)}
+                >
+                  {showAll
+                    ? t('harness.endpoint.showFewer', 'Show fewer')
+                    : t('harness.endpoint.showMore', '+{{count}} more', {
+                        count: models.length - ENDPOINT_MODEL_PREVIEW,
+                      })}
+                </button>
+              ) : null}
+            </>
+          ) : (
+            <span {...stylex.props(parts.provMeta)}>
+              {locked
+                ? t(
+                    'harness.endpoint.modelsLocked',
+                    'Models on this endpoint are read on the machine that owns it.'
+                  )
+                : refreshing
+                  ? t('harness.endpoint.discovering', 'Discovering models…')
+                  : credential
+                    ? t(
+                        'harness.endpoint.noModelsDiscovered',
+                        'No models discovered yet — refresh to ask the endpoint again.'
+                      )
+                    : t(
+                        'harness.endpoint.addKeyToDiscover',
+                        'Add a key, then refresh to discover models.'
+                      )}
+            </span>
+          )}
+        </div>
+        {error ? (
+          <span {...stylex.props(parts.error)} role="alert">
+            {error}
+          </span>
+        ) : null}
+      </div>
+      <div {...stylex.props(parts.provActions)}>
+        {confirmDelete ? (
+          <>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={deleting}
+              onClick={() => setConfirmDelete(false)}
+            >
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={deleting || locked}
+              onClick={() => {
+                setDeleting(true);
+                void sorbet.deleteEndpoint(custom.id).finally(() => {
+                  setDeleting(false);
+                  setConfirmDelete(false);
+                });
+              }}
+            >
+              {deleting ? <Spinner size={12} /> : null} {t('harness.endpoint.remove', 'Remove')}
+            </Button>
+          </>
+        ) : (
+          <>
+            {locked ? (
+              credential ? null : (
+                <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
+                  <LogIn size={13} /> {t('harness.endpoint.addKeyShort', 'Add key')}
+                </Button>
+              )
+            ) : (
+              <>
+                {state.authenticationMethods
+                  .filter((method) => method.providerId === custom.id)
+                  .map((method) => (
+                    <SignInAction
+                      key={method.id}
+                      provider={custom}
+                      method={method}
+                      reauthentication={Boolean(credential)}
+                    />
+                  ))}
+              </>
+            )}
+            <button
+              type="button"
+              {...stylex.props(parts.iconBtn)}
+              aria-label={t('harness.endpoint.refreshAria', 'Refresh models for {{name}}', {
+                name: custom.name,
+              })}
+              title={
+                locked
+                  ? lockedReason(state, t)
+                  : t('harness.endpoint.refreshModels', 'Refresh models')
+              }
+              disabled={refreshing || locked}
+              onClick={() => void refresh()}
+            >
+              {refreshing ? <Spinner size={12} /> : <RefreshCw size={13} />}
+            </button>
+            {canEdit ? (
+              <button
+                type="button"
+                {...stylex.props(parts.iconBtn)}
+                aria-label={t('harness.endpoint.edit', { name: custom.name })}
+                title={t('harness.endpoint.edit', { name: custom.name })}
+                onClick={() => setEditing(true)}
+              >
+                <Pencil size={13} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              {...stylex.props(parts.iconBtn)}
+              aria-label={t('harness.endpoint.removeAria', 'Remove {{name}}', {
+                name: custom.name,
+              })}
+              title={locked ? lockedReason(state, t) : t('harness.endpoint.remove', 'Remove')}
+              disabled={locked}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 size={13} />
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Adding an endpoint grows the group instead of opening a second dialog: the
+ * settings dialog already is one. Nothing here asks for a model — the endpoint
+ * is discovered once it answers, and edited afterwards on its row.
+ */
+function AddEndpointForm({ onDone }: { onDone: () => void }) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetManagementTarget();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const [phase, setPhase] = useState<
+    'edit' | 'checking' | 'unknown' | 'checkFailed' | 'absent' | 'loading' | 'saved'
+  >('edit');
+  const operation = useRef<{
+    actions: ReturnType<typeof captureSorbetActions>;
+    providerId?: string;
+    endpoint: {
+      name: string;
+      protocol: EndpointProtocol;
+      baseUrl: string;
+      models?: { id: string }[];
+    };
+  } | null>(null);
+  async function reload() {
+    if (!operation.current?.providerId || !mounted.current) return;
+    setPhase('loading');
+    try {
+      await operation.current.actions.reloadMethods(operation.current.providerId);
+      if (mounted.current) onDone();
+    } catch {
+      if (mounted.current) setPhase('saved');
+    }
+  }
+  async function check() {
+    if (!operation.current) return;
+    setPhase('checking');
+    try {
+      const found = await operation.current.actions.checkEndpoint(operation.current.endpoint);
+      if (!mounted.current) return;
+      if (found) {
+        operation.current.providerId = found;
+        await reload();
+      } else setPhase('absent');
+    } catch {
+      if (mounted.current) setPhase('checkFailed');
+    }
+  }
+  if (phase === 'saved' || phase === 'loading')
+    return (
+      <div role="status" {...stylex.props(ps.endpointStatusRow)}>
+        <span>
+          {phase === 'loading' ? <Spinner size={12} /> : null} {t(`harness.endpoint.${phase}`)}
+        </span>
+        <div {...stylex.props(ps.endpointStatusActions)}>
+          {phase !== 'loading' && (
+            <Button size="sm" variant="secondary" onClick={() => void reload()}>
+              {t('harness.endpoint.reload')}
+            </Button>
+          )}
+          <Button size="sm" variant="ghost" onClick={onDone}>
+            {t('common.close')}
+          </Button>
+        </div>
+      </div>
+    );
+  return (
+    <EndpointForm
+      allowInitialModels
+      fieldsLocked={phase !== 'edit' && phase !== 'absent'}
+      submitLabel={t('harness.endpoint.add')}
+      disabled={!target || (phase !== 'edit' && phase !== 'absent')}
+      preparation={
+        phase !== 'edit' ? (
+          <div role="status" {...stylex.props(ps.endpointStatusRow)}>
+            <span>{t(`harness.endpoint.${phase}`)}</span>
+            {(phase === 'unknown' || phase === 'checkFailed') && (
+              <div {...stylex.props(ps.endpointStatusActions)}>
+                <Button size="sm" variant="secondary" type="button" onClick={() => void check()}>
+                  {t('harness.endpoint.check')}
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : !target ? (
+          <div role="status" {...stylex.props(ps.endpointStatusRow)}>
+            {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
+              <>
+                <span>
+                  {bootstrap?.error ? `${bootstrap.error.replace(/[.。]\s*$/, '')}. ` : null}
+                  {t(
+                    'harness.bootstrap.endpointSetupFailed',
+                    'Lody Agent setup on this machine needs attention — see the notice at the top of this page, fix it there, then retry.'
+                  )}
+                </span>
+                <div {...stylex.props(ps.endpointStatusActions)}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    type="button"
+                    onClick={() => void bootstrap?.prepare(null, null)}
+                  >
+                    {t('common.retry', 'Retry')}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <span>
+                <Spinner size={12} /> {t('settings.agent.setup.verifying', 'Verifying provider…')}
+              </span>
+            )}
+          </div>
+        ) : null
+      }
+      busyLabel={t('harness.endpoint.adding')}
+      hint={t('harness.endpoint.addHint')}
+      failure={t('harness.endpoint.unknown')}
+      onCancel={onDone}
+      onSubmit={async (endpoint) => {
+        // Sorbet assigns the endpoint's id and can discover its models; the key
+        // is the sign-in the row then offers on its own.
+        const actions = captureSorbetActions();
+        operation.current = { actions, endpoint };
+        try {
+          operation.current.providerId = await actions.createEndpoint(endpoint);
+        } catch {
+          if (mounted.current) setPhase('unknown');
+          return;
+        }
+        await reload();
+      }}
+    />
+  );
+}
+
+function isValidHttpEndpointUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeEndpointBaseUrlInput(value: string): string {
+  return value.replace(/^https?:\/\/(https?:\/\/)/i, '$1');
+}
+
+function parseManualModelIds(raw: string): { id: string }[] {
+  const seen = new Set<string>();
+  const models: { id: string }[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const id = part.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id });
+  }
+  return models;
+}
+
+/** The endpoint fields, shared by adding a new endpoint and editing a stored one. */
+function EndpointForm({
+  initial,
+  submitLabel,
+  busyLabel,
+  hint,
+  failure,
+  onCancel,
+  onSubmit,
+  allowInitialModels = false,
+  disabled = false,
+  fieldsLocked = false,
+  preparation,
+}: {
+  allowInitialModels?: boolean;
+  disabled?: boolean;
+  fieldsLocked?: boolean;
+  preparation?: ReactNode;
+  initial?: { name: string; protocol: EndpointProtocol; baseUrl: string };
+  submitLabel: string;
+  busyLabel: string;
+  hint: string;
+  failure: string;
+  onCancel: () => void;
+  onSubmit: (endpoint: {
+    name: string;
+    protocol: EndpointProtocol;
+    baseUrl: string;
+    models?: { id: string }[];
+  }) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [name, setName] = useState(initial?.name ?? '');
+  const [protocol, setProtocol] = useState<EndpointProtocol>(
+    initial?.protocol ?? 'openai-completions'
+  );
+  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? 'https://');
+  const [showManualModels, setShowManualModels] = useState(false);
+  const [modelsText, setModelsText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const valid = Boolean(name.trim()) && isValidHttpEndpointUrl(baseUrl.trim());
+
+  const submit = async () => {
+    if (!valid || busy || disabled) return;
+    setBusy(true);
+    setError('');
+    try {
+      const manualModels = allowInitialModels ? parseManualModelIds(modelsText) : [];
+      await onSubmit({
+        name: name.trim(),
+        protocol,
+        baseUrl: baseUrl.trim(),
+        ...(manualModels.length ? { models: manualModels } : {}),
+      });
+    } catch {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      {...stylex.props(ps.endpointForm)}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+    >
+      {preparation}
+      <div {...stylex.props(ps.endpointFields)}>
+        <label {...stylex.props(ps.field)}>
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.name')}</span>
+          <Input
+            size="small"
+            disabled={busy || fieldsLocked}
+            value={name}
+            placeholder={t('harness.endpoint.example')}
+            autoFocus
+            onValueChange={(value) => setName(value)}
+          />
+        </label>
+        <label {...stylex.props(ps.field)}>
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.protocol')}</span>
+          <Select.Root
+            disabled={busy || fieldsLocked}
+            items={ENDPOINT_PROTOCOLS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
+            value={protocol}
+            onValueChange={(value) => setProtocol(String(value) as EndpointProtocol)}
+          >
+            <Select.Trigger size="small">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content align="end">
+              {ENDPOINT_PROTOCOLS.map((value) => (
+                <Select.Item key={value} value={value}>
+                  {PROTOCOL_LABEL[value]}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+        </label>
+        <label {...stylex.props(ps.field)}>
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.url')}</span>
+          <Input
+            size="small"
+            disabled={busy || fieldsLocked}
+            value={baseUrl}
+            onValueChange={(value) => setBaseUrl(normalizeEndpointBaseUrlInput(value))}
+          />
+        </label>
+        {allowInitialModels && showManualModels ? (
+          <label {...stylex.props(ps.field)}>
+            <span {...stylex.props(ps.fieldLabel)}>
+              {t('harness.endpoint.modelsOptional', 'Model IDs (optional)')}
+            </span>
+            <Input
+              size="small"
+              disabled={busy || fieldsLocked}
+              value={modelsText}
+              placeholder={t(
+                'harness.endpoint.modelsPlaceholder',
+                'Auto-discover, or e.g. gpt-4.1, deepseek-chat'
+              )}
+              onValueChange={(value) => setModelsText(value)}
+            />
+          </label>
+        ) : null}
+      </div>
+      {allowInitialModels && !showManualModels ? (
+        <div>
+          <button
+            type="button"
+            {...stylex.props(parts.link)}
+            disabled={busy || fieldsLocked}
+            onClick={() => setShowManualModels(true)}
+          >
+            <Plus size={11} /> {t('harness.endpoint.addManualModels', 'Specify model IDs manually')}
+          </button>
+        </div>
+      ) : null}
+
+      <div {...stylex.props(ps.endpointFoot)}>
+        <span {...stylex.props(parts.provMeta)}>{busy ? t('harness.endpoint.writing') : hint}</span>
+        {error ? (
+          <span {...stylex.props(parts.error)} role="alert">
+            {error}
+          </span>
+        ) : null}
+        <div {...stylex.props(ps.endpointActions)}>
+          <Button size="sm" variant="ghost" type="button" onClick={onCancel} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy || disabled}>
+            {busy ? (
+              <>
+                <Spinner size={12} /> {busyLabel}
+              </>
+            ) : (
+              submitLabel
+            )}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+/* ── models ────────────────────────────────────────────────────────────── */
+
+/** Shown on a control Lody Agent has no setting for yet: visible, not editable. */
+function Unsupported() {
+  const { t } = useTranslation();
+  return (
+    <span {...stylex.props(parts.tag)}>
+      {t('harness.common.unsupportedByAgent', 'Not supported by Lody Agent yet')}
+    </span>
+  );
+}
+
+/** Marks a real setting this device runs differently from the profile. */
+function DefaultsOverride({
+  defaults,
+  keys,
+}: {
+  defaults: SessionDefaults;
+  keys: SessionDefaultKey[];
+}) {
+  const { t } = useTranslation();
+  const hit = keys.filter((key) => defaults.overridden.has(key));
+  return (
+    <AnimatePresence initial={false}>
+      {hit.length > 0 ? (
+        <motion.span
+          {...stylex.props(parts.override)}
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0.9 }}
+          transition={spring}
+        >
+          {t('harness.defaults.thisDevice', 'This device')}
+          <button
+            type="button"
+            {...stylex.props(parts.overrideReset)}
+            onClick={() => void defaults.reset(hit)}
+            aria-label={t('harness.defaults.resetToProfile', 'Reset to profile')}
+          >
+            {t('harness.defaults.reset', 'Reset')}
+          </button>
+        </motion.span>
+      ) : null}
+    </AnimatePresence>
+  );
+}
+
+/** Why one device did not take a write, in the words the Agent editor already uses. */
+function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t: TFunction) {
+  switch (code) {
+    case 'conflict':
+      return t(
+        'harness.defaults.writeConflict',
+        'Another device changed this Agent at the same time. Retry to write the setting to it.'
+      );
+    case 'not-found':
+      return t('settings.agent.machineOwned.notFound', 'This Agent no longer exists.');
+    case 'invalid':
+      return t(
+        'settings.agent.machineOwned.invalid',
+        'The machine did not accept these settings. Check the values and try again.'
+      );
+    case 'unavailable':
+      return t(
+        'settings.agent.machineOwned.unavailable',
+        'The machine did not answer. Check that it is online and runs a current version of Lody, then try again.'
+      );
+    default:
+      return t('harness.defaults.writeUnknown', 'The change did not reach it. Try again.');
+  }
+}
+
+/**
+ * A write that some machines took and others did not. Which devices missed it and
+ * why is the whole message: a device count alone leaves the reader with no machine
+ * to look at and nothing to fix.
+ */
+function WriteFailureNotice({
+  failure,
+  onRetry,
+}: {
+  failure: SessionDefaultsWriteFailureReport;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const count = failure.devices.length;
+  const names = failure.devices.map((entry) => entry.device).join(', ');
+  const title = failure.savedAnywhere
+    ? count === 1
+      ? t('harness.defaults.savePartialOne', 'Saved everywhere except {{device}}.', {
+          device: names,
+        })
+      : t(
+          'harness.defaults.savePartialMany',
+          'Saved everywhere except {{count}} devices: {{devices}}.',
+          { count, devices: names }
+        )
+    : count === 1
+      ? t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
+          device: names,
+        })
+      : t(
+          'harness.defaults.saveFailedMany',
+          'Could not save this setting on {{count}} devices: {{devices}}.',
+          { count, devices: names }
+        );
+  return (
+    <NoticeBanner
+      tone={failure.savedAnywhere ? 'warning' : 'danger'}
+      role="alert"
+      title={title}
+      action={
+        <Button size="sm" variant="secondary" onClick={onRetry}>
+          {t('common.retry', 'Retry')}
+        </Button>
+      }
+    >
+      {failure.devices.map((entry) => (
+        <div key={entry.machineId}>
+          {count === 1
+            ? writeFailureReason(entry.code, t)
+            : t('harness.defaults.writeFailureOn', '{{device}}: {{reason}}', {
+                device: entry.device,
+                reason: writeFailureReason(entry.code, t),
+              })}
+        </div>
+      ))}
+    </NoticeBanner>
+  );
+}
+
+/** Where a write stands: nothing to say once it landed. */
+function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; loading?: boolean }) {
+  const { t } = useTranslation();
+  if (!defaults.available && loading) return null;
+  if (!defaults.available) {
+    return (
+      <NoticeBanner tone="neutral">
+        {t(
+          'harness.defaults.notSetup',
+          'Lody Agent is not set up on this device yet, so there is nothing to save to.'
+        )}
+      </NoticeBanner>
+    );
+  }
+  if (defaults.writeFailure) {
+    return <WriteFailureNotice failure={defaults.writeFailure} onRetry={defaults.retry} />;
+  }
+  if (defaults.saving) {
+    return (
+      <NoticeBanner tone="neutral" icon={<Spinner size={12} />}>
+        {t('harness.defaults.saving', 'Saving…')}
+      </NoticeBanner>
+    );
+  }
+  return null;
+}
+
+export function ModelsPanel({ scope }: { scope: Scope }) {
+  const { t } = useTranslation();
+  const { status } = useHarness();
+  const { machine } = useHarnessMachine();
+  const capabilities = useDeviceCapabilities();
+  const defaults = useSessionDefaults(scope);
+  const host = useHostSettings();
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+  // The Host's child-agent default, drawn through the pool's own selector:
+  // a stored reference resolves by its real providerId/modelId pair, never by
+  // splitting the encoded selector, whose segments are percent-encoded.
+  const storedChild = host.settings?.defaultChildModel;
+  const childPoolEntry = storedChild
+    ? capabilities.models.find(
+        (model) =>
+          model.providerId === storedChild.providerId && model.modelId === storedChild.modelId
+      )
+    : undefined;
+  const childModelId = storedChild
+    ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
+    : '';
+  const [hostSaving, setHostSaving] = useState(false);
+  const [hostError, setHostError] = useState<string | null>(null);
+  const setChildModel = (id: string | null) => {
+    setHostSaving(true);
+    setHostError(null);
+    const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
+    const patch =
+      id === null
+        ? { defaultChildModel: null }
+        : {
+            defaultChildModel:
+              entry?.providerId && entry.modelId
+                ? { providerId: entry.providerId, modelId: entry.modelId }
+                : { providerId: id, modelId: id },
+          };
+    void host
+      .update(patch)
+      .catch(() => {
+        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+      })
+      .finally(() => {
+        setHostSaving(false);
+      });
+  };
+  const effortOption =
+    capabilities.effortOption?.type === 'select' && capabilities.effortOption.options.length
+      ? capabilities.effortOption
+      : null;
+  // A stored rung the agent does not advertise selects nothing rather than
+  // pointing at the wrong one.
+  const effortValue =
+    effortOption && effortOption.options.some((option) => option.value === defaults.values.effort)
+      ? (defaults.values.effort ?? null)
+      : null;
+
+  if (!capabilities.models.length) {
+    if (capabilities.status === 'loading') {
+      return (
+        <div {...stylex.props(parts.panel)}>
+          <SkeletonRows
+            count={3}
+            label={t('harness.models.loading', 'Reading available models from {{name}}…', {
+              name: machineName,
+            })}
+          />
+        </div>
+      );
+    }
+    return (
+      <div {...stylex.props(parts.panel)}>
+        <div {...stylex.props(parts.emptyInline)}>
+          {storeMirrored({ status })
+            ? t('harness.models.emptyMirrored', 'This machine has no models to read yet.')
+            : storeUnreadable({ status })
+              ? t(
+                  'harness.models.emptyUnreadable',
+                  'Models on this machine cannot be read from this app.'
+                )
+              : t(
+                  'harness.models.emptyConnectFirst',
+                  'Connect a provider first — the models it offers will show up here.'
+                )}
+        </div>
+      </div>
+    );
+  }
+
+  const mainLabel = t('harness.models.mainTitle', 'Main model');
+  const subagentLabel = t('harness.models.subagentTitle', 'Subagent model');
+  const effortLabel = t('harness.models.effortTitle', 'Reasoning effort');
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      <DefaultsStatus defaults={defaults} loading={capabilities.status === 'loading'} />
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={mainLabel}
+          hint={t(
+            'harness.models.mainHint',
+            'New conversations start on this model. You can still switch in the composer.'
+          )}
+          badge={<DefaultsOverride defaults={defaults} keys={['mainModel']} />}
+        >
+          <ModelSelect
+            label={mainLabel}
+            value={defaults.values.mainModel ?? ''}
+            disabled={!defaults.available}
+            onChange={(id) => {
+              if (id !== null) void defaults.set('mainModel', id);
+            }}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={subagentLabel}
+            hint={t(
+              'harness.models.subagentHint',
+              'Searches, summarises and runs parallel tasks. Saved on this machine.'
+            )}
+            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+          >
+            <ModelSelect
+              label={subagentLabel}
+              value={childModelId}
+              placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+              clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+              clearDisabled={!host.clearSupported}
+              disabled={!host.supported || !host.settings || hostSaving}
+              onChange={setChildModel}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={effortLabel}
+            hint={
+              effortOption
+                ? t(
+                    'harness.models.effortHint',
+                    'Where new conversations start; higher thinks longer, slower and costlier.'
+                  )
+                : t('harness.models.effortNotAdvertised', 'Not advertised by this agent.')
+            }
+            badge={<DefaultsOverride defaults={defaults} keys={['effort']} />}
+          >
+            <Segmented
+              label={effortLabel}
+              value={effortValue}
+              onChange={(value) => void defaults.set('effort', value)}
+              disabled={!effortOption || !defaults.available}
+              options={
+                effortOption
+                  ? effortOption.options.map((option) => ({
+                      id: option.value,
+                      label: option.name,
+                    }))
+                  : [
+                      { id: 'low', label: t('harness.models.effortLow', 'Low') },
+                      { id: 'medium', label: t('harness.models.effortMedium', 'Medium') },
+                      { id: 'high', label: t('harness.models.effortHigh', 'High') },
+                    ]
+              }
+            />
+          </Row>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The model picker, in the shape the harness drew it: a mark and a detail on
+ * the closed control, then one group per provider the models name. The pool is
+ * the agent's real list — its model select when it advertises one, else the
+ * probe's model list — so an option's own group becomes the provider group,
+ * and ungrouped ids are read back to the catalogue's providers by prefix.
+ */
+function ModelSelect({
+  label,
+  value,
+  onChange,
+  disabled,
+  placeholder,
+  clearLabel,
+  clearDisabled,
+}: {
+  label: string;
+  value: string;
+  onChange: (id: string | null) => void;
+  disabled?: boolean;
+  placeholder?: string;
+  clearLabel?: string;
+  clearDisabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { models } = useDeviceCapabilities();
+  const fallbackGroupLabel = t('harness.nav.models', 'Models');
+  const groups = useMemo(
+    () =>
+      modelGroups(models, fallbackGroupLabel).map((group) => ({
+        key: group.key,
+        label: group.label,
+        options: group.models.map((model) => ({
+          value: model.id,
+          label: model.name,
+          model,
+          group,
+        })),
+      })),
+    [fallbackGroupLabel, models]
+  );
+  const mark = ({ group }: ModelOption, size: number) =>
+    group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
+  const meta = ({ model }: ModelOption) =>
+    model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined;
+
+  return (
+    <SearchableSelect
+      ariaLabel={label}
+      size="small"
+      align="end"
+      value={value || null}
+      disabled={disabled}
+      placeholder={placeholder ?? t('harness.models.selectPlaceholder', 'Select a model')}
+      clearLabel={clearLabel}
+      clearDisabled={clearDisabled}
+      onChange={onChange}
+      groups={groups}
+      searchText={modelOptionSearchText}
+      searchPlaceholder={t('chat.runConfig.modelSearchPlaceholder', 'Search models')}
+      emptyText={t('chat.runConfig.modelSearchEmpty', 'No models match')}
+      renderValue={(option) => (
+        <span {...stylex.props(ps.modelValue)}>
+          {mark(option, 16)}
+          <span {...stylex.props(ps.modelName)}>{option.label}</span>
+          {meta(option)}
+        </span>
+      )}
+      renderOption={(option) => (
+        <>
+          {mark(option, 14)}
+          {option.label}
+        </>
+      )}
+      optionEndContent={meta}
+    />
+  );
+}
+
+type ModelOption = { value: string; label: string; model: HarnessModel; group: ModelGroup };
+
+const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.vendor];
+
+/**
+ * Which catalogue provider a model belongs to. The control's own rows know
+ * their `providerId` — the endpoint's id for a custom gateway, where the
+ * selector's first segment is a vendor prefix (`opencode-go/…`) and must not
+ * be read as a provider. Legacy ACP-folded entries without one fall back to
+ * the selector's prefix. Custom endpoints never join `providerRows`, so they
+ * resolve from the harness store with their own name.
+ */
+const modelProvider = (model: HarnessModel): Provider | undefined => {
+  const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
+  if (!owner) return undefined;
+  const row = providerRows(getHarness().authenticationMethods).find(
+    (provider) => provider.id === owner
+  );
+  if (row) return row;
+  const custom = getHarness().customs.find((endpoint) => endpoint.id === owner);
+  return custom
+    ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
+    : undefined;
+};
+
+/**
+ * The vendor a gateway-served model id names (`opencode-go` in
+ * `opencode-go/deepseek-v4.1-flash`). Only meaningful as a sub-group when one
+ * endpoint serves several vendors; a single-vendor endpoint stays one group
+ * under its own name.
+ */
+const modelVendor = (model: HarnessModel): string | undefined => {
+  const id = model.modelId ?? '';
+  const slash = id.indexOf('/');
+  return slash > 0 ? id.slice(0, slash) : undefined;
+};
+
+interface ModelGroup {
+  key: string;
+  label: string;
+  vendor?: string;
+  provider?: Provider;
+  models: HarnessModel[];
+}
+
+/** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
+function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[] {
+  // Whether each provider's pool mixes vendors decides if the vendor earns a
+  // sub-group of its own; counting first keeps single-vendor endpoints simple.
+  const providerVendors = new Map<string, Set<string>>();
+  for (const model of models) {
+    if (model.group) continue;
+    const provider = modelProvider(model);
+    const vendor = modelVendor(model);
+    if (!provider || !vendor) continue;
+    const vendors = providerVendors.get(provider.id) ?? new Set<string>();
+    vendors.add(vendor);
+    providerVendors.set(provider.id, vendors);
+  }
+  const groups = new Map<string, ModelGroup>();
+  for (const model of models) {
+    const provider = model.group ? undefined : modelProvider(model);
+    const vendor =
+      provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
+        ? modelVendor(model)
+        : undefined;
+    const key =
+      model.group ?? (provider ? `${provider.id}${vendor ? `:${vendor}` : ''}` : 'models');
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        label:
+          model.group ??
+          (provider ? (vendor ? `${provider.name} · ${vendor}` : provider.name) : fallbackLabel),
+        vendor,
+        provider: model.group || vendor ? undefined : provider,
+        models: [],
+      };
+      groups.set(key, group);
+    }
+    group.models.push(model);
+  }
+  return [...groups.values()];
+}
+
+/* ── plugins ───────────────────────────────────────────────────────────── */
+
+function builtinPlugins(t: TFunction) {
+  return [
+    {
+      id: 'plan-mode',
+      name: t('harness.plugins.planMode', 'Plan mode'),
+      body: t(
+        'harness.plugins.planModeBody',
+        'Inspects your project read-only and drafts an implementation plan before editing.'
+      ),
+      perConversation: true,
+    },
+    {
+      id: 'prompt-suggestion',
+      name: t('harness.plugins.promptSuggestions', 'Prompt suggestions'),
+      body: t(
+        'harness.plugins.promptSuggestionsBody',
+        'Suggests what to ask next after each turn.'
+      ),
+      perConversation: true,
+    },
+    {
+      id: 'codemode',
+      name: t('harness.plugins.codemode', 'CodeMode'),
+      body: t(
+        'harness.plugins.codemodeBody',
+        'Lets the agent chain tool calls in one script instead of one call per step.'
+      ),
+      perConversation: false,
+    },
+    {
+      id: 'web-search',
+      name: t('harness.plugins.webSearch', 'Web search'),
+      body: t(
+        'harness.plugins.webSearchBody',
+        'Searches documentation and public web pages directly when needed.'
+      ),
+      perConversation: false,
+    },
+  ];
+}
+
+/**
+ * What a new conversation starts with besides the model: the workspace's MCP
+ * servers it attaches by default, and the plugins Lody Agent brings itself.
+ * In device scope, switches update that machine's own default list; in profile
+ * scope, they update the workspace-wide fallback.
+ */
+export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
+  const { t } = useTranslation();
+  const { servers, synced } = useWorkspaceMcpCatalog();
+  const deviceMachineId = scope !== 'profile' && scope.device ? (scope.device as MachineId) : null;
+  const defaults = useScopedMcpDefaults(servers, deviceMachineId);
+  const [error, setError] = useState('');
+
+  const toggle = async (server: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
+    setError('');
+    try {
+      await defaults.setServerDefault(server, enabledByDefault);
+    } catch {
+      setError(
+        t('harness.plugins.updateFailed', 'Could not update {{name}}.', { name: server.name })
+      );
+    }
+  };
+
+  const canToggle = !defaults.saving && defaults.canManage && defaults.status === 'ready';
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      <section {...stylex.props(ps.plugroup)}>
+        <header {...stylex.props(ps.plugroupHead)}>
+          <h4 {...stylex.props(ps.plugroupTitle)}>
+            {t('harness.plugins.mcpTitle', 'MCP servers')}
+          </h4>
+          <span {...stylex.props(ps.plugroupHint)}>
+            {deviceMachineId
+              ? t('harness.plugins.mcpHintDevice', 'Attached to new conversations · {{device}}', {
+                  device: defaults.machine?.name || deviceMachineId,
+                })
+              : t(
+                  'harness.plugins.mcpHintWorkspace',
+                  'Attached to new conversations · whole workspace'
+                )}
+          </span>
+        </header>
+        {error ? (
+          <NoticeBanner tone="danger" role="alert">
+            {error}
+          </NoticeBanner>
+        ) : null}
+        {servers.length ? (
+          <div {...stylex.props(ps.plugs)}>
+            {servers.map((server) => {
+              const on = defaults.isDefaultEnabled(server.id);
+              return (
+                <div
+                  key={server.id}
+                  {...stylex.props(ps.plug, !canToggle && ps.plugStatic, on && ps.plugOn)}
+                  onClick={() => {
+                    if (canToggle) void toggle(server, !on);
+                  }}
+                >
+                  <div {...stylex.props(ps.plugText)}>
+                    <b {...stylex.props(ps.plugName)}>
+                      {server.name}
+                      <span {...stylex.props(parts.tag)}>
+                        {server.transport === 'http'
+                          ? 'HTTP'
+                          : t('harness.plugins.transportLocal', 'Local')}
+                      </span>
+                    </b>
+                    <span {...stylex.props(ps.plugBody)}>
+                      {describeMcpServer(server) ||
+                        t('harness.plugins.noDescription', 'No description.')}
+                    </span>
+                  </div>
+                  <div {...stylex.props(ps.plugSide)}>
+                    <Switch
+                      label={t('harness.plugins.attachDefaultAria', 'Attach {{name}} by default', {
+                        name: server.name,
+                      })}
+                      checked={on}
+                      disabled={!canToggle}
+                      onChange={(value) => void toggle(server, value)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div {...stylex.props(parts.emptyInline)}>
+            {synced
+              ? t(
+                  'harness.plugins.emptyMcp',
+                  'No MCP servers in this workspace yet. Add one in Settings › MCP.'
+                )
+              : t('harness.plugins.readingMcp', 'Reading this workspace’s MCP servers…')}
+          </div>
+        )}
+      </section>
+
+      <section {...stylex.props(ps.plugroup)}>
+        <header {...stylex.props(ps.plugroupHead)}>
+          <h4 {...stylex.props(ps.plugroupTitle)}>
+            {t('harness.plugins.builtinTitle', 'Built into Lody Agent')}
+          </h4>
+          <span {...stylex.props(ps.plugroupHint)}>
+            {t('harness.plugins.builtinHint', 'On in every conversation')}
+          </span>
+        </header>
+        <div {...stylex.props(ps.plugs)}>
+          {builtinPlugins(t).map((plugin) => (
+            <div key={plugin.id} {...stylex.props(ps.plug, ps.plugStatic, ps.plugOn)}>
+              <div {...stylex.props(ps.plugText)}>
+                <b {...stylex.props(ps.plugName)}>
+                  {plugin.name}
+                  <span {...stylex.props(parts.tag)}>
+                    {plugin.perConversation
+                      ? t('harness.plugins.setPerConversation', 'Set per conversation')
+                      : t('harness.plugins.alwaysAvailable', 'Always available')}
+                  </span>
+                </b>
+                <span {...stylex.props(ps.plugBody)}>{plugin.body}</span>
+              </div>
+              <div {...stylex.props(ps.plugSide)}>
+                <Switch label={plugin.name} checked disabled onChange={() => {}} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/* ── permissions ───────────────────────────────────────────────────────── */
+
+export function localizeAutonomy(
+  id: Autonomy,
+  t: TFunction
+): { title: string; body: string; example: string } {
+  if (id === 'ask') {
+    return {
+      title: t('harness.permissions.askTitle', 'Ask first'),
+      body: t('harness.permissions.askBody', 'Every edit and command waits for you.'),
+      example: t('harness.permissions.askExample', 'Best for a new repo or a production box.'),
+    };
+  }
+  if (id === 'smart') {
+    return {
+      title: t('harness.permissions.smartTitle', 'Automatic review'),
+      body: t(
+        'harness.permissions.smartBody',
+        'Runs inside the workspace sandbox; a reviewer model approves each action instead of you.'
+      ),
+      example: t('harness.permissions.smartExample', 'Hands-off without leaving the workspace.'),
+    };
+  }
+  return {
+    title: t('harness.permissions.autoTitle', 'Full access'),
+    body: t(
+      'harness.permissions.autoBody',
+      'No approvals and no sandbox: the agent can do whatever you can on this machine.'
+    ),
+    example: t(
+      'harness.permissions.autoExample',
+      'For throwaway machines and long background jobs.'
+    ),
+  };
+}
+
+/*
+function localizeGuardedAction(id: string, fallback: string, t: TFunction): string {
+  switch (id) {
+    case 'push':
+      return 'git push';
+    case 'delete':
+      return t('harness.permissions.guardDelete', 'Delete files');
+    case 'install':
+      return t('harness.permissions.guardInstall', 'Install packages');
+    case 'send':
+      return t('harness.permissions.guardSend', 'Send messages');
+    case 'spend':
+      return t('harness.permissions.guardSpend', 'Spend money');
+    case 'deploy':
+      return t('harness.permissions.guardDeploy', 'Deploy');
+    default:
+      return fallback;
+  }
+}
+*/
+
+/** Three gates, filled by how much runs without asking. */
+function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) {
+  const open = level === 'ask' ? 0 : level === 'smart' ? 2 : 3;
+  return (
+    <span {...stylex.props(ps.autoGlyph)} aria-hidden="true">
+      {[0, 1, 2].map((i) => (
+        <i
+          key={i}
+          {...stylex.props(
+            ps.autoGate,
+            i < open ? ps.autoGateOpen : active && ps.autoGateClosedActive
+          )}
+        />
+      ))}
+    </span>
+  );
+}
+
+export function PermissionsPanel({ scope }: { scope: Scope }) {
+  const { t } = useTranslation();
+  const { status } = useHarness();
+  const { machine } = useHarnessMachine();
+  const capabilities = useDeviceCapabilities();
+  const defaults = useSessionDefaults(scope);
+  const host = useHostSettings();
+  const [hostSaving, setHostSaving] = useState(false);
+  const [hostError, setHostError] = useState<string | null>(null);
+  const [addingDomain, setAddingDomain] = useState(false);
+  const [domainInput, setDomainInput] = useState('');
+  const hostWriteInFlight = useRef(false);
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+  const sandboxUnavailable =
+    defaults.autonomyOffered !== null &&
+    defaults.autonomyOffered.has('auto') &&
+    !defaults.autonomyOffered.has('smart');
+
+  const runHostUpdate = (patch: Parameters<typeof host.update>[0]) => {
+    // One patch at a time: a second click before the machine answers would race
+    // the first. Dropping it is what the disabled controls used to do, without
+    // flashing the whole panel disabled for the length of the write.
+    if (hostWriteInFlight.current) return;
+    hostWriteInFlight.current = true;
+    setHostSaving(true);
+    setHostError(null);
+    void host
+      .update(patch)
+      .catch(() => {
+        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+      })
+      .finally(() => {
+        hostWriteInFlight.current = false;
+        setHostSaving(false);
+      });
+  };
+
+  const current = defaults.values.autonomy;
+  const autonomyLabel = t('harness.permissions.autonomy', 'Autonomy');
+  const reviewerLabel = t('harness.permissions.reviewerTitle', 'Reviewer model');
+  const fileAccessLabel = t('harness.permissions.fileAccess', 'File access');
+  const networkLabel = t('harness.permissions.network', 'Network');
+  const allowedDomainsLabel = t('harness.permissions.allowedDomains', 'Allowed domains');
+
+  const storedReviewer = host.settings?.approvalReviewer;
+  const reviewerPoolEntry = storedReviewer
+    ? capabilities.models.find(
+        (model) =>
+          model.providerId === storedReviewer.providerId && model.modelId === storedReviewer.modelId
+      )
+    : undefined;
+  const reviewerModelId = storedReviewer
+    ? (reviewerPoolEntry?.id ?? `${storedReviewer.providerId}/${storedReviewer.modelId}`)
+    : '';
+  const setReviewerModel = (id: string | null) => {
+    if (id === null) {
+      runHostUpdate({ approvalReviewer: null });
+      return;
+    }
+    const entry = capabilities.models.find((model) => model.id === id);
+    runHostUpdate({
+      approvalReviewer:
+        entry?.providerId && entry.modelId
+          ? { providerId: entry.providerId, modelId: entry.modelId }
+          : { providerId: id, modelId: id },
+    });
+  };
+
+  const networkMode = host.settings?.network?.mode ?? 'open';
+  const allowedDomains = host.settings?.network?.allowedDomains ?? [];
+  const commitDomain = () => {
+    const trimmed = domainInput
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '')
+      .toLowerCase();
+    setDomainInput('');
+    setAddingDomain(false);
+    if (!trimmed || allowedDomains.includes(trimmed)) return;
+    runHostUpdate({
+      network: {
+        mode: 'allowlist',
+        allowedDomains: [...allowedDomains, trimmed],
+        allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+      },
+    });
+  };
+  const removeDomain = (domain: string) => {
+    const nextDomains = allowedDomains.filter((item) => item !== domain);
+    runHostUpdate({
+      network: {
+        mode: 'allowlist',
+        allowedDomains: nextDomains,
+        allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+      },
+    });
+  };
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      <DefaultsStatus defaults={defaults} loading={status === 'loading'} />
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
+      {sandboxUnavailable ? (
+        <NoticeBanner
+          tone="warning"
+          title={t(
+            'harness.permissions.sandboxUnavailableTitle',
+            'Sandbox unavailable on {{name}}',
+            {
+              name: machineName,
+            }
+          )}
+        >
+          {t(
+            'harness.permissions.sandboxUnavailableBody',
+            'OS sandboxing is unavailable on {{name}}, so sessions run without sandboxing and Automatic review is disabled. Install the missing system prerequisites on that machine to re-enable it.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      ) : null}
+      <div {...stylex.props(ps.sub)}>
+        <span>{autonomyLabel}</span>
+        <DefaultsOverride defaults={defaults} keys={['autonomy']} />
+      </div>
+      <div {...stylex.props(ps.auto)} role="radiogroup" aria-label={autonomyLabel}>
+        {AUTONOMY.map((level) => {
+          const active = current === level.id;
+          const offered = !defaults.autonomyOffered || defaults.autonomyOffered.has(level.id);
+          const copy = localizeAutonomy(level.id, t);
+          return (
+            <button
+              key={level.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={!offered || !defaults.available}
+              {...stylex.props(ps.autoCard, active && ps.autoCardActive)}
+              onClick={() => void defaults.set('autonomy', level.id)}
+            >
+              {active ? <span {...stylex.props(ps.autoRing)} aria-hidden="true" /> : null}
+              <AutonomyGlyph level={level.id} active={active} />
+              <b {...stylex.props(ps.autoName)}>{copy.title}</b>
+              <span {...stylex.props(ps.autoBody)}>{copy.body}</span>
+              <small {...stylex.props(ps.autoExample)}>
+                {offered
+                  ? copy.example
+                  : level.id === 'smart' && sandboxUnavailable
+                    ? t(
+                        'harness.permissions.requiresSandbox',
+                        'Requires OS sandboxing on this device.'
+                      )
+                    : t('harness.permissions.notOffered', 'Not offered by this device’s agent.')}
+              </small>
+            </button>
+          );
+        })}
+      </div>
+
+      <div {...stylex.props(parts.rows)}>
+        {(current === 'smart' || Boolean(storedReviewer)) && capabilities.models.length > 0 ? (
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={
+                <>
+                  <ShieldCheck size={13} {...stylex.props(parts.rowTitleGlyph)} /> {reviewerLabel}
+                </>
+              }
+              hint={t(
+                'harness.permissions.reviewerHint',
+                'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
+              )}
+              badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+            >
+              <ModelSelect
+                label={reviewerLabel}
+                value={reviewerModelId}
+                placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                clearDisabled={!host.clearSupported}
+                disabled={!host.supported || !host.settings || hostSaving}
+                onChange={setReviewerModel}
+              />
+            </Row>
+          </div>
+        ) : null}
+        <div
+          {...stylex.props(
+            (current === 'smart' || Boolean(storedReviewer)) &&
+              capabilities.models.length > 0 &&
+              parts.listRuled
+          )}
+        >
+          <Row
+            title={
+              <>
+                <HardDrive size={13} {...stylex.props(parts.rowTitleGlyph)} /> {fileAccessLabel}
+              </>
+            }
+            hint={t(
+              'harness.permissions.fileAccessHint',
+              'Where the agent can read and write. Saved on this machine.'
+            )}
+            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+          >
+            <Segmented
+              label={fileAccessLabel}
+              value={host.settings?.sandboxMode ?? 'workspace-write'}
+              disabled={!host.supported || !host.settings}
+              onChange={(value) =>
+                runHostUpdate({
+                  sandboxMode: value as 'workspace-read' | 'workspace-write' | 'disabled',
+                })
+              }
+              options={[
+                {
+                  id: 'workspace-read',
+                  label: t('harness.permissions.fileReadOnly', 'Read only'),
+                },
+                {
+                  id: 'workspace-write',
+                  label: t('harness.permissions.fileReadWrite', 'Read & write'),
+                },
+                { id: 'disabled', label: t('harness.permissions.fileOff', 'Off') },
+              ]}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Globe size={13} {...stylex.props(parts.rowTitleGlyph)} /> {networkLabel}
+              </>
+            }
+            hint={t(
+              'harness.permissions.networkHint',
+              'Outbound requests from tools and shell. Saved on this machine.'
+            )}
+            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+          >
+            <Segmented
+              label={networkLabel}
+              value={networkMode}
+              disabled={!host.supported || !host.settings}
+              onChange={(value) =>
+                runHostUpdate({
+                  network: {
+                    mode: value as 'allowlist' | 'open',
+                    ...(host.settings?.network?.allowedDomains?.length
+                      ? { allowedDomains: host.settings.network.allowedDomains }
+                      : {}),
+                    allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+                  },
+                })
+              }
+              options={[
+                {
+                  id: 'allowlist',
+                  label: t('harness.permissions.networkAllowlist', 'Allowlist'),
+                },
+                { id: 'open', label: t('harness.permissions.networkOpen', 'Open') },
+              ]}
+            />
+          </Row>
+        </div>
+        {networkMode === 'allowlist' && host.supported && host.settings ? (
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={allowedDomainsLabel}
+              hint={t(
+                'harness.permissions.allowedDomainsHint',
+                'Domains tools and shell commands may reach when Network is set to Allowlist.'
+              )}
+            >
+              <div {...stylex.props(ps.provModels)}>
+                {allowedDomains.map((domain) => (
+                  <span key={domain} {...stylex.props(ps.modelChip)}>
+                    {domain}
+                    <button
+                      type="button"
+                      {...stylex.props(ps.modelChipRemove)}
+                      disabled={hostSaving}
+                      aria-label={t('harness.permissions.removeDomainAria', 'Remove {{domain}}', {
+                        domain,
+                      })}
+                      onClick={() => removeDomain(domain)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                {addingDomain ? (
+                  <input
+                    {...stylex.props(ps.modelInput)}
+                    autoFocus
+                    disabled={hostSaving}
+                    value={domainInput}
+                    placeholder="api.example.com"
+                    aria-label={allowedDomainsLabel}
+                    onChange={(event) => setDomainInput(event.target.value)}
+                    onBlur={commitDomain}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        commitDomain();
+                      } else if (event.key === 'Escape') {
+                        setDomainInput('');
+                        setAddingDomain(false);
+                      }
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    {...stylex.props(ps.modelAdd)}
+                    disabled={hostSaving}
+                    onClick={() => setAddingDomain(true)}
+                  >
+                    <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}
+                  </button>
+                )}
+              </div>
+            </Row>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Hidden until Lody Agent supports per-action guard rules:
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.permissions.alwaysAskBefore', 'Always ask before')}</span>
+        <Unsupported />
+      </div>
+      <div {...stylex.props(ps.chips)}>
+        {GUARDED_ACTIONS.map((action) => (
+          <button
+            key={action.id}
+            type="button"
+            aria-pressed={false}
+            disabled
+            {...stylex.props(ps.chip)}
+          >
+            <span {...stylex.props(ps.chipBox)} />
+            {localizeGuardedAction(action.id, action.label, t)}
+          </button>
+        ))}
+      </div>
+      */}
+    </div>
+  );
+}

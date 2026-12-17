@@ -4,7 +4,11 @@ import {
   type RenderPlan,
   type ScrollHost,
 } from '../../src/lib/conversation-scroll/controller';
-import type { EngineRow, FixedRowKind } from '../../src/lib/conversation-scroll/types';
+import type {
+  EngineRow,
+  EntryAnchorRequest,
+  FixedRowKind,
+} from '../../src/lib/conversation-scroll/types';
 
 /**
  * A browser-semantics simulator for the scroll engine's model tests.
@@ -35,6 +39,7 @@ export interface SimRow {
   turnIndex: number;
   groupTurnIds?: readonly string[];
   itemIndex?: number | null;
+  itemIdentity?: string | null;
   fixed?: FixedRowKind | null;
   placeholder?: boolean;
   height: number;
@@ -42,6 +47,7 @@ export interface SimRow {
 }
 
 export class ScrollSim implements ScrollHost {
+  setContentShift?: (shift: number) => void;
   controller: ScrollController;
   rows: SimRow[];
   viewport: number;
@@ -62,6 +68,7 @@ export class ScrollSim implements ScrollHost {
   suppressed = false;
   reducedMotion = true;
   hidden = false;
+  entryAnchor: EntryAnchorRequest | null = null;
   /** Applied to every `scrollBy`: models a scrollbar drag overriding it. */
   dragOverride: number | null = null;
   private queued = false;
@@ -74,6 +81,7 @@ export class ScrollSim implements ScrollHost {
   constructor(rows: SimRow[], viewport: number, options: Omit<ControllerOptions, 'host'> = {}) {
     this.rows = rows;
     this.viewport = viewport;
+    this.entryAnchor = options.entryAnchor ?? null;
     this.controller = new ScrollController({
       ...options,
       host: this,
@@ -160,7 +168,7 @@ export class ScrollSim implements ScrollHost {
       groupTurnIds: row.groupTurnIds,
       turnIndex: row.turnIndex,
       itemIndex: row.itemIndex ?? null,
-      itemIdentity: null,
+      itemIdentity: row.itemIdentity ?? null,
       firstItemIndex: row.itemIndex ?? null,
       placeholder: row.placeholder ?? false,
       fixed: row.fixed ?? null,
@@ -285,6 +293,7 @@ export class ScrollSim implements ScrollHost {
     if (this.commitsThisTask > 50) throw new Error('commit loop');
     this.controller.setHidden(this.hidden);
     this.controller.syncRows(this.engineRows(), this.sourceGeneration);
+    this.controller.syncEntryAnchor(this.entryAnchor);
     const plan: RenderPlan = this.controller.plan();
     this.mounted = new Map(plan.keys.map((key, position) => [key, plan.offsets[position]!]));
     this.controller.afterCommit();

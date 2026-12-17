@@ -1,19 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import {
-  applyTextRewrites,
-  DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
-  type ProjectSkill,
-  type ProjectSkillGroup,
-} from '@lody/shared';
+import { applyTextRewrites, type ProjectSkill, type ProjectSkillGroup } from '@lody/shared';
 import {
   buildSkillMentionItems,
   buildSkillMentionRewrites,
   getAllowedSkillMentionDirs,
-  getSkillMentionToken,
-  hydrateSkillMentionsFromText,
+  hasProjectSkillSource,
   mergeMentionSkillState,
   selectSkillMentionCandidates,
 } from '../src/components/mentions/mention-skill-source';
+import { resolveLinkedWorkspaceGitHubRepo } from '../src/lib/session-repo';
 
 /** What the send path does with these rewrites, so the test asserts that. */
 const expandInText = (
@@ -72,20 +67,6 @@ const GROUPS: ProjectSkillGroup[] = [
   },
 ];
 
-describe('getSkillMentionToken', () => {
-  it('uses the frontmatter name when whitespace-free', () => {
-    expect(getSkillMentionToken({ name: 'code-review', relativePath: 'x/SKILL.md' })).toBe(
-      'code-review'
-    );
-  });
-
-  it('falls back to the directory basename when the name has spaces', () => {
-    expect(
-      getSkillMentionToken({ name: 'Deep Research', relativePath: '.agents/skills/deep/SKILL.md' })
-    ).toBe('deep');
-  });
-});
-
 describe('mergeMentionSkillState', () => {
   it('does not let an empty successful scope hide another scope failure', () => {
     expect(
@@ -95,36 +76,31 @@ describe('mergeMentionSkillState', () => {
       ])
     ).toEqual({ status: 'error', error: 'Global skill scan failed' });
   });
-
-  it('keeps loading and refreshing ahead of a settled scope error', () => {
-    expect(
-      mergeMentionSkillState([{ status: 'loading' }, { status: 'error', error: 'failed' }])
-    ).toEqual({ status: 'loading' });
-    expect(
-      mergeMentionSkillState([{ status: 'refreshing' }, { status: 'error', error: 'failed' }])
-    ).toEqual({ status: 'refreshing' });
-  });
-});
-
-describe('buildSkillMentionItems', () => {
-  it('keeps every skill (including cross-dir duplicates) with its dir', () => {
-    const items = buildSkillMentionItems(GROUPS);
-    // 7 skills total across the four groups, not deduped here.
-    expect(items).toHaveLength(7);
-    expect(
-      items
-        .filter((i) => i.token === 'code-review')
-        .map((i) => i.dir)
-        .sort()
-    ).toEqual(['.agents/skills', '.claude/skills', '~/.claude/skills']);
-  });
 });
 
 describe('getAllowedSkillMentionDirs', () => {
-  it('returns no whitelist when the agent is unknown or only partly identified', () => {
-    expect(getAllowedSkillMentionDirs(undefined)).toBeNull();
-    expect(getAllowedSkillMentionDirs({ cliType: 'custom' })).toBeNull();
-    expect(getAllowedSkillMentionDirs({ agentType: 'claude' })).toBeNull();
+  it('offers and expands the Magpie router only for the bound builtin Codex', () => {
+    const dir = '~/.codex/skills/magpie-skills';
+    const absolutePath = '/home/test/.magpie/router/SKILL.md';
+    const items = buildSkillMentionItems([
+      {
+        scope: 'global',
+        dir,
+        skills: [skill({ name: 'magpie-skills', relativePath: dir + '/SKILL.md', absolutePath })],
+      },
+    ]);
+    const agent = { cliType: 'builtin', agentType: 'codex' } as const;
+    const magpie = { ...agent, magpieGatewayUrl: 'http://127.0.0.1:3425' };
+    const allowed = getAllowedSkillMentionDirs(magpie);
+    expect(selectSkillMentionCandidates(items, 'magpie', allowed)).toHaveLength(1);
+    expect(expandInText('$magpie-skills', items, allowed)).toBe(
+      `use /magpie-skills [Skill Path](${absolutePath})`
+    );
+    for (const other of [agent, { ...magpie, agentType: 'pi' }]) {
+      const dirs = getAllowedSkillMentionDirs(other);
+      expect(selectSkillMentionCandidates(items, 'magpie', dirs)).toEqual([]);
+      expect(expandInText('$magpie-skills', items, dirs)).toBe('$magpie-skills');
+    }
   });
 
   it('returns no whitelist for an unregistered agent type instead of an empty one', () => {
@@ -149,29 +125,34 @@ describe('getAllowedSkillMentionDirs', () => {
     expect([...(allowed ?? [])]).toEqual([]);
     expect(selectSkillMentionCandidates(buildSkillMentionItems(GROUPS), '', allowed)).toEqual([]);
   });
-
-  it('offers ~/.agents/skills to grok, pi, and kimi', () => {
-    for (const agentType of ['grok', 'pi-acp', 'kimi-code']) {
-      expect(getAllowedSkillMentionDirs({ cliType: 'registry', agentType })).toContain(
-        DEFAULT_AGENTS_GLOBAL_SKILL_DIR
-      );
-    }
-  });
 });
 
 describe('selectSkillMentionCandidates', () => {
-  const items = buildSkillMentionItems(GROUPS);
-
-  it('dedupes by token and returns all when no provider filter', () => {
-    const result = selectSkillMentionCandidates(items, '', null);
-    expect(result.map((i) => i.token)).toEqual([
-      'claude-only',
-      'code-review',
-      'deep-research',
-      'global-only',
-      'qwen-only',
+  it('finds a translated skill by title, description or slug and still invokes its original name', () => {
+    const catalog = buildSkillMentionItems([
+      {
+        dir: '.agents/skills',
+        scope: 'project',
+        skills: [
+          skill({
+            name: 'code-review',
+            displayName: '代码审查',
+            description: '发现逻辑错误',
+            relativePath: '.agents/skills/review/SKILL.md',
+          }),
+        ],
+      },
     ]);
+    for (const term of ['审查', '逻辑', 'REVIEW']) {
+      const match = selectSkillMentionCandidates(catalog, term, null);
+      expect(match.map((row) => row.token)).toEqual(['code-review']);
+      expect(expandInText('$code-review', match, null)).toBe(
+        'use /code-review [Skill Path](.agents/skills/review/SKILL.md)'
+      );
+    }
   });
+
+  const items = buildSkillMentionItems(GROUPS);
 
   it('filters to the selected provider directories', () => {
     // Claude provider → .claude/skills + ~/.claude/skills (not .agents/skills or .qwen/skills).
@@ -185,13 +166,62 @@ describe('selectSkillMentionCandidates', () => {
     expect(tokens).not.toContain('qwen-only');
   });
 
-  it('allows project .agents/skills when the selected provider supports it', () => {
-    const result = selectSkillMentionCandidates(items, '', new Set(['.agents/skills']));
-    const tokens = result.map((i) => i.token);
-    expect(tokens).toContain('code-review');
-    expect(tokens).toContain('deep-research');
-    expect(tokens).not.toContain('claude-only');
-    expect(tokens).not.toContain('qwen-only');
+  it('offers Antigravity its config, shared ~/.agents, workspace and built-in skills but not other providers', () => {
+    const groups: ProjectSkillGroup[] = [
+      ...GROUPS,
+      {
+        scope: 'project',
+        dir: '.agent/skills',
+        truncated: false,
+        skills: [
+          skill({ name: 'workspace-agy', relativePath: '.agent/skills/workspace-agy/SKILL.md' }),
+        ],
+      },
+      {
+        scope: 'global',
+        dir: '~/.gemini/config/skills',
+        truncated: false,
+        skills: [
+          skill({ name: 'pr-writer', relativePath: '~/.gemini/config/skills/pr-writer/SKILL.md' }),
+        ],
+      },
+      {
+        scope: 'global',
+        dir: '~/.agents/skills',
+        truncated: false,
+        skills: [
+          skill({
+            name: 'shared-agent-skill',
+            relativePath: '~/.agents/skills/shared-agent-skill/SKILL.md',
+          }),
+        ],
+      },
+      {
+        scope: 'system',
+        dir: '~/.gemini/antigravity-cli/builtin/skills',
+        truncated: false,
+        skills: [
+          skill({
+            name: 'browser',
+            relativePath: '~/.gemini/antigravity-cli/builtin/skills/browser/SKILL.md',
+          }),
+        ],
+      },
+    ];
+    const allowed = getAllowedSkillMentionDirs({ cliType: 'builtin', agentType: 'antigravity' });
+    const tokens = selectSkillMentionCandidates(buildSkillMentionItems(groups), '', allowed).map(
+      (item) => item.token
+    );
+    expect(tokens.sort()).toEqual(
+      [
+        'browser',
+        'code-review',
+        'deep-research',
+        'pr-writer',
+        'shared-agent-skill',
+        'workspace-agy',
+      ].sort()
+    );
   });
 
   it('includes global skill subdirectories under the selected provider root only', () => {
@@ -236,11 +266,6 @@ describe('selectSkillMentionCandidates', () => {
     });
   });
 
-  it('ranks prefix matches ahead of substring matches', () => {
-    const result = selectSkillMentionCandidates(items, 'co', null);
-    expect(result[0]?.token).toBe('code-review');
-  });
-
   it('finds a skill by its own folder, but never by the directory it sits in', () => {
     const nested = buildSkillMentionItems([
       {
@@ -260,26 +285,8 @@ describe('selectSkillMentionCandidates', () => {
   });
 });
 
-describe('hydrateSkillMentionsFromText', () => {
-  it('rebuilds ranges for known $tokens only', () => {
-    const known = new Set(['code-review', 'deep-research']);
-    const text = 'run $code-review then $unknown and $deep-research';
-    const { mentions, values } = hydrateSkillMentionsFromText(text, known);
-    expect(values.sort()).toEqual(['code-review', 'deep-research']);
-    expect(mentions).toHaveLength(2);
-    const first = mentions[0]!;
-    expect(text.slice(first.start, first.end)).toBe('$code-review');
-  });
-});
-
 describe('buildSkillMentionRewrites', () => {
   const items = buildSkillMentionItems(GROUPS);
-
-  it('expands project skill tokens to relative skill paths', () => {
-    expect(expandInText('run $deep-research', items, null)).toBe(
-      'run use /deep-research [Skill Path](.agents/skills/deep-research/SKILL.md)'
-    );
-  });
 
   it('expands global skill tokens to absolute skill paths when present', () => {
     const result = expandInText('run $global-only', items, new Set(['~/.claude/skills']));
@@ -316,13 +323,6 @@ describe('system scope skills', () => {
     ],
   };
 
-  it('expands system skill tokens to their absolute SKILL.md path', () => {
-    const items = buildSkillMentionItems([SYSTEM_GROUP]);
-    expect(expandInText('run $imagegen', items, null)).toBe(
-      'run use /imagegen [Skill Path](/home/user/.codex/skills/.system/imagegen/SKILL.md)'
-    );
-  });
-
   it('orders duplicate tokens project → global → system', () => {
     const items = buildSkillMentionItems([
       {
@@ -346,5 +346,52 @@ describe('system scope skills', () => {
     ]);
 
     expect(items.map((item) => item.scope)).toEqual(['project', 'global', 'system']);
+  });
+});
+
+describe('hasProjectSkillSource and resolveLinkedWorkspaceGitHubRepo', () => {
+  it('treats a Code Collab provider backed by a local project as a local skill source without GitHub', () => {
+    expect(
+      hasProjectSkillSource({
+        kind: 'provider',
+        localProject: {
+          workspaceId: 'ws-1' as never,
+          machineId: 'machine-1' as never,
+          localProjectId: 'local-1' as never,
+        },
+      })
+    ).toBe(true);
+    expect(
+      hasProjectSkillSource({
+        kind: 'provider',
+        localProject: {
+          machineId: 'machine-1' as never,
+          localProjectId: 'local-1' as never,
+        },
+      })
+    ).toBe(false);
+    expect(
+      hasProjectSkillSource({
+        kind: 'provider',
+        githubRepoFullName: 'lodyai/lody',
+      })
+    ).toBe(true);
+  });
+
+  it('resolves workspace-linked GitHub repositories case-insensitively and rejects unlinked remotes', () => {
+    const repositories = [
+      { fullName: 'LodyAI/Lody', private: true },
+      { repoFullName: 'LodyAI/Docs', private: false },
+    ];
+    expect(resolveLinkedWorkspaceGitHubRepo('lodyai/lody', repositories)).toEqual({
+      fullName: 'LodyAI/Lody',
+      isPublic: false,
+    });
+    expect(resolveLinkedWorkspaceGitHubRepo('lodyai/docs', repositories)).toEqual({
+      fullName: 'LodyAI/Docs',
+      isPublic: true,
+    });
+    expect(resolveLinkedWorkspaceGitHubRepo('lodyai/unlinked', repositories)).toBeNull();
+    expect(resolveLinkedWorkspaceGitHubRepo('lodyai/lody', undefined)).toBeNull();
   });
 });

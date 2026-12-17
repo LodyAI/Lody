@@ -1,6 +1,7 @@
+import { AndroidEmulatorCommandSchema } from './android-emulator';
 import { IosSimulatorCommandSchema } from './ios-simulator';
 import { z } from 'zod';
-import { RpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { PreviewTargetSchema } from './message-schemas';
 
 const identifier = z.string().min(1).max(200);
@@ -10,13 +11,20 @@ export const PreviewControlOperationSchema = z.discriminatedUnion('action', [
     .object({
       action: z.literal('ios-simulator'),
       command: IosSimulatorCommandSchema,
-      responseKey: RpcSecretPublicKeySchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('android-emulator'),
+      command: AndroidEmulatorCommandSchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
     })
     .strict(),
   z
     .object({ action: z.literal('create'), target: PreviewTargetSchema, restart: z.boolean() })
     .strict(),
-  z.object({ action: z.literal('revoke') }).strict(),
+  z.object({ action: z.literal('revoke'), stopProcess: z.boolean().optional() }).strict(),
   z.object({ action: z.literal('status'), renewEndpointId: identifier.optional() }).strict(),
 ]);
 

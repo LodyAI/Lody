@@ -1,0 +1,42 @@
+---
+title: '20261202-0.119.0'
+version: 0.119.0
+date: 2026-12-02
+description: Ajoute le catalogue MCP officiel avec connexion distante, les aperçus distants d'équipe, l'identité de commit Git par membre, les notes Today inter-jours avec intégrations de liens, la mise à niveau automatique CLI ainsi que les étapes de démarrage et optimisations mobiles.
+---
+
+Version 0.119.0
+
+### ✨ Nouveautés
+
+- **Catalogue MCP officiel et connexion distante** : Ajout d'un onglet Intégrations dans Paramètres → MCP → Ajouter un serveur regroupant 15 services MCP maintenus par Lody (GitHub, Linear, Notion, Sentry, Supabase, Stripe, PostHog, Playwright, Chrome DevTools, Figma Desktop, Context7, DeepWiki, Microsoft Learn, Cloudflare Docs et Exa), avec logos, descriptions localisées, liens vers les guides officiels, fenêtre contextuelle des outils et état par machine. Ajout également de l'authentification OAuth sans navigateur via collage de l'URL de rappel et des commandes CLI `lody mcp catalog`, `lody mcp add --official` et `lody mcp auth` pour les hôtes SSH et conteneurs.
+- **Aperçus distants en équipe et mise en cache en arrière-plan** : Les membres autorisés de l'équipe peuvent désormais consulter les aperçus distants des sessions auxquelles ils ont accès, sans se limiter à l'initiateur. Sur desktop, jusqu'à cinq panneaux d'aperçu récemment ouverts restent actifs en arrière-plan pendant 10 minutes lors des changements de conversation ou d'onglet pour un retour instantané.
+- **Identité de commit Git par membre** : L'identité de commit Git est découplée de l'option GitHub « Agir en votre nom » avec des préférences synchronisées par espace de travail sur desktop et mobile (Automatique, adresse noreply anonyme GitHub, nom/e-mail personnalisés, remplacement optionnel sur vos propres machines et aperçu en direct), complétées par les commandes CLI `lody git-identity show|set|reset`.
+- **Évolutions des notes quotidiennes Today** :
+  - Lancement des notes quotidiennes Today sur Android natif et déplacement de l'accès Today dans la barre de navigation inférieure sur iOS natif.
+  - Glisser-déposer des éléments entre jours (avec sous-arborescences, pliages, tâches et mentions) et action rapide « Déplacer vers aujourd'hui » sur desktop et mobile, avec annulation/rétablissement coordonnés entre jours et barre d'actions groupées améliorée sur mobile.
+  - Les URL dans les notes Today deviennent des liens cliquables, et les liens autonomes de vidéos YouTube ou de publications X affichent un aperçu intégré directement sous l'élément sur desktop.
+- **Sélection de serveurs MCP pour les tâches planifiées** : Les tâches planifiées permettent désormais de choisir des serveurs MCP d'espace de travail dans l'éditeur (menu `+`) et en CLI (`--mcp-server-ids`), en suivant les valeurs par défaut, une sélection explicite ou aucun serveur.
+- **Mise à niveau autonome de la CLI** : Ajout de `lody upgrade` pour détecter le mode d'installation (npm, pnpm, Yarn, Bun, Volta ou installateur autonome), mettre à jour sur place et redémarrer le démon en cours avec ses options de démarrage d'origine.
+- **Progression inter-sessions en direct et améliorations Lody MCP** : L'envoi de messages vers d'autres sessions (`session_chat`) affiche désormais un panneau de progression en temps réel dans la conversation. Ajout du paramètre `title` sur `lody_session_create`, de la lecture en continu des sorties tronquées via `lody_session_history`, de sélecteurs d'entités lisibles (`@slug`, noms et préfixes d'ID avec suggestions), d'une aide compacte à la demande et de schémas d'outils normalisés pour une meilleure compatibilité client.
+- **Nouveautés de l'espace de travail et de l'interface** :
+  - Barre d'onglets de feuilles et menu déroulant « Toutes les feuilles » en bas de l'aperçu des fichiers `.xlsx` multi-feuilles.
+  - Recherche floue dans les longues listes de modèles et d'options (6 éléments et plus) des réglages Agent Roles et Lody Agent.
+  - Les en-têtes de section et de sous-section (dossier de projet ou dépôt) de la barre latérale restent épinglés en haut lors du défilement.
+  - Restauration de la récupération et de l'affichage du quota d'abonnement Antigravity.
+- **Étapes de démarrage distant sur mobile** : iOS et Android natifs affichent en temps réel les étapes de clonage, préparation du worktree, téléchargement du runtime, démarrage de l'agent, négociation des capacités et reprise au lieu d'un simple libellé de connexion.
+
+### 🛠️ Améliorations
+
+- **Gestion du chiffrement de bout en bout (E2EE)** : Refonte de la section Coffre de récupération avec parcours de changement et d'ajout en une étape, redirection de « Ajouter une machine » dans les espaces chiffrés vers l'appairage distant E2EE, suppression des écarts d'interface/paramètres restants avec les espaces ordinaires et renforcement des points de terminaison d'appairage distant ainsi que de `lody daemon start --paired-workspace`.
+- **Rapidité et finitions mobiles** : Réduction de la latence de création de nouvelles sessions et accélération de la lecture locale des sessions Loro sur iOS et Android ; suppression optimiste instantanée des messages en file ; affichage de l'avatar, du lien vers la conversation source et de la fenêtre de détails pour les messages délégués d'Agent et de Role ; et placement de « Photos » avant « Appareil photo » dans le menu de pièces jointes iOS.
+- **États de file et de réorientation plus clairs** : Les statuts de messages distinguent clairement `Queued` (en file) et `Steered` (réorienté) et évitent les faux rejets de configuration lors de la réorientation d'un tour actif.
+- **Performances sur grands espaces et fiabilité de synchronisation** : Mise en cache cloisonnée des métadonnées de session et analyse initiale Flock non bloquante pour un démarrage fluide ; libération des documents Loro temporaires pendant les synchronisations de masse et les imports/exports de lots afin d'éviter l'épuisement mémoire WASM ; mise à niveau des SDK Loro Streams/Repo avec sonde de connexion active au réveil (`verifyLive`) ; progression de l'historique paginé et de la synchronisation multi-rédacteurs Roost 0.4.0 ; et conservation des 7 dernières versions Sparkle sur macOS pour les mises à jour différentielles multi-sauts.
+- **Ajustements visuels** : Séparateur fin entre la conversation et le panneau latéral, centrage des icônes de worktree en fin de ligne dans la barre latérale, masquage de l'indicateur d'activité sur les en-têtes Later et Settled, et prévention du chevauchement des bulles de citation envoyées sur l'avatar dans les volets étroits.
+
+### 🐛 Correctifs
+
+- **Worktrees locaux et sélection de dossiers** : La création d'un nouveau worktree de projet local récupère désormais d'abord la branche sélectionnée et démarre depuis la plus récente entre la branche locale et distante, avec un avertissement clair en cas de divergence ou d'échec. L'ajout du dossier personnel demande désormais confirmation après avertissement, et le sélecteur de l'assistant s'ouvre près des dossiers existants du projet pour éviter toute sélection accidentelle du dossier personnel.
+- **Correctifs Today mobile, défilement et connexion** : Correction du plantage lors de l'action « Convertir en tâche » dans Today mobile (s'ouvre désormais dans la feuille inférieure mobile de nouvelle discussion) ; correction de l'arrêt brusque de l'élan lors d'un défilement rapide vers le haut sur iOS quand l'historique chargé au-dessus se rétrécit ; et renforcement des délais d'expiration d'authentification et de la liaison `Window.fetch` sur mobile/WebKit pour éviter les blocages au démarrage à froid ou les retours inattendus vers l'écran de connexion.
+- **Stabilité de la synchronisation E2EE** : Correction de l'isolation du pool WebSocket RPC des espaces chiffrés, du renouvellement des jetons et de plusieurs anomalies au démarrage.
+- **Contrôle de session, automatisations et facturation** : Correction de l'annulation involontaire d'un nouveau tour utilisateur lors de l'arrêt d'un tour déclenché par le système (boîte de réception/objectif) ; restriction stricte de la livraison automatique des automatisations à la session et aux onglets cibles ; comparaison des mises à jour machine limitée aux versions plus récentes de leur propre canal ; et affichage rétabli des options de passage à l'abonnement annuel après la fin d'un cadeau.

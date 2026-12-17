@@ -1,10 +1,14 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy, ExternalLink, LogIn, Square } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
   machineSupportsAcpAuthenticationInteractionsProtocol,
+  machineSupportsAcpAuthenticationMethodSelectionProtocol,
+  getAcpCapabilityCacheKey,
   getManagedBuiltinRuntimeByRuntimeName,
+  getReadableAcpCapabilityCacheEntry,
+  usesAcpProtocolAuthentication,
   type AgentConfigCliType,
   type AgentConfigId,
   type BuiltinRuntimeOverrides,
@@ -12,32 +16,43 @@ import {
   type MachineAcpAuthenticationForm,
   type MachineAcpAuthenticationProgressMessage,
   type MachineAcpAuthMethodSummary,
+  type AcpAuthMethodSummary,
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
 
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { useAtomValue } from 'jotai';
 import {
+  AcpInputOutcomeUnknownError,
   useMachineAcpAuthentication,
   type MachineAcpAuthenticationArgs,
 } from '@/hooks/use-machine-acp-authentication';
 import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { Button } from '@lody/ui/button';
+import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontSize, themeLineHeight } from '../../style/theme-scale.stylex';
 import { isElectronRenderer } from '@/lib/electron';
 import { openExternalUrl } from '@/lib/native-browser';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { SorbetProviderIcon, sorbetAuthProviderId } from './sorbet-provider-icon';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const SM = '@media (min-width: 640px)';
+
+/** The advertised-method rows carry no form values; they start a flow instead. */
+const EMPTY_FORM_VALUES: Record<string, string> = {};
 
 const styles = stylex.create({
   root: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
@@ -61,6 +76,13 @@ const styles = stylex.create({
   },
   titleHint: { marginTop: '2px' },
   success: { fontSize: '12px', lineHeight: 1.375, color: colors.success },
+  /** The managed-runtime note under the sign-in actions, in the theme's own ink. */
+  runtimeNote: {
+    margin: 0,
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
   error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
   url: {
     display: 'block',
@@ -112,13 +134,78 @@ const styles = stylex.create({
     minHeight: control.large,
     paddingBlock: space[1.5],
   },
-  methodDisabled: { opacity: 0.45, cursor: 'not-allowed' },
+  methodDisabled: { opacity: control.disabledOpacity, cursor: 'not-allowed' },
   methodBody: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
   methodName: { fontSize: '13px', lineHeight: 1.375, color: colors.label },
   methodDescription: { fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
+  /** What the sign-in is waiting on, beside how long it has waited: never a button. */
+  waiting: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: space[2],
+    minWidth: 0,
+    fontSize: '13px',
+    lineHeight: 1.375,
+    color: colors.secondaryLabel,
+  },
+  elapsed: { fontVariantNumeric: 'tabular-nums', color: colors.tertiaryLabel },
+  codeReceipt: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: '12px',
+    lineHeight: 1.375,
+    color: colors.secondaryLabel,
+  },
+  methodRows: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+  /** Before the agent has listed its methods, the single sign-in sits at the rows' inset. */
+  rowsFallback: { paddingInline: space[4], paddingBlock: space[3] },
+  /** Everything that is not a method row keeps the panel's own column. */
+  detail: { display: 'contents' },
+  /** Inside a card the steps below the rows take the rows' inset, and vanish when empty. */
+  rowsDetail: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+    paddingInline: space[4],
+    paddingBottom: { default: space[3], ':empty': 0 },
+  },
+  methodRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    minWidth: 0,
+    paddingInlineStart: space[4],
+    paddingBlock: space[2],
+  },
 });
 
-type AuthenticationPhase = 'idle' | 'running' | 'authenticated' | 'cancelled' | 'error';
+/**
+ * Seconds since `since`, ticking once a second while it is set. A sign-in cannot
+ * report progress, so the honest thing to show is the time already spent.
+ */
+function useElapsedSeconds(since: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (since === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [since]);
+  return since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
+}
+
+const formatElapsed = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+
+type AuthenticationPhase =
+  | 'idle'
+  | 'running'
+  | 'verifying'
+  | 'authenticated'
+  | 'cancelled'
+  | 'error';
 export type AcpAuthorizationDetails = Pick<
   MachineAcpAuthenticationProgressMessage,
   | 'authorizationUrl'
@@ -155,6 +242,7 @@ type ActivePanelAuthentication = {
   runtime: WorkspaceRuntime | null;
   workspaceId: WorkspaceId | null;
   cancel: () => void;
+  authorizationCodeLocked?: boolean;
   submitCode: (authorizationCode: string) => Promise<void>;
   submitInput: (
     interactionId: string,
@@ -187,20 +275,48 @@ export function AcpAuthenticationPanel({
   codexAuthMode,
   customAcp,
   compact = false,
+  layout = 'default',
+  actionVariant = 'secondary',
+  onlyMethodId,
+  onlyMethodType,
+  autoStart = false,
+  onAutoStart,
+  excludedMethodIds,
   reauthentication = false,
   providerName,
+  disableAutoOpenBrowser = false,
   onBeforeStart,
   onAuthenticated,
+  onAuthenticatedWithoutCapabilities,
 }: {
   machineId: MachineId | null;
   configId?: AgentConfigId;
   cliType: AgentConfigCliType;
   agentType: string;
   codexAuthMode?: 'chatgpt' | 'api-key';
+  disableAutoOpenBrowser?: boolean;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   env?: Record<string, string>;
   compact?: boolean;
+  actionVariant?: 'secondary' | 'ghost';
+  /**
+   * `rows` draws each advertised method as a record row whose own action becomes the
+   * wait, for a surface that lists sign-ins beside what is already connected.
+   */
+  layout?: 'default' | 'rows' | 'action';
+  onlyMethodId?: string;
+  /** The selected catalog method's type; its id remains opaque. */
+  onlyMethodType?: 'oauth' | 'api_key';
+  /**
+   * Resume the original method click after provider preparation opens this panel.
+   * External authorization still uses the existing Open authorization action so
+   * the browser receives a user gesture instead of a background popup request.
+   */
+  autoStart?: boolean;
+  /** Consumes the originating action once its deferred authentication begins. */
+  onAutoStart?: () => void;
+  excludedMethodIds?: readonly string[];
   reauthentication?: boolean;
   /**
    * Fallback label for agents Lody has no pinned account name for. A pinned
@@ -211,13 +327,25 @@ export function AcpAuthenticationPanel({
   /** Persist the exact Provider config that the daemon will resolve before launch. */
   onBeforeStart?: () => void | Promise<void>;
   onAuthenticated?: () => void | Promise<void>;
+  /** Credentials were accepted but capability verification failed; onAuthenticated is not called. */
+  onAuthenticatedWithoutCapabilities?: () => void | Promise<void>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const machine = useAtomValue(getMachineMetaByIdAtomFamily(machineId ?? undefined));
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const remoteSorbet =
+    cliType === 'builtin' &&
+    agentType === 'sorbet' &&
+    !!machineId &&
+    (!isElectronRenderer() || (localProbeAttempted && machineId !== localMachineId));
   const interactiveProtocolSupported =
     machineSupportsAcpAuthenticationInteractionsProtocol(machine);
+  /** The agent's `initialize` response owns the list; a pick is only a hint. */
+  const canSelectAuthMethod = machineSupportsAcpAuthenticationMethodSelectionProtocol(machine);
+  const protocolAuthProvider = usesAcpProtocolAuthentication(cliType, agentType);
   const {
     startAuthentication,
     cancelAuthentication,
@@ -225,16 +353,48 @@ export function AcpAuthenticationPanel({
     submitAuthenticationInput,
   } = useMachineAcpAuthentication(runtime, workspaceId);
   const [phase, setPhase] = useState<AuthenticationPhase>('idle');
-  const [error, setError] = useState<string | null>(null);
+  const [actionOpen, setActionOpen] = useState(false);
+  const [runningSince, setRunningSince] = useState<number | null>(null);
+  const [runningMethodId, setRunningMethodId] = useState<string | null>(null);
+  const waiting = phase === 'running' || phase === 'verifying';
+  const elapsedSeconds = useElapsedSeconds(waiting ? runningSince : null);
+  const [rawError, setError] = useState<string | null>(null);
+  // The CLI composes these two failures from plain English text (there is no
+  // structured error channel yet); map the deterministic suffixes onto the
+  // localized copy and keep everything else verbatim.
+  const error = useMemo(() => {
+    if (!rawError) return null;
+    if (/authentication timed out\. Please try again\.?$/.test(rawError)) {
+      return t('agents.authentication.timeout', 'Authentication timed out. Please try again.');
+    }
+    if (/authentication is already running$/.test(rawError)) {
+      return t(
+        'agents.authentication.alreadyRunning',
+        'Sign-in is already in progress for this agent.'
+      );
+    }
+    return rawError;
+  }, [rawError, t]);
   const [authorization, setAuthorization] = useState<AcpAuthorizationDetails | null>(null);
   const [interaction, setInteraction] = useState<AuthenticationInteraction | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [submittingInteraction, setSubmittingInteraction] = useState(false);
   const [authorizationCode, setAuthorizationCode] = useState('');
   const [authorizationCodeSubmitted, setAuthorizationCodeSubmitted] = useState(false);
+  const [authorizationCodeUnknown, setAuthorizationCodeUnknown] = useState(false);
   const [submittingAuthorizationCode, setSubmittingAuthorizationCode] = useState(false);
+  const [authorizationUrlCopied, setAuthorizationUrlCopied] = useState(false);
   const [userCodeCopied, setUserCodeCopied] = useState(false);
   const [runtimeDownload, setRuntimeDownload] = useState<RuntimeDownloadProgress | null>(null);
+  /**
+   * Methods returned by this panel's own discovery probe. `undefined` means the
+   * probe has not answered yet, so the cached capability entry is used instead;
+   * an empty array records that the agent advertises no agent-driven method.
+   */
+  const [discoveredAuthMethods, setDiscoveredAuthMethods] = useState<
+    MachineAcpAuthMethodSummary[] | undefined
+  >(undefined);
+  const discoveryTargetRef = useRef<string | null>(null);
   const pendingAuthorizationWindowRef = useRef<Window | null>(null);
   const openedAuthorizationUrlRef = useRef<string | null>(null);
   const interactionIdRef = useRef<string | null>(null);
@@ -247,6 +407,48 @@ export function AcpAuthenticationPanel({
       machineId && configId && (cliType !== 'custom' || customAcp) ? { machineId, configId } : null,
     [cliType, configId, customAcp, machineId]
   );
+
+  /**
+   * What the last probe recorded for this Provider. The capability cache is the
+   * durable home of the agent's advertised sign-in methods, so both the
+   * settings dialog and the in-conversation auth notice can render the list
+   * without starting an authentication attempt.
+   */
+  const cachedAuthMethods = useMemo(() => {
+    if (!configId) return undefined;
+    const entry = getReadableAcpCapabilityCacheEntry(
+      machine?.acpCapabilities?.[getAcpCapabilityCacheKey(configId)]
+    );
+    return entry?.authMethods;
+  }, [configId, machine]);
+
+  /**
+   * A capability row that predates advertised-method recording. Its freshness
+   * would otherwise answer the discovery probe without any method list, so the
+   * probe is forced past that cache once.
+   */
+  const cachedCapabilityPredatesAuthMethods = useMemo(() => {
+    if (!configId) return false;
+    const entry = getReadableAcpCapabilityCacheEntry(
+      machine?.acpCapabilities?.[getAcpCapabilityCacheKey(configId)]
+    );
+    return entry !== undefined && entry.authMethods === undefined;
+  }, [configId, machine]);
+
+  // Terminal methods need a real interactive terminal, and `env_var` is
+  // deprecated: only agent-driven methods can run over Machine RPC.
+  const advertisedMethods = useMemo(() => {
+    // The capability row is written by every probe, including one that stops at
+    // authentication, so it is never older than a discovery held in this component.
+    const methods: AcpAuthMethodSummary[] = cachedAuthMethods ?? discoveredAuthMethods ?? [];
+    return methods.filter(
+      (method): method is AcpAuthMethodSummary & { id: string } =>
+        method.type === 'agent' &&
+        !!method.id &&
+        (!onlyMethodId || method.id === onlyMethodId) &&
+        !excludedMethodIds?.includes(method.id)
+    );
+  }, [cachedAuthMethods, discoveredAuthMethods, onlyMethodId, excludedMethodIds]);
 
   const closePendingAuthorizationWindow = (): void => {
     const pendingWindow = pendingAuthorizationWindowRef.current;
@@ -294,16 +496,71 @@ export function AcpAuthenticationPanel({
     setSubmittingInteraction(false);
     setAuthorizationCode('');
     setAuthorizationCodeSubmitted(false);
+    setAuthorizationCodeUnknown(false);
     setSubmittingAuthorizationCode(false);
+    discoveryTargetRef.current = null;
+    setDiscoveredAuthMethods(undefined);
     setPhase('idle');
   }, [authArgs, runtime, workspaceId]);
 
-  const openProviderAuthorization = async (authorizationUrl: string): Promise<boolean> => {
+  // Discovery is what makes the advertised methods visible before anyone
+  // starts signing in: the agent publishes them in its `initialize` response,
+  // which only a probe can read. A cached capability entry already answers for
+  // this Provider, so the probe runs at most once per target per mount.
+  useEffect(() => {
+    if (layout === 'action') return undefined;
+    if (!runtime || workspaceId == null || !machineId || !configId) return undefined;
+    if (!protocolAuthProvider || !interactiveProtocolSupported) return undefined;
+    if (discoveredAuthMethods !== undefined || cachedAuthMethods !== undefined) return undefined;
+    const target = `${machineId}:${configId}`;
+    if (discoveryTargetRef.current === target) return undefined;
+    discoveryTargetRef.current = target;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await runtime.requestMachineAcpCapabilitiesRefresh({
+          type: 'machine/acp-capabilities-refresh',
+          machineId,
+          workspaceId,
+          configId,
+          ...(cachedCapabilityPredatesAuthMethods ? { force: true } : {}),
+        });
+        if (cancelled || !response?.authMethods) return;
+        setDiscoveredAuthMethods(response.authMethods);
+      } catch {
+        // The list is advisory: when the Machine cannot answer right now, the
+        // plain sign-in action below still starts the daemon's own flow.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cachedAuthMethods,
+    cachedCapabilityPredatesAuthMethods,
+    configId,
+    discoveredAuthMethods,
+    interactiveProtocolSupported,
+    layout,
+    machineId,
+    protocolAuthProvider,
+    runtime,
+    workspaceId,
+  ]);
+
+  const browserOpenError = t(
+    'agents.authentication.browserOpenFailed',
+    'Could not open the authorization page. Check your browser settings and try again.'
+  );
+  const openProviderAuthorization = async (
+    authorizationUrl: string,
+    reopen = false
+  ): Promise<boolean> => {
     if (!isAllowedAcpAuthorizationUrl(authorizationUrl)) {
       closePendingAuthorizationWindow();
       return false;
     }
-    if (openedAuthorizationUrlRef.current === authorizationUrl) return true;
+    if (!reopen && openedAuthorizationUrlRef.current === authorizationUrl) return true;
     openedAuthorizationUrlRef.current = authorizationUrl;
     const pendingWindow = pendingAuthorizationWindowRef.current;
     pendingAuthorizationWindowRef.current = null;
@@ -324,13 +581,18 @@ export function AcpAuthenticationPanel({
     void startAuthenticationFromPersistedConfig();
   };
 
-  const startAuthenticationFromPersistedConfig = async (): Promise<void> => {
-    if (!authArgs || phase === 'running' || !interactiveProtocolSupported) {
+  const startAuthenticationFromPersistedConfig = async (methodId?: string): Promise<void> => {
+    if (
+      !authArgs ||
+      phase === 'running' ||
+      phase === 'verifying' ||
+      !interactiveProtocolSupported
+    ) {
       return;
     }
     closePendingAuthorizationWindow();
     pendingAuthorizationWindowRef.current =
-      cliType === 'builtin'
+      !disableAutoOpenBrowser && cliType === 'builtin' && layout !== 'action'
         ? prepareAuthorizationWindow(
             t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
               provider,
@@ -339,6 +601,8 @@ export function AcpAuthenticationPanel({
         : null;
     openedAuthorizationUrlRef.current = null;
     setPhase('running');
+    setRunningSince(Date.now());
+    setRunningMethodId(methodId ?? null);
     setError(null);
     setAuthorization(null);
     setInteraction(null);
@@ -347,7 +611,9 @@ export function AcpAuthenticationPanel({
     setSubmittingInteraction(false);
     setAuthorizationCode('');
     setAuthorizationCodeSubmitted(false);
+    setAuthorizationCodeUnknown(false);
     setSubmittingAuthorizationCode(false);
+    setAuthorizationUrlCopied(false);
     setUserCodeCopied(false);
     setRuntimeDownload(null);
     try {
@@ -361,6 +627,9 @@ export function AcpAuthenticationPanel({
     let startedRequestId: string | null = null;
     const operation = startAuthentication({
       ...authArgs,
+      // An older Machine rejects the whole start when it sees this field, so it
+      // is only sent to daemons that advertised the negotiation.
+      ...(methodId && canSelectAuthMethod ? { methodId } : {}),
       onProgress: (progress) => {
         if (!startedRequestId || activeAuthenticationRef.current?.requestId !== startedRequestId) {
           return;
@@ -397,15 +666,11 @@ export function AcpAuthenticationPanel({
             ? (progress.interactionId ?? null)
             : null;
           setFormValues({});
-          if (!progress.requiresAuthorizationConsent) {
+          setAuthorizationUrlCopied(false);
+          if (!progress.requiresAuthorizationConsent && !autoStart && !disableAutoOpenBrowser) {
             void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
               if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
-                setError(
-                  t(
-                    'agents.authentication.browserOpenFailed',
-                    'Could not open the authorization page. Check your browser settings and try again.'
-                  )
-                );
+                setError(browserOpenError);
               }
             });
           }
@@ -445,12 +710,23 @@ export function AcpAuthenticationPanel({
             )
           );
           setAuthorization(null);
+        } else if (progress.status === 'authenticated') {
+          closePendingAuthorizationWindow();
+          interactionIdRef.current = null;
+          setAuthorization(null);
+          setInteraction(null);
+          setFormValues({});
+          setAuthorizationCode('');
+          setRuntimeDownload(null);
+          setError(null);
+          setPhase('verifying');
         } else if (progress.status === 'cancelled') {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setFormValues({});
           setAuthorizationCode('');
           setRuntimeDownload(null);
+          setError(null);
           setPhase('cancelled');
         } else if (progress.status === 'error') {
           closePendingAuthorizationWindow();
@@ -504,12 +780,23 @@ export function AcpAuthenticationPanel({
             setFormValues({});
             setAuthorizationCode('');
             setPhase(response.authRequired ? 'error' : 'authenticated');
+            await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+              try {
+                await onAuthenticatedWithoutCapabilities?.();
+              } catch (reconcileError) {
+                if (activeAuthenticationRef.current?.requestId === operation.requestId) {
+                  setError((previous) => `${previous} · ${String(reconcileError)}`);
+                }
+              }
+            }
             return;
           }
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setFormValues({});
           setAuthorizationCode('');
+          setError(null);
           setPhase('authenticated');
           await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
           if (activeAuthenticationRef.current?.requestId === operation.requestId) {
@@ -520,6 +807,7 @@ export function AcpAuthenticationPanel({
           interactionIdRef.current = null;
           setFormValues({});
           setAuthorizationCode('');
+          setError(null);
           setPhase('cancelled');
         } else {
           closePendingAuthorizationWindow();
@@ -552,9 +840,10 @@ export function AcpAuthenticationPanel({
     active.cancel();
   };
 
-  const handleOpenAuthorization = async (): Promise<void> => {
+  const acceptAuthorizationConsent = async (options: { copyOnly: boolean }): Promise<void> => {
     const active = activeAuthenticationRef.current;
-    if (!authorization || !active) return;
+    if (!authorization) return;
+    if (!options.copyOnly && !active) return;
     if (!isAllowedAcpAuthorizationUrl(authorization.authorizationUrl)) {
       setError(
         t(
@@ -564,26 +853,47 @@ export function AcpAuthenticationPanel({
       );
       return;
     }
-    if (
+
+    const interactionId = authorization.interactionId;
+    const needsConsent = Boolean(
+      active &&
       authorization.requiresAuthorizationConsent &&
-      authorization.interactionId &&
-      interactionIdRef.current === authorization.interactionId
-    ) {
+      interactionId &&
+      interactionIdRef.current === interactionId
+    );
+
+    // Trigger popup/clipboard synchronously inside the user-gesture turn before any await.
+    if (options.copyOnly) {
+      try {
+        await copyTextToClipboard(authorization.authorizationUrl);
+        setAuthorizationUrlCopied(true);
+      } catch {
+        setError(t('agents.authentication.copyLinkFailed', 'Could not copy the sign-in link.'));
+        return;
+      }
+    } else if (needsConsent) {
       closePendingAuthorizationWindow();
       pendingAuthorizationWindowRef.current = prepareAuthorizationWindow(
         t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
           provider,
         })
       );
+    }
+
+    if (needsConsent && active && interactionId) {
       setSubmittingInteraction(true);
       setError(null);
       try {
-        await active.submitInput(authorization.interactionId, { action: 'accept' });
+        await active.submitInput(interactionId, { action: 'accept' });
       } catch (nextError) {
-        closePendingAuthorizationWindow();
+        if (options.copyOnly) {
+          setAuthorizationUrlCopied(false);
+        } else {
+          closePendingAuthorizationWindow();
+        }
         if (
           activeAuthenticationRef.current?.requestId === active.requestId &&
-          interactionIdRef.current === authorization.interactionId
+          interactionIdRef.current === interactionId
         ) {
           setError(nextError instanceof Error ? nextError.message : String(nextError));
           setSubmittingInteraction(false);
@@ -592,15 +902,17 @@ export function AcpAuthenticationPanel({
       }
       if (
         activeAuthenticationRef.current?.requestId !== active.requestId ||
-        interactionIdRef.current !== authorization.interactionId
+        interactionIdRef.current !== interactionId
       ) {
-        closePendingAuthorizationWindow();
+        if (!options.copyOnly) {
+          closePendingAuthorizationWindow();
+        }
         return;
       }
       interactionIdRef.current = null;
       setSubmittingInteraction(false);
       setAuthorization((current) => {
-        if (!current || current.interactionId !== authorization.interactionId) return current;
+        if (!current || current.interactionId !== interactionId) return current;
         return {
           ...current,
           authorizationUrl: current.authorizationUrl,
@@ -608,16 +920,20 @@ export function AcpAuthenticationPanel({
         };
       });
     }
-    const opened = await openProviderAuthorization(authorization.authorizationUrl);
-    if (!opened && activeAuthenticationRef.current?.requestId === active.requestId) {
-      setError(
-        t(
-          'agents.authentication.browserOpenFailed',
-          'Could not open the authorization page. Check your browser settings and try again.'
-        )
-      );
+
+    if (options.copyOnly || !active) return;
+    const opened = await openProviderAuthorization(authorization.authorizationUrl, true);
+    if (activeAuthenticationRef.current?.requestId === active.requestId) {
+      setError((previous) => {
+        if (!opened) return browserOpenError;
+        return previous === browserOpenError ? null : previous;
+      });
     }
   };
+
+  const handleOpenAuthorization = () => acceptAuthorizationConsent({ copyOnly: false });
+
+  const handleCopyAuthorizationUrl = () => acceptAuthorizationConsent({ copyOnly: true });
 
   const handleSubmitInteraction = async (
     interactionId: string,
@@ -643,6 +959,11 @@ export function AcpAuthenticationPanel({
         activeAuthenticationRef.current?.requestId === active.requestId &&
         interactionIdRef.current === interactionId
       ) {
+        if (nextError instanceof AcpInputOutcomeUnknownError) {
+          interactionIdRef.current = null;
+          setInteraction(null);
+          setFormValues({});
+        }
         setError(nextError instanceof Error ? nextError.message : String(nextError));
       }
     } finally {
@@ -655,7 +976,7 @@ export function AcpAuthenticationPanel({
   const handleCopyUserCode = async (): Promise<void> => {
     if (!authorization?.userCode) return;
     try {
-      await navigator.clipboard.writeText(authorization.userCode);
+      await copyTextToClipboard(authorization.userCode);
       setUserCodeCopied(true);
     } catch {
       setError(t('agents.authentication.copyCodeFailed', 'Could not copy the code.'));
@@ -664,16 +985,25 @@ export function AcpAuthenticationPanel({
 
   const handleSubmitAuthorizationCode = async (): Promise<void> => {
     const active = activeAuthenticationRef.current;
-    if (!active || !authorizationCode.trim()) return;
+    const code = authorizationCode.trim();
+    if (!active || active.authorizationCodeLocked || !code) return;
+    active.authorizationCodeLocked = true;
     setSubmittingAuthorizationCode(true);
     setError(null);
     try {
-      await active.submitCode(authorizationCode.trim());
+      await active.submitCode(code);
       if (activeAuthenticationRef.current?.requestId === active.requestId) {
+        setAuthorizationCode('');
         setAuthorizationCodeSubmitted(true);
       }
     } catch (nextError) {
       if (activeAuthenticationRef.current?.requestId === active.requestId) {
+        if (nextError instanceof AcpInputOutcomeUnknownError) {
+          setAuthorizationCode('');
+          setAuthorizationCodeUnknown(true);
+        } else {
+          active.authorizationCodeLocked = false;
+        }
         setError(nextError instanceof Error ? nextError.message : String(nextError));
       }
     } finally {
@@ -708,52 +1038,107 @@ export function AcpAuthenticationPanel({
     }
   }
 
-  return (
-    <div {...stylex.props(styles.root, !compact && surface.formBlock)}>
-      <div {...stylex.props(styles.actions)}>
-        {phase === 'running' ? (
-          <>
-            <Button type="button" size="small" variant="secondary" disabled>
-              <Spinner size="small" />
+  // The advertised list replaces the single sign-in button: each row is the
+  // action, so the reader picks the method instead of discovering the choice
+  // only after a sign-in attempt has already started.
+  const showAdvertisedMethods =
+    advertisedMethods.length > 0 &&
+    codexAuthMode !== 'api-key' &&
+    phase !== 'running' &&
+    phase !== 'verifying';
+  const methodRows =
+    layout === 'rows' && advertisedMethods.length > 0 && codexAuthMode !== 'api-key';
+
+  const waitingStatus = (
+    <>
+      <span role="status" {...stylex.props(styles.waiting)}>
+        {phase === 'verifying'
+          ? t(
+              'agents.authentication.verifyingCapabilities',
+              'Sign-in completed. Verifying provider…'
+            )
+          : codexAuthMode === 'api-key'
+            ? t('settings.agent.codex.verifyingKey', 'Verifying API Key')
+            : t('agents.authentication.waiting', 'Waiting for {{provider}} sign-in', {
+                provider,
+              })}
+        <span aria-hidden="true" {...stylex.props(styles.elapsed)}>
+          {formatElapsed(elapsedSeconds)}
+        </span>
+      </span>
+      <Button type="button" size="small" variant="ghost" onClick={handleCancel}>
+        <Square {...stylex.props(catalog.icon)} />
+        {t('common.cancel', 'Cancel')}
+      </Button>
+    </>
+  );
+
+  const actionMethodId = onlyMethodId ?? advertisedMethods[0]?.id;
+  const actionAuthType =
+    onlyMethodType ??
+    (actionMethodId?.endsWith(':oauth')
+      ? 'oauth'
+      : actionMethodId?.endsWith(':api_key')
+        ? 'api_key'
+        : undefined);
+  const actionLabel =
+    actionAuthType === 'api_key'
+      ? reauthentication
+        ? t('lodyAgentConnections.updateKey', 'Update API key')
+        : t('lodyAgentConnections.addKey', 'Add API key')
+      : reauthentication
+        ? t('agents.authentication.signInAgain', 'Sign in again')
+        : t('agents.authentication.signInShort', 'Sign in');
+  const actionTitle =
+    actionAuthType === 'api_key'
+      ? reauthentication
+        ? t('lodyAgentConnections.updateProviderKey', 'Update {{provider}} API key', { provider })
+        : t('lodyAgentConnections.addProviderKey', 'Add {{provider}} API key', { provider })
+      : t('agents.authentication.signInToProvider', 'Sign in to {{provider}}', { provider });
+
+  const showAuthorization = phase === 'running' && !!authorization && !authorizationCodeUnknown;
+  const details = (
+    <div {...stylex.props(methodRows ? styles.rowsDetail : styles.detail)}>
+      {(methodRows || layout === 'action') && phase === 'authenticated' ? (
+        <span {...stylex.props(styles.success)}>
+          {t('agents.authentication.succeeded', '{{provider}} sign-in completed', { provider })}
+        </span>
+      ) : null}
+      {methodRows || layout === 'action' ? null : (
+        <div {...stylex.props(styles.actions)}>
+          {waiting ? (
+            waitingStatus
+          ) : showAdvertisedMethods ? null : (
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              disabled={!authArgs || !interactiveProtocolSupported}
+              onClick={handleStart}
+            >
+              <LogIn {...stylex.props(catalog.icon)} />
               {codexAuthMode === 'api-key'
-                ? t('settings.agent.codex.verifyingKey', 'Verifying API Key')
-                : t('agents.authentication.waiting', 'Waiting for {{provider}} sign-in', {
-                    provider,
-                  })}
+                ? reauthentication || phase === 'authenticated'
+                  ? t('settings.agent.codex.updateKey', 'Update API Key')
+                  : t('settings.agent.codex.enterKey', 'Enter API Key')
+                : phase === 'error' || phase === 'cancelled'
+                  ? t('agents.authentication.retry', 'Retry {{provider}} sign-in', { provider })
+                  : phase === 'authenticated' || reauthentication
+                    ? t('agents.authentication.signInAgain', 'Sign in again')
+                    : t('agents.authentication.signIn', 'Sign in with {{provider}}', {
+                        provider,
+                      })}
             </Button>
-            <Button type="button" size="small" variant="ghost" onClick={handleCancel}>
-              <Square {...stylex.props(catalog.icon)} />
-              {t('common.cancel', 'Cancel')}
-            </Button>
-          </>
-        ) : (
-          <Button
-            type="button"
-            size="small"
-            variant="secondary"
-            disabled={!authArgs || !interactiveProtocolSupported}
-            onClick={handleStart}
-          >
-            <LogIn {...stylex.props(catalog.icon)} />
-            {codexAuthMode === 'api-key'
-              ? reauthentication || phase === 'authenticated'
-                ? t('settings.agent.codex.updateKey', 'Update API Key')
-                : t('settings.agent.codex.enterKey', 'Enter API Key')
-              : phase === 'error' || phase === 'cancelled'
-                ? t('agents.authentication.retry', 'Retry {{provider}} sign-in', { provider })
-                : phase === 'authenticated' || reauthentication
-                  ? t('agents.authentication.signInAgain', 'Sign in again')
-                  : t('agents.authentication.signIn', 'Sign in with {{provider}}', { provider })}
-          </Button>
-        )}
-        {phase === 'authenticated' ? (
-          <span {...stylex.props(styles.success)}>
-            {t('agents.authentication.succeeded', '{{provider}} sign-in completed', {
-              provider,
-            })}
-          </span>
-        ) : null}
-      </div>
+          )}
+          {phase === 'authenticated' ? (
+            <span {...stylex.props(styles.success)}>
+              {t('agents.authentication.succeeded', '{{provider}} sign-in completed', {
+                provider,
+              })}
+            </span>
+          ) : null}
+        </div>
+      )}
       {!interactiveProtocolSupported ? (
         <p {...stylex.props(styles.hint)}>
           {t(
@@ -762,34 +1147,205 @@ export function AcpAuthenticationPanel({
           )}
         </p>
       ) : null}
-      {runtimeDownloadText ? (
-        <p className="text-xs text-muted-foreground">{runtimeDownloadText}</p>
+      {remoteSorbet && layout !== 'action' ? (
+        <p {...stylex.props(styles.hint)}>
+          {t(
+            'agents.authentication.remoteSorbetHelp',
+            'This Lody Agent runs on a remote machine. If offered, choose device sign-in or a method that lets you copy a code or return URL into Lody. A localhost callback points to the remote machine, not this device; it will not complete in your local browser.'
+          )}
+        </p>
       ) : null}
-      {phase === 'running' && authorization ? (
+      {runtimeDownloadText ? (
+        <p {...stylex.props(styles.runtimeNote)}>{runtimeDownloadText}</p>
+      ) : null}
+      {showAdvertisedMethods && !methodRows && layout !== 'action' ? (
+        <AcpAuthenticationInteractionView
+          interaction={{
+            type: 'methods',
+            interactionId: 'advertised-methods',
+            methods: advertisedMethods,
+          }}
+          values={EMPTY_FORM_VALUES}
+          submitting={false}
+          onValuesChange={() => {}}
+          onSubmit={(input) => {
+            if (input.action === 'accept')
+              void startAuthenticationFromPersistedConfig(input.methodId);
+          }}
+        />
+      ) : null}
+      {showAuthorization && authorization ? (
         <AcpAuthenticationAuthorizationView
           provider={provider}
           authorization={authorization}
+          dialog={layout === 'action'}
           authorizationCode={authorizationCode}
           authorizationCodeSubmitted={authorizationCodeSubmitted}
           submittingAuthorizationCode={submittingAuthorizationCode}
           userCodeCopied={userCodeCopied}
+          authorizationUrlCopied={authorizationUrlCopied}
+          disableAutoOpenBrowser={disableAutoOpenBrowser}
           onOpenAuthorization={() => void handleOpenAuthorization()}
+          onCopyAuthorizationUrl={() => void handleCopyAuthorizationUrl()}
           onCopyUserCode={() => void handleCopyUserCode()}
           onAuthorizationCodeChange={setAuthorizationCode}
           onSubmitAuthorizationCode={() => void handleSubmitAuthorizationCode()}
           authorizationConsentPending={submittingInteraction}
+          manualAuthorizationResult={
+            remoteSorbet || (cliType === 'builtin' && agentType === 'antigravity')
+          }
         />
       ) : null}
       {phase === 'running' && interaction ? (
         <AcpAuthenticationInteractionView
           interaction={interaction}
+          dialog={layout === 'action'}
+          submitLabel={
+            layout === 'action' && actionMethodId?.endsWith(':api_key')
+              ? t('lodyAgentConnections.saveKey')
+              : t('common.continue', 'Continue')
+          }
+          onCancel={() => {
+            setActionOpen(false);
+            handleCancel();
+          }}
           values={formValues}
           submitting={submittingInteraction}
           onValuesChange={setFormValues}
           onSubmit={(input) => void handleSubmitInteraction(interaction.interactionId, input)}
         />
       ) : null}
-      {error ? <p {...stylex.props(styles.error)}>{error}</p> : null}
+      {error ? (
+        <p role="alert" {...stylex.props(styles.error)}>
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (
+      !autoStart ||
+      autoStarted.current ||
+      !authArgs ||
+      !interactiveProtocolSupported ||
+      !canSelectAuthMethod ||
+      !actionMethodId
+    )
+      return;
+    autoStarted.current = true;
+    onAutoStart?.();
+    setActionOpen(true);
+    void startAuthenticationFromPersistedConfig(actionMethodId);
+  }, [
+    autoStart,
+    authArgs,
+    interactiveProtocolSupported,
+    canSelectAuthMethod,
+    actionMethodId,
+    onAutoStart,
+  ]);
+
+  if (layout === 'action' && !actionMethodId) return null;
+
+  return (
+    <div
+      {...stylex.props(
+        styles.root,
+        !compact && surface.formBlock,
+        layout === 'rows' && !methodRows && styles.rowsFallback
+      )}
+    >
+      {layout === 'action' ? (
+        <Button
+          type="button"
+          size="small"
+          variant={actionVariant}
+          disabled={waiting || !authArgs || !interactiveProtocolSupported || !canSelectAuthMethod}
+          onClick={() => {
+            setActionOpen(true);
+            void startAuthenticationFromPersistedConfig(actionMethodId);
+          }}
+        >
+          {actionLabel}
+        </Button>
+      ) : methodRows ? (
+        <div {...stylex.props(styles.methodRows)}>
+          {advertisedMethods.map((method, index) => (
+            <div
+              key={method.id}
+              data-auth-method-id={method.id}
+              {...stylex.props(surface.line, index > 0 && surface.lineRuled, styles.methodRow)}
+            >
+              <span {...stylex.props(catalog.glyph)} aria-hidden="true">
+                {agentType === 'sorbet' && sorbetAuthProviderId(method.id) ? (
+                  <SorbetProviderIcon
+                    providerId={sorbetAuthProviderId(method.id)!}
+                    className={stylex.props(catalog.icon).className}
+                    fallback={<LogIn {...stylex.props(catalog.icon)} />}
+                  />
+                ) : (
+                  <LogIn {...stylex.props(catalog.icon)} />
+                )}
+              </span>
+              <div {...stylex.props(catalog.body)}>
+                <span {...stylex.props(catalog.name)}>{method.name ?? method.id}</span>
+                {method.description ? (
+                  <span {...stylex.props(catalog.meta)}>{method.description}</span>
+                ) : null}
+              </div>
+              <div {...stylex.props(catalog.actions)}>
+                {waiting && runningMethodId === method.id ? (
+                  waitingStatus
+                ) : (
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="secondary"
+                    disabled={waiting || !authArgs || !interactiveProtocolSupported}
+                    onClick={() => {
+                      setActionOpen(true);
+                      void startAuthenticationFromPersistedConfig(method.id);
+                    }}
+                  >
+                    {t('agents.authentication.signInShort', 'Sign in')}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {layout === 'action' || methodRows ? (
+        <Dialog.Root
+          open={actionOpen}
+          onOpenChange={(open) => {
+            setActionOpen(open);
+            if (!open && waiting) handleCancel();
+          }}
+        >
+          <Dialog.Content width="420px">
+            <Dialog.Header>
+              <Dialog.Title>
+                {layout === 'action'
+                  ? actionTitle
+                  : (advertisedMethods.find((method) => method.id === runningMethodId)?.name ??
+                    provider)}
+              </Dialog.Title>
+            </Dialog.Header>
+            {waiting && !interaction && !showAuthorization ? waitingStatus : null}
+            {details}
+            {phase === 'authenticated' ? (
+              <Dialog.Footer>
+                <Button onClick={() => setActionOpen(false)}>{t('common.done', 'Done')}</Button>
+              </Dialog.Footer>
+            ) : null}
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : (
+        details
+      )}
     </div>
   );
 }
@@ -797,36 +1353,61 @@ export function AcpAuthenticationPanel({
 export function AcpAuthenticationAuthorizationView({
   provider,
   authorization,
+  dialog = false,
   authorizationCode,
   authorizationCodeSubmitted,
   submittingAuthorizationCode,
   userCodeCopied,
+  authorizationUrlCopied = false,
+  disableAutoOpenBrowser = false,
   onOpenAuthorization,
+  onCopyAuthorizationUrl,
   onCopyUserCode,
   onAuthorizationCodeChange,
   onSubmitAuthorizationCode,
   authorizationConsentPending = false,
+  manualAuthorizationResult = false,
 }: {
   provider: string;
   authorization: AcpAuthorizationDetails;
+  dialog?: boolean;
   authorizationCode: string;
   authorizationCodeSubmitted: boolean;
   submittingAuthorizationCode: boolean;
   userCodeCopied: boolean;
+  authorizationUrlCopied?: boolean;
+  disableAutoOpenBrowser?: boolean;
   onOpenAuthorization: () => void;
+  onCopyAuthorizationUrl?: () => void;
   onCopyUserCode: () => void;
   onAuthorizationCodeChange: (value: string) => void;
   onSubmitAuthorizationCode: () => void;
   authorizationConsentPending?: boolean;
+  manualAuthorizationResult?: boolean;
 }) {
   const { t } = useTranslation();
   const authorizationCodeInputId = useId();
+  const browserInstructionsId = useId();
+  const codeHelpId = useId();
+  const isManualReturn = authorization.acceptsAuthorizationCode && manualAuthorizationResult;
+  const manualReturnInstructions = t(
+    'agents.authentication.authorizationResultHelp',
+    'After signing in, paste the authorization code or final URL here.'
+  );
+  const showCodeHelp = !isManualReturn || !!authorization.message;
+  const canSubmitCode = !submittingAuthorizationCode && !!authorizationCode.trim();
   const expiryMinutes = authorization.expiresInSeconds
     ? Math.ceil(authorization.expiresInSeconds / 60)
     : null;
+  const isolatedBrowserHint = disableAutoOpenBrowser
+    ? t(
+        'agents.authentication.isolatedBrowserHint',
+        'Automatic browser launch is paused for isolated accounts. Open the page or copy the link into another browser profile or private window.'
+      )
+    : null;
 
   return (
-    <div {...stylex.props(surface.formBlock, styles.block)}>
+    <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
       <div {...stylex.props(styles.blockHead)}>
         <div {...stylex.props(styles.text)}>
           <p {...stylex.props(styles.title)}>
@@ -834,31 +1415,67 @@ export function AcpAuthenticationAuthorizationView({
               provider,
             })}
           </p>
-          <p {...stylex.props(styles.hint, styles.titleHint)}>
-            {authorization.message ??
-              t(
-                'agents.authentication.browserOpened',
-                'Complete authorization in the browser window, then return to Lody.'
-              )}
-          </p>
+          {!authorizationCodeSubmitted ? (
+            <p id={browserInstructionsId} {...stylex.props(styles.hint, styles.titleHint)}>
+              {authorization.message ??
+                (isManualReturn
+                  ? manualReturnInstructions
+                  : (isolatedBrowserHint ??
+                    t(
+                      'agents.authentication.browserOpened',
+                      'Complete authorization in the browser window, then return to Lody.'
+                    )))}
+            </p>
+          ) : null}
         </div>
-        <Button
-          type="button"
-          size="small"
-          variant="secondary"
-          disabled={authorizationConsentPending}
-          onClick={onOpenAuthorization}
-        >
-          {authorizationConsentPending ? (
-            <Spinner size="small" />
-          ) : (
-            <ExternalLink {...stylex.props(catalog.icon)} />
-          )}
-          {authorization.requiresAuthorizationConsent
-            ? t('agents.authentication.authorizeAndOpen', 'Authorize and open page')
-            : t('agents.authentication.openAuthorization', 'Open authorization page')}
-        </Button>
+        {!authorizationCodeSubmitted ? (
+          <div {...stylex.props(styles.actions)}>
+            {onCopyAuthorizationUrl &&
+            isAllowedAcpAuthorizationUrl(authorization.authorizationUrl) ? (
+              <Button
+                type="button"
+                size="small"
+                variant="secondary"
+                disabled={authorizationConsentPending || submittingAuthorizationCode}
+                onClick={onCopyAuthorizationUrl}
+              >
+                {authorizationUrlCopied ? (
+                  <Check {...stylex.props(catalog.icon)} />
+                ) : (
+                  <Copy {...stylex.props(catalog.icon)} />
+                )}
+                {authorizationUrlCopied
+                  ? t('agents.authentication.linkCopied', 'Copied link')
+                  : authorization.requiresAuthorizationConsent
+                    ? t('agents.authentication.authorizeAndCopyLink', 'Authorize and copy link')
+                    : t('agents.authentication.copyLink', 'Copy link')}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              disabled={authorizationConsentPending || submittingAuthorizationCode}
+              onClick={onOpenAuthorization}
+            >
+              {authorizationConsentPending ? (
+                <Spinner size="small" />
+              ) : (
+                <ExternalLink {...stylex.props(catalog.icon)} />
+              )}
+              {authorization.requiresAuthorizationConsent
+                ? t('agents.authentication.authorizeAndOpen', 'Authorize and open page')
+                : t('agents.authentication.openAuthorization', 'Open authorization page')}
+            </Button>
+          </div>
+        ) : null}
       </div>
+
+      {isolatedBrowserHint &&
+      !authorizationCodeSubmitted &&
+      (authorization.message || isManualReturn) ? (
+        <p {...stylex.props(styles.hint)}>{isolatedBrowserHint}</p>
+      ) : null}
 
       {authorization.requiresAuthorizationConsent ? (
         <code {...stylex.props(styles.url)}>{authorization.authorizationUrl}</code>
@@ -896,28 +1513,44 @@ export function AcpAuthenticationAuthorizationView({
         </div>
       ) : null}
 
-      {authorization.acceptsAuthorizationCode ? (
+      {authorizationCodeSubmitted ? (
+        <span role="status" {...stylex.props(styles.codeReceipt)}>
+          <Check aria-hidden="true" {...stylex.props(catalog.icon)} />
+          {t('agents.authentication.codeSubmitted', 'Submitted')}
+        </span>
+      ) : authorization.acceptsAuthorizationCode ? (
         <div {...stylex.props(styles.stack)}>
           <UiField.Label htmlFor={authorizationCodeInputId}>
-            {t('agents.authentication.authorizationCode', 'Authorization code')}
+            {isManualReturn
+              ? t('agents.authentication.authorizationResult', 'Authorization code or URL')
+              : t('agents.authentication.authorizationCode', 'Authorization code')}
           </UiField.Label>
           <div {...stylex.props(styles.submitRow)}>
             <div {...stylex.props(styles.submitInput)}>
               <Input
                 id={authorizationCodeInputId}
+                type="password"
                 value={authorizationCode}
-                disabled={authorizationCodeSubmitted}
+                aria-describedby={showCodeHelp ? codeHelpId : browserInstructionsId}
+                readOnly={submittingAuthorizationCode}
                 autoComplete="one-time-code"
                 spellCheck={false}
-                placeholder={t(
-                  'agents.authentication.authorizationCodePlaceholder',
-                  'Paste the code from the browser'
-                )}
+                placeholder={
+                  isManualReturn
+                    ? t(
+                        'agents.authentication.authorizationResultPlaceholder',
+                        'Paste the code or final redirect URL'
+                      )
+                    : t(
+                        'agents.authentication.authorizationCodePlaceholder',
+                        'Paste the code from the browser'
+                      )
+                }
                 onChange={(event) => onAuthorizationCodeChange(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && authorizationCode.trim()) {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                     event.preventDefault();
-                    onSubmitAuthorizationCode();
+                    if (canSubmitCode) onSubmitAuthorizationCode();
                   }
                 }}
               />
@@ -925,29 +1558,23 @@ export function AcpAuthenticationAuthorizationView({
             <Button
               type="button"
               size="medium"
-              disabled={
-                authorizationCodeSubmitted ||
-                submittingAuthorizationCode ||
-                !authorizationCode.trim()
-              }
+              disabled={!canSubmitCode}
               onClick={onSubmitAuthorizationCode}
             >
-              {submittingAuthorizationCode ? (
-                <Spinner size="small" />
-              ) : authorizationCodeSubmitted ? (
-                <Check {...stylex.props(catalog.icon)} />
-              ) : null}
-              {authorizationCodeSubmitted
-                ? t('agents.authentication.codeSubmitted', 'Submitted')
-                : t('agents.authentication.submitCode', 'Continue')}
+              {submittingAuthorizationCode ? <Spinner size="small" /> : null}
+              {t('agents.authentication.submitCode', 'Continue')}
             </Button>
           </div>
-          <p {...stylex.props(styles.hint)}>
-            {t(
-              'agents.authentication.authorizationCodeHelp',
-              'Only needed if the browser shows a code instead of returning automatically.'
-            )}
-          </p>
+          {showCodeHelp ? (
+            <p id={codeHelpId} {...stylex.props(styles.hint)}>
+              {isManualReturn
+                ? manualReturnInstructions
+                : t(
+                    'agents.authentication.authorizationCodeHelp',
+                    'Only needed if the browser shows a code instead of returning automatically.'
+                  )}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -960,8 +1587,14 @@ export function AcpAuthenticationInteractionView({
   submitting,
   onValuesChange,
   onSubmit,
+  dialog = false,
+  submitLabel,
+  onCancel,
 }: {
   interaction: AuthenticationInteraction;
+  dialog?: boolean;
+  submitLabel?: ReactNode;
+  onCancel?: () => void;
   values: Record<string, string>;
   submitting: boolean;
   onValuesChange: (values: Record<string, string>) => void;
@@ -1008,12 +1641,14 @@ export function AcpAuthenticationInteractionView({
     (field) => field.required && !(values[field.id] ?? '').trim()
   );
   return (
-    <div {...stylex.props(surface.formBlock, styles.block)}>
+    <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
       <div {...stylex.props(styles.text)}>
-        <p {...stylex.props(styles.title)}>
-          {interaction.form.title ??
-            t('agents.authentication.additionalInformation', 'Additional information')}
-        </p>
+        {!dialog ? (
+          <p {...stylex.props(styles.title)}>
+            {interaction.form.title ??
+              t('agents.authentication.additionalInformation', 'Additional information')}
+          </p>
+        ) : null}
         {interaction.message || interaction.form.description ? (
           <p {...stylex.props(styles.hint, styles.titleHint)}>
             {interaction.message || interaction.form.description}
@@ -1074,26 +1709,44 @@ export function AcpAuthenticationInteractionView({
           {field.description ? <p {...stylex.props(styles.hint)}>{field.description}</p> : null}
         </div>
       ))}
-      <div {...stylex.props(styles.answer)}>
-        <Button
-          type="button"
-          size="small"
-          disabled={submitting || invalid}
-          onClick={() => onSubmit({ action: 'accept', content: values })}
-        >
-          {submitting ? <Spinner size="small" /> : null}
-          {t('common.continue', 'Continue')}
-        </Button>
-      </div>
+      {dialog ? (
+        <Dialog.Footer>
+          <Button type="button" variant="secondary" onClick={onCancel}>
+            {t('common.cancel', 'Cancel')}
+          </Button>
+          <Button
+            type="button"
+            disabled={submitting || invalid}
+            onClick={() => onSubmit({ action: 'accept', content: values })}
+          >
+            {submitting ? <Spinner size="small" /> : null}
+            {submitLabel ?? t('common.continue', 'Continue')}
+          </Button>
+        </Dialog.Footer>
+      ) : (
+        <div {...stylex.props(styles.answer)}>
+          <Button
+            type="button"
+            size="small"
+            disabled={submitting || invalid}
+            onClick={() => onSubmit({ action: 'accept', content: values })}
+          >
+            {submitting ? <Spinner size="small" /> : null}
+            {t('common.continue', 'Continue')}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
 
 function getAcpAuthenticationAccountName(agentType: string): string | undefined {
+  if (agentType === 'antigravity') return 'Google';
   if (agentType === 'claude') return 'Claude';
   if (agentType === 'codex') return 'ChatGPT';
   if (agentType === 'kimi') return 'Kimi';
   if (agentType === 'grok') return 'xAI';
+  if (agentType === 'minimax') return 'MiniMax';
   return undefined;
 }
 

@@ -1,6 +1,6 @@
 import type { ComponentType, CSSProperties, ReactElement, ReactNode, Ref, RefObject } from 'react';
 import type { SessionId } from '@lody/shared';
-import type { EngineRow } from '@/lib/conversation-scroll/types';
+import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 
 /** Props the list passes to the component that wraps each row. */
 export interface ConversationRowComponentProps {
@@ -17,12 +17,15 @@ export type ConversationRowComponent = ComponentType<ConversationRowComponentPro
  * the outline, visible-turn reports and native selection read positions and
  * issue commands only through this handle.
  *
- * `scrollOffset` is the viewport's scrollTop; item offsets start at the rows
- * container's top (the viewport's top padding is not included; the view
- * measures that delta itself).
+ * `scrollOffset` and `scrollSize` use unshifted layout coordinates, including
+ * the viewport inset. `contentOffset` is the unshifted rows-container origin;
+ * subtract it before passing viewport positions to `findItemIndex`, whose item
+ * offsets start at that origin. Temporary native-touch shifts never change
+ * this contract; neither getter should be compared to the DOM's physical offset.
  */
 export interface ConversationListHandle {
   readonly scrollOffset: number;
+  readonly contentOffset: number;
   readonly scrollSize: number;
   readonly viewportSize: number;
   findItemIndex(offset: number): number;
@@ -36,6 +39,8 @@ export interface ConversationListHandle {
   anchorToRow(index: number): void;
   /** The held row's index after rows above it changed; negative when it is gone. */
   retargetAnchor(index: number): void;
+  /** Hold a disclosure header at `targetScreenY` before its body changes the layout. */
+  preserveDisclosure(rowKey: string, offsetPx: number, targetScreenY?: number): void;
 }
 
 export interface ConversationScrollerState {
@@ -62,6 +67,7 @@ export interface ConversationScrollerProps {
    * it is shown again.
    */
   hidden?: boolean;
+  entryAnchor?: EntryAnchorRequest | null;
   /** Every reason the view has to stop follow-output (selection, jumps, search). */
   suppressAutoScrollRef?: RefObject<boolean>;
   onAtBottomChange?: (atBottom: boolean) => void;

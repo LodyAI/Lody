@@ -27,27 +27,33 @@ export type ConversationDerivation<F> = {
   dispose(): void;
 };
 
-export type DeriveTurnFact<F> = (
+export type DeriveTurnFact<F> = ((
   turn: SessionHistory,
   row: TurnIndexRow,
   index: number,
   previous?: F
-) => F;
+) => F) & {
+  /**
+   * The item types the fact reads, when it reads no others: turns read only
+   * for this fact then carry just those items. Absent means the whole body.
+   */
+  readonly itemTypes?: readonly string[];
+};
 
 export type CreateConversationDerivationOptions = {
   /** Turns hydrated per background chunk. */
   chunkSize?: number;
   /** Yield between chunks; defaults to a macrotask. */
   yieldToEventLoop?: () => Promise<void>;
+  /**
+   * Minimum spacing of the background pass's notifications. Every consumer
+   * re-renders the whole table per notification, so a long pass coalesces its
+   * chunks instead of announcing each; its completion is announced at once.
+   */
+  backgroundNotifyMs?: number;
 };
 
-/**
- * Background chunks yield to real idle time where the platform has it.
- *
- * Back-to-back macrotasks kept the pass at the head of the queue, so filling a
- * long conversation's facts held the main thread for as long as it ran. The
- * timeout keeps it progressing on a busy tab.
- */
+/** Yield to idle time; the timeout preserves progress on a busy page. */
 const defaultYield = (): Promise<void> =>
   typeof requestIdleCallback === 'function'
     ? new Promise((resolve) => {
@@ -61,6 +67,7 @@ export function createConversationDerivation<F>(
   options: CreateConversationDerivationOptions = {}
 ): ConversationDerivation<F> {
   const chunkSize = options.chunkSize ?? 32;
+  const backgroundNotifyMs = options.backgroundNotifyMs ?? 500;
   const yieldToEventLoop = options.yieldToEventLoop ?? defaultYield;
   const facts = new Map<string, F>();
   // Identity is only a reuse hint, never ownership of a released turn.
@@ -73,34 +80,41 @@ export function createConversationDerivation<F>(
   let passRunning = false;
   let passRequested = false;
   let activeRange: ReturnType<ConversationView['acquireRange']> | undefined;
-  let directoryLease = view.acquireDirectory?.();
+  let directoryLease: ReturnType<NonNullable<ConversationView['acquireDirectory']>> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryDelay = 250;
 
+  let notifyTimer: ReturnType<typeof setTimeout> | undefined;
   const notify = () => {
+    if (notifyTimer) clearTimeout(notifyTimer);
+    notifyTimer = undefined;
     version += 1;
     for (const listener of listeners) listener();
   };
+  /** A background chunk's facts, announced with whatever lands in the window. */
+  const notifyBackground = () => {
+    if (notifyTimer || disposed) return;
+    notifyTimer = setTimeout(notify, backgroundNotifyMs);
+  };
 
   /**
-   * Derive every hydrated, not-yet-derived (or changed) turn in `[from, to)`.
-   *
-   * `dropStale` is passed only for a range the view reported as CHANGED. A turn
-   * that changed while nothing holds it hydrated cannot be re-derived here and
-   * its cached fact is now stale — an older assistant turn gaining a file diff
-   * is the case that matters — so the fact is dropped and the background pass
-   * is asked to run again. The speculative tail window must NOT drop, or every
-   * index event would discard the facts of every turn past the hydrated tail.
+   * Derive hydrated (or detached) turns; only reported changes may drop an evicted
+   * turn's stale fact and request backfill. A speculative tail window preserves it.
    */
-  const deriveRange = (from: number, to: number, dropStale = false): boolean => {
+  const deriveRange = (
+    from: number,
+    to: number,
+    dropStale = false,
+    detached?: ReadonlyMap<string, SessionHistory>
+  ): boolean => {
     let changed = false;
-    for (let i = Math.max(0, from); i < Math.min(to, view.turnCount); i += 1) {
+    for (let i = Math.max(view.loadedFrom ?? 0, from); i < Math.min(to, view.turnCount); i += 1) {
       const row = view.index(i);
       if (!row) continue;
       // Reverse-paged views keep absolute slots with sentinel rows until the
       // older page arrives.  A sentinel has no body or facts to derive.
       if (isUnloadedTurnId(row.id)) continue;
-      const turn = view.turn(i);
+      const turn = view.turn(i) ?? detached?.get(row.id);
       if (turn) {
         if (derivedFrom.get(row.id)?.deref() === turn) continue;
         const previous = facts.get(row.id);
@@ -130,6 +144,29 @@ export function createConversationDerivation<F>(
 
   const unsubscribe = view.subscribe((change) => {
     if (disposed) return;
+    if (!active) {
+      if (change.kind === 'changed' && change.ids.length === 0) return;
+      // Retain unchanged facts; invalidate hidden edits without reading bodies.
+      if (change.kind === 'structure') {
+        pruneRemoved();
+        for (let i = Math.max(view.loadedFrom ?? 0, change.from); i < Math.min(change.to, view.turnCount); i++) {
+          const id = view.index(i)?.id;
+          if (id !== undefined) {
+            facts.delete(id);
+            derivedFrom.delete(id);
+          }
+        }
+      } else {
+        for (const id of change.ids) {
+          facts.delete(id);
+          derivedFrom.delete(id);
+        }
+      }
+      complete = false;
+      passRequested = true;
+      version += 1;
+      return;
+    }
     let changed = false;
     if (change.kind === 'structure') {
       changed = pruneRemoved();
@@ -153,31 +190,59 @@ export function createConversationDerivation<F>(
   });
 
   const runBackgroundPass = async () => {
+    // Let the returning interface paint before the first optional history batch.
+    await yieldToEventLoop();
+    if (disposed || !active) return;
+    pruneRemoved();
+    directoryLease ??= view.acquireDirectory?.();
     let end = view.turnCount;
     while (end > 0) {
       if (disposed || !active) return;
       // Next chunk of turns (from the tail backwards) that still lack a fact.
       const pending: number[] = [];
       let cursor = end;
-      while (cursor > 0 && pending.length < chunkSize) {
-        cursor -= 1;
-        const row = view.index(cursor);
-        if (row && !isUnloadedTurnId(row.id) && !facts.has(row.id)) pending.push(cursor);
+      const floor = view.loadedFrom ?? 0;
+      let items = 0;
+      while (cursor > floor && pending.length < chunkSize) {
+        const position = cursor - 1;
+        const row = view.index(position);
+        if (row && !isUnloadedTurnId(row.id) && !facts.has(row.id)) {
+          const weight = Math.max(1, row.itemCount ?? 0);
+          if (pending.length > 0 && items + weight > 320) break;
+          pending.push(position);
+          items += weight;
+        } else if (pending.length > 0) {
+          // Never hydrate the already-derived gap between sparse missing facts.
+          break;
+        }
+        cursor = position;
       }
-      end = cursor;
+      end = cursor > floor ? cursor : 0;
       if (pending.length === 0) continue;
       const lo = pending[pending.length - 1]!;
       const hi = pending[0]! + 1;
-      // `acquireRange` pins before its first await, so the release has to run
-      // even when this derivation is disposed mid-hydration: the view outlives
-      // it in the warm store cache, and a leaked pin makes those turns
-      // permanently un-evictable.
+      if (view.readDetached) {
+        const { bodies, stale } = await view.readDetached(pending, {
+          ...(derive.itemTypes ? { itemTypes: derive.itemTypes } : {}),
+          isCancelled: () => disposed || !active,
+        });
+        if (disposed || !active) return;
+        if (stale) passRequested = true;
+        let derived = false;
+        for (const position of pending)
+          derived = deriveRange(position, position + 1, false, bodies) || derived;
+        if (derived) notifyBackground();
+        await yieldToEventLoop();
+        continue;
+      }
+      // Acquire pins before awaiting; release even after disposal so warm views
+      // never retain an abandoned range.
       const range = view.acquireRange(lo, hi);
       activeRange = range;
       try {
         await range.ready;
-        if (disposed) return;
-        if (deriveRange(lo, hi)) notify();
+        if (disposed || !active) return;
+        if (deriveRange(lo, hi)) notifyBackground();
       } finally {
         range.release();
         activeRange = undefined;
@@ -196,21 +261,25 @@ export function createConversationDerivation<F>(
     passRunning = true;
     try {
       while (passRequested) {
-        // `disposed` flips from `dispose()` while this loop is awaiting, and
-        // `active` from the last consumer releasing.
+        // Recheck disposal and consumer ownership after every await.
         if (disposed || !active) return;
         passRequested = false;
+        const passStructure = view.structureVersion;
         await runBackgroundPass();
         // A pass that stopped because it was held has not covered everything.
         if (!active) {
           passRequested = true;
           return;
         }
+        if (view.structureVersion !== passStructure) {
+          pruneRemoved();
+          passRequested = true;
+        }
       }
       if (disposed) return;
       // A finished pass covers loaded rows only; the unloaded prefix remains
       // unknown until reverse pagination reaches the beginning.
-      complete = view.hasMoreOlder !== true;
+      complete = view.directoryReady !== false && view.hasMoreOlder !== true;
       retryDelay = 250;
       notify();
     } catch (error) {
@@ -236,8 +305,7 @@ export function createConversationDerivation<F>(
     if (active && !passRunning && !disposed) void runPasses();
   }
 
-  // Facts for what is already hydrated come for free before the pass starts.
-  deriveRange(0, view.turnCount);
+  // Backfill after yielding; live changes still update hydrated facts synchronously.
   requestPass();
 
   return {
@@ -245,7 +313,7 @@ export function createConversationDerivation<F>(
       return facts;
     },
     get complete() {
-      return complete;
+      return complete && view.directoryReady !== false;
     },
     get version() {
       return version;
@@ -259,19 +327,24 @@ export function createConversationDerivation<F>(
     setActive: (next: boolean) => {
       if (active === next || disposed) return;
       active = next;
-      if (active) directoryLease = view.acquireDirectory?.();
-      else {
+      if (!active) {
         if (retryTimer) clearTimeout(retryTimer);
         retryTimer = undefined;
+        if (notifyTimer) {
+          clearTimeout(notifyTimer);
+          notifyTimer = undefined;
+          version += 1;
+        }
         directoryLease?.release();
         directoryLease = undefined;
         activeRange?.release();
       }
-      if (active && passRequested && !passRunning) void runPasses();
+      if (active && (!complete || passRequested)) requestPass();
     },
     dispose: () => {
       disposed = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (notifyTimer) clearTimeout(notifyTimer);
       directoryLease?.release();
       activeRange?.release();
       unsubscribe();

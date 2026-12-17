@@ -18,6 +18,25 @@ the preload policy. Deriving signatures from the service classes and constructor
 list avoids maintaining a second copy. Push events and one-way sends have a
 separate, platform-neutral owner.
 
+## Native launch authority
+
+The renderer sends a launcher id, an absolute target path and its file/directory
+kind. `shared/path-launchers` constructs the platform-specific command in main;
+launch and probe requests cannot carry commands, arguments or fallback URLs.
+Custom preferences in localStorage are proposals: their first use (or command
+change) opens a native confirmation showing the exact template. Main stores
+only approved templates in its own `path-launchers` settings. Cancelling leaves
+that store unchanged. Built-ins keep their existing editor and terminal fallbacks;
+custom options stay visible before approval so this confirmation is reachable.
+Windows paths containing shell metacharacters exclude only command candidates
+that need the shell; native executable and protocol fallbacks remain available.
+
+Default-application opening checks executable suffixes on the filename and macOS
+application bundles on ancestor paths, including symlink targets. Execute bits
+refuse unknown or extensionless regular files; known documents remain openable
+on volumes that mark every file executable. Users can still
+reveal these files in the file manager or open them in a configured editor.
+
 ## Two path origins and two cache keys
 
 A tree or LSP target is already a machine-indexed path. A Markdown link is text
@@ -56,8 +75,8 @@ These are existing inspection notes, not newly reproduced findings:
 
 ## Error messages describe different boundaries
 
-The machine's coarse `permission_denied` code covers both a preview policy
-rejection ("outside the workspace") and an owner-identity startup race ("owner
-session mismatch"). Mapping the code alone would blame filesystem permissions
-for both; the message-specific presentation distinguishes policy from a retryable
-race.
+The machine's coarse `permission_denied` code covers preview policy rejections
+("File path is restricted" or legacy "outside the workspace") and an owner-identity
+startup race ("owner session mismatch"). Mapping the code alone would blame filesystem
+permissions for both; the message-specific presentation distinguishes policy from a
+retryable race.

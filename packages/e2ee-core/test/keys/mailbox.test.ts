@@ -43,7 +43,7 @@ const ownTestRun = () => {
 const target = (f: ReturnType<typeof envelopeFixture>) => ({
   genesis: hex(f.context.genesis.toBytes()),
   epoch: 0,
-  recipient: hex(f.phone.raw),
+  recipient: hex(f.phone.deviceId.toBytes()),
 });
 const signedReport = (f: ReturnType<typeof envelopeFixture>, frame: Uint8Array, revision = 0) => {
   const context: Reports.InstallationContext = {
@@ -52,18 +52,61 @@ const signedReport = (f: ReturnType<typeof envelopeFixture>, frame: Uint8Array, 
     revision,
     source: {
       _tag: 'Envelope',
-      sender: hex(f.owner.raw),
+      sender: hex(f.owner.deviceId.toBytes()),
       frameDigest: Reports.mailboxDigest(frame),
     },
   };
   return ok(
     Reports.encodeInstallationReport(
       context,
-      f.phone.signBytes(Reports.installationSigningBytes(ok(Reports.installationBody(context))))
+      f.phone.device(Reports.INSTALLATION_REPORT_DOMAIN, ok(Reports.installationBody(context)))
     )
   );
 };
 describe('authenticated SQLite key mailbox', () => {
+  it('allows repeated key-loss repairs while enforcing the current revision quota', async () => {
+    const f = envelopeFixture(),
+      dbPath = file();
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* makeSqliteKeyMailbox({
+            path: dbPath,
+            mode: 'create',
+            genesis: f.context.genesis,
+            ledger: f.ledger,
+          });
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
+          const original = yield* f.prepare();
+          yield* sender.put('01'.repeat(16), original);
+          for (let revision = 1; revision <= 20; revision++) {
+            yield* recipient.repair(target(f), `key-loss-${revision}`);
+            yield* recipient.repair(target(f), `key-loss-${revision}`);
+            expect((yield* recipient.status(target(f))).revision).toBe(revision);
+            const frame = yield* f.prepare();
+            yield* sender.put(revision.toString(16).padStart(32, '0'), frame);
+            yield* recipient.report(signedReport(f, frame, revision));
+            expect((yield* recipient.status(target(f))).status).toBe('InstallationReported');
+          }
+          // Historical retries stay idempotent and do not consume this revision's quota.
+          yield* sender.put('01'.repeat(16), original);
+          for (let n = 0; n < 15; n++)
+            yield* sender.put((100 + n).toString(16).padStart(32, '0'), yield* f.prepare());
+          const overflow = yield* Effect.result(sender.put('ff'.repeat(16), yield* f.prepare()));
+          expect(Result.isFailure(overflow) && overflow.failure).toMatchObject({ code: 'replay' });
+          expect(yield* sender.read('01'.repeat(16))).toEqual(original);
+          expect((yield* recipient.fetch(0, null, 100)).items).toHaveLength(36);
+          yield* recipient.repair(target(f), 'reject-original', Reports.mailboxDigest(original));
+          yield* sender.put('01'.repeat(16), original);
+          expect((yield* recipient.fetch(0, null, 100)).items).toHaveLength(35);
+          const conflict = yield* Effect.result(sender.put('01'.repeat(16), yield* f.prepare()));
+          expect(Result.isFailure(conflict) && conflict.failure).toMatchObject({ code: 'replay' });
+        })
+      )
+    );
+  });
+
   it('reads payload and continuation from one WAL snapshot during two public cross-worker repairs', async () => {
     const f = envelopeFixture(),
       dbPath = file();
@@ -76,8 +119,8 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           const expected: string[] = [];
           for (let n = 0; n < 16; n++) {
             const frame = yield* f.prepare();
@@ -149,7 +192,7 @@ describe('authenticated SQLite key mailbox', () => {
             expect(page.items.map((item) => Reports.mailboxDigest(item.frame))).toEqual(
               expected.slice(0, 15)
             );
-            expect(page.next).toBe(`${hex(f.owner.raw)}:${expected[14]}`);
+            expect(page.next).toBe(`${hex(f.owner.deviceId.toBytes())}:${expected[14]}`);
             // Both repairs committed concurrently; a later request sees the new projection.
             const after = yield* recipient.fetch(0, null, 15);
             expect(after.items.map((item) => Reports.mailboxDigest(item.frame))).toEqual(
@@ -189,8 +232,8 @@ describe('authenticated SQLite key mailbox', () => {
       );
     await run('create', (host) =>
       Effect.gen(function* () {
-        const sender = ok(host.bind(f.owner.publicKey)),
-          recipient = ok(host.bind(f.phone.publicKey));
+        const sender = ok(host.bind(f.owner.deviceId)),
+          recipient = ok(host.bind(f.phone.deviceId));
         expect((yield* sender.status(target(f))).status).toBe('NeedsEnvelope');
         yield* sender.put('01'.repeat(16), frame);
         expect(yield* sender.read('01'.repeat(16))).toEqual(frame);
@@ -202,8 +245,8 @@ describe('authenticated SQLite key mailbox', () => {
     );
     await run('open', (host) =>
       Effect.gen(function* () {
-        const sender = ok(host.bind(f.owner.publicKey)),
-          recipient = ok(host.bind(f.phone.publicKey));
+        const sender = ok(host.bind(f.owner.deviceId)),
+          recipient = ok(host.bind(f.phone.deviceId));
         expect((yield* recipient.status(target(f))).status).toBe('InstallationReported');
         yield* recipient.repair(target(f), 'repair-1', Reports.mailboxDigest(frame));
         yield* recipient.repair(target(f), 'repair-1', Reports.mailboxDigest(frame));
@@ -238,9 +281,9 @@ describe('authenticated SQLite key mailbox', () => {
       ledger = () => Effect.succeed(verified);
     const other = await run(
       Envelopes.prepareEpochEnvelope({
-        context: { ...f.context, recipient: f.owner.publicKey },
+        context: { ...f.context, recipient: f.owner.deviceId },
         key: f.secret,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         ledger,
       })
     );
@@ -253,12 +296,15 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           for (let n = 0; n < 500; n++) yield* sender.put(n.toString(16).padStart(32, '0'), frame);
           yield* sender.put('ff'.repeat(16), other);
           const received = yield* recipient.fetch(0, null, 1);
-          expect(received).toEqual({ items: [{ sender: hex(f.owner.raw), frame }], next: null });
+          expect(received).toEqual({
+            items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
+            next: null,
+          });
           expect((yield* sender.fetch(0, null, 1)).items[0]?.frame).toEqual(other);
         })
       )
@@ -282,8 +328,8 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           expect(
             Result.isFailure(yield* Effect.result(recipient.put('01'.repeat(16), frame)))
           ).toBe(true);
@@ -311,7 +357,7 @@ describe('authenticated SQLite key mailbox', () => {
     const f = envelopeFixture(),
       dbPath = file(),
       old = f.view();
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -321,7 +367,7 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          expect((yield* ok(host.bind(f.owner.publicKey)).status(target(f))).status).toBe(
+          expect((yield* ok(host.bind(f.owner.deviceId)).status(target(f))).status).toBe(
             'Ineligible'
           );
         })
@@ -337,7 +383,7 @@ describe('authenticated SQLite key mailbox', () => {
               genesis: f.context.genesis,
               ledger: () => Effect.succeed(old),
             });
-            yield* ok(host.bind(f.owner.publicKey)).status(target(f));
+            yield* ok(host.bind(f.owner.deviceId)).status(target(f));
           })
         )
       )
@@ -345,7 +391,7 @@ describe('authenticated SQLite key mailbox', () => {
     expect(Result.isFailure(result)).toBe(true);
     const db = new Database(dbPath);
     try {
-      expect(db.prepare('SELECT count FROM mailbox_meta').get()).toEqual({ count: 3 });
+      expect(db.prepare('SELECT count FROM mailbox_meta').get()).toEqual({ count: 4 });
     } finally {
       db.close();
     }
@@ -377,7 +423,7 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           }),
-          (host) => ok(host.bind(f.owner.publicKey))
+          (host) => ok(host.bind(f.owner.deviceId))
         )
       )
     );
@@ -397,19 +443,21 @@ describe('authenticated SQLite key mailbox', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('01'.repeat(16), frame);
           const db = new Database(dbPath);
           try {
             db.pragma('ignore_check_constraints=ON');
-            db.prepare('INSERT INTO mailbox_envelopes VALUES(?,?,?,?,?,?)').run(
+            db.prepare(
+              'INSERT INTO mailbox_envelopes(epoch,recipient,sender,id,digest,frame) VALUES(?,?,?,?,?,?)'
+            ).run(
               0,
-              hex(f.owner.raw),
-              hex(f.owner.raw),
+              hex(f.owner.deviceId.toBytes()),
+              hex(f.owner.deviceId.toBytes()),
               '02'.repeat(16),
               'ff'.repeat(32),
-              new Uint8Array(513)
+              new Uint8Array(2049)
             );
           } finally {
             db.close();
@@ -447,14 +495,14 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId));
           const worker = yield* Effect.forkChild(sender.put('01'.repeat(16), frame));
           yield* Deferred.await(reached);
           frame.fill(0);
           yield* Deferred.succeed(release, undefined);
           expect(Exit.isSuccess(yield* Fiber.await(worker))).toBe(true);
           expect(yield* sender.read('01'.repeat(16))).toEqual(original);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(
             Result.isFailure(yield* Effect.result(sender.put('02'.repeat(16), original)))
           ).toBe(true);
@@ -488,7 +536,7 @@ describe('authenticated SQLite key mailbox', () => {
             scope
           );
           const worker = yield* Effect.forkChild(
-            ok(host.bind(f.owner.publicKey)).put('01'.repeat(16), frame)
+            ok(host.bind(f.owner.deviceId)).put('01'.repeat(16), frame)
           );
           yield* Deferred.await(reached);
           yield* Scope.close(scope, Exit.void);
@@ -539,8 +587,8 @@ describe('authenticated SQLite key mailbox', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           const expected: Uint8Array[] = [];
           for (let n = 0; n < 16; n++) {
             const frame = yield* f.prepare();
@@ -585,8 +633,8 @@ describe('verified mailbox observations across failed pin writes', () => {
               genesis: f.context.genesis,
               ledger: () => Effect.succeed(current),
             });
-            const sender = ok(host.bind(f.owner.publicKey)),
-              receiver = ok(host.bind(f.phone.publicKey));
+            const sender = ok(host.bind(f.owner.deviceId)),
+              receiver = ok(host.bind(f.phone.deviceId));
             yield* sender.put('ae'.repeat(16), yield* f.prepare());
             expect((yield* receiver.fetch(0, null, 100)).items).toHaveLength(1);
             const db = new Database(dbPath);
@@ -597,13 +645,13 @@ describe('verified mailbox observations across failed pin writes', () => {
                 );
               else
                 db.exec(
-                  `CREATE TRIGGER fail_pin AFTER UPDATE ON mailbox_meta BEGIN UPDATE mailbox_meta SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
+                  `CREATE TRIGGER fail_pin AFTER UPDATE ON mailbox_meta BEGIN UPDATE mailbox_meta SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=3` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
                 );
-              f.append([5, f.phone.raw]);
+              f.append([5, f.phone.deviceId.toBytes()]);
               current = f.view();
               expect(Exit.isFailure(yield* Effect.exit(receiver.fetch(0, null, 100)))).toBe(true);
               expect(db.prepare('SELECT genesis,count FROM mailbox_meta WHERE id=1').get()).toEqual(
-                { genesis: hex(f.context.genesis.toBytes()), count: 2 }
+                { genesis: hex(f.context.genesis.toBytes()), count: 3 }
               );
               db.exec('DROP TRIGGER fail_pin');
               current = old;
@@ -636,8 +684,8 @@ describe('verified mailbox observations across failed pin writes', () => {
             genesis: f.context.genesis,
             ledger: () => Effect.succeed(current),
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            receiver = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            receiver = ok(host.bind(f.phone.deviceId));
           yield* sender.put('be'.repeat(16), yield* f.prepare());
           current = { ...original } as typeof original;
           expect(Exit.isFailure(yield* Effect.exit(receiver.fetch(0, null, 100)))).toBe(true);
@@ -661,8 +709,8 @@ it('uses stable sender/digest cursors across rejection and insertion and caps ea
           genesis: f.context.genesis,
           ledger: f.ledger,
         });
-        const sender = ok(host.bind(f.owner.publicKey)),
-          recipient = ok(host.bind(f.phone.publicKey));
+        const sender = ok(host.bind(f.owner.deviceId)),
+          recipient = ok(host.bind(f.phone.deviceId));
         const frames: Uint8Array[] = [];
         for (let index = 0; index < 16; index++) {
           const frame = yield* f.prepare();

@@ -11,7 +11,7 @@ export class LabMailboxError extends Data.TaggedError('LabMailboxError')<{
 const fail = (code: LabMailboxError['code']) => new LabMailboxError({ code });
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 const frame = (value: unknown) => {
-  if (typeof value !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(value) || value.length > 1024)
+  if (typeof value !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(value) || value.length > 4096)
     throw fail('invalid-response');
   return new Uint8Array(Buffer.from(value, 'hex'));
 };
@@ -89,7 +89,7 @@ export function makeLabMailboxRemote(input: {
               );
             }
             if (!response.body) return Result.fail(fail('invalid-response'));
-            const bytes = await readBoundedBody(response.body, 128 * 1024);
+            const bytes = await readBoundedBody(response.body, 512 * 1024);
             if (bytes === undefined) return Result.fail(fail('invalid-response'));
             return Result.try({
               try: () =>

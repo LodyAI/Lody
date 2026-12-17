@@ -12,8 +12,11 @@ import {
   ScheduleDefinitionSchema,
   SESSION_FILE_MAX_SIZE_BYTES,
   type MachineId,
+  getTodayDocId,
+  parseTodayDocId,
 } from '@lody/shared';
 import { validateHistoricalAttachments } from './attachments';
+import { mergeNativeSourceIntoLegacyRepo } from '../loro/native-workspace-meta';
 import {
   catalogSchema,
   documentSchema,
@@ -27,25 +30,9 @@ import {
   type Manifest,
 } from './model';
 
-export async function atomicJson(file: string, value: unknown): Promise<void> {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  const handle = await fs.open(temporary, 'wx', 0o600);
-  try {
-    await handle.writeFile(JSON.stringify(value));
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await fs.rename(temporary, file);
-  if (process.platform !== 'win32') {
-    const directory = await fs.open(path.dirname(file), 'r');
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
-  }
-}
+import { atomicJson } from '../fs-atomic';
+import { isAgentRow, readSourceAgentRows } from './agents';
+export { atomicJson };
 export async function readJson(file: string): Promise<unknown> {
   return JSON.parse(await fs.readFile(file, 'utf8'));
 }
@@ -79,23 +66,29 @@ export async function freezeSource(
   directory: string
 ): Promise<Manifest> {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const sourceDb = path.join(
+  const ownAgentRows = readSourceAgentRows(input);
+  const safeWorkspaceId = safeId.parse(input.sourceWorkspaceId);
+  const sourceDb = path.join(input.sourcePath, 'loro-repo', safeWorkspaceId, 'repo.sqlite3');
+  const nativeMarker = path.join(
     input.sourcePath,
     'loro-repo',
-    safeId.parse(input.sourceWorkspaceId),
-    'repo.sqlite3'
+    safeWorkspaceId,
+    'native-meta-published'
   );
   const backup = path.join(directory, `source-${randomUUID()}.sqlite3`);
-  const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
-  try {
-    await source.backup(backup);
-    await fs.chmod(backup, 0o600);
-  } finally {
-    source.close();
+  if ((await exists(sourceDb)) || !(await exists(nativeMarker))) {
+    const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(backup);
+      await fs.chmod(backup, 0o600);
+    } finally {
+      source.close();
+    }
   }
   const store = new SqliteRepoStore({ path: backup });
   const repo = await LoroRepo.create({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
   try {
+    await mergeNativeSourceIntoLegacyRepo(input.sourcePath, safeWorkspaceId, repo, store.storage);
     const scheduleRows = new Map<string, ReturnType<typeof buildScheduleRegistryRow>>();
     const manifest: Manifest = {
       ...input,
@@ -113,11 +106,20 @@ export async function freezeSource(
         manifest.machineMeta = entry.meta;
         continue;
       }
+      const todayPage = parseTodayDocId(entry.docId);
       if (
+        !todayPage &&
         !isSessionDocRoomId(entry.docId) &&
         !/^(schedule|task|preview-comment)-/.test(entry.docId)
       )
         throw new Error(`Unsupported document kind: ${entry.docId}`);
+      if (todayPage && todayPage.userId !== input.sourceUserId)
+        throw new Error(`OSS snapshot contains another user's Today page: ${entry.docId}`);
+      // A Today page is keyed by its owner: it moves to the target user's id.
+      const targetId = todayPage ? getTodayDocId(input.targetUserId, todayPage.date) : entry.docId;
+      const targetMeta = todayPage
+        ? { ...entry.meta, userId: input.targetUserId, date: todayPage.date }
+        : entry.meta;
       if (entry.meta.historyBackend && entry.meta.historyBackend !== 'loro')
         throw new Error(
           `Cannot yet migrate ${entry.meta.historyBackend} history (${entry.docId}). Nothing has been uploaded.`
@@ -129,8 +131,8 @@ export async function freezeSource(
         );
       const bytes = doc.export({ mode: 'snapshot' });
       const record = documentSchema.parse({
-        id: entry.docId,
-        meta: entry.meta,
+        id: targetId,
+        meta: targetMeta,
         sha256: hashBytes(bytes),
       });
       const prepared = prepareDocument(bytes, record, manifest); // Validate every body before any upload.
@@ -145,7 +147,7 @@ export async function freezeSource(
           })
         );
       }
-      await fs.writeFile(sourceDocumentPath(directory, entry.docId), bytes, { mode: 0o600 });
+      await fs.writeFile(sourceDocumentPath(directory, record.id), bytes, { mode: 0o600 });
       manifest.documents.push(record);
       if (isSessionDocRoomId(entry.docId)) {
         const sessionId = safeId.parse(entry.docId.slice('session-'.length));
@@ -190,6 +192,7 @@ export async function freezeSource(
         if (row.value === undefined) continue;
         const parsed = rowSchema.parse(row);
         const family = parsed.key[0];
+        if (ownAgentRows && isAgentRow(parsed)) continue; // Only a displayed copy.
         if (
           suffix.startsWith('mf:') &&
           !['localProject', 'agentConfig', 'agentConfigIndex', 'sessionLaunchConfig'].includes(
@@ -216,6 +219,11 @@ export async function freezeSource(
       if (rows.length)
         manifest.flocks.push({ id: `${input.targetWorkspaceId}:${targetSuffix}`, rows });
     }
+    if (ownAgentRows?.length)
+      manifest.flocks.push({
+        id: `${input.targetWorkspaceId}:mf:${input.targetMachineId}`,
+        rows: ownAgentRows,
+      });
     const result = manifestSchema.parse(manifest);
     await atomicJson(path.join(directory, 'manifest.json'), result);
     return result;

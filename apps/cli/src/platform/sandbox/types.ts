@@ -68,6 +68,7 @@ export interface ContainerSpawnSpec {
   readonly command: string;
   readonly args: readonly string[];
   readonly options: SpawnOptions;
+  readonly singleProcessOnly?: boolean;
   readonly onSpawned?: (child: ChildProcess) => void;
 }
 
@@ -89,6 +90,5 @@ export interface ProcessContainer {
   readonly terminateAll: (policy: TerminationPolicy) => Effect.Effect<void, TerminationFailed>;
   readonly applyLimits: (limits: SessionSandboxLimits) => Effect.Effect<void, SandboxIoError>;
   readonly readAccounting: Effect.Effect<SessionResourceAccounting, SandboxIoError>;
-  readonly recoveryRoots?: Effect.Effect<readonly number[]>;
   readonly cleanup: Effect.Effect<void>;
 }

@@ -1,3 +1,7 @@
+import {
+  buildSessionFileRootMounts,
+  toSessionFileDisplayPath,
+} from '@/lib/session-file-root-mounts';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -8,6 +12,7 @@ import {
   getSessionPullRequestLegacyFields,
   githubReplyPRReviewComment,
   lodyAnchorToGitHubParams,
+  parsePullRequestUrl,
   type CommentReferencePayload,
   type CommentUser,
   type DiffViewerCommentCallbacks,
@@ -20,10 +25,15 @@ import {
 } from '@lody/shared';
 import { Toggle } from '@lody/ui/toggle';
 import { ToggleGroup } from '@lody/ui/toggle-group';
-import { useAtomValue } from 'jotai';
-import { usePostHog } from '@posthog/react';
+import { useAtom, useAtomValue } from 'jotai';
+import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { allChangesDiffScopeAtom } from '@/atoms/settings';
+import {
+  resolveAllChangesScopePolicy,
+  resolveAllChangesUiState,
+} from '@/lib/session-all-changes-scope';
 import { getDurationSinceMs, getPerformanceNowMs } from '@/lib/posthog-analytics';
 import {
   captureDiffCommentGithubThreadCreated,
@@ -31,6 +41,9 @@ import {
   captureDiffCommentSentToChat,
   classifyGithubThreadError,
 } from './diff-pr-analytics';
+import { Button } from '@lody/ui/button';
+import { DiffBlobReadError } from '@/lib/diff-blob-client';
+import { getSessionDiffErrorMessage } from '@/lib/session-diff-diagnostics';
 import { DiffViewer } from '@/ui/diff-viewer/diff-viewer';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Skeleton } from '@lody/ui/skeleton';
@@ -174,21 +187,42 @@ function FileDiffSkeleton({
   showBody,
   onOpenFile,
   expanded,
+  onToggleExpand,
 }: {
   filePath: string;
   showBody: boolean;
   onOpenFile?: (path: string) => void;
   expanded: boolean;
+  onToggleExpand?: () => void;
 }) {
   return (
     <div {...stylex.props(styles.diffCard)}>
-      <div {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}>
+      <div
+        {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}
+        role={onToggleExpand ? 'button' : undefined}
+        tabIndex={onToggleExpand ? 0 : undefined}
+        aria-expanded={onToggleExpand ? expanded : undefined}
+        style={onToggleExpand ? { cursor: 'pointer' } : undefined}
+        onClick={onToggleExpand}
+        onKeyDown={
+          onToggleExpand
+            ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onToggleExpand();
+                }
+              }
+            : undefined
+        }
+      >
         <FileIcon filePath={filePath} className={stylex.props(styles.fileIcon).className} />
         <div {...stylex.props(styles.filePathRow)}>
           <span {...stylex.props(styles.filePath)} title={filePath}>
             {filePath}
           </span>
-          <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          <div onClick={(event) => event.stopPropagation()}>
+            <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          </div>
         </div>
       </div>
       {expanded &&
@@ -319,11 +353,8 @@ export type SessionConversationDiffPanelProps = {
   focusComment?: DiffCommentFocusTarget | null;
   focusRequestSeq?: number;
   mode?: 'conversation' | 'base';
-  /** All Changes comparison scope; the panel falls back to `branch` when omitted. */
-  allChangesScope?: CodeCollabAllChangesScope;
   /** Whether the target daemon advertises the scope protocol capability. */
   allChangesScopeSupported?: boolean;
-  onAllChangesScopeChange?: (scope: CodeCollabAllChangesScope) => void;
   refreshToken?: number;
   session?: SessionMeta | null;
   workspaceSession?: SessionMeta | null;
@@ -337,9 +368,11 @@ export type SessionConversationDiffPanelProps = {
 
 type DiffFileBlockProps = {
   renderContent: boolean;
+  onReload: (path: string) => void;
   filePath: string;
   data: FileDiffData | undefined;
-  defaultOpen: boolean;
+  open: boolean;
+  onOpenChange: (path: string, open: boolean) => void;
   /** Whether a card still loading draws a skeleton body; see {@link selectDiffSkeletonBodyPaths}. */
   showSkeletonBody: boolean;
   commentsEnabled: boolean;
@@ -369,7 +402,8 @@ const DiffFileBlock = memo(function DiffFileBlock({
   renderContent,
   filePath,
   data,
-  defaultOpen,
+  open,
+  onOpenChange,
   showSkeletonBody,
   commentsEnabled,
   currentUser,
@@ -382,21 +416,71 @@ const DiffFileBlock = memo(function DiffFileBlock({
   commentReferenceKeys,
   onCommentError,
   onOpenFile,
+  onReload,
 }: DiffFileBlockProps) {
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [viewerRevision, setViewerRevision] = useState(0);
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      onOpenChange(filePath, nextOpen);
+    },
+    [filePath, onOpenChange]
+  );
+  const retry = useCallback(() => {
+    setHydrationError(null);
+    setViewerRevision((value) => value + 1);
+    onReload(filePath);
+  }, [filePath, onReload]);
+  useEffect(() => setHydrationError(null), [data]);
+  const hydration = useRef<AbortController | null>(null);
+  const visible = useRef(renderContent);
+  visible.current = renderContent;
+  useEffect(() => {
+    if (!renderContent) hydration.current?.abort();
+    return () => hydration.current?.abort();
+  }, [data, renderContent]);
+  const loadDiffFiles = useMemo(() => {
+    const load = data?.status === 'ready-parsed' ? data.loadDiffFiles : undefined;
+    if (!load) return undefined;
+    return async (diff: Parameters<typeof load>[0]) => {
+      if (!visible.current) throw new DOMException('Diff hidden.', 'AbortError');
+      hydration.current?.abort();
+      const controller = new AbortController();
+      hydration.current = controller;
+      try {
+        setHydrationError(null);
+        return await load(diff, controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted && visible.current) {
+          if (error instanceof DiffBlobReadError && error.code === 'diff_changed')
+            onReload(filePath);
+          else setHydrationError(getSessionDiffErrorMessage(error));
+        }
+        throw error;
+      } finally {
+        if (hydration.current === controller) hydration.current = null;
+      }
+    };
+  }, [data, filePath, onReload]);
   const { t } = useTranslation();
-  const diffViewerParseCacheKey = createConversationDiffViewerParseCacheKey({
-    mode,
-    cacheKey,
-    filePath,
-  });
+  const diffViewerParseCacheKey =
+    (data && 'contentKey' in data && data.contentKey
+      ? `${data.contentKey}:${filePath}`
+      : undefined) ??
+    createConversationDiffViewerParseCacheKey({
+      mode,
+      cacheKey,
+      filePath,
+    });
 
   if (!data) {
     return (
       <FileDiffSkeleton
         filePath={filePath}
         onOpenFile={onOpenFile}
-        expanded={defaultOpen}
-        showBody={showSkeletonBody}
+        expanded={open}
+        showBody={showSkeletonBody || open}
+        onToggleExpand={() => handleOpenChange(!open)}
       />
     );
   }
@@ -407,31 +491,45 @@ const DiffFileBlock = memo(function DiffFileBlock({
 
   if (data.status === 'ready-parsed') {
     return (
-      <DiffViewer
-        preferParseWorker
-        renderContent={renderContent}
-        key={`${mode}:${defaultOpen ? 'open' : 'closed'}`}
-        path={filePath}
-        oldText=""
-        newText=""
-        preparsedDiff={data.fileDiff}
-        preparsedOldTextLength={data.oldTextLength}
-        preparsedNewTextLength={data.newTextLength}
-        commentsEnabled={commentsEnabled}
-        currentUser={currentUser}
-        githubThreads={githubThreads}
-        prLinked={prLinked}
-        turnId={turnId}
-        mode={mode}
-        commentCallbacks={commentCallbacks}
-        commentReferenceKeys={commentReferenceKeys}
-        onCommentError={onCommentError}
-        onOpenFile={onOpenFile}
-        defaultOpen={defaultOpen}
-        deferRenderUntilOpen
-        parseCacheKey={diffViewerParseCacheKey}
-        cachePrerenderedHtml={false}
-      />
+      <>
+        {hydrationError && (
+          <div role="alert" {...stylex.props(styles.errorMessage)}>
+            {hydrationError}
+            <Button variant="secondary" size="small" onClick={retry}>
+              {t('common.retry', 'Retry')}
+            </Button>
+          </div>
+        )}
+        <DiffViewer
+          preferParseWorker
+          renderContent={renderContent}
+          key={`${mode}:${viewerRevision}`}
+          path={filePath}
+          oldText=""
+          newText=""
+          preparsedDiff={data.fileDiff}
+          responsiveSplit
+          options={loadDiffFiles ? { loadDiffFiles } : undefined}
+          preparsedOldTextLength={data.oldTextLength}
+          preparsedNewTextLength={data.newTextLength}
+          commentsEnabled={commentsEnabled}
+          currentUser={currentUser}
+          githubThreads={githubThreads}
+          prLinked={prLinked}
+          turnId={turnId}
+          mode={mode}
+          commentCallbacks={commentCallbacks}
+          commentReferenceKeys={commentReferenceKeys}
+          onCommentError={onCommentError}
+          onOpenFile={onOpenFile}
+          defaultOpen={open}
+          open={open}
+          onOpenChange={handleOpenChange}
+          deferRenderUntilOpen
+          parseCacheKey={diffViewerParseCacheKey}
+          cachePrerenderedHtml={false}
+        />
+      </>
     );
   }
 
@@ -440,7 +538,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
       <DiffViewer
         preferParseWorker
         renderContent={renderContent}
-        key={`${mode}:${defaultOpen ? 'open' : 'closed'}`}
+        key={`${mode}:${viewerRevision}`}
         path={filePath}
         oldText=""
         newText=""
@@ -455,7 +553,9 @@ const DiffFileBlock = memo(function DiffFileBlock({
         commentReferenceKeys={commentReferenceKeys}
         onCommentError={onCommentError}
         onOpenFile={onOpenFile}
-        defaultOpen={defaultOpen}
+        defaultOpen={open}
+        open={open}
+        onOpenChange={handleOpenChange}
         deferRenderUntilOpen
         parseCacheKey={diffViewerParseCacheKey}
         cachePrerenderedHtml={false}
@@ -503,7 +603,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
     <DiffViewer
       preferParseWorker
       renderContent={renderContent}
-      key={`${mode}:${defaultOpen ? 'open' : 'closed'}`}
+      key={`${mode}:${viewerRevision}`}
       path={filePath}
       oldText={data.oldSnapshot.kind === 'text' ? data.oldSnapshot.text : ''}
       newText={data.newSnapshot.kind === 'text' ? data.newSnapshot.text : ''}
@@ -517,7 +617,9 @@ const DiffFileBlock = memo(function DiffFileBlock({
       commentReferenceKeys={commentReferenceKeys}
       onCommentError={onCommentError}
       onOpenFile={onOpenFile}
-      defaultOpen={defaultOpen}
+      defaultOpen={open}
+      open={open}
+      onOpenChange={handleOpenChange}
       deferRenderUntilOpen
       responsiveSplit
       cachePrerenderedHtml={false}
@@ -532,17 +634,15 @@ function SessionConversationDiffPanelImpl({
   active = true,
   sessionId,
   turnId,
-  filePaths,
-  fileDiffs,
+  filePaths: rawFilePaths,
+  fileDiffs: rawFileDiffs,
   fileDiffsPending,
-  focusFilePath,
+  focusFilePath: rawFocusFilePath,
   focusComment,
   focusRequestSeq,
   mode = 'conversation',
-  allChangesScope,
   allChangesScopeSupported = false,
-  onAllChangesScopeChange,
-  refreshToken: _refreshToken,
+  refreshToken = 0,
   session,
   workspaceSession,
   onSendToChat,
@@ -556,6 +656,32 @@ function SessionConversationDiffPanelImpl({
   const postHog = usePostHog();
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
+  // Turn diffs of Project group members outside the main directory are
+  // recorded under encoded keys. Shown, matched and opened as display paths;
+  // the file provider splits them back into `rootId` for the machine.
+  const projectRun = (workspaceSession ?? session)?.projectRun;
+  const mounts = useMemo(() => buildSessionFileRootMounts(projectRun), [projectRun]);
+  const filePaths = useMemo(
+    () =>
+      mounts.length === 0 && !rawFilePaths.some((path) => path.startsWith('\0'))
+        ? rawFilePaths
+        : rawFilePaths.map((path) => toSessionFileDisplayPath(path, mounts)),
+    [mounts, rawFilePaths]
+  );
+  const fileDiffs = useMemo(
+    () =>
+      rawFileDiffs?.some((diff) => diff.filePath.startsWith('\0'))
+        ? rawFileDiffs.map((diff) => ({
+            ...diff,
+            filePath: toSessionFileDisplayPath(diff.filePath, mounts),
+          }))
+        : rawFileDiffs,
+    [mounts, rawFileDiffs]
+  );
+  const focusFilePath =
+    rawFocusFilePath?.startsWith('\0') === true
+      ? toSessionFileDisplayPath(rawFocusFilePath, mounts)
+      : rawFocusFilePath;
   const diffCommentAnalyticsBase = useMemo(
     () => ({ workspaceId: currentWorkspaceId ?? null, sessionId, mode }),
     [currentWorkspaceId, mode, sessionId]
@@ -601,18 +727,19 @@ function SessionConversationDiffPanelImpl({
     () => getMatchingPath(normalizedInputPaths, focusFilePath),
     [focusFilePath, normalizedInputPaths]
   );
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const { loadPaths, registerPath, anchorTarget } = useDiffViewport({
-    active,
+  const [viewportNode, setViewportNode] = useState<HTMLDivElement | null>(null);
+  const isBaseMode = mode === 'base';
+  const [diffReloadSeq, setDiffReloadSeq] = useState(0);
+  const diffRequestScope = useMemo(() => ({ revision: diffReloadSeq }), [diffReloadSeq]);
+  const conversationViewport = useDiffViewport({
+    active: active && !isBaseMode,
     paths: normalizedInputPaths,
     priorityPath: focusedLoadPath,
-    scrollContainerRef: viewportRef,
+    scrollContainer: viewportNode,
   });
-  const visiblePaths = useMemo(() => new Set(loadPaths), [loadPaths]);
   // "All Changes" (base) mode loads every file's diff with one batched RPC; conversation/turn
   // mode keeps the per-file loader. Both hooks are called (rules of hooks) but only the active
   // one fetches — the other is gated inert via `enabled`.
-  const isBaseMode = mode === 'base';
   const conversationDiffData = useSessionConversationDiffData({
     sessionId,
     turnId,
@@ -621,22 +748,80 @@ function SessionConversationDiffPanelImpl({
     fileDiffsPending,
     mode,
     priorityFilePath: focusedLoadPath,
-    loadFilePaths: loadPaths,
+    loadFilePaths: conversationViewport.loadPaths,
     loadPaused: isUserScrolling,
     fileProvider,
     fileProviderPending,
     enabled: active && !isBaseMode,
+    requestScope: diffRequestScope,
+  });
+  const [preferredAllChangesScope, setPreferredAllChangesScope] = useAtom(allChangesDiffScopeAtom);
+  const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map()
+  );
+  useEffect(() => {
+    setExpandedOverrides(new Map());
+  }, [focusFilePath, mode, sessionId, turnId]);
+  const isPathExpanded = useCallback(
+    (path: string) =>
+      expandedOverrides.get(path) ??
+      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    [expandedOverrides, focusFilePath, mode]
+  );
+  const handlePathExpandedChange = useCallback((path: string, nextOpen: boolean) => {
+    setExpandedOverrides((prev) => {
+      if (prev.get(path) === nextOpen) return prev;
+      const next = new Map(prev);
+      next.set(path, nextOpen);
+      return next;
+    });
+  }, []);
+  const { requestScope: effectiveScope } = resolveAllChangesScopePolicy({
+    session,
+    workspaceSession,
+    preferredScope: preferredAllChangesScope,
+    scopeSupported: allChangesScopeSupported,
   });
   const allChangesDiffData = useSessionAllChangesDiffData({
     sessionId,
     filePaths: normalizedInputPaths,
-    loadFilePaths: loadPaths,
     focusPath: focusedLoadPath,
     fileProvider,
     fileProviderPending,
     enabled: active && isBaseMode,
-    scope: allChangesScope ?? 'branch',
+    scope: effectiveScope,
+    refreshToken,
+    viewport: {
+      scrollContainer: viewportNode,
+      priorityPath: focusFilePath ?? null,
+      isPathOpen: isBaseMode ? isPathExpanded : undefined,
+    },
   });
+  const { loadPaths, registerPath, anchorTarget } = isBaseMode
+    ? allChangesDiffData.viewport
+    : conversationViewport;
+  const reloadDiff = useCallback(
+    (changedPath: string) => {
+      // Capture reading intent before any refresh can shrink or remove a card.
+      // Prefer another visible file because the triggering file may disappear.
+      if (viewportNode) {
+        const bounds = viewportNode.getBoundingClientRect();
+        const candidates = Array.from(
+          viewportNode.querySelectorAll<HTMLDivElement>('[data-diff-path]')
+        ).filter((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.bottom > bounds.top && rect.top < bounds.bottom;
+        });
+        const anchor =
+          candidates.find((node) => node.dataset.diffPath !== changedPath) ?? candidates[0];
+        if (anchor) anchorTarget(anchor);
+      }
+      setDiffReloadSeq((value) => value + 1);
+      if (isBaseMode) allChangesDiffData.reload();
+    },
+    [isBaseMode, allChangesDiffData.reload, anchorTarget, viewportNode]
+  );
+  const visiblePaths = useMemo(() => new Set(loadPaths), [loadPaths]);
   const { cacheKey, normalizedPaths, resolvedByPath, isDiffUnavailable } = isBaseMode
     ? allChangesDiffData
     : conversationDiffData;
@@ -646,7 +831,6 @@ function SessionConversationDiffPanelImpl({
     : null;
   const allChangesUnavailableMessage = isBaseMode ? allChangesDiffData.unavailableMessage : null;
   const allChangesBatchReady = isBaseMode ? allChangesDiffData.batchReady : false;
-  const effectiveScope = allChangesScope ?? 'branch';
   const {
     sourceSessionId: prSessionId,
     repoFullName,
@@ -656,12 +840,15 @@ function SessionConversationDiffPanelImpl({
     [session, workspaceSession]
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
+  const latestPrIsGitLab = latestPr?.url
+    ? parsePullRequestUrl(latestPr.url)?.provider === 'gitlab'
+    : false;
   const githubReviewComments = useGitHubReviewComments({
     sessionId: prSessionId,
     workspaceId: currentWorkspaceId,
-    repoFullName: getPullRequestRepoFullName(latestPr) ?? repoFullName,
-    prNumber: latestPrNumber,
-    enabled: active && normalizedPaths.length > 0 && Boolean(latestPrNumber),
+    repoFullName: latestPrIsGitLab ? null : (getPullRequestRepoFullName(latestPr) ?? repoFullName),
+    prNumber: latestPrIsGitLab ? null : latestPrNumber,
+    enabled: active && !latestPrIsGitLab && normalizedPaths.length > 0 && Boolean(latestPrNumber),
   });
   const {
     threads: githubReviewCommentThreads,
@@ -738,7 +925,7 @@ function SessionConversationDiffPanelImpl({
   );
   const setConversationScroll = useCallback(
     (node: HTMLDivElement | null) => {
-      viewportRef.current = node;
+      setViewportNode(node);
       scrollContainerRef.current = node;
     },
     [scrollContainerRef]
@@ -760,11 +947,11 @@ function SessionConversationDiffPanelImpl({
       if (mode !== 'base') return;
       if (!viewport) {
         scrollContainerRef.current = null;
-        viewportRef.current = null;
+        setViewportNode(null);
         return;
       }
       scrollContainerRef.current = viewport instanceof HTMLDivElement ? viewport : null;
-      viewportRef.current = scrollContainerRef.current;
+      setViewportNode(scrollContainerRef.current);
       if (viewport instanceof HTMLDivElement) {
         viewport.addEventListener('scroll', handleDiffScroll, { passive: true });
         baseViewportScrollCleanupRef.current = () => {
@@ -884,34 +1071,34 @@ function SessionConversationDiffPanelImpl({
     [t]
   );
 
-  const allChangesBaseValue =
-    allChangesBase === null
-      ? '…'
-      : allChangesBase === 'diff-store'
-        ? t('sessions.fileDiff.baseSessionChanges', 'Session changes')
-        : /^[0-9a-f]{12,}$/i.test(allChangesBase)
-          ? allChangesBase.slice(0, 7)
-          : allChangesBase;
-  const allChangesBasePrefix =
-    effectiveScope === 'uncommitted'
-      ? 'HEAD'
-      : session?.baseBranch?.trim() || t('sessions.fileDiff.baseBranchFallback', 'Branch base');
+  const allChangesUi = resolveAllChangesUiState({
+    session,
+    workspaceSession,
+    preferredScope: preferredAllChangesScope,
+    scopeSupported: allChangesScopeSupported,
+    allChangesBase,
+    focusFilePath,
+  });
   const allChangesBaseLabel =
-    allChangesBase === 'diff-store'
-      ? allChangesBaseValue
-      : `${allChangesBasePrefix} · ${allChangesBaseValue}`;
+    allChangesUi.base.kind === 'loading'
+      ? '…'
+      : allChangesUi.base.kind === 'session-changes'
+        ? t('sessions.fileDiff.baseSessionChanges', 'Session changes')
+        : allChangesUi.base.kind === 'head'
+          ? `HEAD · ${allChangesUi.base.ref}`
+          : `${allChangesUi.base.branchName ?? t('sessions.fileDiff.baseBranchFallback', 'Branch base')} · ${allChangesUi.base.ref}`;
 
   const baseHeader = isBaseMode ? (
     <div {...stylex.props(styles.baseHeader)}>
-      {allChangesScopeSupported && onAllChangesScopeChange ? (
+      {allChangesUi.canToggleScope ? (
         <ToggleGroup<CodeCollabAllChangesScope>
           size="mini"
           shape="pill"
           aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
-          value={[effectiveScope]}
+          value={[allChangesUi.requestScope]}
           onValueChange={(value) => {
             const next = value[0];
-            if (next) onAllChangesScopeChange(next);
+            if (next) setPreferredAllChangesScope(next);
           }}
         >
           <Toggle value="branch">{t('sessions.fileDiff.scopeBranch', 'Branch')}</Toggle>
@@ -924,30 +1111,43 @@ function SessionConversationDiffPanelImpl({
         {t('sessions.fileDiff.baseLabel', 'Compared with')}
       </span>
       <span {...stylex.props(styles.baseHeaderValue)}>{allChangesBaseLabel}</span>
+      {allChangesDiffData.refreshing && (
+        <span role="status">{t('sessions.fileDiff.loadingChanges', 'Loading changes…')}</span>
+      )}
     </div>
   ) : null;
 
-  const baseEmptyText =
-    !isBaseMode || effectiveScope !== 'uncommitted'
-      ? null
-      : allChangesUnavailableScopeReason !== null || allChangesUnavailableMessage !== null
-        ? allChangesUnavailableScopeReason === 'not_a_git_worktree'
+  const emptyScopeText =
+    allChangesUi.emptyReason === 'focus-no-uncommitted-changes'
+      ? t('sessions.fileDiff.focusNoUncommittedChanges', 'This file has no uncommitted changes.')
+      : allChangesUi.emptyReason === 'no-uncommitted-changes'
+        ? t('sessions.fileDiff.noUncommittedChanges', 'No uncommitted changes.')
+        : allChangesUi.emptyReason === 'focus-no-branch-changes'
           ? t(
-              'sessions.fileDiff.scopeUnavailableNotGit',
-              'Uncommitted comparison requires a Git worktree.'
+              'sessions.fileDiff.focusNoBranchChanges',
+              'This file has no changes against the branch base.'
             )
-          : allChangesUnavailableScopeReason === 'no_commits'
-            ? t(
-                'sessions.fileDiff.scopeUnavailableNoCommits',
-                'This worktree has no commits yet, so there is no HEAD to compare against.'
-              )
-            : (allChangesUnavailableMessage ??
-              t('sessions.fileDiff.unavailable', 'Diff unavailable'))
-        : normalizedPaths.length === 0
-          ? allChangesBatchReady
-            ? t('sessions.fileDiff.noUncommittedChanges', 'No uncommitted changes.')
-            : t('sessions.fileDiff.loadingChanges', 'Loading changes…')
-          : null;
+          : t('sessions.fileDiff.noChanges', 'No changes.');
+
+  const baseEmptyText = !isBaseMode
+    ? null
+    : allChangesUnavailableScopeReason !== null || allChangesUnavailableMessage !== null
+      ? allChangesUnavailableScopeReason === 'not_a_git_worktree'
+        ? t(
+            'sessions.fileDiff.scopeUnavailableNotGit',
+            'Uncommitted comparison requires a Git worktree.'
+          )
+        : allChangesUnavailableScopeReason === 'no_commits'
+          ? t(
+              'sessions.fileDiff.scopeUnavailableNoCommits',
+              'This worktree has no commits yet, so there is no HEAD to compare against.'
+            )
+          : (allChangesUnavailableMessage ?? t('sessions.fileDiff.unavailable', 'Diff unavailable'))
+      : normalizedPaths.length === 0
+        ? allChangesBatchReady
+          ? emptyScopeText
+          : t('sessions.fileDiff.loadingChanges', 'Loading changes…')
+        : null;
 
   if (baseEmptyText !== null) {
     return (
@@ -977,9 +1177,7 @@ function SessionConversationDiffPanelImpl({
   const skeletonBodyPaths = selectDiffSkeletonBodyPaths({
     paths: normalizedPaths,
     isLoaded: (path) => resolvedByPath[path] !== undefined,
-    opensByDefault: (path) =>
-      visiblePaths.has(path) &&
-      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    opensByDefault: (path) => visiblePaths.has(path) && isPathExpanded(path),
   });
 
   const renderFileBlock = (filePath: string) => (
@@ -990,10 +1188,12 @@ function SessionConversationDiffPanelImpl({
       {...stylex.props(styles.fileBlock)}
     >
       <DiffFileBlock
+        onReload={reloadDiff}
         renderContent={visiblePaths.has(filePath)}
         filePath={filePath}
         data={resolvedByPath[filePath]}
-        defaultOpen={shouldOpenDiffFileByDefault({ mode, filePath, focusFilePath })}
+        open={isPathExpanded(filePath)}
+        onOpenChange={handlePathExpandedChange}
         showSkeletonBody={skeletonBodyPaths.has(filePath)}
         commentsEnabled={Boolean(latestPrNumber && repoFullName)}
         currentUser={currentUser}
@@ -1010,9 +1210,8 @@ function SessionConversationDiffPanelImpl({
     </div>
   );
 
-  const focusPathOutsideUncommittedScope =
+  const focusPathOutsideAllChangesScope =
     isBaseMode &&
-    effectiveScope === 'uncommitted' &&
     allChangesBatchReady &&
     focusFilePath !== null &&
     focusFilePath !== undefined &&
@@ -1020,12 +1219,17 @@ function SessionConversationDiffPanelImpl({
 
   const panelContent = (
     <div {...stylex.props(styles.panelContent)}>
-      {focusPathOutsideUncommittedScope ? (
+      {focusPathOutsideAllChangesScope && allChangesUi.focusOutsideScopeReason !== null ? (
         <div {...stylex.props(styles.emptyMessage)}>
-          {t(
-            'sessions.fileDiff.focusNoUncommittedChanges',
-            'This file has no uncommitted changes.'
-          )}
+          {allChangesUi.focusOutsideScopeReason === 'focus-no-uncommitted-changes'
+            ? t(
+                'sessions.fileDiff.focusNoUncommittedChanges',
+                'This file has no uncommitted changes.'
+              )
+            : t(
+                'sessions.fileDiff.focusNoBranchChanges',
+                'This file has no changes against the branch base.'
+              )}
         </div>
       ) : null}
       {githubReviewComments.error && (
@@ -1114,9 +1318,7 @@ export const areSessionConversationDiffPanelPropsEqual = (
   areDiffCommentFocusTargetsEqual(prev.focusComment, next.focusComment) &&
   prev.focusRequestSeq === next.focusRequestSeq &&
   prev.mode === next.mode &&
-  prev.allChangesScope === next.allChangesScope &&
   prev.allChangesScopeSupported === next.allChangesScopeSupported &&
-  prev.onAllChangesScopeChange === next.onAllChangesScopeChange &&
   prev.refreshToken === next.refreshToken &&
   prev.session === next.session &&
   prev.workspaceSession === next.workspaceSession &&

@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  type AgentConfigMeta,
   buildLiveActivityConversationItems,
+  buildLiveActivitySemanticKey,
   countLiveActivityConversationCandidates,
   countLiveActivityConversationStatuses,
   findLiveActivityPermissionAlertCandidate,
-  selectPermissionOptionId,
+  resolveLiveActivityLifecycle,
   type SessionMeta,
   type SessionStatus,
 } from '@lody/shared';
@@ -160,70 +160,6 @@ describe('buildLiveActivityConversationItems', () => {
     ).toEqual([]);
   });
 
-  it('builds an alert candidate for the latest permission request', () => {
-    const sessions = [
-      {
-        ...baseSession,
-        id: 'question',
-        title: 'Question task',
-        lastMessageAt: 300,
-        lastRunningSeen: Date.now(),
-        status: { type: 'requestPermission' },
-      },
-      {
-        ...baseSession,
-        id: 'permission-old',
-        title: 'Older permission task',
-        lastMessageAt: 200,
-        lastRunningSeen: Date.now(),
-        status: { type: 'requestPermission' },
-      },
-      {
-        ...baseSession,
-        id: 'permission-new',
-        title: 'Newer permission task',
-        lastMessageAt: 400,
-        lastRunningSeen: Date.now(),
-        status: { type: 'requestPermission' },
-      },
-    ] as SessionMeta[];
-
-    expect(
-      findLiveActivityPermissionAlertCandidate({
-        sessions,
-        currentUserId: 'user-1',
-        defaultTitle: 'New Task',
-      })
-    ).toEqual({
-      key: 'permission-new:400',
-      sessionTitle: 'Newer permission task',
-      updatedAt: 400,
-    });
-  });
-
-  it('builds an alert candidate for requestPermission without legacy details', () => {
-    expect(
-      findLiveActivityPermissionAlertCandidate({
-        sessions: [
-          {
-            ...baseSession,
-            id: 'question',
-            title: 'Question task',
-            lastMessageAt: 300,
-            lastRunningSeen: Date.now(),
-            status: { type: 'requestPermission' },
-          } as SessionMeta,
-        ],
-        currentUserId: 'user-1',
-        defaultTitle: 'New Task',
-      })
-    ).toEqual({
-      key: 'question:300',
-      sessionTitle: 'Question task',
-      updatedAt: 300,
-    });
-  });
-
   it('filters stale permission and question requests when heartbeat expired', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-02T12:00:00.000Z'));
@@ -320,13 +256,21 @@ describe('buildLiveActivityConversationItems', () => {
     ).toEqual({ permission: 1, question: 0, running: 1, unread: 0 });
   });
 
-  it('filters archived, other-user, and already-read sessions', () => {
+  it('filters archived, other-user, quiet Agent-consumed, and already-read sessions', () => {
     const sessions = [
       {
         ...baseSession,
         id: 'read',
         lastMessageAt: 200,
         lastReadAt: 300,
+        status: { type: 'idle' },
+      },
+      {
+        ...baseSession,
+        id: 'quiet-agent-consumed',
+        lastMessageAt: 600,
+        unreadMessageAt: null,
+        lastReadAt: 100,
         status: { type: 'idle' },
       },
       {
@@ -354,75 +298,116 @@ describe('buildLiveActivityConversationItems', () => {
     ).toBe(0);
   });
 
-  it('uses agent config branding for the compact logo', () => {
-    const agentConfig = {
-      id: 'agent-1',
-      machineId: 'machine-1',
-      name: 'DeepSeek Claude',
-      description: undefined,
-      cliType: 'builtin',
-      agentType: 'claude',
-      brandId: 'deepseek',
-      env: {},
-      prompt: '',
-    } as AgentConfigMeta;
+  it('preserves relative order among running sessions across parallel streaming ticks without rotating when > maxItems', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-06-02T12:00:00.000Z');
+    vi.setSystemTime(base + 30_000);
+    const makeRunning = (id: string, lastMessageAt: number): SessionMeta =>
+      ({
+        ...baseSession,
+        id,
+        title: `Task ${id}`,
+        lastMessageAt,
+        lastRunningSeen: lastMessageAt,
+        status: { type: 'running' },
+      }) as SessionMeta;
 
-    const items = buildLiveActivityConversationItems({
+    const initial = buildLiveActivityConversationItems({
       sessions: [
-        {
-          ...baseSession,
-          id: 'deepseek',
-          cliType: 'builtin',
-          agentType: 'claude',
-          agentConfigId: 'agent-1',
-          lastMessageAt: 500,
-          lastReadAt: 100,
-        } as SessionMeta,
+        makeRunning('s-1', base + 5_000),
+        makeRunning('s-2', base + 4_000),
+        makeRunning('s-3', base + 3_000),
+        makeRunning('s-4', base + 2_000),
+        makeRunning('s-5', base + 1_000),
       ],
-      agentConfigs: [agentConfig],
       currentUserId: 'user-1',
       defaultTitle: 'New Task',
       statusLabels: labels,
-      formatUpdatedAt: (updatedAt) => String(updatedAt),
+      formatUpdatedAt: String,
+      maxItems: 4,
     });
+    expect(initial.map((item) => item.status)).toEqual([
+      'running',
+      'running',
+      'running',
+      'running',
+    ]);
+    expect(initial.map((item) => item.id)).toEqual(['s-1', 's-2', 's-3', 's-4']);
 
-    expect(items[0]?.agentLogoText).toBe('DS');
-    expect(items[0]?.agentLogoKind).toBe('deepseek');
+    // Even when s-4 and s-5 tick newer than s-1..s-3, the displayed running slots do not ping-pong or rotate.
+    const next = buildLiveActivityConversationItems({
+      sessions: [
+        makeRunning('s-1', base + 5_000),
+        makeRunning('s-2', base + 4_000),
+        makeRunning('s-3', base + 3_000),
+        makeRunning('s-4', base + 20_000),
+        makeRunning('s-5', base + 30_000),
+      ],
+      currentUserId: 'user-1',
+      defaultTitle: 'New Task',
+      statusLabels: labels,
+      formatUpdatedAt: String,
+      maxItems: 4,
+      previousItems: initial,
+    });
+    expect(next.map((item) => item.id)).toEqual(['s-1', 's-2', 's-3', 's-4']);
   });
-});
 
-describe('selectPermissionOptionId', () => {
-  it('prefers allow_always before allow_once for live activity allow actions', () => {
-    expect(
-      selectPermissionOptionId(
-        [
-          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-          { optionId: 'approve-fallback', name: 'Approve' },
-          { optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' },
-        ],
-        'allow'
-      )
-    ).toBe('allow-always');
-  });
+  it('computes semantic keys that ignore timestamps, relative labels, statusLabel, and known-brand logo text', () => {
+    const baseItem = {
+      id: 's-1',
+      status: 'running' as const,
+      statusLabel: 'Running',
+      agentLogoKind: 'codex' as const,
+      agentLogoText: 'CX',
+      title: 'Fix build',
+      updatedAt: 1_000,
+      updatedAtLabel: 'now',
+    };
+    const key1 = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [baseItem],
+    });
+    const key2 = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [
+        {
+          ...baseItem,
+          statusLabel: '运行中',
+          agentLogoText: 'CODEX',
+          updatedAt: 61_000,
+          updatedAtLabel: '1m',
+        },
+      ],
+    });
+    expect(key2).toBe(key1);
 
-  it('falls back to allow-like labels and reject-like options', () => {
+    // Visual/interactive field changes MUST produce a distinct semantic key.
+    const keyTitleChanged = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [{ ...baseItem, title: 'Fix build v2' }],
+    });
+    expect(keyTitleChanged).not.toBe(key1);
+
+    // Unread-only summary resolves to ended with Lock Screen retention.
     expect(
-      selectPermissionOptionId(
-        [
-          { optionId: 'approve-fallback', name: 'Approve' },
-          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
-        ],
-        'allow'
-      )
-    ).toBe('approve-fallback');
+      resolveLiveActivityLifecycle({
+        totalCount: 1,
+        statusCounts: { permission: 0, question: 0, running: 0, unread: 1 },
+        items: [{ ...baseItem, status: 'unread' }],
+      })
+    ).toEqual({ lifecycle: 'ended', retainUnreadSummary: true });
+
+    // Empty summary resolves to ended with immediate dismissal.
     expect(
-      selectPermissionOptionId(
-        [
-          { optionId: 'approve-fallback', name: 'Approve' },
-          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
-        ],
-        'reject'
-      )
-    ).toBe('reject-once');
+      resolveLiveActivityLifecycle({
+        totalCount: 0,
+        statusCounts: { permission: 0, question: 0, running: 0, unread: 0 },
+        items: [],
+      })
+    ).toEqual({ lifecycle: 'ended', retainUnreadSummary: false });
   });
 });

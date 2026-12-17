@@ -1,183 +1,762 @@
 import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { createRoostHistoryCache } from '../src/lib/roost-history-cache';
-import { createRoostDirectoryRow } from '@lody/shared/session-data';
+import { createRoostDirectoryRow, readSessionHistoryMetadata } from '@lody/shared/session-data';
 import type { SessionHistoryInput, SessionHistoryReadResponse } from '@lody/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
-import { createLoroSessionData } from '@lody/shared/session-data';
-import type { SessionId, MachineId, WorkspaceId } from '@lody/shared';
+import { Identity, IndexedDbStorage, Store } from '@loro-dev/roost';
+import { ExplicitSync, logicalWorkScope } from '@loro-dev/roost/sync';
+import { fromApplicationJson, LodyHistory } from '@loro-dev/roost/lody-history';
+import {
+  LORO_STREAMS_BUCKET_ID,
+  createLoroStreamUrl,
+  encodeRoostStreamItems,
+  getLoroSessionHistoryStreamId,
+  RoostCloudHistoryRequestError,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  SessionHistoryReadQuerySchema,
+} from '@lody/shared';
+import { createRoostHistoryReplica } from '../src/lib/roost-history-replica';
+import { backwardHistoryPage, streamOffset } from './roost-streams-test-fixtures';
+
+import type { SessionId, MachineId, RoostHistorySyncState, WorkspaceId } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view/create-conversation-session';
 import {
   createLocalRoostSessionDataFactory,
-  createRemoteRoostSessionDataFactory,
   createRoostSessionDataFactoryForMachine,
 } from '../src/lib/roost-session-bridge';
-import { RoostHistoryError, SessionHistoryRequestError } from '../src/lib/roost-history-error';
-import {
-  createLoroStreamsJsonStreamClient,
-  encryptCodeCollabV2RpcPayload,
-  HISTORY_INPUT_RESPONSE_RECOVERY_MS,
-  LoroStreamsLiveModePolicy,
-  LoroStreamsMachineRpcClient,
-  LoroStreamsRpcResponseDispatcher,
-} from '@lody/loro-streams-rpc';
-import { initI18n } from '../src/i18n';
+
 import { createConversationViewFromReader } from '../src/lib/conversation-view/create-conversation-view-from-reader';
 import { resolveLocalSessionControlTimeoutMs } from '../../../apps/electron/src/main/services/local-session-control-budget';
-import type { SessionDataChange } from '@lody/shared/session-data';
+import type { SessionDataChange, SessionInputAcceptanceResult } from '@lody/shared/session-data';
+
+function limitReplicaStorage(isFull: () => boolean) {
+  const put = IDBObjectStore.prototype.put;
+  return vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+    this: IDBObjectStore,
+    ...args
+  ) {
+    if (isFull() && this.transaction.db.name.startsWith('lody-roost-replica-'))
+      throw new DOMException('Replica storage quota exceeded', 'QuotaExceededError');
+    return put.apply(this, args);
+  });
+}
 
 describe('createConversationSession backend seam', () => {
-  it('receives an existing owner acceptance through the real SDK after a silent SSE stall', async () => {
-    vi.useFakeTimers();
-    const connected = Promise.withResolvers<void>();
-    const appended = Promise.withResolvers<void>();
-    const sessionId = 'synthetic-response-recovery' as SessionId;
-    const entry: SessionHistoryInput = {
-      id: 'synthetic-input',
-      role: 'user',
-      userId: 'synthetic-user',
-      timestamp: '2026-10-18T00:00:00Z',
-      status: 'pending',
-      items: [{ type: 'text', text: 'Synthetic input' }],
-    };
-    let response: unknown;
-    const requests: unknown[] = [];
-    const reads: Array<{ mode: string | null; offset: string | null }> = [];
-    const json = createLoroStreamsJsonStreamClient({
-      bucketId: 'synthetic-bucket',
-      getToken: async () => 'synthetic-token',
-      baseUrl: 'https://streams.example.com',
-      fetchImpl: async (input, init) => {
-        const url = new URL(input);
-        if (init?.method === 'HEAD')
-          return new Response(null, {
-            headers: { 'Content-Type': 'application/json', 'Stream-Next-Offset': '42' },
-          });
-        if (init?.method === 'POST') {
-          const request = JSON.parse(await new Response(init.body).text());
-          requests.push(request);
-          response = {
-            jsonrpc: '2.0',
-            id: request.id,
-            method: request.method,
-            rpcVersion: '1',
-            machineId: 'synthetic-machine',
-            result: await encryptCodeCollabV2RpcPayload(sessionId, {
-              type: 'session/history-write_response',
-              sessionId,
-              operation: 'accept_input_and_dispatch',
-              success: true,
-              result: { status: 'accepted', turnId: entry.id, active: true },
-              historyRevision: 1,
-              historyCount: 1,
-              historyChange: null,
-            }),
-          };
-          return new Response(null, { status: 204, headers: { 'Stream-Next-Offset': '1' } });
-        }
-        reads.push({ mode: url.searchParams.get('live'), offset: url.searchParams.get('offset') });
-        if (reads.length === 1) {
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.enqueue(
-                  new TextEncoder().encode(
-                    'event: control\ndata: {"streamNextOffset":"42","upToDate":true}\n\n'
-                  )
-                );
-                init?.signal?.addEventListener(
-                  'abort',
-                  () => {
-                    controller.error(new DOMException('Aborted', 'AbortError'));
-                  },
-                  { once: true }
-                );
-              },
-            }),
-            { headers: { 'Content-Type': 'text/event-stream' } }
-          );
-        }
-        if (reads.length === 2)
-          return new Response(JSON.stringify([response]), {
-            headers: {
-              'Content-Type': 'application/json',
-              'Stream-Next-Offset': '43',
-              'Stream-Up-To-Date': 'true',
+  it.each([401, 403, 404, 410] as const)(
+    'keeps a cloud refusal terminal (HTTP %i)',
+    async (status) => {
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const workspaceId = 'workspace' as WorkspaceId;
+      const machineId = 'machine' as MachineId;
+      const sessionId = 'session' as SessionId;
+      const doc = new LoroDoc();
+      const ownerRead = async (): Promise<never> => {
+        throw new Error('unexpected owner read');
+      };
+      let requests = 0;
+      let sync: RoostHistorySyncState | undefined;
+      const data = createRoostSessionDataFactoryForMachine({
+        workspaceId,
+        machineId,
+        resolvePlane: async () => 'cloud',
+        sendControl: ownerRead,
+        onHistorySync: (next) => {
+          sync = next;
+        },
+        cloudHistory: () =>
+          createRoostHistoryReplica({
+            workspaceId,
+            sessionId,
+            dbName: `lody-roost-replica-v2:refusal-${status}`,
+            disableWebLocks: true,
+            webSocketEnabled: false,
+            resolveStreamsTransport: async () => {
+              requests++;
+              throw new RoostCloudHistoryRequestError(status);
             },
-          });
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            { once: true }
-          );
-        });
-      },
-    });
-    const streamClient = {
-      ...json,
-      readJsonLive: (...args: Parameters<typeof json.readJsonLive>) =>
-        json.readJsonLive(
-          args[0],
-          args[1],
-          async (batch) => {
-            await args[2](batch);
-            if (batch.upToDate) connected.resolve();
-          },
-          args[3]
-        ),
-    };
-    const dispatcher = new LoroStreamsRpcResponseDispatcher({
-      workspaceId: 'synthetic-workspace',
-      streamClient,
-      liveModePolicy: new LoroStreamsLiveModePolicy(),
-    });
-    const rpc = new LoroStreamsMachineRpcClient({
-      workspaceId: 'synthetic-workspace',
-      machineId: 'synthetic-machine',
-      streamClient,
-      responseDispatcher: dispatcher,
-      trace: (event) => {
-        if (event === 'machine rpc transport append finished') appended.resolve();
-      },
-    });
-    const doc = new LoroDoc();
-    const session = createRemoteRoostSessionDataFactory({
-      workspaceId: 'synthetic-workspace' as WorkspaceId,
-      machineId: 'synthetic-machine' as MachineId,
-      requestHistoryRead: async () => {
-        throw new Error('Acceptance must not read history back');
-      },
-      requestHistoryWrite: async (request) => {
-        const result = await rpc.requestSessionHistoryWrite(request);
-        if (!result) throw new Error('Missing acceptance response');
-        return result;
-      },
-    })({ sessionId, doc, backendKind: 'roost' });
-    try {
-      let accepted = false;
-      const write = session.inputAcceptance!.acceptAndDispatch!(entry).then((receipt) => {
-        accepted = true;
-        return receipt;
-      });
-      void write.catch(() => undefined);
-      await Promise.all([connected.promise, appended.promise]);
-      expect(accepted).toBe(false);
-      await vi.advanceTimersByTimeAsync(HISTORY_INPUT_RESPONSE_RECOVERY_MS);
-      await expect(write).resolves.toEqual({ status: 'accepted', turnId: entry.id, active: true });
-      expect(reads.slice(0, 2)).toEqual([
-        { mode: 'sse', offset: '-1' },
-        { mode: 'long-poll', offset: '42' },
-      ]);
-      expect(requests).toHaveLength(1);
-      expect(doc.getList('history').length).toBe(0);
-    } finally {
-      dispatcher.stop();
-      session.dispose?.();
-      doc.free();
-      vi.useRealTimers();
+          }),
+      })({ doc, sessionId, backendKind: 'roost' });
+      const observation = data.history.observe(() => {});
+      void observation.initial.catch(() => {});
+      try {
+        await expect(observation.initialPage).rejects.toMatchObject({ status });
+        await expect(data.history.readAll()).rejects.toMatchObject({ status });
+        expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: status });
+        expect(requests).toBe(1);
+      } finally {
+        observation.unsubscribe();
+        data.dispose();
+        doc.free();
+      }
     }
-  });
+  );
+
+  it.each(['unavailable', 'exceeds local storage quota'] as const)(
+    'keeps cached history private and fails closed without RPC fallback when the cloud %s',
+    async (cloud) => {
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const workspaceId = 'workspace' as WorkspaceId;
+      const machineId = 'machine' as MachineId;
+      const sessionId = 'denied-owner-cache' as SessionId;
+      const storage =
+        cloud === 'exceeds local storage quota' ? limitReplicaStorage(() => true) : undefined;
+      const cache = createRoostHistoryCache(
+        JSON.stringify(['local', workspaceId, machineId, sessionId])
+      );
+      const oldTurn: SessionHistoryInput = {
+        id: 'previously-authorized',
+        role: 'user',
+        timestamp: '2026-11-01T00:00:00Z',
+        items: [{ type: 'text', text: 'Previously readable history' }],
+      };
+      const doc = new LoroDoc();
+      let sync: RoostHistorySyncState | undefined;
+      const data = createRoostSessionDataFactoryForMachine({
+        workspaceId,
+        machineId,
+        resolvePlane: async () => 'cloud',
+        sendControl: async () => {
+          throw new Error('Cloud plane must not fall back to local/owner control');
+        },
+        onHistorySync: (next) => {
+          sync = next;
+        },
+        cloudHistory: () =>
+          createRoostHistoryReplica({
+            workspaceId,
+            sessionId,
+            dbName: `lody-roost-replica-v2:denied-owner-cache-${cloud}`,
+            disableWebLocks: true,
+            webSocketEnabled: false,
+            fetch: async () => {
+              throw new Error('Unexpected history transport');
+            },
+            resolveStreamsTransport: async () => {
+              if (cloud === 'unavailable') throw new RoostCloudHistoryRequestError(503);
+              return {
+                gatewayBaseUrl: 'https://streams.example.test',
+                token: 'synthetic-read-grant',
+              };
+            },
+          }),
+      })({ doc, sessionId, backendKind: 'roost' });
+      try {
+        await cache.acceptPage(
+          {
+            rows: [createRoostDirectoryRow(0, oldTurn)],
+            startPosition: 0,
+            totalCount: 1,
+            hasMoreOlder: false,
+            cursor: null,
+          },
+          [oldTurn],
+          1
+        );
+        if (cloud === 'unavailable') {
+          await expect(data.history.readLatestDirectoryPage!(40)).rejects.toMatchObject({
+            status: 503,
+          });
+        } else {
+          await expect(data.history.readLatestDirectoryPage!(40)).rejects.toThrow();
+        }
+        expect(sync?.source).toBe('streams');
+      } finally {
+        data.dispose();
+        cache.dispose();
+        doc.free();
+        storage?.mockRestore();
+      }
+    }
+  );
+
+  it.each([
+    'published',
+    'published transport 503 fails closed without owner fallback',
+    'published live refusal before a cached read',
+  ])(
+    'opens plaintext remote Roost exclusively on Streams with its owner offline (%s)',
+    { timeout: 30_000 },
+    async (startingState) => {
+      const checkingLiveRefusal = startingState === 'published live refusal before a cached read';
+      const transportOutage =
+        startingState === 'published transport 503 fails closed without owner fallback';
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const workspaceId = 'roost-cloud-workspace' as WorkspaceId;
+      const sessionId = 'roost-cloud-session' as SessionId;
+      const machineId = 'roost-cloud-machine' as MachineId;
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const author = Identity.fromSeed(new Uint8Array(32).fill(23));
+      const storage = await IndexedDbStorage.open('roost-cloud-source');
+      let entropy = 0;
+      const store = new Store(storage, () => true, {
+        clock: () => 1_700_000_000_000n,
+        randomBytes: () => new Uint8Array(16).fill(++entropy),
+      });
+      const stream = store.stream(physicalStreamId);
+      const writer = new LodyHistory(stream, author);
+      const sourceSync = new ExplicitSync(storage);
+      const sourceScope = logicalWorkScope(new Uint8Array(16).fill(7), physicalStreamId);
+      const pullWireBatch = async (): Promise<Uint8Array> => {
+        const items: Uint8Array[] = [];
+        for (;;) {
+          const pulled = await sourceSync.pullPendingBatch(stream, sourceScope);
+          if (!pulled) break;
+          items.push(...pulled.items);
+          await sourceSync.confirmPendingBatch(sourceScope, pulled.receipt);
+        }
+        return encodeRoostStreamItems(items);
+      };
+      const turn = {
+        id: 'cloud-message',
+        role: 'user' as const,
+        timestamp: '2026-11-01T00:00:00Z',
+        items: [{ type: 'text' as const, text: 'Synthetic Roost history' }],
+      };
+      const reply = {
+        id: 'cloud-reply',
+        role: 'assistant' as const,
+        userTurnId: turn.id,
+        timestamp: '2026-11-01T00:00:01Z',
+        items: [{ type: 'text' as const, text: 'A later Roost update' }],
+      };
+      await writer.accept(
+        {
+          kind: 'message',
+          businessId: turn.id,
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(turn),
+        },
+        { seal: true }
+      );
+      const initialBatch = await pullWireBatch();
+      const latestParent = await writer.latestSealedTurn();
+      await writer.accept(
+        {
+          kind: 'message',
+          businessId: reply.id,
+          segmentId: 'primary',
+          parents: latestParent ? [latestParent] : [],
+          content: fromApplicationJson(reply),
+        },
+        { seal: true }
+      );
+      const incrementalBatch = await pullWireBatch();
+      await store.close();
+      await storage.close();
+      const gatewayBaseUrl = 'https://streams.example.test';
+      const streamUrl = createLoroStreamUrl({
+        bucketId: LORO_STREAMS_BUCKET_ID,
+        streamId: physicalStreamId,
+        baseUrl: gatewayBaseUrl,
+      });
+      const startOffset = streamOffset(initialBatch.byteLength);
+      const tailOffset = streamOffset(initialBatch.byteLength + incrementalBatch.byteLength);
+      const applied = Promise.withResolvers<void>();
+      const readingLive = Promise.withResolvers<void>();
+      const breakLive = Promise.withResolvers<void>();
+      let requestsToTail = 0;
+      let failLiveWithRefusal = false;
+      let postedBytes = 0;
+
+      const streamsFetch: typeof fetch = (input, init) => {
+        const read = new URL(input instanceof Request ? input.url : String(input));
+        const expected = new URL(streamUrl);
+        if (read.origin !== expected.origin || read.pathname !== expected.pathname) {
+          throw new Error(`Unexpected cloud history transport: ${read.href}`);
+        }
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : 'GET')
+        ).toUpperCase();
+        if (method === 'PUT') {
+          return Promise.resolve(
+            new Response(null, {
+              status: 200,
+              headers: { 'stream-next-offset': startOffset },
+            })
+          );
+        }
+        if (method === 'POST') {
+          const bodyBytes = init?.body instanceof Uint8Array ? init.body.byteLength : 1;
+          postedBytes += bodyBytes;
+          return Promise.resolve(
+            new Response(null, {
+              status: 200,
+              headers: {
+                'stream-next-offset': streamOffset(
+                  initialBatch.byteLength + incrementalBatch.byteLength + postedBytes
+                ),
+              },
+            })
+          );
+        }
+        if (method === 'HEAD') {
+          return Promise.resolve(
+            new Response(null, {
+              headers: {
+                'content-type': 'application/octet-stream',
+                'stream-next-offset': startOffset,
+              },
+            })
+          );
+        }
+        if (read.searchParams.get('direction') === 'backward') {
+          return Promise.resolve(
+            backwardHistoryPage([initialBatch], {
+              prevOffset: 0,
+              endOffset: initialBatch.byteLength,
+              atStart: true,
+              atRetainedStart: true,
+            })
+          );
+        }
+        const offset = read.searchParams.get('offset');
+        const live = read.searchParams.get('live');
+        if (checkingLiveRefusal && live) {
+          readingLive.resolve();
+          return breakLive.promise.then(() => new Response(null, { status: 403 }));
+        }
+        if (failLiveWithRefusal && live) {
+          return Promise.resolve(new Response(null, { status: 403 }));
+        }
+        if (offset === startOffset && startingState === 'published' && requestsToTail === 0) {
+          if (live === 'sse') {
+            return Promise.resolve(new Response('sse unsupported', { status: 400 }));
+          }
+          requestsToTail++;
+          return Promise.resolve(
+            new Response(new Uint8Array(incrementalBatch), {
+              status: 200,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'stream-next-offset': tailOffset,
+                'stream-up-to-date': 'true',
+              },
+            })
+          );
+        }
+        if (live === 'sse') {
+          const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+          const nextOff = requestsToTail > 0 ? tailOffset : startOffset;
+          return Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      `event: control\ndata: {"streamNextOffset":"${nextOff}","upToDate":true}\n\n`
+                    )
+                  );
+                  signal?.addEventListener(
+                    'abort',
+                    () => {
+                      controller.error(new DOMException('Aborted', 'AbortError'));
+                    },
+                    { once: true }
+                  );
+                },
+              }),
+              { headers: { 'content-type': 'text/event-stream' } }
+            )
+          );
+        }
+        if (offset === startOffset && !live) {
+          return Promise.resolve(
+            new Response(null, {
+              status: 204,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'stream-next-offset': requestsToTail > 0 ? tailOffset : startOffset,
+                'stream-up-to-date': 'true',
+              },
+            })
+          );
+        }
+        if (live) {
+          const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(null, {
+            status: 204,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'stream-next-offset': tailOffset,
+              'stream-up-to-date': 'true',
+            },
+          })
+        );
+      };
+
+      const offline = async (): Promise<never> => {
+        throw new Error('Synthetic owner is offline');
+      };
+      let replica: ReturnType<typeof createRoostHistoryReplica>;
+      let sync: RoostHistorySyncState | undefined;
+      const dbName = `lody-roost-replica-v2:${startingState.replaceAll(' ', '_')}`;
+      const open = (
+        resolveStreamsTransport: Parameters<
+          typeof createRoostHistoryReplica
+        >[0]['resolveStreamsTransport']
+      ) =>
+        createRoostSessionDataFactoryForMachine({
+          workspaceId,
+          machineId,
+          resolvePlane: async () => 'cloud',
+          sendControl: offline,
+          onHistorySync: (next) => {
+            sync = next;
+          },
+          cloudHistory: () =>
+            (replica = createRoostHistoryReplica({
+              workspaceId,
+              sessionId,
+              dbName,
+              disableWebLocks: true,
+              webSocketEnabled: false,
+              fetch: streamsFetch,
+              resolveStreamsTransport,
+              onSyncState: (state) => {
+                if ('checkpoint' in state && state.checkpoint === tailOffset) applied.resolve();
+              },
+            })),
+        })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
+
+      const resolveStreamsTransport = async () => {
+        if (transportOutage) {
+          throw new RoostCloudHistoryRequestError(503);
+        }
+        return {
+          gatewayBaseUrl,
+          token: 'synthetic-read-grant',
+        };
+      };
+      const first = open(resolveStreamsTransport);
+      if (checkingLiveRefusal) {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      }
+      try {
+        const observation = first.history.observe(() => {});
+        void observation.initial.catch(() => {});
+        if (transportOutage) {
+          await expect(observation.initialPage).rejects.toMatchObject({ status: 503 });
+          expect(sync).toMatchObject({ source: 'streams', phase: 'retrying', httpStatus: 503 });
+          observation.unsubscribe();
+          return;
+        }
+        if (checkingLiveRefusal) {
+          await observation.initialPage;
+          await expect(first.history.readTurn(turn.id)).resolves.toMatchObject({
+            state: 'ready',
+            turn,
+          });
+          await readingLive.promise;
+          failLiveWithRefusal = true;
+          breakLive.resolve();
+          await vi.waitFor(() => {
+            expect(sync).toMatchObject({ source: 'streams', phase: 'refused', httpStatus: 403 });
+          });
+          await expect(first.history.readTurn(turn.id)).rejects.toMatchObject({ status: 403 });
+          observation.unsubscribe();
+          return;
+        }
+        const page = await observation.initialPage;
+        expect(page.rows[0]).toMatchObject({ turnId: turn.id });
+        await applied.promise;
+        expect(sync).toMatchObject({ source: 'streams', phase: 'ready' });
+        expect(requestsToTail).toBe(1);
+        expect(await first.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
+        expect(await first.history.readTurn(reply.id)).toMatchObject({
+          state: 'ready',
+          turn: reply,
+        });
+        const latest = await first.history.readLatestDirectoryPage!(1);
+        expect(latest.rows).toMatchObject([{ turnId: reply.id }]);
+        expect(latest.cursor).toBeTruthy();
+        const older = await first.history.readOlderDirectoryPage!(latest.cursor!, 1);
+        expect(older.rows).toMatchObject([{ turnId: turn.id }]);
+        expect((await first.snapshots.capture()).history).toMatchObject([
+          { id: turn.id },
+          { id: reply.id },
+        ]);
+        const updatedReply = {
+          ...reply,
+          items: [{ type: 'text' as const, text: 'Proposal outcome stamped directly' }],
+        };
+        await first.commands.replaceTurn(reply.id, updatedReply);
+        expect(await first.history.readTurn(reply.id)).toMatchObject({
+          state: 'ready',
+          turn: updatedReply,
+        });
+        observation.unsubscribe();
+        expect(replica).toBeDefined();
+      } finally {
+        first.dispose();
+        if (checkingLiveRefusal) {
+          vi.useRealTimers();
+        }
+      }
+      const reopened = open(resolveStreamsTransport);
+      try {
+        const page = await reopened.history.readLatestDirectoryPage?.(40);
+        expect(page?.rows).toMatchObject([{ turnId: turn.id }, { turnId: reply.id }]);
+        expect(await reopened.history.readTurn(turn.id)).toMatchObject({ state: 'ready', turn });
+        expect(await reopened.history.readTurn(reply.id)).toMatchObject({
+          state: 'ready',
+          turn: {
+            id: reply.id,
+            items: [{ type: 'text', text: 'Proposal outcome stamped directly' }],
+          },
+        });
+      } finally {
+        reopened.dispose();
+      }
+    }
+  );
+
+  it.each(['current', 'legacy', 'empty'] as const)(
+    'reads offline schedule metadata from a complete %s cache over local',
+    async (format) => {
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const workspaceId = 'offline-metadata-workspace' as WorkspaceId;
+      const machineId = 'offline-metadata-machine' as MachineId;
+      const sessionId = 'offline-metadata-session' as SessionId;
+      const turns: SessionHistoryInput[] =
+        format === 'empty'
+          ? []
+          : [
+              {
+                id: 'scheduled-user',
+                role: 'user',
+                timestamp: '2026-10-31T00:00:00Z',
+                userId: 'synthetic-author',
+                inputConfig: { modeId: 'ask', modelId: 'synthetic-model' },
+                scheduleRun: { scheduleId: 'synthetic-schedule' },
+                items: [{ type: 'text', text: 'Synthetic scheduled prompt' }],
+              },
+              {
+                id: 'scheduled-assistant',
+                role: 'assistant',
+                timestamp: '2026-10-31T00:00:01Z',
+                userTurnId: 'scheduled-user',
+                endedAt: 1234,
+                finished: true,
+                items: [{ type: 'text', text: 'Synthetic scheduled result' }],
+              },
+            ];
+      const cache = createRoostHistoryCache(
+        JSON.stringify(['local', workspaceId, machineId, sessionId])
+      );
+      const doc = new LoroDoc();
+      const options = { workspaceId, machineId, coherentInspection: true, incremental: true };
+      const offline = async (): Promise<never> => {
+        throw new Error('Synthetic owner offline');
+      };
+      const factory = createLocalRoostSessionDataFactory({ ...options, sendControl: offline });
+      const data = factory({ sessionId, doc, backendKind: 'roost' });
+      const getAll = IDBObjectStore.prototype.getAll;
+      let bulkRead: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        await cache.acceptPage(
+          {
+            rows: turns.map((turn, position) => {
+              const row = createRoostDirectoryRow(position, turn);
+              if (format !== 'legacy') return row;
+              const {
+                metadataVersion: _version,
+                userId: _user,
+                inputConfig: _config,
+                scheduleRun: _run,
+                ...legacy
+              } = row;
+              return legacy;
+            }),
+            startPosition: 0,
+            totalCount: turns.length,
+            hasMoreOlder: false,
+            cursor: null,
+            checkpoint: 'offline-metadata-checkpoint',
+          },
+          turns,
+          7
+        );
+        bulkRead = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementation(function (
+          ...args
+        ) {
+          if (this.name === 'rows') throw new Error('Metadata must not load all cached bodies');
+          return getAll.apply(this, args);
+        });
+        const expected =
+          format === 'empty'
+            ? []
+            : [
+                {
+                  id: 'scheduled-user',
+                  role: 'user',
+                  timestamp: turns[0]!.timestamp,
+                  userId: 'synthetic-author',
+                  inputConfig: { modeId: 'ask', modelId: 'synthetic-model' },
+                  scheduleRun: { scheduleId: 'synthetic-schedule' },
+                },
+                {
+                  id: 'scheduled-assistant',
+                  role: 'assistant',
+                  timestamp: turns[1]!.timestamp,
+                  userTurnId: 'scheduled-user',
+                  endedAt: 1234,
+                  finished: true,
+                  inputConfig: undefined,
+                },
+              ];
+        expect(await readSessionHistoryMetadata(data.history)).toEqual(expected);
+        if (format === 'current') {
+          const { workspaceSnapshotSource } =
+            await import('../src/plugins/workspace-snapshot-source');
+          const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+          const runtime = {
+            workspaceId,
+            async acquireSessionStore() {
+              return { sessionData: data, history: { subscribe: () => () => {} } };
+            },
+            releaseSessionStoreRef() {},
+          };
+          const src = workspaceSnapshotSource(
+            runtime as never,
+            'actor',
+            [{ id: sessionId, machineId } as import('@lody/shared').SessionMeta],
+            [],
+            new Map(),
+            [],
+            []
+          );
+          const { unstable } = snapshotBindings(
+            workspaceId,
+            'test',
+            new AbortController().signal,
+            () => src,
+            () => () => {}
+          );
+          const snapshot = await unstable.readSnapshot({
+            kind: 'session-transcript',
+            session: {
+              workspaceId: String(workspaceId),
+              machineId: String(machineId),
+              sessionId: String(sessionId),
+            } as import('@lody/plugin-sdk').SessionRef,
+            turnIds: ['scheduled-assistant'],
+          });
+          expect(snapshot.doc.turns).toMatchObject([
+            { id: 'scheduled-assistant', userTurnId: 'scheduled-user' },
+          ]);
+        }
+      } finally {
+        bulkRead?.mockRestore();
+        data.dispose();
+        cache.dispose();
+        doc.free();
+      }
+    }
+  );
+
+  it.each(['partial', 'stale', 'other-account', 'read-failed'] as const)(
+    'reads owner metadata instead of using a %s cache',
+    async (condition) => {
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const workspaceId = 'metadata-admission-workspace' as WorkspaceId;
+      const machineId = 'metadata-admission-machine' as MachineId;
+      const sessionId = 'metadata-admission-session' as SessionId;
+      const turns: SessionHistoryInput[] = [0, 1].map((index) => ({
+        id: `scheduled-${index}`,
+        role: 'user',
+        timestamp: '2026-10-31T00:00:00Z',
+        inputConfig: { modeId: 'ask', modelId: 'cached-model' },
+        items: [{ type: 'text', text: 'Synthetic prompt' }],
+      }));
+      const cache = createRoostHistoryCache(
+        JSON.stringify(['local', workspaceId, machineId, sessionId])
+      );
+      const doc = new LoroDoc();
+      const data = createLocalRoostSessionDataFactory({
+        workspaceId,
+        machineId,
+        coherentInspection: true,
+        incremental: true,
+        ...(condition === 'other-account' ? { accountId: 'different-account' } : {}),
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+          const query = request.query;
+          if (query.kind !== 'readAt' && query.kind !== 'readMetadata')
+            throw new Error('Metadata lookup requested transcript bodies');
+          return {
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                sessionId,
+                success: true,
+                historyRevision: 8,
+                historyCount: turns.length,
+                result:
+                  query.kind === 'readAt'
+                    ? { state: 'missing' }
+                    : [
+                        {
+                          id: turns[0]!.id,
+                          role: 'user',
+                          timestamp: turns[0]!.timestamp,
+                          inputConfig: { modelId: 'owner-model' },
+                        },
+                      ],
+              },
+            ],
+          };
+        },
+      })({ sessionId, doc, backendKind: 'roost' });
+      let cursorRead: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        const start = condition === 'partial' ? 1 : 0;
+        await cache.acceptPage(
+          {
+            rows: turns
+              .slice(start)
+              .map((turn, offset) => createRoostDirectoryRow(start + offset, turn)),
+            startPosition: start,
+            totalCount: turns.length,
+            hasMoreOlder: start > 0,
+            cursor: null,
+          },
+          turns.slice(start),
+          7
+        );
+        if (condition === 'stale') await data.history.readAt(2);
+        if (condition === 'read-failed') {
+          const originalGet = IDBObjectStore.prototype.get;
+          cursorRead = vi
+            .spyOn(IDBObjectStore.prototype, 'get')
+            .mockImplementation(function (this: IDBObjectStore, key) {
+              if (this.name === 'rows') throw new Error('Synthetic cache read failure');
+              return originalGet.call(this, key);
+            });
+        }
+        expect(await readSessionHistoryMetadata(data.history)).toEqual([
+          {
+            id: turns[0]!.id,
+            role: 'user',
+            timestamp: turns[0]!.timestamp,
+            inputConfig: { modelId: 'owner-model' },
+          },
+        ]);
+      } finally {
+        cursorRead?.mockRestore();
+        data.dispose();
+        cache.dispose();
+        doc.free();
+      }
+    }
+  );
 
   it.each([
     ['accept', 'accept_input'],
@@ -209,6 +788,38 @@ describe('createConversationSession backend seam', () => {
           expect(owner).toBe(machineId);
           return plane;
         },
+        cloudHistory: () => ({
+          history: {
+            count: async () => (admitted ? 1 : 0),
+            readAt: async () => ({ state: 'missing' }),
+            readTurn: async () => ({ state: 'missing' }),
+            readRange: async () => [],
+            readDirectory: async () => [],
+            readAll: async () => (admitted ? [entry] : []),
+            readTurnOutput: async () => [],
+            observe: () => ({
+              initial: Promise.resolve([]),
+              initialPage: Promise.resolve({ rows: [], hasMoreOlder: false, cursor: null }),
+              unsubscribe: () => {},
+            }),
+          },
+          syncStatus: () => ({ phase: 'ready' }),
+          watchSyncStatus: () => () => {},
+          prepareLatestWindow: async () => {},
+          readPublishedSnapshot: async () => (admitted ? [entry] : []),
+          acceptUserTurn: async () => {
+            throw new Error('An input for the now-local owner must not use cloud replica');
+          },
+          lookupUserTurn: async () => {
+            if (plane === 'local') throw new Error('Local history must use local control');
+            return receipt() as SessionInputAcceptanceResult;
+          },
+          replaceTurn: async () => {},
+          respondPermission: async () => false,
+          suspendSync: async () => {},
+          refresh: () => {},
+          dispose: () => {},
+        }),
         sendControl: async (request) => {
           expect(request.machineId).toBe(machineId);
           expect(request.sessionId).toBe(sessionId);
@@ -249,22 +860,6 @@ describe('createConversationSession backend seam', () => {
             ],
           };
         },
-        requestHistoryRead: async (owner, id) => {
-          expect(owner).toBe(machineId);
-          expect(id).toBe(sessionId);
-          if (plane === 'local') throw new Error('Local history must use local control');
-          return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            result: receipt(),
-            historyRevision: admitted ? 1 : 0,
-            historyCount: admitted ? 1 : 0,
-          };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('An input for the now-local owner must not use cloud RPC');
-        },
       });
       const doc = new LoroDoc();
       const session = factory({ doc, sessionId, backendKind: 'roost' });
@@ -293,254 +888,117 @@ describe('createConversationSession backend seam', () => {
     }
   );
 
-  it.each([
-    ['en', 'append'],
-    ['zh_CN', 'append'],
-    ['en', 'response'],
-    ['zh_CN', 'response'],
-  ] as const)(
-    'distinguishes a %s %s transport timeout from Roost storage',
-    async (locale, phase) => {
-      await initI18n(locale);
-      vi.useFakeTimers();
-      let entered!: () => void;
-      const fetching = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      const json = createLoroStreamsJsonStreamClient({
-        bucketId: 'synthetic-bucket',
-        getToken: async () => 'synthetic-token',
-        baseUrl: 'https://streams.example.com',
-        fetchImpl: async (_url, init) => {
-          entered();
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener(
-              'abort',
-              () => reject(new DOMException('Aborted', 'AbortError')),
-              { once: true }
-            );
-          });
-        },
-      });
-      const destinations: string[] = [];
-      const rpc = new LoroStreamsMachineRpcClient({
-        workspaceId: 'synthetic-workspace',
-        machineId: 'synthetic-wsl',
-        streamClient: {
-          ensureJsonStream: async () => {},
-          appendJson: async (id, value) => {
-            destinations.push(id);
-            if (phase === 'response') {
-              entered();
-              return 'synthetic-offset';
-            }
-            return json.appendJson(id, value);
-          },
-          readJsonLive: async (_id, _state, _batch, options) =>
-            new Promise<void>((resolve) => {
-              if (options?.signal?.aborted) resolve();
-              else options?.signal?.addEventListener('abort', () => resolve(), { once: true });
-            }),
-        },
-      });
-      const factory = createRemoteRoostSessionDataFactory({
-        workspaceId: 'synthetic-workspace' as WorkspaceId,
-        machineId: 'synthetic-wsl' as MachineId,
-        requestHistoryRead: async () => {
-          throw new Error('Unexpected synthetic read');
-        },
-        requestHistoryWrite: async ({ sessionId, operation, payload }) => {
-          const response = await rpc.requestSessionHistoryWrite({ sessionId, operation, payload });
-          if (!response) throw new Error('Missing synthetic response');
-          return response;
-        },
-      });
-      const doc = new LoroDoc();
-      const session = factory({
-        doc,
-        sessionId: 'synthetic-session' as SessionId,
-        backendKind: 'roost',
-      });
-      try {
-        const writing = session.commands
-          .appendTurn({
-            id: 'synthetic-turn',
-            role: 'user',
-            timestamp: '2026-10-12T00:00:00Z',
-            items: [{ type: 'text', text: 'synthetic input' }],
-          })
-          .catch((error: unknown) => error);
-        await fetching;
-        await vi.advanceTimersByTimeAsync(phase === 'append' ? 10_000 : 30_000);
-        const error = await writing;
-        expect(error).toBeInstanceOf(SessionHistoryRequestError);
-        expect(error).toMatchObject({
-          failure: {
-            source: 'transport',
-            code: phase === 'append' ? 'request_failed' : 'response_timeout',
-            machineId: 'synthetic-wsl',
-            requestId: expect.any(String),
-          },
-        });
-        expect(String(error)).toContain(
-          locale === 'en' ? 'write may have reached it' : '请求可能已经到达'
-        );
-        expect(String(error)).not.toContain(locale === 'en' ? 'local logs' : '本地日志');
-        expect(destinations).toEqual(['synthetic-workspace:rpc:req:synthetic-wsl']);
-        expect(doc.getList('history').length).toBe(0);
-      } finally {
-        session.dispose?.();
-        rpc.stop();
-        vi.useRealTimers();
-      }
-    }
-  );
-
-  it.each(['transport', 'metadata', 'protocol', 'owner'] as const)(
-    'preserves %s failure provenance through history reads and writes',
-    async (scenario) => {
-      await initI18n('en');
-      const sessionId = 'synthetic-session' as SessionId;
-      const failure = {
-        source:
-          scenario === 'transport'
-            ? ('transport' as const)
-            : scenario === 'protocol'
-              ? ('protocol' as const)
-              : ('remote' as const),
-        code:
-          scenario === 'metadata'
-            ? 'session_metadata_pending'
-            : scenario === 'owner'
-              ? 'session_owner_mismatch'
-              : 'request_failed',
-        requestId: 'synthetic-request',
-        machineId: 'synthetic-wsl',
-      };
-      const factory = createRemoteRoostSessionDataFactory({
-        workspaceId: 'synthetic-workspace' as WorkspaceId,
-        machineId: 'synthetic-wsl' as MachineId,
-        requestHistoryRead: async () => ({
-          type: 'session/history-read_response',
-          sessionId,
-          success: false,
-          error: 'synthetic failure',
-          rpcFailure: failure,
-        }),
-        requestHistoryWrite: async ({ operation }) => ({
-          type: 'session/history-write_response',
-          sessionId,
-          operation,
-          success: false,
-          error: 'synthetic failure',
-          rpcFailure: failure,
-        }),
-      });
-      const doc = new LoroDoc();
-      const session = factory({ doc, sessionId, backendKind: 'roost' });
-      try {
-        const read = await session.history.count().catch((error: unknown) => error);
-        const write = await session.commands
-          .appendTurn({ id: 'first', role: 'user', timestamp: 'synthetic', items: [] })
-          .catch((error: unknown) => error);
-        for (const error of [read, write]) {
-          expect(error).toBeInstanceOf(SessionHistoryRequestError);
-          expect(error).toMatchObject({ failure });
-          expect(String(error)).toContain('request=synthetic-request; machine=synthetic-wsl');
-          expect(String(error)).not.toContain('local logs');
-        }
-        if (scenario === 'metadata') expect(String(write)).toContain('operation did not start');
-        expect(doc.getList('history').length).toBe(0);
-      } finally {
-        session.dispose?.();
-      }
-    }
-  );
-
-  it.each(['en', 'zh_CN'] as const)(
-    'surfaces an owner diagnostic in %s through local and remote Roost bridges',
-    async (locale) => {
-      await initI18n(locale);
-      const sessionId = `diagnostic-${locale}` as SessionId;
-      const machineId = 'synthetic-machine' as MachineId;
-      const workspaceId = 'synthetic-workspace' as WorkspaceId;
-      const detail =
-        'Roost history initialize failed (code=workerFailed; diagnostic=65b4a1d8-6f6a-4ea0-87e8-2dbd563d25f6)';
-      const factories = [
-        createLocalRoostSessionDataFactory({
-          machineId,
-          workspaceId,
-          sendControl: async (request) => {
-            if (request.type === 'session/history-write')
-              return {
-                ok: true,
-                responses: [
-                  {
-                    type: 'session/history-write_response',
-                    sessionId,
-                    operation: request.operation,
-                    success: false,
-                    error: detail,
-                  },
-                ],
-              };
-            if (request.type === 'session/history-read')
-              return {
-                ok: true,
-                responses: [
-                  {
-                    type: 'session/history-read_response',
-                    sessionId,
-                    success: false,
-                    error: detail,
-                  },
-                ],
-              };
-            throw new Error('Unexpected synthetic request');
-          },
-        }),
-        createRemoteRoostSessionDataFactory({
-          machineId,
-          workspaceId,
-          requestHistoryRead: async () => ({
-            type: 'session/history-read_response',
-            sessionId,
-            success: false,
-            error: detail,
+  it('reconciles local <-> cloud reads on plane switches even when inactive or before wake refresh runs', async () => {
+    const sessionId = 'plane-switch-inactive' as SessionId;
+    const machineId = 'machine-dual' as MachineId;
+    const workspaceId = 'workspace-dual' as WorkspaceId;
+    const localTurn: SessionEntry = {
+      id: 'local-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:00:00.000Z',
+      items: [{ type: 'text', text: 'from local IPC' }],
+      fileDiff: [],
+      finished: true,
+    };
+    const cloudTurn: SessionEntry = {
+      id: 'cloud-t1',
+      role: 'user',
+      timestamp: '2026-11-26T00:01:00.000Z',
+      items: [{ type: 'text', text: 'from cloud Streams' }],
+      fileDiff: [],
+      finished: true,
+    };
+    let plane: 'local' | 'cloud' = 'local';
+    let wake: (() => void) | undefined;
+    let cloudRefreshCount = 0;
+    const factory = createRoostSessionDataFactoryForMachine({
+      accountId: 'synthetic-account',
+      workspaceId,
+      machineId,
+      resolvePlane: async () => plane,
+      active: () => false,
+      subscribeWake: (listener) => {
+        wake = listener;
+        return () => {
+          wake = undefined;
+        };
+      },
+      cloudHistory: () => ({
+        history: {
+          count: async () => 1,
+          readAt: async () => ({ state: 'ready', turn: cloudTurn }),
+          readTurn: async (id) =>
+            id === cloudTurn.id ? { state: 'ready', turn: cloudTurn } : { state: 'missing' },
+          readRange: async () => [{ state: 'ready', turn: cloudTurn }],
+          readDirectory: async () => [],
+          readAll: async () => [cloudTurn],
+          readTurnOutput: async () => [],
+          observe: () => ({
+            initial: Promise.resolve([]),
+            initialPage: Promise.resolve({ rows: [], hasMoreOlder: false, cursor: null }),
+            unsubscribe: () => {},
           }),
-          requestHistoryWrite: async ({ operation }) => ({
-            type: 'session/history-write_response',
-            sessionId,
-            operation,
-            success: false,
-            error: detail,
-          }),
-        }),
-      ];
-      for (const factory of factories) {
-        const doc = new LoroDoc();
-        const session = factory({ doc, sessionId, backendKind: 'roost' });
-        try {
-          const writeError = await session.commands
-            .appendTurn({
-              id: 'synthetic-turn',
-              role: 'user',
-              timestamp: '2026-10-10T00:00:00.000Z',
-              items: [{ type: 'text', text: 'synthetic draft' }],
-            })
-            .catch((error: unknown) => error);
-          expect(writeError).toBeInstanceOf(RoostHistoryError);
-          expect(writeError).toMatchObject({ backend: 'roost' });
-          expect(String(writeError)).toContain(detail);
-          expect(String(writeError)).toContain(locale === 'en' ? 'could not confirm' : '未能确认');
-          await expect(session.history.count()).rejects.toBeInstanceOf(RoostHistoryError);
-          expect(doc.getList('history').length).toBe(0);
-        } finally {
-          session.dispose?.();
-        }
-      }
+        },
+        syncStatus: () => ({ phase: 'ready' }),
+        watchSyncStatus: () => () => {},
+        prepareLatestWindow: async () => {},
+        readPublishedSnapshot: async () => [cloudTurn],
+        acceptUserTurn: async () => ({ status: 'accepted', turnId: cloudTurn.id, active: false }),
+        lookupUserTurn: async () => ({ status: 'unobserved' }),
+        replaceTurn: async () => {},
+        respondPermission: async () => false,
+        suspendSync: async () => {},
+        refresh: () => {
+          cloudRefreshCount += 1;
+        },
+        dispose: () => {},
+      }),
+      sendControl: async (request) => {
+        if (request.type !== 'session/history-read') throw new Error('Unexpected local request');
+        return {
+          ok: true,
+          responses: [
+            {
+              type: 'session/history-read_response',
+              sessionId,
+              success: true,
+              result:
+                request.query.kind === 'readTurn'
+                  ? request.query.turnId === localTurn.id
+                    ? { state: 'ready', turn: localTurn }
+                    : { state: 'missing' }
+                  : [localTurn],
+              historyRevision: 1,
+              historyCount: 1,
+            },
+          ],
+        };
+      },
+    });
+    const session = factory({ doc: new LoroDoc(), sessionId, backendKind: 'roost' });
+    try {
+      expect(await session.history.readAll()).toMatchObject([{ id: localTurn.id }]);
+
+      plane = 'cloud';
+      wake?.();
+      expect(await session.history.readAll()).toMatchObject([{ id: cloudTurn.id }]);
+      expect(cloudRefreshCount).toBe(0);
+
+      plane = 'local';
+      expect(await session.history.readTurn(localTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: localTurn.id },
+      });
+
+      plane = 'cloud';
+      expect(await session.history.readTurn(cloudTurn.id)).toMatchObject({
+        state: 'ready',
+        turn: { id: cloudTurn.id },
+      });
+    } finally {
+      session.dispose?.();
     }
-  );
+  });
 
   it.each(['reader', 'view'] as const)(
     'makes the initial %s readable without depending on another owner round trip',
@@ -577,22 +1035,25 @@ describe('createConversationSession backend seam', () => {
         duplicateStarted = () => resolve('duplicate');
       });
       let latestReads = 0;
-      const factory = createRemoteRoostSessionDataFactory({
+      const factory = createLocalRoostSessionDataFactory({
         workspaceId,
         machineId,
-        requestHistoryRead: async (
-          _machine,
-          _session,
-          query
-        ): Promise<SessionHistoryReadResponse> => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected history write');
+          const { query } = request;
           if (query.kind === 'readTurn') {
             return {
-              type: 'session/history-read_response',
-              sessionId,
-              success: true,
-              historyRevision: 3,
-              historyCount: history.length,
-              result: { state: 'ready', turn: history[0] },
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-read_response',
+                  sessionId,
+                  success: true,
+                  historyRevision: 3,
+                  historyCount: history.length,
+                  result: { state: 'ready', turn: history[0] },
+                },
+              ],
             };
           }
           if (query.kind !== 'readLatestPage') throw new Error('Unexpected history query');
@@ -602,17 +1063,19 @@ describe('createConversationSession backend seam', () => {
             await duplicateGate;
           }
           return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            historyRevision: 5,
-            historyCount: history.length,
-            result: page,
-            pageTurns: history.slice(80),
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                sessionId,
+                success: true,
+                historyRevision: 5,
+                historyCount: history.length,
+                result: page,
+                pageTurns: history.slice(80),
+              },
+            ],
           };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected history write');
         },
       });
       const data = factory({ doc, sessionId, backendKind: 'roost' });
@@ -653,7 +1116,9 @@ describe('createConversationSession backend seam', () => {
             yieldToEventLoop: () => Promise.resolve(),
           });
           readable = conversation.history.ready.then(() => {
-            expect(conversation!.history.turn(119)).toMatchObject(history[119]!);
+            expect(conversation!.history.turn(conversation!.history.turnCount - 1)).toMatchObject(
+              history[119]!
+            );
             return 'readable';
           });
         }
@@ -663,7 +1128,11 @@ describe('createConversationSession backend seam', () => {
           turn: history[119],
         });
         // The complete latest window is durable without fetching the unknown prefix.
-        expect(await cache.getHead()).toMatchObject({ revision: 5, start: 80 });
+        expect(await cache.getHead()).toMatchObject({
+          revision: 5,
+          hasMoreOlder: true,
+          turnIds: history.slice(80).map((turn) => turn.id),
+        });
       } finally {
         releaseDuplicate();
         await observation?.initialPage?.catch(() => {});
@@ -679,7 +1148,7 @@ describe('createConversationSession backend seam', () => {
   );
 
   it.each([false, true])(
-    'keeps initial history coherent while control advances: incremental=%s',
+    'keeps the committed initial snapshot coherent while an unrelated control value changes: incremental=%s',
     async (incremental) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       vi.stubGlobal('indexedDB', new IDBFactory());
@@ -693,31 +1162,34 @@ describe('createConversationSession backend seam', () => {
         timestamp: '2026-10-18T00:00:00Z',
         items: [{ type: 'text', text: `Owner revision ${atRevision}` }],
       });
-      const factory = createRemoteRoostSessionDataFactory({
+      const factory = createLocalRoostSessionDataFactory({
         incremental,
         workspaceId: 'synthetic-workspace' as WorkspaceId,
         machineId: 'synthetic-machine' as MachineId,
-        requestHistoryRead: async () => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected history write');
           const body = turn();
           return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            historyRevision: revision,
-            historyCount: 1,
-            result: {
-              ...(incremental ? { checkpoint: `checkpoint-${revision}` } : {}),
-              startPosition: 0,
-              totalCount: 1,
-              rows: [createRoostDirectoryRow(0, body)],
-              hasMoreOlder: false,
-              cursor: null,
-            },
-            pageTurns: [body],
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                sessionId,
+                success: true,
+                historyRevision: revision,
+                historyCount: 1,
+                result: {
+                  ...(incremental ? { checkpoint: `checkpoint-${revision}` } : {}),
+                  startPosition: 0,
+                  totalCount: 1,
+                  rows: [createRoostDirectoryRow(0, body)],
+                  hasMoreOlder: false,
+                  cursor: null,
+                },
+                pageTurns: [body],
+              },
+            ],
           };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected history write');
         },
       });
       const data = factory({ doc, sessionId, backendKind: 'roost' });
@@ -731,7 +1203,7 @@ describe('createConversationSession backend seam', () => {
       });
       void observation.initial.catch(() => {});
       try {
-        const expected = turn(incremental ? 5 : 7);
+        const expected = turn(5);
         const page = await observation.initialPage;
         expect(page?.rows).toEqual([createRoostDirectoryRow(0, expected)]);
         if (incremental) expect(page?.checkpoint).toBe('checkpoint-5');
@@ -749,38 +1221,6 @@ describe('createConversationSession backend seam', () => {
     }
   );
 
-  it('uses the injected SessionData factory and forwards the backend kind', async () => {
-    const doc = new LoroDoc();
-    const injectedDoc = new LoroDoc();
-    const createSessionData = vi.fn(({ sessionId }) =>
-      createLoroSessionData({ sessionId, doc: injectedDoc })
-    );
-
-    const session = createConversationSession(doc, {
-      sessionId: 'session-1' as never,
-      backendKind: 'roost',
-      createSessionData,
-      scheduleIdle: () => () => {},
-    });
-
-    expect(createSessionData).toHaveBeenCalledWith({
-      sessionId: 'session-1',
-      doc,
-      backendKind: 'roost',
-      writer: undefined,
-    });
-    expect(session.sessionData.sessionId).toBe('session-1');
-    await session.sessionData.commands.appendTurn({
-      id: 'injected-user',
-      role: 'user',
-      timestamp: '2026-10-10T00:00:00.000Z',
-      items: [{ type: 'text', text: 'injected storage' }],
-    });
-    expect(await session.sessionData.history.readAll()).toMatchObject([{ id: 'injected-user' }]);
-    expect(doc.getList('history').length).toBe(0);
-    session.dispose();
-  });
-
   it('fails closed when Roost metadata has no renderer factory', () => {
     expect(() =>
       createConversationSession(new LoroDoc(), {
@@ -789,16 +1229,6 @@ describe('createConversationSession backend seam', () => {
         scheduleIdle: () => () => {},
       })
     ).toThrow(/requires a renderer SessionData factory/);
-  });
-
-  it('keeps the default Loro composition when no factory is supplied', () => {
-    const session = createConversationSession(new LoroDoc(), {
-      sessionId: 'session-1' as never,
-      scheduleIdle: () => () => {},
-    });
-
-    expect(session.sessionData.sessionId).toBe('session-1');
-    session.dispose();
   });
 });
 
@@ -841,16 +1271,8 @@ it.each([
       1
     );
     const doc = new LoroDoc();
-    const cursor = doc.getMap('roostHistoryCursor');
-    const publish = (revision: number) => {
-      cursor.set('historyRevision', revision);
-      cursor.set('historyCount', entries.length);
-      cursor.set(
-        'historyChangeJson',
-        JSON.stringify({ kind: 'changed', ids: [entries.at(-1)!.id] })
-      );
-      doc.commit();
-    };
+    let wake = () => {};
+    const publish = (_revision: number) => wake();
     publish(1);
     let revision = 1;
     const reads: { kind: string; rows: number }[] = [];
@@ -861,6 +1283,12 @@ it.each([
     const unexpectedPageRead = Promise.withResolvers<void>();
     const factory = createLocalRoostSessionDataFactory({
       incremental: true,
+      subscribeWake: (listener) => {
+        wake = listener;
+        return () => {
+          wake = () => {};
+        };
+      },
       workspaceId,
       machineId,
       sendControl: async (request) => {
@@ -874,15 +1302,29 @@ it.each([
           const changed = ids.map((id) =>
             structuredClone(entries.find((entry) => entry.id === id)!)
           );
-          const suffix = revision === 5 ? structuredClone(entries.slice(count)) : [];
-          if (inline) bodies = changed.length + suffix.length;
+          const latestWindow = entries.slice(Math.max(0, entries.length - 40));
+          const latestStart = entries.length - latestWindow.length;
+          const latestPage = {
+            checkpoint: `synthetic-checkpoint-${revision}`,
+            rows: latestWindow.map((entry) => createRoostDirectoryRow(undefined, entry as never)),
+            hasMoreOlder: latestStart > 0,
+            cursor: latestStart > 0 ? 'synthetic-unloaded-prefix' : null,
+          };
+          if (inline) bodies = changed.length + (revision === 5 ? 1 : 0);
           result = {
             state: 'ready',
             checkpoint: `synthetic-checkpoint-${revision}`,
             ids,
-            ...(revision === 5 ? { from: count } : {}),
+            ...(revision === 5 ? { structure: true as const } : {}),
             ...(inline
-              ? { bodies: { changed, suffix, ...(revision === 5 ? { from: count } : {}) } }
+              ? {
+                  bodies: {
+                    changed,
+                    ...(revision === 5
+                      ? { latestPage, latestTurns: structuredClone(latestWindow) }
+                      : { suffix: [] }),
+                  },
+                }
               : {}),
           };
         } else if (query.kind === 'readTurn') {
@@ -891,11 +1333,16 @@ it.each([
             turn: structuredClone(entries.find((entry) => entry.id === query.turnId)),
           };
           bodies = 1;
-        } else if (query.kind === 'readRange') {
-          result = entries
-            .slice(query.from, query.to)
-            .map((turn) => ({ state: 'ready', turn: structuredClone(turn) }));
-          bodies = query.to - query.from;
+        } else if (query.kind === 'readLatestPage' && revision === 5 && !inline) {
+          const latestWindow = entries.slice(Math.max(0, entries.length - 40));
+          const latestStart = entries.length - latestWindow.length;
+          result = {
+            checkpoint: `synthetic-checkpoint-${revision}`,
+            rows: latestWindow.map((entry) => createRoostDirectoryRow(undefined, entry as never)),
+            hasMoreOlder: latestStart > 0,
+            cursor: latestStart > 0 ? 'synthetic-unloaded-prefix' : null,
+          };
+          bodies = 1;
         } else {
           reads.push({ kind: query.kind, rows: 40 });
           // A correct checkpoint repair never needs this body-read boundary.
@@ -904,11 +1351,13 @@ it.each([
           throw new Error(`Unexpected full page read: ${query.kind}`);
         }
         reads.push({ kind: query.kind, rows: bodies });
+        const latestWindow = entries.slice(Math.max(0, entries.length - 40));
         const response: SessionHistoryReadResponse = {
           type: 'session/history-read_response',
           sessionId,
           success: true,
           result,
+          ...(query.kind === 'readLatestPage' ? { pageTurns: structuredClone(latestWindow) } : {}),
           historyRevision: revision,
           historyCount: entries.length,
           historyChange: { kind: 'changed', ids: [entries.at(-1)!.id] },
@@ -920,7 +1369,7 @@ it.each([
     const observation = data.history.observe((event) => {
       events.push(event);
       void cache.getHead().then((head) => {
-        if (head?.start === first) completions.get(head.revision)?.();
+        if (head?.hasMoreOlder === tailOnly) completions.get(head.revision)?.();
       });
     });
     try {
@@ -943,20 +1392,22 @@ it.each([
       expect(events.every((event) => event.kind === 'changed')).toBe(true);
       expect(await cache.getHead()).toMatchObject({
         revision: 3,
-        start: first,
-        count,
+        hasMoreOlder: tailOnly,
         checkpoint: 'synthetic-checkpoint-3',
       });
+      expect((await cache.getHead())?.turnIds).toHaveLength(tailOnly ? 40 : count);
       expect(await data.history.readTurn(entries[count - 1]!.id)).toMatchObject({
         state: 'ready',
         turn: { items: [{ type: 'text', text: 'updated tail' }] },
       });
-      expect(
-        await data.history.readOlderDirectoryPage!(`roost-cache:1:${tailOnly ? count : 40}`, 40)
-      ).toMatchObject({
-        startPosition: first,
-        totalCount: count,
-      });
+      if (!tailOnly) {
+        const latestPage = await data.history.readLatestDirectoryPage!(40);
+        expect(latestPage.cursor).toBeTruthy();
+        const olderCached = await data.history.readOlderDirectoryPage!(latestPage.cursor!, 40);
+        expect(olderCached.rows.map((row) => row.turnId)).toEqual(
+          entries.slice(count - 80, count - 40).map((entry) => entry.id)
+        );
+      }
       reads.length = 0;
       entries[first]!.status = 'seen';
       entries.push({
@@ -977,17 +1428,17 @@ it.each([
             ? [{ kind: 'readChanges', rows: 2 }]
             : [
                 { kind: 'readTurn', rows: 1 },
-                { kind: 'readRange', rows: 1 },
+                { kind: 'readLatestPage', rows: 1 },
               ]
           ).map((read) => JSON.stringify(read))
         )
       );
       expect(await cache.getHead()).toMatchObject({
         revision: 5,
-        start: first,
-        count: count + 1,
+        hasMoreOlder: tailOnly,
         checkpoint: 'synthetic-checkpoint-5',
       });
+      expect((await cache.getHead())?.turnIds).toHaveLength(tailOnly ? 41 : count + 1);
       const offline = createLocalRoostSessionDataFactory({
         incremental: true,
         workspaceId,
@@ -1001,7 +1452,7 @@ it.each([
           state: 'ready',
           turn: { status: 'seen' },
         });
-        expect(await offline.history.readAt(count)).toMatchObject({
+        expect(await offline.history.readTurn('synthetic-new-input')).toMatchObject({
           state: 'ready',
           turn: { id: 'synthetic-new-input' },
         });
@@ -1124,13 +1575,13 @@ it('retries a superseded incremental observation immediately and publishes only 
     const retry = await nextTimer();
     expect(retry.delay).toBe(0);
     expect(await cache.getHead()).toMatchObject({ revision: 1, checkpoint: 'checkpoint-1' });
-    expect((await cache.readRows(0, 2))?.map((row) => row.turn.items)).toEqual(
+    expect((await cache.readAllTurns())?.map((turn) => turn.items)).toEqual(
       entries.map((entry) => entry.items)
     );
     retry.callback();
     await complete;
     expect(await cache.getHead()).toMatchObject({ revision: 5, checkpoint: 'checkpoint-5' });
-    expect((await cache.readRows(0, 2))?.map((row) => row.turn.items)).toEqual(
+    expect((await cache.readAllTurns())?.map((turn) => turn.items)).toEqual(
       ['early', 'tail'].map((id) => [{ type: 'text', text: `current ${id}` }])
     );
   } finally {
@@ -1219,6 +1670,7 @@ it.each([1, 2, 3])(
     }));
     const data = createLocalRoostSessionDataFactory({
       incremental: true,
+      subscribeWake: h.subscribeWake,
       workspaceId: h.workspaceId,
       machineId: h.machineId,
       sendControl: async (request) => {
@@ -1226,11 +1678,17 @@ it.each([1, 2, 3])(
         const query = request.query;
         if (query.kind === 'readChanges')
           return h.reply(revision, { state: 'reset', checkpoint: `reset-${revision}` });
-        if (query.kind === 'readRange') {
-          expect(query.atCheckpoint).toBe(`reset-${revision}`);
+        if (query.kind === 'readOlderPage') {
+          expect(query.cursor).toBe('owner-80');
           return h.reply(
             revision,
-            entries.slice(query.from, query.to).map((turn) => ({ state: 'ready', turn }))
+            {
+              checkpoint: `reset-${revision}`,
+              rows: entries.slice(40, 80).map((turn) => createRoostDirectoryRow(undefined, turn)),
+              hasMoreOlder: true,
+              cursor: 'owner-40',
+            },
+            entries.slice(40, 80)
           );
         }
         if (query.kind !== 'readLatestPage') throw new Error('Recovery must not walk older pages');
@@ -1240,11 +1698,7 @@ it.each([1, 2, 3])(
           revision,
           {
             checkpoint: `reset-${revision}`,
-            startPosition: 80,
-            totalCount: 120,
-            rows: entries
-              .slice(80)
-              .map((turn, offset) => createRoostDirectoryRow(80 + offset, turn)),
+            rows: entries.slice(80).map((turn) => createRoostDirectoryRow(undefined, turn)),
             hasMoreOlder: true,
             cursor: 'owner-80',
           },
@@ -1264,18 +1718,19 @@ it.each([1, 2, 3])(
       expect(await h.cache.getHead()).toMatchObject({
         revision: 1,
         checkpoint: 'checkpoint-1',
-        start: 0,
+        hasMoreOlder: false,
       });
-      expect((await h.cache.readRows(0, 1))?.[0]?.turn).toEqual(h.entries[0]);
+      expect(await h.cache.readTurn(h.entries[0]!.id)).toEqual(h.entries[0]);
       releaseLatest.resolve();
       await committed.promise;
       expect(await h.cache.getHead()).toMatchObject({
         revision,
         checkpoint: `reset-${revision}`,
-        start: 80,
+        hasMoreOlder: true,
+        olderCursor: 'owner-80',
       });
-      expect(await h.cache.readRows(0, 1)).toBeUndefined();
-      expect((await h.cache.readRows(80, 120))?.map((row) => row.turn)).toEqual(entries.slice(80));
+      expect(await h.cache.readTurn(h.entries[0]!.id)).toBeUndefined();
+      expect((await h.cache.readPage(40))?.turns).toEqual(entries.slice(80));
       const latest = await data.history.readLatestDirectoryPage!(40);
       const older = await data.history.readOlderDirectoryPage!(latest.cursor!, 40);
       expect(older.rows.map((row) => row.turnId)).toEqual(
@@ -1285,7 +1740,12 @@ it.each([1, 2, 3])(
         state: 'ready',
         turn: entries[40],
       });
-      expect(await h.cache.getHead()).toMatchObject({ start: 40, checkpoint: `reset-${revision}` });
+      expect(await h.cache.getHead()).toMatchObject({
+        checkpoint: `reset-${revision}`,
+        hasMoreOlder: true,
+        olderCursor: 'owner-40',
+      });
+      expect((await h.cache.getHead())?.turnIds).toHaveLength(80);
     } finally {
       releaseLatest.resolve();
       observation.unsubscribe();
@@ -1375,7 +1835,8 @@ it.each(['valid', 'wrong-base', 'invalid-path', 'failed-repair'] as const)(
         expect(request.query).toEqual({
           kind: 'readChanges',
           checkpoint: 'patch-base',
-          includeBodiesFrom: 0,
+          includeBodies: true,
+          latestLimit: 40,
           withPatches: true,
         });
         return {
@@ -1436,13 +1897,13 @@ it.each(['valid', 'wrong-base', 'invalid-path', 'failed-repair'] as const)(
       if (mode !== 'valid') {
         await repairing.promise;
         expect(await cache.getHead()).toMatchObject({ checkpoint: 'patch-base', revision: 1 });
-        expect((await cache.readRows(0, 1))?.[0]?.turn).toEqual(entry);
+        expect(await cache.readTurn(entry.id)).toEqual(entry);
         releaseRepair.resolve();
       }
       if (mode === 'failed-repair') {
         await backoff.promise;
         expect(await cache.getHead()).toMatchObject({ checkpoint: 'patch-base', revision: 1 });
-        expect((await cache.readRows(0, 1))?.[0]?.turn).toEqual(entry);
+        expect(await cache.readTurn(entry.id)).toEqual(entry);
         return;
       }
       await committed.promise;
@@ -1451,7 +1912,7 @@ it.each(['valid', 'wrong-base', 'invalid-path', 'failed-repair'] as const)(
       const reopened = createRoostHistoryCache(scope);
       try {
         expect(await reopened.getHead()).toMatchObject({ checkpoint: 'patch-next', revision: 2 });
-        expect((await reopened.readRows(0, 1))?.[0]?.turn).toEqual(expected);
+        expect(await reopened.readTurn(entry.id)).toEqual(expected);
       } finally {
         reopened.dispose();
       }
@@ -1466,7 +1927,7 @@ it.each(['valid', 'wrong-base', 'invalid-path', 'failed-repair'] as const)(
   }
 );
 
-it('advances coherent streaming replies even while newer control revisions keep arriving', async () => {
+it('advances coherent streaming replies even while newer owner wakes keep arriving', async () => {
   Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
   const sessionId = 'synthetic-continuous-stream' as SessionId;
   const workspaceId = 'synthetic-workspace' as WorkspaceId;
@@ -1514,7 +1975,14 @@ it('advances coherent streaming replies even while newer control revisions keep 
   }) as typeof setTimeout);
   const clearTimer = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(() => {});
   const completions = new Map<number, () => void>();
+  let wake = () => {};
   const data = createLocalRoostSessionDataFactory({
+    subscribeWake: (listener) => {
+      wake = listener;
+      return () => {
+        wake = () => {};
+      };
+    },
     incremental: true,
     workspaceId,
     machineId,
@@ -1523,14 +1991,11 @@ it('advances coherent streaming replies even while newer control revisions keep 
         throw new Error('Streaming must advance within one observation reply');
       const atRevision = revision;
       expect(request.query.checkpoint).toBe(`checkpoint-${atRevision - 2}`);
-      expect(request.query.includeBodiesFrom).toBe(0);
+      expect(request.query.includeBodies).toBe(true);
+      expect(request.query.latestLimit).toBe(40);
       expect(request.query).not.toHaveProperty('withPatches');
       revision += 2;
-      const cursor = doc.getMap('roostHistoryCursor');
-      cursor.set('historyRevision', revision);
-      cursor.set('historyCount', 1);
-      cursor.set('historyChangeJson', JSON.stringify({ kind: 'changed', ids: [entry.id] }));
-      doc.commit();
+      wake();
       return {
         ok: true,
         responses: [
@@ -1572,7 +2037,7 @@ it('advances coherent streaming replies even while newer control revisions keep 
         revision: expected,
         checkpoint: `checkpoint-${expected}`,
       });
-      expect(doc.getMap('roostHistoryCursor').get('historyRevision')).toBe(expected + 2);
+      expect(revision).toBe(expected + 2);
       expect(await data.history.readTurn(entry.id)).toMatchObject({
         state: 'ready',
         turn: { items: [{ type: 'text', text: `chunk-${expected}` }] },
@@ -1588,206 +2053,93 @@ it('advances coherent streaming replies even while newer control revisions keep 
   }
 });
 
-it('adopts late owner capabilities and watches a quiet control document from the cached checkpoint', async () => {
-  Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-  const sessionId = 'synthetic-quiet-peer' as SessionId;
-  const workspaceId = 'synthetic-workspace' as WorkspaceId;
-  const machineId = 'synthetic-machine' as MachineId;
-  const entry: SessionHistoryInput = {
-    id: 'quiet-tail',
-    role: 'assistant',
-    timestamp: 'synthetic',
-    items: [{ type: 'text', text: 'before' }],
-  };
-  const cache = createRoostHistoryCache(
-    JSON.stringify(['local', workspaceId, machineId, sessionId])
-  );
-  const page = {
-    startPosition: 0,
-    totalCount: 1,
-    rows: [createRoostDirectoryRow(0, entry as never)],
-    hasMoreOlder: false,
-    cursor: null,
-  };
-  await cache.acceptPage({ ...page, checkpoint: 'checkpoint-1' }, [entry], 1);
-  const timers: (() => void)[] = [];
-  const timerWaiters: ((callback: () => void) => void)[] = [];
-  const nextTimer = () =>
-    timers.length
-      ? Promise.resolve(timers.shift()!)
-      : new Promise<() => void>((resolve) => timerWaiters.push(resolve));
-  const setTimer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
-    callback: () => void
-  ) => {
-    const waiter = timerWaiters.shift();
-    if (waiter) waiter(callback);
-    else timers.push(callback);
-    return callback as never;
-  }) as typeof setTimeout);
-  const clearTimer = vi.spyOn(globalThis, 'clearTimeout').mockImplementation((handle) => {
-    const i = timers.indexOf(handle as never);
-    if (i >= 0) timers.splice(i, 1);
-  });
-  let supports = false;
-  let wake: (() => void) | undefined;
-  const legacyVisited = Promise.withResolvers<void>();
-  const watching = Promise.withResolvers<void>();
-  const reply = Promise.withResolvers<void>();
+it('applies owner-pushed bodies after the machine capability arrives without another history read', async () => {
+  const h = await cachedRecoveryFixture('quiet-session', 1);
+  const timers = controlledRefreshTimers();
+  const opened = Promise.withResolvers<void>();
   const visible = Promise.withResolvers<void>();
-  const doc = new LoroDoc();
+  const finish = Promise.withResolvers<void>();
+  let supports = false;
+  let publish!: () => void;
   const data = createLocalRoostSessionDataFactory({
-    workspaceId,
-    machineId,
+    workspaceId: h.workspaceId,
+    machineId: h.machineId,
     incremental: () => supports,
-    watch: () => supports,
-    subscribeWake: (listener) => {
-      wake = listener;
-      return () => {
-        wake = undefined;
+    live: () => supports,
+    subscribeWake: h.subscribeWake,
+    sendControl: async (request, onResponse) => {
+      if (request.type !== 'session/history-subscription')
+        throw new Error('The pushed bodies should satisfy the read');
+      const { subscription } = request;
+      const end = {
+        type: 'session/history-subscription_response' as const,
+        sessionId: h.sessionId,
+        subscriptionId: subscription.id,
+        event: 'closed' as const,
       };
-    },
-    sendControl: async (request) => {
-      if (request.type !== 'session/history-read') throw new Error('Unexpected write');
-      const query = request.query;
-      if (query.kind === 'readLatestPage') {
-        if (!query.withCheckpoint) legacyVisited.resolve();
-        return {
-          ok: true,
-          responses: [
-            {
-              type: 'session/history-read_response',
-              sessionId,
-              success: true,
-              historyRevision: 1,
-              historyCount: 1,
-              result: { ...page, ...(query.withCheckpoint ? { checkpoint: 'checkpoint-1' } : {}) },
-              pageTurns: [entry],
-            },
-          ],
+      if (subscription.action === 'open') {
+        expect(subscription).toMatchObject({
+          checkpoint: 'checkpoint-1',
+          includeBodies: true,
+          latestLimit: 40,
+        });
+        const tail = {
+          ...h.entries[0]!,
+          items: [{ type: 'text' as const, text: 'after owner push' }],
         };
-      }
-      if (query.kind !== 'watchChanges') throw new Error('Expected independent owner observation');
-      expect(query).toMatchObject({
-        checkpoint: 'checkpoint-1',
-        includeBodiesFrom: 0,
-        waitMs: 15_000,
-      });
-      watching.resolve();
-      await reply.promise;
-      return {
-        ok: true,
-        responses: [
-          {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            historyRevision: 3,
-            historyCount: 1,
-            historyChange: { kind: 'changed', ids: [entry.id] },
-            result: {
-              state: 'ready',
+        const response = h.reply(3, {
+          state: 'ready',
+          checkpoint: 'checkpoint-3',
+          ids: [tail.id],
+          bodies: { changed: [tail], suffix: [] },
+        }).responses[0]!;
+        publish = () =>
+          onResponse?.({
+            ...end,
+            event: 'publication',
+            publication: {
               checkpoint: 'checkpoint-3',
-              ids: [entry.id],
-              bodies: {
-                changed: [
-                  { ...entry, items: [{ type: 'text', text: 'after missed owner changes' }] },
-                ],
-                suffix: [],
+              revision: 3,
+              delta: {
+                baseCheckpoint: 'checkpoint-1',
+                includeBodies: true,
+                latestLimit: 40,
+                response,
               },
             },
-          },
-        ],
-      };
+          });
+        opened.resolve();
+        await finish.promise;
+      } else finish.resolve();
+      return { ok: true, responses: [end] };
     },
-  })({ sessionId, doc, backendKind: 'roost' });
+  })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
   const observation = data.history.observe(() => {
-    void cache.getHead().then((head) => {
+    void h.cache.getHead().then((head) => {
       if (head?.revision === 3) visible.resolve();
     });
   });
   try {
     await observation.initial;
-    (await nextTimer())(); // Legacy owner observation before its capability row arrives.
-    await legacyVisited.promise;
     supports = true;
-    wake?.();
-    for (let i = 0; i < 3; i++) {
-      const next = await Promise.race([nextTimer(), watching.promise.then(() => null)]);
-      if (!next) break;
-      next();
-    }
-    await watching.promise;
-    reply.resolve();
+    h.publish(1);
+    await opened.promise;
+    publish();
+    (await timers.next()).callback();
     await visible.promise;
-    expect(await data.history.readTurn(entry.id)).toMatchObject({
-      state: 'ready',
-      turn: { items: [{ type: 'text', text: 'after missed owner changes' }] },
+    expect(await h.cache.readTurn(h.entries[0]!.id)).toMatchObject({
+      items: [{ type: 'text', text: 'after owner push' }],
     });
-    expect(await cache.getHead()).toMatchObject({ revision: 3, checkpoint: 'checkpoint-3' });
-    expect(doc.toJSON().roostHistoryCursor).toEqual({});
+    expect(await h.cache.getHead()).toMatchObject({ revision: 3, checkpoint: 'checkpoint-3' });
+    expect(h.doc.toJSON().roostHistoryCursor).toBeUndefined();
   } finally {
     observation.unsubscribe();
     data.dispose?.();
-    cache.dispose();
-    reply.resolve();
-    setTimer.mockRestore();
-    clearTimer.mockRestore();
+    h.cache.dispose();
+    finish.resolve();
+    timers.restore();
   }
 });
-
-it.each(['turns', 'consecutive page'])(
-  'retains change coverage after an unbound %s and repairs it without replaying patches',
-  async (write) => {
-    const h = await cachedRecoveryFixture(`binding-${write}`, 2);
-    const tail = { ...h.entries[1]!, items: [{ type: 'text' as const, text: 'oldA' }] };
-    const page = (checkpoint?: string) => ({
-      startPosition: 1,
-      totalCount: 2,
-      rows: [createRoostDirectoryRow(1, tail)],
-      hasMoreOlder: true,
-      cursor: 'older',
-      checkpoint,
-    });
-    try {
-      const prior = (await h.cache.getHead())!;
-      if (write === 'turns') await h.cache.updateTurns(2, 2, [tail]);
-      else await h.cache.acceptPage(page(), [tail], 2, { kind: 'changed', ids: [tail.id] });
-      const unbound = (await h.cache.getHead())!;
-      expect(unbound).toMatchObject({
-        revision: 2,
-        checkpoint: undefined,
-        recoveryCheckpoint: 'checkpoint-1',
-      });
-      expect((await h.cache.readRows(0, 2))?.map((row) => row.turn)).toEqual([h.entries[0], tail]);
-      expect(await h.cache.applyChanges(unbound, 3, 2, 'unbound-patch', undefined, [])).toBe(false);
-      expect(await h.cache.applyChanges(prior, 3, 2, 'stale-patch', undefined, [])).toBe(false);
-      await h.cache.acceptPage(page('checkpoint-2'), [tail], 2);
-      expect(await h.cache.getHead()).toEqual(unbound);
-      const target = { ...tail, items: [{ type: 'text' as const, text: 'oldAB' }] };
-      expect(
-        await h.cache.applyChanges(
-          unbound,
-          3,
-          2,
-          'checkpoint-3',
-          undefined,
-          [{ position: 1, turn: target }],
-          true
-        )
-      ).toBe(true);
-      expect(await h.cache.getHead()).toMatchObject({
-        checkpoint: 'checkpoint-3',
-        recoveryCheckpoint: undefined,
-      });
-      expect((await h.cache.readRows(0, 2))?.map((row) => row.turn)).toEqual([
-        h.entries[0],
-        target,
-      ]);
-    } finally {
-      h.cache.dispose();
-    }
-  }
-);
 
 it.each([
   [undefined, 1],
@@ -1815,14 +2167,14 @@ it.each([
         revision
       );
       expect(await h.cache.getHead()).toEqual(prior);
-      expect((await h.cache.readRows(119, 120))?.[0]?.turn).toEqual(h.entries[119]);
+      expect(await h.cache.readTurn(h.entries[119]!.id)).toEqual(h.entries[119]);
       const target = { ...tail, items: [{ type: 'text' as const, text: 'verified next' }] };
       expect(
-        await h.cache.applyChanges(prior, 2, 120, 'checkpoint-2', undefined, [
-          { position: 119, turn: target },
-        ])
+        await h.cache.applyChanges(prior, 2, 'checkpoint-2', {
+          changedTurns: [target],
+        })
       ).toBe(true);
-      expect((await h.cache.readRows(119, 120))?.[0]?.turn).toEqual(target);
+      expect(await h.cache.readTurn(h.entries[119]!.id)).toEqual(target);
     } finally {
       h.cache.dispose();
     }
@@ -1832,14 +2184,14 @@ it.each([
 it('uses complete bodies to repair an unbound window, then resumes patches from the repaired base', async () => {
   const h = await cachedRecoveryFixture('repair-then-patch', 120);
   const tail = { ...h.entries[119]!, items: [{ type: 'text' as const, text: 'oldA' }] };
-  await h.cache.updateTurns(2, 120, [tail]);
+  await h.cache.updateTurns(2, [tail]);
   const timers = controlledRefreshTimers();
   const repaired = Promise.withResolvers<void>();
   const patched = Promise.withResolvers<void>();
   const data = createLocalRoostSessionDataFactory({
     incremental: true,
     patches: true,
-    watch: true,
+    subscribeWake: h.subscribeWake,
     workspaceId: h.workspaceId,
     machineId: h.machineId,
     sendControl: async (request) => {
@@ -1854,7 +2206,7 @@ it('uses complete bodies to repair an unbound window, then resumes patches from 
           bodies: { changed: [tail], suffix: [] },
         });
       }
-      if (query.kind !== 'watchChanges') throw new Error('Unexpected page or body fetch');
+      if (query.kind !== 'readChanges') throw new Error('Unexpected page or body fetch');
       expect(query).toMatchObject({ checkpoint: 'checkpoint-2', withPatches: true });
       return h.reply(3, {
         state: 'ready',
@@ -1890,12 +2242,11 @@ it('uses complete bodies to repair an unbound window, then resumes patches from 
     (await timers.next()).callback();
     await repaired.promise;
     expect(await h.cache.readTurn(tail.id)).toEqual(tail);
+    h.publish(3);
     (await timers.next()).callback();
     await patched.promise;
     expect((await h.cache.readTurn(tail.id))?.items).toEqual([{ type: 'text', text: 'oldAB' }]);
-    expect((await h.cache.readRows(0, 119))?.map((row) => row.turn)).toEqual(
-      h.entries.slice(0, 119)
-    );
+    expect((await h.cache.readAllTurns())?.slice(0, 119)).toEqual(h.entries.slice(0, 119));
   } finally {
     observation.unsubscribe();
     data.dispose?.();
@@ -1904,76 +2255,79 @@ it('uses complete bodies to repair an unbound window, then resumes patches from 
   }
 });
 
-it('isolates persisted legacy heads and concurrent old-page writes from patch-capable caches', async () => {
-  Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-  const scope = 'synthetic-old-tab';
-  const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('lody:roost-history-v1', 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore('heads');
-      const rows = request.result.createObjectStore('rows', {
-        keyPath: ['scope', 'slot', 'position'],
-      });
-      rows.createIndex('turn', ['scope', 'slot', 'turnId'], { unique: true });
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-  const initial: SessionHistoryInput = {
-    id: 'tail',
-    role: 'assistant',
-    timestamp: 'synthetic',
-    items: [{ type: 'text', text: 'base' }],
-  };
-  const advanced: SessionHistoryInput = { ...initial, items: [{ type: 'text', text: 'baseA' }] };
-  const legacyWrite = (turn: SessionHistoryInput) =>
-    new Promise<void>((resolve, reject) => {
-      const tx = legacy.transaction(['heads', 'rows'], 'readwrite');
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error);
-      tx.objectStore('heads').put(
-        { revision: 2, count: 1, start: 0, slot: 0, checkpoint: 'checkpoint-1' },
-        [scope, 'head']
-      );
-      tx.objectStore('rows').put({
-        scope,
-        slot: 0,
-        position: 0,
-        turnId: turn.id,
-        turn,
-        row: createRoostDirectoryRow(0, turn as never),
-      });
+it.each(['v1', 'v2', 'v3'])(
+  'isolates persisted %s heads and concurrent old-page writes from Native publication caches',
+  async (version) => {
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const scope = 'synthetic-old-tab';
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(`lody:roost-history-${version}`, 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('heads');
+        const rows = request.result.createObjectStore('rows', {
+          keyPath: ['scope', 'slot', 'position'],
+        });
+        rows.createIndex('turn', ['scope', 'slot', 'turnId'], { unique: true });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
     });
-  const cache = createRoostHistoryCache(scope);
-  try {
-    await legacyWrite(advanced);
-    expect(await cache.getHead()).toBeUndefined();
-    await cache.acceptPage(
-      {
-        checkpoint: 'checkpoint-1',
-        startPosition: 0,
-        totalCount: 1,
-        rows: [createRoostDirectoryRow(0, initial as never)],
-        hasMoreOlder: false,
-        cursor: null,
-      },
-      [initial],
-      1
-    );
-    const prior = (await cache.getHead())!;
-    await legacyWrite({ ...initial, items: [{ type: 'text', text: 'baseAA' }] });
-    expect(
-      await cache.applyChanges(prior, 2, 1, 'checkpoint-2', undefined, [
-        { position: 0, turn: advanced },
-      ])
-    ).toBe(true);
-    expect((await cache.readRows(0, 1))?.[0]?.turn).toEqual(advanced);
-    expect(await cache.getHead()).toMatchObject({ revision: 2, checkpoint: 'checkpoint-2' });
-  } finally {
-    cache.dispose();
-    legacy.close();
+    const initial: SessionHistoryInput = {
+      id: 'tail',
+      role: 'assistant',
+      timestamp: 'synthetic',
+      items: [{ type: 'text', text: 'base' }],
+    };
+    const advanced: SessionHistoryInput = { ...initial, items: [{ type: 'text', text: 'baseA' }] };
+    const legacyWrite = (turn: SessionHistoryInput) =>
+      new Promise<void>((resolve, reject) => {
+        const tx = legacy.transaction(['heads', 'rows'], 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.objectStore('heads').put(
+          { revision: 2, count: 1, start: 0, slot: 0, checkpoint: 'checkpoint-1' },
+          [scope, 'head']
+        );
+        tx.objectStore('rows').put({
+          scope,
+          slot: 0,
+          position: 0,
+          turnId: turn.id,
+          turn,
+          row: createRoostDirectoryRow(0, turn as never),
+        });
+      });
+    const cache = createRoostHistoryCache(scope);
+    try {
+      await legacyWrite(advanced);
+      expect(await cache.getHead()).toBeUndefined();
+      await cache.acceptPage(
+        {
+          checkpoint: 'checkpoint-1',
+          startPosition: 0,
+          totalCount: 1,
+          rows: [createRoostDirectoryRow(0, initial as never)],
+          hasMoreOlder: false,
+          cursor: null,
+        },
+        [initial],
+        1
+      );
+      const prior = (await cache.getHead())!;
+      await legacyWrite({ ...initial, items: [{ type: 'text', text: 'baseAA' }] });
+      expect(
+        await cache.applyChanges(prior, 2, 'checkpoint-2', {
+          changedTurns: [advanced],
+        })
+      ).toBe(true);
+      expect(await cache.readTurn(initial.id)).toEqual(advanced);
+      expect(await cache.getHead()).toMatchObject({ revision: 2, checkpoint: 'checkpoint-2' });
+    } finally {
+      cache.dispose();
+      legacy.close();
+    }
   }
-});
+);
 
 it('rolls back incomplete cache repairs and removes a truncated suffix with its checkpoint', async () => {
   Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
@@ -2000,26 +2354,44 @@ it('rolls back incomplete cache repairs and removes a truncated suffix with its 
     const original = await cache.getHead();
     if (!original) throw new Error('Missing head');
     await expect(
-      cache.applyChanges(original, 3, 4, 'checkpoint-3', 2, [{ position: 3, turn: entries[0]! }])
+      cache.applyChanges(original, 3, 'checkpoint-3', {
+        structure: true,
+        changedTurns: [],
+        latestPage: {
+          checkpoint: 'checkpoint-3',
+          rows: [createRoostDirectoryRow(undefined, entries[1]!)],
+          hasMoreOlder: false,
+          cursor: null,
+        },
+        latestTurns: [entries[0]!],
+      })
     ).rejects.toThrow();
     expect(await cache.getHead()).toEqual(original);
-    expect((await cache.readRows(0, 3))?.map((row) => row.turn.id)).toEqual([
+    expect((await cache.readAllTurns())?.map((turn) => turn.id)).toEqual([
       'first',
       'second',
       'third',
     ]);
-    expect(await cache.applyChanges(original, 5, 1, 'checkpoint-5', 1, [])).toBe(true);
+    expect(
+      await cache.applyChanges(original, 5, 'checkpoint-5', {
+        structure: true,
+        removedIds: ['second', 'third'],
+        changedTurns: [],
+      })
+    ).toBe(true);
     expect(await cache.getHead()).toMatchObject({
       revision: 5,
-      count: 1,
+      turnIds: ['first'],
       checkpoint: 'checkpoint-5',
     });
-    expect((await cache.readRows(0, 1))?.[0]?.turn.id).toBe('first');
+    expect((await cache.readAllTurns())?.map((turn) => turn.id)).toEqual(['first']);
     expect(await cache.readAffected(['second', 'third'])).toEqual([]);
-    expect(await cache.applyChanges(original, 6, 1, 'stale-checkpoint', undefined, [])).toBe(false);
+    expect(await cache.applyChanges(original, 6, 'stale-checkpoint', { changedTurns: [] })).toBe(
+      false
+    );
     expect(await cache.getHead()).toMatchObject({
       revision: 5,
-      count: 1,
+      turnIds: ['first'],
       checkpoint: 'checkpoint-5',
     });
   } finally {
@@ -2087,14 +2459,16 @@ async function cachedRecoveryFixture(name: string, count: number, first = 0) {
     1
   );
   const doc = new LoroDoc();
-  const publish = (revision: number, ids = [entries.at(-1)!.id]) => {
-    const cursor = doc.getMap('roostHistoryCursor');
-    cursor.set('historyRevision', revision);
-    cursor.set('historyCount', count);
-    cursor.set('historyChangeJson', JSON.stringify({ kind: 'changed', ids }));
-    doc.commit();
+  const wakes = new Set<() => void>();
+  const publish = (_revision: number, _ids?: string[]) => {
+    for (const wake of wakes) wake();
   };
-  publish(1);
+  const subscribeWake = (wake: () => void) => {
+    wakes.add(wake);
+    return () => {
+      wakes.delete(wake);
+    };
+  };
   const reply = (revision: number, result: unknown, pageTurns?: SessionHistoryInput[]) => ({
     ok: true as const,
     responses: [
@@ -2109,92 +2483,547 @@ async function cachedRecoveryFixture(name: string, count: number, first = 0) {
       },
     ],
   });
-  return { sessionId, workspaceId, machineId, entries, cache, doc, publish, reply };
+  return { sessionId, workspaceId, machineId, entries, cache, doc, publish, subscribeWake, reply };
 }
 
-it('keeps a local idle watch healthy through the desktop deadline and immediately receives the next reply', async () => {
-  const h = await cachedRecoveryFixture('idle-watch', 1);
+it('renews an idle local subscription from the applied checkpoint and closes it with its observer', async () => {
+  const h = await cachedRecoveryFixture('idle-subscription', 1);
   const timers = controlledRefreshTimers();
-  const visible = Promise.withResolvers<void>();
-  const outcomes: string[] = [];
-  const waits = new Set<() => void>();
-  let revision = 1;
+  const opens = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const releases = opens.map(() => Promise.withResolvers<void>());
+  const seenIds: string[] = [];
+  const stop = Promise.withResolvers<string>();
+  const applied = Promise.withResolvers<void>();
   const data = createLocalRoostSessionDataFactory({
     incremental: true,
-    watch: true,
+    live: true,
     workspaceId: h.workspaceId,
     machineId: h.machineId,
-    sendControl: (request) => {
-      if (request.type !== 'session/history-read' || request.query.kind !== 'watchChanges')
-        throw new Error('Unexpected request');
-      const query = request.query;
-      return new Promise((resolve) => {
-        const finish = () => {
-          clearTimeout(deadline);
-          clearTimeout(idle);
-          waits.delete(finish);
-          outcomes.push(revision === 1 ? 'idle' : 'changed');
-          resolve(
-            h.reply(revision, {
-              state: 'ready',
-              checkpoint: `checkpoint-${revision}`,
-              ids: revision === 1 ? [] : [h.entries[0]!.id],
-              ...(revision === 1
-                ? {}
-                : {
-                    bodies: {
-                      changed: [
-                        { ...h.entries[0], items: [{ type: 'text', text: 'fresh reply' }] },
-                      ],
-                      suffix: [],
-                    },
-                  }),
-            })
-          );
-        };
-        const deadline = setTimeout(() => {
-          clearTimeout(idle);
-          waits.delete(finish);
-          outcomes.push('request_timeout');
-          resolve({ ok: false, error: 'request_timeout' });
-        }, resolveLocalSessionControlTimeoutMs(request));
-        const idle = setTimeout(finish, query.waitMs);
-        waits.add(finish);
+    sendControl: async (request, onResponse) => {
+      if (request.type === 'session/history-read') {
+        if (request.query.kind !== 'readChanges') throw new Error('Unexpected history query');
+        return h.reply(2, {
+          state: 'ready',
+          checkpoint: 'checkpoint-2',
+          ids: [h.entries[0]!.id],
+          bodies: {
+            changed: [{ ...h.entries[0], items: [{ type: 'text', text: 'fresh reply' }] }],
+            suffix: [],
+          },
+        });
+      }
+      if (request.type !== 'session/history-subscription') throw new Error('Unexpected request');
+      const { subscription } = request;
+      const end = {
+        type: 'session/history-subscription_response' as const,
+        sessionId: h.sessionId,
+        subscriptionId: subscription.id,
+        event: 'closed' as const,
+      };
+      if (subscription.action === 'close') {
+        stop.resolve(subscription.id);
+        return { ok: true, responses: [end] };
+      }
+      const index = seenIds.push(subscription.id) - 1;
+      expect(resolveLocalSessionControlTimeoutMs(request)).toBeGreaterThan(45_000);
+      expect(subscription.checkpoint).toBe('checkpoint-1');
+      onResponse?.({
+        ...end,
+        event: 'publication',
+        publication: { checkpoint: `checkpoint-${index + 1}`, revision: index + 1 },
       });
+      opens[index]!.resolve();
+      await releases[index]!.promise;
+      return { ok: true, responses: [end] };
     },
   })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
   const observation = data.history.observe(() => {
     void h.cache.getHead().then((head) => {
-      if (head?.revision === 2) visible.resolve();
+      if (head?.revision === 2) applied.resolve();
     });
   });
   try {
     await observation.initial;
+    await opens[0]!.promise;
+    releases[0]!.resolve();
     (await timers.next()).callback();
-    const deadline = await timers.next();
-    const idle = await timers.next();
-    // Execute the first actual deadline, so the former 10s policy fails here.
-    (deadline.delay < idle.delay ? deadline : idle).callback();
-    expect(outcomes).toEqual(['idle']);
+    await opens[1]!.promise;
     (await timers.next()).callback();
-    await timers.next(); // The next request's deadline.
-    await timers.next(); // Its parked idle watch.
-    revision = 2;
-    for (const finish of [...waits]) finish();
-    await visible.promise;
+    await applied.promise;
     expect(await data.history.readAt(0)).toMatchObject({
       state: 'ready',
       turn: { items: [{ text: 'fresh reply' }] },
     });
-    expect(outcomes).toEqual(['idle', 'changed']);
+    observation.unsubscribe();
+    expect(await stop.promise).toBe(seenIds[1]);
   } finally {
     observation.unsubscribe();
     data.dispose?.();
     h.cache.dispose();
-    for (const finish of [...waits]) finish();
+    for (const release of releases) release.resolve();
     timers.restore();
   }
 });
+
+it.each(['edit', 'append'] as const)(
+  'applies a shared history %s without rebuilding both views',
+  async (kind) => {
+    const h = await cachedRecoveryFixture('shared-' + kind, 2);
+    const timers = controlledRefreshTimers();
+    const appended = kind === 'append';
+    const from = appended ? 2 : undefined;
+    const turn = {
+      ...h.entries[1]!,
+      ...(appended ? { id: 'appended' } : {}),
+      items: [{ type: 'text' as const, text: 'new reply' }],
+    };
+    const count = appended ? 3 : 2;
+    const ids = appended ? [] : [turn.id];
+    const head = { checkpoint: 'checkpoint-2', revision: 2 };
+    function openWindow() {
+      const online = Promise.withResolvers<() => void>();
+      const changed = Promise.withResolvers<void>();
+      const changes: SessionDataChange[] = [];
+      const openSubscriptions = new Map<string, () => void>();
+      const data = createLocalRoostSessionDataFactory({
+        incremental: true,
+        live: true,
+        workspaceId: h.workspaceId,
+        machineId: h.machineId,
+        sendControl: async (request, onEvent) => {
+          if (request.type === 'session/history-subscription') {
+            if (request.subscription.action === 'close') {
+              openSubscriptions.get(request.subscription.id)?.();
+              openSubscriptions.delete(request.subscription.id);
+              return {
+                ok: true,
+                responses: [
+                  {
+                    type: 'session/history-subscription_response',
+                    sessionId: request.sessionId,
+                    subscriptionId: request.subscription.id,
+                    event: 'closed',
+                  },
+                ],
+              };
+            }
+            const done = Promise.withResolvers<void>();
+            openSubscriptions.set(request.subscription.id, () => done.resolve());
+            online.resolve(() =>
+              onEvent?.({
+                type: 'session/history-subscription_response',
+                sessionId: request.sessionId,
+                subscriptionId: request.subscription.id,
+                event: 'publication',
+                publication: head,
+              })
+            );
+            await done.promise;
+            return {
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-subscription_response',
+                  sessionId: request.sessionId,
+                  subscriptionId: request.subscription.id,
+                  event: 'closed',
+                },
+              ],
+            };
+          }
+          if (request.type === 'session/history-read') {
+            if (request.query.kind !== 'readChanges') throw new Error('Unexpected owner read');
+            expect(request.query.checkpoint).toBe('checkpoint-1');
+            const nextTurns = appended ? [...h.entries, turn] : [h.entries[0]!, turn];
+            return {
+              ok: true,
+              responses: [
+                {
+                  ...h.reply(2, {
+                    state: 'ready',
+                    checkpoint: head.checkpoint,
+                    ...(appended ? { structure: true as const } : {}),
+                    ids,
+                    bodies: {
+                      changed: appended ? [] : [turn],
+                      ...(appended
+                        ? {
+                            latestPage: {
+                              checkpoint: head.checkpoint,
+                              rows: nextTurns.map((entry) =>
+                                createRoostDirectoryRow(undefined, entry)
+                              ),
+                              hasMoreOlder: false,
+                              cursor: null,
+                            },
+                            latestTurns: nextTurns,
+                          }
+                        : { suffix: [] }),
+                    },
+                  }).responses[0]!,
+                  historyCount: count,
+                },
+              ],
+            };
+          }
+          throw new Error('Unexpected write');
+        },
+      })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
+      const observation = data.history.observe((event) => {
+        changes.push(event);
+        changed.resolve();
+      });
+      return { data, observation, publish: online.promise, changed: changed.promise, changes };
+    }
+    const first = openWindow();
+    const second = openWindow();
+    try {
+      await Promise.all([first.observation.initial, second.observation.initial]);
+      (await first.publish)();
+      (await timers.next()).callback();
+      await first.changed;
+      (await second.publish)();
+      await second.changed;
+      expect(second.changes).toEqual(
+        appended ? [{ kind: 'structure' }] : [{ kind: 'changed', ids }]
+      );
+      expect(await second.data.history.readAt(count - 1)).toEqual({ state: 'ready', turn });
+      expect(await second.data.history.readAt(0)).toEqual({ state: 'ready', turn: h.entries[0] });
+    } finally {
+      for (const view of [first, second]) {
+        view.observation.unsubscribe();
+        view.data.dispose();
+      }
+      h.cache.dispose();
+      timers.restore();
+    }
+  }
+);
+
+it.each([false, true])(
+  'loads a pending older page through shared tail edits (older turn also edited: %s)',
+  async (editOlder) => {
+    const h = await cachedRecoveryFixture('in-flight-older-' + editOlder, 41, 1);
+    const timers = controlledRefreshTimers();
+    const older = h.entries[0]!;
+    const tail = h.entries.at(-1)!;
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const patched = {
+      ...older,
+      items: [{ type: 'text' as const, text: 'edited earlier turn' }],
+    };
+    let revision = 1;
+    let olderReads = 0;
+    const open = () => {
+      const online = Promise.withResolvers<(revision: number) => void>();
+      let applied = Promise.withResolvers<void>();
+      const openSubscriptions = new Map<string, () => void>();
+      const data = createLocalRoostSessionDataFactory({
+        workspaceId: h.workspaceId,
+        machineId: h.machineId,
+        incremental: true,
+        live: true,
+        sendControl: async (request, onEvent) => {
+          if (request.type === 'session/history-subscription') {
+            if (request.subscription.action === 'close') {
+              openSubscriptions.get(request.subscription.id)?.();
+              openSubscriptions.delete(request.subscription.id);
+              return {
+                ok: true,
+                responses: [
+                  {
+                    type: 'session/history-subscription_response',
+                    sessionId: request.sessionId,
+                    subscriptionId: request.subscription.id,
+                    event: 'closed',
+                  },
+                ],
+              };
+            }
+            const done = Promise.withResolvers<void>();
+            openSubscriptions.set(request.subscription.id, () => done.resolve());
+            online.resolve((next) =>
+              onEvent?.({
+                type: 'session/history-subscription_response',
+                sessionId: request.sessionId,
+                subscriptionId: request.subscription.id,
+                event: 'publication',
+                publication: { checkpoint: `checkpoint-${next}`, revision: next },
+              })
+            );
+            await done.promise;
+            return {
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-subscription_response',
+                  sessionId: request.sessionId,
+                  subscriptionId: request.subscription.id,
+                  event: 'closed',
+                },
+              ],
+            };
+          }
+          if (request.type === 'session/history-read') {
+            if (request.query.kind === 'readOlderPage') {
+              const readIndex = ++olderReads;
+              const targetRevision = readIndex === 1 ? 1 : revision;
+              const turnToReturn = editOlder && targetRevision > 1 ? patched : older;
+              if (readIndex === 1) {
+                started.resolve();
+                await gate.promise;
+              }
+              return {
+                ok: true,
+                responses: [
+                  h.reply(
+                    targetRevision,
+                    {
+                      checkpoint: `checkpoint-${targetRevision}`,
+                      rows: [createRoostDirectoryRow(undefined, turnToReturn)],
+                      hasMoreOlder: false,
+                      cursor: null,
+                    },
+                    [turnToReturn]
+                  ).responses[0]!,
+                ],
+              };
+            }
+            if (request.query.kind !== 'readChanges') throw new Error('Unexpected owner read');
+            return {
+              ok: true,
+              responses: [
+                h.reply(revision, {
+                  state: 'ready',
+                  checkpoint: `checkpoint-${revision}`,
+                  ids: editOlder && revision === 2 ? [tail.id, older.id] : [tail.id],
+                  bodies: {
+                    changed: [
+                      { ...tail, items: [{ type: 'text', text: `Agent output ${revision}` }] },
+                      ...(editOlder && revision === 2 ? [patched] : []),
+                    ],
+                    suffix: [],
+                  },
+                }).responses[0]!,
+              ],
+            };
+          }
+          throw new Error('Unexpected write');
+        },
+      })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
+      const history = {
+        ...data.history,
+        observe: (listener: (change: SessionDataChange) => void) =>
+          data.history.observe((change) => {
+            listener(change);
+            if (change.kind === 'changed' && change.ids.includes(tail.id)) applied.resolve();
+          }),
+      };
+      return {
+        data,
+        history,
+        publish: online.promise,
+        nextChange() {
+          applied = Promise.withResolvers();
+          return applied.promise;
+        },
+      };
+    };
+    const source = open();
+    const observation = source.history.observe(() => {});
+    const destination = open();
+    const view = createConversationViewFromReader(destination.history, {
+      sessionId: h.sessionId,
+      tailKeep: 0,
+      scheduleIdle: () => () => {},
+    });
+    try {
+      const [publishSource, publishDestination] = await Promise.all([
+        source.publish,
+        destination.publish,
+      ]);
+      const loading = view.loadOlder!();
+      const outcome = loading.catch((error: Error) => error.name);
+      await started.promise;
+      for (const next of [2, 3]) {
+        const applied = source.nextChange();
+        revision = next;
+        publishSource(next);
+        (await timers.next()).callback();
+        await applied;
+      }
+      const adopted = destination.nextChange();
+      publishDestination(revision);
+      await adopted;
+      gate.resolve();
+
+      if (editOlder) {
+        expect(await outcome).toBe('HistoryRefreshSupersededError');
+        expect(view.indexOf(older.id)).toBe(-1);
+        expect(await h.cache.readTurn(older.id)).toBeUndefined();
+        expect(await view.loadOlder!()).toBe(true);
+      } else {
+        expect(await outcome).toBe(true);
+      }
+      expect(view.indexOf(older.id)).toBe(0);
+      expect(await destination.history.readTurn(older.id)).toEqual({
+        state: 'ready',
+        turn: editOlder ? patched : older,
+      });
+      expect(await h.cache.getHead()).toMatchObject({
+        checkpoint: 'checkpoint-3',
+        hasMoreOlder: false,
+      });
+      expect((await h.cache.getHead())?.turnIds[0]).toBe(older.id);
+    } finally {
+      gate.resolve();
+      view.dispose();
+      observation.unsubscribe();
+      source.data.dispose();
+      destination.data.dispose();
+      h.cache.dispose();
+      timers.restore();
+    }
+  }
+);
+
+it.each([1, 9])(
+  'adopts a shared history reset at revision %i in both open windows',
+  async (revision) => {
+    const h = await cachedRecoveryFixture('shared-reset-' + revision, 120, 80);
+    const timers = controlledRefreshTimers();
+    const old = h.entries;
+    const current = old.map((turn) => ({
+      ...turn,
+      items: [{ type: 'text' as const, text: 'current generation' }],
+    }));
+    const checkpoint = 'current-generation';
+    const page = (turns: SessionHistoryInput[], checkpoint: string) => ({
+      checkpoint,
+      startPosition: 80,
+      totalCount: turns.length,
+      hasMoreOlder: true,
+      cursor: '80',
+      rows: turns.slice(80).map((turn, index) => createRoostDirectoryRow(80 + index, turn)),
+    });
+    expect(await h.cache.acceptPage(page(old, 'retired-8'), old.slice(80), 8)).toBe(true);
+    let reset = false;
+    const lateReadStarted = Promise.withResolvers<void>();
+    const releaseLateRead = Promise.withResolvers<void>();
+    function openWindow() {
+      const subscribed = Promise.withResolvers<() => void>();
+      const release = Promise.withResolvers<void>();
+      const updated = Promise.withResolvers<void>();
+      const updates: SessionDataChange[] = [];
+      const data = createLocalRoostSessionDataFactory({
+        incremental: true,
+        live: true,
+        workspaceId: h.workspaceId,
+        machineId: h.machineId,
+        sendControl: async (request, publish) => {
+          if (request.type === 'session/history-subscription') {
+            const { subscription } = request;
+            const envelope = {
+              type: 'session/history-subscription_response' as const,
+              sessionId: h.sessionId,
+              subscriptionId: subscription.id,
+            };
+            if (subscription.action === 'open') {
+              expect(subscription.checkpoint).toBe('retired-8');
+              subscribed.resolve(() =>
+                publish?.({
+                  ...envelope,
+                  event: 'publication',
+                  publication: { checkpoint, revision },
+                })
+              );
+              await release.promise;
+            } else release.resolve();
+            return { ok: true, responses: [{ ...envelope, event: 'closed' as const }] };
+          }
+          if (request.type !== 'session/history-read')
+            throw new Error('Unexpected history mutation');
+          const query = request.query;
+          if (query.kind === 'readTurn') {
+            const { turnId } = query;
+            if (!reset && turnId === old[1]!.id) {
+              lateReadStarted.resolve();
+              await releaseLateRead.promise;
+              return h.reply(8, { state: 'ready', turn: old[1] });
+            }
+            return h.reply(reset ? revision : 8, {
+              state: 'ready',
+              turn: (reset ? current : old).find((turn) => turn.id === turnId),
+            });
+          }
+          if (query.kind === 'readChanges') {
+            expect(query.checkpoint).toBe('retired-8');
+            return h.reply(revision, { state: 'reset', checkpoint });
+          }
+          expect(query.kind).toBe('readLatestPage');
+          return h.reply(revision, page(current, checkpoint), current.slice(80));
+        },
+      })({ sessionId: h.sessionId, doc: new LoroDoc(), backendKind: 'roost' });
+      const observation = data.history.observe((change) => {
+        updates.push(change);
+        void h.cache.getHead().then((head) => {
+          if (head?.checkpoint === checkpoint) updated.resolve();
+        });
+      });
+      return {
+        data,
+        observation,
+        subscribed,
+        updated,
+        updates,
+        dispose: () => {
+          observation.unsubscribe();
+          data.dispose?.();
+          release.resolve();
+        },
+      };
+    }
+    const first = openWindow();
+    const second = openWindow();
+    try {
+      await Promise.all([first.observation.initial, second.observation.initial]);
+      const [publishFirst, publishSecond] = await Promise.all([
+        first.subscribed.promise,
+        second.subscribed.promise,
+      ]);
+      expect(await second.data.history.readTurn(old[0]!.id)).toMatchObject({ turn: old[0] });
+      const inFlight = expect(second.data.history.readTurn(old[1]!.id)).rejects.toThrow(
+        /superseded/
+      );
+      await lateReadStarted.promise;
+      reset = true;
+      publishFirst();
+      (await timers.next()).callback();
+      await first.updated.promise;
+      const beforeSecond = second.updates.length;
+      publishSecond();
+      await second.updated.promise;
+      expect(second.updates).toHaveLength(beforeSecond + 1);
+      releaseLateRead.resolve();
+      await inFlight;
+
+      expect(await h.cache.getHead()).toMatchObject({ revision, checkpoint });
+      expect(await second.data.history.readTurn(old[0]!.id)).toMatchObject({ turn: current[0] });
+      expect(await second.data.history.readTurn(old[1]!.id)).toMatchObject({ turn: current[1] });
+      publishSecond();
+      await second.data.history.readLatestDirectoryPage(40);
+      expect(second.updates).toHaveLength(beforeSecond + 1);
+      expect(timers.pending()).toHaveLength(0);
+    } finally {
+      first.dispose();
+      second.dispose();
+      releaseLateRead.resolve();
+      h.cache.dispose();
+      timers.restore();
+    }
+  }
+);
 
 it('commits a bounded reset while the owner keeps writing, then catches up incrementally', async () => {
   const h = await cachedRecoveryFixture('streaming-reset', 120);
@@ -2209,6 +3038,7 @@ it('commits a bounded reset while the owner keeps writing, then catches up incre
   const data = createLocalRoostSessionDataFactory({
     incremental: true,
     patches: true,
+    subscribeWake: h.subscribeWake,
     workspaceId: h.workspaceId,
     machineId: h.machineId,
     sendControl: async (request) => {
@@ -2253,7 +3083,7 @@ it('commits a bounded reset while the owner keeps writing, then catches up incre
     (await timers.next()).callback();
     await committed2.promise;
     expect(await h.cache.getHead()).toMatchObject({
-      start: 80,
+      hasMoreOlder: true,
       revision: 2,
       checkpoint: 'checkpoint-2',
     });
@@ -2268,13 +3098,11 @@ it('commits a bounded reset while the owner keeps writing, then catches up incre
       turn: nextTail,
     });
     expect(await h.cache.getHead()).toMatchObject({
-      start: 80,
+      hasMoreOlder: true,
       revision: 3,
       checkpoint: 'checkpoint-3',
     });
-    expect((await h.cache.readRows(80, 119))?.map((row) => row.turn)).toEqual(
-      entries.slice(80, 119)
-    );
+    expect((await h.cache.readPage(40))?.turns.slice(0, 39)).toEqual(entries.slice(80, 119));
     expect(await h.cache.readTurn(entries[0]!.id)).toBeUndefined();
   } finally {
     observation.unsubscribe();
@@ -2290,17 +3118,15 @@ it('rejects a late reset window after another tab advances the durable cache', a
     const prior = (await h.cache.getHead())!;
     const next = { ...h.entries[119]!, items: [{ type: 'text' as const, text: 'newer tab' }] };
     expect(
-      await h.cache.applyChanges(prior, 3, 120, 'checkpoint-3', undefined, [
-        { position: 119, turn: next },
-      ])
+      await h.cache.applyChanges(prior, 3, 'checkpoint-3', {
+        changedTurns: [next],
+      })
     ).toBe(true);
     expect(
       await h.cache.acceptPage(
         {
           checkpoint: 'checkpoint-4',
-          startPosition: 80,
-          totalCount: 120,
-          rows: h.entries.slice(80).map((turn, index) => createRoostDirectoryRow(80 + index, turn)),
+          rows: h.entries.slice(80).map((turn) => createRoostDirectoryRow(undefined, turn)),
           hasMoreOlder: true,
           cursor: 'owner-80',
         },
@@ -2311,10 +3137,126 @@ it('rejects a late reset window after another tab advances the durable cache', a
         prior
       )
     ).toBe(false);
-    expect(await h.cache.getHead()).toMatchObject({ checkpoint: 'checkpoint-3', start: 0 });
+    expect(await h.cache.getHead()).toMatchObject({
+      checkpoint: 'checkpoint-3',
+      hasMoreOlder: false,
+    });
     expect(await h.cache.readTurn(next.id)).toEqual(next);
   } finally {
     h.cache.dispose();
+  }
+});
+
+it('retries a timed-out changed turn and commits the exact repair despite a newer read', async () => {
+  const h = await cachedRecoveryFixture('paged-repair', 2);
+  const timers = controlledRefreshTimers();
+  const repairTurnStarted = Promise.withResolvers<void>();
+  const releaseRepairTurn = Promise.withResolvers<void>();
+  const nextCommitted = Promise.withResolvers<void>();
+  const updatedFirst = {
+    ...h.entries[0]!,
+    items: [{ type: 'text' as const, text: 'rev-2-first' }],
+  };
+  const updatedSecond = {
+    ...h.entries[1]!,
+    items: [{ type: 'text' as const, text: 'rev-2-second' }],
+  };
+  const uncachedTurn = {
+    ...h.entries[1]!,
+    id: 'uncached-tail',
+    items: [{ type: 'text' as const, text: 'new revision' }],
+  };
+  const newTail = { ...h.entries[1]!, items: [{ type: 'text' as const, text: 'rev-3-second' }] };
+  const readTurnIds: string[] = [];
+  const reply = (revision: number, result: unknown) => ({
+    ...h.reply(revision, result).responses[0]!,
+    historyCount: 2,
+  });
+  const data = createLocalRoostSessionDataFactory({
+    incremental: true,
+    workspaceId: h.workspaceId,
+    machineId: h.machineId,
+    sendControl: async (request) => {
+      if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+      const { query } = request;
+      if (query.kind === 'readChanges') {
+        if (query.checkpoint === 'checkpoint-1') {
+          return {
+            ok: true,
+            responses: [
+              reply(2, {
+                state: 'ready',
+                checkpoint: 'checkpoint-2',
+                ids: [h.entries[0]!.id, h.entries[1]!.id],
+              }),
+            ],
+          };
+        }
+        expect(query.checkpoint).toBe('checkpoint-2');
+        return {
+          ok: true,
+          responses: [
+            reply(3, {
+              state: 'ready',
+              checkpoint: 'checkpoint-3',
+              ids: [h.entries[1]!.id],
+              bodies: { changed: [newTail], suffix: [] },
+            }),
+          ],
+        };
+      }
+      if (query.kind === 'readTurn' && query.atCheckpoint === 'checkpoint-2') {
+        readTurnIds.push(query.turnId);
+        if (readTurnIds.length === 2) {
+          repairTurnStarted.resolve();
+          await releaseRepairTurn.promise;
+          throw new DOMException('History request timed out', 'TimeoutError');
+        }
+        return {
+          ok: true,
+          responses: [
+            reply(2, {
+              state: 'ready',
+              turn: query.turnId === h.entries[0]!.id ? updatedFirst : updatedSecond,
+            }),
+          ],
+        };
+      }
+      if (query.kind === 'readTurn' && query.turnId === uncachedTurn.id && !query.atCheckpoint) {
+        return { ok: true, responses: [reply(3, { state: 'ready', turn: uncachedTurn })] };
+      }
+      throw new Error(`Unexpected ${query.kind}`);
+    },
+  })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
+  const observation = data.history.observe(() => {
+    void h.cache.getHead().then((head) => {
+      if (head?.checkpoint === 'checkpoint-3') nextCommitted.resolve();
+    });
+  });
+  try {
+    await observation.initial;
+    (await timers.next()).callback();
+    await repairTurnStarted.promise;
+    expect(await data.history.readTurn(uncachedTurn.id)).toMatchObject({
+      state: 'ready',
+      turn: uncachedTurn,
+    });
+    expect(await h.cache.getHead()).toMatchObject({ checkpoint: 'checkpoint-1', revision: 1 });
+    releaseRepairTurn.resolve();
+    const followup = await timers.next();
+    expect(await h.cache.getHead()).toMatchObject({ checkpoint: 'checkpoint-2', revision: 2 });
+    expect(await h.cache.readTurn(h.entries[1]!.id)).toEqual(updatedSecond);
+    expect(readTurnIds).toEqual([h.entries[0]!.id, h.entries[1]!.id, h.entries[1]!.id]);
+    followup.callback();
+    await nextCommitted.promise;
+    expect(await h.cache.readTurn(h.entries[1]!.id)).toEqual(newTail);
+    expect(await h.cache.readAllTurns()).toEqual([updatedFirst, newTail]);
+  } finally {
+    releaseRepairTurn.resolve();
+    observation.unsubscribe();
+    data.dispose?.();
+    h.cache.dispose();
+    timers.restore();
   }
 });
 
@@ -2343,6 +3285,7 @@ it('notifies the actual view for a committed non-inline interval even when a new
     });
   const data = createLocalRoostSessionDataFactory({
     incremental: true,
+    subscribeWake: h.subscribeWake,
     workspaceId: h.workspaceId,
     machineId: h.machineId,
     sendControl: async (request) => {
@@ -2354,7 +3297,7 @@ it('notifies the actual view for a committed non-inline interval even when a new
             state: 'ready',
             checkpoint: 'checkpoint-2',
             ids: h.entries.slice(0, 501).map((entry) => entry.id),
-            from: 599,
+            structure: true,
           });
         return h.reply(3, {
           state: 'ready',
@@ -2363,7 +3306,19 @@ it('notifies the actual view for a committed non-inline interval even when a new
           bodies: { changed: [h.entries[0]], suffix: [] },
         });
       }
-      if (query.kind === 'readRange') return h.reply(2, [{ state: 'ready', turn: newTail }]);
+      if (query.kind === 'readLatestPage') {
+        const updatedWindow = [...h.entries.slice(560, 599), newTail];
+        return h.reply(
+          2,
+          {
+            checkpoint: 'checkpoint-2',
+            rows: updatedWindow.map((entry) => createRoostDirectoryRow(undefined, entry)),
+            hasMoreOlder: true,
+            cursor: '560',
+          },
+          updatedWindow
+        );
+      }
       throw new Error(`Unexpected ${query.kind}`);
     },
   })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
@@ -2382,18 +3337,18 @@ it('notifies the actual view for a committed non-inline interval even when a new
     },
   });
   const unsubscribe = view.subscribe(() => {
-    const item = view.turn(599)?.items[0];
+    const item = view.turn(view.turnCount - 1)?.items[0];
     if (item?.type === 'text' && item.text === 'new durable tail') tailVisible.resolve();
   });
   try {
     await observation.initial;
     await view.ready;
-    expect(view.turn(599)?.items).toEqual([{ type: 'text', text: 'old' }]);
+    expect(view.turn(view.turnCount - 1)?.items).toEqual([{ type: 'text', text: 'old' }]);
     (await timers.next()).callback();
     const retry = await timers.next();
     expect(hintSent).toBe(true);
     expect(await h.cache.getHead()).toMatchObject({ revision: 2, checkpoint: 'checkpoint-2' });
-    expect(events).toContainEqual({ kind: 'structure', from: 599, to: 600 });
+    expect(events).toContainEqual({ kind: 'structure' });
     expect(events).toContainEqual({
       kind: 'changed',
       ids: h.entries.slice(0, 501).map((entry) => entry.id),
@@ -2402,11 +3357,11 @@ it('notifies the actual view for a committed non-inline interval even when a new
     retry.callback();
     await committed3.promise;
     expect(await h.cache.getHead()).toMatchObject({ revision: 3, checkpoint: 'checkpoint-3' });
-    expect(await data.history.readAt(599)).toMatchObject({
+    expect(await data.history.readTurn(newTail.id)).toMatchObject({
       state: 'ready',
       turn: { items: newTail.items },
     });
-    expect(view.turn(599)?.items).toEqual(newTail.items);
+    expect(view.turn(view.turnCount - 1)?.items).toEqual(newTail.items);
   } finally {
     unsubscribe();
     view.dispose();
@@ -2415,5 +3370,115 @@ it('notifies the actual view for a committed non-inline interval even when a new
     h.cache.dispose();
     intercept.mockRestore();
     timers.restore();
+  }
+});
+
+it('clamps directory page requests to the RPC schema limit across acquireDirectory and cached ranges', async () => {
+  const total = 1150;
+  const h = await cachedRecoveryFixture('page-limit-clamp', total, total - 40);
+  const directLimits: number[] = [];
+  const makeLocal = (sessionId: SessionId) =>
+    createLocalRoostSessionDataFactory({
+      workspaceId: h.workspaceId,
+      machineId: h.machineId,
+      sendControl: async (request) => {
+        if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+        const parsed = SessionHistoryReadQuerySchema.parse(request.query);
+        if (parsed.kind === 'readLatestPage' || parsed.kind === 'readOlderPage') {
+          directLimits.push(parsed.limit);
+          const end = parsed.kind === 'readLatestPage' ? total : Number(parsed.cursor);
+          const start = Math.max(0, end - parsed.limit);
+          return {
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                success: true,
+                sessionId,
+                historyRevision: 1,
+                historyCount: total,
+                result: {
+                  rows: h.entries
+                    .slice(start, end)
+                    .map((entry) => createRoostDirectoryRow(undefined, entry as never)),
+                  hasMoreOlder: start > 0,
+                  cursor: start > 0 ? String(start) : null,
+                },
+                pageTurns: h.entries.slice(start, end),
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected direct ${parsed.kind}`);
+      },
+    })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
+  const direct = makeLocal(`${h.sessionId}-direct` as SessionId);
+  const coldLatest = makeLocal(`${h.sessionId}-latest` as SessionId);
+  const view = createConversationViewFromReader(direct.history, {
+    sessionId: h.sessionId,
+    tailKeep: 0,
+    scheduleIdle: (task) => {
+      queueMicrotask(() => task({ timeRemaining: () => 100 }));
+      return () => {};
+    },
+  });
+
+  const cachedLimits: number[] = [];
+  const cached = createLocalRoostSessionDataFactory({
+    incremental: true,
+    subscribeWake: h.subscribeWake,
+    workspaceId: h.workspaceId,
+    machineId: h.machineId,
+    sendControl: async (request) => {
+      if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+      const parsed = SessionHistoryReadQuerySchema.parse(request.query);
+      if (parsed.kind === 'readOlderPage') {
+        cachedLimits.push(parsed.limit);
+        const end = Number(parsed.cursor);
+        const start = Math.max(0, end - parsed.limit);
+        return h.reply(
+          1,
+          {
+            checkpoint: 'checkpoint-1',
+            rows: h.entries
+              .slice(start, end)
+              .map((entry) => createRoostDirectoryRow(undefined, entry as never)),
+            hasMoreOlder: start > 0,
+            cursor: start > 0 ? String(start) : null,
+          },
+          h.entries.slice(start, end)
+        );
+      }
+      throw new Error(`Unexpected cached ${parsed.kind}`);
+    },
+  })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
+
+  try {
+    await view.ready;
+    const lease = view.acquireDirectory!();
+    try {
+      await lease.ready;
+    } finally {
+      lease.release();
+    }
+    expect(view.turnCount).toBe(total);
+    expect(view.loadedFrom).toBe(0);
+    expect(view.hasMoreOlder).toBe(false);
+    expect(directLimits.length).toBeGreaterThanOrEqual(4);
+    expect(Math.max(...directLimits)).toBe(SESSION_HISTORY_READ_MAX_PAGE);
+
+    const oversizeLatest = await coldLatest.history.readLatestDirectoryPage!(8000);
+    expect(oversizeLatest.rows).toHaveLength(SESSION_HISTORY_READ_MAX_PAGE);
+
+    const latestCached = await cached.history.readLatestDirectoryPage!(40);
+    const olderCached = await cached.history.readOlderDirectoryPage!(latestCached.cursor!, 8000);
+    expect(olderCached.rows).toHaveLength(SESSION_HISTORY_READ_MAX_PAGE);
+    expect(cachedLimits).toEqual([SESSION_HISTORY_READ_MAX_PAGE]);
+  } finally {
+    view.dispose();
+    direct.dispose?.();
+    coldLatest.dispose?.();
+    cached.dispose?.();
+    h.cache.dispose();
   }
 });

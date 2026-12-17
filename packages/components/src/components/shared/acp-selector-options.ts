@@ -1,11 +1,15 @@
 import {
   ACP_CONFIG_OPTION_OFF_VALUE,
   ACP_CONFIG_OPTION_ON_VALUE,
+  ACP_FAST_MODE_VALUE_FAST,
+  ACP_FAST_MODE_VALUE_ULTRAFAST,
   ACP_COLLABORATION_MODE_CONFIG_ID,
   ACP_COLLABORATION_MODE_DEFAULT_VALUE,
   ACP_COLLABORATION_MODE_PLAN_VALUE,
+  formatAgentModelIdFallback,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   isAcpFastModeConfigId,
+  isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
@@ -23,7 +27,9 @@ import {
   defaultEffortValue,
   getBuiltinModelControlBinding,
   getDeclaredModelControls,
+  resolveAcpConfigOptionsForModel,
   resolveDeclaredEffortSupport,
+  type AcpModelConfigOptionsSource,
 } from '@lody/shared';
 import type { AcpSessionSelectOption } from './acp-session-select';
 
@@ -66,36 +72,14 @@ export const CODEX_COLLABORATION_MODE_PLAN_VALUE = ACP_COLLABORATION_MODE_PLAN_V
 export const CONFIG_OPTION_ON_VALUE = ACP_CONFIG_OPTION_ON_VALUE;
 export const CONFIG_OPTION_OFF_VALUE = ACP_CONFIG_OPTION_OFF_VALUE;
 
-// Keep model-specific support aligned with the Codex ACP model catalog.
-const CODEX_EXTENDED_REASONING_BY_MODEL = new Map<string, readonly string[]>([
-  ['gpt-6-astra', ['max', 'ultra']],
-  ['gpt-6.1-sol', ['max', 'ultra']],
-  ['gpt-6-sol', ['max', 'ultra']],
-  ['gpt-6-luna', ['max']],
-  ['gpt-5.6-sol', ['max', 'ultra']],
-  ['gpt-5.6-terra', ['max', 'ultra']],
-  ['gpt-5.6-luna', ['max']],
-]);
-const CODEX_EXTENDED_REASONING_OPTIONS: AcpSessionSelectOption[] = [
-  {
-    value: 'max',
-    label: 'Max',
-    description: 'Maximum reasoning depth for the hardest problems',
-  },
-  {
-    value: 'ultra',
-    label: 'Ultra',
-    description: 'Maximum reasoning with automatic task delegation',
-  },
-];
-const CODEX_EXTENDED_REASONING_VALUES = new Set(
-  CODEX_EXTENDED_REASONING_OPTIONS.map((option) => option.value)
-);
-
-const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
+export const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
   const values = new Set(selector.options.map((option) => option.value));
   return values.has(CONFIG_OPTION_ON_VALUE) && values.has(CONFIG_OPTION_OFF_VALUE);
 };
+
+export const isBehaviorToggleSelector = (selector: AcpConfigOptionSelector): boolean =>
+  selector.type === 'boolean' ||
+  (selector.configId.startsWith('behavior:') && isOnOffSelectSelector(selector));
 
 /**
  * Classifies a selector as a "fast mode" toggle so it renders in the dedicated
@@ -105,6 +89,51 @@ const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean
 export const isFastModeSelector = (selector: AcpConfigOptionSelector): boolean =>
   isAcpFastModeConfigId(selector.configId) &&
   (selector.type === 'boolean' || isOnOffSelectSelector(selector));
+
+export const isSpeedTierSelector = (
+  selector: AcpConfigOptionSelector
+): selector is AcpSelectConfigOptionSelector =>
+  isAcpFastModeConfigId(selector.configId) &&
+  selector.type === 'select' &&
+  !isOnOffSelectSelector(selector);
+
+export const coerceFastModeConfigOptionValue = (
+  selector: AcpConfigOptionSelector,
+  value: AcpConfigOptionValue | undefined
+): AcpConfigOptionValue | undefined => {
+  if (!isAcpFastModeConfigId(selector.configId) || value === undefined) {
+    return value;
+  }
+  if (selector.type === 'boolean') {
+    if (typeof value === 'boolean') return value;
+    if (value === CONFIG_OPTION_ON_VALUE || value === ACP_FAST_MODE_VALUE_FAST) return true;
+    if (value === CONFIG_OPTION_OFF_VALUE || isAcpNormalSpeedAlias(value)) return false;
+    return undefined;
+  }
+  if (isOnOffSelectSelector(selector)) {
+    if (value === true || value === ACP_FAST_MODE_VALUE_FAST) return CONFIG_OPTION_ON_VALUE;
+    if (value === false || isAcpNormalSpeedAlias(value)) return CONFIG_OPTION_OFF_VALUE;
+    return typeof value === 'string' && selector.options.some((option) => option.value === value)
+      ? value
+      : undefined;
+  }
+  if (value === true || value === CONFIG_OPTION_ON_VALUE) {
+    return selector.options.some((option) => option.value === ACP_FAST_MODE_VALUE_FAST)
+      ? ACP_FAST_MODE_VALUE_FAST
+      : undefined;
+  }
+  if (value === false || isAcpNormalSpeedAlias(value)) {
+    if (typeof value === 'string' && selector.options.some((option) => option.value === value)) {
+      return value;
+    }
+    return selector.options.some((option) => option.value === CONFIG_OPTION_OFF_VALUE)
+      ? CONFIG_OPTION_OFF_VALUE
+      : undefined;
+  }
+  return typeof value === 'string' && selector.options.some((option) => option.value === value)
+    ? value
+    : undefined;
+};
 
 export const isOnOffConfigOptionValue = (
   value: AcpConfigOptionValue | undefined
@@ -144,8 +173,10 @@ export const isConfigOptionValueValid = (
 export const resolveConfigOptionValue = (
   selector: AcpConfigOptionSelector,
   value: AcpConfigOptionValue | undefined
-): AcpConfigOptionValue =>
-  isConfigOptionValueValid(selector, value) ? value : selector.currentValue;
+): AcpConfigOptionValue => {
+  const normalized = coerceFastModeConfigOptionValue(selector, value);
+  return isConfigOptionValueValid(selector, normalized) ? normalized : selector.currentValue;
+};
 
 export const resolveFastModeSelectorEnabled = (
   selector: AcpFastModeConfigOptionSelector,
@@ -158,25 +189,30 @@ export const toggleFastModeSelectorValue = (
 ): AcpConfigOptionValue => toggleOnOffConfigOptionValue(selector, value);
 
 /**
- * Core plan_mode uses booleans. Legacy collaboration_mode uses default/plan;
- * preserve the advertised value shape when reading or toggling either option.
+ * Core plan_mode uses booleans, behavior:plan uses on/off selects, and legacy
+ * collaboration_mode uses default/plan; preserve the advertised value shape.
  */
 export const resolvePlanModeSelectorEnabled = (
   selector: AcpConfigOptionSelector,
   value: AcpConfigOptionValue | undefined
-): boolean =>
-  resolveConfigOptionValue(selector, value) ===
-  (selector.type === 'boolean' ? true : CODEX_COLLABORATION_MODE_PLAN_VALUE);
+): boolean => {
+  const resolved = resolveConfigOptionValue(selector, value);
+  if (selector.type === 'boolean') return resolved === true;
+  if (isOnOffSelectSelector(selector)) return resolved === CONFIG_OPTION_ON_VALUE;
+  return resolved === CODEX_COLLABORATION_MODE_PLAN_VALUE;
+};
 
 export const togglePlanModeSelectorValue = (
   selector: AcpConfigOptionSelector,
   value: AcpConfigOptionValue | undefined
-): AcpConfigOptionValue =>
-  selector.type === 'boolean'
-    ? !resolvePlanModeSelectorEnabled(selector, value)
-    : resolvePlanModeSelectorEnabled(selector, value)
-      ? CODEX_COLLABORATION_MODE_DEFAULT_VALUE
-      : CODEX_COLLABORATION_MODE_PLAN_VALUE;
+): AcpConfigOptionValue => {
+  const enabled = resolvePlanModeSelectorEnabled(selector, value);
+  if (selector.type === 'boolean') return !enabled;
+  if (isOnOffSelectSelector(selector)) {
+    return enabled ? CONFIG_OPTION_OFF_VALUE : CONFIG_OPTION_ON_VALUE;
+  }
+  return enabled ? CODEX_COLLABORATION_MODE_DEFAULT_VALUE : CODEX_COLLABORATION_MODE_PLAN_VALUE;
+};
 
 /**
  * Classifies a selector as a "thought level" (reasoning effort) control. Registry agents
@@ -194,10 +230,18 @@ export type AcpSelectorOptions = {
   defaultModelId: string | null;
   /** Dynamic config option selectors for agents with configOptions (e.g. thought_level). */
   configOptionSelectors: AcpConfigOptionSelector[];
+  /** Probed controls before per-model filtering; lets generic model validation restore hidden controls. */
+  unnormalizedConfigOptionSelectors?: AcpConfigOptionSelector[];
   /** Per-model reasoning-effort ladders when the capability source publishes them. */
   modelReasoningEfforts: Record<string, string[]> | undefined;
   /** Per-model effort and Fast support the adapter declared, when stored. */
   declaredModelControls?: Record<string, AcpModelControls>;
+  /**
+   * Where the selected model's options came from. `borrowed` means neither the
+   * snapshot nor a recorded answer describes that model, so the controls shown
+   * belong to another model until the agent answers for this one.
+   */
+  modelConfigOptionsSource?: AcpModelConfigOptionsSource;
 };
 
 export type AcpSelectorTarget = {
@@ -222,6 +266,36 @@ type ResolvedConfigOptions = {
   modelReasoningEfforts: Record<string, string[]> | undefined;
   /** Per-model effort and Fast support the adapter declared, when stored. */
   declaredModelControls?: Record<string, AcpModelControls>;
+  /** Each model's own option list, recorded from the agent's answers. */
+  observedModelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
+};
+
+/**
+ * The snapshot describes one model. Replace its options with the selected
+ * model's own recorded list when there is one; the model selector stays.
+ */
+const resolveConfigOptionsForSelectedModel = (
+  target?: AcpSelectorTarget
+): ResolvedConfigOptions & { source: AcpModelConfigOptionsSource } => {
+  const resolved = resolveConfigOptions(target);
+  const selectedModelId = target
+    ? resolveSelectedModelId(resolved.configOptions, target)
+    : undefined;
+  const forModel = resolveAcpConfigOptionsForModel(
+    resolved.configOptions,
+    resolved.observedModelConfigOptions,
+    selectedModelId
+  );
+  const declared = selectedModelId
+    ? getDeclaredModelControls(resolved, selectedModelId) !== undefined ||
+      resolved.modelReasoningEfforts?.[selectedModelId] !== undefined
+    : false;
+  return {
+    ...resolved,
+    configOptions: forModel.configOptions,
+    // A declaration describes the controls Lody normalizes, so it is not borrowed.
+    source: forModel.source === 'borrowed' && declared ? 'snapshot' : forModel.source,
+  };
 };
 
 const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions => {
@@ -243,12 +317,14 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
       const authority = getAcpCapabilityCacheEntryAuthority(capability, target.runtimeOverrides);
       const modelReasoningEfforts = capability.modelReasoningEfforts;
       const declaredModelControls = capability.declaredModelControls;
+      const observedModelConfigOptions = capability.observedModelConfigOptions;
       if (capability.configOptions?.length) {
         return {
           authority,
           configOptions: capability.configOptions,
           modelReasoningEfforts,
           declaredModelControls,
+          observedModelConfigOptions,
         };
       }
       // Fallback: synthesize configOptions from legacy modes/models.
@@ -285,6 +361,7 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
         configOptions: synthesized.length > 0 ? synthesized : undefined,
         modelReasoningEfforts,
         declaredModelControls,
+        observedModelConfigOptions,
       };
     }
   }
@@ -296,18 +373,106 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
   );
   return staticCapabilities
     ? {
-      authority: 'provisional',
-      configOptions: staticCapabilities.configOptions,
-      modelReasoningEfforts: staticCapabilities.modelReasoningEfforts,
-    }
+        authority: 'provisional',
+        configOptions: staticCapabilities.configOptions,
+        modelReasoningEfforts: staticCapabilities.modelReasoningEfforts,
+      }
     : { authority: 'unavailable', modelReasoningEfforts: undefined };
 };
 
 export const stripRecommended = (text: string): string => text.replace(/\s*\(recommended\)/gi, '');
 
+const isSorbetTarget = (target?: AcpSelectorTarget): boolean =>
+  target?.cliType === 'builtin' && target.agentType?.toLowerCase() === 'sorbet';
+
 const formatModelLabel = (text: string, target?: AcpSelectorTarget): string => {
   const label = stripRecommended(text);
   return target?.agentType?.toLowerCase() === 'codex' ? label.replace(/^gpt-/i, '') : label;
+};
+
+const SORBET_PROVIDER_BRAND_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  'openai-codex': 'OpenAI',
+  google: 'Google',
+  gemini: 'Google',
+  openrouter: 'OpenRouter',
+  xiaomi: 'Xiaomi',
+  deepseek: 'DeepSeek',
+  xai: 'xAI',
+  'github-copilot': 'GitHub Copilot',
+  minimax: 'MiniMax',
+  kimi: 'Kimi',
+  'kimi-coding': 'Kimi',
+  qwen: 'Qwen',
+  zhipu: 'GLM',
+  glm: 'GLM',
+};
+
+const SORBET_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const formatSorbetProviderBrand = (raw: string | undefined): string | undefined => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const known = SORBET_PROVIDER_BRAND_LABELS[trimmed.toLowerCase()];
+  if (known) return known;
+  if (SORBET_UUID_RE.test(trimmed)) return 'Custom';
+  return /^[a-z0-9_-]+$/.test(trimmed)
+    ? trimmed
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ')
+    : trimmed;
+};
+
+const formatModelSelectOptions = (
+  rawOptions: AcpConfigOptionSummary['options'],
+  target?: AcpSelectorTarget
+): AcpSessionSelectOption[] => {
+  if (!isSorbetTarget(target)) {
+    return rawOptions.map((opt) => ({
+      value: opt.value,
+      label: formatModelLabel(opt.name, target),
+      description: opt.description,
+    }));
+  }
+  const displayNameCounts = new Map<string, number>();
+  for (const opt of rawOptions) {
+    const desc = opt.description?.trim();
+    if (desc && opt.name.includes('/')) {
+      const clean = stripRecommended(desc);
+      displayNameCounts.set(clean, (displayNameCounts.get(clean) ?? 0) + 1);
+    }
+  }
+  return rawOptions.map((opt) => {
+    const desc = opt.description?.trim();
+    if (desc && opt.name.includes('/')) {
+      const displayName = stripRecommended(desc);
+      const duplicate = (displayNameCounts.get(displayName) ?? 0) > 1;
+      const providerLabel =
+        opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
+      return {
+        value: opt.value,
+        label: duplicate && providerLabel ? `${displayName} (${providerLabel})` : displayName,
+        description: formatAgentModelIdFallback(opt.name),
+      };
+    }
+    return {
+      value: opt.value,
+      label: formatModelLabel(opt.name, target),
+      description: opt.description,
+    };
+  });
+};
+
+const formatThoughtLevelLabel = (value: string, text: string): string => {
+  const cleaned = stripRecommended(text).trim();
+  const rawValue = value.trim();
+  if (cleaned === rawValue && /^[a-z0-9_-]+$/.test(cleaned)) {
+    return reasoningEffortOptionLabel(cleaned);
+  }
+  return stripRecommended(text);
 };
 
 const formatModeLabel = (value: string, text: string, target?: AcpSelectorTarget): string => {
@@ -350,8 +515,8 @@ const buildConfigOptionSelectors = (
     const selectedValue = target?.configOptionValues?.[opt.id];
     const optionValues =
       authority !== 'authoritative' &&
-        typeof selectedValue === 'string' &&
-        !opt.options.some((option) => option.value === selectedValue)
+      typeof selectedValue === 'string' &&
+      !opt.options.some((option) => option.value === selectedValue)
         ? [...opt.options, { value: selectedValue, name: selectedValue }]
         : opt.options;
 
@@ -362,16 +527,19 @@ const buildConfigOptionSelectors = (
       category: opt.category,
       type: 'select' as const,
       currentValue,
-      options: optionValues.map((v) => ({
-        value: v.value,
-        label:
-          opt.category === 'model'
-            ? formatModelLabel(v.name, target)
-            : opt.category === 'mode'
-              ? formatModeLabel(v.value, v.name, target)
-              : stripRecommended(v.name),
-        description: v.description,
-      })),
+      options:
+        opt.category === 'model'
+          ? formatModelSelectOptions(optionValues, target)
+          : optionValues.map((v) => ({
+              value: v.value,
+              label:
+                opt.category === 'mode'
+                  ? formatModeLabel(v.value, v.name, target)
+                  : isAcpThoughtLevelConfigOption({ id: opt.id, category: opt.category })
+                    ? formatThoughtLevelLabel(v.value, v.name)
+                    : stripRecommended(v.name),
+              description: v.description,
+            })),
     };
   });
 };
@@ -380,75 +548,19 @@ const resolveSelectedModelId = (
   configOptions: AcpConfigOptionSummary[] | undefined,
   target?: AcpSelectorTarget
 ): string | undefined => {
-  if (target?.selectedModelId) return target.selectedModelId;
+  const isAcpProbed = target?.cliType === 'registry' || target?.cliType === 'custom';
+  if (!isAcpProbed && target?.selectedModelId) return target.selectedModelId;
   const modelOption = configOptions?.find(
     (option) => option.category === 'model' && option.type === 'select'
   );
+  const selectedValue = isAcpProbed && modelOption && target?.configOptionValues?.[modelOption.id];
+  if (typeof selectedValue === 'string') return selectedValue;
   return typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined;
-};
-
-const normalizeCodexReasoningEffortSelectors = (
-  selectors: AcpConfigOptionSelector[],
-  target?: Pick<AcpSelectorTarget, 'cliType' | 'agentType' | 'selectedModelId'>
-): AcpConfigOptionSelector[] => {
-  if (
-    target?.cliType !== 'builtin' ||
-    target.agentType?.toLowerCase() !== 'codex' ||
-    !target.selectedModelId
-  ) {
-    return selectors;
-  }
-  const supportedValues = CODEX_EXTENDED_REASONING_BY_MODEL.get(target.selectedModelId) ?? [];
-
-  return selectors.map((selector) => {
-    if (selector.type !== 'select' || selector.configId !== 'reasoning_effort') {
-      return selector;
-    }
-
-    const visibleOptions = selector.options.filter(
-      (option) =>
-        !CODEX_EXTENDED_REASONING_VALUES.has(option.value) || supportedValues.includes(option.value)
-    );
-    const existingValues = new Set(visibleOptions.map((option) => option.value));
-    const missingOptions = CODEX_EXTENDED_REASONING_OPTIONS.filter(
-      (option) => supportedValues.includes(option.value) && !existingValues.has(option.value)
-    );
-    const options =
-      visibleOptions.length === selector.options.length && missingOptions.length === 0
-        ? selector.options
-        : [...visibleOptions, ...missingOptions];
-
-    const currentValue = options.some((option) => option.value === selector.currentValue)
-      ? selector.currentValue
-      : defaultEffortValue(options.map((option) => option.value));
-    if (options === selector.options && currentValue === selector.currentValue) {
-      return selector;
-    }
-    return { ...selector, options, currentValue };
-  });
 };
 
 const reasoningEffortOptionLabel = (value: string): string =>
   value === 'xhigh' ? 'X-High' : value.charAt(0).toUpperCase() + value.slice(1);
 
-/**
- * Rebuilds a thought-level selector's options from the selected model's own
- * effort ladder. The probed config option list describes only the model that
- * was current at probe time; agents that publish a per-model map
- * (`modelReasoningEfforts`) get a picker that follows the model instead of
- * serving that stale list for every model (LodyAI/Lody#149). A model the
- * map does not cover keeps the probe-time list — the adapter owns the wire
- * and rejects unsupported efforts with a visible warning, so the UI does
- * not duplicate that guard.
- *
- * The map is a FALLBACK, never an override: an agent that already adapts the
- * ladder to the model itself owns that behavior. Codex hands off to its
- * hand-maintained tiers above (its probed list omits the extended ones), and
- * Claude's adapter rebuilds its effort option from the model's own
- * `supportedEffortLevels` on every switch, so it publishes no map and this
- * path stays inert for it. This is the one entry point; the per-agent split
- * lives here rather than at every call site.
- */
 /** What the per-model normalizers need to know about the target and its model. */
 export type PerModelSelectorContext = {
   cliType?: AcpSelectorTarget['cliType'];
@@ -458,13 +570,22 @@ export type PerModelSelectorContext = {
   selectedModelId?: string | null;
 };
 
+/**
+ * Rebuilds a thought-level selector's options from the selected model's own
+ * effort ladder. The selectors already come from the selected model's
+ * recorded options when a refresh read them; on top of that the adapter's
+ * per-model declaration decides, then the per-model map an agent publishes
+ * (`modelReasoningEfforts`, LodyAI/Lody#149). A model none of these cover keeps
+ * the list it has: the adapter owns the wire and rejects unsupported efforts
+ * with a visible warning, so the UI does not duplicate that guard. No
+ * provider's per-model tiers are hard-coded here.
+ */
 export const normalizeReasoningEffortSelectors = (
   selectors: AcpConfigOptionSelector[],
   options: PerModelSelectorContext
 ): AcpConfigOptionSelector[] => {
   // The adapter's own per-model declaration is authoritative for the models it
-  // covers, for every agent: it replaces both the probed snapshot and the
-  // hand-maintained Codex tiers. An undeclared model keeps the paths below.
+  // covers, for every agent. An undeclared model keeps the paths below.
   const declared = resolveDeclaredEffortSupport(options, options.selectedModelId);
   if (declared.state === 'unsupported') {
     return selectors.filter(
@@ -482,33 +603,28 @@ export const normalizeReasoningEffortSelectors = (
       hasEffort || !binding
         ? selectors
         : [
-          ...selectors,
-          {
-            configId: binding.effortConfigId,
-            label: binding.effortLabel,
-            category: ACP_THOUGHT_LEVEL_CATEGORY,
-            type: 'select',
-            options: [],
-            currentValue: declared.fallbackValue,
-          },
-        ];
+            ...selectors,
+            {
+              configId: binding.effortConfigId,
+              label: binding.effortLabel,
+              category: ACP_THOUGHT_LEVEL_CATEGORY,
+              type: 'select',
+              options: [],
+              currentValue: declared.fallbackValue,
+            },
+          ];
     return applyEffortLadder(withEffort, declared.values, declared.fallbackValue);
-  }
-  if (options.cliType === 'builtin' && options.agentType?.toLowerCase() === 'codex') {
-    return normalizeCodexReasoningEffortSelectors(selectors, {
-      cliType: options.cliType,
-      agentType: options.agentType,
-      selectedModelId: options.selectedModelId ?? undefined,
-    });
   }
   const map = options.modelReasoningEfforts;
   const selectedModelId = options.selectedModelId;
-  if (!map || !selectedModelId) {
+  if (!map || !selectedModelId || !Object.hasOwn(map, selectedModelId)) {
     return selectors;
   }
   const targetEfforts = map[selectedModelId];
   if (!targetEfforts || targetEfforts.length === 0) {
-    return selectors;
+    return selectors.filter(
+      (selector) => selector.type !== 'select' || !isThoughtLevelSelector(selector)
+    );
   }
   return applyEffortLadder(selectors, targetEfforts);
 };
@@ -533,35 +649,122 @@ const applyEffortLadder = (
     };
   });
 
+const SPEED_TIER_DEFAULT_META: Record<string, { label: string; description: string }> = {
+  [ACP_FAST_MODE_VALUE_FAST]: {
+    label: 'Fast',
+    description: '2x speed, increased usage',
+  },
+  [ACP_FAST_MODE_VALUE_ULTRAFAST]: {
+    label: 'Ultrafast',
+    description: 'The fastest available responses for latency-sensitive work.',
+  },
+};
+
+const isAnySpeedControlSelector = (selector: AcpConfigOptionSelector): boolean =>
+  isFastModeSelector(selector) || isSpeedTierSelector(selector);
+
+const buildSpeedTierSelectSelector = (
+  configId: string,
+  tiers: readonly string[],
+  existing: AcpConfigOptionSelector | undefined
+): AcpSelectConfigOptionSelector => {
+  const existingOptionsByValue = new Map(
+    existing?.type === 'select' ? existing.options.map((opt) => [opt.value, opt]) : []
+  );
+  const options: AcpSessionSelectOption[] = [
+    existingOptionsByValue.get(CONFIG_OPTION_OFF_VALUE) ?? {
+      value: CONFIG_OPTION_OFF_VALUE,
+      label: 'Standard',
+      description: 'Default speed, normal usage',
+    },
+    ...tiers.map((tier) => {
+      const preserved = existingOptionsByValue.get(tier);
+      if (preserved) return preserved;
+      const fallback = SPEED_TIER_DEFAULT_META[tier];
+      return {
+        value: tier,
+        label: fallback?.label ?? tier.charAt(0).toUpperCase() + tier.slice(1),
+        description: fallback?.description,
+      };
+    }),
+  ];
+  const validValues = new Set(options.map((opt) => opt.value));
+  const currentValue =
+    existing?.type === 'select' && validValues.has(existing.currentValue)
+      ? existing.currentValue
+      : CONFIG_OPTION_OFF_VALUE;
+  return {
+    configId,
+    label: existing && isSpeedTierSelector(existing) ? existing.label : 'Speed',
+    description:
+      existing && isSpeedTierSelector(existing)
+        ? existing.description
+        : 'Response speed tier for the session',
+    category: existing?.category ?? 'model_config',
+    type: 'select',
+    currentValue,
+    options,
+  };
+};
+
 /**
- * Shows the Fast toggle for exactly the models that have it. The probed options
- * describe one model, so the toggle can be missing for a model that has Fast or
- * present for one that lacks it. A declared `fastMode` decides; an undeclared
- * model keeps what the probe showed.
+ * Shows the Fast toggle or multi-tier Speed select for exactly the models that
+ * have them. The probed options describe one model, so speed controls can be
+ * missing, stale, or in the wrong shape for another model. A declared
+ * `speedTiers` / `fastMode` decides; an undeclared model keeps what the probe showed.
  */
 const normalizeFastModeSelectors = (
   selectors: AcpConfigOptionSelector[],
   options: PerModelSelectorContext
 ): AcpConfigOptionSelector[] => {
-  const fastMode = getDeclaredModelControls(options, options.selectedModelId)?.fastMode;
-  if (fastMode === undefined) return selectors;
-  const hasFast = selectors.some(isFastModeSelector);
-  if (!fastMode) {
-    return hasFast ? selectors.filter((selector) => !isFastModeSelector(selector)) : selectors;
+  const declared = getDeclaredModelControls(options, options.selectedModelId);
+  const declaredTiers =
+    declared?.speedTiers !== undefined
+      ? declared.speedTiers
+      : declared?.fastMode === true
+        ? [ACP_FAST_MODE_VALUE_FAST]
+        : declared?.fastMode === false
+          ? []
+          : undefined;
+  if (declaredTiers === undefined) return selectors;
+
+  const existingIndex = selectors.findIndex(isAnySpeedControlSelector);
+  const existing = existingIndex >= 0 ? selectors[existingIndex] : undefined;
+  if (declaredTiers.length === 0) {
+    return existing
+      ? selectors.filter((selector) => !isAnySpeedControlSelector(selector))
+      : selectors;
   }
-  const configId = getBuiltinModelControlBinding(options)?.fastConfigId;
-  if (hasFast || !configId) return selectors;
-  return [
-    ...selectors,
-    {
-      configId,
-      label: 'Fast mode',
-      category: 'model_config',
-      type: 'boolean',
-      currentValue: false,
-      options: [],
-    },
-  ];
+
+  const configId = existing?.configId ?? getBuiltinModelControlBinding(options)?.fastConfigId;
+  const needsSelect = declaredTiers.some((tier) => tier !== ACP_FAST_MODE_VALUE_FAST);
+  if (needsSelect) {
+    if (!configId) return selectors;
+    const nextSelector = buildSpeedTierSelectSelector(configId, declaredTiers, existing);
+    if (existingIndex >= 0) {
+      return selectors.map((selector, index) =>
+        index === existingIndex ? nextSelector : selector
+      );
+    }
+    return [...selectors, nextSelector];
+  }
+
+  if (existing && isFastModeSelector(existing)) return selectors;
+  if (!configId) return selectors;
+  const toggleSelector: AcpBooleanConfigOptionSelector = {
+    configId,
+    label: 'Fast mode',
+    category: 'model_config',
+    type: 'boolean',
+    currentValue: false,
+    options: [],
+  };
+  if (existingIndex >= 0) {
+    return selectors.map((selector, index) =>
+      index === existingIndex ? toggleSelector : selector
+    );
+  }
+  return [...selectors, toggleSelector];
 };
 
 /**
@@ -622,11 +825,7 @@ const buildModelOptions = (
   if (!modelOption) {
     return [];
   }
-  const options = modelOption.options.map((opt) => ({
-    value: opt.value,
-    label: formatModelLabel(opt.name, target),
-    description: opt.description,
-  }));
+  const options = formatModelSelectOptions(modelOption.options, target);
   if (
     authority !== 'authoritative' &&
     target?.selectedModelId &&
@@ -675,12 +874,13 @@ const resolveDefaultModeId = (
  * For React components, prefer useAcpSelectorOptions hook instead.
  */
 export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelectorOptions => {
+  const resolved = resolveConfigOptionsForSelectedModel(target);
   const {
     authority: capabilityAuthority,
     configOptions,
     modelReasoningEfforts,
     declaredModelControls,
-  } = resolveConfigOptions(target);
+  } = resolved;
   // Custom providers are arbitrary ACP agents just like registry agents: their
   // modes/models come from the capability probe (configOptions), not the
   // builtin tables.
@@ -700,12 +900,7 @@ export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelector
     (option) => option.category === 'model' && option.type === 'select'
   );
 
-  const allSelectors = buildNormalizedSelectors(target, {
-    authority: capabilityAuthority,
-    configOptions,
-    modelReasoningEfforts,
-    declaredModelControls,
-  });
+  const allSelectors = buildNormalizedSelectors(target, resolved);
   const configOptionSelectors = allSelectors.filter((selector) => {
     const category = selector.category ?? '';
     if (selector.configId === 'interaction_mode') {
@@ -725,8 +920,18 @@ export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelector
     defaultModelId:
       typeof modelConfigOption?.currentValue === 'string' ? modelConfigOption.currentValue : null,
     configOptionSelectors,
+    ...(isAcpProbed
+      ? {
+          unnormalizedConfigOptionSelectors: buildConfigOptionSelectors(
+            configOptions,
+            target,
+            capabilityAuthority
+          ),
+        }
+      : {}),
     modelReasoningEfforts,
     declaredModelControls,
+    modelConfigOptionsSource: resolved.source,
   };
 };
 
@@ -736,7 +941,8 @@ export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelector
  */
 export const buildAllConfigOptionSelectors = (
   target?: AcpSelectorTarget
-): AcpConfigOptionSelector[] => buildNormalizedSelectors(target, resolveConfigOptions(target));
+): AcpConfigOptionSelector[] =>
+  buildNormalizedSelectors(target, resolveConfigOptionsForSelectedModel(target));
 
 const buildNormalizedSelectors = (
   target: AcpSelectorTarget | undefined,

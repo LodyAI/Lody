@@ -1,33 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
-  isDirectLocalProject,
   getLocalProjectHistoryCatalogKey,
   getExternalAcpHistoryImportKey,
+  isWorktreeSessionMeta,
 } from '../src/project';
 import {
+  resolveForkableAcpOrigin,
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
+  resolveSessionAcpIdentity,
   resolveSessionAcpTargetId,
 } from '../src/session-acp-identity';
 import type { SessionMeta } from '../src/schema';
 import type { AgentConfigId } from '../src/ids';
 import type { LocalProjectId } from '../src/project';
-
-describe('isDirectLocalProject', () => {
-  it('identifies local projects using their original shared directory', () => {
-    expect(isDirectLocalProject({ kind: 'local' })).toBe(true);
-    expect(isDirectLocalProject({ kind: 'local', useWorktree: false })).toBe(true);
-  });
-
-  it('preserves current and legacy local worktree sessions', () => {
-    expect(isDirectLocalProject({ kind: 'local', useWorktree: true })).toBe(false);
-    expect(isDirectLocalProject({ kind: 'local' }, true)).toBe(false);
-  });
-
-  it('does not classify GitHub or legacy project metadata as direct local', () => {
-    expect(isDirectLocalProject({ kind: 'github' })).toBe(false);
-    expect(isDirectLocalProject(undefined)).toBe(false);
-  });
-});
 
 describe('imported ACP session identity', () => {
   const source = 'import-source';
@@ -52,6 +38,42 @@ describe('imported ACP session identity', () => {
     expect(resolveResumableAcpSessionId(continued)).toBe('owned-runtime');
     expect(resolveSessionAcpTargetId(undefined)).toBeUndefined();
   });
+  it('isolates pendingAcpFork from direct resume/archive while allowing re-fork until owned acpSessionId supersedes it', () => {
+    const deferred = {
+      pendingAcpFork: { sourceAcpSessionId: source, forkSessionTurnId: 'turn-1' },
+    } as SessionMeta;
+    expect(resolveSessionAcpIdentity(deferred)).toEqual({
+      kind: 'pending-fork',
+      pendingAcpFork: { sourceAcpSessionId: source, forkSessionTurnId: 'turn-1' },
+    });
+    expect(resolvePendingAcpFork(deferred)).toEqual({
+      sourceAcpSessionId: source,
+      forkSessionTurnId: 'turn-1',
+    });
+    expect(resolveResumableAcpSessionId(deferred)).toBeUndefined();
+    // Never leaks the source thread id to resume or native archive callers.
+    expect(resolveSessionAcpTargetId(deferred)).toBeUndefined();
+    expect(resolveForkableAcpOrigin(deferred)).toEqual({
+      acpSessionId: source,
+      floorTurnId: 'turn-1',
+    });
+
+    const blankPending = {
+      pendingAcpFork: { sourceAcpSessionId: '   ', forkSessionTurnId: 'turn-1' },
+    } as SessionMeta;
+    expect(resolveSessionAcpIdentity(blankPending)).toEqual({ kind: 'none' });
+    expect(resolvePendingAcpFork(blankPending)).toBeUndefined();
+
+    const materialized = { ...deferred, acpSessionId: 'acp-child' } as SessionMeta;
+    expect(resolveSessionAcpIdentity(materialized)).toEqual({
+      kind: 'owned',
+      acpSessionId: 'acp-child',
+    });
+    expect(resolvePendingAcpFork(materialized)).toBeUndefined();
+    expect(resolveResumableAcpSessionId(materialized)).toBe('acp-child');
+    expect(resolveSessionAcpTargetId(materialized)).toBe('acp-child');
+    expect(resolveForkableAcpOrigin(materialized)).toEqual({ acpSessionId: 'acp-child' });
+  });
   it('separates account catalogs without changing legacy transcript/import identifiers', () => {
     const family = { cliType: 'builtin', agentType: 'codex' } as const;
     const a = { ...family, agentConfigId: 'a' as AgentConfigId };
@@ -65,5 +87,81 @@ describe('imported ACP session identity', () => {
         sourceAcpSessionId: source,
       });
     expect(key(a)).toBe(key(family));
+  });
+});
+
+describe('isWorktreeSessionMeta', () => {
+  const localProjectId = 'local-proj' as LocalProjectId;
+
+  it('classifies direct local projects (even with a GitHub remote) and plain chats as non-worktree', () => {
+    expect(isWorktreeSessionMeta(undefined)).toBe(false);
+    expect(isWorktreeSessionMeta(null)).toBe(false);
+    expect(isWorktreeSessionMeta({})).toBe(false);
+    expect(
+      isWorktreeSessionMeta({
+        project: {
+          kind: 'local',
+          localProjectId,
+          branch: 'main',
+          githubRepoFullName: 'lodyai/lody',
+          useWorktree: false,
+        },
+        repoFullName: 'lodyai/lody',
+      })
+    ).toBe(false);
+    expect(
+      isWorktreeSessionMeta({
+        project: { kind: 'local', localProjectId },
+        repoFullName: 'lodyai/lody',
+        isWorktree: false,
+      })
+    ).toBe(false);
+  });
+
+  it('classifies GitHub sessions, local worktree sessions, and legacy repo sessions as worktree', () => {
+    expect(
+      isWorktreeSessionMeta({
+        project: { kind: 'github', repoFullName: 'lodyai/lody', branch: 'main' },
+      })
+    ).toBe(true);
+    expect(
+      isWorktreeSessionMeta({
+        project: { kind: 'local', localProjectId, useWorktree: true },
+      })
+    ).toBe(true);
+    expect(
+      isWorktreeSessionMeta({
+        project: { kind: 'local', localProjectId },
+        isWorktree: true,
+      })
+    ).toBe(true);
+    expect(isWorktreeSessionMeta({ repoFullName: 'lodyai/lody' })).toBe(true);
+    expect(isWorktreeSessionMeta({ isWorktree: true })).toBe(true);
+  });
+
+  it('checks projectRun members rather than relying on the first-member compatibility flag', () => {
+    expect(
+      isWorktreeSessionMeta({
+        isWorktree: false,
+        project: { kind: 'local', localProjectId, useWorktree: false },
+        projectRun: {
+          members: {
+            docs: { access: 'additional' },
+            app: { access: 'worktree' },
+          },
+        },
+      })
+    ).toBe(true);
+    expect(
+      isWorktreeSessionMeta({
+        isWorktree: false,
+        projectRun: {
+          members: {
+            docs: { access: 'additional' },
+            notes: { access: 'link' },
+          },
+        },
+      })
+    ).toBe(false);
   });
 });

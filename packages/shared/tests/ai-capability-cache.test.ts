@@ -1,14 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
-  ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS,
-  ACP_CAPABILITY_REFRESH_CACHE_TTL_MS,
   decideAcpCapabilityRefreshCache,
-  shouldRenewAcpCapabilityFetchTime,
   getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheStaleReason,
   getReadableAcpCapabilityCacheEntry,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  hasEmptyModelSelectOption,
   isAcpCapabilityCacheEntryCurrent,
   type AcpCapabilityCacheEntry,
 } from '../src/ai';
@@ -30,6 +28,43 @@ const entry = (cacheVersion?: number): AcpCapabilityCacheEntry => ({
 });
 
 describe('ACP capability cache compatibility', () => {
+  it('discards project-contaminated pre-v11 commands while retaining models and modes', () => {
+    const legacy = { ...entry(10), availableCommands: [{ name: 'other-project' }] };
+    const { availableCommands: _commands, ...rest } = legacy;
+    expect(getReadableAcpCapabilityCacheEntry(legacy)).toEqual(rest);
+    const preview = {
+      ...legacy,
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      availableCommands: [],
+    };
+    expect(getReadableAcpCapabilityCacheEntry(preview)).toBe(preview);
+  });
+
+  it('retires only the Sorbet builds that could not discover methods', () => {
+    const stale = {
+      ...entry(ACP_CAPABILITY_CACHE_VERSION),
+      agentType: 'sorbet',
+      sourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.4',
+      authMethods: [],
+    };
+    const { authMethods: _methods, ...retained } = stale;
+    // Both the bare build and a suffixed source version name the same bad build.
+    expect(getReadableAcpCapabilityCacheEntry(stale)).toEqual(retained);
+    const suffixed = { ...stale, sourceVersion: `${stale.sourceVersion}+auth-discovery:1` };
+    const { authMethods: _suffixedMethods, ...suffixedRetained } = suffixed;
+    expect(getReadableAcpCapabilityCacheEntry(suffixed)).toEqual(suffixedRetained);
+    // Later builds, and entries whose build the npx cache could not name, keep the list.
+    for (const version of ['0.1.0-alpha.5', '0.1.0-alpha.6', 'alpha']) {
+      const current = {
+        ...stale,
+        sourceVersion: `builtin-sorbet:@sorbetai/acp@${version}+auth-discovery:1`,
+      };
+      expect(getReadableAcpCapabilityCacheEntry(current)).toEqual(current);
+    }
+    const other = { ...stale, agentType: 'devin' };
+    expect(getReadableAcpCapabilityCacheEntry(other)).toEqual(other);
+  });
+
   it('invalidates Pi plugin catalogs when selections change or become empty', () => {
     const capability: AcpCapabilityCacheEntry = {
       ...entry(ACP_CAPABILITY_CACHE_VERSION),
@@ -113,32 +148,6 @@ describe('ACP capability refresh cache decision', () => {
   });
   const expectedSourceVersion = entry().sourceVersion;
 
-  it('reuses an entry whose source version and age still match', () => {
-    const capability = currentEntry();
-
-    expect(
-      decideAcpCapabilityRefreshCache({
-        entry: capability,
-        expectedSourceVersion,
-        launchInputs: 'matching',
-        nowMs: capability.fetchedAt + ACP_CAPABILITY_REFRESH_CACHE_TTL_MS,
-      })
-    ).toEqual({ hit: true, entry: capability });
-  });
-
-  it('refuses to reuse an entry once it is older than the cache lifetime', () => {
-    const capability = currentEntry();
-
-    expect(
-      decideAcpCapabilityRefreshCache({
-        entry: capability,
-        expectedSourceVersion,
-        launchInputs: 'matching',
-        nowMs: capability.fetchedAt + ACP_CAPABILITY_REFRESH_CACHE_TTL_MS + 1,
-      })
-    ).toEqual({ hit: false, reason: 'expired' });
-  });
-
   it('treats an entry stamped ahead of the reader as fresh rather than re-probing', () => {
     const capability = currentEntry();
 
@@ -184,6 +193,62 @@ describe('ACP capability refresh cache decision', () => {
     ).toEqual({ hit: false, reason });
   });
 
+  it('misses with empty-model-catalog when the persisted select has no options', () => {
+    const degraded = currentEntry({
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [],
+        },
+      ],
+    });
+    expect(getAcpCapabilityCacheStaleReason(degraded, expectedSourceVersion!)).toBe(
+      'empty-model-catalog'
+    );
+    expect(
+      decideAcpCapabilityRefreshCache({
+        entry: degraded,
+        expectedSourceVersion,
+        launchInputs: 'matching',
+        nowMs: degraded.fetchedAt + 1000,
+      })
+    ).toEqual({ hit: false, reason: 'empty-model-catalog' });
+    expect(getAcpCapabilityCacheEntryAuthority(degraded, undefined)).toBe('degraded');
+  });
+
+  it('does not flag empty non-model selects or non-empty model selects', () => {
+    expect(
+      hasEmptyModelSelectOption([
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'agent',
+          options: [],
+        },
+      ])
+    ).toBe(false);
+    expect(
+      hasEmptyModelSelectOption([
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+      ])
+    ).toBe(false);
+    expect(hasEmptyModelSelectOption(undefined)).toBe(false);
+  });
+
   it('never answers a refresh with an entry no probe produced', () => {
     expect(
       decideAcpCapabilityRefreshCache({
@@ -194,53 +259,10 @@ describe('ACP capability refresh cache decision', () => {
       })
     ).toEqual({ hit: false, reason: 'not-runtime-provenance' });
   });
-
-  it('misses when nothing has been persisted yet', () => {
-    expect(
-      decideAcpCapabilityRefreshCache({
-        entry: undefined,
-        expectedSourceVersion,
-        launchInputs: 'matching',
-        nowMs: 1_000_000,
-      })
-    ).toEqual({ hit: false, reason: 'missing' });
-  });
-});
-
-describe('ACP capability fetch-time renewal', () => {
-  it('renews an unchanged entry well before it could expire', () => {
-    expect(ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS).toBeLessThan(
-      ACP_CAPABILITY_REFRESH_CACHE_TTL_MS
-    );
-    expect(
-      shouldRenewAcpCapabilityFetchTime(
-        { fetchedAt: 0 },
-        ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS - 1
-      )
-    ).toBe(false);
-    expect(
-      shouldRenewAcpCapabilityFetchTime({ fetchedAt: 0 }, ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS)
-    ).toBe(true);
-  });
 });
 
 describe('declared per-model controls', () => {
   const response = (modelCapabilities: unknown) => ({ _meta: { lody: { modelCapabilities } } });
-
-  it('reads a v1 declaration and ignores unknown or malformed ones whole', () => {
-    const models = {
-      opus: { effortValues: ['low', 'high'], fastMode: true },
-      haiku: { fastMode: false },
-    };
-    expect(readAcpModelCapabilitiesMeta(response({ version: 1, models }))).toEqual(models);
-    expect(readAcpModelCapabilitiesMeta(response({ version: 2, models }))).toBeUndefined();
-    expect(
-      readAcpModelCapabilitiesMeta(
-        response({ version: 1, models: { ...models, bad: { fastMode: 'yes' } } })
-      )
-    ).toBeUndefined();
-    expect(readAcpModelCapabilitiesMeta({})).toBeUndefined();
-  });
 
   it('prefers a model declaration over the legacy per-model map', () => {
     const capability = {
@@ -278,5 +300,18 @@ describe('declared per-model controls', () => {
     expect(resolveDeclaredEffortSupport(codex, 'haiku')).toEqual({ state: 'unknown' });
     expect(resolveDeclaredEffortSupport(codex, 'empty')).toEqual({ state: 'unsupported' });
     expect(resolveDeclaredEffortSupport(claude, 'undeclared')).toEqual({ state: 'unknown' });
+  });
+
+  it('reads declared model capabilities from both legacy _meta.lody and V2 ai.lody/model_capabilities', () => {
+    const declaration = {
+      version: 1,
+      models: {
+        'gpt-6.2-astra': { effortValues: ['medium', 'high'], fastMode: true },
+      },
+    };
+    expect(readAcpModelCapabilitiesMeta(response(declaration))).toEqual(declaration.models);
+    expect(
+      readAcpModelCapabilitiesMeta({ _meta: { 'ai.lody/model_capabilities': declaration } })
+    ).toEqual(declaration.models);
   });
 });

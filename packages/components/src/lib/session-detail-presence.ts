@@ -12,6 +12,9 @@ export function resolveSessionDetailVisibilityState(args: {
   machineVisibilityLoading: boolean;
   localProjectVisibilityLoading: boolean;
   currentUserId?: string | null;
+  ownedMachineIds?: ReadonlySet<MachineId>;
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>;
+  workspaceId?: string | null;
 }): SessionDetailPresenceState {
   const { baseState, session } = args;
   if (baseState !== 'resolved' || !session || typeof session.machineId !== 'string') {
@@ -26,6 +29,9 @@ export function resolveSessionDetailVisibilityState(args: {
       machineVisibilityLoading: args.machineVisibilityLoading,
       localProjectVisibilityLoading: args.localProjectVisibilityLoading,
       currentUserId: args.currentUserId,
+      ownedMachineIds: args.ownedMachineIds,
+      openLocalProjectMachineIds: args.openLocalProjectMachineIds,
+      workspaceId: args.workspaceId,
     }
   );
   if (visibilityState === 'loading') return 'loading';

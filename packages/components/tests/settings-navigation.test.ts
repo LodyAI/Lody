@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getSettingsBackDestination, resolveSettingsCloseTo } from '../src/lib/settings-navigation';
+import { getSettingsBackDestination } from '../src/lib/settings-navigation';
 
 describe('settings navigation', () => {
   it('restores the full source path when leaving the top-level mobile settings page', () => {
@@ -36,6 +36,17 @@ describe('settings navigation', () => {
     ).toEqual({ kind: 'settings-list' });
   });
 
+  it('returns a mobile sub-page to its parent page', () => {
+    expect(
+      getSettingsBackDestination({
+        isMobile: true,
+        settingsListPage: false,
+        parentPath: '/$workspaceName/settings/preferences',
+        from: '/acme/chat',
+      })
+    ).toEqual({ kind: 'settings-page', to: '/$workspaceName/settings/preferences' });
+  });
+
   it('falls back to chat when the source is absent or unsafe', () => {
     expect(getSettingsBackDestination({ isMobile: true, settingsListPage: true })).toEqual({
       kind: 'chat',
@@ -47,11 +58,5 @@ describe('settings navigation', () => {
         from: '//example.com/phishing',
       })
     ).toEqual({ kind: 'chat' });
-  });
-
-  it('accepts only absolute in-app source paths', () => {
-    expect(resolveSettingsCloseTo('/acme/chat?context=local')).toBe('/acme/chat?context=local');
-    expect(resolveSettingsCloseTo('https://example.com')).toBeNull();
-    expect(resolveSettingsCloseTo('//example.com')).toBeNull();
   });
 });

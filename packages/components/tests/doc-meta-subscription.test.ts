@@ -1,4 +1,5 @@
 import { createStore } from 'jotai';
+
 import { describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import {
@@ -15,17 +16,26 @@ vi.mock('@/lib/auth-bootstrap', () => ({
 }));
 
 import {
+  DOC_META_SCAN_RETRY_DELAYS_MS,
   archivedSessionListAtom,
   docMetaCacheReadyAtom,
+  docMetaCacheAtom,
+  setDocMetaByRoomIdAtom,
   sessionMetaCacheSettledAtomFamily,
+  sessionMetaIdentityAtomFamily,
+  pendingSendSessionMetasAtom,
   docMetaCacheScopeAtom,
   docMetaSubscriptionAtom,
   readReadyDocMetaCache,
-  agentConfigMetaCacheAtom,
+  waitForDocMetaCache,
   machineMetaCacheAtom,
   sessionListAtom,
+  sessionMetaAtomFamily,
   sessionMetaCacheAtom,
+  sessionMetaCountAtom,
+  triggerDocMetaRescanAtom,
 } from '../src/atoms/doc-meta';
+import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import {
   editSessionRunConfigDraftAtom,
@@ -35,6 +45,7 @@ import {
   setSessionRunConfigDraftAccountAtom,
 } from '../src/atoms/session-run-config-drafts';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+import { readSessionAndMachineMetas } from '../src/lib/doc-meta-batch';
 
 type RepoWithSyncRunner = LoroRepo & {
   syncRunner: {
@@ -379,70 +390,7 @@ describe('docMetaSubscriptionAtom', () => {
     }
   });
 
-  it('writes metadata reads that resolve together once, and keeps unchanged list entries', async () => {
-    const ids = ['batch-a', 'batch-b', 'batch-c'] as SessionId[];
-    const snapshots = new Map(
-      ids.map((id, index) => [
-        getSessionRoomId(id),
-        {
-          meta: {
-            id,
-            title: `Session ${index}`,
-            createdAt: `2026-08-1${index}T00:00:00.000Z`,
-            isArchived: false,
-          },
-        } as Record<string, unknown> | undefined,
-      ])
-    );
-    const repo = new CompatRepoDouble([], snapshots);
-    const store = createStore();
-    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
-    try {
-      store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
-      await flush();
-
-      let cacheWrites = 0;
-      const unsubscribeCache = store.sub(sessionMetaCacheAtom, () => {
-        cacheWrites += 1;
-      });
-      for (const id of ids) {
-        repo.emit({
-          kind: 'doc-existence-changed',
-          docId: getSessionRoomId(id),
-          from: 'missing',
-          to: 'active',
-          by: 'live',
-        });
-      }
-      await flush();
-      await flush();
-      unsubscribeCache();
-
-      expect(cacheWrites).toBe(1);
-      const before = store.get(sessionListAtom);
-      expect(before.map((session) => session.id).sort()).toEqual([...ids].sort());
-
-      repo.emit({
-        kind: 'doc-metadata',
-        docId: getSessionRoomId(ids[0]!),
-        patch: { title: 'Renamed' },
-        by: 'live',
-      });
-      await flush();
-      const after = store.get(sessionListAtom);
-      expect(after).not.toBe(before);
-      for (const id of ids.slice(1)) {
-        expect(after.find((session) => session.id === id)).toBe(
-          before.find((session) => session.id === id)
-        );
-      }
-      expect(after.find((session) => session.id === ids[0])?.title).toBe('Renamed');
-    } finally {
-      unmount();
-    }
-  });
-
-  it('lends the ready projection only to its own runtime repo', async () => {
+  it('lets background startup share the current repo projection without rescanning', async () => {
     const sessionId = 'lent-session' as SessionId;
     const docId = getSessionRoomId(sessionId);
     let finishScan!: () => void;
@@ -459,17 +407,32 @@ describe('docMetaSubscriptionAtom', () => {
       { docId, exists: true, meta: { id: sessionId, title: 'Before', createdAt: '2026-09-23' } },
     ]);
     const otherRepo = new CompatRepoDouble([]);
+    const listDoc = vi.spyOn(repo, 'listDoc');
     const store = createStore();
     const unmount = store.sub(docMetaSubscriptionAtom, () => {});
 
     try {
       store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
       await flush();
-      // Still bootstrapping: a reader must scan for itself.
       expect(readReadyDocMetaCache(store, repo as unknown as LoroRepo)).toBeNull();
+      const readCache = (target: LoroRepo, signal?: AbortSignal) =>
+        waitForDocMetaCache(store, target, signal);
+      const startupRead = readSessionAndMachineMetas(repo as unknown as LoroRepo, readCache);
+      const controller = new AbortController();
+      const cancelled = readSessionAndMachineMetas(
+        repo as unknown as LoroRepo,
+        readCache,
+        controller.signal
+      );
+      controller.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(readCache(otherRepo as unknown as LoroRepo)).resolves.toBeNull();
+      expect(listDoc).toHaveBeenCalledTimes(1);
 
       finishScan();
-      await flush();
+      const projection = await startupRead;
+      expect(projection.sessions[docId]?.title).toBe('Before');
+      expect(listDoc).toHaveBeenCalledTimes(1);
       repo.emit({ kind: 'doc-metadata', docId, patch: { title: 'Live' }, by: 'live' });
       await flush();
 
@@ -478,36 +441,6 @@ describe('docMetaSubscriptionAtom', () => {
       );
       expect(readReadyDocMetaCache(store, otherRepo as unknown as LoroRepo)).toBeNull();
     } finally {
-      unmount();
-    }
-  });
-
-  it('records a rejected bootstrap scan on the scope instead of leaving it silently pending', async () => {
-    class FailingScanRepoDouble extends CompatRepoDouble {
-      override async listDoc(): Promise<CompatRepoEntry[]> {
-        throw new TypeError('scan exploded');
-      }
-    }
-    const repo = new FailingScanRepoDouble([]);
-    const store = createStore();
-    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    try {
-      const runtime = createRuntime(repo as unknown as LoroRepo);
-      store.set(runtimeAtom, runtime);
-      await flush();
-
-      expect(store.get(docMetaCacheScopeAtom)).toEqual(
-        expect.objectContaining({
-          runtime,
-          ready: false,
-          scanFailure: { errorType: 'TypeError' },
-        })
-      );
-      expect(store.get(docMetaCacheReadyAtom)).toBe(false);
-    } finally {
-      warn.mockRestore();
       unmount();
     }
   });
@@ -601,6 +534,40 @@ describe('docMetaSubscriptionAtom', () => {
     } finally {
       await left.destroy();
       await right.destroy();
+    }
+  });
+
+  it.each([
+    getSessionRoomId('created' as SessionId),
+    getMachineRoomId('local' as MachineId),
+    getAgentConfigRoomId('assistant' as AgentConfigId),
+  ])('keeps the workspace ready when publishing a watched local write to %s', async (roomId) => {
+    const repo = await LoroRepo.create({});
+    const store = createStore();
+    const unmountCache = store.sub(docMetaCacheAtom, () => {});
+    const unmountWatch = store.sub(docMetaSubscriptionAtom, () => {});
+    store.set(runtimeAtom, createRuntime(repo));
+    try {
+      await waitForDocMetaCache(store, repo);
+      const readinessChanges: boolean[] = [];
+      const stop = store.sub(docMetaCacheReadyAtom, () =>
+        readinessChanges.push(store.get(docMetaCacheReadyAtom))
+      );
+      try {
+        const meta = { title: 'Initial' };
+        await repo.upsertDocMeta(roomId, meta);
+        // Session creation publishes locally before navigating, without waiting for watch batching.
+        store.set(setDocMetaByRoomIdAtom, roomId, meta);
+        await repo.upsertDocMeta(roomId, { title: 'Updated' });
+        expect(store.get(docMetaCacheAtom)[roomId]).toMatchObject({ title: 'Updated' });
+        expect(readinessChanges).not.toContain(false);
+      } finally {
+        stop();
+      }
+    } finally {
+      unmountWatch();
+      unmountCache();
+      await repo.destroy();
     }
   });
 
@@ -780,87 +747,281 @@ describe('docMetaSubscriptionAtom', () => {
       unmount();
     }
   });
+});
 
-  it('defers live metadata patches to a macrotask so reconnect bursts can paint', async () => {
-    const machineId = 'machine-yield' as MachineId;
-    const docId = getMachineRoomId(machineId);
+describe('session metadata identity projection', () => {
+  it('withholds an existing cached target during queued remote projection and deletion', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'projection-session' as SessionId;
+    const docId = getSessionRoomId(sessionId);
     const repo = new CompatRepoDouble([
-      {
-        docId,
-        exists: true,
-        meta: { id: machineId, name: 'phone-box', lastSeen: 1 },
-      },
+      { docId, exists: true, meta: { id: sessionId, machineId: 'old-machine' } },
     ]);
-
     const store = createStore();
+    const identity = sessionMetaIdentityAtomFamily(sessionId);
     const unmount = store.sub(docMetaSubscriptionAtom, () => {});
-
     try {
       store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
-      await flush();
-
+      await vi.runAllTimersAsync();
+      expect(store.get(identity)?.machineId).toBe('old-machine');
+      repo.emit({ kind: 'doc-metadata', docId, patch: { machineId: 'new-machine' }, by: 'live' });
+      // The older settled helper regards an existing row as settled; identity must not.
+      expect(store.get(sessionMetaCacheSettledAtomFamily(sessionId))).toBe(true);
+      expect(store.get(identity)).toBeNull();
+      await vi.runAllTimersAsync();
+      expect(store.get(identity)?.machineId).toBe('new-machine');
       repo.emit({
-        kind: 'doc-metadata',
+        kind: 'doc-existence-changed',
         docId,
-        patch: { lastSeen: 2 },
+        from: 'active',
+        to: 'deleted',
         by: 'live',
       });
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(store.get(machineMetaCacheAtom)[docId]).toEqual({
-        id: machineId,
-        name: 'phone-box',
-        lastSeen: 1,
-      });
-
-      await flush();
-
-      expect(store.get(machineMetaCacheAtom)[docId]).toEqual({
-        id: machineId,
-        name: 'phone-box',
-        lastSeen: 2,
-      });
+      expect(store.get(identity)).toBeNull();
+      await vi.runAllTimersAsync();
+      expect(store.get(identity)).toBeNull();
     } finally {
       unmount();
+      vi.useRealTimers();
     }
   });
 
-  it('fetches full agent config metadata when a metadata patch arrives for an uncached doc', async () => {
-    const agentId = 'agent-created-from-settings' as AgentConfigId;
-    const docId = getAgentConfigRoomId(agentId);
-    const fullMeta = {
-      id: agentId,
-      name: 'Codex Settings Agent',
-      description: undefined,
-      cliType: 'builtin',
-      agentType: 'codex',
-      env: {},
-      prompt: 'Use Codex.',
+  it('rejects foreign runtime scope, absent metadata and pending-only targets', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'scope-session' as SessionId;
+    const docId = getSessionRoomId(sessionId);
+    const repo = new CompatRepoDouble([
+      { docId, exists: true, meta: { id: sessionId, machineId: 'machine' } },
+    ]);
+    const store = createStore();
+    const runtime = createRuntime(repo as unknown as LoroRepo);
+    const identity = sessionMetaIdentityAtomFamily(sessionId);
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, runtime);
+      await vi.runAllTimersAsync();
+      expect(store.get(identity)?.sessionId).toBe(sessionId);
+      const scope = store.get(docMetaCacheScopeAtom)!;
+      store.set(docMetaCacheScopeAtom, {
+        ...scope,
+        runtime: createRuntime(repo as unknown as LoroRepo),
+      });
+      expect(store.get(identity)).toBeNull();
+      store.set(docMetaCacheScopeAtom, { ...scope, workspaceId: 'foreign-workspace' });
+      expect(store.get(identity)).toBeNull();
+      store.set(docMetaCacheScopeAtom, { ...scope, ready: false });
+      expect(store.get(identity)).toBeNull();
+      store.set(docMetaCacheScopeAtom, scope);
+      store.set(pendingSendSessionMetasAtom, store.get(sessionMetaCacheAtom));
+      store.set(sessionMetaCacheAtom, {});
+      expect(store.get(identity)).toBeNull();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('auto-retries transient initial scan failures and supports manual rescan after exhaustion', async () => {
+    vi.useFakeTimers();
+    const sessionId = 'retry-session' as SessionId;
+    const docId = getSessionRoomId(sessionId);
+    let failuresRemaining = 1;
+    let attempts = 0;
+    class FlakyScanRepoDouble extends CompatRepoDouble {
+      override async listDoc(): Promise<CompatRepoEntry[]> {
+        attempts += 1;
+        if (failuresRemaining > 0) {
+          failuresRemaining -= 1;
+          throw new Error('transient idb glitch');
+        }
+        return super.listDoc();
+      }
+    }
+    const repo = new FlakyScanRepoDouble([
+      { docId, exists: true, meta: { id: sessionId, title: 'Recovered' } },
+    ]);
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+      expect(store.get(docMetaCacheScopeAtom)?.scanFailure).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(DOC_META_SCAN_RETRY_DELAYS_MS[0]);
+      expect(attempts).toBe(2);
+      expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      expect(store.get(sessionMetaCacheAtom)[docId]?.title).toBe('Recovered');
+
+      // Exhaust all automatic retries, then recover via explicit manual rescan trigger.
+      failuresRemaining = DOC_META_SCAN_RETRY_DELAYS_MS.length + 1;
+      attempts = 0;
+      store.set(triggerDocMetaRescanAtom);
+      await vi.advanceTimersByTimeAsync(0);
+      for (const delay of DOC_META_SCAN_RETRY_DELAYS_MS) {
+        await vi.advanceTimersByTimeAsync(delay);
+      }
+      expect(attempts).toBe(DOC_META_SCAN_RETRY_DELAYS_MS.length + 1);
+      expect(store.get(docMetaCacheScopeAtom)?.scanFailure).toEqual({ errorType: 'Error' });
+
+      failuresRemaining = 0;
+      store.set(triggerDocMetaRescanAtom);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      expect(store.get(docMetaCacheScopeAtom)?.scanFailure).toBeUndefined();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reuses a single IDB connection in createWorkspaceIncompleteRecoveryStore until versionchange', async () => {
+    let openCalls = 0;
+    let closeCalls = 0;
+    const records = new Map<string, unknown>();
+    let currentDb: {
+      objectStoreNames: { contains: (name: string) => boolean };
+      createObjectStore: () => void;
+      onversionchange: (() => void) | null;
+      onclose: (() => void) | null;
+      close: () => void;
+      transaction: (_name: string, _mode: IDBTransactionMode) => unknown;
+    } | null = null;
+    const fakeIdb = {
+      open: () => {
+        openCalls += 1;
+        const req: {
+          result?: typeof currentDb;
+          onsuccess?: () => void;
+          onupgradeneeded?: () => void;
+          onerror?: () => void;
+          onblocked?: () => void;
+        } = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => {},
+          onversionchange: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          close: () => {
+            closeCalls += 1;
+          },
+          transaction: () => {
+            const tx: {
+              oncomplete?: () => void;
+              onabort?: () => void;
+              onerror?: () => void;
+              abort: () => void;
+              objectStore: () => {
+                get: (key: string) => { result: unknown };
+                put: (value: unknown, key: string) => { result: undefined };
+                delete: (key: string) => { result: undefined };
+              };
+            } = {
+              abort: () => {},
+              objectStore: () => ({
+                get: (key: string) => {
+                  const result = { result: records.get(key) };
+                  queueMicrotask(() => tx.oncomplete?.());
+                  return result;
+                },
+                put: (value: unknown, key: string) => {
+                  records.set(key, value);
+                  queueMicrotask(() => tx.oncomplete?.());
+                  return { result: undefined };
+                },
+                delete: (key: string) => {
+                  records.delete(key);
+                  queueMicrotask(() => tx.oncomplete?.());
+                  return { result: undefined };
+                },
+              }),
+            };
+            return tx;
+          },
+        };
+        currentDb = db;
+        req.result = db;
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
     };
-    const repo = new CompatRepoDouble([], new Map([[docId, { exists: true, meta: fullMeta }]]));
+    vi.stubGlobal('indexedDB', fakeIdb);
+    try {
+      const recovery = createWorkspaceIncompleteRecoveryStore('repo-reuse');
+      await recovery.save('k1', { epoch: 1 });
+      await recovery.load('k1');
+      await recovery.delete('k1');
+      expect(openCalls).toBe(1);
+      expect(closeCalls).toBe(0);
+
+      // A versionchange event closes and clears the cached handle so the next op reopens cleanly.
+      currentDb!.onversionchange?.();
+      expect(closeCalls).toBe(1);
+      await recovery.load('k1');
+      expect(openCalls).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('hydrates both active and archived sessions into bucketed cache while isolating per-session live patches', async () => {
+    const repo = await LoroRepo.create({});
+    const activeId = 'active-root' as SessionId;
+    const archivedA = 'archived-a' as SessionId;
+    const archivedB = 'archived-b' as SessionId;
+    await repo.upsertDocMeta(getSessionRoomId(activeId), {
+      id: activeId,
+      title: 'Active Root',
+      userId: 'user-1',
+      isArchived: false,
+    });
+    await repo.upsertDocMeta(getSessionRoomId(archivedA), {
+      id: archivedA,
+      title: 'Archived A',
+      userId: 'user-1',
+      isArchived: true,
+    });
+    await repo.upsertDocMeta(getSessionRoomId(archivedB), {
+      id: archivedB,
+      title: 'Archived B',
+      userId: 'user-2',
+      isArchived: true,
+    });
 
     const store = createStore();
     const unmount = store.sub(docMetaSubscriptionAtom, () => {});
-
     try {
-      store.set(runtimeAtom, createRuntime(repo as unknown as LoroRepo));
-      await flush();
-
-      expect(store.get(docMetaCacheReadyAtom)).toBe(true);
-      expect(store.get(agentConfigMetaCacheAtom)[docId]).toBeUndefined();
-
-      repo.emit({
-        kind: 'doc-metadata',
-        docId,
-        patch: { name: 'Codex Settings Agent' },
-        by: 'live',
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
       });
-      await flush();
 
-      expect(store.get(agentConfigMetaCacheAtom)[docId]).toEqual(fullMeta);
+      expect(store.get(sessionListAtom).map((s) => s.id)).toEqual([activeId]);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).toEqual([archivedA, archivedB]);
+      expect(store.get(sessionMetaCountAtom)).toBe(3);
+
+      let archivedANotifications = 0;
+      const unsubA = store.sub(sessionMetaAtomFamily(getSessionRoomId(archivedA)), () => {
+        archivedANotifications += 1;
+      });
+      await repo.upsertDocMeta(getSessionRoomId(activeId), { title: 'Active Renamed' });
+      await flush();
+      expect(archivedANotifications).toBe(0);
+      unsubA();
+
+      await repo.upsertDocMeta(getSessionRoomId(archivedB), { isArchived: false });
+      await flush();
+      expect(store.get(sessionListAtom).map((s) => s.id)).toEqual([activeId, archivedB]);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).toEqual([archivedA]);
+      expect(store.get(sessionMetaCountAtom)).toBe(3);
+
+      await repo.deleteDoc(getSessionRoomId(archivedA));
+      await flush();
+      expect(store.get(archivedSessionListAtom)).toEqual([]);
+      expect(store.get(sessionMetaCountAtom)).toBe(2);
     } finally {
       unmount();
+      await repo.destroy();
     }
   });
 });

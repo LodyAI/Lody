@@ -1,5 +1,8 @@
+import { z } from 'zod';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import { isLoroRepoDocDeleted, type SessionMeta, type WorkspaceId } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { buildSessionArtifacts, toExportSessionSummary } from './formatters';
@@ -11,13 +14,15 @@ import { encodeExportPathSegment, joinExportPath } from './path-utils';
 import { fetchWorkspaceUsageBundle } from './workspace-usage';
 import type { ExportManifest, ExportSessionSummary } from './types';
 import { formatErrorMessage } from '@/utils/format-error';
-import { getScheduleRegistryFlockDocId, ScheduleRepository } from '@lody/shared';
+import { getScheduleRegistryFlockDocId } from '@lody/shared';
 import { listWorkspaceScheduleIds } from '../schedules/schedule-documents';
+import { listExternalActiveDocIds } from '../loro/repo-existence';
 
 type WorkspaceDescriptor = {
   id: string;
   slug: string | null;
   name: string;
+  contentMode?: string;
 };
 
 export type ExportWorkspaceDataOptions = {
@@ -63,19 +68,24 @@ async function writeText(filePath: string, value: string): Promise<void> {
 }
 
 async function writeRepoMetaJson(manager: LoroDocumentManager, outputDir: string): Promise<void> {
+  if (manager.repo.metadataMode === 'external') {
+    await writeJson(path.join(outputDir, 'meta.json'), { docs: await manager.repo.listDoc() });
+    return;
+  }
   const meta = (manager.repo as unknown as RepoWithMetaFlock).metaFlock;
   const exported = await Promise.resolve(meta.exportJson(undefined, Date.now()));
   await writeJson(path.join(outputDir, 'meta.json'), exported);
 }
 
 async function loadSessionMetas(manager: LoroDocumentManager): Promise<SessionMeta[]> {
-  const scanner = manager.repo.getMeta();
-  if (!scanner) {
+  const external = await listExternalActiveDocIds(manager.repo, (id) => id.startsWith('session-'));
+  const scanner = external ? undefined : manager.repo.getMeta();
+  if (!external && !scanner) {
     return [];
   }
 
-  const roomIds = new Set<string>();
-  const rows = await scanner.scan({ prefix: ['m'] });
+  const roomIds = new Set<string>(external);
+  const rows = scanner ? await scanner.scan({ prefix: ['m'] }) : [];
   for (const row of rows) {
     const key = row.key;
     if (!Array.isArray(key) || key.length < 2) {
@@ -107,6 +117,7 @@ async function exportSession(args: {
   cliToken: string;
   outputDir: string;
   downloadImages: boolean;
+  contentMode?: 'plaintext' | 'e2ee';
   warnings: string[];
 }): Promise<SessionIndexEntry> {
   const sessionDirName = encodeExportPathSegment(args.session.id, 'session');
@@ -127,6 +138,12 @@ async function exportSession(args: {
           authToken: args.cliToken,
           sessionDir,
           attachment,
+          source: artifacts.attachmentSources.get(attachment.imageId),
+          contentMode: args.contentMode,
+          attachmentToken:
+            args.contentMode === 'e2ee'
+              ? () => args.manager.getEncryptedAttachmentToken()
+              : undefined,
         });
         if (downloaded.warning) {
           args.warnings.push(
@@ -166,6 +183,7 @@ async function exportSession(args: {
 export async function exportWorkspaceData(
   options: ExportWorkspaceDataOptions
 ): Promise<{ manifest: ExportManifest; sessionIndex: SessionIndexEntry[]; warnings: string[] }> {
+  const contentMode = z.enum(['plaintext', 'e2ee']).optional().parse(options.workspace.contentMode);
   const downloadImages = options.downloadImages !== false;
   const warnings: string[] = [];
   await prepareExportOutputDir(options.outputDir);
@@ -184,46 +202,53 @@ export async function exportWorkspaceData(
         cliToken: options.cliToken,
         outputDir: options.outputDir,
         downloadImages,
+        contentMode,
         warnings,
       })
   );
 
   await writeJson(path.join(options.outputDir, 'sessions', 'index.json'), sessionIndex);
 
-  const scheduleRepository = new ScheduleRepository(
-    options.manager.repo,
-    options.workspace.id as WorkspaceId
-  );
-  const scheduleIds = await listWorkspaceScheduleIds(
-    options.manager,
-    options.workspace.id as WorkspaceId
-  );
   const scheduleIndex: { scheduleId: string; title: string }[] = [];
-  for (const id of scheduleIds) {
-    const document = await scheduleRepository.read(id);
-    if (!document) {
-      warnings.push(`Schedule ${id} is unavailable in the local replica.`);
-      continue;
+  if (
+    workspaceSupports({ mode: contentMode === 'e2ee' ? 'protected' : 'plaintext' }, 'schedules')
+  ) {
+    const scheduleRepository = new ScheduleRepository(
+      options.manager.repo,
+      options.workspace.id as WorkspaceId
+    );
+    const scheduleIds = await listWorkspaceScheduleIds(
+      options.manager,
+      options.workspace.id as WorkspaceId
+    );
+    for (const id of scheduleIds) {
+      const document = await scheduleRepository.read(id);
+      if (!document) {
+        warnings.push(`Schedule ${id} is unavailable in the local replica.`);
+        continue;
+      }
+      const directory = path.join(
+        options.outputDir,
+        'schedules',
+        encodeExportPathSegment(id, 'schedule')
+      );
+      await writeJson(path.join(directory, 'schedule.json'), document);
+      await writeText(
+        path.join(directory, 'schedule.md'),
+        `# ${document.definition.title}\n\n${document.prompt}\n`
+      );
+      scheduleIndex.push({ scheduleId: id, title: document.definition.title });
     }
-    const directory = path.join(
-      options.outputDir,
-      'schedules',
-      encodeExportPathSegment(id, 'schedule')
+    await writeJson(path.join(options.outputDir, 'schedules', 'index.json'), scheduleIndex);
+    const scheduleRegistry = await options.manager.repo.openFlockDoc(
+      getScheduleRegistryFlockDocId(options.workspace.id as WorkspaceId)
     );
-    await writeJson(path.join(directory, 'schedule.json'), document);
-    await writeText(
-      path.join(directory, 'schedule.md'),
-      `# ${document.definition.title}\n\n${document.prompt}\n`
-    );
-    scheduleIndex.push({ scheduleId: id, title: document.definition.title });
+    await writeJson(path.join(options.outputDir, 'schedules', 'registry.json'), [
+      ...scheduleRegistry.flock.scan(),
+    ]);
+  } else {
+    await writeJson(path.join(options.outputDir, 'schedules', 'index.json'), scheduleIndex);
   }
-  await writeJson(path.join(options.outputDir, 'schedules', 'index.json'), scheduleIndex);
-  const scheduleRegistry = await options.manager.repo.openFlockDoc(
-    getScheduleRegistryFlockDocId(options.workspace.id as WorkspaceId)
-  );
-  await writeJson(path.join(options.outputDir, 'schedules', 'registry.json'), [
-    ...scheduleRegistry.flock.scan(),
-  ]);
 
   let usageExported = false;
   try {
