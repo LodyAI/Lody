@@ -391,6 +391,10 @@ function sender() {
 }
 /** Main-owned reader for a joined member's first full round after its key is installed. */
 const MEMBER_SETTLE_READER = -1
+/** Management commands whose own ledger record publishes the next epoch. */
+const EPOCH_PUBLISHING_COMMANDS: ReadonlySet<string> = new Set<
+  import('../../services/e2ee-management.mjs').DesktopE2eeManagementCommand['type']
+>(['rotate', 'revokeAndRotate', 'revokeCloudMachine'])
 const REFRESH_KEY_MODES: ReadonlySet<unknown> = new Set<E2eeRefreshKeyMode>([
   'none',
   'receive',
@@ -1860,8 +1864,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       this.personalApprovals.delete(approval)
     }
   }
-  // ----- Account-wide personal device pairing (default off in the renderer) -----
-
   private accountPairings = new Map<
     string,
     {
@@ -3325,6 +3327,17 @@ export class E2eeIpc extends ProductWindowIpcService {
           ? 'e2ee_member_management_conflict'
           : 'e2ee_management_conflict'
       )
+    // Distribute newly published epochs (including finished pending rotations) best-effort; publication already committed.
+    const published =
+      EPOCH_PUBLISHING_COMMANDS.has(command.type) ||
+      (await peekDesktopE2eeReader(workspaceId, id, (owner) => owner.host.status(workspaceId)).then(
+        (after) => after.epoch > access.status.epoch,
+        () => false
+      ))
+    if (published)
+      await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
+        console.warn('[e2ee] post-rotation key distribution failed', error)
+      })
   }
   @IpcMethod()
   async updateKeys(workspaceId: string) {

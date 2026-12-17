@@ -255,7 +255,7 @@ describe('start shutdown controller', () => {
     expect(exits).toEqual([130]);
   });
 
-  it('exits with the signal code rather than 0 on graceful signal shutdown', async () => {
+  it('exits 0 on graceful SIGTERM while preserving SIGINT and forced SIGTERM exit codes', async () => {
     const exits: number[] = [];
     const controller = createStartShutdownController({
       signals: ['SIGTERM', 'SIGINT'],
@@ -268,7 +268,40 @@ describe('start shutdown controller', () => {
     });
 
     await controller.shutdown('SIGTERM');
-    expect(exits).toEqual([143]);
+    expect(exits).toEqual([0]);
+
+    const repeatedExits: number[] = [];
+    const repeatedCleanup = createDeferred();
+    const repeatedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: () => repeatedCleanup.promise,
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        repeatedExits.push(code);
+      },
+    });
+    const firstSigterm = repeatedController.shutdown('SIGTERM');
+    await Promise.resolve();
+    await repeatedController.shutdown('SIGTERM');
+    expect(repeatedExits).toEqual([143]);
+    repeatedCleanup.resolve();
+    await firstSigterm;
+
+    const failedExits: number[] = [];
+    const failedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {
+        throw new Error('cleanup boom');
+      },
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        failedExits.push(code);
+      },
+    });
+    await failedController.shutdown('SIGTERM');
+    expect(failedExits).toEqual([1]);
 
     const sigintExits: number[] = [];
     const sigintController = createStartShutdownController({

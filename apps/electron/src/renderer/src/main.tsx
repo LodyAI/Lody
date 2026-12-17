@@ -42,6 +42,7 @@ import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
 import { installAppIconBridge } from './app-icon'
+import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
 import { initRendererAppServerBridge } from './app-server-doc-bridge'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
@@ -326,6 +327,9 @@ try {
       <ErrorBoundary name="AppRoot" variant="page" showErrorDetails>
         <Provider store={jotaiStore}>
           <RouterProvider router={router} />
+          <ErrorBoundary name="LocalE2eeRepairWizard" fallbackRender={() => null}>
+            <LocalE2eeRepairWizardHost />
+          </ErrorBoundary>
         </Provider>
       </ErrorBoundary>
       {devbar?.enabled && (

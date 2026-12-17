@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { LocalSessionControlRequest } from '@lody/shared';
 import { writeLocalDaemonRunFile } from '@lody/shared/node/local-ipc';
 import {
+  sendDesktopSessionControl,
   ensureDaemonReachable,
   listAliveRoomIds,
   listAliveSessionMetas,
@@ -454,6 +455,94 @@ describe('encrypted one-shot commands', () => {
       })
     ).resolves.toEqual({ allowed: false, reason: 'requester_not_member' });
     expect(other.asked).toEqual([]);
+  });
+
+  it('binds desktop controls to the daemon account and remote owner before minting', async () => {
+    const rpc = await import('@lody/loro-streams-rpc');
+    const cloud = await import('./cloud-cli-port');
+    const proofs: unknown[] = [];
+    const dispatcher = vi
+      .spyOn(rpc.LoroStreamsRpcResponseDispatcher.prototype, 'start')
+      .mockResolvedValue(undefined);
+    const mint = vi
+      .spyOn(cloud, 'mintCliSessionHistoryReadProof')
+      .mockImplementation(async (proof) => {
+        proofs.push(proof);
+        throw new Error('synthetic proof refusal');
+      });
+    onTestFinished(() => {
+      dispatcher.mockRestore();
+      mint.mockRestore();
+    });
+    const auth = {
+      userId: 'owner',
+      machineId: 'here' as MachineId,
+      token: 'synthetic',
+      userName: '',
+      userEmail: '',
+      machineName: '',
+    };
+    const machine = { ownerUserId: 'owner', protocolCapabilities: { verifiedSessionControl: 1 } };
+    const session = { userId: 'owner', machineId: 'there' };
+    const manager = {
+      isEncryptedWorkspace: () => false,
+      repo: {
+        getDocMeta: async (id: string) => ({
+          meta: id === getMachineRoomId('there') ? machine : session,
+        }),
+      },
+    } as never;
+    const target = { workspaceId: 'ws', machineId: 'there' };
+    const cancel = {
+      ...target,
+      method: 'session/cancel' as const,
+      params: { sessionId: 's', turnId: 't' },
+    };
+    const steer = {
+      ...target,
+      method: 'session/steer' as const,
+      params: {
+        sessionId: 's',
+        expectedTurnId: 't',
+        userTurnId: 'u',
+        userId: 'other',
+        timestamp: '2026-12-01T00:00:00Z',
+        inputConfig: { prompt: 'hello' },
+      },
+    };
+    const send = (request: typeof cancel | typeof steer) =>
+      sendDesktopSessionControl(auth, manager, request);
+    expect(await send(steer)).toMatchObject({ ok: false });
+    session.userId = 'other';
+    expect(await send(cancel)).toMatchObject({ ok: false });
+    session.userId = 'owner';
+    machine.ownerUserId = 'other';
+    await expect(send(cancel)).rejects.toThrow('session_control_denied');
+    machine.ownerUserId = 'owner';
+    machine.protocolCapabilities.verifiedSessionControl = 0;
+    await expect(send(cancel)).rejects.toThrow('session_control_denied');
+    expect(proofs).toEqual([]);
+    machine.protocolCapabilities.verifiedSessionControl = 1;
+    steer.params.userId = 'owner';
+    for (const request of [cancel, steer]) {
+      expect(await send(request)).toMatchObject({
+        ok: true,
+        result:
+          request.method === 'session/cancel'
+            ? { success: false }
+            : { applied: false, disposition: 'error' },
+      });
+      expect(proofs.pop()).toMatchObject({
+        ...target,
+        sourceMachineId: 'here',
+        sessionOwnerUserId: 'owner',
+        sessionId: 's',
+        rootSessionId: 's',
+        edit: true,
+        requestId: expect.any(String),
+        intentDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    }
   });
 
   it('sends Machine RPC of an encrypted daemon workspace only as signed features its target reads', async () => {

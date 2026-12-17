@@ -1,0 +1,8 @@
+# Toolchain for glibc 2.28 Linux Rust CLI builds (rust-cli-packaging.mjs).
+# Install into a venv with: pip install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
+ziglang==0.17.1 \
+    --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54 \
+    --hash=sha256:b7c5f02fccd40f89b999ee16a1f5ddced56e6182370f8affe494bcf8a28cf07e
+cargo-zigbuild==0.25.0 \
+    --hash=sha256:5237d7b8fe9c378762ad2d5bbcbaae02d51208f83fdd97f6373a32d0b69d22c6 \
+    --hash=sha256:51859b4fb26d40331e7ce2365a843309327dc48aa33c9e2a8642da619af2f867

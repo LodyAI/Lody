@@ -2200,6 +2200,56 @@ describe('encrypted file and preview routing', () => {
     expect(unsigned).toEqual([]);
   });
 
+  it('routes verified cloud controls through desktop once and preserves ordinary and encrypted routes', async () => {
+    const routes: string[] = [];
+    const steer = {
+      sessionId,
+      expectedTurnId: 'turn',
+      userTurnId: 'u',
+      userId: 'owner',
+      timestamp: '2026-12-01T00:00:00Z',
+      inputConfig: { prompt: 'change direction' },
+    };
+    const facade = (verifiedSessionControl: number, protectedContent = false) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent,
+        targetRouter: cloudTargetRouter,
+        getMachineProtocolCapabilities: async () => ({ verifiedSessionControl }),
+        desktopSessionControl: async (request) => {
+          routes.push(request.method);
+          if (request.method === 'session/steer') return { ok: false as const, error: 'refused' };
+          return {
+            ok: true as const,
+            result: {
+              type: 'session/cancel_response' as const,
+              sessionId,
+              success: request.params.pauseInbox === false,
+            },
+          };
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestSessionCancel: async () => {
+              routes.push('streams');
+              return null;
+            },
+          }) as never,
+      });
+    const desktop = facade(1);
+    expect(
+      await desktop.requestSessionCancel(remoteMachineId, sessionId, 'turn', { pauseInbox: false })
+    ).toMatchObject({ success: true });
+    expect(await desktop.requestSessionSteer(remoteMachineId, steer)).toMatchObject({
+      applied: false,
+      disposition: 'error',
+      error: 'refused',
+    });
+    await facade(0).requestSessionCancel(remoteMachineId, sessionId, 'turn');
+    await facade(1, true).requestSessionCancel(remoteMachineId, sessionId, 'turn');
+    expect(routes).toEqual(['session/cancel', 'session/steer', 'streams', 'streams']);
+  });
+
   it('refuses an encrypted steer before sending when no encrypted channel exists', async () => {
     const steer = {
       sessionId,

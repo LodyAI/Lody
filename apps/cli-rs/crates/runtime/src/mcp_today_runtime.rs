@@ -1,0 +1,1723 @@
+#[path = "mcp_today_mentions.rs"]
+mod mentions;
+
+use self::mentions::{
+    TodayMentionResolver, TodayRichText, check_mentions_preserved, configure_today_text_styles,
+    hydrate_today_text, read_node_rich_text, write_node_rich_text,
+};
+use crate::DaemonRuntime;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate};
+use lody_app::{PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId};
+use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, encode_uri_component};
+use loro::{
+    ExportMode, LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use url::Url;
+
+const TODAY_OUTLINE_TREE: &str = "outline";
+const TODAY_FRACTIONAL_INDEX_JITTER: u8 = 4;
+const TODAY_DOC_PREFIX: &str = "today-";
+const DEFAULT_READ_DEPTH: usize = 3;
+const DEFAULT_READ_LIMIT: usize = 200;
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+
+fn map_loro_err(err: loro::LoroError) -> PortError {
+    PortError::from_source(PortErrorKind::Internal, "today loro operation failed", err)
+}
+
+fn require_dp(runtime: &DaemonRuntime) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
+    runtime
+        .data_plane_slot
+        .read()
+        .clone()
+        .or_else(|| runtime.data_plane.clone())
+        .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "data plane unavailable"))
+}
+
+fn notify_room(runtime: &DaemonRuntime, workspace_id: &WorkspaceId, room: DataPlaneRoom) {
+    if let Some(sink) = runtime.push_sink_slot.read().clone() {
+        sink.notify_room_updated(&workspace_id.0, room);
+    }
+}
+
+fn prepare_today(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+) -> PortResult<String> {
+    let mut uid = caller.effective_user_id().map(|id| id.0.clone());
+    if let VerifiedPrincipal::AgentSession {
+        workspace_id,
+        session_id,
+        machine_id,
+        ..
+    } = caller
+    {
+        if workspace_id != ws || machine_id != &runtime.deps.machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Today session scope mismatch",
+            ));
+        }
+        if let Some(ctx) = crate::invocation_context::resolve_active_invocation_context(
+            runtime, caller, ws, session_id,
+        )? && ctx.requester_user_id != "local-host"
+        {
+            uid = Some(ctx.requester_user_id);
+        } else {
+            let (requester, _) = runtime.block_on_sync(
+                "Today caller unavailable",
+                runtime.authorize_mcp_caller(caller, ws),
+            )?;
+            uid = Some(requester.0);
+        }
+    }
+    let uid = uid.unwrap_or_else(|| "local-host".into());
+    if uid.trim().is_empty()
+        || (runtime.is_connected_composition()
+            && (uid == "local-host" || uid == runtime.deps.machine_id.0))
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Today requires a user identity",
+        ));
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.refresh_workspace_meta(&ws.0)?;
+    } else if runtime.is_connected_composition() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Today cloud sync unavailable",
+        ));
+    }
+    Ok(uid)
+}
+
+fn today_naive_date(runtime: &DaemonRuntime, time_zone: Option<&str>) -> PortResult<NaiveDate> {
+    let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+    let utc_dt = DateTime::from_timestamp_millis(now_ms).unwrap_or(DateTime::UNIX_EPOCH);
+    let tz_str = time_zone.map(str::trim).filter(|s| !s.is_empty());
+    match tz_str {
+        None | Some("UTC" | "Etc/UTC" | "GMT") => Ok(utc_dt.date_naive()),
+        Some(raw) => {
+            let tz: chrono_tz::Tz = raw.parse().map_err(|_| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("Invalid Today timeZone '{raw}'"),
+                )
+            })?;
+            Ok(utc_dt.with_timezone(&tz).date_naive())
+        }
+    }
+}
+
+fn parse_ymd(raw: &str) -> PortResult<NaiveDate> {
+    if raw.len() != 10 || !raw.is_ascii() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Invalid Today date '{raw}': expected YYYY-MM-DD"),
+        ));
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|err| {
+        PortError::from_source(
+            PortErrorKind::InvalidInput,
+            format!("Invalid Today date '{raw}': expected YYYY-MM-DD"),
+            err,
+        )
+    })
+}
+
+fn resolve_date_input(
+    runtime: &DaemonRuntime,
+    raw: Option<&str>,
+    time_zone: Option<&str>,
+) -> PortResult<NaiveDate> {
+    let base = today_naive_date(runtime, time_zone)?;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("today") => Ok(base),
+        Some("yesterday") => Ok(base - ChronoDuration::days(1)),
+        Some("tomorrow") => Ok(base + ChronoDuration::days(1)),
+        Some(other) => parse_ymd(other),
+    }
+}
+
+fn format_ymd(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+fn resolve_member_id(raw: Option<&str>, fallback: &str) -> PortResult<String> {
+    let value = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    if value.is_empty() || value.chars().all(|c| c == '.') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Invalid Today member id: '{value}'"),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn today_doc_id(user_id: &str, date: &str) -> String {
+    format!("{TODAY_DOC_PREFIX}{}-{date}", encode_uri_component(user_id))
+}
+
+fn build_today_page_link(workspace_id: &str, user_id: &str, date: &str) -> String {
+    format!(
+        "lody://today/{}/{date}?workspace={}",
+        encode_uri_component(user_id),
+        encode_uri_component(workspace_id)
+    )
+}
+
+fn build_today_node_link(workspace_id: &str, user_id: &str, date: &str, node_id: &str) -> String {
+    format!(
+        "{}&focus={}",
+        build_today_page_link(workspace_id, user_id, date),
+        encode_uri_component(node_id)
+    )
+}
+
+fn percent_decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_today_doc_id(doc_id: &str) -> Option<(String, String)> {
+    let rest = doc_id.strip_prefix(TODAY_DOC_PREFIX)?;
+    if rest.len() < 12 {
+        return None;
+    }
+    let split_at = rest.len().checked_sub(10)?;
+    if !rest.is_char_boundary(split_at) {
+        return None;
+    }
+    let (prefix_with_dash, date_part) = rest.split_at(split_at);
+    if parse_ymd(date_part).is_err() {
+        return None;
+    }
+    let encoded_user = prefix_with_dash.strip_suffix('-')?;
+    let user_id = percent_decode_segment(encoded_user)?;
+    if user_id.is_empty() || encode_uri_component(&user_id) != encoded_user {
+        return None;
+    }
+    Some((user_id, date_part.to_string()))
+}
+
+#[derive(Debug, Clone)]
+struct TargetRef {
+    user_id: String,
+    date: String,
+    node_id: String,
+}
+
+fn parse_target_ref(
+    raw: &str,
+    workspace_id: &str,
+    default_user_id: &str,
+    default_date: &str,
+) -> PortResult<TargetRef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Node reference cannot be empty",
+        ));
+    }
+    if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::InvalidInput,
+                format!("Invalid Today node link: {trimmed}"),
+                err,
+            )
+        })?;
+        if parsed.scheme() != "lody" || parsed.host_str() != Some("today") {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid Today node link: {trimmed}"),
+            ));
+        }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|iter| iter.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() != 2 {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid Today node link path: {trimmed}"),
+            ));
+        }
+        let user_id = percent_decode_segment(segments[0]).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid Today link member segment: {trimmed}"),
+            )
+        })?;
+        let date = format_ymd(parse_ymd(segments[1])?);
+        let mut link_ws: Option<String> = None;
+        let mut focus: Option<String> = None;
+        for (k, v) in parsed.query_pairs() {
+            if k == "workspace" {
+                link_ws = Some(v.into_owned());
+            } else if k == "focus" {
+                focus = Some(v.into_owned());
+            }
+        }
+        if let Some(ws) = link_ws
+            && ws != workspace_id
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Today link targets workspace {ws}, which conflicts with {workspace_id}"),
+            ));
+        }
+        let node_id = focus
+            .filter(|f| !f.is_empty() && f != "day")
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("Today link does not point to a specific node: {trimmed}"),
+                )
+            })?;
+        return Ok(TargetRef {
+            user_id,
+            date,
+            node_id,
+        });
+    }
+    if trimmed == "day" {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Node reference must be a specific TreeID, not 'day'",
+        ));
+    }
+    Ok(TargetRef {
+        user_id: default_user_id.to_string(),
+        date: default_date.to_string(),
+        node_id: trimmed.to_string(),
+    })
+}
+
+fn parse_tree_id(raw: &str) -> PortResult<TreeID> {
+    TreeID::try_from(raw).map_err(|err| {
+        PortError::from_source(
+            PortErrorKind::InvalidInput,
+            format!("Invalid Today node id '{raw}'"),
+            err,
+        )
+    })
+}
+
+fn parse_last_days(raw: &str) -> PortResult<i64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let num_str = trimmed.strip_suffix('d').ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Invalid last window '{raw}': expected e.g. '7d' or '30d'"),
+        )
+    })?;
+    let days: i64 = num_str.parse().map_err(|err| {
+        PortError::from_source(
+            PortErrorKind::InvalidInput,
+            format!("Invalid last window '{raw}'"),
+            err,
+        )
+    })?;
+    if !(1..=3650).contains(&days) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "last window must be between 1d and 3650d",
+        ));
+    }
+    Ok(days)
+}
+
+fn resolve_date_range(
+    runtime: &DaemonRuntime,
+    date: Option<&str>,
+    last: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    default_last: Option<&str>,
+    time_zone: Option<&str>,
+) -> PortResult<(Option<String>, Option<String>)> {
+    if let Some(d) = date {
+        let resolved = format_ymd(resolve_date_input(runtime, Some(d), time_zone)?);
+        return Ok((Some(resolved.clone()), Some(resolved)));
+    }
+    let effective_last = last.or_else(|| {
+        if from.is_none() && to.is_none() {
+            default_last
+        } else {
+            None
+        }
+    });
+    if let Some(last_str) = effective_last {
+        let days = parse_last_days(last_str)?;
+        let end = today_naive_date(runtime, time_zone)?;
+        let start = end - ChronoDuration::days(days - 1);
+        return Ok((Some(format_ymd(start)), Some(format_ymd(end))));
+    }
+    let start = match from {
+        Some(f) => Some(format_ymd(resolve_date_input(runtime, Some(f), time_zone)?)),
+        None => None,
+    };
+    let end = match to {
+        Some(t) => Some(format_ymd(resolve_date_input(runtime, Some(t), time_zone)?)),
+        None => None,
+    };
+    Ok((start, end))
+}
+
+fn open_today_doc(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+) -> PortResult<(LoroDoc, bool)> {
+    let doc = LoroDoc::new();
+    configure_today_text_styles(&doc);
+    let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+    tree.enable_fractional_index(TODAY_FRACTIONAL_INDEX_JITTER);
+
+    let room = DataPlaneRoom::Doc {
+        doc_id: doc_id.to_string(),
+    };
+    if !registered(dp, workspace_id, doc_id)? {
+        return Ok((doc, false));
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.refresh_today_doc(&workspace_id.0, doc_id)?;
+    }
+    let sync_res = dp.export_room_delta(workspace_id, &room, None)?;
+    if let Some(DataPlaneDelta::DocUpdate { data_base64 }) = sync_res.payload
+        && !data_base64.is_empty()
+    {
+        let bytes = BASE64.decode(data_base64.as_bytes()).map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                "failed to decode Today Loro snapshot base64",
+                err,
+            )
+        })?;
+        if !bytes.is_empty() {
+            doc.import(&bytes).map_err(map_loro_err)?;
+        }
+    }
+    Ok((doc, true))
+}
+
+fn registered(dp: &Arc<dyn DataPlaneSyncPort>, ws: &WorkspaceId, id: &str) -> PortResult<bool> {
+    Ok(
+        dp.flock_get_value(ws, &DataPlaneRoom::Meta, &["e", id])? == Some(Value::Bool(true))
+            && dp
+                .flock_get_value(ws, &DataPlaneRoom::Meta, &["m", id, "deletedAt"])?
+                .is_none_or(|v| v.is_null()),
+    )
+}
+
+fn persist_today_doc(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+    doc: &LoroDoc,
+    sync: &mut &'static str,
+) -> PortResult<()> {
+    doc.commit();
+    let bytes = doc.export(ExportMode::Snapshot).map_err(|err| {
+        PortError::from_source(PortErrorKind::Internal, "today loro export failed", err)
+    })?;
+    let room = DataPlaneRoom::Doc {
+        doc_id: doc_id.to_string(),
+    };
+    let _ver = dp.import_room_delta(
+        workspace_id,
+        &room,
+        DataPlaneDelta::DocUpdate {
+            data_base64: BASE64.encode(&bytes),
+        },
+    )?;
+    if !registered(dp, workspace_id, doc_id)? {
+        let (uid, date) = parse_today_doc_id(doc_id).ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "Invalid Today document id")
+        })?;
+        dp.flock_put_batch(
+            workspace_id,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", doc_id], &Value::Bool(true)),
+                (&["m", doc_id, "userId"], &json!(uid)),
+                (&["m", doc_id, "date"], &json!(date)),
+            ],
+        )?;
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned()
+        && remote.flush_today_doc(&workspace_id.0, doc_id).is_err()
+    {
+        *sync = "pending";
+    }
+    notify_room(runtime, workspace_id, room);
+    notify_room(runtime, workspace_id, DataPlaneRoom::Meta);
+    Ok(())
+}
+
+fn read_node_todo(meta: &LoroMap) -> Option<&'static str> {
+    match meta.get("todo") {
+        Some(ValueOrContainer::Value(LoroValue::String(s))) => match s.as_str() {
+            "todo" => Some("open"),
+            "done" => Some("done"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn read_node_collapsed(meta: &LoroMap) -> bool {
+    matches!(
+        meta.get("collapsed"),
+        Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+    )
+}
+
+fn write_node_todo(meta: &LoroMap, state: Option<&str>) -> PortResult<()> {
+    match state {
+        Some("todo") | Some("open") => {
+            meta.insert("todo", "todo").map_err(map_loro_err)?;
+        }
+        Some("done") => {
+            meta.insert("todo", "done").map_err(map_loro_err)?;
+        }
+        None | Some("clear") => {
+            meta.delete("todo").map_err(map_loro_err)?;
+        }
+        Some(_) => {
+            meta.delete("todo").map_err(map_loro_err)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct FlatNode {
+    id: TreeID,
+    id_str: String,
+    parent_str: Option<String>,
+    depth: usize,
+    rich: TodayRichText,
+    todo: Option<&'static str>,
+    collapsed: bool,
+    child_count: usize,
+    descendant_count: usize,
+    ancestors: Vec<(String, TodayRichText)>,
+}
+
+fn collect_tree_children(tree: &LoroTree, parent: TreeParentId) -> Vec<TreeID> {
+    tree.children(parent).unwrap_or_default()
+}
+
+fn count_descendants(tree: &LoroTree, node: TreeID, cache: &mut HashMap<TreeID, usize>) -> usize {
+    if let Some(&cached) = cache.get(&node) {
+        return cached;
+    }
+    let kids = collect_tree_children(tree, TreeParentId::Node(node));
+    let mut total = kids.len();
+    for kid in kids {
+        total += count_descendants(tree, kid, cache);
+    }
+    cache.insert(node, total);
+    total
+}
+
+fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> {
+    let mut desc_cache = HashMap::new();
+    let mut out = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        tree: &LoroTree,
+        parent: Option<TreeID>,
+        depth: usize,
+        ancestors: &[(String, TodayRichText)],
+        desc_cache: &mut HashMap<TreeID, usize>,
+        out: &mut Vec<FlatNode>,
+    ) {
+        let parent_id = match parent {
+            Some(p) => TreeParentId::Node(p),
+            None => TreeParentId::Root,
+        };
+        let kids = collect_tree_children(tree, parent_id);
+        for tid in kids {
+            let id_str = tid.to_string();
+            let (rich, todo, collapsed) = match tree.get_meta(tid) {
+                Ok(meta) => (
+                    read_node_rich_text(&meta),
+                    read_node_todo(&meta),
+                    read_node_collapsed(&meta),
+                ),
+                Err(_) => (TodayRichText::default(), None, false),
+            };
+            let direct_kids = collect_tree_children(tree, TreeParentId::Node(tid));
+            let child_count = direct_kids.len();
+            let descendant_count = count_descendants(tree, tid, desc_cache);
+            out.push(FlatNode {
+                id: tid,
+                id_str: id_str.clone(),
+                parent_str: parent.map(|p| p.to_string()),
+                depth,
+                rich: rich.clone(),
+                todo,
+                collapsed,
+                child_count,
+                descendant_count,
+                ancestors: ancestors.to_vec(),
+            });
+            if child_count > 0 {
+                let mut next_ancestors = ancestors.to_vec();
+                next_ancestors.push((id_str, rich));
+                visit(tree, Some(tid), depth + 1, &next_ancestors, desc_cache, out);
+            }
+        }
+    }
+
+    visit(tree, start_parent, 0, &[], &mut desc_cache, &mut out);
+    out
+}
+
+fn node_to_json(
+    workspace_id: &str,
+    user_id: &str,
+    date: &str,
+    doc_id: &str,
+    node: &FlatNode,
+    resolver: &TodayMentionResolver,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(node.id_str));
+    obj.insert("docId".into(), json!(doc_id));
+    obj.insert("workspaceId".into(), json!(workspace_id));
+    obj.insert("userId".into(), json!(user_id));
+    obj.insert("date".into(), json!(date));
+    obj.insert(
+        "link".into(),
+        json!(build_today_node_link(
+            workspace_id,
+            user_id,
+            date,
+            &node.id_str
+        )),
+    );
+    obj.insert("parentId".into(), json!(node.parent_str));
+    obj.insert("depth".into(), json!(node.depth));
+    if let Some(todo) = node.todo {
+        obj.insert("todo".into(), json!(todo));
+    }
+    obj.insert("collapsed".into(), json!(node.collapsed));
+    obj.insert("childCount".into(), json!(node.child_count));
+    obj.insert("descendantCount".into(), json!(node.descendant_count));
+    obj.insert("text".into(), json!(resolver.render_rich_text(&node.rich)));
+    obj.insert(
+        "mentions".into(),
+        Value::Array(resolver.resolve_mentions(&node.rich.mentions)),
+    );
+    Value::Object(obj)
+}
+
+fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> String {
+    let mut lines = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let indent = "  ".repeat(node.depth);
+        let prefix = match node.todo {
+            Some("open") => "- [ ] ",
+            Some("done") => "- [x] ",
+            _ => "- ",
+        };
+        let rendered = resolver.render_rich_text(&node.rich);
+        let escaped = rendered.replace('\n', &format!("\n{indent}  "));
+        lines.push(format!("{indent}{prefix}{escaped}"));
+    }
+    lines.join("\n")
+}
+
+fn scan_registered_pages(
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    target_member: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> PortResult<Vec<(String, String, String)>> {
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for (key, val) in dp.flock_scan_prefix(workspace_id, &DataPlaneRoom::Meta, &["e"])? {
+        if key.len() != 2 || val.as_bool() != Some(true) {
+            continue;
+        }
+        let doc_id = &key[1];
+        let Some((uid, date)) = parse_today_doc_id(doc_id) else {
+            continue;
+        };
+        if !registered(dp, workspace_id, doc_id)? {
+            continue;
+        }
+        if let Some(member) = target_member
+            && uid != member
+        {
+            continue;
+        }
+        if let Some(f) = from
+            && date.as_str() < f
+        {
+            continue;
+        }
+        if let Some(t) = to
+            && date.as_str() > t
+        {
+            continue;
+        }
+        seen.insert((date, uid, doc_id.clone()));
+    }
+    let mut out: Vec<(String, String, String)> = seen.into_iter().collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(out)
+}
+
+pub(crate) fn handle_today_read(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    action: &str,
+    args: Value,
+) -> PortResult<Value> {
+    let dp = require_dp(runtime)?;
+    let caller_uid = prepare_today(runtime, caller, workspace_id)?;
+    let obj = args.as_object();
+    let time_zone = obj
+        .and_then(|m| m.get("timeZone"))
+        .and_then(Value::as_str)
+        .unwrap_or("UTC");
+
+    match action {
+        "read" => {
+            let default_date = format_ymd(resolve_date_input(
+                runtime,
+                obj.and_then(|m| m.get("date")).and_then(Value::as_str),
+                Some(time_zone),
+            )?);
+            let mut user_id = resolve_member_id(
+                obj.and_then(|m| m.get("member")).and_then(Value::as_str),
+                &caller_uid,
+            )?;
+            let mut date = default_date;
+            let under_tid = match obj.and_then(|m| m.get("under")).and_then(Value::as_str) {
+                Some(raw_under) => {
+                    let target = parse_target_ref(raw_under, &workspace_id.0, &user_id, &date)?;
+                    user_id = target.user_id;
+                    date = target.date;
+                    Some(parse_tree_id(&target.node_id)?)
+                }
+                None => None,
+            };
+            let max_depth = obj
+                .and_then(|m| m.get("depth"))
+                .and_then(Value::as_u64)
+                .map(|d| d as usize)
+                .unwrap_or(DEFAULT_READ_DEPTH);
+            let limit = obj
+                .and_then(|m| m.get("limit"))
+                .and_then(Value::as_u64)
+                .map(|l| l as usize)
+                .unwrap_or(DEFAULT_READ_LIMIT);
+
+            let doc_id = today_doc_id(&user_id, &date);
+            let link = build_today_page_link(&workspace_id.0, &user_id, &date);
+            let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+            if let Some(under) = under_tid
+                && !tree.contains(under)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("Today node '{under}' not found on {date}"),
+                ));
+            }
+            let all_nodes = flatten_tree(&tree, under_tid);
+            let total_nodes = all_nodes.len();
+            let depth_filtered: Vec<FlatNode> = all_nodes
+                .into_iter()
+                .filter(|n| n.depth < max_depth)
+                .collect();
+            let truncated = depth_filtered.len() > limit || depth_filtered.len() < total_nodes;
+            let bounded: Vec<FlatNode> = depth_filtered.into_iter().take(limit).collect();
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let markdown = render_markdown(&bounded, &resolver);
+            let nodes_json: Vec<Value> = bounded
+                .iter()
+                .map(|n| node_to_json(&workspace_id.0, &user_id, &date, &doc_id, n, &resolver))
+                .collect();
+
+            Ok(json!({
+                "workspaceId": workspace_id.0,
+                "userId": user_id,
+                "date": date,
+                "timeZone": time_zone,
+                "docId": doc_id,
+                "link": link,
+                "exists": exists,
+                "totalNodes": total_nodes,
+                "returnedNodes": nodes_json.len(),
+                "truncated": truncated,
+                "nodes": nodes_json,
+                "markdown": markdown,
+            }))
+        }
+        "list" => {
+            let all_members = obj
+                .and_then(|m| m.get("allMembers"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_member = if all_members {
+                None
+            } else {
+                Some(resolve_member_id(
+                    obj.and_then(|m| m.get("member")).and_then(Value::as_str),
+                    &caller_uid,
+                )?)
+            };
+            let (from, to) = resolve_date_range(
+                runtime,
+                None,
+                obj.and_then(|m| m.get("last")).and_then(Value::as_str),
+                obj.and_then(|m| m.get("from")).and_then(Value::as_str),
+                obj.and_then(|m| m.get("to")).and_then(Value::as_str),
+                None,
+                Some(time_zone),
+            )?;
+            let non_empty = obj
+                .and_then(|m| m.get("nonEmpty"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let pages = scan_registered_pages(
+                &dp,
+                workspace_id,
+                target_member.as_deref(),
+                from.as_deref(),
+                to.as_deref(),
+            )?;
+            let mut entries = Vec::new();
+            for (date, uid, doc_id) in pages {
+                if non_empty {
+                    let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+                    if !exists {
+                        continue;
+                    }
+                    let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+                    if collect_tree_children(&tree, TreeParentId::Root).is_empty() {
+                        continue;
+                    }
+                }
+                entries.push(json!({
+                    "userId": uid,
+                    "date": date,
+                    "docId": doc_id,
+                    "link": build_today_page_link(&workspace_id.0, &uid, &date),
+                }));
+            }
+            Ok(json!({
+                "workspaceId": workspace_id.0,
+                "entries": entries,
+                "timeZone": time_zone,
+            }))
+        }
+        "search" => {
+            let query_lower = obj
+                .and_then(|m| m.get("query"))
+                .and_then(Value::as_str)
+                .map(|q| q.trim().to_ascii_lowercase())
+                .filter(|q| !q.is_empty());
+            let todo_filter = obj.and_then(|m| m.get("todo")).and_then(Value::as_str);
+            let all_members = obj
+                .and_then(|m| m.get("allMembers"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_member = if all_members {
+                None
+            } else {
+                Some(resolve_member_id(
+                    obj.and_then(|m| m.get("member")).and_then(Value::as_str),
+                    &caller_uid,
+                )?)
+            };
+            let (from, to) = resolve_date_range(
+                runtime,
+                obj.and_then(|m| m.get("date")).and_then(Value::as_str),
+                obj.and_then(|m| m.get("last")).and_then(Value::as_str),
+                obj.and_then(|m| m.get("from")).and_then(Value::as_str),
+                obj.and_then(|m| m.get("to")).and_then(Value::as_str),
+                Some("30d"),
+                Some(time_zone),
+            )?;
+            let limit = obj
+                .and_then(|m| m.get("limit"))
+                .and_then(Value::as_u64)
+                .map(|l| l as usize)
+                .unwrap_or(DEFAULT_SEARCH_LIMIT);
+
+            let pages = scan_registered_pages(
+                &dp,
+                workspace_id,
+                target_member.as_deref(),
+                from.as_deref(),
+                to.as_deref(),
+            )?;
+
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let mut hits = Vec::new();
+            let mut scanned_pages = 0usize;
+            let mut truncated = false;
+
+            for (date, uid, doc_id) in pages {
+                scanned_pages += 1;
+                let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+                if !exists {
+                    continue;
+                }
+                let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+                for node in flatten_tree(&tree, None) {
+                    if let Some(tf) = todo_filter
+                        && node.todo != Some(tf)
+                    {
+                        continue;
+                    }
+                    if let Some(ref q) = query_lower
+                        && !resolver
+                            .render_rich_text(&node.rich)
+                            .to_lowercase()
+                            .contains(q)
+                    {
+                        continue;
+                    }
+                    if hits.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let mut val =
+                        node_to_json(&workspace_id.0, &uid, &date, &doc_id, &node, &resolver);
+                    if let Some(map) = val.as_object_mut() {
+                        let ancestors_json: Vec<Value> = node
+                            .ancestors
+                            .iter()
+                            .map(|(aid, arich)| {
+                                json!({ "id": aid, "text": resolver.render_rich_text(arich) })
+                            })
+                            .collect();
+                        map.insert("ancestors".into(), Value::Array(ancestors_json));
+                    }
+                    hits.push(val);
+                }
+                if truncated {
+                    break;
+                }
+            }
+
+            Ok(json!({
+                "workspaceId": workspace_id.0,
+                "hits": hits,
+                "scannedPages": scanned_pages,
+                "truncated": truncated,
+                "timeZone": time_zone,
+            }))
+        }
+        other => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Unknown lody_today action '{other}'"),
+        )),
+    }
+}
+
+struct ParsedOutlineLine {
+    indent: usize,
+    text: String,
+    todo: Option<&'static str>,
+}
+
+fn parse_outline_lines(raw: &str, default_todo: bool) -> Vec<ParsedOutlineLine> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        let leading_spaces = trimmed_end
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 2 } else { 1 })
+            .sum::<usize>();
+        let mut rest = trimmed_end.trim_start();
+        for bullet in ["- ", "* ", "+ "] {
+            if let Some(stripped) = rest.strip_prefix(bullet) {
+                rest = stripped;
+                break;
+            }
+        }
+        let (todo, text) = if let Some(s) = rest
+            .strip_prefix("[ ] ")
+            .or_else(|| rest.strip_prefix("[] "))
+        {
+            (Some("todo"), s.trim_start())
+        } else if let Some(s) = rest
+            .strip_prefix("[x] ")
+            .or_else(|| rest.strip_prefix("[X] "))
+        {
+            (Some("done"), s.trim_start())
+        } else {
+            (if default_todo { Some("todo") } else { None }, rest)
+        };
+        out.push(ParsedOutlineLine {
+            indent: leading_spaces,
+            text: text.to_string(),
+            todo,
+        });
+    }
+    out
+}
+
+fn insert_position(
+    tree: &LoroTree,
+    under: Option<TreeID>,
+    top: bool,
+    before: Option<TreeID>,
+    after: Option<TreeID>,
+) -> PortResult<(TreeParentId, usize)> {
+    if let Some(anchor) = before.or(after) {
+        if !tree.contains(anchor) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("Anchor node '{anchor}' not found"),
+            ));
+        }
+        let parent = tree.parent(anchor).unwrap_or(TreeParentId::Root);
+        let siblings = collect_tree_children(tree, parent);
+        let pos = siblings
+            .iter()
+            .position(|&id| id == anchor)
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "Anchor sibling missing"))?;
+        let idx = if before.is_some() { pos } else { pos + 1 };
+        return Ok((parent, idx));
+    }
+    let parent = match under {
+        Some(u) => {
+            if !tree.contains(u) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("Parent node '{u}' not found"),
+                ));
+            }
+            TreeParentId::Node(u)
+        }
+        None => TreeParentId::Root,
+    };
+    let idx = if top {
+        0
+    } else {
+        collect_tree_children(tree, parent).len()
+    };
+    Ok((parent, idx))
+}
+
+fn create_node_with_content(
+    tree: &LoroTree,
+    parent: TreeParentId,
+    index: usize,
+    rich: &TodayRichText,
+    todo: Option<&str>,
+) -> PortResult<TreeID> {
+    let tid = tree.create_at(parent, index).map_err(map_loro_err)?;
+    let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+    write_node_rich_text(&meta, rich)?;
+    if let Some(t) = todo {
+        write_node_todo(&meta, Some(t))?;
+    }
+    Ok(tid)
+}
+
+fn is_descendant_of(tree: &LoroTree, candidate: TreeID, ancestor: TreeID) -> bool {
+    let mut cur = tree.parent(candidate);
+    while let Some(TreeParentId::Node(p)) = cur {
+        if p == ancestor {
+            return true;
+        }
+        cur = tree.parent(p);
+    }
+    false
+}
+
+pub(crate) fn handle_today_edit(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    action: &str,
+    args: Value,
+) -> PortResult<Value> {
+    let dp = require_dp(runtime)?;
+    let caller_uid = prepare_today(runtime, caller, workspace_id)?;
+    let mut sync = if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.authorize_today_write(&workspace_id.0)?;
+        "synced"
+    } else {
+        "offline"
+    };
+    let obj = args.as_object().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "today_edit arguments must be a JSON object",
+        )
+    })?;
+    let time_zone = obj.get("timeZone").and_then(Value::as_str).unwrap_or("UTC");
+    let default_date = format_ymd(resolve_date_input(
+        runtime,
+        obj.get("date").and_then(Value::as_str),
+        Some(time_zone),
+    )?);
+    let default_user = resolve_member_id(obj.get("member").and_then(Value::as_str), &caller_uid)?;
+
+    match action {
+        "add" => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let top = obj.get("top").and_then(Value::as_bool).unwrap_or(false);
+            let is_todo = obj.get("todo").and_then(Value::as_bool).unwrap_or(false);
+            let is_outline = obj.get("outline").and_then(Value::as_bool).unwrap_or(false);
+
+            let mut user_id = default_user;
+            let mut date = default_date;
+            let under_tid = match obj.get("under").and_then(Value::as_str) {
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    user_id = t.user_id;
+                    date = t.date;
+                    Some(parse_tree_id(&t.node_id)?)
+                }
+                None => None,
+            };
+            let before_tid = match obj.get("before").and_then(Value::as_str) {
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    user_id = t.user_id;
+                    date = t.date;
+                    Some(parse_tree_id(&t.node_id)?)
+                }
+                None => None,
+            };
+            let after_tid = match obj.get("after").and_then(Value::as_str) {
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    user_id = t.user_id;
+                    date = t.date;
+                    Some(parse_tree_id(&t.node_id)?)
+                }
+                None => None,
+            };
+
+            let doc_id = today_doc_id(&user_id, &date);
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+            let (base_parent, mut base_idx) =
+                insert_position(&tree, under_tid, top, before_tid, after_tid)?;
+
+            let mut created_ids = Vec::new();
+            let mut created_links = Vec::new();
+
+            if is_outline {
+                let items = parse_outline_lines(text, is_todo);
+                if items.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "outline text contains no non-empty items",
+                    ));
+                }
+                let mut stack: Vec<(usize, TreeID)> = Vec::new();
+                for item in items {
+                    while let Some(&(top_indent, _)) = stack.last() {
+                        if item.indent <= top_indent {
+                            stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    let (parent, idx) = match stack.last() {
+                        Some(&(_, pid)) => {
+                            let p = TreeParentId::Node(pid);
+                            let len = collect_tree_children(&tree, p).len();
+                            (p, len)
+                        }
+                        None => {
+                            let idx = base_idx;
+                            base_idx += 1;
+                            (base_parent, idx)
+                        }
+                    };
+                    let rich = hydrate_today_text(&item.text, &workspace_id.0);
+                    let tid = create_node_with_content(&tree, parent, idx, &rich, item.todo)?;
+                    let id_str = tid.to_string();
+                    created_links.push(build_today_node_link(
+                        &workspace_id.0,
+                        &user_id,
+                        &date,
+                        &id_str,
+                    ));
+                    created_ids.push(id_str);
+                    stack.push((item.indent, tid));
+                }
+            } else {
+                let todo_opt = if is_todo { Some("todo") } else { None };
+                let rich = hydrate_today_text(text, &workspace_id.0);
+                let tid = create_node_with_content(&tree, base_parent, base_idx, &rich, todo_opt)?;
+                let id_str = tid.to_string();
+                created_links.push(build_today_node_link(
+                    &workspace_id.0,
+                    &user_id,
+                    &date,
+                    &id_str,
+                ));
+                created_ids.push(id_str);
+            }
+
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+            Ok(json!({
+                "workspaceId": workspace_id.0,
+                "userId": user_id,
+                "date": date,
+                "timeZone": time_zone,
+                "docId": doc_id,
+                "createdIds": created_ids,
+                "createdLinks": created_links,
+                "sync": sync,
+            }))
+        }
+        "edit" => {
+            let raw_ref = obj
+                .get("ref")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "ref is required"))?;
+            let new_text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let expect_text = obj.get("expectText").and_then(Value::as_str);
+            let allow_drop = obj
+                .get("allowDropMentions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let target = parse_target_ref(raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let tid = parse_tree_id(&target.node_id)?;
+            let doc_id = today_doc_id(&target.user_id, &target.date);
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+            if !tree.contains(tid) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!(
+                        "Today node '{}' not found on {}",
+                        target.node_id, target.date
+                    ),
+                ));
+            }
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+            let existing_rich = read_node_rich_text(&meta);
+            if let Some(expected) = expect_text {
+                let rendered_existing = resolver.render_rich_text(&existing_rich);
+                if rendered_existing != expected && existing_rich.text != expected {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "Node text does not match expectText",
+                    ));
+                }
+            }
+            let next_rich = hydrate_today_text(new_text, &workspace_id.0);
+            check_mentions_preserved(&existing_rich.mentions, &next_rich.mentions, allow_drop)?;
+            write_node_rich_text(&meta, &next_rich)?;
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+
+            let updated_flat = flatten_tree(&tree, None)
+                .into_iter()
+                .find(|n| n.id == tid)
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Internal, "Updated node missing after edit")
+                })?;
+            Ok(json!({
+                "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat, &resolver),
+                "sync": sync,
+            }))
+        }
+        "todo" => {
+            let refs = obj
+                .get("refs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "refs is required"))?;
+            let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("toggle");
+
+            let mut by_page: BTreeMap<(String, String), Vec<TreeID>> = BTreeMap::new();
+            let mut order: Vec<(String, String, TreeID)> = Vec::new();
+            for entry in refs {
+                let raw = entry.as_str().ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
+                })?;
+                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let tid = parse_tree_id(&target.node_id)?;
+                by_page
+                    .entry((target.user_id.clone(), target.date.clone()))
+                    .or_default()
+                    .push(tid);
+                order.push((target.user_id, target.date, tid));
+            }
+
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let mut updated_map: HashMap<(String, String, TreeID), Value> = HashMap::new();
+            for ((uid, date), tids) in by_page {
+                let doc_id = today_doc_id(&uid, &date);
+                let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+                let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+                for &tid in &tids {
+                    if !tree.contains(tid) {
+                        return Err(PortError::new(
+                            PortErrorKind::NotFound,
+                            format!("Today node '{tid}' not found on {date}"),
+                        ));
+                    }
+                    let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+                    let current = read_node_todo(&meta);
+                    let next = match mode {
+                        "open" => Some("todo"),
+                        "done" => Some("done"),
+                        "clear" => None,
+                        "toggle" => match current {
+                            None => Some("todo"),
+                            Some("open") => Some("done"),
+                            Some("done") => Some("todo"),
+                            Some(_) => Some("todo"),
+                        },
+                        other => {
+                            return Err(PortError::new(
+                                PortErrorKind::InvalidInput,
+                                format!("Invalid todo mode '{other}'"),
+                            ));
+                        }
+                    };
+                    write_node_todo(&meta, next)?;
+                }
+                persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+                let flat = flatten_tree(&tree, None);
+                for tid in tids {
+                    if let Some(node) = flat.iter().find(|n| n.id == tid) {
+                        updated_map.insert(
+                            (uid.clone(), date.clone(), tid),
+                            node_to_json(&workspace_id.0, &uid, &date, &doc_id, node, &resolver),
+                        );
+                    }
+                }
+            }
+
+            let updated: Vec<Value> = order
+                .into_iter()
+                .filter_map(|k| updated_map.get(&k).cloned())
+                .collect();
+            Ok(json!({
+                "updated": updated,
+                "sync": sync,
+            }))
+        }
+        "move" => {
+            let refs = obj
+                .get("refs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "refs is required"))?;
+            let mut targets = Vec::with_capacity(refs.len());
+            for entry in refs {
+                let raw = entry.as_str().ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
+                })?;
+                targets.push(parse_target_ref(
+                    raw,
+                    &workspace_id.0,
+                    &default_user,
+                    &default_date,
+                )?);
+            }
+            let first = targets.first().ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "refs cannot be empty")
+            })?;
+            let page_user = first.user_id.clone();
+            let page_date = first.date.clone();
+            for t in &targets {
+                if t.user_id != page_user || t.date != page_date {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "Same-page move only: all refs must belong to the same member and date",
+                    ));
+                }
+            }
+            let doc_id = today_doc_id(&page_user, &page_date);
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+
+            let mut tids = Vec::with_capacity(targets.len());
+            for t in &targets {
+                let tid = parse_tree_id(&t.node_id)?;
+                if !tree.contains(tid) {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("Today node '{}' not found on {page_date}", t.node_id),
+                    ));
+                }
+                tids.push(tid);
+            }
+            // Deduplicate nodes already covered by a selected ancestor and preserve document order.
+            let selected_set: HashSet<TreeID> = tids.iter().copied().collect();
+            let top_level_set: HashSet<TreeID> = selected_set
+                .iter()
+                .copied()
+                .filter(|&tid| {
+                    !selected_set
+                        .iter()
+                        .any(|&anc| anc != tid && is_descendant_of(&tree, tid, anc))
+                })
+                .collect();
+            let deduped: Vec<TreeID> = flatten_tree(&tree, None)
+                .into_iter()
+                .map(|n| n.id)
+                .filter(|id| top_level_set.contains(id))
+                .collect();
+
+            let under_opt = match obj.get("under").and_then(Value::as_str) {
+                Some("root") => Some(TreeParentId::Root),
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    if t.user_id != page_user || t.date != page_date {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "under target must be on the same Today page",
+                        ));
+                    }
+                    let u = parse_tree_id(&t.node_id)?;
+                    if !tree.contains(u) {
+                        return Err(PortError::new(
+                            PortErrorKind::NotFound,
+                            format!("Destination parent '{u}' not found"),
+                        ));
+                    }
+                    Some(TreeParentId::Node(u))
+                }
+                None => None,
+            };
+            let before_tid = match obj.get("before").and_then(Value::as_str) {
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    Some(parse_tree_id(&t.node_id)?)
+                }
+                None => None,
+            };
+            let after_tid = match obj.get("after").and_then(Value::as_str) {
+                Some(r) => {
+                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    Some(parse_tree_id(&t.node_id)?)
+                }
+                None => None,
+            };
+
+            apply_today_tree_move(&tree, &deduped, under_opt, before_tid, after_tid)?;
+            let moved_links: Vec<String> = deduped
+                .iter()
+                .map(|tid| {
+                    build_today_node_link(&workspace_id.0, &page_user, &page_date, &tid.to_string())
+                })
+                .collect();
+
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+            Ok(json!({
+                "movedLinks": moved_links,
+                "sync": sync,
+            }))
+        }
+        "rm" => {
+            let refs = obj
+                .get("refs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "refs is required"))?;
+            let recursive = obj
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let mut by_page: BTreeMap<(String, String), Vec<(String, TreeID)>> = BTreeMap::new();
+            for entry in refs {
+                let raw = entry.as_str().ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
+                })?;
+                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let tid = parse_tree_id(&target.node_id)?;
+                by_page
+                    .entry((target.user_id, target.date))
+                    .or_default()
+                    .push((raw.to_string(), tid));
+            }
+
+            let mut removed_links = Vec::new();
+            let mut already_missing = Vec::new();
+
+            for ((uid, date), entries) in by_page {
+                let doc_id = today_doc_id(&uid, &date);
+                let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+                let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+
+                // Validate non-recursive deletes before mutating.
+                for (_, tid) in &entries {
+                    if !tree.contains(*tid) {
+                        continue;
+                    }
+                    let has_children =
+                        !collect_tree_children(&tree, TreeParentId::Node(*tid)).is_empty();
+                    if has_children && !recursive {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!(
+                                "Today node '{tid}' has children; pass recursive: true to delete its subtree."
+                            ),
+                        ));
+                    }
+                }
+
+                let mut mutated = false;
+                for (raw_ref, tid) in entries {
+                    if !tree.contains(tid) {
+                        already_missing.push(raw_ref);
+                        continue;
+                    }
+                    tree.delete(tid).map_err(map_loro_err)?;
+                    mutated = true;
+                    removed_links.push(build_today_node_link(
+                        &workspace_id.0,
+                        &uid,
+                        &date,
+                        &tid.to_string(),
+                    ));
+                }
+                if mutated {
+                    persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+                }
+            }
+
+            Ok(json!({
+                "removedLinks": removed_links,
+                "alreadyMissing": already_missing,
+                "sync": sync,
+            }))
+        }
+        other => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Unknown lody_today_edit action '{other}'"),
+        )),
+    }
+}
+
+fn apply_today_tree_move(
+    tree: &LoroTree,
+    deduped: &[TreeID],
+    under_opt: Option<TreeParentId>,
+    before_tid: Option<TreeID>,
+    after_tid: Option<TreeID>,
+) -> PortResult<()> {
+    if let Some(anchor) = before_tid.or(after_tid) {
+        if !tree.contains(anchor) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("Anchor node '{anchor}' not found"),
+            ));
+        }
+        let anchor_parent = tree.parent(anchor).unwrap_or(TreeParentId::Root);
+        if let Some(requested_parent) = under_opt
+            && requested_parent != anchor_parent
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Anchor node '{anchor}' is not under the requested parent"),
+            ));
+        }
+        for &tid in deduped {
+            if anchor == tid || is_descendant_of(tree, anchor, tid) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Cannot move a node relative to itself or its own descendant",
+                ));
+            }
+        }
+        if before_tid.is_some() {
+            for &tid in deduped {
+                let siblings_without_tid: Vec<TreeID> = collect_tree_children(tree, anchor_parent)
+                    .into_iter()
+                    .filter(|&s| s != tid)
+                    .collect();
+                let anchor_idx = siblings_without_tid
+                    .iter()
+                    .position(|&s| s == anchor)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "Anchor sibling missing")
+                    })?;
+                tree.mov_to(tid, anchor_parent, anchor_idx)
+                    .map_err(map_loro_err)?;
+            }
+        } else {
+            let mut prev_anchor = anchor;
+            for &tid in deduped {
+                let siblings_without_tid: Vec<TreeID> = collect_tree_children(tree, anchor_parent)
+                    .into_iter()
+                    .filter(|&s| s != tid)
+                    .collect();
+                let anchor_idx = siblings_without_tid
+                    .iter()
+                    .position(|&s| s == prev_anchor)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "Anchor sibling missing")
+                    })?;
+                tree.mov_to(tid, anchor_parent, anchor_idx + 1)
+                    .map_err(map_loro_err)?;
+                prev_anchor = tid;
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(parent) = under_opt {
+        for &tid in deduped {
+            if let TreeParentId::Node(p) = parent
+                && (p == tid || is_descendant_of(tree, p, tid))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Cannot move a node under itself or its own descendant",
+                ));
+            }
+        }
+        for &tid in deduped {
+            let siblings_without_tid_len = collect_tree_children(tree, parent)
+                .into_iter()
+                .filter(|&s| s != tid)
+                .count();
+            tree.mov_to(tid, parent, siblings_without_tid_len)
+                .map_err(map_loro_err)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod today_runtime_tests {
+    use super::*;
+
+    fn root_texts(tree: &LoroTree) -> Vec<String> {
+        collect_tree_children(tree, TreeParentId::Root)
+            .into_iter()
+            .map(|id| read_node_rich_text(&tree.get_meta(id).unwrap()).text)
+            .collect()
+    }
+
+    #[test]
+    fn today_tree_move_preserves_order_for_same_parent_before_after_and_under() {
+        let doc = LoroDoc::new();
+        configure_today_text_styles(&doc);
+        let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+        tree.enable_fractional_index(TODAY_FRACTIONAL_INDEX_JITTER);
+
+        let a = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            0,
+            &hydrate_today_text("A", "ws"),
+            None,
+        )
+        .unwrap();
+        let b = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            1,
+            &hydrate_today_text("B", "ws"),
+            None,
+        )
+        .unwrap();
+        let c = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            2,
+            &hydrate_today_text("C", "ws"),
+            None,
+        )
+        .unwrap();
+        let d = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            3,
+            &hydrate_today_text("D", "ws"),
+            None,
+        )
+        .unwrap();
+
+        // Move [A, B] after D -> [C, D, A, B]
+        apply_today_tree_move(&tree, &[a, b], None, None, Some(d)).unwrap();
+        assert_eq!(root_texts(&tree), vec!["C", "D", "A", "B"]);
+
+        // Move [A, B] before D -> [C, A, B, D]
+        apply_today_tree_move(&tree, &[a, b], None, Some(d), None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["C", "A", "B", "D"]);
+
+        // Move C under root (already a root child) -> [A, B, D, C] without OutOfBound
+        apply_today_tree_move(&tree, &[c], Some(TreeParentId::Root), None, None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["A", "B", "D", "C"]);
+
+        // Move [B] under A -> root is [A, D, C], A's child is [B]
+        apply_today_tree_move(&tree, &[b], Some(TreeParentId::Node(a)), None, None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["A", "D", "C"]);
+        let a_kids: Vec<String> = collect_tree_children(&tree, TreeParentId::Node(a))
+            .into_iter()
+            .map(|id| read_node_rich_text(&tree.get_meta(id).unwrap()).text)
+            .collect();
+        assert_eq!(a_kids, vec!["B"]);
+
+        // Moving A under its own descendant B must fail
+        let err = apply_today_tree_move(&tree, &[a], Some(TreeParentId::Node(b)), None, None)
+            .expect_err("cycle move must fail");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    }
+}

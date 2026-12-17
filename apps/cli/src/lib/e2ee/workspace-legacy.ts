@@ -1698,6 +1698,7 @@ async function openWorkspaceOwned(
         credential,
         custody,
         signingPublicKey: hex(device.publicKey.toBytes()),
+        deviceId: hex(device.deviceId),
         preConfirmedPairing,
         preConfirmedTip,
         preConfirmedReadStartedAt,
@@ -1870,6 +1871,7 @@ async function openWorkspaceOwned(
           return yield* makeEncryptedStreamsChannel<FeatureCall, LocalMachineRpcResponse>({
             workspaceId: options.workspaceId,
             requesterDevice: opened.signingPublicKey,
+            requesterDeviceId: opened.deviceId,
             client,
             acceptResponse: async (_prepared, call, frame) =>
               (await run(dispatchNative.acceptFeatureResponse(call.input, frame))) ?? undefined,

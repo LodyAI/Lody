@@ -20,8 +20,13 @@ The encrypted workspace channel implements `session/dispatch-turn` using the
 approved [E2EE foundations](../../specs/e2ee-foundations.md). Native hosts retain
 signed purpose-8 requests and purpose-9 receipt ACKs before sending. Bodies and
 ACKs are encrypted; only random correlation IDs and ciphertext enter Streams.
-Complete sealed frames are limited to 1 MiB, including 143 bytes of overhead.
+Complete sealed frames are limited to 1 MiB, including 175 bytes of overhead.
 The resource is `rpc:<base64url(machineId)>`, with strict UTF-8 machine IDs.
+Dispatch ACKs and feature replies share `<workspaceId>:e2ee-rpc:res:<requesterDeviceId>`.
+The suffix is the 64 lowercase hex digits of the verified request frame's ledger
+signer ID ([formats v1 §§11–12](../../specs/e2ee/formats-v1.md#12-realtime-rpc-frames)).
+TypeScript also retains the Ed25519 transport key as `requesterDevice` for
+authorization, original lookup and interaction binding.
 
 `./e2ee-client` owns portable crypto and the complete-response assembler over an
 effectful immutable `E2eeRpcStore`; `./e2ee-native` supplies the existing SQLite

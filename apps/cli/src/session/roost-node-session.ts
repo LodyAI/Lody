@@ -4550,7 +4550,7 @@ const createNodeServicesForLease = async (
                 const scalars = index.inspection(row).scalars;
                 return scalars.finished !== true && typeof scalars.endedAt !== 'number';
               });
-              if (!owners.length && totalHistoryCount) {
+              if (!selected.length && totalHistoryCount) {
                 if (isEncryptedExecutionSession) {
                   for (let end = totalHistoryCount; end > 0 && !selected.length; end -= 64) {
                     const start = Math.max(0, end - 64);

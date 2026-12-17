@@ -14,7 +14,10 @@ export type E2eePreparedDispatch = {
   frameHex: string;
   /** Feature requests only: ordered, individually signed chunks of one original. */
   frames?: string[];
+  /** Ed25519 transport key used by authorization and interaction bindings. */
   requesterDevice: string;
+  /** Verified content-frame signer (ledger device ID) for Streams replies. */
+  requesterDeviceId: string;
   expiresAt: number;
   /** Dispatch only: the signed execution intent the caller stores with the turn or queue
    * item in the same commit (`e2ee-execution-intent.ts`). */

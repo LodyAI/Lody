@@ -30,6 +30,15 @@ const webUtilsBridge = {
 
 if (process.contextIsolated) {
   try {
+    if (import.meta.env.VITE_LODY_PLATFORM === 'cloud') {
+      const prefix = '--lody-cloud-endpoints='
+      const argument = process.argv.findLast((value) => value.startsWith(prefix))
+      if (!argument) throw new Error('Missing main-supplied cloud endpoints')
+      contextBridge.exposeInMainWorld(
+        '__LODY_CLOUD_ENDPOINTS__',
+        JSON.parse(decodeURIComponent(argument.slice(prefix.length)))
+      )
+    }
     contextBridge.exposeInMainWorld('__LODY_ELECTRON__', true)
     contextBridge.exposeInMainWorld('__LODY_PLATFORM__', platformInfo)
     contextBridge.exposeInMainWorld('__LODY_WEB_UTILS__', webUtilsBridge)

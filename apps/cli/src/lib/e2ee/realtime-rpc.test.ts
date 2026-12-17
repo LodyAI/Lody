@@ -447,6 +447,7 @@ effectIt.effect.each([
           const sender = yield* makeEncryptedStreamsRpc({
             workspaceId: f.workspaceId,
             requesterDevice: original.requesterDevice,
+            requesterDeviceId: original.requesterDeviceId,
             client,
             acceptResponse: async (prepared, input, frame) => {
               inFlight.count++;
@@ -504,6 +505,7 @@ effectIt.effect(
           const sender = yield* makeEncryptedStreamsRpc({
             workspaceId: f.workspaceId,
             requesterDevice: original.requesterDevice,
+            requesterDeviceId: original.requesterDeviceId,
             client: streams.client,
             acceptResponse: (prepared, input, frame) =>
               Effect.runPromise(f.sender.acceptResponse(prepared.targetMachineId, input, frame)),
@@ -516,6 +518,8 @@ effectIt.effect(
           const repeated = yield* f.sender.prepareDispatch(f.machineId, f.input);
           expect(repeated).toEqual(original);
           expect(yield* sender.send(repeated, f.input)).toEqual(f.ack);
+          const deviceId = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+          expect(streams.writes.at(-1)?.stream).toBe(`${f.workspaceId}:e2ee-rpc:res:${deviceId}`);
           const requests = streams.writes.filter((write) => write.stream.includes(':req:'));
           expect(requests.map((write) => write.value)).toEqual([
             { id: original.requestId, frame: original.frameHex },
@@ -602,6 +606,8 @@ effectIt.effect(
       );
       expect(saved).toEqual(['SYNTHETIC_ENCRYPTED_SAVE']);
       const replies = streams.writes.filter((write) => write.stream.includes(':res:'));
+      const deviceId = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+      expect(first[0]?.stream).toBe(`${f.workspaceId}:e2ee-rpc:res:${deviceId}`);
       expect(replies.slice(first.length)).toEqual(first);
       const reply = replies.at(-1)?.value as { frame: string };
       expect(yield* f.sender.acceptFeatureResponse(input, reply.frame)).toEqual({

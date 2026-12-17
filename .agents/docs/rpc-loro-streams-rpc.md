@@ -147,6 +147,33 @@ the existing identity, membership and metadata guards. Plain acceptance and guid
 application keep their separate contracts. See the
 [owner protocol](../../apps/cli/src/session/README.md#immutable-input-acceptance).
 
+## Ordinary session control
+
+For a Rust host with `verifiedSessionControl: 1`, the CLI sends an ordinary
+`session/cancel`, `session/steer` or `session/withdraw-input` envelope with
+`params = { intent, requestToken }`. The intent is the exact UTF-8 JSON of the
+original envelope, including its parameters. The CLI obtains the existing
+session edit proof for that request ID and SHA-256 of the UTF-8 domain
+`lody.session-control.v1`, one zero byte, then the intent bytes. Only the
+short-lived proof travels over Streams. A proxy would change the signed ID.
+
+For Electron Stop and Steer, main resolves the account and local machine.
+It sends a typed command over authenticated local IPC with
+`verifiedSessionControl: true`. The Node daemon checks workspace access,
+machine capability and ownership, then uses the CLI sender above. Older
+daemons reject the extra field. With the local agent disabled or unavailable,
+the desktop cannot obtain this proof. Never retry a failed handoff unsigned.
+Withdraw remains an invoking-session operation. The desktop has no verified
+invoking Session for a human input.
+
+The Rust receiver checks envelope equality, uses local target metadata for
+`verify-edit`, and requires the verified CLI issuer and requester to match
+the host account and session owner. Withdrawal also binds the invoking
+session to the source machine and checks authorship of the queued input.
+The host records the claim through proof expiry before dispatch, and checks
+the deadline and session again. An unconfirmed result requires observing
+session state. E2EE continues through its separate authenticated transport.
+
 ## Remote lifecycle acknowledgements
 
 For accepted restart/upgrade responses, `settleMachineLifecycleResponse` attempts

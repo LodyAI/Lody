@@ -2012,6 +2012,266 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await manager.cleanUp({ fast: true });
   });
 
+  it('triggers outbound meta cloud sync when LocalLoroDataPlaneServer writes flock-json to meta', async () => {
+    const workspaceId = 'workspace-dp-meta-sync' as WorkspaceId;
+    const metaSub = createMetaSubscription();
+    const sync = vi.fn(async () => ({
+      ok: true,
+      transports: [{ transportId: 'streams', ok: true }],
+    }));
+    const metaListeners = new Set<(batch: { source?: string }) => void>();
+    const metaStore = new Map<string, unknown>();
+    const metaFlock = {
+      exportJson: vi.fn(async () => ({
+        version: 1,
+        entries: Object.fromEntries(
+          [...metaStore.entries()].map(([k, d]) => [k, { d, c: '1,0,meta-peer' }])
+        ),
+      })),
+      importJson: vi.fn(async (bundle: unknown) => {
+        const entries =
+          (bundle as { entries?: Record<string, { d?: unknown }> })?.entries ?? {};
+        let changed = false;
+        for (const [k, record] of Object.entries(entries)) {
+          if (metaStore.get(k) !== record.d) {
+            metaStore.set(k, record.d);
+            changed = true;
+          }
+        }
+        if (changed) {
+          for (const listener of metaListeners) listener({ source: 'import_json' });
+        }
+      }),
+      version: vi.fn(() => ({})),
+      commit: vi.fn(),
+      subscribe: vi.fn((listener: (batch: { source?: string }) => void) => {
+        metaListeners.add(listener);
+        return () => metaListeners.delete(listener);
+      }),
+    };
+    const repo = {
+      destroy: vi.fn(async () => {}),
+      reconnect: vi.fn(async () => {}),
+      joinMetaRoom: vi.fn(async () => metaSub),
+      sync,
+      destroyed: false,
+    } as unknown as LoroDocumentManager['repo'];
+    const localServer = new LocalLoroDataPlaneServerLegacy({
+      workspaceId,
+      resolveDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveMetaFlock: async () => metaFlock,
+    });
+    const manager = new LoroDocumentManager({
+      repo,
+      workspaceId,
+      userId: 'user-1',
+      metaSub,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+      remoteStreamsAttached: true,
+      localLoroDataPlaneServer: localServer,
+    });
+    const connection = {
+      id: 'conn-meta-sync',
+      send: () => true,
+    };
+    const room = { scope: 'meta' as const };
+    await localServer.handleMessage(connection, {
+      type: 'join',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      requestId: 'join-meta',
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+    });
+    await settle();
+
+    const bundle = {
+      version: 1,
+      entries: {
+        [JSON.stringify(['e', 'session-via-dp'])]: { d: true, c: '10,0,dp-client' },
+      },
+    };
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: { kind: 'flock-json', bundle },
+    });
+    await vi.waitFor(() => {
+      expect(sync).toHaveBeenCalledWith({ scope: 'meta' });
+    });
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    // Repeating an identical bundle does not trigger extra cloud syncs.
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: { kind: 'flock-json', bundle },
+    });
+    await settle();
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    await manager.cleanUp({ fast: true });
+  });
+
+  it('parks dirty meta state without spinning after sync failure and retries on streams-online', async () => {
+    const workspaceId = 'workspace-dp-meta-retry' as WorkspaceId;
+    type TestMetaStatus = 'connecting' | 'joined' | 'disconnected' | 'error';
+    let metaStatus: TestMetaStatus = 'joined';
+    const statusListeners: Array<(status: TestMetaStatus) => void> = [];
+    const setMetaStatus = (next: TestMetaStatus) => {
+      metaStatus = next;
+      for (const listener of statusListeners) listener(metaStatus);
+    };
+    const metaSub = {
+      unsubscribe: vi.fn(),
+      firstSyncedWithRemote: Promise.resolve(),
+      waitUntilSynced: vi.fn(async () => {}),
+      get status() {
+        return metaStatus;
+      },
+      onStatusChange: vi.fn((listener: (status: TestMetaStatus) => void) => {
+        statusListeners.push(listener);
+        listener(metaStatus);
+        return vi.fn();
+      }),
+      subscription: (transportId: string) => ({
+        transportId,
+        get status() {
+          return metaStatus;
+        },
+        firstSyncedWithRemote: Promise.resolve(),
+        waitUntilSynced: vi.fn(async () => {}),
+        rejoin: vi.fn(async () => {}),
+        onStatusChange: vi.fn((listener: (status: TestMetaStatus) => void) => {
+          statusListeners.push(listener);
+          listener(metaStatus);
+          return vi.fn();
+        }),
+      }),
+      subscriptions: () => [],
+      transportIds: () => ['streams'],
+    } as unknown as NonNullable<ConstructorParameters<typeof LoroDocumentManager>[0]['metaSub']>;
+
+    const sync = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        transports: [{ transportId: 'streams', ok: false }],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        transports: [{ transportId: 'streams', ok: true }],
+      });
+
+    const metaListeners = new Set<(batch: { source?: string }) => void>();
+    const metaStore = new Map<string, unknown>();
+    const metaFlock = {
+      exportJson: vi.fn(async () => ({ version: 1, entries: {} })),
+      importJson: vi.fn(async (bundle: unknown) => {
+        const entries =
+          (bundle as { entries?: Record<string, { d?: unknown }> })?.entries ?? {};
+        for (const [k, record] of Object.entries(entries)) {
+          metaStore.set(k, record.d);
+        }
+        for (const listener of metaListeners) listener({ source: 'import_json' });
+      }),
+      version: vi.fn(() => ({})),
+      commit: vi.fn(),
+      subscribe: vi.fn((listener: (batch: { source?: string }) => void) => {
+        metaListeners.add(listener);
+        return () => metaListeners.delete(listener);
+      }),
+    };
+    const repo = {
+      destroy: vi.fn(async () => {}),
+      reconnect: vi.fn(async () => {}),
+      joinMetaRoom: vi.fn(async () => metaSub),
+      sync,
+      destroyed: false,
+    } as unknown as LoroDocumentManager['repo'];
+    const localServer = new LocalLoroDataPlaneServerLegacy({
+      workspaceId,
+      resolveDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveMetaFlock: async () => metaFlock,
+    });
+    const manager = new LoroDocumentManager({
+      repo,
+      workspaceId,
+      userId: 'user-1',
+      metaSub,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+      remoteStreamsAttached: true,
+      localLoroDataPlaneServer: localServer,
+    });
+    const connection = { id: 'conn-meta-retry', send: () => true };
+    const room = { scope: 'meta' as const };
+    await localServer.handleMessage(connection, {
+      type: 'join',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      requestId: 'join-meta',
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+    });
+    await settle();
+
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: {
+        kind: 'flock-json',
+        bundle: {
+          version: 1,
+          entries: {
+            [JSON.stringify(['e', 'session-retry'])]: { d: true, c: '10,0,dp-client' },
+          },
+        },
+      },
+    });
+    await settle();
+    await settle();
+
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    setMetaStatus('disconnected');
+    setMetaStatus('joined');
+    await vi.waitFor(() => {
+      expect(sync).toHaveBeenCalledTimes(2);
+    });
+    await settle();
+    expect(sync).toHaveBeenCalledTimes(2);
+
+    await manager.cleanUp({ fast: true });
+  });
+
   it('reconnects and notifies listeners after meta room disconnects', async () => {
     vi.useFakeTimers({
       toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],

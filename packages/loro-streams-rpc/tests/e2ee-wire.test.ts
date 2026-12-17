@@ -459,6 +459,7 @@ describe('encrypted streams 503 backoff and WAN timeout', () => {
             makeEncryptedStreamsChannel<{ tag: string }, string>({
               workspaceId: 'ws-1',
               requesterDevice: 'aa'.repeat(32),
+              requesterDeviceId: '45'.repeat(32),
               client,
               acceptResponse: async (_prepared, _input, frame) => `ok:${frame.slice(0, 4)}`,
             })
@@ -472,6 +473,7 @@ describe('encrypted streams 503 backoff and WAN timeout', () => {
             {
               requestId,
               requesterDevice: 'aa'.repeat(32),
+              requesterDeviceId: '45'.repeat(32),
               targetMachineId: 'machine-1',
               frameHex,
             } as never,
@@ -611,6 +613,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
             makeEncryptedStreamsChannel<{ tag: string }, string>({
               workspaceId: 'ws-1',
               requesterDevice: 'aa'.repeat(32),
+              requesterDeviceId: 'bb'.repeat(32),
               client,
               acceptResponse: async () => 'ok',
             })
@@ -624,7 +627,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
             autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
           },
           {
-            stream: `ws-1:e2ee-rpc:res:${'aa'.repeat(32)}`,
+            stream: `ws-1:e2ee-rpc:res:${'bb'.repeat(32)}`,
             autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
           },
         ]);
@@ -887,6 +890,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
     });
 
     const requesterDevice = 'aa'.repeat(32);
+    const requesterDeviceId = 'bb'.repeat(32);
     const requesterClient = createLoroStreamsJsonStreamClient({
       bucketId: 'ec-bucket',
       baseUrl: 'https://streams.example.com',
@@ -924,7 +928,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
             machineId: 'machine-1',
             client: listenerClient,
             receive: (envelope) =>
-              delivery.deliver(`ws-1:e2ee-rpc:res:${requesterDevice}`, {
+              delivery.deliver(`ws-1:e2ee-rpc:res:${requesterDeviceId}`, {
                 id: envelope.id,
                 frame: envelope.frame,
               }),
@@ -936,6 +940,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
           makeEncryptedStreamsChannel<{ tag: string }, string>({
             workspaceId: 'ws-1',
             requesterDevice,
+            requesterDeviceId,
             client: requesterClient,
             acceptResponse: async (_prepared, _input, frame) => `ws-ok:${frame.slice(0, 6)}`,
           })
@@ -945,7 +950,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
       await vi.waitFor(() => expect(joinedFrames).toHaveLength(2));
       expect(joinedFrames.map((frame) => frame.stream).sort()).toEqual([
         'ec-bucket/ws-1:e2ee-rpc:req:bWFjaGluZS0x',
-        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDevice}`,
+        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDeviceId}`,
       ]);
       for (const frame of joinedFrames) {
         expect(frame.createIfNotFound).toBe(true);
@@ -960,6 +965,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
           {
             requestId,
             requesterDevice,
+            requesterDeviceId,
             targetMachineId: 'machine-1',
             frameHex,
           } as never,
@@ -972,7 +978,7 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
       expect(httpStreamRequests).toEqual([]);
       expect(appendFrames.map((frame) => frame.stream)).toEqual([
         'ec-bucket/ws-1:e2ee-rpc:req:bWFjaGluZS0x',
-        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDevice}`,
+        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDeviceId}`,
       ]);
     } finally {
       await Effect.runPromise(Scope.close(scope, Effect.void as never));

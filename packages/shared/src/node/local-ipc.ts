@@ -148,6 +148,7 @@ const LocalDaemonRunFileSchema = z.object({
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
   dataPlaneSocketPath: z.string().min(1).optional(),
+  terminalSocketPath: z.string().min(1).optional(),
 });
 
 export type LocalDaemonRunFile = z.infer<typeof LocalDaemonRunFileSchema>;
