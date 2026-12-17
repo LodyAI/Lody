@@ -16,12 +16,20 @@ import {
 } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
+import { Switch } from '@lody/ui/switch';
 import { Toggle } from '@lody/ui/toggle';
+import { Tooltip } from '@lody/ui/tooltip';
+import { field } from '@lody/ui/field/field.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionAutoDelivery } from '@lody/shared';
 import type { AutoDeliverMergeMethod, AutoDeliverOptions } from '@lody/shared/automations';
+import { cn } from '@lody/views/lib/cn';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
+import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
+import type { SessionInfoBarAutoDeliveryToggle } from './session-info-action-state';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import {
   SessionAutomationNoteFooterSpacer,
   SessionAutomationNoteNudge,
@@ -116,6 +124,28 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
+  },
+  /** Same height and inset as an Info Bar chip, so the row never relayouts. */
+  infoBarSwitch: {
+    display: 'flex',
+    height: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1],
+    color: themeColors.mutedForeground,
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  infoBarSwitchDisabled: { cursor: 'not-allowed' },
+  /** The Switch dims itself; its icon and word take the same disabled value. */
+  infoBarSwitchDimmed: { opacity: field.disabledOpacity },
+  infoBarSwitchIcon: { width: themeSpace[3.5], height: themeSpace[3.5], flexShrink: 0 },
+  /** The word yields before any chip or the stage does; the switch keeps its name. */
+  infoBarSwitchLabel: {
+    display: { default: 'none', '@container (min-width: 520px)': 'inline' },
+    whiteSpace: 'nowrap',
   },
 });
 
@@ -336,6 +366,80 @@ export function AutoDeliveryDialog({
         </Dialog.Footer>
       </Dialog.Content>
     </Dialog.Root>
+  );
+}
+
+/**
+ * The Info Bar's standing Auto delivery switch. It never joins the repository
+ * action menu or takes the stage. Shown but unavailable, it stays visible and
+ * says why in its tooltip and accessible description.
+ */
+export function AutoDeliveryInfoBarSwitch({
+  checked,
+  disabledReason,
+  busy = false,
+  onCheckedChange,
+}: SessionInfoBarAutoDeliveryToggle & {
+  /** A settings write is in flight. */
+  busy?: boolean;
+  /** `true` asks to turn it on (production opens the options dialog first). */
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const label = t('sessions.autoDelivery.title', 'Auto delivery');
+  const reason =
+    disabledReason === 'encrypted-workspace'
+      ? t(
+          'sessions.autoDelivery.encryptedUnavailable',
+          'Encrypted workspaces do not observe pull requests yet.'
+        )
+      : disabledReason === 'machine-unreachable'
+        ? t(
+            'sessions.autoDelivery.machineUnreachable',
+            'Connect to the machine running this conversation to change Auto delivery.'
+          )
+        : null;
+  const hint =
+    reason ??
+    t(
+      'sessions.autoDelivery.description',
+      'The agent keeps this PR moving. Turns off after the merge.'
+    );
+  const unavailable = disabledReason !== null;
+  const rowProps = stylex.props(styles.infoBarSwitch, unavailable && styles.infoBarSwitchDisabled);
+  return (
+    <Tooltip.Provider delay={300}>
+      <Tooltip.Root>
+        <Tooltip.Trigger
+          render={
+            <label
+              data-auto-delivery-switch={checked ? 'on' : 'off'}
+              data-auto-delivery-disabled-reason={disabledReason ?? undefined}
+              {...rowProps}
+              className={cn(rowProps.className, INFO_BAR_TEXT_CLASS)}
+            />
+          }
+        >
+          <Rocket
+            {...stylex.props(styles.infoBarSwitchIcon, unavailable && styles.infoBarSwitchDimmed)}
+            aria-hidden="true"
+          />
+          <span
+            {...stylex.props(styles.infoBarSwitchLabel, unavailable && styles.infoBarSwitchDimmed)}
+          >
+            {label}
+          </span>
+          <Switch
+            checked={checked}
+            disabled={unavailable || busy}
+            aria-label={label}
+            aria-description={reason ?? undefined}
+            onCheckedChange={(next) => onCheckedChange(next)}
+          />
+        </Tooltip.Trigger>
+        <Tooltip.Content side="top">{hint}</Tooltip.Content>
+      </Tooltip.Root>
+    </Tooltip.Provider>
   );
 }
 

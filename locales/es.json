@@ -2799,6 +2799,7 @@
   "sessions.autoDelivery.start": "Iniciar",
   "sessions.autoDelivery.turnOff": "Desactivar",
   "sessions.autoDelivery.encryptedUnavailable": "Los espacios de trabajo cifrados aún no supervisan pull requests.",
+  "sessions.autoDelivery.machineUnreachable": "Conéctate a la máquina que ejecuta esta conversación para cambiar la entrega automática.",
   "sessions.autoDelivery.option.fixCi": "Corregir CI",
   "sessions.autoDelivery.option.resolveConflicts": "Resolver conflictos",
   "sessions.autoDelivery.option.merge": "Hacer merge",

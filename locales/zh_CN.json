@@ -2922,6 +2922,7 @@
   "sessions.autoDelivery.start": "开始",
   "sessions.autoDelivery.turnOff": "关闭",
   "sessions.autoDelivery.encryptedUnavailable": "加密工作区暂不观察 PR 状态。",
+  "sessions.autoDelivery.machineUnreachable": "连上运行这个会话的机器后才能更改自动交付。",
   "sessions.autoDelivery.option.fixCi": "修 CI",
   "sessions.autoDelivery.option.resolveConflicts": "解冲突",
   "sessions.autoDelivery.option.merge": "合入",

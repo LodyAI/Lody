@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionContinuationNote } from '../src/components/sessions/session-continuation-note';
 import {
+  AutoDeliveryInfoBarSwitch,
   autoDeliveryStatusLabel,
   SessionAutoDeliveryNote,
 } from '../src/components/sessions/session-auto-delivery';
@@ -145,6 +146,44 @@ describe('SessionContinuationNote', () => {
       turnOff?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onTurnOff).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an unavailable Info Bar Auto delivery switch visible, disabled, and explained', () => {
+    const onCheckedChange = vi.fn();
+    const render = (disabledReason: 'encrypted-workspace' | 'machine-unreachable' | null) =>
+      act(() => {
+        root.render(
+          withTestI18n(
+            <AutoDeliveryInfoBarSwitch
+              checked={false}
+              disabledReason={disabledReason}
+              onCheckedChange={onCheckedChange}
+            />,
+            testI18n
+          )
+        );
+      });
+    const control = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+
+    for (const [reason, text] of [
+      ['encrypted-workspace', 'Encrypted workspaces do not observe pull requests yet.'],
+      [
+        'machine-unreachable',
+        'Connect to the machine running this conversation to change Auto delivery.',
+      ],
+    ] as const) {
+      render(reason);
+      expect(control().disabled).toBe(true);
+      expect(control().getAttribute('aria-description')).toBe(text);
+      act(() => control().click());
+    }
+    expect(onCheckedChange).not.toHaveBeenCalled();
+
+    render(null);
+    expect(control().disabled).toBe(false);
+    expect(control().getAttribute('aria-label')).toBe('Auto delivery');
+    act(() => control().click());
+    expect(onCheckedChange).toHaveBeenCalledWith(true);
   });
 
   it('formats blocked Auto delivery labels for localized, unknown, and omitted block reasons', () => {

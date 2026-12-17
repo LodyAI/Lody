@@ -17,8 +17,8 @@ watching CI.
 
 Auto delivery is a per-Session automation setting, off by default. It is turned on
 mid-conversation, never at Session creation, from three places that share one
-setting: the Info Bar's Auto delivery action, the Session menu's automation
-settings, and the agent itself through `lody_automation configure` when the user
+setting: a standing Auto delivery switch on the Info Bar, the Session menu's
+automation settings, and the agent itself through `lody_automation configure` when the user
 asks for it in conversation. Turning it on chooses which steps Lody may request:
 fix CI, resolve conflicts, and merge after CI passes (all three on by default),
 with an optional merge method (`auto`, `squash`, `merge`, or `rebase`).
@@ -28,6 +28,17 @@ itself off once all tracked pull requests are merged. A pull request merged or c
 it was turned on belongs to earlier work, so Lody requests a new one instead. A one-line status stays in the conversation until the
 user turns delivery off or, after the merge, dismisses it; either clears it for
 every device.
+
+The Info Bar switch sits apart from repository actions such as Merge and never
+joins their menu. It appears when the Session's repository has a hosted remote whose
+pull or merge requests Lody observes (GitHub, or GitLab through the same contract)
+and the Session has uncommitted changes, unpushed commits, or an open or draft pull
+request. A purely local repository shows no switch. Once on, the switch stays visible
+until it is turned off. It can be turned on while the agent works, because requests
+wait for the Session to be idle. When the setting cannot change, as in an encrypted
+workspace or while the machine running the Session is unreachable, the switch stays
+visible, disabled, and states the reason. Creating a pull request does not turn Auto
+delivery on.
 
 The local Host decides each step from provider-neutral PR/MR observations (GitHub
 via the PR poller, or other Git backends through the same normalized checkpoint
@@ -77,7 +88,10 @@ and delivery target stay its own.
 - Implementation: `apps/cli/src/automations/policies/delivery.ts`,
   `apps/cli/src/automations/policies/session.ts`, the automation
   [README](../apps/cli/src/automations/README.md#built-in-session-behavior).
-- UI: `packages/components/src/components/sessions/session-auto-delivery.tsx`.
+- UI: `packages/components/src/components/sessions/session-auto-delivery.tsx`; the
+  switch's visibility and disabled reasons are
+  `resolveSessionInfoBarAutoDeliveryToggle` in `session-info-action-state.ts`,
+  covered by `packages/components/tests/session-info-action-state.test.ts`.
 - Rationale: [decision note](../.agents/notes/proposed/feature/2026-11-16-session-auto-delivery.md).
 - Validation: synthetic ledger tests in `apps/cli/src/automations/automations.test.ts`
   cover the request sequence, limits, guard and request text, plus a property test that

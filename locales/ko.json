@@ -2799,6 +2799,7 @@
   "sessions.autoDelivery.start": "시작",
   "sessions.autoDelivery.turnOff": "끄기",
   "sessions.autoDelivery.encryptedUnavailable": "암호화된 워크스페이스에서는 아직 Pull Request를 모니터링할 수 없습니다.",
+  "sessions.autoDelivery.machineUnreachable": "자동 전달을 변경하려면 이 대화를 실행 중인 머신에 연결하세요.",
   "sessions.autoDelivery.option.fixCi": "CI 수정",
   "sessions.autoDelivery.option.resolveConflicts": "충돌 해결",
   "sessions.autoDelivery.option.merge": "병합",

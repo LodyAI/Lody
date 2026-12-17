@@ -2799,6 +2799,7 @@
   "sessions.autoDelivery.start": "Запустить",
   "sessions.autoDelivery.turnOff": "Выключить",
   "sessions.autoDelivery.encryptedUnavailable": "Зашифрованные рабочие пространства пока не отслеживают pull request.",
+  "sessions.autoDelivery.machineUnreachable": "Чтобы изменить автодоставку, подключитесь к машине, на которой идёт этот разговор.",
   "sessions.autoDelivery.option.fixCi": "Исправлять CI",
   "sessions.autoDelivery.option.resolveConflicts": "Устранять конфликты",
   "sessions.autoDelivery.option.merge": "Выполнять слияние",

@@ -2799,6 +2799,7 @@
   "sessions.autoDelivery.start": "開始",
   "sessions.autoDelivery.turnOff": "オフにする",
   "sessions.autoDelivery.encryptedUnavailable": "暗号化ワークスペースでは、プルリクエストの監視はまだサポートされていません。",
+  "sessions.autoDelivery.machineUnreachable": "自動デリバリーを変更するには、この会話を実行しているマシンに接続してください。",
   "sessions.autoDelivery.option.fixCi": "CI を修正",
   "sessions.autoDelivery.option.resolveConflicts": "コンフリクトを修正",
   "sessions.autoDelivery.option.merge": "マージ",
