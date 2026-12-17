@@ -9,7 +9,7 @@ import type { ElectronApplication, Page } from '../../../e2e/node_modules/@playw
 import '../scripts/node-test-ts-resolve.mjs'
 
 const require = createRequire(import.meta.url)
-const { _electron, expect } =
+const { _electron, expect, test } =
   require('../../../e2e/node_modules/@playwright/test') as typeof import('../../../e2e/node_modules/@playwright/test')
 const electronDir = resolve(import.meta.dirname, '..')
 const executablePath = require('electron') as string
@@ -20,6 +20,47 @@ export function buildDesktop() {
     env: { ...process.env, VITE_LODY_PLATFORM: 'cloud' },
     stdio: 'inherit'
   })
+}
+
+// macOS can spend over a minute reaping Chromium after quit(0). Exclude only
+// that measured interval from Playwright's deadline, including on a cold restart.
+export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000) {
+  const child = app.process()
+  const info = test.info()
+  const timeout = info.timeout
+  const marker = 'desktop-quit-' + randomUUID()
+  const drainLimit = 120000
+  let quitAt: number | undefined
+  const kill = () => child.kill('SIGKILL')
+  let deadline = setTimeout(kill, quitTimeoutMs)
+  const onOutput = (data: Buffer) => {
+    if (quitAt !== undefined || !data.includes(marker)) return
+    quitAt = performance.now()
+    clearTimeout(deadline)
+    deadline = setTimeout(kill, drainLimit)
+    if (timeout) info.setTimeout(timeout + drainLimit)
+  }
+  try {
+    try {
+      if (process.platform === 'darwin') {
+        child.stdout?.on('data', onOutput)
+        await app.evaluate(({ app }, marker) => {
+          app.once('quit', (_, code) => {
+            if (code === 0) process.getBuiltinModule('fs')!.writeSync(1, marker + '\n')
+          })
+        }, marker)
+      }
+    } finally {
+      await app.close()
+    }
+  } finally {
+    clearTimeout(deadline)
+    child.stdout?.off('data', onOutput)
+    if (quitAt !== undefined && timeout)
+      info.setTimeout(timeout + Math.min(drainLimit, Math.ceil(performance.now() - quitAt)))
+  }
+  expect(child.signalCode).toBeNull()
+  expect(child.exitCode).toBe(0)
 }
 
 export async function createDesktop(appServer?: {
@@ -185,39 +226,32 @@ export async function createDesktop(appServer?: {
   }
   async function close() {
     if (!app) return
-    const child = app.process()
-    const pid = child.pid!
+    const pid = app.process().pid!
     const run = await readDaemonInfo(box.dataDir).catch(() => null)
     const host = await engine().catch(() => null)
-    // A quit event can precede a hung Chromium shutdown. Bound cleanup and
-    // fail the journey on any forced exit, including during a cold restart.
     const quitTimeoutMs = process.env.LODY_E2E_SLOW_QUIT === '1' ? 45000 : 20000
-    const deadline = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
     try {
-      await app.close()
+      await closeDesktopApp(app, quitTimeoutMs)
     } finally {
-      clearTimeout(deadline)
-    }
-    app = undefined
-    for (const id of new Set([pid, ...daemonPids, run?.pid]))
-      if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
-    daemonPids.clear()
-    daemonPid = undefined
-    // The native host intentionally outlives the last Electron connection for
-    // a minute. Ask this sandbox's host to drain before removing its files.
-    if (host) {
-      const current = await engine().catch(() => null)
-      if (current && host.run_id && current.run_id === host.run_id && current.pid === host.pid) {
-        try {
-          process.kill(host.pid, 'SIGTERM')
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      app = undefined
+      for (const id of new Set([pid, ...daemonPids, run?.pid]))
+        if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
+      daemonPids.clear()
+      daemonPid = undefined
+      // The native host intentionally outlives the last Electron connection for
+      // a minute. Ask this sandbox's host to drain before removing its files.
+      if (host) {
+        const current = await engine().catch(() => null)
+        if (current && host.run_id && current.run_id === host.run_id && current.pid === host.pid) {
+          try {
+            process.kill(host.pid, 'SIGTERM')
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+          }
         }
+        await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
       }
-      await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
     }
-    expect(child.signalCode).toBeNull()
-    expect(child.exitCode).toBe(0)
   }
   async function owned() {
     await expect
@@ -403,20 +437,28 @@ export async function createDesktop(appServer?: {
         })
       )
     })
+    // The local machine/agent-config RPC only accepts plaintext workspaces.
+    // Seed the test agent through the paired daemon, as in the interop fixture.
     const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
+    const { getMachineFlockDocId } = await import('../../../packages/shared/src/machine-flock.ts')
+    if (!('dataPlaneSocketPath' in run) || typeof run.dataPlaneSocketPath !== 'string')
+      throw new Error('Paired daemon did not advertise a data plane')
     const dp = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token)
-    const room = { scope: 'flock-doc' as const, flockDocId: workspaceId + ':mf:' + machineId }
-    const id = 'cfg-scripted'
-    const peer = 'desktop-setup'
-    await dp.connect()
+    const { agentConfigId: id, agentType } = server.readyInfo
     try {
+      await dp.connect()
+      const room = {
+        scope: 'flock-doc' as const,
+        flockDocId: getMachineFlockDocId(workspaceId, machineId)
+      }
+      const peer = randomUUID()
       await dp.join(workspaceId, peer, room)
       const flock = new Flock(peer)
       flock.set(['agentConfig', id], {
         id,
         machineId,
+        agentType,
         cliType: 'custom',
-        agentType: 'scripted-acp',
         name: 'Desktop Scripted ACP',
         env: {},
         customAcp: { command: scripted, args: ['--event-log', server.acpEventLogPath] }

@@ -85,7 +85,8 @@ async function launch(
     if (closed) return
     const run = await h.readDaemonInfo(sandbox.dataDir).catch(() => null)
     if (run) pids.add(run.pid)
-    await app.close()
+    const { closeDesktopApp } = await import('./e2ee-selfhost-fixture.mts')
+    await closeDesktopApp(app)
     closed = true
     for (const pid of pids)
       await expect(async () => h.assertProcessGone(pid)).toPass({ timeout: 10000 })

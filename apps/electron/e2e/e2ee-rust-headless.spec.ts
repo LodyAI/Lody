@@ -13,8 +13,9 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import type { ElectronCliState } from '../../../packages/shared/src/electron-ipc.ts'
-import type { DaemonRunInfo, TestAccount } from '../../cli-rs/parity-e2e/e2ee-e2e-lib.mts'
+import type { readDaemonInfo, TestAccount } from '../../cli-rs/parity-e2e/e2ee-e2e-lib.mts'
 
+type DaemonRunInfo = Awaited<ReturnType<typeof readDaemonInfo>>
 const loadHarness = () => import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
 
 function startShell2Helper() {
@@ -238,7 +239,10 @@ async function withDesktop(
       if (last) observedPids.add(last.pid)
       try {
         const electronPid = app?.process()?.pid
-        await app?.close()
+        if (app) {
+          const { closeDesktopApp } = await import('./e2ee-selfhost-fixture.mts')
+          await closeDesktopApp(app)
+        }
         if (electronPid) {
           await expect
             .poll(() => {

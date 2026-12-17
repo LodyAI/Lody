@@ -50,6 +50,10 @@ const test = base.extend<{ box: E2eeSandbox }>({
 })
 let mobileBin: string
 test.beforeAll(async () => {
+  if (process.env.LODY_E2E_INTEROP_DRIVER_BIN) {
+    mobileBin = process.env.LODY_E2E_INTEROP_DRIVER_BIN
+    return
+  }
   test.setTimeout(510000)
   const h = await load()
   const build = h.createIsolatedE2eeSandbox()
@@ -113,7 +117,8 @@ async function launch(
   box.own(async () => {
     const run = await h.readDaemonInfo(box.dataDir).catch(() => null)
     if (run) pids.add(run.pid)
-    await app.close()
+    const { closeDesktopApp } = await import('./e2ee-selfhost-fixture.mts')
+    await closeDesktopApp(app)
     for (const pid of pids) await expect(async () => h.assertProcessGone(pid)).toPass(wait)
     console.log({
       pageErrors: pageErrors.length,
@@ -554,7 +559,11 @@ for (const x of ['X1', 'X2'] as const) {
           ).workspaces
         ).toContainEqual({ workspaceId, outcome: 'admitted' })
         const poll = await call('e2eePairPoll', { workspaceId, pairingSessionId })
-        expect(poll, poll.errorCode).toMatchObject({ status: 'approved' })
+        expect(poll, poll.errorCode).toMatchObject({
+          status: 'completed',
+          pairingSessionId,
+          completedWorkspaceId: workspaceId
+        })
         await attach()
         await call('openSession', ctx)
         await mobileRead(desk)
@@ -590,6 +599,8 @@ for (const x of ['X1', 'X2'] as const) {
         recordAcp()
         const other = h.createIsolatedE2eeSandbox()
         box.own(other.close)
+        // Seed only the CLI login. This desktop still needs device admission.
+        h.seedCliAccount(other.dataDir, { userId, email, cliToken, machineId: randomUUID() })
         const ipc = await launch(
           h,
           other,
