@@ -441,6 +441,15 @@ const agent = acp
     }
 
     if (action.type === 'call-mcp') {
+      if (action.thought) {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: action.thought },
+          },
+        });
+      }
       const entries = mcpClientsBySession.get(sessionId) ?? [];
       for (const call of action.calls ?? []) {
         const entry = call.server
@@ -453,7 +462,31 @@ const agent = acp
           );
         }
         const args = call.arguments ?? {};
+        const toolCallId = action.emitToolCall ? `mcp-call-${randomUUID()}` : null;
+        if (toolCallId) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              title: call.name,
+              kind: 'other',
+              status: 'pending',
+              rawInput: args,
+            },
+          });
+        }
         const result = await entry.client.callTool({ name: call.name, arguments: args });
+        if (toolCallId) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: result?.isError ? 'failed' : 'completed',
+            },
+          });
+        }
         await record('mcp-call', {
           sessionId,
           server: entry.name,

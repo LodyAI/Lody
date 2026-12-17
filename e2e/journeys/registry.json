@@ -2029,11 +2029,12 @@
     },
     {
       "id": "LODY-BOT-002",
-      "state": "backlog",
-      "priority": "P0",
+      "state": "active",
+      "priority": "P1",
       "runtime": "simulator",
       "title": "Dispatch Bot reply bubbles, decision cards, child sessions, and resolve items in the Global Inbox Island",
       "owner": "bot-mode",
+      "feature": "src/specs/bot-dispatch-and-inbox.spec.ts",
       "fixture": "scripted-acp-bot-mcp",
       "ownerPaths": [
         "apps/cli/src/bot/",
@@ -2079,13 +2080,6 @@
         "durableState": "Bot chat history, decision card resolution, WorkItem, and child session creation",
         "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
       },
-      "gap": "No desktop E2E covers end-to-end Bot message dispatch, lody_bot_* MCP tool rendering, or Global Inbox Island decision-card interaction.",
-      "evidence": [
-        "packages/shared/src/bot-session.ts",
-        "packages/components/src/lib/e2e-bridge.ts",
-        "packages/components/src/components/bot/bot-chat-surface.tsx",
-        "packages/components/src/inbox/global-inbox-island.tsx"
-      ],
       "signals": {
         "criticality": 5,
         "boundaryRisk": 5,
@@ -2094,17 +2088,18 @@
       },
       "freshness": 5,
       "scoutJourneys": [],
-      "blockedReason": "isSupportedBotAgentConfig (packages/shared/src/bot-session.ts:115-118) restricts Bot creation UI to builtin:sorbet and builtin:pi (neither can be pointed at ScriptedAcpServer), and `window.__LODY_E2E_BRIDGE__` (packages/components/src/lib/e2e-bridge.ts) lacks a seedBot helper to create a WorkspaceBot and initial Bot session bound to a seeded custom scripted ACP agent.",
+      "blockedReason": null,
       "estimatedMinutes": 3,
       "fingerprint": "ee740071a9fbf986382ec010d1eae0747fb848cd1de74d7d592e33a9d8965ceb"
     },
     {
       "id": "LODY-BOT-003",
-      "state": "backlog",
+      "state": "active",
       "priority": "P1",
       "runtime": "simulator",
       "title": "Create a Notify-Only Schedule trigger in the Connectors panel, run manually, and inspect routine vs needs_decision receipts",
       "owner": "bot-mode",
+      "feature": "src/specs/bot-triggers-panel.spec.ts",
       "fixture": "scripted-acp-bot-mcp",
       "ownerPaths": [
         "apps/cli/src/automations/connectors/",
@@ -2144,13 +2139,6 @@
         "durableState": "Workspace Flock trigger row and Bot trigger receipt entries",
         "externalWire": "Scripted ACP with systemPrompt capability executing trigger context turns"
       },
-      "gap": "No desktop E2E covers creating and manually running a Bot Schedule trigger or verifying collapsed routine vs expanded needs_decision receipts.",
-      "evidence": [
-        "packages/shared/src/bot-session.ts",
-        "packages/components/src/lib/e2e-bridge.ts",
-        "packages/components/src/components/bot/bot-triggers-panel.tsx",
-        "packages/components/src/components/bot/bot-trigger-receipt-row.tsx"
-      ],
       "signals": {
         "criticality": 4,
         "boundaryRisk": 4,
@@ -2159,17 +2147,18 @@
       },
       "freshness": 5,
       "scoutJourneys": [],
-      "blockedReason": "isSupportedBotAgentConfig (packages/shared/src/bot-session.ts:115-118) restricts Bot creation UI to builtin:sorbet and builtin:pi, and `window.__LODY_E2E_BRIDGE__` (packages/components/src/lib/e2e-bridge.ts) lacks a seedBot helper to create a Bot backed by a custom scripted ACP agent.",
+      "blockedReason": null,
       "estimatedMinutes": 3,
       "fingerprint": "1e73711b1638553eb7c7dbfaa7472b7019f5f1c51688e072d6f472acf0f719ea"
     },
     {
       "id": "LODY-BOT-004",
-      "state": "backlog",
+      "state": "active",
       "priority": "P1",
       "runtime": "simulator",
       "title": "Review and act on cross-member Bot collaboration requests in the Bot UI and Global Inbox",
       "owner": "bot-mode",
+      "feature": "src/specs/bot-collaboration-ui.spec.ts",
       "fixture": "scripted-acp-bot-collab",
       "ownerPaths": [
         "apps/cli/src/bot/",
@@ -2200,13 +2189,6 @@
         "durableState": "Workspace Flock botRequest row updates",
         "externalWire": "Scripted ACP with systemPrompt capability (when approved)"
       },
-      "gap": "No desktop E2E covers cross-member Bot collaboration request rendering or approval/decline flows.",
-      "evidence": [
-        "packages/components/src/lib/e2e-bridge.ts",
-        "packages/components/src/lib/workspace-catalog-write.ts",
-        "packages/components/src/components/bot/bot-collab-request-card.tsx",
-        "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx"
-      ],
       "signals": {
         "criticality": 3,
         "boundaryRisk": 4,
@@ -2215,17 +2197,18 @@
       },
       "freshness": 5,
       "scoutJourneys": [],
-      "blockedReason": "`window.__LODY_E2E_BRIDGE__` (packages/components/src/lib/e2e-bridge.ts) lacks Workspace Flock seeding helpers (seedBot and writeWorkspaceBotCollabRequest) and oss-local E2E runs with a single local account without a second colleague identity.",
+      "blockedReason": null,
       "estimatedMinutes": 3,
       "fingerprint": "00c49c9f3d139393c721c3971fe8ef3c9fc85f87aa02060588e0d3533ec1ea65"
     },
     {
       "id": "LODY-BOT-005",
-      "state": "backlog",
+      "state": "active",
       "priority": "P1",
       "runtime": "simulator",
       "title": "Visit a Bot conversation, edit Bot settings, create and switch a Specialist Bot, and reset conversation while preserving WorkItem identity",
       "owner": "bot-mode",
+      "feature": "src/specs/bot-lifecycle.spec.ts",
       "fixture": "scripted-acp-bot-lifecycle",
       "ownerPaths": [
         "packages/shared/src/bot-session.ts",
@@ -2264,13 +2247,6 @@
         "durableState": "WorkspaceBot, BotWorkItemDoc, and activeSessionId rotation across reset",
         "externalWire": "Scripted ACP with opt-in systemPrompt capability"
       },
-      "gap": "Remaining post-onboarding half of the Bot lifecycle journey cannot execute without seeding or selecting a scripted-ACP-backed Bot and WorkItem.",
-      "evidence": [
-        "packages/shared/src/bot-session.ts",
-        "packages/components/src/lib/e2e-bridge.ts",
-        "packages/components/src/components/bot/bot-onboarding.tsx",
-        "packages/components/src/components/bot/bot-session-lifecycle.ts"
-      ],
       "signals": {
         "criticality": 4,
         "boundaryRisk": 4,
@@ -2279,7 +2255,7 @@
       },
       "freshness": 5,
       "scoutJourneys": [],
-      "blockedReason": "isSupportedBotAgentConfig (packages/shared/src/bot-session.ts:115-118) restricts BotOnboarding and SpecialistBotDialog to builtin:sorbet and builtin:pi (neither accepts ScriptedAcpServer), and `window.__LODY_E2E_BRIDGE__` (packages/components/src/lib/e2e-bridge.ts) lacks seedBot and seedBotWorkItem helpers.",
+      "blockedReason": null,
       "estimatedMinutes": 3,
       "fingerprint": "60758366da6272e6fdd5dad3c1e7a08c6ca1f730d49706c55387b881d172eeba"
     }

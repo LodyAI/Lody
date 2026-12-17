@@ -83,7 +83,14 @@ export type AcpPromptAction =
       mode?: string;
     }
   | { type: 'load'; sizeBytes: number; mode?: string }
-  | { type: 'call-mcp'; calls: AcpMcpCall[]; text?: string; mode?: string };
+  | {
+      type: 'call-mcp';
+      calls: AcpMcpCall[];
+      thought?: string;
+      emitToolCall?: boolean;
+      text?: string;
+      mode?: string;
+    };
 
 export type AcpGoalControlContext = {
   pid: number;

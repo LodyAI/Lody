@@ -249,10 +249,6 @@
       "types": "./src/native-legacy-backlog.ts",
       "import": "./src/native-legacy-backlog.ts"
     },
-    "./session-visibility": {
-      "types": "./src/session-visibility.ts",
-      "import": "./src/session-visibility.ts"
-    },
     "./native-workspace-meta-ipc": {
       "types": "./src/native-workspace-meta-ipc.ts",
       "import": "./src/native-workspace-meta-ipc.ts"

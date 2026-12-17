@@ -1,4 +1,5 @@
 import { expect, test } from '../harness/fixtures.js';
+import { botUrlPattern, enableBotMode, openBotRoute } from '../support/pages/bot-page.js';
 
 const CUSTOM_AGENT_NAME = 'Custom Scripted ACP Agent';
 const BOT_NAME = 'Atlas Bot';
@@ -149,5 +150,115 @@ test(
       async (id) => await window.__LODY_E2E_BRIDGE__?.deleteAgentConfig(id),
       seededAgent.id
     );
+  }
+);
+
+test(
+  'visit a Bot conversation, edit Bot settings, switch to a Specialist Bot, and reset conversation while preserving WorkItem identity',
+  {
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-005'],
+  },
+  async ({ desktop, startAcp }) => {
+    const acp = await startAcp({ capabilities: { systemPrompt: true } });
+    const seededAgent = await desktop.seedAgent({
+      name: CUSTOM_AGENT_NAME,
+      server: acp,
+      select: false,
+    });
+    await desktop.waitForAgentConfig(seededAgent.id);
+    await enableBotMode(desktop);
+
+    const primaryBot = await desktop.seedBot({
+      kind: 'primary',
+      name: BOT_NAME,
+      tone: BOT_TONE,
+      instructions: BOT_INSTRUCTIONS,
+      agentConfigId: seededAgent.id,
+    });
+    const workItem = await desktop.seedBotWorkItem(primaryBot.id, {
+      id: 'wi-bot-005',
+      title: 'Preserve WorkItem across reset',
+      stage: 'review',
+      summary: 'Attached to the Bot across New chat.',
+    });
+
+    await openBotRoute(desktop, primaryBot.id);
+    const topBar = desktop.page.getByTestId('bot-session-top-bar');
+    await expect(topBar).toContainText(BOT_NAME, { timeout: 15_000 });
+    const workItemCard = desktop.page
+      .getByTestId('bot-task-board')
+      .locator(`[data-project-task-card="${workItem.id}"]`);
+    await expect(workItemCard).toBeVisible({ timeout: 15_000 });
+    await expect(workItemCard).toContainText('Preserve WorkItem across reset');
+
+    const updatedName = 'Nova Bot';
+    const updatedTone = 'Warm and concise.';
+    const updatedInstructions = 'List owners before next steps.';
+    const settings = await desktop.openSettings('bot');
+    const botSettings = settings.getByTestId('bot-settings');
+    await expect(botSettings).toBeVisible({ timeout: 10_000 });
+    await botSettings.locator('[data-bot-settings-name-input]').fill(updatedName);
+    await botSettings.locator('[data-bot-settings-tone-input]').fill(updatedTone);
+    await botSettings.locator('[data-bot-settings-instructions-input]').fill(updatedInstructions);
+    const saveButton = botSettings.locator('[data-bot-settings-save]');
+    await expect(saveButton).toBeEnabled();
+    await saveButton.click();
+    await expect(saveButton).toBeDisabled({ timeout: 10_000 });
+    await settings.locator('[data-bot-settings-open]').click();
+    await expect(settings).toBeHidden({ timeout: 10_000 });
+
+    await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
+    const primaryNav = desktop.page.getByRole('button', { name: updatedName, exact: true }).first();
+    await expect(primaryNav).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(async () => {
+        const state = await desktop.getBridgeState();
+        return state.bots.find((bot) => bot.id === primaryBot.id) ?? null;
+      })
+      .toMatchObject({
+        name: updatedName,
+        tone: updatedTone,
+        instructions: updatedInstructions,
+      });
+
+    const specialistBot = await desktop.seedBot({
+      kind: 'specialist',
+      name: 'Release Bot',
+      visibility: 'private',
+      agentConfigId: seededAgent.id,
+    });
+    const specialistRow = desktop.page.locator(
+      `[data-sidebar-specialist-bot-row="${specialistBot.id}"]`
+    );
+    await expect(specialistRow).toBeVisible({ timeout: 10_000 });
+    await specialistRow.click();
+    await expect(desktop.page).toHaveURL(botUrlPattern(specialistBot.id), { timeout: 15_000 });
+    await expect(topBar).toContainText('Release Bot', { timeout: 10_000 });
+
+    await primaryNav.click();
+    await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 15_000 });
+    await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
+
+    await desktop.page.locator('[data-bot-topbar-new-chat]').click();
+    await expect
+      .poll(
+        async () => {
+          const state = await desktop.getBridgeState();
+          return state.bots.find((bot) => bot.id === primaryBot.id)?.activeSessionId ?? null;
+        },
+        { timeout: 15_000, intervals: [50, 100, 200] }
+      )
+      .not.toBe(primaryBot.activeSessionId);
+
+    const updatedPrimary = (await desktop.getBridgeState()).bots.find(
+      (bot) => bot.id === primaryBot.id
+    );
+    expect(updatedPrimary?.activeSessionId).toBeTruthy();
+    expect(updatedPrimary?.activeSessionId).not.toBe(primaryBot.activeSessionId);
+    expect(updatedPrimary?.name).toBe(updatedName);
+    await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 10_000 });
+    await expect(workItemCard).toBeVisible({ timeout: 15_000 });
+
+    await desktop.deleteAgentConfig(seededAgent.id);
   }
 );
