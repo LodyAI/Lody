@@ -1890,19 +1890,6 @@ export type LoggerLike = {
 
 export type LoroStreamsMachineRpcTrace = (event: string, details: Record<string, unknown>) => void;
 
-function waitForResponseRetry(ms: number, stop: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (stop.aborted) return resolve();
-    const timer = setTimeout(finish, ms);
-    function finish(): void {
-      clearTimeout(timer);
-      stop.removeEventListener('abort', finish);
-      resolve();
-    }
-    stop.addEventListener('abort', finish, { once: true });
-  });
-}
-
 const CODE_COLLAB_V2_RPC_PAYLOAD_AAD_LABEL = 'lody-code-collab-v2-machine-rpc-payload-v1';
 
 const getSubtleCryptoOrThrow = (): SubtleCrypto => {
@@ -2821,6 +2808,7 @@ export type LoroStreamsRpcPendingRequest = LoroStreamsRpcPendingRegistration & {
 
 /** Renew a stalled response read before an interactive input's RPC expires. */
 export const HISTORY_INPUT_RESPONSE_RECOVERY_MS = 2_000;
+const RESPONSE_PROBE_INTERVAL_MS = 10_000;
 
 export class LoroStreamsRpcResponseDispatcher {
   readonly responseStreamId: string;
@@ -2830,6 +2818,8 @@ export class LoroStreamsRpcResponseDispatcher {
   private readonly liveModePolicy: LoroStreamsLiveModePolicy | undefined;
   /** Aborts only the current live read so a transport switch takes effect now. */
   private currentReadController: AbortController | null = null;
+  private wakeRetry?: () => void;
+  private nextProbeAtMs = 0;
   private lastReportedTransport: LoroStreamsLiveTransport | undefined;
   private startedPromise: Promise<void> | null = null;
   private stopped = false;
@@ -3048,7 +3038,7 @@ export class LoroStreamsRpcResponseDispatcher {
         }
         // Renew an already long-polling read too: its connection may be stuck.
         // The same dispatcher still owns offsets and pending calls.
-        this.currentReadController?.abort();
+        this.wake();
       },
       Math.max(0, nextAtMs - Date.now())
     );
@@ -3086,7 +3076,38 @@ export class LoroStreamsRpcResponseDispatcher {
     if (this.stopped || !this.startedPromise) {
       return;
     }
+    this.wakeRetry?.();
     this.currentReadController?.abort();
+  }
+
+  private waitForResponseRetry(retryMs: number, retryAfterMs: number): Promise<void> {
+    const stop = this.stopController.signal;
+    return new Promise((resolve) => {
+      if (stop.aborted) return resolve();
+      const now = Date.now();
+      const retryAt = now + Math.max(retryMs, retryAfterMs);
+      const probeAt = Math.max(now + retryAfterMs, this.nextProbeAtMs);
+      const finish = () => {
+        clearTimeout(timer);
+        stop.removeEventListener('abort', finish);
+        this.wakeRetry = undefined;
+        resolve();
+      };
+      let timer = setTimeout(finish, retryAt - now);
+      stop.addEventListener('abort', finish, { once: true });
+      if (probeAt >= retryAt) return;
+      this.wakeRetry = () => {
+        this.wakeRetry = undefined;
+        const probe = () => {
+          this.nextProbeAtMs = Date.now() + RESPONSE_PROBE_INTERVAL_MS;
+          finish();
+        };
+        const remaining = probeAt - Date.now();
+        if (remaining <= 0) return probe();
+        clearTimeout(timer);
+        timer = setTimeout(probe, remaining);
+      };
+    });
   }
 
   stop(): void {
@@ -3200,6 +3221,7 @@ export class LoroStreamsRpcResponseDispatcher {
               this.responseState.cursor = batch.cursor;
               committedPosition = position;
               retryMs = 1_000;
+              this.nextProbeAtMs = 0;
               resetAttempted = false;
             }
           },
@@ -3260,7 +3282,7 @@ export class LoroStreamsRpcResponseDispatcher {
         this.currentReadController = null;
         this.reportLiveModeChange();
       }
-      await waitForResponseRetry(Math.max(retryMs, retryAfterMs), this.stopController.signal);
+      await this.waitForResponseRetry(retryMs, retryAfterMs);
       retryMs = Math.min(60_000, retryMs * 2);
     }
   }

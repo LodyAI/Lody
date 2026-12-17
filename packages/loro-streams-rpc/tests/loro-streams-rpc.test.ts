@@ -3657,7 +3657,8 @@ describe('machine RPC response live transport fallback', () => {
   const inputRecoveryHarness = (
     policy = new LoroStreamsLiveModePolicy(),
     holdAppend = false,
-    abortThrows = false
+    abortThrows = false,
+    readFailure?: () => Error | undefined
   ) => {
     const appendEntered = signal(),
       appendReleased = signal(),
@@ -3690,6 +3691,8 @@ describe('machine RPC response live transport fallback', () => {
           },
         });
         await onBatch({ messages: [], nextOffset: '42', cursor: 'cursor-42', upToDate: true });
+        const failure = readFailure?.();
+        if (failure) throw failure;
         await untilAborted(options?.signal);
         if (abortThrows) throw new DOMException('Aborted', 'AbortError');
       },
@@ -3752,6 +3755,80 @@ describe('machine RPC response live transport fallback', () => {
       waitForAppends,
     };
   };
+
+  it.each(['wake', 'foreground'])(
+    'recovers via %s during a 60s response backoff before the original deadline',
+    async (trigger) => {
+      let offline = true;
+      const h = inputRecoveryHarness(undefined, false, false, () =>
+        offline ? new Error('offline') : undefined
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        expect(h.reads.map((read) => read.offset)).toEqual(['-1', ...Array(6).fill('42')]);
+        offline = false;
+        if (trigger === 'wake') h.dispatcher.wake();
+        const pending =
+          trigger === 'wake' ? h.client.requestMachineStatus({ timeoutMs: 15_000 }) : h.input();
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(
+          trigger === 'wake' ? 0 : HISTORY_INPUT_RESPONSE_RECOVERY_MS
+        );
+        expect(h.reads[7]?.offset).toBe('42');
+        if (trigger === 'foreground') expect(h.reads[7]?.mode).toBe('long-poll');
+        await h.reads[7]!.reply([
+          trigger === 'wake'
+            ? machineStatusResponse(h.requests[0]!.id, 'machine-1')
+            : await h.receipt(),
+        ]);
+        await expect(pending).resolves.toMatchObject({ success: true });
+        expect(h.requests).toHaveLength(1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it('coalesces wake probes, honors Retry-After and retains backoff when probes fail', async () => {
+    let retryAfterMs = 0;
+    const h = inputRecoveryHarness(
+      undefined,
+      false,
+      false,
+      () => new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+    );
+    try {
+      await h.dispatcher.start();
+      await vi.advanceTimersByTimeAsync(62_000);
+      retryAfterMs = 20_000;
+      await vi.advanceTimersByTimeAsync(2_000);
+      retryAfterMs = 0;
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(18_999);
+      expect(h.reads).toHaveLength(7);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[7]?.offset).toBe('42');
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(9_999);
+      h.dispatcher.wake();
+      expect(h.reads).toHaveLength(8);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[8]?.offset).toBe('42');
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(h.reads).toHaveLength(9);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[9]?.offset).toBe('42');
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      h.dispatcher.wake();
+      h.dispatcher.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(h.reads).toHaveLength(11);
+    } finally {
+      h.dispatcher.stop();
+    }
+  });
 
   it.each(['sse', 'long-poll', 'abort-error', 'diagnostic-error'] as const)(
     'renews a stalled %s response read and receives the real encrypted input receipt before timeout',

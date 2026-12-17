@@ -205,8 +205,9 @@ Web readers pass `LoroStreamsLiveModePolicy` as `liveModePolicy` to the
 dispatcher. It picks the mode per read and falls back to long-poll on unsupported
 SSE, read failures or response starvation. A new subscription retains the
 [response retry delay](../notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
-and the last processed position. An existing wait can therefore delay a
-foreground renewal.
+and the last processed position. During a wait, wake and foreground recovery
+share one early read. They respect the server delay and can bring a read forward
+at most once every ten seconds until the processed offset advances.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a

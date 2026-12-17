@@ -51,7 +51,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   [foreground renewal contract](../../.agents/docs/rpc-loro-streams-rpc.md#foreground-input-and-control-receipt-recovery).
   CLI request reads keep static `'sse'` plus the watchdog.
 - Only the response dispatcher owns [response retries](README.md#request-deadlines).
-  Retain backoff across transport changes. Advance only after handling replies
+  Retain backoff across transport changes. Bound early reads on wake or foreground
+  recovery and honor server retry hints. Advance only after handling replies
   and suppress replayed notifications within a partial page.
 - The CLI owns/listens to the request stream via `src/machine-rpc-server.ts`
   `LoroStreamsMachineRpcServer`.

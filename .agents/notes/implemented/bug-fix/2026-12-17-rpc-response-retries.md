@@ -23,6 +23,12 @@ while stop cancels the read or wait. Only advancing the processed offset resets
 the delay. An empty read ending at the same offset also waits. One immediate
 reset to the retained start allows recovery from a missing or expired stream.
 
+A minute of waiting can outlast a new call even when connectivity has returned.
+A wake or the two-second foreground renewal can bring the next read forward.
+Both share a ten-second interval between early reads at the same position, short
+enough for a fresh 15-second deadline. Repeated signals coalesce. Server retry
+hints still apply and a failed probe retains the accumulated backoff.
+
 The SDK can start the next HTTP page before the application finishes the current
 one. A response header alone cannot confirm delivery. Version 0.17.2 emits JSON
 items in order and reports the page start until its last item. On retry the
