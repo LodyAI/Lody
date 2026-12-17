@@ -29,6 +29,7 @@ export function McpAuthenticationPanel({
   onConnected,
   onStatus,
   httpControls,
+  machineName,
 }: {
   server: WorkspaceMcpServerMeta;
   disabled: boolean;
@@ -36,6 +37,8 @@ export function McpAuthenticationPanel({
   onEnable: (server: WorkspaceMcpServerMeta) => Promise<WorkspaceMcpServerMeta>;
   onConnected: (server: WorkspaceMcpServerMeta) => void;
   onStatus: (status: McpAuthenticationResult) => void;
+  /** This machine's name: the sign-in made here belongs to it alone. */
+  machineName?: string;
 }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machineId = useAtomValue(localMachineIdAtom);
@@ -285,6 +288,7 @@ export function McpAuthenticationPanel({
       available={Boolean(runtime && machineId && requesterUserId)}
       busy={busy}
       httpControls={httpControls}
+      {...(machineName ? { machineName } : {})}
       client={{ id: clientId, secret: clientSecret }}
       callback={
         canPasteCallback

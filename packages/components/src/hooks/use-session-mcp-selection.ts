@@ -18,6 +18,16 @@ import { useMachineMcpDefault } from './use-scoped-mcp-defaults';
 import { useWorkspaceCatalog } from './use-workspace-catalog';
 import { retryWorkspaceCatalog } from '@/lib/workspace-catalog-room';
 import { useOpenSettings } from './use-open-settings';
+import { useMcpTargetAvailability } from './use-mcp-target-availability';
+import { summarizeMcpSelection, type McpSelectionIssue } from '@/components/settings/mcp-row-state';
+
+/** What to tell the user before a send whose selection will not mount on its machine. */
+export type McpSendAttention = {
+  machineName: string;
+  /** Selected entries the execution machine cannot use, with evidence; empty when none. */
+  issuesFor: (ids: readonly McpServerId[]) => McpSelectionIssue[];
+  openSettings: (serverId?: McpServerId) => void;
+};
 
 export type SessionMcpSelection = {
   servers: WorkspaceMcpServerMeta[];
@@ -37,6 +47,8 @@ export type SessionMcpSelection = {
   /** Renderer-local recovery, recorded only after a send is accepted. */
   acceptSend: (sessionId: string, skipMcpOnce?: boolean) => void;
   recoveryGeneration: { readonly current: number };
+  /** Undefined until the execution machine is known. */
+  attention: McpSendAttention | undefined;
   send: (
     sessionId: string,
     options: { mcpServerIds?: readonly McpServerId[]; skipMcpOnce?: boolean } | undefined,
@@ -115,6 +127,7 @@ export function useSessionMcpSelection(
   const preference = projectKey ? projectMcpDefaults[projectKey] : undefined;
   const targetMachineId = inheritDefaults ? defaultsTarget?.machineId?.trim() || null : null;
   const menuMachineId = defaultsTarget?.machineId?.trim() || null;
+  const target = useMcpTargetAvailability(servers, menuMachineId);
   // Wait for workspace catalog readiness before querying Machine Flock so an
   // existing project override never opens an unneeded Machine Flock doc.
   const machineDefault = useMachineMcpDefault(loaded && !preference ? targetMachineId : null);
@@ -212,8 +225,19 @@ export function useSessionMcpSelection(
       onOpenServer: openMcpSettings,
       disableAll,
       menuLabel: disableAll?.active ? disableAll.label : undefined,
+      ...(target
+        ? {
+            target: {
+              machineName: target.machineName,
+              availability: target.availability,
+              availableCount: summarizeMcpSelection(servers, selectedIds, target.availability)
+                .availableCount,
+            },
+          }
+        : {}),
     };
   }, [
+    target,
     disabled,
     existingSession,
     isAntigravity,
@@ -256,11 +280,24 @@ export function useSessionMcpSelection(
     [acceptSend, defaultsFailed, ready, selectedIds]
   );
 
+  const attention = useMemo<McpSendAttention | undefined>(
+    () =>
+      target
+        ? {
+            machineName: target.machineName,
+            issuesFor: (ids) => summarizeMcpSelection(servers, ids, target.availability).issues,
+            openSettings: openMcpSettings,
+          }
+        : undefined,
+    [openMcpSettings, servers, target]
+  );
+
   return {
     servers,
     selectedIds,
     setSelectedIds,
     menu,
+    attention,
     ready,
     defaultsFailed,
     retryDefaults,

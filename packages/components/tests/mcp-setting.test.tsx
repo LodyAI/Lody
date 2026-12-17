@@ -17,7 +17,12 @@ import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
-import { deriveMcpLocalState, liveMachineState } from '../src/components/settings/mcp-row-state';
+import {
+  deriveMcpAvailability,
+  deriveMcpLocalState,
+  summarizeMcpSelection,
+  MCP_AVAILABILITY_FRESH_MS,
+} from '../src/components/settings/mcp-row-state';
 import { settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
 import { initI18n } from '../src/i18n';
 
@@ -100,7 +105,7 @@ vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
                 fingerprint: shared.mcpConnectionFingerprint(server.connection),
                 state: 'ready',
                 toolCount: 1,
-                observedAt: 1,
+                observedAt: shared.getServerNow(),
               },
             };
           }
@@ -595,14 +600,17 @@ it('adds an official sign-in service from its card and finishes a remote browser
     await act(async () => button('Close').click());
 
     expect(container.textContent).toContain('1 tool');
+    // Each machine says its own state in words: this one just listed the tools,
+    // the build server listed them recently, and the idle box cannot report.
     expect(
-      [...container.querySelectorAll('[data-machine-state]')].map((face) => [
-        face.getAttribute('aria-label'),
-        face.getAttribute('data-machine-state'),
+      [...container.querySelectorAll('[data-machine-id]')].map((item) => [
+        item.textContent,
+        item.querySelector('[data-mcp-availability]')?.getAttribute('data-mcp-availability'),
       ])
     ).toEqual([
-      ['Build server: ready', 'ready'],
-      ['Laptop: ready', 'ready'],
+      ['LaptopAvailable', 'available'],
+      ['Build serverAvailable', 'available'],
+      ['Idle boxVersion not supported', 'unsupported'],
     ]);
     expect(JSON.stringify(sharedWrites)).not.toContain('state=s1');
   } finally {
@@ -734,7 +742,16 @@ it('trusts what this window saw over an older observation from the machine', () 
     observed: observed('authorization_required'),
   });
   expect(stale).toEqual({ kind: 'unchecked' });
-  expect(liveMachineState(stale, signedIn)).toEqual({ state: 'authorized' });
+  expect(
+    deriveMcpAvailability({
+      online: 'online',
+      viewerOwnsMachine: true,
+      local: stale,
+      authentication: signedIn,
+      observed: observed('authorization_required'),
+      now: 1,
+    })
+  ).toBe('signed_in');
   expect(deriveMcpLocalState({ observed: observed('authorization_required') })).toEqual({
     kind: 'authorization_required',
   });
@@ -750,6 +767,71 @@ it('trusts what this window saw over an older observation from the machine', () 
   ).toEqual({ kind: 'authorization_required' });
   expect(deriveMcpLocalState({ probe: { status: 'error' }, authentication: signedIn })).toEqual({
     kind: 'failed',
+  });
+});
+
+it('shows a service as available on a machine only after that machine recently listed its tools', () => {
+  const now = 10 * MCP_AVAILABILITY_FRESH_MS;
+  const capable = { protocolCapabilities: { mcpToolDiscovery: 1, mcpLocalAuthentication: 2 } };
+  const observed = (
+    state: 'ready' | 'authorized' | 'authorization_required' | 'unavailable',
+    age = 0
+  ) => ({ v: 1 as const, fingerprint: 'f', state, toolCount: 3, observedAt: now - age });
+  const on = (input: Partial<Parameters<typeof deriveMcpAvailability>[0]>) =>
+    deriveMcpAvailability({
+      online: 'online',
+      viewerOwnsMachine: true,
+      machine: capable,
+      now,
+      ...input,
+    });
+
+  // Mac listed the tools a minute ago; Tonbo has never signed in; a third machine is offline.
+  expect(on({ observed: observed('ready', 60_000) })).toBe('available');
+  expect(on({ observed: observed('authorization_required') })).toBe('needs_sign_in');
+  expect(on({ online: 'offline', observed: observed('ready') })).toBe('offline');
+  // Credentials alone, an old listing, or no report never read as available.
+  expect(on({ observed: observed('authorized') })).toBe('signed_in');
+  expect(on({ observed: observed('ready', MCP_AVAILABILITY_FRESH_MS + 1) })).toBe('stale');
+  expect(on({})).toBe('unchecked');
+  expect(on({ machine: { protocolCapabilities: {} } })).toBe('unsupported');
+  expect(on({ observed: observed('unavailable') })).toBe('connection_failed');
+  // Another account's machine never lends its sign-in to this viewer.
+  expect(on({ viewerOwnsMachine: false, observed: observed('ready') })).toBe('identity_unverified');
+  // This window's own failed check with an expired sign-in says so, ahead of an older "ready".
+  expect(
+    on({
+      local: { kind: 'authorization_required' },
+      authentication: {
+        type: 'mcp/authentication',
+        status: 'required',
+        hasCredentials: false,
+        reason: 'expired',
+      },
+      observed: observed('ready'),
+    })
+  ).toBe('expired');
+
+  const servers = [
+    { id: 'posthog', name: 'PostHog' },
+    { id: 'linear', name: 'Linear' },
+    { id: 'notion', name: 'Notion' },
+  ];
+  const summary = summarizeMcpSelection(
+    servers,
+    ['posthog', 'linear', 'notion'],
+    new Map([
+      ['posthog', 'needs_sign_in'],
+      ['linear', 'available'],
+      ['notion', 'unchecked'],
+    ])
+  );
+  // A checkbox is not a load: one known available, one with evidence it will not
+  // mount, and an unknown one that neither counts nor blocks.
+  expect(summary).toEqual({
+    selectedCount: 3,
+    availableCount: 1,
+    issues: [{ serverId: 'posthog', serverName: 'PostHog', state: 'needs_sign_in' }],
   });
 });
 

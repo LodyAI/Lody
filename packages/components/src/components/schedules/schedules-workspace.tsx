@@ -1,3 +1,9 @@
+import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import { summarizeMcpSelection } from '@/components/settings/mcp-row-state';
+import { useMcpTargetAvailability } from '@/hooks/use-mcp-target-availability';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { ScheduleMentionForm } from './schedule-mention-form';
@@ -1400,6 +1406,12 @@ function ScheduleEditor({
     () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
     [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
   );
+  const mcpTarget = useMcpTargetAvailability(mcpCatalog.servers, machineId);
+  /** The servers a run will select: explicit, or the defaults; a chat's own selection is not ours to judge. */
+  const effectiveMcpIds = mcpServerIds ?? (inheritsChatMcp ? [] : defaultMcpIds);
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { value: ScheduleFormValue; ids: McpServerId[] }) | null
+  >(null);
   const mcpMenu = useMemo(
     () =>
       buildScheduleMcpMenu({
@@ -1413,9 +1425,11 @@ function ScheduleEditor({
         catalogFailed: mcpCatalog.failed,
         disabled: !!disabledReason,
         onManageMcp: () => openSettings('mcp', { machineId: machineId ?? undefined }),
+        ...(mcpTarget ? { target: mcpTarget } : {}),
         t,
       }),
     [
+      mcpTarget,
       defaultMcpIds,
       disabledReason,
       inheritsChatMcp,
@@ -1481,8 +1495,20 @@ function ScheduleEditor({
         : newScheduleFormValue(),
     [document]
   );
-  const save = async (value: ScheduleFormValue) => {
+  const save = async (
+    value: ScheduleFormValue,
+    mcpChoice: { acknowledged?: boolean; ids?: McpServerId[] } = {}
+  ) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
+    if (!mcpChoice.acknowledged && mcpTarget) {
+      const ids = [...effectiveMcpIds];
+      const blocked = summarizeMcpSelection(mcpCatalog.servers, ids, mcpTarget.availability).issues;
+      if (blocked.length > 0) {
+        setMcpAttentionRequest({ machineName: mcpTarget.machineName, issues: blocked, value, ids });
+        return;
+      }
+    }
+    const savedMcpServerIds = mcpChoice.ids ?? mcpServerIds;
     const savedWorkspaceId = runtime.workspaceId;
     const isEncrypted = runtime.contentMode === 'e2ee';
     const targetMachine = machines.get(selected.machineId as never);
@@ -1546,7 +1572,7 @@ function ScheduleEditor({
                 machineId: selected.machineId,
                 agent: savedAgent,
                 ...(project && destination.kind === 'new_session' ? { project } : {}),
-                ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+                ...(savedMcpServerIds !== undefined ? { mcpServerIds: savedMcpServerIds } : {}),
                 destination,
                 misfirePolicy: { kind: value.misfire },
                 overlapPolicy: value.overlap,
@@ -1636,145 +1662,173 @@ function ScheduleEditor({
               )
             : undefined;
   return (
-    <ScheduleMentionForm
-      mentionSource={
-        mentionProject?.kind === 'github'
-          ? {
-              kind: 'github',
-              repoFullName: mentionProject.repoFullName,
-              issuePrEnabled:
-                repos === undefined ||
-                Boolean(resolveLinkedWorkspaceGitHubRepo(mentionProject.repoFullName, repos)),
-            }
-          : mentionProject?.kind === 'local' && machineId && runtime
+    <>
+      <McpSendAttentionDialog
+        mode="schedule"
+        request={mcpAttentionRequest}
+        onCancel={() => setMcpAttentionRequest(null)}
+        onOpenSettings={(serverId) => {
+          setMcpAttentionRequest(null);
+          openSettings('mcp', {
+            machineId: machineId ?? undefined,
+            action: { kind: 'settings', tab: 'mcp', serverId: serverId as McpServerId },
+          });
+        }}
+        onWithout={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (!request) return;
+          const blocked = new Set(request.issues.map((issue) => issue.serverId));
+          const ids = request.ids.filter((id) => !blocked.has(id));
+          setMcpServerIds(ids);
+          void save(request.value, { acknowledged: true, ids });
+        }}
+        onContinue={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (request) void save(request.value, { acknowledged: true });
+        }}
+      />
+      <ScheduleMentionForm
+        mentionSource={
+          mentionProject?.kind === 'github'
             ? {
-                kind: 'local',
-                machineId,
-                workspaceId: runtime.workspaceId,
-                localProjectId: mentionProject.localProjectId,
-                githubRepoFullName: resolveLinkedWorkspaceGitHubRepo(
-                  mentionProject.githubRepoFullName,
-                  repos
-                )?.fullName,
+                kind: 'github',
+                repoFullName: mentionProject.repoFullName,
+                issuePrEnabled:
+                  repos === undefined ||
+                  Boolean(resolveLinkedWorkspaceGitHubRepo(mentionProject.repoFullName, repos)),
+              }
+            : mentionProject?.kind === 'local' && machineId && runtime
+              ? {
+                  kind: 'local',
+                  machineId,
+                  workspaceId: runtime.workspaceId,
+                  localProjectId: mentionProject.localProjectId,
+                  githubRepoFullName: resolveLinkedWorkspaceGitHubRepo(
+                    mentionProject.githubRepoFullName,
+                    repos
+                  )?.fullName,
+                }
+              : undefined
+        }
+        skillAgent={
+          selected?.cliType && selected.agentType
+            ? {
+                magpieGatewayUrl: selected.magpieGatewayUrl,
+                cliType: selected.cliType,
+                agentType: selected.agentType,
+                machineId: selected.machineId,
               }
             : undefined
-      }
-      skillAgent={
-        selected?.cliType && selected.agentType
-          ? {
-              magpieGatewayUrl: selected.magpieGatewayUrl,
-              cliType: selected.cliType,
-              agentType: selected.agentType,
-              machineId: selected.machineId,
-            }
-          : undefined
-      }
-      stickyFooter
-      targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
-      onCancel={onCancel}
-      initial={initial}
-      saving={saving}
-      error={error}
-      issues={issues}
-      autoFocus={!document}
-      timeZone={machine?.timeZone ?? getDeviceTimeZone()}
-      clockName={machine?.name}
-      contextNote={note}
-      onSave={(value) => void save(value)}
-      agentBar={({ revealMissing }) => (
-        <>
-          <AttachmentAddMenu
-            isMobile={mobile}
-            isLanding
-            menuSide="bottom"
-            disabled={!!disabledReason}
-            mcp={mcpMenu}
-          />
-          <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
-          <ScheduleAgentControls
-            machine={machine}
-            agentConfigs={machineAgents}
-            value={agent}
-            onChange={setAgent}
-            disabledReason={
-              disabledReason ??
-              (machine
-                ? undefined
-                : t('chat.machineSelector.selectFirst', 'Select a machine first'))
-            }
-          />
-          <FieldIssueMark messages={issuesFor('agent', revealMissing)} />
-        </>
-      )}
-      contextBar={({ revealMissing }) => (
-        <>
-          <DesktopMachineMenu
-            value={machineId}
-            options={machineOptions}
-            selectedLabel={machine?.name}
-            onChange={chooseMachine}
-            disabled={!!disabledReason}
-          />
-          <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
-          {machine && !machineSupportsSchedulesProtocol(machine) ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => openSettings('machines', { machineId: machine.id })}
-            >
-              {t('schedules.openMachineSettings', 'Open machine settings')}
-            </Button>
-          ) : null}
-          {destination.kind === 'new_session' ? (
-            <>
-              <ProjectRefSelector
-                triggerVariant="chip"
-                value={project}
-                onChange={setProject}
-                localProjects={[...local.projects.values()]
-                  .filter((entry) => entry.machineId === machineId)
-                  .map((entry) => ({
-                    key: entry.key,
-                    machineId: entry.machineId,
-                    localProjectId: entry.project.id,
-                    name: entry.project.name,
-                    rootPath: entry.project.rootPath,
-                  }))}
-                repositories={(repos ?? []).flatMap((r) =>
-                  r.repoFullName || r.fullName
-                    ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
-                    : []
-                )}
-                onAddLocalProject={() =>
-                  openSettings('projects', { machineId: machineId ?? undefined })
-                }
-                onConnectGitRepo={() => openSettings('github')}
-              />
-            </>
-          ) : null}
-          {project?.kind === 'local' && destination.kind === 'new_session' ? (
-            <WorktreeCheckboxPill
-              checked={project.useWorktree === true}
+        }
+        stickyFooter
+        targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
+        onCancel={onCancel}
+        initial={initial}
+        saving={saving}
+        error={error}
+        issues={issues}
+        autoFocus={!document}
+        timeZone={machine?.timeZone ?? getDeviceTimeZone()}
+        clockName={machine?.name}
+        contextNote={note}
+        onSave={(value) => void save(value)}
+        agentBar={({ revealMissing }) => (
+          <>
+            <AttachmentAddMenu
+              isMobile={mobile}
+              isLanding
+              menuSide="bottom"
               disabled={!!disabledReason}
-              onCheckedChange={(checked) => setProject({ ...project, useWorktree: checked })}
+              mcp={mcpMenu}
             />
-          ) : null}
-        </>
-      )}
-      destination={({ revealMissing }) => (
-        <ScheduleDestinationRows
-          value={destination}
-          onChange={chooseDestination}
-          sessions={pickableSessions}
-          ownSession={ownSession}
-          pickedSession={pickedSession}
-          onOpenSession={onOpenSession}
-          issues={issuesFor('destination', revealMissing)}
-          disabled={!!disabledReason}
-        />
-      )}
-    />
+            <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
+            <ScheduleAgentControls
+              machine={machine}
+              agentConfigs={machineAgents}
+              value={agent}
+              onChange={setAgent}
+              disabledReason={
+                disabledReason ??
+                (machine
+                  ? undefined
+                  : t('chat.machineSelector.selectFirst', 'Select a machine first'))
+              }
+            />
+            <FieldIssueMark messages={issuesFor('agent', revealMissing)} />
+          </>
+        )}
+        contextBar={({ revealMissing }) => (
+          <>
+            <DesktopMachineMenu
+              value={machineId}
+              options={machineOptions}
+              selectedLabel={machine?.name}
+              onChange={chooseMachine}
+              disabled={!!disabledReason}
+            />
+            <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
+            {machine && !machineSupportsSchedulesProtocol(machine) ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => openSettings('machines', { machineId: machine.id })}
+              >
+                {t('schedules.openMachineSettings', 'Open machine settings')}
+              </Button>
+            ) : null}
+            {destination.kind === 'new_session' ? (
+              <>
+                <ProjectRefSelector
+                  triggerVariant="chip"
+                  value={project}
+                  onChange={setProject}
+                  localProjects={[...local.projects.values()]
+                    .filter((entry) => entry.machineId === machineId)
+                    .map((entry) => ({
+                      key: entry.key,
+                      machineId: entry.machineId,
+                      localProjectId: entry.project.id,
+                      name: entry.project.name,
+                      rootPath: entry.project.rootPath,
+                    }))}
+                  repositories={(repos ?? []).flatMap((r) =>
+                    r.repoFullName || r.fullName
+                      ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
+                      : []
+                  )}
+                  onAddLocalProject={() =>
+                    openSettings('projects', { machineId: machineId ?? undefined })
+                  }
+                  onConnectGitRepo={() => openSettings('github')}
+                />
+              </>
+            ) : null}
+            {project?.kind === 'local' && destination.kind === 'new_session' ? (
+              <WorktreeCheckboxPill
+                checked={project.useWorktree === true}
+                disabled={!!disabledReason}
+                onCheckedChange={(checked) => setProject({ ...project, useWorktree: checked })}
+              />
+            ) : null}
+          </>
+        )}
+        destination={({ revealMissing }) => (
+          <ScheduleDestinationRows
+            value={destination}
+            onChange={chooseDestination}
+            sessions={pickableSessions}
+            ownSession={ownSession}
+            pickedSession={pickedSession}
+            onOpenSession={onOpenSession}
+            issues={issuesFor('destination', revealMissing)}
+            disabled={!!disabledReason}
+          />
+        )}
+      />
+    </>
   );
 }
 
