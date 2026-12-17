@@ -1031,16 +1031,21 @@ const observedAcpCapabilityEntries = new WeakMap<
 
 const withObservedModelConfigOptions = (
   entry: AcpCapabilityCacheEntry,
-  observed: Record<string, AcpConfigOptionSummary[]>
+  observed: Record<string, AcpConfigOptionSummary[]>,
+  sourceVersions: Record<string, string>
 ): AcpCapabilityCacheEntry => {
   const signature = JSON.stringify(
     Object.keys(observed)
       .sort()
-      .map((modelId) => [modelId, observed[modelId]])
+      .map((modelId) => [modelId, sourceVersions[modelId], observed[modelId]])
   );
   const cached = observedAcpCapabilityEntries.get(entry);
   if (cached?.signature === signature) return cached.merged;
-  const merged = { ...entry, observedModelConfigOptions: observed };
+  const merged = {
+    ...entry,
+    observedModelConfigOptions: observed,
+    observedModelConfigOptionSourceVersions: sourceVersions,
+  };
   observedAcpCapabilityEntries.set(entry, { signature, merged });
   return merged;
 };
@@ -1077,20 +1082,30 @@ export function getMachineFlockAcpCapabilities(
       shapes.set(JSON.stringify([row.key[1], row.key[2]]), row.value.configOptions);
     }
   }
-  const observedByKey = new Map<string, Record<string, AcpConfigOptionSummary[]>>();
+  const observedByKey = new Map<
+    string,
+    { lists: Record<string, AcpConfigOptionSummary[]>; sourceVersions: Record<string, string> }
+  >();
   for (const row of Object.values(rows)) {
     if (!isMachineFlockAcpModelConfigOptionsRow(row)) continue;
     const key = getAcpCapabilityCacheKey(row.key[1]);
     // A pointer whose shape has not synced yet is unknown, not an empty list.
     const configOptions = shapes.get(JSON.stringify([row.key[1], row.value.shape]));
     if (!capabilities[key] || !configOptions) continue;
-    const observed = observedByKey.get(key) ?? {};
-    observed[row.key[2]] = configOptions;
+    const observed = observedByKey.get(key) ?? { lists: {}, sourceVersions: {} };
+    observed.lists[row.key[2]] = configOptions;
+    observed.sourceVersions[row.key[2]] = row.value.sourceVersion;
     observedByKey.set(key, observed);
   }
   for (const [key, observed] of observedByKey) {
     const entry = capabilities[key];
-    if (entry) capabilities[key] = withObservedModelConfigOptions(entry, observed);
+    if (entry) {
+      capabilities[key] = withObservedModelConfigOptions(
+        entry,
+        observed.lists,
+        observed.sourceVersions
+      );
+    }
   }
   return capabilities;
 }
