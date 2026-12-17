@@ -3,6 +3,7 @@ import {
   createBotReplyRef,
   DEFAULT_BOT_NAME,
   formatBotAnchorId,
+  isHumanOrLegacyMessageAuthor,
   parseBotTriggerWakePrompt,
   type AgentRoleProposalMeta,
   type BotCollabRequestNoticeMeta,
@@ -28,7 +29,6 @@ import {
   ChevronRight,
   Circle,
   Copy,
-  MessageSquareReply,
 } from 'lucide-react';
 import {
   createContext,
@@ -93,6 +93,7 @@ import { useSessionSearch } from '@/components/sessions/session-search-context';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 import { formatConversationTimestamp } from '@/lib/format-conversation-timestamp';
@@ -1116,7 +1117,15 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const coordinator = useBotConversation();
-  const copyWorkspaceId = useAtomValue(currentWorkspaceIdAtom) ?? undefined;
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const copyWorkspaceId = workspaceId ?? undefined;
+  const resolvedSender = useWorkspaceSenderProfile({
+    userId: message.userId,
+    workspaceId,
+    enabled:
+      user === undefined && message.role === 'user' && isHumanOrLegacyMessageAuthor(message.author),
+  });
+  const resolvedUser = user ?? resolvedSender;
   const coordinatorUserReactions = useContext(BotUserReactionsContext);
   const rpcDeliveredTurns = useAtomValue(rpcDeliveredTurnsAtom);
   const [didCopy, setDidCopy] = useState(false);
@@ -1182,7 +1191,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
     >
       <UserMessageAuthorSlot
         author={message.author}
-        user={user}
+        user={resolvedUser}
         isMobile={isMobile}
         showSenderIdentity={showSenderIdentity}
         onNavigateSession={onNavigateSession}
@@ -1201,7 +1210,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
           <UserMessageMetadataAuthor
             author={message.author}
             sessionId={sessionId}
-            user={user}
+            user={resolvedUser}
             showSenderIdentity={showSenderIdentity}
             isMobile={isMobile}
             onNavigateSession={onNavigateSession}
@@ -1321,44 +1330,6 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
               </Tooltip.Content>
             </Tooltip.Root>
           </Tooltip.Provider>
-          {coordinator?.onReplyToBubble ? (
-            <Tooltip.Provider>
-              <Tooltip.Root>
-                <Tooltip.Trigger
-                  delay={500}
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      icon
-                      height="calc(var(--spacing) * 7)"
-                      width="calc(var(--spacing) * 7)"
-                      className={
-                        stylex.props(messageActionButtonTheme, messageActionInkTheme).className
-                      }
-                      xstyle={!isMobile ? styles.userActionDesktop : undefined}
-                      onClick={() => {
-                        coordinator.onReplyToBubble!(
-                          createBotReplyRef({
-                            target: { kind: 'user_turn', turnId: message.id },
-                            existingThreadRootId:
-                              coordinator.activeThreadRootId ?? userReplyTo?.threadRootId,
-                            author: 'user',
-                            text: getCopyTextFromMessageItems(message.items, copyWorkspaceId),
-                          })
-                        );
-                      }}
-                      aria-label={t('bot.reply.action', 'Reply')}
-                      data-user-message-reply=""
-                    >
-                      <MessageSquareReply {...stylex.props(styles.iconSm)} />
-                    </Button>
-                  }
-                />
-                <Tooltip.Content>{t('bot.reply.action', 'Reply')}</Tooltip.Content>
-              </Tooltip.Root>
-            </Tooltip.Provider>
-          ) : null}
         </div>
       </div>
     </div>
