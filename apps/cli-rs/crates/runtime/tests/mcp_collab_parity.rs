@@ -977,6 +977,7 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: caller_mid.0.clone(),
                 machine_name: "Caller Workstation".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -1081,6 +1082,7 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: remote_mid.0.clone(),
                 machine_name: "Build Node".to_string(),
                 owner_user_id: "user-1".to_string(),

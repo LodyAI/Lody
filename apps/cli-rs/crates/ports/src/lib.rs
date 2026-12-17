@@ -60,7 +60,7 @@ pub use data_plane::{
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
     LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineSignTurnRequest,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineHostType, MachineSignTurnRequest,
     MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState,
     RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,

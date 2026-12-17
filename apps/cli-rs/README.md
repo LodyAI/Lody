@@ -63,6 +63,17 @@ branch. Reopening an existing checkout preserves local edits without fetching.
 If only the checkout was removed, recovery uses the recorded branch and fails
 when it is gone instead of silently starting over.
 
+## Managed cloud schedules
+
+The daemon reads `LODY_MACHINE_HOST_TYPE` at startup. The exact value `cloud`
+after trimming whitespace publishes a managed machine in workspace metadata.
+All other values publish a user machine, including when `LODY_PLATFORM=cloud`
+selects the connected backend.
+
+Only set this on a platform-provisioned host. Scheduled wake needs a backend
+alarm for that machine and a workspace service identity for execution. A
+personal CLI login on a Tonbo VM cannot supply that identity.
+
 ## Experimental cloud provider management
 
 The connected daemon publishes resource samples in machine presence and handles

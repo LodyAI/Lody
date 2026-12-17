@@ -541,6 +541,7 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
     let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
 
     let reg = LocalMachineRegistration {
+        host_type: lody_ports::MachineHostType::User,
         machine_id: mid.0.clone(),
         machine_name: "Test-Studio.local".to_string(),
         owner_user_id: "local:7e004c78bb984f7d8a63f42a9abe21fa".to_string(),
@@ -593,11 +594,22 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
         Some(&serde_json::json!(1))
     );
 
+    let host_type = || {
+        hub.flock_get_optional(
+            &ws,
+            &loro_repo_engine::RoomKey::meta(),
+            &["m", &room_id, "hostType"],
+        )
+        .unwrap()
+    };
+    assert_eq!(host_type(), Some(serde_json::json!("user")));
     let renamed = LocalMachineRegistration {
+        host_type: lody_ports::MachineHostType::Cloud,
         machine_name: "Should-Not-Overwrite".to_string(),
         ..reg
     };
     hub.register_local_machine(&ws, &renamed).unwrap();
+    assert_eq!(host_type(), Some(serde_json::json!("cloud")));
     let still_name = hub
         .flock_get_optional(
             &ws,

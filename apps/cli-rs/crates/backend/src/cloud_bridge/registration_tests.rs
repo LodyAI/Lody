@@ -555,6 +555,7 @@ fn make_coordinator_with_clock(
     );
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
+            host_type: lody_ports::MachineHostType::User,
             session_control: Some(Arc::new(|_, uid, method, params| {
                 Ok(json!([uid, method, params]))
             })),
@@ -1811,6 +1812,7 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
                 session_control: None,
                 preview_control: None,
                 provider_check: None,
@@ -2246,6 +2248,7 @@ async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_af
     let sync_port = Arc::new(TrackingSyncPort::default());
     let handle = bridge
         .start(RemoteSyncContext {
+            host_type: lody_ports::MachineHostType::User,
             session_control: None,
             preview_control: None,
             provider_check: None,
@@ -2499,6 +2502,7 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
 
     let coord = CloudCoordinator {
         ctx: RemoteSyncContext {
+            host_type: lody_ports::MachineHostType::User,
             session_control: None,
             preview_control: None,
             provider_check: None,
