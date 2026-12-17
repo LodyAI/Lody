@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IpcMainEvent } from 'electron'
@@ -39,6 +40,7 @@ export type AppServerOwnership = 'none' | 'spawned' | 'attached'
 export type AppServerUpgradeState = 'idle' | 'upgraded' | 'pending_active_turns' | 'preempted'
 
 export interface SpawnedAppServerHandle {
+  readonly hostSecret?: string
   readonly pid?: number
   stop(): Promise<void>
 }
@@ -57,6 +59,7 @@ export interface AppServerBridgeStatus {
   readonly connectionEpoch: number | null
   readonly upgradeState: AppServerUpgradeState
   readonly upgradeMessage: string | null
+  readonly daemonPid: number | null
   readonly activeAgentTurns: number | null
   readonly runningServerVersion: string | null
   readonly targetServerVersion: string | null
@@ -85,7 +88,7 @@ export interface HostControlLike {
     status(): Promise<DaemonStatusResult>
   }
   connect?(): Promise<InitializeResult>
-  shutdownServer?(params?: ServerShutdownParams): Promise<ServerShutdownResult>
+  shutdownServer?(params: ServerShutdownParams): Promise<ServerShutdownResult>
   mintUiToken(params?: { windowLabel?: string; ttlMs?: number }): Promise<{ uiToken: string }>
   close(reason?: string): void
 }
@@ -265,6 +268,7 @@ export class AppServerRuntime {
   private connectionEpoch: number | null = null
   private upgradeState: AppServerUpgradeState = 'idle'
   private upgradeMessage: string | null = null
+  private daemonPid: number | null = null
   private activeAgentTurns: number | null = null
   private runningServerVersion: string | null = null
   private targetServerVersion: string | null = null
@@ -278,17 +282,22 @@ export class AppServerRuntime {
     this.spawnAppServer =
       options.spawnAppServer ??
       (async ({ binaryPath, dataDir }) => {
+        const hostSecret = randomBytes(32).toString('hex')
         const handle = startProcessLegacy({
           command: binaryPath,
-          args: dataDir ? ['--data-dir', dataDir] : [],
+          args: ['serve', '--host-secret-stdin', ...(dataDir ? ['--data-dir', dataDir] : [])],
           options: {
             env: process.env,
-            stdio: ['ignore', 'ignore', 'ignore'],
+            stdio: ['pipe', 'ignore', 'ignore'],
             windowsHide: true
           },
           processGroup: true
         })
+        // A competing owner may close stdin before discovery completes.
+        handle.child.stdin!.on('error', () => {})
+        handle.child.stdin!.end(hostSecret + '\n')
         return {
+          hostSecret,
           pid: handle.child.pid,
           stop: async () => {
             await handle
@@ -359,6 +368,7 @@ export class AppServerRuntime {
       connectionEpoch: this.connectionEpoch,
       upgradeState: this.upgradeState,
       upgradeMessage: this.upgradeMessage,
+      daemonPid: this.daemonPid,
       activeAgentTurns: this.activeAgentTurns,
       runningServerVersion: this.runningServerVersion,
       targetServerVersion: this.targetServerVersion
@@ -542,7 +552,7 @@ export class AppServerRuntime {
               this.activeAgentTurns = activeTurns
 
               if (activeTurns === 0 && existingHost.shutdownServer) {
-                await existingHost.shutdownServer({ reason: 'desktop_hot_handoff' })
+                await existingHost.shutdownServer({ reason: 'upgrade_handoff' })
                 existingHost.close('hot_handoff_replaced')
                 existingHost = null
 
@@ -606,6 +616,16 @@ export class AppServerRuntime {
 
     if (discovery.status !== 'ready') {
       return false
+    }
+
+    // Never send our credential to a different winner of the profile lock.
+    const spawned = this.spawnedServer
+    if (spawned?.hostSecret) {
+      if (!spawned.pid || discovery.metadata?.pid !== spawned.pid) {
+        await this.shutdown('spawn_pid_mismatch')
+        return false
+      }
+      discovery = { ...discovery, hostSecret: spawned.hostSecret }
     }
 
     if (!discovery.hostSecret && !discovery.uiToken) {
@@ -718,7 +738,12 @@ export class AppServerRuntime {
     if (!this.isHostControlActive || !this.hostControl) {
       return null
     }
-    return await this.hostControl.agentSubsystem.setEnabled(enabled, options)
+    const owner = this.hostControl
+    const result = await owner.agentSubsystem.setEnabled(enabled, options)
+    if (owner === this.hostControl) {
+      this.daemonPid = 'running' in result && result.running ? (result.pid ?? null) : null
+    }
+    return result
   }
 
   createShutdownResource(): { name: string; close: () => Promise<void> } {
@@ -759,6 +784,7 @@ export class AppServerRuntime {
     this.manager = null
     const hostControl = this.hostControl
     this.hostControl = null
+    this.daemonPid = null
     const spawned = this.spawnedServer
     this.spawnedServer = null
     const wasSpawnedOwner = this.ownership === 'spawned'
@@ -774,9 +800,15 @@ export class AppServerRuntime {
       }
     }
 
+    let exited = false
     if (wasSpawnedOwner && hostControl && !this.hostPreempted && !hostControl.isPreempted) {
       try {
-        await hostControl.shutdownServer?.({ reason })
+        const ack = await hostControl.shutdownServer?.({
+          reason: reason === 'app_quit' ? 'user_exit' : 'host_restart'
+        })
+        if (ack?.accepted && ack.shuttingDown && spawned?.pid) {
+          exited = await this.waitForOldServerExit(spawned.pid, this.shutdownHandoffTimeoutMs)
+        }
       } catch {}
     }
 
@@ -786,7 +818,7 @@ export class AppServerRuntime {
       } catch {}
     }
 
-    if (wasSpawnedOwner && spawned) {
+    if (wasSpawnedOwner && spawned && !exited) {
       try {
         await spawned.stop()
       } catch (err) {

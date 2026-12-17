@@ -523,7 +523,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const {
     runtime: { AppServerRuntime }
   } = await loadRuntimeModules()
-  let shutdownCalled = 0
+  const shutdownReasons = []
   let spawnCalled = 0
   let discoveryPhase = 'old'
   let bridgeReissued = 0
@@ -573,20 +573,19 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
     spawnAppServer: async () => {
       spawnCalled += 1
       discoveryPhase = 'new'
-      return { pid: 5555, stop: async () => {} }
+      return { pid: 5555, hostSecret: 'sec-new', stop: async () => {} }
     },
     waitForServerReady: async () => ({
       status: 'ready',
       endpoint: '/tmp/lody-new.sock',
       ipcPath: '/tmp/lody-new.sock',
-      hostSecret: 'sec-new',
-      uiToken: 'ui-new',
       dataDir: '/tmp/lody-data',
       metadata: { version: '0.3.0', pid: 5555 }
     }),
     createHostControl: (opts) => ({
-      connect: async () =>
-        opts.endpoint.includes('old')
+      connect: async () => {
+        if (!opts.endpoint.includes('old')) assert.equal(opts.hostSecret, 'sec-new')
+        return opts.endpoint.includes('old')
           ? {
               serverInstanceId: 'srv-old',
               connectionEpoch: 1,
@@ -598,7 +597,8 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
               connectionEpoch: 10,
               assignedConnectionId: 'c10',
               serverVersion: '0.3.0'
-            },
+            }
+      },
       agentSubsystem: {
         status: async () => ({
           running: true,
@@ -611,9 +611,9 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
         }),
         setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
       },
-      shutdownServer: async () => {
-        shutdownCalled += 1
-        return { stopping: true }
+      shutdownServer: async ({ reason }) => {
+        shutdownReasons.push(reason)
+        return { accepted: true, shuttingDown: true }
       },
       mintUiToken: async () => ({ uiToken: 'mint-new' }),
       close: () => {}
@@ -626,7 +626,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   })
 
   assert.equal(await idleRt.start(), true)
-  assert.equal(shutdownCalled, 1)
+  assert.deepEqual(shutdownReasons, ['upgrade_handoff'])
   assert.equal(spawnCalled, 1)
   const idleStatus = idleRt.getStatus()
   assert.equal(idleStatus.ownership, 'spawned')
@@ -636,6 +636,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   capturedMgrIdle.triggerRestartedForTest()
   assert.equal(bridgeReissued, 1)
   await idleRt.createShutdownResource().close()
+  assert.deepEqual(shutdownReasons, ['upgrade_handoff', 'user_exit'])
 
   let busyShutdowns = 0
   let busySpawns = 0
@@ -699,4 +700,41 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   assert.equal(busyStatus.activeAgentTurns, 2)
   assert.match(busyStatus.upgradeMessage, /2 active agent turn/i)
   await busyRt.createShutdownResource().close()
+})
+
+void test('a competing profile owner cannot receive the spawned host secret', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let stopped = false
+  let exposed = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    resolveAppServerBinary: () => '/bin/lody-app-server',
+    queryBinaryVersion: () => '0.1.0',
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/d' }),
+    spawnAppServer: async () => ({
+      pid: 111,
+      hostSecret: 'private',
+      stop: async () => {
+        stopped = true
+      }
+    }),
+    waitForServerReady: async () => ({
+      status: 'ready',
+      ipcPath: '/tmp/d/run/app-server.sock',
+      metadata: { pid: 222 }
+    }),
+    createHostControl: () => {
+      exposed = true
+      throw new Error('unexpected host connection')
+    }
+  })
+  assert.equal(await rt.start(), false)
+  assert.equal(exposed, false)
+  assert.equal(stopped, true)
+  assert.equal(rt.getStatus().ownership, 'none')
+  assert.equal(rt.getStatus().bridgeReady, false)
 })
