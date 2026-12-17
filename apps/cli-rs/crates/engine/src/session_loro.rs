@@ -731,6 +731,14 @@ pub(crate) fn read_loro_session_control(
     })
 }
 
+/// Tri-state session metadata fields where JSON `null` has distinct semantics from an
+/// absent (`undefined`) key and must be persisted verbatim rather than deleted:
+/// - `parentConversationId`: `null` detaches as standalone; absent falls back to `openedBySessionId`.
+/// - `unreadMessageAt`: `null` suppresses human unread; absent falls back to `lastMessageAt`.
+fn preserves_explicit_null_meta_field(field: &str) -> bool {
+    matches!(field, "parentConversationId" | "unreadMessageAt")
+}
+
 pub(crate) fn update_loro_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -743,7 +751,7 @@ pub(crate) fn update_loro_session_meta_fields(
     let meta_room = RoomKey::meta();
     let room_id = format!("session-{session_id}");
     for (k, v) in fields {
-        if v.is_null() {
+        if v.is_null() && !preserves_explicit_null_meta_field(k) {
             lody_telemetry::ResultObserveExt::log_debug_if_err(
                 hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]),
                 "engine.session_meta_delete_field",

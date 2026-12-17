@@ -746,6 +746,32 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     );
     assert_eq!(cycle_err.code, "COMMAND_REJECTED");
 
+    // Detaching with parentConversationId: null must persist explicit null (not delete the key).
+    let detach_req = parse_lody_session_manage_call(
+        ws.clone(),
+        SessionId("sess-root".to_string()),
+        &json!({
+            "action": "set_parent",
+            "arguments": { "sessionId": "sess-target", "parentConversationId": null }
+        }),
+    )
+    .expect("parse detach set_parent");
+    let detached = unwrap_orch_json(
+        runtime
+            .execute(&caller, AppCommand::McpSessionManage { req: detach_req })
+            .expect("detach"),
+    );
+    assert_eq!(detached["parentConversationId"], Value::Null);
+    let detached_meta = hub
+        .read_session_meta_fields_map(&ws, "sess-target")
+        .expect("read detached meta")
+        .expect("detached meta present");
+    assert_eq!(
+        detached_meta.get("parentConversationId"),
+        Some(&Value::Null),
+        "set_parent(null) must persist parentConversationId: null rather than deleting the key"
+    );
+
     // 4. settle sets settledAt >= now_ms and rejects child tabs.
     let settle_req = parse_lody_session_manage_call(
         ws.clone(),
