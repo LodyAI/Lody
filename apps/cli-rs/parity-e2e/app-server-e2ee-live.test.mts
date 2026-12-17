@@ -187,10 +187,12 @@ async function launchAppServer(args: {
     args.binary,
     ['serve', '--data-dir', args.dataDir, '--host-secret-stdin'],
     {
-      env: isolatedEnvironment(args.homeDir, args.dataDir, {
+      env: {
+        ...isolatedEnvironment(args.homeDir, args.dataDir),
+        NO_PROXY: 'localhost,127.0.0.1,::1',
         SSL_CERT_FILE: args.caCertPath,
         LODY_LOG: process.env.LODY_LOG ?? 'warn',
-      }),
+      },
       stdio: ['pipe', 'ignore', 'inherit'],
     }
   );
@@ -256,7 +258,16 @@ async function launchAppServer(args: {
         locks.some((f) => f.endsWith(join('loro', 'files.lock'))),
       `expected app-server/storage/files locks, saw ${locks.map((f) => relative(args.dataDir, f))}`
     );
-    for (const lock of locks) execFileSync('flock', ['-n', lock, 'true']);
+    for (const lock of locks) {
+      if (process.platform === 'darwin') {
+        execFileSync('perl', [
+          '-MFcntl=:flock',
+          '-e',
+          'open(my $f, "+<", $ARGV[0]) or die $!; flock($f, LOCK_EX | LOCK_NB) or die $!',
+          lock,
+        ]);
+      } else execFileSync('flock', ['-n', lock, 'true']);
+    }
   };
 
   return { pid: proc.pid!, host, ui, calls, exec, shutdown };
@@ -292,7 +303,12 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     await mkdir(join(dataDir, 'servers', serverId), { recursive: true });
     await writeFile(
       join(dataDir, 'server-profile.json'),
-      JSON.stringify({ serverId, serverOrigin: origin, discovery, network: { no_proxy: [] } }),
+      JSON.stringify({
+        serverId,
+        serverOrigin: origin,
+        discovery,
+        network: { no_proxy: [], custom_ca_bundle_path: caCertPath },
+      }),
       { mode: 0o600 }
     );
     await writeFile(
@@ -522,6 +538,32 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     );
     assert.ok(!denied.includes(canaries.today), 'wrong KEK exposed the encrypted canary');
     await third.shutdown();
+
+    await rm(join(dataDir, 'servers', serverId, 'credentials.json'));
+    const live = await launch(hostKey);
+    const fresh = await live.exec({
+      domain: 'extended',
+      namespace: 'runtime',
+      action: 'e2eeCreateWorkspace',
+      schema_version: 1,
+      payload: { name: 'Desktop Host Vault' },
+    });
+    assert.ok(fresh.workspaceId && fresh.workspaceId !== ews);
+    await live.exec({
+      domain: 'e2ee',
+      action: 'sync_ledger',
+      workspace_id: fresh.workspaceId,
+      payload: {},
+    });
+    const dynamic = await live.exec({
+      domain: 'e2ee',
+      action: 'status',
+      workspace_id: fresh.workspaceId,
+    });
+    assert.equal(dynamic.phase, 'unlocked');
+    assert.equal(dynamic.canSealWrites, true);
+    assert.deepEqual(dynamic.installedEpochs, [0]);
+    await live.shutdown();
   } finally {
     for (const fn of cleanups.reverse()) await fn().catch(() => {});
     await rm(root, { recursive: true, force: true });

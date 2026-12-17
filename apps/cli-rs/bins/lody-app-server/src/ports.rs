@@ -601,6 +601,7 @@ pub struct DefaultHostControlPort {
 }
 
 struct HostControlState {
+    profile: Option<ServerProfile>,
     running: bool,
     active_server_id: String,
     active_workspace_id: Option<WorkspaceId>,
@@ -613,12 +614,22 @@ impl DefaultHostControlPort {
             base_data_dir,
             client_port,
             state: Mutex::new(HostControlState {
+                profile: None,
                 running: false,
                 active_server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
                 active_workspace_id: None,
             }),
             transition_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn with_profile(mut self, profile: Option<ServerProfile>) -> Self {
+        if let Some(profile) = profile {
+            let state = self.state.get_mut();
+            state.active_server_id = profile.server_id.as_str().to_owned();
+            state.profile = Some(profile);
+        }
+        self
     }
 
     fn build_profile(&self, params: &ProfileSwitchParams) -> PortResult<ServerProfile> {
@@ -671,7 +682,7 @@ impl HostControlPort for DefaultHostControlPort {
 
         self.client_port
             .start(ClientStartConfig {
-                server_profile: profile,
+                server_profile: profile.clone(),
                 base_data_dir: self.base_data_dir.clone(),
                 initial_workspace_id: initial_ws.clone(),
                 read_only_offline: params.read_only_offline,
@@ -682,6 +693,7 @@ impl HostControlPort for DefaultHostControlPort {
             let mut guard = self.state.lock();
             guard.running = true;
             guard.active_server_id = server_id_str.clone();
+            guard.profile = Some(profile);
             guard.active_workspace_id = initial_ws.clone();
         }
 
@@ -698,13 +710,16 @@ impl HostControlPort for DefaultHostControlPort {
         epoch: u64,
     ) -> PortResult<DaemonStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        let profile = self.build_profile(&ProfileSwitchParams {
-            server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-            server_origin: None,
-            discovery_json: None,
-            initial_workspace_id: params.workspace_id.clone(),
-            read_only_offline: params.read_only_offline,
-        })?;
+        let profile = match self.state.lock().profile.clone() {
+            Some(profile) => profile,
+            None => self.build_profile(&ProfileSwitchParams {
+                server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
+                server_origin: None,
+                discovery_json: None,
+                initial_workspace_id: params.workspace_id.clone(),
+                read_only_offline: params.read_only_offline,
+            })?,
+        };
         self.client_port
             .start(ClientStartConfig {
                 server_profile: profile,

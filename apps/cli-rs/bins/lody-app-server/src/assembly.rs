@@ -1,5 +1,7 @@
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
+#[cfg(feature = "connected")]
+use crate::connected_rpc::ProfileE2eeCloudRpc;
 use crate::diagnostics::DiagnosticTracker;
 use crate::ports::{
     AgentRunnerPort, AppServerPorts, DefaultHostControlPort, RemoteDesktopHostBridge,
@@ -1736,8 +1738,9 @@ struct ConnectedClientRuntimeConfig {
 }
 
 #[cfg(feature = "connected")]
-fn build_connected_client_runtime_with_engine(
+fn build_connected_client_runtime(
     cfg: ConnectedClientRuntimeConfig,
+    host_rpc: Option<Arc<ProfileE2eeCloudRpc>>,
 ) -> (Arc<LodyClientRuntime>, Arc<LoroE2eeRuntimeEngine>) {
     let ConnectedClientRuntimeConfig {
         repo_client,
@@ -1750,18 +1753,22 @@ fn build_connected_client_runtime_with_engine(
         bearer_token,
         clock,
     } = cfg;
-    let cloud_rpc = crate::connected_rpc::ProfileE2eeCloudRpc::new(
-        &profile,
-        bearer_token.clone(),
-        Arc::clone(&clock),
-    )
-    .map_err(|err| {
-        lody_telemetry::tracing::warn!(
-            error = %err,
-            "E2EE cloud RPC unavailable for this server profile"
-        );
-    })
-    .ok();
+    let cloud_rpc = host_rpc.clone().or_else(|| {
+        ProfileE2eeCloudRpc::new(
+            &profile,
+            bearer_token.clone(),
+            Arc::clone(&host_bridge),
+            Arc::clone(&clock),
+        )
+        .map(Arc::new)
+        .map_err(|err| {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "E2EE cloud RPC unavailable for this server profile"
+            );
+        })
+        .ok()
+    });
     let engine: Arc<LoroE2eeRuntimeEngine> = Arc::new_cyclic(|weak_engine| {
         let resolver: Arc<dyn lody_backend::DeviceCredentialResolver> =
             Arc::new(RuntimeDeviceCredentialResolver {
@@ -1778,7 +1785,13 @@ fn build_connected_client_runtime_with_engine(
                 Arc::clone(&resolver),
                 Arc::clone(&factory_clock),
             ) {
-                Ok(backend) => Some(Arc::new(backend) as Arc<dyn E2eeBackend>),
+                Ok(backend) => {
+                    let backend = match &host_rpc {
+                        Some(auth) => backend.with_auth_provider(auth.clone()),
+                        None => backend,
+                    };
+                    Some(Arc::new(backend) as Arc<dyn E2eeBackend>)
+                }
                 Err(err) => {
                     lody_telemetry::tracing::warn!(
                         workspace_id = %ws_id.0,
@@ -1804,7 +1817,7 @@ fn build_connected_client_runtime_with_engine(
             engine = engine.with_at_rest_key_ring(Arc::clone(ring));
         }
         if let Some(rpc) = cloud_rpc {
-            engine = engine.with_cloud_rpc(Arc::new(rpc));
+            engine = engine.with_cloud_rpc(rpc);
         }
         engine
     });
@@ -1819,9 +1832,11 @@ fn build_connected_client_runtime_with_engine(
     (runtime, engine)
 }
 
-#[cfg(feature = "connected")]
-fn build_connected_client_runtime(cfg: ConnectedClientRuntimeConfig) -> Arc<LodyClientRuntime> {
-    build_connected_client_runtime_with_engine(cfg).0
+#[cfg(all(test, feature = "connected"))]
+fn build_connected_client_runtime_with_engine(
+    cfg: ConnectedClientRuntimeConfig,
+) -> (Arc<LodyClientRuntime>, Arc<LoroE2eeRuntimeEngine>) {
+    build_connected_client_runtime(cfg, None)
 }
 
 /// Builds the full 4-layer [`AppServerState`] integrating:
@@ -1942,17 +1957,38 @@ pub async fn build_assembled_server_state(
             .as_ref()
             .and_then(|profile| lody_backend::load_server_bearer_token(&config.data_dir, profile))
     });
+    #[cfg(feature = "connected")]
+    let host_rpc = resolved_profile
+        .as_ref()
+        .filter(|profile| {
+            resolved_bearer_token.is_none()
+                && profile.supports(lody_ports::PlatformCapability::CloudSync)
+        })
+        .map(|profile| {
+            ProfileE2eeCloudRpc::new(
+                profile,
+                None,
+                Arc::clone(&host_bridge),
+                Arc::clone(&config.clock),
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
     let control_backend: Arc<dyn LodyControlBackend> = match config.control_backend {
         Some(backend) => backend,
         None => match resolved_profile.clone() {
             Some(profile) => {
                 #[cfg(feature = "connected")]
                 {
-                    Arc::new(lody_backend::ConvexControlBackend::from_profile(
+                    let backend = lody_backend::ConvexControlBackend::from_profile(
                         profile,
                         resolved_bearer_token.clone(),
                         Arc::clone(&config.clock),
-                    )?)
+                    )?;
+                    Arc::new(match &host_rpc {
+                        Some(auth) => backend.with_auth_provider(auth.clone()),
+                        None => backend,
+                    })
                 }
                 #[cfg(not(feature = "connected"))]
                 {
@@ -1997,17 +2033,21 @@ pub async fn build_assembled_server_state(
     let at_rest_keys = owned_engine_hub.as_ref().map(|_| at_rest_keys);
     #[cfg(feature = "connected")]
     let client_runtime = if let Some(cloud_profile) = connected_e2ee_profile {
-        build_connected_client_runtime(ConnectedClientRuntimeConfig {
-            repo_client,
-            control_backend: Arc::clone(&control_backend),
-            host_bridge,
-            e2ee_store,
-            e2ee_verifier: config.e2ee_verifier,
-            at_rest_keys,
-            profile: cloud_profile,
-            bearer_token: resolved_bearer_token,
-            clock: Arc::clone(&config.clock),
-        })
+        build_connected_client_runtime(
+            ConnectedClientRuntimeConfig {
+                repo_client,
+                control_backend: Arc::clone(&control_backend),
+                host_bridge,
+                e2ee_store,
+                e2ee_verifier: config.e2ee_verifier,
+                at_rest_keys,
+                profile: cloud_profile,
+                bearer_token: resolved_bearer_token,
+                clock: Arc::clone(&config.clock),
+            },
+            host_rpc,
+        )
+        .0
     } else {
         build_local_client_runtime(LocalClientRuntimeConfig {
             repo_client,
@@ -2036,10 +2076,10 @@ pub async fn build_assembled_server_state(
         today_repo_client,
         Arc::clone(&config.clock),
     ));
-    let host_control = Arc::new(DefaultHostControlPort::new(
-        config.data_dir.clone(),
-        Arc::clone(&client_port),
-    ));
+    let host_control = Arc::new(
+        DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
+            .with_profile(resolved_profile),
+    );
 
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> =
         Arc::new(LocalDaemonSubsystemFactory::new(daemon_config));

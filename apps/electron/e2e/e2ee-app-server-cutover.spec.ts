@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, copyFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { test, expect } from '../../../e2e/node_modules/@playwright/test'
+import { request } from 'node:https'
+import { DatabaseSync } from 'node:sqlite'
+import { _electron, test, expect, type Page } from '../../../e2e/node_modules/@playwright/test'
 import type { AppServerBridgeStatus } from '../src/main/services/app-server-runtime'
 
 const fixture = () => import('./e2ee-selfhost-fixture.mts')
@@ -15,124 +17,438 @@ test.beforeAll(async () => {
   ;(await fixture()).buildDesktop()
 })
 
-test('Step 3 spawns a profile server and authenticates both bridge roles', async () => {
-  const { assertProcessGone } = await harness()
-  const d = await (await fixture()).createDesktop({ binary, modules: 'step3' })
-  const pids = new Set<number>()
-  try {
-    const { serverId } = await profile(d, d.box.dataDir)
-    await d.launch()
-    const status = () => d.invoke<AppServerBridgeStatus>('app.getAppServerBridgeStatus')
-    await expect.poll(status, { timeout: 25000 }).toMatchObject({
-      cutoverEnabled: true,
-      active: true,
-      bridgeReady: true,
-      hostControlActive: true,
-      ownership: 'spawned',
-      serverInstanceId: expect.stringMatching(/\S/),
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+async function execute<T = unknown>(page: Page, command: Record<string, unknown>): Promise<T> {
+  return page.evaluate(
+    (command) =>
+      new Promise<T>((resolve, reject) => {
+        const nonce = crypto.randomUUID()
+        let port: MessagePort | undefined
+        const close = () => {
+          clearTimeout(deadline)
+          window.removeEventListener('message', receive)
+          port?.close()
+        }
+        const deadline = setTimeout(() => {
+          close()
+          reject(new Error('Step 3 RPC deadline exceeded for ' + command.action))
+        }, 30000)
+        function receive(event: MessageEvent) {
+          if (event.source !== window || event.data !== nonce || !event.ports.length) return
+          window.removeEventListener('message', receive)
+          port = event.ports[0]
+          port.onmessage = ({ data }) => {
+            if (data.type === 'ready')
+              port!.postMessage({
+                type: 'rpc-request',
+                id: nonce,
+                method: 'client/execute',
+                params: { command }
+              })
+            if (data.type !== 'rpc-response' || data.id !== nonce) return
+            close()
+            if (data.error) reject(new Error(command.action + ': ' + data.error.message))
+            else resolve(data.result.reply.data)
+          }
+        }
+        window.addEventListener('message', receive)
+        Reflect.get(window, 'ipc').acquireBridgePort(nonce)
+      }),
+    command
+  )
+}
 
-    const run = join(d.box.dataDir, 'run')
-    const metadata = JSON.parse(await readFile(join(run, 'app-server.json'), 'utf8'))
-    const pid: number = metadata.pid
-    expect(pid).toBeGreaterThan(0)
-    pids.add(pid)
-    const socket = join(run, 'app-server.sock')
-    expect(metadata.endpoint).toBe('unix://' + socket)
-    expect((await stat(socket)).isSocket()).toBe(true)
+async function selfhostJson(url: string, ca: Buffer, body?: unknown) {
+  return new Promise<unknown>((resolve, reject) => {
+    const req = request(
+      url,
+      { ca, method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' } },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.on('error', reject)
+        res.on('end', () => {
+          try {
+            expect(res.statusCode).toBe(body ? 201 : 200)
+            resolve(JSON.parse(Buffer.concat(chunks).toString()))
+          } catch (error) {
+            reject(error)
+          }
+        })
+      }
+    )
+    req.on('error', reject)
+    req.end(JSON.stringify(body))
+  })
+}
+
+async function checkLocks(dataDir: string) {
+  const locks = (await readdir(dataDir, { recursive: true })).filter((file) =>
+    file.endsWith('.lock')
+  )
+  for (const name of ['app-server.lock', 'storage.lock', 'loro/files.lock'])
+    expect(locks.some((file) => file.endsWith(name))).toBe(true)
+  for (const file of locks) {
+    const path = join(dataDir, file)
+    if (process.platform === 'darwin')
+      execFileSync('perl', [
+        '-MFcntl=:flock',
+        '-e',
+        'open(my $f, "+<", $ARGV[0]) or die $!; flock($f, LOCK_EX | LOCK_NB) or die $!',
+        path
+      ])
+    else execFileSync('flock', ['-n', path, 'true'])
+  }
+}
+
+test('Step 3 creates, seals and reopens an encrypted Today page through the renderer bridge', async () => {
+  const { closeDesktopApp } = await fixture()
+  const { startMobileSelfhostServer } =
+    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
+  const {
+    assertProcessGone,
+    allocateE2eeHostEndpoint,
+    createIsolatedE2eeSandbox,
+    scanDirectoryForCanaries,
+    readDaemonInfo
+  } = await harness()
+  const box = createIsolatedE2eeSandbox()
+  const { dataDir, root } = box
+  const pageErrors: string[] = []
+  const reactErrors: string[] = []
+  const profileDir = join(root, 'profile')
+  const date = '2026-12-17'
+  const today = 'encrypted-today-' + randomUUID()
+  const loro = join(dataDir, 'loro')
+  const noCredentials = async () =>
     expect(
-      execFileSync('lsof', ['-nP', '-a', '-p', String(pid), '-U', '-Fn'], { encoding: 'utf8' })
-    ).toContain(socket)
-    expect(await d.invoke('cli.restart')).toMatchObject({ ok: true })
-    await expect.poll(status).toMatchObject({ daemonPid: pid })
-    await d.app.evaluate(() => {
-      const starts: number[] = []
-      Reflect.set(globalThis, '__standaloneStarts', starts)
-      process
-        .getBuiltinModule('node:diagnostics_channel')
-        .channel('child_process')
-        .subscribe((event) => {
-          const child = (event as { process: import('node:child_process').ChildProcess }).process
-          child.once('spawn', () => {
-            if (child.spawnfile === process.env.LODY_RUST_CLI_BIN && child.spawnargs[1] === 'start')
-              starts.push(child.pid!)
+      (await readdir(dataDir, { recursive: true })).filter((file) =>
+        file.endsWith('credentials.json')
+      )
+    ).toEqual([])
+  try {
+    const server = await startMobileSelfhostServer({
+      port: 0,
+      splitOrigins: true,
+      startDaemon: false,
+      seedE2ee: false,
+      certDir: join(root, 'certs')
+    })
+    box.own(server.close)
+    const {
+      convexUrl: serverOrigin,
+      siteUrl,
+      workerUrl,
+      caCertPath,
+      testAccount
+    } = server.readyInfo
+    const { userId, email, password } = testAccount
+    expect(serverOrigin).toMatch(/^https:/)
+    const ca = await readFile(caCertPath!)
+    const serverId = selfhostServerId(serverOrigin)
+    const discovery = await selfhostJson(serverOrigin + '/.well-known/lody-configuration', ca)
+    await writeFile(
+      join(dataDir, 'server-profile.json'),
+      JSON.stringify({
+        serverId,
+        serverOrigin,
+        discovery,
+        network: { no_proxy: [], custom_ca_bundle_path: caCertPath }
+      }),
+      { mode: 0o600, flag: 'wx' }
+    )
+    await selfhostJson(serverOrigin + '/__audit/canaries', ca, { label: 'today', text: today })
+    const probe = join(root, 'observe.cjs')
+    await writeFile(
+      probe,
+      `
+      const { channel } = require('node:diagnostics_channel')
+      const record = value => require('node:fs').appendFileSync(process.env.CHILD_LOG, JSON.stringify(value) + '\\n')
+      channel('net.client.socket').subscribe(({ socket }) => {
+        socket.once('connect', () => {
+          if (socket.remoteAddress) return
+          const expected = new Set(['host/auth-token', 'host/kek-wrap', 'host/kek-unwrap', '"shuttingDown":true'])
+          let tail = ''
+          socket.on('data', chunk => {
+            const text = tail + chunk.toString('latin1')
+            for (const key of expected) {
+              if (text.includes(key)) {
+                record({ observed: key })
+                expected.delete(key)
+              }
+            }
+            tail = text.slice(-24)
           })
         })
-    })
-    const { email, password, userId } = d.server.readyInfo.testAccount
-    expect(
-      await d.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
-    ).toMatchObject({ data: { user: { id: userId } } })
-    expect(await d.invoke('e2ee.account')).toMatchObject({ userId })
-    const { genesisHashHex, ...intent } = await d.invoke<{
-      genesisHashHex: string
-      requestId: string
-    }>('e2ee.prepareCreation', {
-      accountId: userId,
-      name: 'Step 3',
-      slug: 'step-3',
-      requestId: randomUUID()
-    })
-    const {
-      data: { token }
-    } = await d.invoke<{ data: { token: string } }>('auth.convexToken')
-    const response = await fetch(d.server.readyInfo.convexUrl + '/api/action', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
-      body: JSON.stringify({
-        path: 'e2eeWorkspaces:create',
-        args: [{ ...intent, developerMode: true }],
-        format: 'json'
       })
-    })
-    const receipt = await response.json()
-    expect(receipt).toMatchObject({
-      status: 'success',
-      value: { contentMode: 'e2ee', genesisHash: genesisHashHex }
-    })
-    const workspaceId: string = receipt.value.workspaceId
-    await d.invoke('e2ee.recordCreated', {
-      workspaceId,
-      requestId: intent.requestId,
-      genesisHash: genesisHashHex
-    })
-    await d.invoke('e2ee.open', workspaceId)
-    expect(await d.invoke('e2ee.contentStreamsToken', workspaceId)).toMatchObject({
-      bucketId: 'lody-ec'
-    })
-    const cli = await d.invoke<{ runtime?: { pid?: number }; phase: string }>('cli.getState')
-    if (cli.runtime?.pid) pids.add(cli.runtime.pid)
-    expect(cli.phase).toBe('stopped')
-    expect(cli.runtime?.pid).toBeUndefined()
-    const state = await inspectRuntimeOnFinalPort(d, workspaceId, genesisHashHex)
-    expect(state.auth).toMatchObject({ serverId, authenticated: true })
-    expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
-    const starts: number[] = await d.app.evaluate(() =>
-      Reflect.get(globalThis, '__standaloneStarts')
+      channel('child_process').subscribe(({ process: child }) => {
+        child.once('spawn', () => {
+          if (child.spawnfile === process.env.LODY_RUST_CLI_BIN && child.spawnargs.includes('start'))
+            record({ daemon: child.pid })
+          if (child.spawnfile === process.env.LODY_APP_SERVER_BIN && child.spawnargs.includes('serve'))
+            child.once('exit', (code, signal) => record({ server: child.pid, code, signal }))
+        })
+      })
+    `
     )
-    for (const child of starts) pids.add(child)
-    expect(starts).toEqual([])
-    console.log('Step 3 public genesis only', {
-      phase: state.phase,
-      canSealWrites: state.canSealWrites,
-      installedEpochs: state.installedEpochs
-    })
-    expect(state).toMatchObject({
-      workspaceId,
-      e2eeMode: 'loro_e2ee',
-      securityMode: { mode: 'encrypted', genesis_hash: genesisHashHex },
-      phase: 'sealing_held',
-      installedEpochs: [],
-      canSealWrites: false
-    })
-  } finally {
-    try {
-      await d.dispose()
-    } finally {
-      for (const pid of pids)
-        await expect(async () => assertProcessGone(pid)).toPass({ timeout: 15000 })
+    let workspaceId = ''
+    let previousPid: number | undefined
+    for (const cold of [false, true]) {
+      await noCredentials()
+      const log = join(root, cold ? 'cold.jsonl' : 'first.jsonl')
+      const electronDir = resolve(__dirname, '..')
+      const app = await _electron.launch({
+        executablePath: require('electron'),
+        cwd: electronDir,
+        env: {
+          ...box.env(),
+          NO_PROXY: 'localhost,127.0.0.1,::1',
+          ...(await allocateE2eeHostEndpoint()),
+          CHILD_LOG: log,
+          LODY_DESKTOP_APP_SERVER: '1',
+          LODY_DESKTOP_APP_SERVER_MODULES: 'step3',
+          LODY_APP_SERVER_BIN: binary,
+          LODY_E2E_SELFHOST_URL: serverOrigin,
+          LODY_E2E_SELFHOST_SITE_URL: siteUrl,
+          LODY_E2E_SELFHOST_WORKER_URL: workerUrl,
+          LODY_E2E_CA_CERT: caCertPath!,
+          SSL_CERT_FILE: caCertPath!,
+          LODY_CLI_RUNTIME: 'rust-strict',
+          LODY_RUST_CLI_BIN: process.env.LODY_RUST_CLI_BIN ?? join(dirname(binary), 'lody'),
+          LODY_NATIVE_WORKSPACE_META: '1',
+          LODY_NATIVE_E2EE: '1',
+          LODY_E2EE_DEV_CUSTODY: '1',
+          LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+          LODY_ELECTRON_USER_DATA_DIR: profileDir,
+          LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+          LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1'
+        },
+        args: [
+          '-r',
+          probe,
+          join(electronDir, 'out/main/index.js'),
+          '--user-data-dir=' + profileDir,
+          '--lang=en-US',
+          '--disable-background-networking',
+          '--no-proxy-server',
+          '--use-mock-keychain',
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+        ]
+      })
+      const electronPid = app.process().pid!
+      let pid: number | undefined
+      try {
+        app.context().on('weberror', (error) => pageErrors.push(error.error().message))
+        app.context().on('console', (msg) => {
+          if (
+            msg.type() === 'error' &&
+            /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(msg.text())
+          )
+            reactErrors.push(msg.text())
+        })
+        const page = await app.firstWindow()
+        await page
+          .locator('#root > :not([data-lody-boot-shell])')
+          .first()
+          .waitFor({ state: 'attached' })
+        const invoke = (channel: string, ...args: unknown[]) =>
+          page.evaluate(
+            ({ channel, args }) => Reflect.get(window, 'ipc').invoke(channel, ...args),
+            { channel, args }
+          )
+        const status = () => invoke('app.getAppServerBridgeStatus')
+        await expect.poll(status, { timeout: 25000 }).toMatchObject({
+          cutoverEnabled: true,
+          active: true,
+          bridgeReady: true,
+          hostControlActive: true,
+          ownership: 'spawned',
+          serverInstanceId: expect.stringMatching(/\S/),
+          modules: {
+            workspaceMeta: true,
+            roostSessions: true,
+            todayBridge: true,
+            e2eeRuntime: true
+          }
+        })
+        const run = join(dataDir, 'run')
+        const metadata = JSON.parse(await readFile(join(run, 'app-server.json'), 'utf8'))
+        pid = metadata.pid
+        expect(pid).toBeGreaterThan(0)
+        expect(pid).not.toBe(previousPid)
+        previousPid = pid
+        const socket = join(run, 'app-server.sock')
+        expect(metadata.endpoint).toBe('unix://' + socket)
+        expect((await stat(socket)).isSocket()).toBe(true)
+        expect(
+          execFileSync('lsof', ['-nP', '-a', '-p', String(pid), '-U', '-Fn'], { encoding: 'utf8' })
+        ).toContain(socket)
+        if (!cold) expect(await invoke('cli.restart')).toMatchObject({ ok: true })
+        await expect.poll(status).toMatchObject({ daemonPid: pid })
+        if (!cold || (await invoke('auth.getLoginState')).phase !== 'authenticated') {
+          expect(
+            await invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
+          ).toMatchObject({ data: { user: { id: userId } } })
+        }
+        await expect
+          .poll(() => invoke('auth.getLoginState'))
+          .toMatchObject({ phase: 'authenticated', session: { user: { id: userId } } })
+        await noCredentials()
+        expect(
+          await execute(page, { domain: 'auth', action: 'current_token_status' })
+        ).toMatchObject({ serverId, authenticated: true })
+        const e2ee = (action: string) =>
+          execute(page, { domain: 'e2ee', action, workspace_id: workspaceId, payload: {} })
+        if (cold) await e2ee('unlock')
+        else {
+          const created = await execute<{ workspaceId: string }>(page, {
+            domain: 'extended',
+            namespace: 'runtime',
+            action: 'e2eeCreateWorkspace',
+            schema_version: 1,
+            payload: { name: 'Step 3 Vault' }
+          })
+          workspaceId = created.workspaceId
+          expect(workspaceId).toMatch(/\S/)
+          await e2ee('sync_ledger')
+        }
+        const state = (await e2ee('status')) as {
+          phase: string
+          canSealWrites: boolean
+          installedEpochs: number[]
+        }
+        console.log({
+          cold,
+          pid,
+          phase: state.phase,
+          canSealWrites: state.canSealWrites,
+          installedEpochs: state.installedEpochs
+        })
+        expect(state).toMatchObject({
+          workspaceId,
+          phase: 'unlocked',
+          canSealWrites: true,
+          installedEpochs: expect.arrayContaining([0]),
+          securityMode: { mode: 'encrypted' }
+        })
+        const custody = join(dataDir, 'desktop-host-e2e-v1')
+        const sealed = (await readdir(custody)).filter((name) => name.endsWith('.sealed'))
+        expect(sealed.length).toBeGreaterThan(0)
+        for (const name of sealed) expect((await stat(join(custody, name))).size).toBe(60)
+        const workspace = (action: string) =>
+          execute(page, { domain: 'workspace', action, workspace_id: workspaceId })
+        expect(await workspace('attach')).toMatchObject({ securityMode: { mode: 'encrypted' } })
+        const note = (action: string, command?: unknown) =>
+          execute(page, {
+            domain: 'extended',
+            namespace: 'today',
+            action,
+            schema_version: 1,
+            payload: { workspaceId, userId, date, command }
+          })
+        const opened = await note('open_page')
+        if (cold) {
+          expect(opened).toMatchObject({ visible: [{ text: today }] })
+        } else {
+          expect(await note('command', { type: 'insertFirst', text: today })).toMatchObject({
+            changed: true
+          })
+          expect(await workspace('sync')).toMatchObject({ blockedRooms: 0 })
+          const stream =
+            server.riverrunOrigin +
+            '/ds/lody-ec/' +
+            encodeURIComponent([workspaceId, 'td', userId, date].join(':'))
+          let bytes = 0
+          await expect
+            .poll(
+              async () => {
+                const res = await fetch(stream + '?offset=-1')
+                bytes = res.ok ? (await res.arrayBuffer()).byteLength : 0
+                return bytes
+              },
+              { timeout: 30000 }
+            )
+            .toBeGreaterThan(0)
+          const live = await readdir(loro, { recursive: true })
+          const wal = live.find((name) =>
+            name.endsWith('ns_' + Buffer.from(workspaceId).toString('hex') + '.sqlite3-wal')
+          )
+          expect(wal).toBeDefined()
+          const walBytes = (await stat(join(loro, wal!))).size
+          expect(walBytes).toBeGreaterThan(0)
+          const hits = await scanDirectoryForCanaries(loro, { today })
+          console.log({ bytes, walBytes, liveFiles: live.length, liveHits: hits.length })
+          expect(hits).toEqual([])
+        }
+        expect(await invoke('cli.getState')).toMatchObject({ phase: 'stopped' })
+        expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
+      } finally {
+        const daemon = await readDaemonInfo(dataDir).catch(() => null)
+        try {
+          await closeDesktopApp(app)
+        } finally {
+          for (const id of new Set([electronPid, pid, daemon?.pid]))
+            if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
+        }
+      }
+      const events = (await readFile(log, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      const exits = events.filter((event) => !event.observed)
+      const observed = events.flatMap((event) => (event.observed ? [event.observed] : []))
+      expect(exits).toEqual([{ server: pid, code: 0, signal: null }])
+      expect(observed).toEqual(
+        expect.arrayContaining([
+          'host/auth-token',
+          cold ? 'host/kek-unwrap' : 'host/kek-wrap',
+          '"shuttingDown":true'
+        ])
+      )
+      await checkLocks(dataDir)
+      await noCredentials()
+      const violations = (await selfhostJson(serverOrigin + '/__audit/violations', ca)) as unknown[]
+      const source = dirname(server.dataDir)
+      const audit = await mkdtemp(join(root, 'riverrun-'))
+      const files = (await readdir(source)).filter((name) => name.startsWith('riverrun.sqlite'))
+      expect(files).toEqual(expect.arrayContaining(['riverrun.sqlite', 'riverrun.sqlite-wal']))
+      for (const file of files) await copyFile(join(source, file), join(audit, file))
+      const serverHits = await scanDirectoryForCanaries(audit, { today })
+      const localHits = await scanDirectoryForCanaries(loro, { today })
+      const ns = 'ns_' + Buffer.from(workspaceId).toString('hex') + '.sqlite3'
+      const localFiles = await readdir(loro, { recursive: true })
+      const db = new DatabaseSync(
+        join(
+          loro,
+          localFiles.find((name) => name.endsWith(ns))!
+        ),
+        { readOnly: true }
+      )
+      try {
+        const schema = Number(
+          db.prepare("SELECT v FROM v2_meta WHERE k = 'schema_version'").get()?.v
+        )
+        console.log({
+          cold,
+          exits,
+          observed,
+          wire: violations.length,
+          serverFiles: files,
+          serverHits: serverHits.length,
+          localFiles: localFiles.length,
+          localHits: localHits.length,
+          schema,
+          pageErrors,
+          reactErrors
+        })
+        expect(schema).toBe(2)
+      } finally {
+        db.close()
+      }
+      for (const errors of [violations, serverHits, localHits, pageErrors, reactErrors])
+        expect(errors).toEqual([])
     }
+  } finally {
+    await box.close()
   }
 })
 
@@ -363,51 +679,4 @@ async function scanAppServerStore(d: Desktop, dataDir: string, canaries: Record<
   const hits = await scanDirectoryForCanaries(target, canaries)
   console.log({ appServerDatabasesAndSidecars: files.length, hits })
   expect(hits).toEqual([])
-}
-
-async function inspectRuntimeOnFinalPort(d: Desktop, workspaceId: string, genesisHash: string) {
-  return d.page.evaluate(
-    ({ workspaceId, genesisHash }) =>
-      new Promise<{
-        phase: string
-        canSealWrites: boolean
-        installedEpochs: number[]
-        auth: unknown
-      }>((resolve, reject) => {
-        const nonce = crypto.randomUUID()
-        const timeout = setTimeout(() => reject(new Error('Step 3 RPC deadline exceeded')), 10000)
-        window.addEventListener('message', function receive(event) {
-          if (event.source !== window || event.data !== nonce || !event.ports.length) return
-          window.removeEventListener('message', receive)
-          const port = event.ports[0]
-          let auth: unknown
-          const send = (action: string, payload: unknown) =>
-            port.postMessage({
-              type: 'rpc-request',
-              id: action,
-              method: 'client/execute',
-              params: {
-                command:
-                  action === 'current_token_status'
-                    ? { domain: 'auth', action }
-                    : { domain: 'e2ee', action, workspace_id: workspaceId, payload }
-              }
-            })
-          port.onmessage = ({ data }) => {
-            if (data.type === 'ready') send('current_token_status', {})
-            if (data.type !== 'rpc-response') return
-            if (data.error) reject(new Error(data.error.message))
-            else if (data.id === 'current_token_status') {
-              auth = data.result.reply.data
-              return send('pin_security_mode', { mode: 'encrypted', genesis_hash: genesisHash })
-            } else if (data.id === 'pin_security_mode') return send('status', {})
-            else resolve({ ...data.result.reply.data, auth })
-            clearTimeout(timeout)
-            port.close()
-          }
-        })
-        Reflect.get(window, 'ipc').acquireBridgePort(nonce)
-      }),
-    { workspaceId, genesisHash }
-  )
 }
