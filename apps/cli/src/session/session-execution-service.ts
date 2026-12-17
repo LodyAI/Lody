@@ -1,23 +1,20 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
 import {
   isBotSession,
-  isLodyMemoryBinding,
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
   readSessionBotContextKind,
   readSessionBotId,
-  readSessionBotKind,
   resolveProjectFromSessionMeta,
   verifyWorkspaceBotOwnership,
   type MemoryBinding,
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  computeMemoryBootstrapFingerprint,
   readWorkspaceBotByIdFromRepo,
   readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
-  resolveOptionalMemorySystemPromptWithFingerprint,
+  resolveEffectiveTurnMemoryBinding,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
@@ -3428,34 +3425,27 @@ export class SessionExecutionService {
     meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
     explicitMemory: MemoryBinding | undefined
   ): Promise<MemoryBinding | undefined> {
-    if (readSessionBotContextKind(meta) === 'collab_request') return undefined;
-    if (explicitMemory !== undefined) return explicitMemory;
-    if (!isBotSession(meta)) return undefined;
+    const isBot = isBotSession(meta);
+    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
+    if (!isBot || (!isCollabRequest && explicitMemory !== undefined)) {
+      return resolveEffectiveTurnMemoryBinding({
+        isBot,
+        isCollabRequest: false,
+        explicitMemory,
+        defaultMemory: undefined,
+      });
+    }
     const botId = readSessionBotId(meta);
     const bot = botId
       ? await readWorkspaceBotByIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, botId)
       : await readWorkspaceBotForSession(this.deps.workspaceDocument.repo, workspaceId, meta);
-    return bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
-  }
-
-  private async resolveOrdinaryMemoryBootstrap(
-    meta: Pick<SessionMeta, 'bot'> | null | undefined,
-    memory: MemoryBinding | undefined,
-    requesterUserId: string | undefined,
-    agentConfigId: AgentConfigId | undefined
-  ): Promise<{ readonly systemPrompt?: string; readonly memoryFingerprint?: string }> {
-    if (readSessionBotKind(meta) !== 'none') return {};
-    return await resolveOptionalMemorySystemPromptWithFingerprint({
-      readMemoryBootstrap: this.deps.readMemoryBootstrap,
-      memory,
-      requesterUserId,
-      supportsSystemPrompt: async () =>
-        Boolean(
-          agentConfigId &&
-          typeof this.deps.workspaceDocument.getAcpCapabilities === 'function' &&
-          (await this.deps.workspaceDocument.getAcpCapabilities(this.deps.machineId, agentConfigId))
-            ?.systemPrompt === true
-        ),
+    const defaultMemory =
+      bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
+    return resolveEffectiveTurnMemoryBinding({
+      isBot: true,
+      isCollabRequest,
+      explicitMemory,
+      defaultMemory,
     });
   }
 
@@ -8204,29 +8194,15 @@ export class SessionExecutionService {
           explicitMemory: acpSessionConfig.memory,
         })
       );
-      const restoreMemory = restoreIsCollabRequest
-        ? undefined
-        : (acpSessionConfig.memory ?? restoreBotBootstrap.defaultMemory);
-      const restoreOrdinaryMemory =
-        restoreBotBootstrap.systemPrompt === undefined
-          ? yield* self.tryPromise(() =>
-              self.resolveOrdinaryMemoryBootstrap(
-                meta,
-                restoreMemory,
-                userId,
-                restoreTarget.agentConfigId
-              )
-            )
-          : undefined;
-      const restoreSystemPrompt =
-        restoreBotBootstrap.systemPrompt ?? restoreOrdinaryMemory?.systemPrompt;
-      const restoreMemoryBootstrapFingerprint = restoreIsCollabRequest
-        ? undefined
-        : (restoreBotBootstrap.memoryFingerprint ?? restoreOrdinaryMemory?.memoryFingerprint);
+      const restoreMemory = resolveEffectiveTurnMemoryBinding({
+        isBot: isBotSession(meta),
+        isCollabRequest: restoreIsCollabRequest,
+        explicitMemory: acpSessionConfig.memory,
+        defaultMemory: restoreBotBootstrap.defaultMemory,
+      });
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
-        systemPrompt: restoreSystemPrompt,
-        memoryBootstrapFingerprint: restoreMemoryBootstrapFingerprint,
+        systemPrompt: restoreBotBootstrap.systemPrompt,
         exposeBotTools: restoreBotBootstrap.exposeBotTools,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
@@ -9052,28 +9028,9 @@ export class SessionExecutionService {
               const memoryChanged =
                 (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
                 (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
-              let memoryContentChanged = false;
-              const mountedFingerprint = mounted.getMemoryBootstrapFingerprint?.();
-              if (
-                !memoryChanged &&
-                mountedFingerprint !== undefined &&
-                isLodyMemoryBinding(effectiveMemory) &&
-                readSessionBotContextKind(currentMeta) !== 'collab_request' &&
-                self.deps.readMemoryBootstrap
-              ) {
-                const readMemoryBootstrap = self.deps.readMemoryBootstrap;
-                const latestBootstrap = yield* self.tryPromise(() =>
-                  readMemoryBootstrap(effectiveMemory, userId).catch(() => null)
-                );
-                if (latestBootstrap !== null) {
-                  memoryContentChanged =
-                    computeMemoryBootstrapFingerprint(latestBootstrap) !== mountedFingerprint;
-                }
-              }
               const nonIdentityReconfigure = Boolean(
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 memoryChanged ||
-                memoryContentChanged ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ))
@@ -9367,28 +9324,16 @@ export class SessionExecutionService {
       }
     );
     const createAgentConfigId = acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId;
-    const createMemory = createIsCollabRequest
-      ? undefined
-      : (acpSessionConfig.memory ?? createBotBootstrap.defaultMemory);
-    const createOrdinaryMemory =
-      createBotBootstrap.systemPrompt === undefined
-        ? await this.resolveOrdinaryMemoryBootstrap(
-            existingMeta,
-            createMemory,
-            message.userId,
-            createAgentConfigId
-          )
-        : undefined;
-    const createSystemPrompt =
-      createBotBootstrap.systemPrompt ?? createOrdinaryMemory?.systemPrompt;
-    const createMemoryBootstrapFingerprint = createIsCollabRequest
-      ? undefined
-      : (createBotBootstrap.memoryFingerprint ?? createOrdinaryMemory?.memoryFingerprint);
+    const createMemory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(existingMeta),
+      isCollabRequest: createIsCollabRequest,
+      explicitMemory: acpSessionConfig.memory,
+      defaultMemory: createBotBootstrap.defaultMemory,
+    });
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
-      systemPrompt: createSystemPrompt,
-      memoryBootstrapFingerprint: createMemoryBootstrapFingerprint,
+      systemPrompt: createBotBootstrap.systemPrompt,
       exposeBotTools: createBotBootstrap.exposeBotTools,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,

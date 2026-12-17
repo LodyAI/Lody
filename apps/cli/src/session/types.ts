@@ -34,8 +34,6 @@ export interface SessionConfig {
   configOptionValues?: SessionTurnInputConfig['configOptionValues'];
   /** Selection carried by the dispatching turn; ACP startup must not re-read history for it. */
   memory?: import('@lody/shared').MemoryBinding;
-  /** SHA-256 fingerprint of the `SOUL.md` and `MEMORY.md` contents injected at ACP startup. */
-  memoryBootstrapFingerprint?: string;
   mcpServerIds: McpServerId[];
   /** Launch spec for this execution request; durable default lives on the agent config. */
   customAcp?: CustomAcpLaunchSpec;

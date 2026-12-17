@@ -7,9 +7,9 @@ import {
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   getSessionRoomId,
+  isBotSession,
   isLoroRepoDocDeleted,
   readSessionBotContextKind,
-  readSessionBotKind,
   SessionId,
   LEGACY_SESSION_HISTORY_BACKEND,
   sessionForkFailure,
@@ -34,7 +34,7 @@ import type { Logger } from '@/utils/logger';
 import {
   assertBotSessionExecutionAccess,
   resolveBotSessionBootstrap,
-  resolveOptionalMemorySystemPromptWithFingerprint,
+  resolveEffectiveTurnMemoryBinding,
   type BotSessionBootstrap,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
@@ -854,7 +854,6 @@ export class SessionForkService {
     botBootstrap: BotSessionBootstrap;
     memory: MemoryBinding | undefined;
     systemPrompt: string | undefined;
-    memoryBootstrapFingerprint: string | undefined;
   }> {
     const isCollabRequest = readSessionBotContextKind(source) === 'collab_request';
     const explicitMemory = isCollabRequest
@@ -871,31 +870,13 @@ export class SessionForkService {
         explicitMemory,
       }
     );
-    const memory = isCollabRequest ? undefined : (explicitMemory ?? botBootstrap.defaultMemory);
-    const ordinaryMemory =
-      botBootstrap.systemPrompt === undefined && readSessionBotKind(source) === 'none'
-        ? await resolveOptionalMemorySystemPromptWithFingerprint({
-            readMemoryBootstrap: this.deps.readMemoryBootstrap,
-            memory,
-            requesterUserId,
-            supportsSystemPrompt: async () =>
-              Boolean(
-                source.agentConfigId &&
-                typeof this.deps.workspaceDocument.getAcpCapabilities === 'function' &&
-                (
-                  await this.deps.workspaceDocument.getAcpCapabilities(
-                    source.machineId,
-                    source.agentConfigId
-                  )
-                )?.systemPrompt === true
-              ),
-          })
-        : undefined;
-    const systemPrompt = botBootstrap.systemPrompt ?? ordinaryMemory?.systemPrompt;
-    const memoryBootstrapFingerprint = isCollabRequest
-      ? undefined
-      : (botBootstrap.memoryFingerprint ?? ordinaryMemory?.memoryFingerprint);
-    return { botBootstrap, memory, systemPrompt, memoryBootstrapFingerprint };
+    const memory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(source),
+      isCollabRequest,
+      explicitMemory,
+      defaultMemory: botBootstrap.defaultMemory,
+    });
+    return { botBootstrap, memory, systemPrompt: botBootstrap.systemPrompt };
   }
 
   private buildEagerForkSessionConfig(input: {
@@ -906,7 +887,6 @@ export class SessionForkService {
     botBootstrap: BotSessionBootstrap;
     memory: MemoryBinding | undefined;
     systemPrompt: string | undefined;
-    memoryBootstrapFingerprint: string | undefined;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     user: { name: string; email: string };
     parentSessionId?: SessionId;
@@ -926,7 +906,6 @@ export class SessionForkService {
       botBootstrap,
       memory,
       systemPrompt,
-      memoryBootstrapFingerprint,
       agentConfig,
       user,
       parentSessionId,
@@ -940,7 +919,6 @@ export class SessionForkService {
       agentCliType: source.cliType,
       agentType: source.agentType,
       systemPrompt,
-      memoryBootstrapFingerprint,
       exposeBotTools: botBootstrap.exposeBotTools,
       memory,
       mcpServerIds:
@@ -1332,8 +1310,11 @@ export class SessionForkService {
         source,
         executionRequester(spec)
       );
-      const { botBootstrap, memory, systemPrompt, memoryBootstrapFingerprint } =
-        await this.resolveForkBootstrap(spec, source, historyResult.history);
+      const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+        spec,
+        source,
+        historyResult.history
+      );
       const acpPromise = this.deps.sessionManager
         .createSession(
           this.buildEagerForkSessionConfig({
@@ -1344,7 +1325,6 @@ export class SessionForkService {
             botBootstrap,
             memory,
             systemPrompt,
-            memoryBootstrapFingerprint,
             agentConfig,
             user: acpStrategy.user,
             parentSessionId,
@@ -1545,8 +1525,11 @@ export class SessionForkService {
           source,
           executionRequester(spec)
         );
-        const { botBootstrap, memory, systemPrompt, memoryBootstrapFingerprint } =
-          await this.resolveForkBootstrap(spec, source, historyResult.history);
+        const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+          spec,
+          source,
+          historyResult.history
+        );
         await this.deps.sessionManager.createSession(
           this.buildEagerForkSessionConfig({
             spec,
@@ -1556,7 +1539,6 @@ export class SessionForkService {
             botBootstrap,
             memory,
             systemPrompt,
-            memoryBootstrapFingerprint,
             agentConfig,
             user: acpStrategy.user,
             worktree: {

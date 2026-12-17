@@ -129,7 +129,7 @@ function createService(
   });
 }
 
-async function seedAlicePrimary(fixture: TestHarness) {
+async function seedAlicePrimary(fixture: TestHarness, overrides: Partial<WorkspaceBot> = {}) {
   const aliceBot = makeBot({
     id: alicePrimaryBotId,
     kind: 'primary',
@@ -138,6 +138,7 @@ async function seedAlicePrimary(fixture: TestHarness) {
     name: 'Alice Assistant',
     activeSessionId: alicePrimarySessionId,
     mcpServerIds: ['mcp-write-github' as never],
+    ...overrides,
   });
   writeWorkspaceBotToFlock(fixture.flock, aliceBot);
   writeWorkspaceBotWorkItemToFlock(fixture.flock, alicePrimaryBotId, {
@@ -381,6 +382,27 @@ describe('BotCollabRequestService', () => {
     expect(queuedTurn.acpSessionConfig?.resume).toBeUndefined();
     expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'memory')).toBe(false);
     expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'resume')).toBe(false);
+
+    await seedAlicePrimary(fixture, {
+      memory: { providerId: 'lody-memory', memoryId: 'alice-mem' },
+    });
+    seedRequest(fixture, 'req-approve-mem');
+    const memApproveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-approve-mem',
+      reviewBeforeSend: false,
+    });
+    expect(memApproveRes).toMatchObject({ ok: true, status: 'running' });
+    const memRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-approve-mem'
+    ]!;
+    if (memRow.status !== 'running') throw new Error('Expected running row');
+    const memQueued = await fixture.readQueue(memRow.executionSessionId);
+    expect(memQueued[0]?.acpSessionConfig?.memory).toEqual({
+      providerId: 'lody-memory',
+      memoryId: 'alice-mem',
+    });
 
     const doubleApprove = await service.handleAction(alicePrimarySessionId, {
       kind: 'approve',

@@ -6,8 +6,8 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
 
 ## Ownership and layout
 
-- Each Bot or Agent Role target mounts at most one `MemoryBinding` pointing at a
-  `memoryId`. Repository metadata lives in the Workspace Flock at
+- Each Bot mounts at most one `MemoryBinding` pointing at a `memoryId` (Lody
+  Memory is Bot-only; ordinary Agent Role sessions do not mount it). Repository metadata lives in the Workspace Flock at
   `['memoryRepo', memoryId]`, and storage migration preserves `memoryId` so
   existing bindings remain valid.
 - Local repositories reside strictly under `<LODY_DATA_DIR>/memories/<memoryId>/`

@@ -597,8 +597,7 @@ isolated generator's own fallback is the raw prompt.
 ### Client system prompts (Bot conversations)
 
 Bot conversations (`SessionMeta.bot: { version: 1 }`) always send a client system
-prompt; ordinary sessions bound to `lody-memory` also emit `resolveMemorySystemPrompt`
-when the agent configuration's cached ACP capabilities report `systemPrompt: true`.
+prompt; ordinary non-Bot sessions do not mount Lody Memory.
 `AgentClient` receives it as the `systemPrompt` option and puts the unstable ACP field
 `systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
 `session/new`, `session/load`, `session/resume` and `session/fork`, including
@@ -614,7 +613,10 @@ reference data), and the context-specific runtime protocol —
 [`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md) for `trigger`,
 [`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
 for `collab_request`, and [`bot-channel-system-prompt.md`](../bot/bot-channel-system-prompt.md)
-for `channel`. Both Soul and Mounted Memory are omitted for `collab_request`.
+for `channel`. When a Bot mounts Lody Memory, Mounted Memory includes one sentence of
+owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-only
+for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
+frozen for the lifetime of the resident ACP session to preserve prompt caching.
 
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.

@@ -101,9 +101,7 @@ export async function executeDaemonSessionTool(
     frozenInvocation: {
       requesterUserId: frozenRequesterUserId,
       sourceTurnId: invocation.sourceTurnId,
-      ...(exposure !== 'collab_request' &&
-      exposure !== 'none' &&
-      isLodyMemoryBinding(verifiedBot?.memory)
+      ...(exposure !== 'none' && isLodyMemoryBinding(verifiedBot?.memory)
         ? { botMemory: verifiedBot.memory }
         : {}),
     },

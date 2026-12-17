@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
@@ -52,11 +51,7 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
-import {
-  resolveBotSystemPrompt,
-  resolveMemorySystemPrompt,
-  type MemoryPromptBootstrap,
-} from './bot-system-prompt';
+import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 type WorkspaceFlockRepoLike = {
@@ -77,7 +72,6 @@ export interface BotSessionBootstrap {
   readonly exposeBotTools: BotToolsExposure;
   readonly defaultMcpServerIds: readonly McpServerId[];
   readonly defaultMemory?: MemoryBinding;
-  readonly memoryFingerprint?: string;
   readonly bot: WorkspaceBot | null;
   readonly profile: BotProfile | null;
 }
@@ -87,19 +81,9 @@ const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
   exposeBotTools: 'none',
   defaultMcpServerIds: [],
   defaultMemory: undefined,
-  memoryFingerprint: undefined,
   bot: null,
   profile: null,
 });
-
-/** Computes a stable SHA-256 fingerprint over bootstrapped `SOUL.md` and `MEMORY.md` contents. */
-export function computeMemoryBootstrapFingerprint(
-  bootstrap: MemoryPromptBootstrap | null | undefined
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify([bootstrap?.soulMarkdown ?? null, bootstrap?.indexMarkdown ?? null]))
-    .digest('hex');
-}
 
 export type StrictWorkspaceBotReadResult =
   | { readonly ok: true; readonly bot: WorkspaceBot | null }
@@ -533,44 +517,23 @@ export async function pruneSettledCollabRequestsInRepo(
   });
 }
 
-/** Reads optional `SOUL.md`/`MEMORY.md` prompt text and fingerprint when ACP `systemPrompt` is supported. */
-export async function resolveOptionalMemorySystemPromptWithFingerprint(args: {
-  readonly readMemoryBootstrap?: MemoryBootstrapReader;
-  readonly memory: MemoryBinding | undefined;
-  readonly requesterUserId?: string;
-  readonly supportsSystemPrompt: () => Promise<boolean>;
-}): Promise<{ readonly systemPrompt?: string; readonly memoryFingerprint?: string }> {
-  const requester = args.requesterUserId?.trim();
-  if (!args.readMemoryBootstrap || !isLodyMemoryBinding(args.memory) || !requester) {
-    return {};
+/** Resolves the effective memory binding for a session turn, scoping Lody Memory to Bots only. */
+export function resolveEffectiveTurnMemoryBinding(options: {
+  readonly isBot: boolean;
+  readonly isCollabRequest: boolean;
+  readonly explicitMemory: MemoryBinding | undefined;
+  readonly defaultMemory: MemoryBinding | undefined;
+}): MemoryBinding | undefined {
+  if (options.isCollabRequest) {
+    return isLodyMemoryBinding(options.defaultMemory) ? options.defaultMemory : undefined;
   }
-  try {
-    if (!(await args.supportsSystemPrompt())) {
-      return {};
-    }
-    const bootstrap = await args.readMemoryBootstrap(args.memory, requester);
-    if (bootstrap === null) {
-      return {};
-    }
-    const systemPrompt = resolveMemorySystemPrompt(bootstrap);
-    return {
-      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-      memoryFingerprint: computeMemoryBootstrapFingerprint(bootstrap),
-    };
-  } catch (error) {
-    reportIfWasmFault(error);
-    return {};
+  if (
+    options.explicitMemory !== undefined &&
+    (options.isBot || !isLodyMemoryBinding(options.explicitMemory))
+  ) {
+    return options.explicitMemory;
   }
-}
-
-/** Reads optional `SOUL.md`/`MEMORY.md` prompt text for a non-Bot session when ACP `systemPrompt` is supported. */
-export async function resolveOptionalMemorySystemPrompt(args: {
-  readonly readMemoryBootstrap?: MemoryBootstrapReader;
-  readonly memory: MemoryBinding | undefined;
-  readonly requesterUserId?: string;
-  readonly supportsSystemPrompt: () => Promise<boolean>;
-}): Promise<string | undefined> {
-  return (await resolveOptionalMemorySystemPromptWithFingerprint(args)).systemPrompt;
+  return options.defaultMemory;
 }
 
 /**
@@ -636,16 +599,20 @@ export async function resolveBotSessionBootstrap(
       })
     ),
   ];
-  const defaultMemory = isCollabRequest ? undefined : bot?.memory;
-  const effectiveMemory = isCollabRequest ? undefined : (options?.explicitMemory ?? defaultMemory);
+  const defaultMemory = isCollabRequest
+    ? isLodyMemoryBinding(bot?.memory)
+      ? bot.memory
+      : undefined
+    : bot?.memory;
+  const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+    isBot: true,
+    isCollabRequest,
+    explicitMemory: options?.explicitMemory,
+    defaultMemory,
+  });
   const effectiveRequester = options?.requesterUserId?.trim() || meta?.userId?.trim() || '';
   let memoryBootstrap: MemoryPromptBootstrap | null = null;
-  if (
-    !isCollabRequest &&
-    options?.readMemoryBootstrap &&
-    isLodyMemoryBinding(effectiveMemory) &&
-    effectiveRequester
-  ) {
+  if (options?.readMemoryBootstrap && isLodyMemoryBinding(effectiveMemory) && effectiveRequester) {
     try {
       memoryBootstrap = await options.readMemoryBootstrap(effectiveMemory, effectiveRequester);
     } catch (error) {
@@ -653,15 +620,12 @@ export async function resolveBotSessionBootstrap(
       memoryBootstrap = null;
     }
   }
-  const memoryFingerprint =
-    !isCollabRequest && memoryBootstrap !== null
-      ? computeMemoryBootstrapFingerprint(memoryBootstrap)
-      : undefined;
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile, {
       contextKind,
       ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
       memoryBootstrap,
+      hasMountedMemory: memoryBootstrap !== null,
     }),
     exposeBotTools: resolveBotToolsExposureForSession(meta, bot, meta?.userId),
     defaultMcpServerIds: isCollabRequest
@@ -670,7 +634,6 @@ export async function resolveBotSessionBootstrap(
         ? [...profile.mcpServerIds]
         : [],
     defaultMemory,
-    memoryFingerprint,
     bot,
     profile,
   };

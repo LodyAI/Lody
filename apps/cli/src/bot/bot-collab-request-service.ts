@@ -10,6 +10,7 @@ import {
   getServerNow,
   getSessionRoomId,
   getWorkspaceFlockDocId,
+  isLodyMemoryBinding,
   pickBotCollabRequestBase,
   readSessionBotContextKind,
   readSessionBotId,
@@ -596,7 +597,7 @@ export class BotCollabRequestService {
           overrides: {
             mcpServerIds: [],
             resume: undefined,
-            memory: undefined,
+            memory: isLodyMemoryBinding(targetBot.memory) ? targetBot.memory : undefined,
           },
           enqueueSessionCheck: this.deps.enqueueSessionCheck,
         });

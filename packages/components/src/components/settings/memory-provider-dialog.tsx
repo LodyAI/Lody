@@ -662,7 +662,7 @@ function LodyMemoryDialogPane({
             <p {...stylex.props(styles.subtitle)}>
               {t(
                 'settings.memory.lodyMemory.about',
-                'Markdown-backed memory repositories managed directly inside Lody for Bots and Agent Roles.'
+                'Markdown-backed memory repositories managed directly inside Lody for Bots.'
               )}
             </p>
           </div>

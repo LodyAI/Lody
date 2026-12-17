@@ -49,6 +49,9 @@ describe('memory-repo contracts', () => {
     expect(isContentMemoryProvider('nowledge-mem')).toBe(false);
     expect(isLocalOnlyMemoryProvider('lody-memory')).toBe(false);
     expect(
+      MEMORY_PROVIDERS.find((provider) => provider.id === LODY_MEMORY_PROVIDER_ID)?.scope
+    ).toBe('bot');
+    expect(
       MemoryBindingSchema.safeParse({ providerId: 'lody-memory', memoryId: 'team-notes' }).success
     ).toBe(true);
     expect(isLodyMemoryBinding({ providerId: 'lody-memory', memoryId: 'team-notes' })).toBe(true);

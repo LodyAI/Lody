@@ -2,12 +2,9 @@ import {
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
   buildDefaultSoulMarkdown,
-  getAgentRoleTargets,
   isLodyMemoryBinding,
   isMemoryRepoAccessibleToUser,
-  listAccessibleAgentRoles,
   normalizeMemoryRepoDoc,
-  type AgentRole,
   type MachineId,
   type MachineMemoryRepoRequest,
   type MachineMemoryRepoResponse,
@@ -25,10 +22,9 @@ import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 
-/** Bots and Agent Roles currently linked to a Lody Memory repository. */
+/** Bots currently linked to a Lody Memory repository. */
 export type MemoryRepoUsage = {
   readonly bots: readonly WorkspaceBot[];
-  readonly roles: readonly AgentRole[];
 };
 
 export type MemoryReposSnapshot = {
@@ -38,7 +34,7 @@ export type MemoryReposSnapshot = {
   readonly archivedRepos: readonly MemoryRepoDoc[];
   /** Every Lody Memory repository row in the workspace catalog. */
   readonly allRepos: readonly MemoryRepoDoc[];
-  /** Accessible Bots and Agent Roles referencing each repository ID. */
+  /** Accessible Bots referencing each repository ID. */
   readonly usageByRepoId: ReadonlyMap<MemoryRepoId, MemoryRepoUsage>;
   readonly loaded: boolean;
   readonly synced: boolean;
@@ -86,9 +82,9 @@ export function resolveMemoryRepoTargetMachineId(
   return localMachineId ?? preferredMachineId ?? null;
 }
 
-/** Reactive Lody Memory catalog and reverse Bot/Role bindings for the active workspace. */
+/** Reactive Lody Memory catalog and reverse Bot bindings for the active workspace. */
 export function useMemoryRepos(): MemoryReposSnapshot {
-  const { memoryRepos: allRepos, loaded, synced, roles } = useWorkspaceCatalog();
+  const { memoryRepos: allRepos, loaded, synced } = useWorkspaceCatalog();
   const { bots } = useWorkspaceBotsCatalog();
   const currentUserId = useWorkspaceLocalAccountId();
 
@@ -99,39 +95,22 @@ export function useMemoryRepos(): MemoryReposSnapshot {
       (repo) =>
         Boolean(repo.isArchived) && Boolean(currentUserId) && repo.ownerUserId === currentUserId
     );
-    const visibleRoles = listAccessibleAgentRoles(roles, currentUserId);
-    const usageByRepoId = new Map<MemoryRepoId, { bots: WorkspaceBot[]; roles: AgentRole[] }>();
-
-    const ensureEntry = (memoryId: MemoryRepoId) => {
-      let entry = usageByRepoId.get(memoryId);
-      if (!entry) {
-        entry = { bots: [], roles: [] };
-        usageByRepoId.set(memoryId, entry);
-      }
-      return entry;
-    };
+    const usageByRepoId = new Map<MemoryRepoId, { bots: WorkspaceBot[] }>();
 
     for (const bot of bots) {
       if (isLodyMemoryBinding(bot.memory)) {
-        ensureEntry(bot.memory.memoryId).bots.push(bot);
-      }
-    }
-
-    for (const role of visibleRoles) {
-      const linkedRepoIds = new Set<MemoryRepoId>();
-      for (const target of getAgentRoleTargets(role)) {
-        const binding = target.runConfig?.memory;
-        if (isLodyMemoryBinding(binding)) {
-          linkedRepoIds.add(binding.memoryId);
+        const memoryId = bot.memory.memoryId;
+        let entry = usageByRepoId.get(memoryId);
+        if (!entry) {
+          entry = { bots: [] };
+          usageByRepoId.set(memoryId, entry);
         }
-      }
-      for (const memoryId of linkedRepoIds) {
-        ensureEntry(memoryId).roles.push(role);
+        entry.bots.push(bot);
       }
     }
 
     return { repos, archivedRepos, allRepos, usageByRepoId, loaded, synced };
-  }, [allRepos, bots, currentUserId, loaded, roles, synced]);
+  }, [allRepos, bots, currentUserId, loaded, synced]);
 }
 
 /** Creates a Lody Memory repository seeded with `SOUL.md` and `MEMORY.md` for a Bot. */

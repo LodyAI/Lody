@@ -513,10 +513,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     return this.config.memory;
   }
 
-  getMemoryBootstrapFingerprint(): string | undefined {
-    return this.config.memoryBootstrapFingerprint;
-  }
-
   updateEnv(env: Record<string, string | undefined>): void {
     const configEnv = this.config.env ?? {};
     for (const [key, value] of Object.entries(env)) {
@@ -891,8 +887,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           systemPrompt: this.config.systemPrompt,
           botTools: this.config.exposeBotTools,
           memoryTools:
-            this.config.exposeBotTools !== 'collab_request' &&
-            isLodyMemoryBinding(this.config.memory),
+            this.config.exposeBotTools !== 'none' && isLodyMemoryBinding(this.config.memory),
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,

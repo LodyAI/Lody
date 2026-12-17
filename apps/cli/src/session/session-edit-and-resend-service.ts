@@ -1,6 +1,6 @@
 import {
+  isBotSession,
   readSessionBotContextKind,
-  readSessionBotKind,
   resolveSessionConversationConfig,
   type MemoryBinding,
   type WorkspaceId,
@@ -8,7 +8,7 @@ import {
 import {
   assertBotSessionExecutionAccess,
   resolveBotSessionBootstrap,
-  resolveOptionalMemorySystemPromptWithFingerprint,
+  resolveEffectiveTurnMemoryBinding,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import {
@@ -674,30 +674,12 @@ export class SessionEditAndResendService {
     if (residentAfterResolve) {
       return { runtime: residentAfterResolve, ownsCreatedRuntime: false };
     }
-    const effectiveMemory = isCollabRequest ? undefined : (memory ?? botBootstrap.defaultMemory);
-    const ordinaryMemory =
-      botBootstrap.systemPrompt === undefined && readSessionBotKind(meta) === 'none'
-        ? await resolveOptionalMemorySystemPromptWithFingerprint({
-            readMemoryBootstrap: this.deps.readMemoryBootstrap,
-            memory: effectiveMemory,
-            requesterUserId: requestedByUserId,
-            supportsSystemPrompt: async () =>
-              Boolean(
-                meta.agentConfigId &&
-                typeof this.deps.workspaceDocument.getAcpCapabilities === 'function' &&
-                (
-                  await this.deps.workspaceDocument.getAcpCapabilities(
-                    meta.machineId,
-                    meta.agentConfigId
-                  )
-                )?.systemPrompt === true
-              ),
-          })
-        : undefined;
-    const systemPrompt = botBootstrap.systemPrompt ?? ordinaryMemory?.systemPrompt;
-    const memoryBootstrapFingerprint = isCollabRequest
-      ? undefined
-      : (botBootstrap.memoryFingerprint ?? ordinaryMemory?.memoryFingerprint);
+    const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(meta),
+      isCollabRequest,
+      explicitMemory: memory,
+      defaultMemory: botBootstrap.defaultMemory,
+    });
     const hadPendingCreate = Boolean(this.deps.sessionManager.getPendingSession?.(meta.id));
     const runtime = await this.deps.sessionManager.createSession(
       {
@@ -707,8 +689,7 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
-        systemPrompt,
-        memoryBootstrapFingerprint,
+        systemPrompt: botBootstrap.systemPrompt,
         exposeBotTools: botBootstrap.exposeBotTools,
         memory: effectiveMemory,
         mcpServerIds: isCollabRequest ? [] : mcpServerIds,

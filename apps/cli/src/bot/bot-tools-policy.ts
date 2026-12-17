@@ -40,6 +40,9 @@ export const COLLAB_REQUEST_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
   'lody_session_status_many',
   'lody_session_history',
   'lody_today',
+  MEMORY_LIST_TOOL_NAME,
+  MEMORY_READ_TOOL_NAME,
+  MEMORY_SEARCH_TOOL_NAME,
 ]);
 
 const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
@@ -78,6 +81,9 @@ const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
 export function isToolAllowedForBotExposure(exposure: BotToolsExposure, toolName: string): boolean {
   if (exposure === 'collab_request') {
     return COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(toolName);
+  }
+  if (isMemoryToolName(toolName)) {
+    return exposure !== 'none';
   }
   if (!toolName.startsWith(BOT_TOOL_PREFIX)) {
     return true;

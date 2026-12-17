@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { Check, Cloud, HardDrive, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Check, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -28,7 +28,6 @@ import {
   type MemoryBinding,
   type MemoryProviderDescriptor,
   type MemoryProviderResponse,
-  type MemoryRepoDoc,
 } from '@lody/shared';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -1156,23 +1155,10 @@ export function RoleMemoryPicker({
 }) {
   const { t } = useTranslation();
   const { entries: saved } = useMemoryAssociations(machineId);
-  const { repos } = useMemoryRepos();
   const { machines } = useVisibleMachineMetas();
   const supported = machineSupportsMemoryProviders(machines.get(machineId));
   const [query, setQuery] = useState('');
   const [pinned] = useState(value);
-  const reachableRepos = useMemo(() => {
-    const matching = repos.filter(
-      (repo) =>
-        repo.storage.kind === 'cloud' ||
-        (repo.storage.kind === 'local' && repo.storage.machineId === machineId)
-    );
-    if (!pinned || pinned.providerId !== LODY_MEMORY_PROVIDER_ID) return matching;
-    return [
-      ...matching.filter((repo) => repo.id === pinned.memoryId),
-      ...matching.filter((repo) => repo.id !== pinned.memoryId),
-    ];
-  }, [repos, machineId, pinned]);
   const entries = useMemo(
     () =>
       pinned
@@ -1183,17 +1169,7 @@ export function RoleMemoryPicker({
         : saved,
     [saved, pinned]
   );
-  const totalCount = reachableRepos.length + entries.length;
-  const activeQuery = totalCount > ROLE_MEMORY_SEARCH_THRESHOLD ? query : '';
-  const shownRepos = useMemo(() => {
-    const needle = activeQuery.trim().toLowerCase();
-    if (!needle) return reachableRepos;
-    return reachableRepos.filter((repo) =>
-      [repo.name, repo.id, repo.description ?? ''].some((field) =>
-        field.toLowerCase().includes(needle)
-      )
-    );
-  }, [reachableRepos, activeQuery]);
+  const activeQuery = entries.length > ROLE_MEMORY_SEARCH_THRESHOLD ? query : '';
   const roleProviders = useMemo(
     () =>
       EXTERNAL_MEMORY_PROVIDERS.filter(
@@ -1213,10 +1189,10 @@ export function RoleMemoryPicker({
           </Button>
         </div>
       ) : null}
-      {totalCount > ROLE_MEMORY_SEARCH_THRESHOLD ? (
+      {entries.length > ROLE_MEMORY_SEARCH_THRESHOLD ? (
         <MemorySearch value={query} onChange={setQuery} />
       ) : null}
-      {totalCount === 0 ? (
+      {entries.length === 0 ? (
         <div {...stylex.props(styles.stack)}>
           <p {...stylex.props(catalog.meta)}>{t('settings.memory.emptyRole')}</p>
           {onAddMemory ? (
@@ -1227,23 +1203,6 @@ export function RoleMemoryPicker({
         </div>
       ) : (
         <>
-          {shownRepos.length > 0 ? (
-            <RoleLodyMemoryList
-              repos={shownRepos}
-              selected={value}
-              onSelect={(repo) =>
-                onChange(
-                  value &&
-                    value.providerId === LODY_MEMORY_PROVIDER_ID &&
-                    value.memoryId === repo.id
-                    ? undefined
-                    : { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: repo.id }
-                )
-              }
-            />
-          ) : roleProviders.length === 0 ? (
-            <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
-          ) : null}
           {roleProviders.map((provider) => (
             <RoleProviderMemories
               key={provider.id}
@@ -1252,7 +1211,6 @@ export function RoleMemoryPicker({
               entries={entries.filter((entry) => entry.providerId === provider.id)}
               supported={supported}
               query={activeQuery}
-              suppressEmptySearch={shownRepos.length > 0}
               value={value}
               onChange={onChange}
             />
@@ -1263,94 +1221,12 @@ export function RoleMemoryPicker({
   );
 }
 
-function RoleLodyMemoryList({
-  repos,
-  selected,
-  onSelect,
-}: {
-  repos: readonly MemoryRepoDoc[];
-  selected?: MemoryBinding;
-  onSelect: (repo: MemoryRepoDoc) => void;
-}) {
-  const { t } = useTranslation();
-  const cloudMemory = useAppCapability('cloudMemory');
-  return (
-    <div {...stylex.props(settingsRecordsCard)}>
-      {repos.map((repo, index) => {
-        const linked =
-          selected?.providerId === LODY_MEMORY_PROVIDER_ID && selected.memoryId === repo.id;
-        const isCloud = repo.storage.kind === 'cloud';
-        return (
-          <div
-            key={repo.id}
-            {...stylex.props(
-              catalog.row,
-              styles.record,
-              surface.line,
-              linked && surface.listRowSelected,
-              index > 0 && surface.lineRuled
-            )}
-          >
-            <button
-              type="button"
-              data-lody-memory-option={repo.id}
-              aria-pressed={linked}
-              onClick={() => onSelect(repo)}
-              {...stylex.props(catalog.rowMain)}
-            >
-              <MemoryProviderLogo providerId={LODY_MEMORY_PROVIDER_ID} brandColor decorative />
-              <div {...stylex.props(catalog.body)}>
-                <div {...stylex.props(catalog.titleLine)}>
-                  <span {...stylex.props(catalog.name)}>{repo.name}</span>
-                  {cloudMemory || isCloud ? (
-                    <Badge
-                      icon={
-                        isCloud ? (
-                          <Cloud {...stylex.props(styles.badgeIcon)} />
-                        ) : (
-                          <HardDrive {...stylex.props(styles.badgeIcon)} />
-                        )
-                      }
-                    >
-                      {isCloud
-                        ? t('memoryPicker.storageCloud', 'Cloud')
-                        : t('memoryPicker.storageLocal', 'Local')}
-                    </Badge>
-                  ) : null}
-                </div>
-                {repo.description ? (
-                  <span {...stylex.props(styles.description)} title={repo.description}>
-                    {repo.description}
-                  </span>
-                ) : null}
-              </div>
-            </button>
-            <div {...stylex.props(catalog.actions)}>
-              <Button
-                type="button"
-                size="small"
-                variant={linked ? 'secondary' : 'ghost'}
-                aria-pressed={linked}
-                onClick={() => onSelect(repo)}
-              >
-                {linked ? <Check size={14} /> : null}
-                {t(linked ? 'settings.memory.linked' : 'settings.memory.link')}
-              </Button>
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function RoleProviderMemories({
   machineId,
   provider,
   entries,
   supported,
   query,
-  suppressEmptySearch = false,
   value,
   onChange,
 }: {
@@ -1359,7 +1235,6 @@ function RoleProviderMemories({
   entries: MemoryAssociation[];
   supported: boolean;
   query: string;
-  suppressEmptySearch?: boolean;
   value?: MemoryBinding;
   onChange: (value?: MemoryBinding) => void;
 }) {
@@ -1379,9 +1254,7 @@ function RoleProviderMemories({
         />
       ) : null}
       {entries.length && !shown.length ? (
-        suppressEmptySearch ? null : (
-          <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
-        )
+        <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
       ) : (
         <MemoryAssociationList
           entries={shown}

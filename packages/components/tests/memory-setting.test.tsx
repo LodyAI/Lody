@@ -1286,7 +1286,7 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   expect(row?.textContent).not.toContain('Local · This Mac');
   expect(row?.textContent).toContain('Shared');
   expect(row?.textContent).toContain('Helper Bot');
-  expect(row?.textContent).toContain('🔍 Reviewer');
+  expect(row?.textContent).not.toContain('Reviewer');
   expect(container.querySelector('[data-lody-memory-migrate="team-notes"]')).toBeNull();
   expect(recorded).toEqual([]);
 
@@ -1338,7 +1338,7 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   });
 });
 
-it('lists reachable Lody Memory repos in RoleMemoryPicker and selects a lody-memory binding', async () => {
+it('excludes Lody Memory repos from RoleMemoryPicker', async () => {
   mocks.catalog = {
     ...EMPTY_WORKSPACE_CATALOG,
     memoryRepos: [
@@ -1346,11 +1346,6 @@ it('lists reachable Lody Memory repos in RoleMemoryPicker and selects a lody-mem
         id: 'local-here',
         name: 'Local notebook',
         storage: { kind: 'local', machineId: localId },
-      }),
-      makeMemoryRepo({
-        id: 'local-other',
-        name: 'Remote notebook',
-        storage: { kind: 'local', machineId: remoteId },
       }),
       makeMemoryRepo({
         id: 'cloud-shared',
@@ -1364,52 +1359,18 @@ it('lists reachable Lody Memory repos in RoleMemoryPicker and selects a lody-mem
   };
   const store = createStore();
   store.set(userAtom, { id: 'user-1' } as never);
-  let selected: { providerId: string; memoryId: string } | undefined;
-  const draw = () =>
+  await act(async () =>
     root.render(
       <Provider store={store}>
-        <RoleMemoryPicker
-          machineId={localId}
-          value={selected}
-          onChange={(next) => {
-            selected = next;
-            draw();
-          }}
-        />
+        <RoleMemoryPicker machineId={localId} onChange={() => {}} />
       </Provider>
-    );
-  await act(async () => draw());
-
-  const localOption = container.querySelector<HTMLButtonElement>(
-    '[data-lody-memory-option="local-here"]'
+    )
   );
-  const cloudOption = container.querySelector<HTMLButtonElement>(
-    '[data-lody-memory-option="cloud-shared"]'
-  );
-  expect(localOption).not.toBeNull();
-  expect(localOption?.textContent?.trim()).toBe('Local notebook');
-  expect(cloudOption).not.toBeNull();
-  expect(cloudOption?.textContent).toContain('Cloud');
-  expect(container.querySelector('[data-lody-memory-option="local-other"]')).toBeNull();
-  expect(container.textContent).not.toContain('Remote notebook');
-  expect(container.textContent).not.toContain('Create or import a memory');
 
-  mocks.cloudMemory = true;
-  await act(async () => draw());
-  expect(
-    container.querySelector<HTMLButtonElement>('[data-lody-memory-option="local-here"]')
-      ?.textContent
-  ).toBe('Local notebookLocal');
-  mocks.cloudMemory = false;
-
-  await act(async () => cloudOption!.click());
-  expect(selected).toEqual({ providerId: LODY_MEMORY_PROVIDER_ID, memoryId: 'cloud-shared' });
-  const selectedOption = container.querySelector<HTMLButtonElement>(
-    '[data-lody-memory-option="cloud-shared"]'
-  );
-  expect(selectedOption?.getAttribute('aria-pressed')).toBe('true');
-  expect(selectedOption?.parentElement?.textContent).toContain('Linked');
-  expect(selectedOption?.parentElement?.querySelector('button:last-of-type svg')).not.toBeNull();
+  expect(container.querySelector('[data-lody-memory-option]')).toBeNull();
+  expect(container.textContent).not.toContain('Local notebook');
+  expect(container.textContent).not.toContain('Cloud handbook');
+  expect(container.textContent).toContain('Create or import a memory');
 });
 
 it('expands archived Lody Memory repos to restore or permanently delete with local files', async () => {

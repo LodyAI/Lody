@@ -211,25 +211,11 @@ export function MemoryBindingPicker({
   const orderedRepos = useMemo(() => sortReposForMachine(repos, machineId), [machineId, repos]);
 
   const formatUsage = (memoryId: string): string => {
-    const usage = usageByRepoId.get(memoryId);
-    const botCount = usage?.bots.length ?? 0;
-    const roleCount = usage?.roles.length ?? 0;
-    const parts: string[] = [];
-    if (botCount > 0) {
-      parts.push(
-        botCount === 1
-          ? t('memoryPicker.botSingle', '1 Bot')
-          : t('memoryPicker.botPlural', '{{count}} Bots', { count: botCount })
-      );
-    }
-    if (roleCount > 0) {
-      parts.push(
-        roleCount === 1
-          ? t('memoryPicker.roleSingle', '1 Role')
-          : t('memoryPicker.rolePlural', '{{count}} Roles', { count: roleCount })
-      );
-    }
-    return parts.length > 0 ? parts.join(' · ') : t('memoryPicker.unused', 'Not linked');
+    const botCount = usageByRepoId.get(memoryId)?.bots.length ?? 0;
+    if (botCount === 0) return t('memoryPicker.unused', 'Not linked');
+    return botCount === 1
+      ? t('memoryPicker.botSingle', '1 Bot')
+      : t('memoryPicker.botPlural', '{{count}} Bots', { count: botCount });
   };
 
   const handleCreate = async () => {

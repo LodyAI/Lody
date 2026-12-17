@@ -5079,6 +5079,43 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       }
     };
 
+    const READ_ONLY_MEMORY_TOOLS = [
+      MEMORY_LIST_TOOL_NAME,
+      MEMORY_READ_TOOL_NAME,
+      MEMORY_SEARCH_TOOL_NAME,
+    ] as const;
+    const WRITE_MEMORY_TOOLS = [
+      MEMORY_WRITE_TOOL_NAME,
+      MEMORY_MOVE_TOOL_NAME,
+      MEMORY_DELETE_TOOL_NAME,
+    ] as const;
+    const seedBotMemorySession = async (
+      targetSessionId: SessionId,
+      botMemory?: { providerId: string; memoryId: string }
+    ) => {
+      const botId = `bot:specialist:${ownerUserId}:${targetSessionId}` as BotId;
+      const flockHandle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      writeWorkspaceBotToFlock(
+        flockHandle.flock,
+        makeBot({
+          id: botId,
+          ownerUserId,
+          visibility: 'workspace',
+          name: 'Memory Test Bot',
+          activeSessionId: targetSessionId,
+          ...(botMemory ? { memory: botMemory } : {}),
+        })
+      );
+      await manager.repo.upsertDocMeta(getSessionRoomId(targetSessionId), {
+        id: targetSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId },
+      });
+    };
     const createMemoryRepoService = () =>
       new MemoryRepoService({
         repo: manager.repo,
@@ -5107,7 +5144,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       }),
     });
 
-    it('exposes all 6 lody_memory_* tools only when enabled outside collab_request and without repo selectors', async () => {
+    it('exposes all 6 lody_memory_* tools to Bot sessions, read-only subset to collab_request, and none to ordinary sessions', async () => {
       const enabledTools = await listToolsWithOptions({
         botTools: 'owner_primary',
         memoryTools: true,
@@ -5121,7 +5158,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         expect(properties).not.toHaveProperty('repo');
         expect(properties).not.toHaveProperty('memoryId');
       }
-      for (const name of [MEMORY_LIST_TOOL_NAME, MEMORY_READ_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME]) {
+      for (const name of READ_ONLY_MEMORY_TOOLS) {
         expect(enabledTools.find((entry) => entry.name === name)?.annotations?.readOnlyHint).toBe(
           true
         );
@@ -5130,16 +5167,28 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const disabledNames = (
         await listToolsWithOptions({ botTools: 'owner_primary', memoryTools: false })
       ).map((tool) => tool.name);
+      const ordinaryNames = (
+        await listToolsWithOptions({ botTools: 'none', memoryTools: true })
+      ).map((tool) => tool.name);
       const collabNames = (
         await listToolsWithOptions({ botTools: 'collab_request', memoryTools: true })
       ).map((tool) => tool.name);
       for (const name of ALL_MEMORY_TOOLS) {
         expect(disabledNames).not.toContain(name);
+        expect(ordinaryNames).not.toContain(name);
+      }
+      for (const name of READ_ONLY_MEMORY_TOOLS) {
+        expect(collabNames).toContain(name);
+      }
+      for (const name of WRITE_MEMORY_TOOLS) {
         expect(collabNames).not.toContain(name);
       }
       expect(collabNames.sort()).toEqual([
         'lody_catalog',
         'lody_help',
+        'lody_memory_list',
+        'lody_memory_read',
+        'lody_memory_search',
         'lody_session_history',
         'lody_session_list',
         'lody_session_status_many',
@@ -5147,7 +5196,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ]);
     });
 
-    it('mentions Lody Memory in server instructions only when memoryTools is enabled outside collab_request', async () => {
+    it('mentions Lody Memory in server instructions for Bot sessions only (read-only for collab_request)', async () => {
       const readInstructions = async (options?: Parameters<typeof buildLodyMcpServer>[0]) => {
         const server = buildLodyMcpServer(options);
         const client = new Client({ name: 'mcp-memory-instructions-test', version: '1' });
@@ -5163,7 +5212,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       };
 
       const defaultInstructions = await readInstructions();
-      const enabledInstructions = await readInstructions({ memoryTools: true });
+      const ordinaryInstructions = await readInstructions({ memoryTools: true });
+      const enabledInstructions = await readInstructions({
+        botTools: 'owner_primary',
+        memoryTools: true,
+      });
       const disabledInstructions = await readInstructions({
         botTools: 'owner_primary',
         memoryTools: false,
@@ -5173,13 +5226,15 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         memoryTools: true,
       });
 
-      expect(enabledInstructions).toContain('Lody Memory');
+      expect(enabledInstructions).toContain('Read, search, and update');
+      expect(collabInstructions).toContain('Read and search');
+      expect(collabInstructions).not.toContain('and update');
       expect(defaultInstructions).not.toContain('Lody Memory');
+      expect(ordinaryInstructions).toBe(defaultInstructions);
       expect(disabledInstructions).toBe(defaultInstructions);
-      expect(collabInstructions).toBe(defaultInstructions);
     });
 
-    it('rejects lody_memory_* in collab_request even when a Lody Memory binding is returned', async () => {
+    it('allows read-only lody_memory_* and rejects writes in collab_request, and rejects ordinary sessions', async () => {
       const memoryRepos = createMemoryRepoService();
       const created = await memoryRepos.handleRpc(
         {
@@ -5209,11 +5264,17 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         memoryId: 'collab-check',
       });
 
-      await expect(
-        call(MEMORY_READ_TOOL_NAME, { path: 'MEMORY.md' }, boundDaemon, collabSessionId)
-      ).rejects.toThrow(
-        'Tool "lody_memory_read" is not permitted in an isolated collaboration request context'
+      await expect(call(MEMORY_READ_TOOL_NAME, { path: 'MEMORY.md' }, boundDaemon)).rejects.toThrow(
+        'Tool "lody_memory_read" is not permitted in this session context (none)'
       );
+
+      const collabRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        boundDaemon,
+        collabSessionId
+      );
+      expect(collabRead.isError).not.toBe(true);
       await expect(
         call(
           MEMORY_WRITE_TOOL_NAME,
@@ -5224,14 +5285,32 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ).rejects.toThrow(
         'Tool "lody_memory_write" is not permitted in an isolated collaboration request context'
       );
+      await expect(
+        call(
+          MEMORY_MOVE_TOOL_NAME,
+          { fromPath: 'MEMORY.md', toPath: 'other.md' },
+          boundDaemon,
+          collabSessionId
+        )
+      ).rejects.toThrow(
+        'Tool "lody_memory_move" is not permitted in an isolated collaboration request context'
+      );
+      await expect(
+        call(MEMORY_DELETE_TOOL_NAME, { path: 'notes.md' }, boundDaemon, collabSessionId)
+      ).rejects.toThrow(
+        'Tool "lody_memory_delete" is not permitted in an isolated collaboration request context'
+      );
     });
 
     it('returns an error when no Lody Memory repository is bound to the session', async () => {
+      const botSessionId = 'sess-memory-unbound' as SessionId;
+      await seedBotMemorySession(botSessionId);
       const memoryRepos = createMemoryRepoService();
       const unbound = await call(
         MEMORY_READ_TOOL_NAME,
         { path: 'MEMORY.md' },
-        withMemoryDaemon(memoryRepos, ownerUserId, undefined)
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        botSessionId
       );
       expect(unbound.isError).toBe(true);
       expect(parseToolJson(unbound)).toMatchObject({
@@ -5248,7 +5327,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         withMemoryDaemon(memoryRepos, ownerUserId, {
           providerId: 'nowledge-mem',
           memoryId: 'external-id',
-        })
+        }),
+        botSessionId
       );
       expect(external.isError).toBe(true);
       expect(parseToolJson(external)).toMatchObject({
@@ -5261,6 +5341,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
 
     it('executes full CRUD and enforces private vs workspace visibility against a real MemoryRepoService', async () => {
+      const botSessionId = 'sess-memory-crud' as SessionId;
+      await seedBotMemorySession(botSessionId);
       const memoryRepos = createMemoryRepoService();
       const privateCreated = await memoryRepos.handleRpc(
         {
@@ -5281,7 +5363,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const writeRes = await call(
         MEMORY_WRITE_TOOL_NAME,
         { path: 'notes/plan.md', content: 'Lody memory alpha token', mode: 'create' },
-        ownerDaemon
+        ownerDaemon,
+        botSessionId
       );
       expect(writeRes.isError).not.toBe(true);
       expect(parseToolJson(writeRes)).toMatchObject({
@@ -5289,7 +5372,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         result: { path: 'notes/plan.md', changed: true },
       });
 
-      const readRes = await call(MEMORY_READ_TOOL_NAME, { path: 'notes/plan.md' }, ownerDaemon);
+      const readRes = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/plan.md' },
+        ownerDaemon,
+        botSessionId
+      );
       expect(readRes.isError).not.toBe(true);
       expect(parseToolJson(readRes)).toMatchObject({
         memoryId: 'owner-private',
@@ -5299,7 +5387,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const searchRes = await call(
         MEMORY_SEARCH_TOOL_NAME,
         { query: 'alpha token', prefix: 'notes', limit: 10 },
-        ownerDaemon
+        ownerDaemon,
+        botSessionId
       );
       expect(searchRes.isError).not.toBe(true);
       expect(parseToolJson(searchRes)).toMatchObject({
@@ -5307,7 +5396,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         hits: expect.arrayContaining([expect.objectContaining({ path: 'notes/plan.md' })]),
       });
 
-      const listRes = await call(MEMORY_LIST_TOOL_NAME, { prefix: 'notes' }, ownerDaemon);
+      const listRes = await call(
+        MEMORY_LIST_TOOL_NAME,
+        { prefix: 'notes' },
+        ownerDaemon,
+        botSessionId
+      );
       expect(listRes.isError).not.toBe(true);
       expect(parseToolJson(listRes)).toMatchObject({
         memoryId: 'owner-private',
@@ -5318,7 +5412,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const memberPrivateRead = await call(
         MEMORY_READ_TOOL_NAME,
         { path: 'notes/plan.md' },
-        memberPrivateDaemon
+        memberPrivateDaemon,
+        botSessionId
       );
       expect(memberPrivateRead.isError).toBe(true);
       expect(parseToolJson(memberPrivateRead)).toMatchObject({
@@ -5329,7 +5424,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const memberPrivateWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
         { path: 'notes/denied.md', content: 'nope' },
-        memberPrivateDaemon
+        memberPrivateDaemon,
+        botSessionId
       );
       expect(memberPrivateWrite.isError).toBe(true);
       expect(parseToolJson(memberPrivateWrite)).toMatchObject({
@@ -5340,7 +5436,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const moveRes = await call(
         MEMORY_MOVE_TOOL_NAME,
         { fromPath: 'notes/plan.md', toPath: 'notes/archive.md' },
-        ownerDaemon
+        ownerDaemon,
+        botSessionId
       );
       expect(moveRes.isError).not.toBe(true);
       expect(parseToolJson(moveRes)).toMatchObject({
@@ -5351,7 +5448,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const deleteRes = await call(
         MEMORY_DELETE_TOOL_NAME,
         { path: 'notes/archive.md' },
-        ownerDaemon
+        ownerDaemon,
+        botSessionId
       );
       expect(deleteRes.isError).not.toBe(true);
       expect(parseToolJson(deleteRes)).toEqual({
@@ -5362,7 +5460,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const afterDelete = await call(
         MEMORY_READ_TOOL_NAME,
         { path: 'notes/archive.md' },
-        ownerDaemon
+        ownerDaemon,
+        botSessionId
       );
       expect(afterDelete.isError).toBe(true);
       expect(parseToolJson(afterDelete)).toMatchObject({
@@ -5390,13 +5489,15 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const sharedWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
         { path: 'shared.md', content: 'team note' },
-        memberSharedDaemon
+        memberSharedDaemon,
+        botSessionId
       );
       expect(sharedWrite.isError).not.toBe(true);
       const sharedRead = await call(
         MEMORY_READ_TOOL_NAME,
         { path: 'shared.md' },
-        memberSharedDaemon
+        memberSharedDaemon,
+        botSessionId
       );
       expect(sharedRead.isError).not.toBe(true);
       expect(parseToolJson(sharedRead)).toMatchObject({
@@ -5405,7 +5506,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       });
     });
 
-    it('falls back to verifiedBot.memory when the live session binding is unset, except in collab_request', async () => {
+    it('falls back to verifiedBot.memory when the live session binding is unset, including read-only collab_request', async () => {
       const memoryRepos = createMemoryRepoService();
       const created = await memoryRepos.handleRpc(
         {
@@ -5470,16 +5571,17 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         createdAt: '2026-12-06T00:00:00.000Z',
         bot: { version: 1, botId, contextKind: 'collab_request', contextKey: 'collab:fallback-1' },
       });
-      await expect(
-        call(
-          MEMORY_READ_TOOL_NAME,
-          { path: 'notes.md' },
-          withMemoryDaemon(memoryRepos, ownerUserId, undefined),
-          collabSessionId
-        )
-      ).rejects.toThrow(
-        'Tool "lody_memory_read" is not permitted in an isolated collaboration request context'
+      const collabFallbackRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        collabSessionId
       );
+      expect(collabFallbackRead.isError).not.toBe(true);
+      expect(parseToolJson(collabFallbackRead)).toMatchObject({
+        memoryId: 'bot-fallback-mem',
+        file: { path: 'notes.md', content: 'bot default note' },
+      });
     });
   });
 });

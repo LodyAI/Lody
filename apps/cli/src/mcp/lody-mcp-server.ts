@@ -6455,7 +6455,12 @@ export function buildSessionToolServer(
   initCliAnalytics();
   const botToolsExposure: BotToolsExposure = options?.botTools ?? 'none';
   const isCollabRequestReadOnly = botToolsExposure === 'collab_request';
-  const memoryToolsEnabled = options?.memoryTools === true && !isCollabRequestReadOnly;
+  const memoryToolsEnabled = options?.memoryTools === true && botToolsExposure !== 'none';
+  const memoryCoverage = memoryToolsEnabled
+    ? isCollabRequestReadOnly
+      ? `${LODY_MCP_COVERAGE} Read and search the session’s bound Lody Memory files.`
+      : `${LODY_MCP_COVERAGE} Read, search, and update the session’s bound Lody Memory files.`
+    : LODY_MCP_COVERAGE;
   const server = new McpServer(
     {
       name: 'lody',
@@ -6463,9 +6468,7 @@ export function buildSessionToolServer(
     },
     {
       instructions: [
-        memoryToolsEnabled
-          ? `${LODY_MCP_COVERAGE} Read, search, and update the session’s bound Lody Memory files.`
-          : LODY_MCP_COVERAGE,
+        memoryCoverage,
         'Session mentions use [@Title](lody://session/<sessionId>?workspace=<workspaceId>); old transcripts may use session://<sessionId>.',
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',

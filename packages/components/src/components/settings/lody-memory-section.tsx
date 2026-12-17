@@ -1,6 +1,5 @@
 import {
   LODY_MEMORY_PROVIDER_ID,
-  getAgentRoleEmoji,
   machineSupportsMemoryRepos,
   type MachineId,
   type MachineMemoryRepoResponse,
@@ -82,9 +81,7 @@ type BrowseState = {
   readonly initialPath?: string;
 };
 
-type UsageChip =
-  | { readonly key: string; readonly kind: 'bot'; readonly label: string }
-  | { readonly key: string; readonly kind: 'role'; readonly label: string; readonly emoji: string };
+type UsageChip = { readonly key: string; readonly label: string };
 
 export interface LodyMemorySectionProps {
   readonly selectedMachineId: MachineId | null;
@@ -846,19 +843,10 @@ export function LodyMemorySection({
             const hostMachineId = repo.storage.kind === 'local' ? repo.storage.machineId : null;
             const hostMachineLabel = resolveMachineLabel(hostMachineId);
             const usage = usageByRepoId.get(repo.id);
-            const usageChips: UsageChip[] = [
-              ...(usage?.bots ?? []).map((bot) => ({
-                key: `bot:${bot.id}`,
-                kind: 'bot' as const,
-                label: bot.name,
-              })),
-              ...(usage?.roles ?? []).map((role) => ({
-                key: `role:${role.id}`,
-                kind: 'role' as const,
-                label: role.name,
-                emoji: getAgentRoleEmoji(role),
-              })),
-            ];
+            const usageChips: UsageChip[] = (usage?.bots ?? []).map((bot) => ({
+              key: `bot:${bot.id}`,
+              label: bot.name,
+            }));
             const visibleChips = usageChips.slice(0, MAX_USAGE_CHIPS);
             const overflowChips = usageChips.slice(MAX_USAGE_CHIPS);
 
@@ -933,18 +921,11 @@ export function LodyMemorySection({
                     ) : null}
                     {visibleChips.length > 0 ? (
                       <div {...stylex.props(styles.usageRow)}>
-                        {visibleChips.map((chip) =>
-                          chip.kind === 'bot' ? (
-                            <Badge
-                              key={chip.key}
-                              icon={<Bot {...stylex.props(styles.badgeIcon)} />}
-                            >
-                              {chip.label}
-                            </Badge>
-                          ) : (
-                            <Badge key={chip.key}>{`${chip.emoji} ${chip.label}`}</Badge>
-                          )
-                        )}
+                        {visibleChips.map((chip) => (
+                          <Badge key={chip.key} icon={<Bot {...stylex.props(styles.badgeIcon)} />}>
+                            {chip.label}
+                          </Badge>
+                        ))}
                         {overflowChips.length > 0 ? (
                           <Badge
                             title={overflowChips
@@ -1392,7 +1373,7 @@ function CreateLodyMemoryDialog({
           <Dialog.Description>
             {t(
               'settings.memory.lodyMemory.createDescription',
-              'Create a Markdown-backed Lody Memory repository for your Bots and Agent Roles.'
+              'Create a Markdown-backed Lody Memory repository for your Bots.'
             )}
           </Dialog.Description>
         </Dialog.Header>

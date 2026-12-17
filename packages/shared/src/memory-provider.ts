@@ -229,9 +229,10 @@ export type MemoryProviderResponse = z.infer<typeof MemoryProviderResponseSchema
 /**
  * How a memory provider divides memory on a machine.
  * - `role`: named identities bound per Agent Role (e.g. Nowledge Mem).
+ * - `bot`: first-party Markdown repositories mounted per Bot (Lody Memory).
  * - `global`: one machine/account-wide memory connected directly to Agent Providers (e.g. EverMe, PowerContext).
  */
-export type MemoryProviderScope = 'role' | 'global';
+export type MemoryProviderScope = 'role' | 'bot' | 'global';
 
 /**
  * Single capability surface shared by every memory provider.
@@ -307,7 +308,7 @@ export const MEMORY_PROVIDERS = [
   {
     id: 'lody-memory',
     name: 'Lody Memory',
-    scope: 'role',
+    scope: 'bot',
     createFields: ['name', 'id', 'description'],
     connectsAgents: false,
     signsIn: false,
