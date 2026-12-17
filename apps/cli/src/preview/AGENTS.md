@@ -104,12 +104,10 @@
   fixed lookup; ambient DNS and global HTTP proxies cannot retarget it.
   Closing an endpoint destroys its agent. IPv4/IPv6-only localhost services are
   probed in parallel so either works without changing the user's listener configuration.
-- User-triggered remote controls still require fresh target approval. A valid local
-  Agent report may start preparation using ONLY the active execution's user identity,
-  which must pass Session access authorization; never infer it from session/daemon ownership.
-  Keep this trusted entry separate from remote report payloads. Coalesce same-origin
-  preparation and cancel queued work on replacement, revoke and Session cleanup.
-  `reportedStarts` owns eager cancellation; `cancelled` is only for manual creation.
+- Agent reports only validate and record candidates. Same-machine desktop
+  viewing uses the local proxy even when sharing fails. Only an approved remote
+  visit or explicit sharing may start a Quick Tunnel. Validate the target and
+  fresh user approval before creating or reusing a remote endpoint.
   Keep generation guards inside serialized preview-state writes and invalidate
   reports still validating during full cleanup.
   Validate path-relative targets here.

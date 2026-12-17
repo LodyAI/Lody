@@ -22,7 +22,6 @@ type Frame = {
   method: string;
   machineId?: string;
   owner: string;
-  activeUser?: string;
   runtimeBaseUrl: string | null;
   localProjectId?: string;
   isArchived?: boolean;
@@ -301,7 +300,7 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
 
     switch (frame.method) {
       case 'session/preview-candidate-report':
-        return s.reportCandidate(req, frame.activeUser);
+        return s.reportCandidate(req);
       case 'session/preview-status': {
         if (req.proof !== undefined) {
           try {

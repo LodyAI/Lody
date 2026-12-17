@@ -177,12 +177,9 @@ Behavioral tests check deterministic collection, platform conflicts, source
 license mismatch, installed text, cache reuse and explicit rejection of missing
 or modified cached notices.
 
-## Agent-reported startup
+## On-demand remote access
 
-The local message handler derives the active execution user and passes it separately
-from the candidate payload. An available loopback candidate from the Session owner
-starts background preparation when the platform supports remote preview. Reports
-return promptly; Browser clicks join preparation and then retain the usual control
-authorization checks. Same-origin reports coalesce; newer origins, revoke and
-Session cleanup cancel obsolete queued work. Resource limits and the one-hour idle
-policy still apply, including to a prepared preview that nobody opens.
+A report probes the loopback target and records a candidate. Same-machine desktop
+viewing acquires its own local proxy. Only remote navigation or explicit sharing
+requests a Quick Tunnel with fresh approval for the target origin. A failed
+request releases its remote slot and leaves the local listener and viewer intact.
