@@ -385,7 +385,7 @@ servers, and **Custom** takes any stdio or Streamable HTTP server. Adding an off
 an ordinary workspace server, and you choose whether new sessions select it by default. Every
 added server appears in one list; an official one shows this machine's state (its tool count, or
 the sign-in or token it still needs) and on which of your machines it is ready. Sign-ins and
-tokens are stored only in each machine's system credential store; machines share a
+tokens configured in desktop Settings stay in that machine's system credential store; machines share a
 credential-free readiness summary, never a token.
 
 The CLI offers the same catalog, and sign-in for machines without a desktop (SSH, containers,
@@ -405,6 +405,14 @@ computer, it ends on an `http://127.0.0.1/...` page that does not load; paste th
 into the terminal to finish. Run the command on each machine that runs the server.
 `lody_catalog` with `mcp_servers` and `source: "official"` gives agents the same read-only
 catalog, without connection values.
+
+**Experimental connected Rust CLI.** For a local HTTPS bearer token, run
+`lody mcp auth token SERVER_ID --workspace WORKSPACE_ID --url HTTPS_URL` on the
+executing machine and pipe the token through standard input. Windows encrypts the
+file for the current user. Linux uses an owner-only **plaintext** file only when
+both `secret-tool` and the mounted MCP secret are absent. Run
+`lody mcp auth logout SERVER_ID --workspace WORKSPACE_ID` to delete that file.
+This does not revoke the token at the provider.
 
 ## Configure Git commit identity
 

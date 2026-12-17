@@ -816,6 +816,32 @@ fn is_binary_image_path(path_or_name: &str) -> bool {
     BINARY_IMAGE_EXTENSIONS.contains(&lower.as_str())
 }
 
+// A workspace can contain the daemon data directory, including when a user
+// opens their entire home. Apply this to the resolved path to cover aliases.
+pub(crate) fn is_mcp_credential(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let segment = |p: &Path, expected: &str| {
+        p.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    segment(parent, "mcp")
+        && parent.parent().is_some_and(|p| segment(p, "auth"))
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                let name = name.trim_start_matches('.');
+                let Some((slot, extension)) = name.split_once('.') else {
+                    return false;
+                };
+                slot.len() == 64
+                    && slot.bytes().all(|c| c.is_ascii_hexdigit())
+                    && (extension.eq_ignore_ascii_case("json") || extension.ends_with(".tmp"))
+            })
+}
+
 pub fn read_project_file(
     root: &Path,
     relative_path: &str,
@@ -842,7 +868,7 @@ pub fn read_project_file(
     let Some(resolved_rel) = to_project_relative_string(&canonical_root, &target_real) else {
         return Ok(None);
     };
-    if resolved_rel.is_empty() {
+    if resolved_rel.is_empty() || is_mcp_credential(&target_real) {
         return Ok(None);
     }
 

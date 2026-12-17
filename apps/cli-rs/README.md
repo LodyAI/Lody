@@ -57,8 +57,38 @@ including any shared header references. Rotate or remove the file secret through
 the host. The next mount reads the new contents once the host activates them.
 A locked vault, sign-out, invalid record or expired OAuth grant does not activate
 this fallback. A synced turn without a verified requester and selection cannot
-use either store, even if the server is checked. See the
+use any store, even if the server is checked. See the
 [local ownership decision](../../.agents/notes/implemented/architecture/2026-10-26-mcp-oauth-local-credentials.md).
+
+### Local file grants on Linux and Windows
+
+The connected Rust CLI can store a manually supplied bearer token for an
+HTTPS server configured with local authentication and no shared header references.
+Use the catalog IDs and exact URL (no user information, query or fragment). Run
+on the executing machine under the same login and data directory as the daemon.
+Pipe the token from a secret manager. The input must be a single token, without a
+`Bearer` prefix. No token goes on the command line.
+
+```sh
+lody mcp auth token metrics-1 --workspace workspace-1 --url https://metrics.example.test/mcp < /private/path/to/token
+lody mcp auth logout metrics-1 --workspace workspace-1
+```
+
+The first command verifies the Lody account, then saves or replaces one record
+under `<effective-data-dir>/auth/mcp/<slot>.json`. The slot binds the machine,
+workspace, account and server. Changing the URL requires a new grant.
+On Linux this requires both a missing helper and no mounted secret. The token
+is **plaintext** in a private directory (0700) and file (0600). Other processes
+running as this user can read it. Exclude the directory from backups and shares.
+On Windows the Rust CLI encrypts the record with current-user DPAPI and restricts
+new files to the user and SYSTEM. It does not import desktop vault credentials.
+
+The second command removes the local file even if a higher-priority store has
+since become available. Before switching to a managed store, remove any old local
+grant to prevent it becoming active again if that store is removed.
+The next authorized mount observes the change. This does not revoke provider
+access, terminate a running process, or remove a mounted secret or vault entry.
+These commands do not perform browser OAuth.
 
 ## Single-file CLI and Web preview
 

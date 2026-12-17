@@ -14,7 +14,7 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Preserve existing SQLite filenames and schemas during the rollout so a shared `LODY_DATA_DIR` can switch between the Node CLI and the Rust daemon without data loss.
 - Do not create substitute SQLite, JSON, or in-memory implementations for Loro documents, Flock catalogs, or Roost session history; `crates/engine` (`RepoEngineClient` and its companion adapters in `LoroEngineHub`) now implements the official Rust `loro-repo-engine` / `flock-rs` / Roost integrations.
 - `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
-- Only a verified executing account may read local MCP credentials. Linux hosts missing `secret-tool` may use the [host file secret](README.md#local-mcp-credentials-on-headless-linux) under the same account and target checks. A vault miss, rejection or timeout must never trigger fallback.
+- Only a verified executing account may read local MCP credentials. Linux hosts missing `secret-tool` may use the [host file secret](README.md#local-mcp-credentials-on-headless-linux) under the same account and target checks. Only a missing helper and absent host secret permit a private local file grant on Linux. Windows uses current-user DPAPI. A vault miss, rejection or timeout must never trigger fallback. Never sync grants or expose them in file previews.
 
 ## Engineering, code style, and testing rules
 

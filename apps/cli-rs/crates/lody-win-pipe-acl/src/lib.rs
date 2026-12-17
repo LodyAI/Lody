@@ -273,11 +273,7 @@ mod win32_acl {
         result
     }
 
-    pub fn create_owner_only_named_pipe_impl(
-        pipe_name: &str,
-        first_instance: bool,
-    ) -> io::Result<NamedPipeServer> {
-        let valid_name = validate_pipe_name(pipe_name)?;
+    fn owner_descriptor() -> io::Result<LocalFreeGuard> {
         let user_sid = current_process_user_sid()?;
         let sddl = build_owner_only_sddl(&user_sid)?;
         let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(core::iter::once(0)).collect();
@@ -295,8 +291,112 @@ mod win32_acl {
         if sd_ok == 0 || sd_ptr.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let sd_guard = LocalFreeGuard(sd_ptr);
+        Ok(LocalFreeGuard(sd_ptr))
+    }
 
+    /// New entries receive the same protected user + SYSTEM DACL as our pipes.
+    pub fn create_private_entry(path: &Path, directory: bool) -> io::Result<Option<std::fs::File>> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+        };
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        wide.push(0);
+        let descriptor = owner_descriptor()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_ptr(),
+            bInheritHandle: 0,
+        };
+        if directory {
+            // SAFETY: path is terminated and descriptor outlives the synchronous call.
+            if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(None);
+        }
+        // SAFETY: path and descriptor stay alive, CREATE_NEW refuses existing files.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the returned file takes sole ownership of the fresh handle.
+        Ok(Some(unsafe { std::fs::File::from_raw_handle(handle) }))
+    }
+
+    /// Bind the encrypted record to this logon and the exact MCP credential slot.
+    pub fn protect_mcp_record(bytes: &[u8], slot: &str, encrypt: bool) -> io::Result<Vec<u8>> {
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        };
+        fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
+            Ok(CRYPT_INTEGER_BLOB {
+                cbData: u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+                pbData: bytes.as_ptr().cast_mut(),
+            })
+        }
+        let input = blob(bytes)?;
+        let entropy = blob(slot.as_bytes())?;
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: DPAPI treats the input and extra entropy buffers as read-only.
+        // No machine flag, user interaction, or returned description is requested.
+        let ok = unsafe {
+            if encrypt {
+                CryptProtectData(
+                    &input,
+                    ptr::null(),
+                    &entropy,
+                    ptr::null(),
+                    ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    ptr::null_mut(),
+                    &entropy,
+                    ptr::null(),
+                    ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            }
+        };
+        if ok == 0 || output.pbData.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalFreeGuard(output.pbData.cast());
+        // SAFETY: DPAPI returned cbData initialized bytes in a private LocalAlloc buffer.
+        let result =
+            unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+        let copy = result.to_vec();
+        for byte in result {
+            // SAFETY: each byte belongs to the live output buffer until _guard drops.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        Ok(copy)
+    }
+    pub fn create_owner_only_named_pipe_impl(
+        pipe_name: &str,
+        first_instance: bool,
+    ) -> io::Result<NamedPipeServer> {
+        let valid_name = validate_pipe_name(pipe_name)?;
+        let sd_guard = owner_descriptor()?;
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
                 .map_err(|_| io::Error::other("SECURITY_ATTRIBUTES size overflow"))?,
@@ -574,6 +674,9 @@ mod win32_acl {
         Ok(pi.dwProcessId)
     }
 }
+
+#[cfg(windows)]
+pub use win32_acl::{create_private_entry, protect_mcp_record};
 
 /// Creates a Windows Named Pipe instance secured by `D:P(A;;GA;;;<USER_SID>)(A;;GA;;;SY)`
 /// with `PipeMode::Byte` and `reject_remote_clients(true)`.

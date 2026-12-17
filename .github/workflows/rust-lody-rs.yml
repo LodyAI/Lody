@@ -251,7 +251,7 @@ jobs:
         run: |
           cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-agent -p lody --features embedded-js --all-targets -- -D warnings
           cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked -p lody --features connected,embedded-js --all-targets -- -D warnings
-          cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-agent --features embedded-js node_runtime
+          cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-agent --features embedded-js -- node_runtime mcp_file
 
       - name: Build single-file release binary
         run: pnpm --dir apps/cli run build:rust

@@ -96,7 +96,7 @@ fn ensure_contained(
     label: &str,
 ) -> CodeCollabRpcResult<()> {
     let real = fs::canonicalize(absolute).map_err(|err| map_io_read_error(&err, label))?;
-    if real.strip_prefix(canonical_root).is_err() {
+    if real.strip_prefix(canonical_root).is_err() || crate::project_fs::is_mcp_credential(&real) {
         return Err(CodeCollabRpcError::with_path(
             CodeCollabErrorCode::InvalidPath,
             "Resolved path escapes workspace root.",

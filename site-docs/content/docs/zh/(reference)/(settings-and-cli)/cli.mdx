@@ -349,7 +349,7 @@ lody project delete --help
 在 **设置 → MCP** 点 **添加服务器**，会看到两个标签页：**集成** 列出 Lody 官方精选的 MCP 服务器，
 **自定义** 用来添加任意 stdio 或 Streamable HTTP 服务器。添加官方服务器后会成为普通的工作区服务器，并由你
 决定新会话是否默认选中它。所有已添加的服务器都在同一个列表里；官方服务器那一行会显示本机状态（工具数量，
-或仍需的登录授权、令牌）以及在你的哪些机器上已就绪。登录授权和令牌只保存在各台机器的系统凭据库中；机器之间
+或仍需的登录授权、令牌）以及在你的哪些机器上已就绪。登录授权和令牌由桌面设置保存在各台机器的系统凭据库中；机器之间
 只共享不含凭据的就绪摘要，绝不共享令牌。
 
 CLI 提供同样的目录，并支持在没有桌面的机器（SSH、容器、远程主机）上登录授权：
@@ -366,6 +366,13 @@ lody mcp auth logout linear              # 删除本机保存的凭据
 `lody mcp auth login` 会打印一个可在任意浏览器打开的链接。如果浏览器在另一台电脑上，它最终会停在无法打开的
 `http://127.0.0.1/...` 页面；把这个地址粘贴回终端即可完成授权。每台运行该服务器的机器都需要各自执行一次。
 Agent 可通过 `lody_catalog` 的 `mcp_servers` 动作并传入 `source: "official"` 只读获取同一目录，不含连接值。
+
+**实验性 Rust CLI 联网版**支持在执行机器上保存 HTTPS 服务的 Bearer 令牌。
+执行 `lody mcp auth token SERVER_ID --workspace WORKSPACE_ID --url HTTPS_URL`，
+通过标准输入传入令牌。Windows 用当前用户的系统密钥加密文件。Linux 仅在缺少
+`secret-tool` 且没有挂载 MCP 密钥时，才使用仅本人可读写的**明文文件**。
+`lody mcp auth logout SERVER_ID --workspace WORKSPACE_ID` 会删除这份本机文件，
+服务商侧的令牌仍需单独撤销。
 
 ## 配置 Git 提交身份
 

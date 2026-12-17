@@ -28,7 +28,7 @@ zeroize.workspace = true
 zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

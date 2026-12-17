@@ -476,6 +476,60 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
         .expect("machineId string")
         .to_string();
     assert!(!machine_id.is_empty());
+    // Exercise the CLI on a real headless host. A present vault helper stays authoritative.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let run = |args: &[&str], input: Option<&str>| {
+            lody_cmd_with_stdin(
+                &home.path,
+                &data_dir.path,
+                &locks_dir.path,
+                &base_url,
+                args,
+                input,
+            )
+        };
+        let save = run(
+            &[
+                "mcp",
+                "auth",
+                "token",
+                "metrics",
+                "--workspace",
+                "ws_ok",
+                "--url",
+                "https://metrics.example.test/mcp",
+            ],
+            Some("mcp-private-synthetic\n"),
+        );
+        for bytes in [&save.stdout, &save.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("mcp-private-synthetic"));
+        }
+        let dir = data_dir.path.join("auth/mcp");
+        #[cfg(target_os = "linux")]
+        let file_expected = std::fs::symlink_metadata("/usr/bin/secret-tool").is_err();
+        #[cfg(target_os = "macos")]
+        let file_expected = false;
+        #[cfg(windows)]
+        let file_expected = true;
+        if file_expected {
+            assert!(
+                save.status.success(),
+                "{}",
+                String::from_utf8_lossy(&save.stderr)
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            let logout = run(
+                &["mcp", "auth", "logout", "metrics", "--workspace", "ws_ok"],
+                None,
+            );
+            assert!(logout.status.success());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        } else {
+            assert!(!save.status.success());
+            assert!(!dir.exists());
+        }
+    }
 
     // 2. Start isolated daemon foreground subprocess with fail-on-ws_broken + healthy ws_ok.
     let mut daemon_cmd = Command::new(env!("CARGO_BIN_EXE_lody"));

@@ -5,6 +5,7 @@ use lody_ports::{
     SessionId, UserId, WorkspaceId,
 };
 use lody_runtime::McpStdioMountBuilder;
+pub use mcp_mounts::auth_local::McpFileGrant;
 use mcp_mounts::auth_local::StoredCredential;
 use mcp_mounts::auth_local::{CredentialFailure, LocalAuth, LocalMcpCredentialResolver};
 use mcp_mounts::{
@@ -533,7 +534,13 @@ fn missing_linux_helper_uses_only_private_matching_machine_secrets() {
     struct Helper<'a>(&'a Path, &'a str);
     impl LocalMcpCredentialResolver for Helper<'_> {
         fn read(&self, key: &str) -> Result<Option<StoredCredential>, CredentialFailure> {
-            mcp_mounts::auth_local::read_with_helper(key, &self.0.join(self.1), &[], Some(self.0))
+            mcp_mounts::auth_local::read_with_helper(
+                key,
+                &self.0.join(self.1),
+                &[],
+                Some(self.0),
+                Some(self.0),
+            )
         }
     }
     let root = tempfile::tempdir().unwrap();
@@ -577,6 +584,11 @@ fn missing_linux_helper_uses_only_private_matching_machine_secrets() {
             },
         )
     };
+    let grant = McpFileGrant::new(root.path(), &machine.0, &ws.0, &user.0, "metrics").unwrap();
+    let endpoint = target["url"].as_str().unwrap();
+    grant.persist(endpoint, "fallback-only").unwrap();
+    assert_eq!(resolve(Some(&absent)).len(), 1);
+    assert!(resolve(Some(&denied)).is_empty());
     write(&json!([entry]));
     assert!(resolve(None).is_empty());
     assert!(resolve(Some(&denied)).is_empty());
@@ -620,8 +632,67 @@ fn missing_linux_helper_uses_only_private_matching_machine_secrets() {
     assert!(resolve(Some(&absent)).is_empty());
     write(&json!([entry]));
     let moved = root.path().join("moved");
+    assert!(grant.remove().unwrap());
     fs::rename(&secret, &moved).unwrap();
     assert!(resolve(Some(&absent)).is_empty());
+    grant.persist(endpoint, "fallback-only").unwrap();
     symlink(&moved, &secret).unwrap();
     assert!(resolve(Some(&absent)).is_empty());
+
+    fs::remove_file(&moved).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    fs::remove_file(&secret).unwrap();
+    let local = resolve(Some(&absent));
+    assert_eq!(local.len(), 1);
+    assert_ne!(external_mcp_digest(&local), external_mcp_digest(&mounts));
+    assert!(!format!("{local:?}").contains("fallback-only"));
+    grant.persist(endpoint, "rotated").unwrap();
+    let fresh = resolve(Some(&absent));
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(external_mcp_digest(&fresh), external_mcp_digest(&local));
+    grant
+        .persist("https://other.example.test/mcp", "wrong-host")
+        .unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    assert!(grant.persist("http://metrics.example.test", "bad").is_err());
+    assert!(grant.persist(endpoint, "bad\nheader").is_err());
+    grant.persist(endpoint, "rotated").unwrap();
+    let dir = root.path().join("auth/mcp");
+    let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for i in 0..4 {
+        let mut ids = [
+            machine.0.as_str(),
+            ws.0.as_str(),
+            user.0.as_str(),
+            "metrics",
+        ];
+        ids[i] = "unrelated";
+        let foreign = McpFileGrant::new(root.path(), ids[0], ids[1], ids[2], ids[3]).unwrap();
+        assert!(!foreign.remove().unwrap());
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let alias = root.path().join("original");
+    fs::rename(&file, &alias).unwrap();
+    symlink(&alias, &file).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    assert!(grant.persist(endpoint, "unsafe").is_err());
+    assert!(grant.remove().is_err());
+    fs::rename(&alias, &file).unwrap();
+    assert_eq!(resolve(Some(&absent)).len(), 1);
+    assert!(grant.remove().unwrap());
+    assert!(!grant.remove().unwrap());
+    assert!(resolve(Some(&absent)).is_empty());
+    fs::rename(&dir, &alias).unwrap();
+    symlink(&alias, &dir).unwrap();
+    assert!(grant.persist(endpoint, "unsafe").is_err());
 }

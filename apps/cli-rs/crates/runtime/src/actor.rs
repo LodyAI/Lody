@@ -545,6 +545,7 @@ struct SessionActor {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    mcp_data_dir: Option<std::path::PathBuf>,
     claimed_mcp_mounts: Option<(String, Vec<McpServerMount>)>,
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
@@ -588,6 +589,7 @@ pub fn spawn_session_actor(
         acp_start_semaphore,
         data_plane,
         None,
+        None,
     )
 }
 
@@ -601,6 +603,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
     acp_start_semaphore: Arc<Semaphore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    mcp_data_dir: Option<std::path::PathBuf>,
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
     let (event_tx, event_rx) = mpsc::channel(512);
@@ -634,6 +637,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         mcp_stdio_mount_builder,
         data_plane,
         mcp_workspace_trust,
+        mcp_data_dir,
         claimed_mcp_mounts: None,
         acp_start_semaphore,
         state,
@@ -1346,6 +1350,7 @@ impl SessionActor {
                 }),
                 machine_account: self.deps.backend.as_ref().and_then(|backend| {
                     admitted.signed_intent_verified.then(|| McpMachineAccount {
+                        data_dir: self.mcp_data_dir.clone(),
                         machine: self.deps.machine_id.clone(),
                         requester: admitted.verified_requester.clone(),
                         backend: Arc::clone(backend),

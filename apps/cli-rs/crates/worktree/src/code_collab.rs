@@ -742,7 +742,9 @@ pub fn code_collab_open_text(
 
     let file_real =
         fs::canonicalize(&absolute_path).map_err(|err| map_io_read_error(&err, &workspace_path))?;
-    if file_real.strip_prefix(&canonical_root).is_err() {
+    if file_real.strip_prefix(&canonical_root).is_err()
+        || crate::project_fs::is_mcp_credential(&file_real)
+    {
         return Err(CodeCollabRpcError::with_path(
             CodeCollabErrorCode::InvalidPath,
             "Resolved path escapes workspace root.",
@@ -817,6 +819,26 @@ mod tests {
         run_git(repo, &["config", "user.name", "Test"]);
         run_git(repo, &["config", "user.email", "test@lody.invalid"]);
         run_git(repo, &["config", "commit.gpgSign", "false"]);
+    }
+
+    #[test]
+    fn mcp_credentials_are_not_project_or_code_collab_previews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("custom-data/auth/mcp");
+        fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}.json", "a".repeat(64));
+        fs::write(dir.join(&name), "private").unwrap();
+        for (root, relative) in [
+            (tmp.path(), format!("custom-data/auth/mcp/{name}")),
+            (dir.as_path(), name),
+        ] {
+            assert!(code_collab_open_text(root, &relative).is_err());
+            assert!(
+                crate::project_fs::read_project_file(root, &relative, 1024, false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

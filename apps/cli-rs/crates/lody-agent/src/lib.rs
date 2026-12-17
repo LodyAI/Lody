@@ -5,6 +5,12 @@ mod capabilities_probe;
 pub mod extensions;
 pub mod launch;
 mod managed_runtime;
+#[cfg(windows)]
+#[path = "mcp_file_windows.rs"]
+pub mod mcp_file;
+#[cfg(unix)]
+#[path = "mcp_file_unix.rs"]
+pub mod mcp_file;
 pub mod node_runtime;
 pub mod protocol;
 pub mod protocol_fsm;

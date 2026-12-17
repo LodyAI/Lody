@@ -8,7 +8,7 @@ Translation: current
 ## Abstract
 
 MCP definitions keep workspace ownership and synchronization, while OAuth and manual
-credentials stay in the executing account's local system credential store. A native
+credentials stay on the executing machine, normally in its system credential store. A native
 daemon service connects settings, discovery and selected Agent calls through the MCP
 SDK; HTTP Agents receive scoped loopback connections rather than upstream tokens.
 Synthetic authorization and cancellation tests pass. Live Slim Tools consent and
@@ -73,9 +73,11 @@ Browser codes/verifiers remain attempt-local; UI status contains no tokens.
 
 The [experimental Rust daemon](../../../../apps/cli-rs/README.md#local-mcp-credentials-on-headless-linux)
 can also read a host-provisioned file secret on Linux when the system helper is
-absent. This preserves machine-local provisioning without a desktop session.
+absent. If both are absent, an explicit local HTTP bearer grant may use a
+private plaintext file. Windows uses a user-bound DPAPI file. This exception
+is specific to the Rust CLI on machines without its vault integration.
 Lody never writes a second copy of a vault entry. A lookup miss or refusal must
-remain final so a stale file cannot silently undo sign-out. Neither storage path
+remain final so a stale file cannot silently undo sign-out. No storage path
 can turn a synced user ID into authority to read an account's credentials.
 
 ## Official catalog, headless sign-in and readiness

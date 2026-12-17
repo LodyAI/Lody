@@ -136,7 +136,7 @@ impl fmt::Display for MountFailure {
                 f.write_str("local MCP credentials require the verified machine account. This turn could not prove permission to use that account's credentials."),
             #[cfg(target_os = "linux")]
             Self::LocalAuth(CredentialFailure::Unavailable) =>
-                f.write_str("the local MCP credential store is unavailable. Check Secret Service or, if secret-tool is absent, the LODY_MCP_CREDENTIALS file secret."),
+                f.write_str("the local MCP credential store is unavailable. Check Secret Service or, without secret-tool, the mounted secret and auth/mcp permissions."),
             Self::LocalAuth(failure) => write!(
                 f,
                 "{}; reauthenticate this MCP server in Settings → MCP",
@@ -658,6 +658,7 @@ pub(crate) async fn resolve_external_mcp(
 }
 
 pub(crate) struct McpMachineAccount {
+    pub(crate) data_dir: Option<PathBuf>,
     pub(crate) machine: MachineId,
     pub(crate) requester: UserId,
     pub(crate) backend: Arc<dyn BackendPort>,
@@ -721,6 +722,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                 .machine_account
                 .as_ref()
                 .map(|account| SystemMcpCredentialResolver {
+                    data_dir: account.data_dir.as_deref(),
                     account: &account.requester,
                     backend: account.backend.control_plane(),
                     verified: Default::default(),

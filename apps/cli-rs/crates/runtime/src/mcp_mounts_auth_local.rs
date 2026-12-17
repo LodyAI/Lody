@@ -1,10 +1,13 @@
 use super::{Connection, local_auth_failure};
+#[cfg(any(unix, windows))]
+use lody_agent::mcp_file::McpFile;
 use lody_ports::{ControlPlanePort, MachineId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::OnceLock;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(unix, windows))]
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -16,6 +19,7 @@ pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
 }
 
 pub(super) struct SystemMcpCredentialResolver<'a> {
+    pub(super) data_dir: Option<&'a Path>,
     pub(super) account: &'a UserId,
     pub(super) backend: &'a dyn ControlPlanePort,
     pub(super) verified: OnceLock<bool>,
@@ -27,6 +31,11 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
             matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
         }) {
             return Err(CredentialFailure::AccountUnverified);
+        }
+        let root = self.data_dir;
+        #[cfg(windows)]
+        {
+            read_file(root.ok_or(CredentialFailure::Unavailable)?, key)
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -50,9 +59,10 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
                 std::path::Path::new(program),
                 args,
                 directory.as_deref(),
+                root,
             )
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _key = key;
             Err(CredentialFailure::Unavailable)
@@ -82,6 +92,7 @@ pub(crate) fn read_with_helper(
     program: &std::path::Path,
     args: &[&str],
     directory: Option<&std::path::Path>,
+    root: Option<&Path>,
 ) -> Result<Option<StoredCredential>, CredentialFailure> {
     use std::process::Stdio;
     use std::time::Duration;
@@ -101,8 +112,13 @@ pub(crate) fn read_with_helper(
     let output = output.map_err(|_| CredentialFailure::Unavailable)?;
     let output = match output {
         Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return read_mounted_credentials(key, directory.ok_or(CredentialFailure::Unavailable)?);
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && absent(program)? => {
+            if let Some(dir) = directory
+                && !absent(&dir.join("LODY_MCP_CREDENTIALS"))?
+            {
+                return read_mounted_credentials(key, dir);
+            }
+            return read_file(root.ok_or(CredentialFailure::Unavailable)?, key);
         }
         Err(_) => return Err(CredentialFailure::Unavailable),
     };
@@ -405,4 +421,160 @@ pub(super) fn http_target(
         headers: shared_refs(&connection.headers),
     })
     .map_err(|_| CredentialFailure::Invalid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn absent(path: &Path) -> Result<bool, CredentialFailure> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(CredentialFailure::Unavailable),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn read_file(root: &Path, key: &str) -> Result<Option<StoredCredential>, CredentialFailure> {
+    let bytes = match McpFile::open(root, key, false).and_then(|f| f.read()) {
+        Ok(value) => Zeroizing::new(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CredentialFailure::Unavailable),
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        version: u8,
+        slot: String,
+        credential: StoredCredential,
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| CredentialFailure::Invalid)?;
+    if record.version != 1 || record.slot != key {
+        return Err(CredentialFailure::Invalid);
+    }
+    Ok(Some(record.credential))
+}
+
+/// Only the local CLI constructs a grant, using the machine's authenticated account.
+/// A file grant never copies a system vault entry or host-managed secret.
+#[cfg(any(unix, windows))]
+pub struct McpFileGrant<'a> {
+    root: &'a Path,
+    key: String,
+}
+
+#[cfg(any(unix, windows))]
+impl<'a> McpFileGrant<'a> {
+    pub fn new(
+        root: &'a Path,
+        machine: &str,
+        workspace: &str,
+        user: &str,
+        server: &str,
+    ) -> Result<Self, &'static str> {
+        if [machine, workspace, user, server]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.trim() != *s)
+        {
+            return Err("Missing MCP credential identity");
+        }
+        let key =
+            credential_key(machine, workspace, user, server).map_err(|_| "Invalid MCP identity")?;
+        Ok(Self { root, key })
+    }
+
+    pub fn ensure_file_store() -> Result<(), &'static str> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            #[cfg(target_os = "linux")]
+            let helper = "/usr/bin/secret-tool";
+            #[cfg(target_os = "macos")]
+            let helper = "/usr/bin/security";
+            if !absent(Path::new(helper)).unwrap_or(false) {
+                return Err("Use Settings → MCP to manage the system vault on this machine");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = lody_env::mcp_credentials_directory()
+                && !absent(&dir.join("LODY_MCP_CREDENTIALS")).unwrap_or(false)
+            {
+                return Err("Manage the mounted LODY_MCP_CREDENTIALS secret on this machine");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return Err("Unsupported credential storage platform");
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        Ok(())
+    }
+
+    pub fn save_token(&self, url: &str, token: &str) -> Result<(), &'static str> {
+        Self::ensure_file_store()?;
+        self.persist(url, token)
+    }
+
+    pub(crate) fn persist(&self, url: &str, token: &str) -> Result<(), &'static str> {
+        let invalid = "Expected an HTTPS MCP URL without credentials, query or fragment";
+        let parsed = reqwest::Url::parse(url).map_err(|_| invalid)?;
+        if parsed.scheme() != "https"
+            || parsed.host().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+            || parsed.query().is_some()
+            || url.chars().any(char::is_whitespace)
+        {
+            return Err(invalid);
+        }
+        if token.is_empty() || token.len() > 16384 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Expected one non-empty bearer token on stdin");
+        }
+        // Bind the grant to an explicitly supplied destination. A subsequent change
+        // to the catalog URL or header references must require a new authorization.
+        let target = serde_json::to_string(&Target::Http {
+            url,
+            authentication: "local",
+            bearer_token: None,
+            headers: BTreeMap::new(),
+        })
+        .map_err(|_| invalid)?;
+        #[derive(Serialize)]
+        struct Record<'a> {
+            version: u8,
+            slot: &'a str,
+            credential: Grant<'a>,
+        }
+        #[derive(Serialize)]
+        struct Grant<'a> {
+            target: String,
+            settings: Manual<'a>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Manual<'a> {
+            mode: &'static str,
+            bearer_token: &'a str,
+        }
+        let record = Record {
+            version: 1,
+            slot: &self.key,
+            credential: Grant {
+                target,
+                settings: Manual {
+                    mode: "manual",
+                    bearer_token: token,
+                },
+            },
+        };
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(&record).map_err(|_| "Invalid MCP credential")?);
+        McpFile::open(self.root, &self.key, true)
+            .and_then(|f| f.save(&bytes))
+            .map_err(|_| "Unable to save a private MCP credential under auth/mcp")
+    }
+
+    /// Always erase a previous local grant, even after installing a vault helper.
+    pub fn remove(&self) -> Result<bool, &'static str> {
+        match McpFile::open(self.root, &self.key, false).and_then(|f| f.remove()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err("Unable to remove the local MCP credential"),
+        }
+    }
 }

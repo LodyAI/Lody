@@ -34,6 +34,8 @@ mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_cloud_wake;
 mod mcp_mounts;
+#[cfg(any(unix, windows))]
+pub use mcp_mounts::auth_local::McpFileGrant;
 mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
@@ -1009,6 +1011,7 @@ impl DaemonRuntime {
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
             Some(self.mcp_workspace_trust()),
+            self.project_catalog_data_dir.clone(),
         );
         mount.insert_session(session_id.clone(), handle.clone());
         drop(guard);

@@ -121,6 +121,11 @@ enum CliCommand {
         #[arg(long = "paired-workspace", value_name = "ACCOUNT/WORKSPACE", conflicts_with_all = ["auth", "auth_stdin"])]
         paired_workspace: Option<String>,
     },
+    /// Manage this machine's MCP credentials.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
     McpStdio,
     Login {
         #[arg(long)]
@@ -319,8 +324,36 @@ pub fn resolve_auth_credential_source(source: &AuthCredentialSource) -> PortResu
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Subcommand)]
+enum McpCommand {
+    Auth {
+        #[command(subcommand)]
+        action: McpAuthAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum McpAuthAction {
+    /// Save a bearer token from piped stdin on a host using file credentials.
+    Token {
+        server: String,
+        #[arg(long)]
+        workspace: String,
+        /// Exact HTTPS endpoint selected by the machine owner.
+        #[arg(long)]
+        url: String,
+    },
+    /// Remove only the local fallback grant, including when offline.
+    Logout {
+        server: String,
+        #[arg(long)]
+        workspace: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchPlan {
+    McpAuth(McpAuthAction),
     PrintVersion,
     StartDaemonBackground {
         skip_auth_check: bool,
@@ -474,6 +507,9 @@ fn parse_cli_args_with_offer_env(
             paired_workspace,
         }),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
+        Some(CliCommand::Mcp {
+            command: McpCommand::Auth { action },
+        }) => Ok(DispatchPlan::McpAuth(action)),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
         Some(CliCommand::Login {
             server,

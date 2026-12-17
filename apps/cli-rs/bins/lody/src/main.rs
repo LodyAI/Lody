@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "connected", any(unix, windows)))]
+mod mcp_auth;
 use lody::doctor;
 #[cfg(all(feature = "connected", test))]
 use lody::env_ca_bundle_path_from_lookup;
@@ -801,7 +803,7 @@ fn main() -> ExitCode {
         cloud_bridge,
     ) = if matches!(
         plan,
-        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
+        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. } | DispatchPlan::McpAuth(_))
     ) {
         (
             ResolvedBackendComposition {
@@ -829,7 +831,7 @@ fn main() -> ExitCode {
         remote_sync,
     } = if matches!(
         plan,
-        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
+        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. } | DispatchPlan::McpAuth(_))
     ) {
         ResolvedBackendComposition {
             effective_data_dir: host_env.data_dir.clone(),
@@ -915,6 +917,22 @@ fn main() -> ExitCode {
 
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,
+        DispatchPlan::McpAuth(action) => {
+            #[cfg(all(feature = "connected", any(unix, windows)))]
+            match mcp_auth::run(&host_env, action, clock) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+            #[cfg(not(all(feature = "connected", any(unix, windows))))]
+            {
+                drop(action);
+                eprintln!("MCP file credentials require a connected build on a supported host");
+                ExitCode::FAILURE
+            }
+        }
         DispatchPlan::StartDaemonBackground {
             skip_auth_check: _skip_auth_check,
             auth: _auth,
