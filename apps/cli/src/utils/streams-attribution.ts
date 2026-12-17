@@ -1,8 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { liveUsageSharingRevision } from '@lody/shared/node/usage-sharing';
 import { version } from '@/pkg';
 import { type StreamsHost, type StreamsSource } from '@lody/shared/streams-attribution';
 
-const calls = new AsyncLocalStorage<{ active: boolean; source: StreamsSource }>();
+const calls = new AsyncLocalStorage<{ active: boolean; revision: number; source: StreamsSource }>();
+
+function sharingRevision() {
+  return process.env.LODY_PLATFORM === 'cloud' ? liveUsageSharingRevision() : null;
+}
 
 function sessionAction(name: string): StreamsSource['action'] {
   switch (name) {
@@ -23,13 +28,15 @@ function sessionAction(name: string): StreamsSource['action'] {
 }
 
 export async function withMcpStreamsSource<T>(tool: string, run: () => Promise<T>): Promise<T> {
+  const revision = sharingRevision();
+  if (revision === null) return run();
   const source: StreamsSource = {
     entry: 'mcp',
     action: tool.startsWith('lody_session_')
       ? sessionAction(tool.slice('lody_session_'.length))
       : 'unknown',
   };
-  const call = { active: true, source };
+  const call = { active: true, revision, source };
   try {
     return await calls.run(call, run);
   } finally {
@@ -38,8 +45,6 @@ export async function withMcpStreamsSource<T>(tool: string, run: () => Promise<T
   }
 }
 
-// Only inspect command positions, never interpolate arguments into a header.
-const [command, subcommand] = process.argv.slice(process.argv[2] === '--safe-mode' ? 3 : 2);
 export function cliStreamsRuntime() {
   const first = process.argv[2];
   return first === 'start' ||
@@ -59,10 +64,15 @@ export const cliStreamsHost: StreamsHost = {
           ? 'linux'
           : 'unknown',
   version,
-  source() {
+  sharingRevision,
+  source(revision) {
     const call = calls.getStore();
-    if (call?.active) return call.source;
+    if (call?.active && call.revision === revision) return call.source;
     if (runtime === 'daemon' || call) return { entry: 'background', action: 'sync' };
+    // Classify command positions only after consent, never retain raw arguments.
+    const index = process.argv[2] === '--safe-mode' ? 3 : 2;
+    const command = process.argv[index];
+    const subcommand = process.argv[index + 1];
     return {
       entry: 'cli',
       action:

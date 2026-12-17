@@ -1114,6 +1114,7 @@
   "archive.deleteConfirm.description.codeSession": "This will delete the session and remove the session branch's worktree directory on your machine.",
   "archive.deleteConfirm.title": "Delete permanently?",
   "archive.deleteFailed": "Failed to permanently delete the session",
+  "archive.saveFailed": "Could not save archive to disk",
   "archive.empty": "No archived sessions",
   "archive.emptyDescription": "Sessions you archive will appear here.",
   "archive.emptySearch": "No matching archived sessions",

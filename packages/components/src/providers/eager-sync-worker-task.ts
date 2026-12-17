@@ -1,4 +1,4 @@
-import { createStreamsAttribution, type CursorReason } from '@lody/shared/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { rendererStreamsHost } from '@/lib/streams-host';
 import { requirePlaintextWorkspaceStreamsContent } from '@lody/shared/workspace-streams-content';
 import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
@@ -33,6 +33,7 @@ if (typeof __LODY_ELECTRON_RENDERER__ !== 'undefined' && __LODY_ELECTRON_RENDERE
 export async function runEagerSyncWorkerTask(
   request: Extract<EagerSyncWorkerInput, { type: 'start' }>,
   deps: {
+    sharingRevision?: () => number | null;
     connection: LocalLoroDataPlaneConnection;
     auth(context?: EagerSyncAuthContext): Promise<string | undefined>;
     readSnapshot?: typeof readEagerSyncSnapshot;
@@ -101,16 +102,19 @@ export async function runEagerSyncWorkerTask(
       subscription = undefined;
     } else {
       const { streamUrl, shardUrls } = request.transport;
-      let cursorMiss: CursorReason | undefined;
+      const sharingRevision = deps.sharingRevision ?? (() => null);
+      const attribution = createStreamsAttribution(rendererStreamsHost(sharingRevision), {
+        target: streamUrl,
+        shardUrls,
+        fetch: deps.fetch,
+      });
       const restoredCursor = coveredEagerSyncCursor(
         cached,
         request.scope,
         request.roomId,
         streamUrl,
         doc,
-        (reason) => {
-          cursorMiss = reason;
-        }
+        (reason) => attribution.cursor(streamUrl, reason)
       );
       if (restoredCursor) await cursors.save(restoredCursor);
       transport = createStreamsCrdt({
@@ -119,12 +123,7 @@ export async function runEagerSyncWorkerTask(
         shardUrls: shardUrls ?? 'disabled',
         adapter: createLoroDocAdapter(doc),
         auth: deps.auth,
-        fetch: createStreamsAttribution(rendererStreamsHost(true), {
-          target: streamUrl,
-          shardUrls,
-          fetch: deps.fetch,
-          cursor: cursorMiss,
-        }).fetch,
+        fetch: attribution.fetch.forLoroStream(streamUrl),
         snapshotCodec: streamsSnapshotCodec,
         // This store is task-local. No durable cursor changes until the final
         // snapshot and progress commit together; failed tasks retain the old row.

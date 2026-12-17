@@ -992,6 +992,7 @@
   "archive.deleteConfirm.description.codeSession": "Эта сессия будет удалена, а каталог worktree ветки этой сессии на вашем компьютере будет удалён.",
   "archive.deleteConfirm.title": "Удалить навсегда?",
   "archive.deleteFailed": "Не удалось удалить сессию навсегда",
+  "archive.saveFailed": "Не удалось сохранить архив на диск",
   "archive.empty": "Нет архивированных сессий",
   "archive.emptyDescription": "Архивированные вами сессии появятся здесь.",
   "archive.emptySearch": "Подходящих архивированных сессий не найдено",

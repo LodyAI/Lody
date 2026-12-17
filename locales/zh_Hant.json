@@ -1224,6 +1224,7 @@
   "archive.deleteConfirm.description.codeSession": "此操作將刪除該工作階段，並移除您電腦上該分支的 worktree 目錄。",
   "archive.deleteConfirm.title": "確定要永久刪除嗎？",
   "archive.deleteFailed": "永久刪除工作階段失敗",
+  "archive.saveFailed": "無法將封存儲存至磁碟",
   "archive.empty": "沒有已封存的工作階段",
   "archive.emptyDescription": "您封存的工作階段會顯示在這裡。",
   "archive.emptySearch": "找不到相符的封存工作階段",

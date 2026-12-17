@@ -5,9 +5,9 @@ import {
 } from './sidebar-section-markers.stylex';
 import { sidebar } from './sidebar.tokens.stylex';
 import {
-  createContext,
-  useContext,
   useId,
+  useLayoutEffect,
+  useMemo,
   useState,
   type CSSProperties,
   type ReactElement,
@@ -37,7 +37,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useWorkingHandOver, WorkingStatusMark } from '@/ui/working-status-mark';
 import {
   sessionSendStatusAtomFamily,
@@ -1337,13 +1337,43 @@ export function SidebarRowActionButton({
   );
 }
 
+const EMPTY_IDLE_SET: ReadonlySet<string> = new Set();
+
 /**
  * Conversations that draw the display-only idle mark (Focus or pinned, quiet for
- * seven days, not working and not waiting). `loro-app-sidebar.tsx` provides it,
- * stable by content, from the shared Status view rule; rows read it in the end
- * slot so every organize mode marks the same conversations.
+ * seven days, not working and not waiting). `loro-app-sidebar.tsx` syncs it via
+ * {@link SidebarIdleSessionsSync} from the shared Status view rule; rows read it
+ * per row so idle flips do not re-render unrelated rows.
  */
-export const SidebarIdleSessionsContext = createContext<ReadonlySet<string>>(new Set());
+export const sidebarIdleSessionIdsAtom = atom<ReadonlySet<string>>(EMPTY_IDLE_SET);
+
+/** Leaf sync node so idle-set updates only wake rows whose idle status flipped. */
+export function SidebarIdleSessionsSync({
+  idleSessionIds,
+}: {
+  idleSessionIds: ReadonlySet<string>;
+}) {
+  const setIdleSessionIds = useSetAtom(sidebarIdleSessionIdsAtom);
+  useLayoutEffect(() => {
+    setIdleSessionIds(idleSessionIds);
+  }, [idleSessionIds, setIdleSessionIds]);
+  useLayoutEffect(
+    () => () => {
+      setIdleSessionIds(EMPTY_IDLE_SET);
+    },
+    [setIdleSessionIds]
+  );
+  return null;
+}
+
+function useSidebarRowIdle(sessionId?: string): boolean {
+  return useAtomValue(
+    useMemo(
+      () => atom((get) => Boolean(sessionId && get(sidebarIdleSessionIdsAtom).has(sessionId))),
+      [sessionId]
+    )
+  );
+}
 
 /** The low-emphasis idle mark: a faint moon left of the row's resting content. */
 export function SessionRowIdleMark() {
@@ -1465,7 +1495,7 @@ export function SidebarRowEndSlot({
     });
   // Idle is the quietest fact a row carries: any status mark replaces it, and it
   // sits beside (never instead of) the resting metrics.
-  const idle = useContext(SidebarIdleSessionsContext).has(sessionId ?? '');
+  const idle = useSidebarRowIdle(sessionId);
   const restWithIdle =
     idle && restIcon ? (
       <span {...stylex.props(rowParts.idleMark)}>

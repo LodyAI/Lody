@@ -1,3 +1,4 @@
+import { enableStreamsSharing } from '../src/lib/streams-host';
 import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
@@ -212,6 +213,11 @@ afterEach(async () => {
 
 describe('renderer Streams checkpoints are bound to the replica that loaded them', () => {
   it.each(['meta', 'flock'] as const)('resumes %s after a gateway alias switch', async (kind) => {
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), { localStorage: { getItem: () => null } })
+    );
+    const stop = enableStreamsSharing();
     const server = createMetaServer();
     const workspace = `alias-${++sequence}` as WorkspaceId;
     const sync = async (tab: Tab, baseUrl: string) => {
@@ -238,7 +244,11 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
       await tab.repo.flush();
     };
     const first = await openTab(workspace);
-    await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    try {
+      await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    } finally {
+      stop();
+    }
     expect(
       server.diagnosticHeaders.some(
         (headers) =>

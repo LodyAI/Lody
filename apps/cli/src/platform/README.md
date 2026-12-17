@@ -76,6 +76,16 @@ the running JS context across rooms. Each room or adapter has its own random
 `cursor` describes a known reason for bootstrap. Missing fields are unknown.
 Never use these headers for access decisions or add user, room or device IDs.
 
+Local composition and usage-sharing opt-out omit the entire context header.
+The stable client declaration carries only the product, runtime, platform and
+versions. The CLI observes the shared preference file and checks the two
+environment overrides at send time. An unreferenced file stat every 500 ms
+backs up the directory watcher if the filesystem drops a change notification.
+The renderer propagates preference changes to active cloud prefetch workers.
+Re-enabling starts a new correlation window.
+GET of the latest snapshot omits both headers so fetch can follow the 307
+without passing diagnostic fields to the redirect destination.
+
 Node can declare the stable client on WS upgrade. Browsers can only tag the
 HTTP probe and subsequent HTTP reads. The local SDK patches distinguish WS
 catch-up from ordinary replay without altering v1/v1.1 frames or URLs.

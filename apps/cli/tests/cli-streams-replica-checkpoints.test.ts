@@ -1474,6 +1474,9 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
   });
 
   it('ignores unbarriered process cursor saves and recovers via bootstrap from an uncovered process cursor row', async () => {
+    vi.stubEnv('LODY_PLATFORM', 'cloud');
+    vi.stubEnv('DO_NOT_TRACK', undefined);
+    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
     const docId = 'session-oneshot-uncovered-process-cursor';
     const remote = new LoroDoc();
     remote.setPeerId('1');
