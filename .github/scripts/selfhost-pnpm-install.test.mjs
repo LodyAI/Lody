@@ -9,6 +9,7 @@ import {
   isTransientPnpmInstallError,
   mergeCatalogFromOss,
   mergeMinimumReleaseAgeExcludeFromOss,
+  mergePatchedDependenciesFromOss,
   parseSelfhostPnpmInstallArgs,
   stripSkippedPostinstallPackages,
 } from './selfhost-pnpm-install.mjs';
@@ -323,4 +324,33 @@ await test('installSelfhostWorkspace temporarily syncs lody-oss catalog and mini
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+await test('mergePatchedDependenciesFromOss adds missing OSS patches under lody-oss/ without overwriting private patches', () => {
+  const privateYaml = [
+    'patchedDependencies:',
+    "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+    '  glob@13.0.1: lody-oss/patches/glob@13.0.1.patch',
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'patchedDependencies:',
+    "  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch",
+    "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+    '  glob@13.0.1: patches/glob@13.0.1.patch',
+    '',
+  ].join('\n');
+
+  const merged = mergePatchedDependenciesFromOss(privateYaml, ossYaml);
+  assert.equal(merged.changed, true);
+  assert.equal(
+    merged.content,
+    [
+      'patchedDependencies:',
+      "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+      '  glob@13.0.1: lody-oss/patches/glob@13.0.1.patch',
+      "  '@loro-dev/streams-crdt@0.26.2': lody-oss/patches/@loro-dev__streams-crdt@0.26.2.patch",
+      '',
+    ].join('\n')
+  );
 });
