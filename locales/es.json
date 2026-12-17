@@ -7719,6 +7719,7 @@
   "workflow.newSlugPlaceholder": "nombre-nuevo",
   "workflow.slugInvalid": "Usa solo minúsculas, dígitos y guiones",
   "workflow.skipHint": "Déjalo vacío para omitir este elemento",
+  "extensions.excalidraw.description": "Abre y edita dibujos .excalidraw en los archivos de la sesión.",
   "extensions.worktrees.noRepository": "Este proyecto no tiene un repositorio Git asociado.",
   "extensions.worktrees.loading": "Cargando árboles de trabajo…",
   "extensions.worktrees.unavailable": "El estado de los árboles de trabajo no está disponible: {{reason}}.",

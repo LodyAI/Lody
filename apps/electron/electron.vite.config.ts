@@ -17,6 +17,7 @@ import {
 } from '../../packages/components/vite-renderer-bundle-aliases'
 import { componentsStylexOptions } from '../../packages/components/stylex-options'
 import { emojibaseAssetsPlugin } from '../../packages/components/vite-emojibase-assets'
+import { excalidrawFontsPlugin } from '../../packages/components/vite-excalidraw-fonts'
 import { bootShellPlugin } from '../../packages/components/vite-boot-shell'
 import { preservePdfWorkerExports } from '../../packages/components/vite-pdf-worker'
 
@@ -216,6 +217,7 @@ export default defineConfig((context) => {
         // The desktop app must work with no network, so the emoji picker's
         // dataset ships in the bundle instead of being fetched from a CDN.
         emojibaseAssetsPlugin(),
+        excalidrawFontsPlugin(),
         mermaidLazyBoundaryGuardPlugin(),
         // Paints the window's first frame before the renderer bundle has run.
         bootShellPlugin()

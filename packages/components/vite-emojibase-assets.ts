@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Plugin } from 'vite';
+import { bundledAssetsPlugin } from './vite-bundled-assets';
 import { EMOJIBASE_ASSET_DIRECTORY, EMOJIBASE_BUNDLED_LOCALES } from './src/lib/emojibase-assets';
 
 /**
@@ -119,49 +120,5 @@ export function buildEmojibaseAssets(resolveFrom: string = import.meta.url): Emo
 }
 
 export function emojibaseAssetsPlugin(): Plugin {
-  const assets = buildEmojibaseAssets();
-  const byUrlPath = new Map(assets.map((asset) => [`/${asset.fileName}`, asset]));
-  let isServing = false;
-
-  return {
-    name: 'lody-emojibase-assets',
-    configResolved(config) {
-      isServing = config.command === 'serve';
-    },
-    async buildStart() {
-      // The dev server has no bundle to emit into — it serves the same paths
-      // through the middleware below — and calling `emitFile` there only logs
-      // "not supported in serve mode" on every reload.
-      if (isServing) return;
-      // Emitted with an explicit `fileName` so the locale directory survives
-      // into the output; a hashed asset name would not match the URL the
-      // picker builds.
-      await Promise.all(
-        assets.map(async (asset) =>
-          this.emitFile({
-            type: 'asset',
-            fileName: asset.fileName,
-            source: await asset.read(),
-          })
-        )
-      );
-    },
-    configureServer(server) {
-      server.middlewares.use((request, response, next) => {
-        const requestPath = request.url?.split('?')[0];
-        const asset = requestPath ? byUrlPath.get(requestPath) : undefined;
-        if (!asset) {
-          next();
-          return;
-        }
-        void asset.read().then(
-          (contents) => {
-            response.setHeader('Content-Type', 'application/json');
-            response.end(contents);
-          },
-          () => next()
-        );
-      });
-    },
-  };
+  return bundledAssetsPlugin('lody-emojibase-assets', buildEmojibaseAssets(), 'application/json');
 }

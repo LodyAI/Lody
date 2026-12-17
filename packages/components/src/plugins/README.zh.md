@@ -4,7 +4,7 @@
 
 扩展由产品维护并静态编译。`builtins/catalog.ts` 直接导入客户端定义；manifest 和机器 catalog 不构成代码加载授权。不提供第三方包安装、npm 分发、机器包同步、动态模块执行或公共 SDK 兼容承诺。
 
-工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
+工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees、Aqua、Inline Attachments、Pulse、InstaBox 和 Excalidraw），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
 
 声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
 
@@ -33,6 +33,8 @@
 Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时提供侧栏和命令面板入口。项目页使用独立地址和切换器。Session 面板用 `?panel=<pluginId>:<panelId>` 打开，宽屏与会话并列，窄屏使用抽屉。`lody.screens.setParams` 更新当前 screen 查询参数。
 
 用 `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })` 注册文本编辑器。文件后缀匹配忽略大小写。原有查看器通过 `FileEditorProps` 传入 `session`、`path`、完整的 `text` 和 `active`。仅在提供 `onChange` 时可编辑，调用它并传入修改后的全文即可沿用宿主的保存流程。可预览的文本附件只读，`path` 为文件名。二进制、分页和截断内容保留原有查看器。预览开关可切回源码。
+
+在**设置 → 插件**中启用 [`builtins/excalidraw`](builtins/excalidraw) 后，插件会注册上述编辑器。画板按需加载，字体随应用打包。空文件会打开为空白画板。本地编辑保留撤销历史，收到外部文件更新后重新加载画板。「添加到聊天」会把路径和选中元素的 ID 加入会话草稿。请先保存本地编辑，再让 Agent 修改文件。
 
 离线界面优先使用 `lodyQueries`。`sessionSetAnnotation` 和 `projectSetAnnotation` 接受 `{ value }`，限制为 4 KiB UTF-8 JSON。宿主选择扩展命名空间；摘要通过 `annotations[pluginId]` 暴露值。
 

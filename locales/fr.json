@@ -7719,6 +7719,7 @@
   "workflow.newSlugPlaceholder": "nouveau-nom",
   "workflow.slugInvalid": "Utilisez des minuscules, des chiffres et des traits d'union",
   "workflow.skipHint": "Laissez vide pour ignorer cet élément",
+  "extensions.excalidraw.description": "Ouvrez et modifiez les dessins .excalidraw dans les fichiers de session.",
   "extensions.worktrees.noRepository": "Aucun dépôt Git n’est associé à ce projet.",
   "extensions.worktrees.loading": "Chargement des worktrees…",
   "extensions.worktrees.unavailable": "L’état des worktrees est indisponible : {{reason}}.",

@@ -111,6 +111,7 @@
   "workflow.newSlugPlaceholder": "new-name",
   "workflow.slugInvalid": "Use lowercase letters, digits and hyphens",
   "workflow.skipHint": "Leave it empty to skip this one",
+  "extensions.excalidraw.description": "Open and edit .excalidraw drawings in session files.",
   "extensions.worktrees.noRepository": "This project has no Git repository attached.",
   "extensions.worktrees.loading": "Loading worktrees…",
   "extensions.worktrees.unavailable": "Worktree state is unavailable: {{reason}}.",

@@ -89,6 +89,7 @@
   "workflow.newSlugPlaceholder": "新名稱",
   "workflow.slugInvalid": "只能使用小寫字母、數字和連字號",
   "workflow.skipHint": "留空則跳過這一項",
+  "extensions.excalidraw.description": "在工作階段檔案中開啟和編輯 .excalidraw 畫板。",
   "extensions.worktrees.noRepository": "此專案未關聯 Git 儲存庫。",
   "extensions.worktrees.loading": "正在載入工作樹…",
   "extensions.worktrees.unavailable": "工作樹狀態無法使用：{{reason}}。",

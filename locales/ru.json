@@ -7859,6 +7859,7 @@
   "workflow.newSlugPlaceholder": "новое-имя",
   "workflow.slugInvalid": "Используйте строчные буквы, цифры и дефисы",
   "workflow.skipHint": "Оставьте пустым, чтобы пропустить",
+  "extensions.excalidraw.description": "Открывайте и редактируйте рисунки .excalidraw в файлах сеанса.",
   "extensions.worktrees.noRepository": "К этому проекту не подключён репозиторий Git.",
   "extensions.worktrees.loading": "Загрузка рабочих деревьев…",
   "extensions.worktrees.unavailable": "Состояние рабочих деревьев недоступно: {{reason}}.",

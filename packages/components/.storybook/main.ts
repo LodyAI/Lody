@@ -6,6 +6,7 @@ import stylex from '@stylexjs/unplugin';
 import wasm from 'vite-plugin-wasm';
 import { componentsStylexOptions as stylexOptions } from '../stylex-options';
 import { emojibaseAssetsPlugin } from '../vite-emojibase-assets';
+import { excalidrawFontsPlugin } from '../vite-excalidraw-fonts';
 import { loroCrdtWasmUrlWorkaround } from '../vite-wasm-workarounds.ts';
 import { preservePdfWorkerExports } from '../vite-pdf-worker';
 
@@ -75,6 +76,7 @@ const config: StorybookConfig = {
     // Serves `/emojibase/<locale>/{data,messages}.json` in dev so the picker's
     // bundled-dataset URL contract holds here too, not only in app builds.
     viteConfig.plugins.push(emojibaseAssetsPlugin());
+    viteConfig.plugins.push(excalidrawFontsPlugin());
     viteConfig.plugins.push({
       name: 'storybook-native-module-initialization',
       enforce: 'post',

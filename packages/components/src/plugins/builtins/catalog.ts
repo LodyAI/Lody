@@ -1,3 +1,5 @@
+import i18next from 'i18next';
+import excalidraw from './excalidraw';
 import worktrees from './worktrees';
 import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
@@ -19,6 +21,7 @@ const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze
   'inline-attachments': false,
   pulse: false,
   instabox: false,
+  excalidraw: false,
 });
 
 function defaultBuiltinEnabled(pluginId: string): boolean {
@@ -223,6 +226,20 @@ export function builtinClientCatalog(
       { definition: worktrees }
     ),
     builtin(aquaManifest, {}),
+    builtin(
+      {
+        id: 'excalidraw',
+        version: '0.1.0',
+        title: 'Excalidraw',
+        description: i18next.t(
+          'extensions.excalidraw.description',
+          'Open and edit .excalidraw drawings in session files.'
+        ),
+        author: { name: 'Lody', official: true },
+        stage: 'experimental',
+      },
+      { definition: excalidraw }
+    ),
     builtin(
       {
         id: 'inline-attachments',

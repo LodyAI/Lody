@@ -7718,6 +7718,7 @@
   "workflow.newSlugPlaceholder": "新しい名前",
   "workflow.slugInvalid": "小文字・数字・ハイフンのみ使用できます",
   "workflow.skipHint": "空欄にするとこの項目をスキップします",
+  "extensions.excalidraw.description": "セッションのファイルで .excalidraw 図面を開いて編集できます。",
   "extensions.worktrees.noRepository": "このプロジェクトにはGitリポジトリが接続されていません。",
   "extensions.worktrees.loading": "ワークツリーを読み込み中…",
   "extensions.worktrees.unavailable": "ワークツリーの状態を取得できません: {{reason}}。",

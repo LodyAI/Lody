@@ -111,6 +111,7 @@
   "workflow.newSlugPlaceholder": "新名称",
   "workflow.slugInvalid": "只能使用小写字母、数字和连字符",
   "workflow.skipHint": "留空则跳过这一项",
+  "extensions.excalidraw.description": "在会话文件中打开和编辑 .excalidraw 画板。",
   "extensions.worktrees.noRepository": "此项目未关联 Git 仓库。",
   "extensions.worktrees.loading": "正在加载工作树…",
   "extensions.worktrees.unavailable": "工作树状态不可用：{{reason}}。",

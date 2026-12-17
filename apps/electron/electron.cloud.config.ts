@@ -22,6 +22,7 @@ import {
   rendererBundleAliases
 } from '../../packages/components/vite-renderer-bundle-aliases'
 import { emojibaseAssetsPlugin } from '../../packages/components/vite-emojibase-assets'
+import { excalidrawFontsPlugin } from '../../packages/components/vite-excalidraw-fonts'
 import { cloudRendererCspHtmlPlugin } from './renderer-csp'
 import { resolveCloudElectronUpdateConfig } from './sparkle-packaging.mjs'
 import { resolveElectronReleaseProfile } from './release-profile.mjs'
@@ -343,6 +344,7 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
         react(),
         wasm(),
         emojibaseAssetsPlugin(),
+        excalidrawFontsPlugin(),
         mermaidLazyBoundaryGuardPlugin(),
         bootShellPlugin()
       ]

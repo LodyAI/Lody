@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T08:19:21.271Z",
+  "generatedAt": "2026-12-17T11:35:38.496Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -425,6 +425,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
         "2.12.0",
         "2.12.1",
         "2.14.0"
+      ]
+    },
+    {
+      "id": "pkg-antfu-install-pkg-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@antfu/install-pkg",
+      "license": "MIT",
+      "homepage": "https://github.com/antfu-collective/install-pkg#readme",
+      "author": "Anthony Fu",
+      "description": "Install package programmatically.",
+      "versions": [
+        "2.1.0"
       ]
     },
     {
@@ -1278,6 +1291,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-braintree-sanitize-url-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@braintree/sanitize-url",
+      "license": "MIT",
+      "homepage": "https://github.com/braintree/sanitize-url#readme",
+      "description": "A url sanitizer",
+      "versions": [
+        "6.0.2",
+        "7.1.2"
+      ]
+    },
+    {
       "id": "pkg-capacitor-android-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -1489,9 +1515,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "name": "@chevrotain/cst-dts-gen",
       "license": "Apache-2.0",
       "homepage": "https://github.com/Chevrotain/chevrotain#readme",
-      "description": "Generates type definitions for chevrotain CST nodes",
+      "description": "Generates type definitions for Chevrotain CST nodes",
       "versions": [
-        "10.5.0"
+        "10.5.0",
+        "11.0.3"
       ]
     },
     {
@@ -1503,7 +1530,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/Chevrotain/chevrotain#readme",
       "description": "Grammar AST structure for Chevrotain Parsers",
       "versions": [
-        "10.5.0"
+        "10.5.0",
+        "11.0.3"
+      ]
+    },
+    {
+      "id": "pkg-chevrotain-regexp-to-ast-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@chevrotain/regexp-to-ast",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Chevrotain/chevrotain#readme",
+      "description": "Parses a Regular Expression and outputs an AST",
+      "versions": [
+        "11.0.3"
       ]
     },
     {
@@ -1516,7 +1556,9 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Shahar Soel",
       "description": "Type Signatures and API Website for Chevrotain",
       "versions": [
-        "10.5.0"
+        "10.5.0",
+        "11.0.3",
+        "11.1.2"
       ]
     },
     {
@@ -1529,7 +1571,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Shahar Soel",
       "description": "common utilities",
       "versions": [
-        "10.5.0"
+        "10.5.0",
+        "11.0.3"
       ]
     },
     {
@@ -2467,6 +2510,67 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-excalidraw-excalidraw-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@excalidraw/excalidraw",
+      "license": "MIT",
+      "homepage": "https://github.com/excalidraw/excalidraw/tree/master/packages/excalidraw",
+      "description": "Excalidraw as a React component",
+      "versions": [
+        "0.18.1"
+      ]
+    },
+    {
+      "id": "pkg-excalidraw-laser-pointer-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@excalidraw/laser-pointer",
+      "license": "MIT",
+      "homepage": "https://www.npmjs.com/package/@excalidraw/laser-pointer",
+      "description": "Generate outline for laser pointer tool",
+      "versions": [
+        "1.3.1"
+      ]
+    },
+    {
+      "id": "pkg-excalidraw-markdown-to-text-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@excalidraw/markdown-to-text",
+      "license": "MIT",
+      "homepage": "https://github.com/danestves/markdown-to-text.git",
+      "author": "Daniel Esteves",
+      "description": "Parse the markdown and returns a string",
+      "versions": [
+        "0.1.2"
+      ]
+    },
+    {
+      "id": "pkg-excalidraw-mermaid-to-excalidraw-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@excalidraw/mermaid-to-excalidraw",
+      "license": "MIT",
+      "homepage": "https://www.npmjs.com/package/@excalidraw/mermaid-to-excalidraw",
+      "description": "Mermaid to Excalidraw Diagrams",
+      "versions": [
+        "2.2.2"
+      ]
+    },
+    {
+      "id": "pkg-excalidraw-random-username-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@excalidraw/random-username",
+      "license": "MIT",
+      "homepage": "https://github.com/excalidraw/random-username#readme",
+      "author": "dwelle",
+      "versions": [
+        "1.1.0"
+      ]
+    },
+    {
       "id": "pkg-extend-ai-react-docx-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -2686,6 +2790,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "React Hook Form validation resolvers: Yup, Joi, Superstruct, Zod, Vest, Class Validator, io-ts, Nope, computed-types, TypeBox, arktype, Typanion, Effect-TS and VineJS",
       "versions": [
         "5.2.2"
+      ]
+    },
+    {
+      "id": "pkg-iconify-types-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@iconify/types",
+      "license": "MIT",
+      "homepage": "https://github.com/iconify/iconify",
+      "author": "Vjacheslav Trushkin",
+      "description": "Types for Iconify data",
+      "versions": [
+        "2.0.0"
+      ]
+    },
+    {
+      "id": "pkg-iconify-utils-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@iconify/utils",
+      "license": "MIT",
+      "homepage": "https://iconify.design/docs/libraries/utils/",
+      "author": "Vjacheslav Trushkin",
+      "description": "Common functions for working with Iconify icon sets used by various packages.",
+      "versions": [
+        "3.1.8"
       ]
     },
     {
@@ -3437,6 +3567,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/prosekit/meowdown#readme",
       "versions": [
         "0.59.0"
+      ]
+    },
+    {
+      "id": "pkg-mermaid-js-parser-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@mermaid-js/parser",
+      "license": "MIT",
+      "homepage": "https://github.com/mermaid-js/mermaid/tree/develop/packages/mermaid/parser/#readme",
+      "author": "Yokozuna59",
+      "description": "MermaidJS parser",
+      "versions": [
+        "0.6.3",
+        "1.2.1"
       ]
     },
     {
@@ -4341,6 +4485,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.1",
         "1.1.3",
         "1.1.4"
       ]
@@ -4364,6 +4510,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.2",
         "1.1.7"
       ]
     },
@@ -4386,6 +4533,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.1",
         "1.1.7",
         "1.1.10"
       ]
@@ -4398,6 +4546,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.1",
         "1.1.2",
         "1.1.3"
       ]
@@ -4410,6 +4560,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.1",
         "1.1.2",
         "1.1.3",
         "1.1.4"
@@ -4434,6 +4586,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
         "1.1.1",
         "1.1.2"
       ]
@@ -4446,6 +4599,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.5",
         "1.1.11"
       ]
     },
@@ -4468,6 +4622,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.1",
         "1.1.3"
       ]
     },
@@ -4479,6 +4634,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.2",
         "1.1.7"
       ]
     },
@@ -4490,6 +4646,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.0",
         "1.1.1",
         "1.1.2"
       ]
@@ -4513,6 +4671,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.6",
         "1.1.15"
       ]
     },
@@ -4524,6 +4683,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.2.2",
         "1.2.8"
       ]
     },
@@ -4535,6 +4695,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.4",
         "1.1.9"
       ]
     },
@@ -4546,6 +4707,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.2",
         "1.1.5"
       ]
     },
@@ -4557,6 +4720,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.1",
+        "2.0.2",
         "2.1.3",
         "2.1.4",
         "2.1.6"
@@ -4570,6 +4735,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.2",
         "1.1.11",
         "1.1.13"
       ]
@@ -4593,9 +4759,22 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.1",
+        "1.1.2",
         "1.2.3",
         "1.2.4",
         "1.3.0"
+      ]
+    },
+    {
+      "id": "pkg-radix-ui-react-tabs-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@radix-ui/react-tabs",
+      "license": "MIT",
+      "homepage": "https://radix-ui.com/primitives",
+      "versions": [
+        "1.0.2"
       ]
     },
     {
@@ -4639,6 +4818,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.0",
         "1.1.1",
         "1.1.2"
       ]
@@ -4651,6 +4832,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.0",
         "1.2.2",
         "1.2.3"
       ]
@@ -4675,6 +4858,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.0",
         "1.1.1"
       ]
     },
@@ -4686,6 +4870,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.0.0",
+        "1.1.0",
         "1.1.1",
         "1.1.2"
       ]
@@ -4698,6 +4884,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.0",
         "1.1.1"
       ]
     },
@@ -4709,6 +4896,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.0",
         "1.1.1"
       ]
     },
@@ -4731,6 +4919,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://radix-ui.com/primitives",
       "versions": [
+        "1.1.0",
         "1.1.1"
       ]
     },
@@ -5665,6 +5854,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-types-d3-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3",
+      "description": "TypeScript definitions for d3",
+      "versions": [
+        "7.4.3"
+      ]
+    },
+    {
       "id": "pkg-types-d3-array-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -5674,6 +5875,42 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for d3-array",
       "versions": [
         "3.2.2"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-axis-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-axis",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-axis",
+      "description": "TypeScript definitions for d3-axis",
+      "versions": [
+        "3.0.6"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-brush-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-brush",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-brush",
+      "description": "TypeScript definitions for d3-brush",
+      "versions": [
+        "3.0.6"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-chord-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-chord",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-chord",
+      "description": "TypeScript definitions for d3-chord",
+      "versions": [
+        "3.0.6"
       ]
     },
     {
@@ -5689,6 +5926,66 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-types-d3-contour-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-contour",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-contour",
+      "description": "TypeScript definitions for d3-contour",
+      "versions": [
+        "3.0.6"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-delaunay-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-delaunay",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-delaunay",
+      "description": "TypeScript definitions for d3-delaunay",
+      "versions": [
+        "6.0.4"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-dispatch-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-dispatch",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-dispatch",
+      "description": "TypeScript definitions for d3-dispatch",
+      "versions": [
+        "3.0.7"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-drag-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-drag",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-drag",
+      "description": "TypeScript definitions for d3-drag",
+      "versions": [
+        "3.0.7"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-dsv-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-dsv",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-dsv",
+      "description": "TypeScript definitions for d3-dsv",
+      "versions": [
+        "3.0.7"
+      ]
+    },
+    {
       "id": "pkg-types-d3-ease-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -5698,6 +5995,66 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for d3-ease",
       "versions": [
         "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-fetch-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-fetch",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-fetch",
+      "description": "TypeScript definitions for d3-fetch",
+      "versions": [
+        "3.0.7"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-force-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-force",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-force",
+      "description": "TypeScript definitions for d3-force",
+      "versions": [
+        "3.0.10"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-format-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-format",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-format",
+      "description": "TypeScript definitions for d3-format",
+      "versions": [
+        "3.0.4"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-geo-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-geo",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-geo",
+      "description": "TypeScript definitions for d3-geo",
+      "versions": [
+        "3.1.1"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-hierarchy-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-hierarchy",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-hierarchy",
+      "description": "TypeScript definitions for d3-hierarchy",
+      "versions": [
+        "3.1.7"
       ]
     },
     {
@@ -5725,6 +6082,42 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-types-d3-polygon-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-polygon",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-polygon",
+      "description": "TypeScript definitions for d3-polygon",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-quadtree-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-quadtree",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-quadtree",
+      "description": "TypeScript definitions for d3-quadtree",
+      "versions": [
+        "3.0.6"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-random-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-random",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-random",
+      "description": "TypeScript definitions for d3-random",
+      "versions": [
+        "3.0.4"
+      ]
+    },
+    {
       "id": "pkg-types-d3-scale-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -5734,6 +6127,30 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for d3-scale",
       "versions": [
         "4.0.9"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-scale-chromatic-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-scale-chromatic",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-scale-chromatic",
+      "description": "TypeScript definitions for d3-scale-chromatic",
+      "versions": [
+        "3.1.0"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-selection-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-selection",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-selection",
+      "description": "TypeScript definitions for d3-selection",
+      "versions": [
+        "3.0.14"
       ]
     },
     {
@@ -5761,6 +6178,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-types-d3-time-format-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-time-format",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-time-format",
+      "description": "TypeScript definitions for d3-time-format",
+      "versions": [
+        "4.0.3"
+      ]
+    },
+    {
       "id": "pkg-types-d3-timer-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -5770,6 +6199,30 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for d3-timer",
       "versions": [
         "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-transition-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-transition",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-transition",
+      "description": "TypeScript definitions for d3-transition",
+      "versions": [
+        "3.0.9"
+      ]
+    },
+    {
+      "id": "pkg-types-d3-zoom-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/d3-zoom",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-zoom",
+      "description": "TypeScript definitions for d3-zoom",
+      "versions": [
+        "3.0.9"
       ]
     },
     {
@@ -5830,6 +6283,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for estree-jsx",
       "versions": [
         "1.0.5"
+      ]
+    },
+    {
+      "id": "pkg-types-geojson-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/geojson",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/geojson",
+      "description": "TypeScript definitions for geojson",
+      "versions": [
+        "7946.0.16"
       ]
     },
     {
@@ -6076,6 +6541,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A structuredClone polyfill",
       "versions": [
         "1.3.0"
+      ]
+    },
+    {
+      "id": "pkg-upsetjs-venn-js-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@upsetjs/venn.js",
+      "license": "MIT",
+      "homepage": "https://github.com/upsetjs/venn.js",
+      "author": "Ben Frederickson",
+      "description": "Area Proportional Venn and Euler Diagrams",
+      "versions": [
+        "2.0.0"
       ]
     },
     {
@@ -6643,6 +7121,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-anymatch-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "anymatch",
+      "license": "ISC",
+      "homepage": "https://github.com/micromatch/anymatch",
+      "author": "Elan Shanker",
+      "description": "Matches strings against configurable strings, globs, regular expressions, and/or functions",
+      "versions": [
+        "3.1.3"
+      ]
+    },
+    {
       "id": "pkg-argparse-python-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -6922,6 +7413,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-binary-extensions-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "binary-extensions",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/binary-extensions#readme",
+      "author": "Sindre Sorhus",
+      "description": "List of binary file extensions",
+      "versions": [
+        "2.3.0"
+      ]
+    },
+    {
       "id": "pkg-bl-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -6994,6 +7498,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A BroadcastChannel that works in New Browsers, Old Browsers, WebWorkers, NodeJs, Deno and iframes",
       "versions": [
         "7.3.0"
+      ]
+    },
+    {
+      "id": "pkg-browser-fs-access-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "browser-fs-access",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/GoogleChromeLabs/browser-fs-access#readme",
+      "author": "Thomas Steiner",
+      "description": "File System Access API with legacy fallback in the browser.",
+      "versions": [
+        "0.29.1"
       ]
     },
     {
@@ -7202,6 +7719,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-canvas-roundrect-polyfill-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "canvas-roundrect-polyfill",
+      "license": "MIT",
+      "homepage": "https://github.com/Kaiido/roundRect#readme",
+      "description": "CanvasRenderingContext2D.roundRect() and Path2D.roundRect() polyfill",
+      "versions": [
+        "0.0.1"
+      ]
+    },
+    {
       "id": "pkg-cborg-apache-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -7328,7 +7857,21 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Shahar Soel",
       "description": "Chevrotain is a high performance fault tolerant javascript parsing DSL for building recursive decent parsers",
       "versions": [
-        "10.5.0"
+        "10.5.0",
+        "11.0.3"
+      ]
+    },
+    {
+      "id": "pkg-chevrotain-allstar-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "chevrotain-allstar",
+      "license": "MIT",
+      "homepage": "https://github.com/langium/chevrotain-allstar#readme",
+      "author": "TypeFox",
+      "description": "LL(*) lookahead strategy for the Chevrotain parser library",
+      "versions": [
+        "0.3.1"
       ]
     },
     {
@@ -7341,6 +7884,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Paul Miller",
       "description": "Minimal and efficient cross-platform file watching library",
       "versions": [
+        "3.6.0",
         "4.0.3",
         "5.0.0"
       ]
@@ -7434,6 +7978,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Luke Edwards",
       "description": "A tiny (239B) utility for constructing className strings conditionally.",
       "versions": [
+        "1.1.1",
         "2.1.1"
       ]
     },
@@ -7512,6 +8057,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "the complete solution for node.js command-line programs",
       "versions": [
         "2.20.3",
+        "7.2.0",
         "8.3.0",
         "12.1.0"
       ]
@@ -7710,6 +8256,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-cose-base-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "cose-base",
+      "license": "MIT",
+      "homepage": "https://github.com/iVis-at-Bilkent/cose-base#readme",
+      "description": "Core module for compound spring embedder based layout styles",
+      "versions": [
+        "1.0.3",
+        "2.2.0"
+      ]
+    },
+    {
       "id": "pkg-cpu-features-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -7720,6 +8279,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A simple binding to Google's cpu_features library for obtaining information about installed CPU(s)",
       "versions": [
         "0.0.10"
+      ]
+    },
+    {
+      "id": "pkg-crc-32-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "crc-32",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/SheetJS/js-crc32#readme",
+      "author": "sheetjs",
+      "description": "Pure-JS CRC-32",
+      "versions": [
+        "0.3.0"
       ]
     },
     {
@@ -7746,6 +8318,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Trigger functions and/or evaluate cron expressions in JavaScript. No dependencies. Most features. All environments.",
       "versions": [
         "10.0.1"
+      ]
+    },
+    {
+      "id": "pkg-cross-env-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "cross-env",
+      "license": "MIT",
+      "homepage": "https://github.com/kentcdodds/cross-env#readme",
+      "author": "Kent C. Dodds",
+      "description": "Run scripts that set and use environment variables across platforms",
+      "versions": [
+        "7.0.3"
       ]
     },
     {
@@ -7812,6 +8397,56 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-cytoscape-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "cytoscape",
+      "license": "MIT",
+      "homepage": "http://js.cytoscape.org",
+      "description": "Graph theory (a.k.a. network) library for analysis and visualisation",
+      "versions": [
+        "3.35.1"
+      ]
+    },
+    {
+      "id": "pkg-cytoscape-cose-bilkent-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "cytoscape-cose-bilkent",
+      "license": "MIT",
+      "homepage": "https://github.com/cytoscape/cytoscape.js-cose-bilkent",
+      "description": "The CoSE layout for Cytoscape.js by Bilkent with enhanced compound node placement",
+      "versions": [
+        "4.1.0"
+      ]
+    },
+    {
+      "id": "pkg-cytoscape-fcose-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "cytoscape-fcose",
+      "license": "MIT",
+      "homepage": "https://github.com/iVis-at-Bilkent/cytoscape.js-fcose",
+      "author": "iVis-at-Bilkent",
+      "description": "The fCoSE layout for Cytoscape.js by Bilkent with fast compound node placement",
+      "versions": [
+        "2.2.0"
+      ]
+    },
+    {
+      "id": "pkg-d3-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3",
+      "license": "ISC",
+      "homepage": "https://d3js.org",
+      "author": "Mike Bostock",
+      "description": "Data-Driven Documents",
+      "versions": [
+        "7.9.2"
+      ]
+    },
+    {
       "id": "pkg-d3-array-isc",
       "kind": "package",
       "scope": "production-dependency",
@@ -7821,7 +8456,60 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Array manipulation, ordering, searching, summarizing, etc.",
       "versions": [
-        "3.2.4"
+        "3.2.4",
+        "3.2.5"
+      ]
+    },
+    {
+      "id": "pkg-d3-array-bsd-3-clause",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-array",
+      "license": "BSD-3-Clause",
+      "homepage": "https://d3js.org/d3-array/",
+      "author": "Mike Bostock",
+      "description": "Array manipulation, ordering, searching, summarizing, etc.",
+      "versions": [
+        "2.12.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-axis-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-axis",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-axis/",
+      "author": "Mike Bostock",
+      "description": "Displays automatic reference lines for scales.",
+      "versions": [
+        "3.0.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-brush-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-brush",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-brush/",
+      "author": "Mike Bostock",
+      "description": "Select a one- or two-dimensional region using the mouse or touch.",
+      "versions": [
+        "3.0.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-chord-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-chord",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-chord/",
+      "author": "Mike Bostock",
+      "description": "Visualize relationships or network flow with an aesthetically-pleasing circular layout.",
+      "versions": [
+        "3.0.2"
       ]
     },
     {
@@ -7834,7 +8522,73 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Color spaces! RGB, HSL, Cubehelix, Lab and HCL (Lch).",
       "versions": [
-        "3.1.0"
+        "3.1.0",
+        "3.1.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-contour-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-contour",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-contour/",
+      "author": "Mike Bostock",
+      "description": "Compute contour polygons using marching squares.",
+      "versions": [
+        "4.0.3"
+      ]
+    },
+    {
+      "id": "pkg-d3-delaunay-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-delaunay",
+      "license": "ISC",
+      "homepage": "https://github.com/d3/d3-delaunay",
+      "author": "Mike Bostock",
+      "description": "Compute the Voronoi diagram of a set of two-dimensional points.",
+      "versions": [
+        "6.0.6"
+      ]
+    },
+    {
+      "id": "pkg-d3-dispatch-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-dispatch",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-dispatch/",
+      "author": "Mike Bostock",
+      "description": "Register named callbacks and call them with arguments.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-drag-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-drag",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-drag/",
+      "author": "Mike Bostock",
+      "description": "Drag and drop SVG, HTML or Canvas using mouse or touch input.",
+      "versions": [
+        "3.0.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-dsv-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-dsv",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-dsv/",
+      "author": "Mike Bostock",
+      "description": "A parser and formatter for delimiter-separated values, such as CSV and TSV",
+      "versions": [
+        "3.0.2"
       ]
     },
     {
@@ -7846,6 +8600,33 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://d3js.org/d3-ease/",
       "author": "Mike Bostock",
       "description": "Easing functions for smooth animation.",
+      "versions": [
+        "3.0.1",
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-fetch-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-fetch",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-fetch/",
+      "author": "Mike Bostock",
+      "description": "Convenient parsing for Fetch.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-force-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-force",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-force/",
+      "author": "Mike Bostock",
+      "description": "Force-directed graph layout using velocity Verlet integration.",
       "versions": [
         "3.0.1"
       ]
@@ -7860,7 +8641,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Format numbers for human consumption.",
       "versions": [
-        "3.1.2"
+        "3.1.2",
+        "3.1.3"
       ]
     },
     {
@@ -7873,7 +8655,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Shapes and calculators for spherical coordinates.",
       "versions": [
-        "3.1.1"
+        "3.1.1",
+        "3.1.2"
       ]
     },
     {
@@ -7886,7 +8669,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Layout algorithms for visualizing hierarchical data.",
       "versions": [
-        "3.1.2"
+        "3.1.2",
+        "3.1.3"
       ]
     },
     {
@@ -7899,7 +8683,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Interpolate numbers, colors, strings, arrays, objects, whatever!",
       "versions": [
-        "3.0.1"
+        "3.0.1",
+        "3.0.2"
       ]
     },
     {
@@ -7912,7 +8697,73 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Serialize Canvas path commands to SVG.",
       "versions": [
-        "3.1.0"
+        "3.1.0",
+        "3.1.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-path-bsd-3-clause",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-path",
+      "license": "BSD-3-Clause",
+      "homepage": "https://d3js.org/d3-path/",
+      "author": "Mike Bostock",
+      "description": "Serialize Canvas path commands to SVG.",
+      "versions": [
+        "1.0.9"
+      ]
+    },
+    {
+      "id": "pkg-d3-polygon-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-polygon",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-polygon/",
+      "author": "Mike Bostock",
+      "description": "Operations for two-dimensional polygons.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-quadtree-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-quadtree",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-quadtree/",
+      "author": "Mike Bostock",
+      "description": "Two-dimensional recursive spatial subdivision.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-random-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-random",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-random/",
+      "author": "Mike Bostock",
+      "description": "Generate random numbers from various distributions.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-sankey-bsd-3-clause",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-sankey",
+      "license": "BSD-3-Clause",
+      "homepage": "https://github.com/d3/d3-sankey",
+      "author": "Mike Bostock",
+      "description": "Visualize flow between nodes in a directed acyclic network.",
+      "versions": [
+        "0.12.3"
       ]
     },
     {
@@ -7925,7 +8776,34 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Encodings that map abstract data to visual representation.",
       "versions": [
-        "4.0.2"
+        "4.0.2",
+        "4.0.3"
+      ]
+    },
+    {
+      "id": "pkg-d3-scale-chromatic-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-scale-chromatic",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-scale-chromatic/",
+      "author": "Mike Bostock",
+      "description": "Sequential, diverging and categorical color schemes.",
+      "versions": [
+        "3.1.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-selection-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-selection",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-selection/",
+      "author": "Mike Bostock",
+      "description": "Data-driven DOM manipulation: select elements and join them to data.",
+      "versions": [
+        "3.0.1"
       ]
     },
     {
@@ -7938,7 +8816,21 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Graphical primitives for visualization, such as lines and areas.",
       "versions": [
-        "3.2.0"
+        "3.2.0",
+        "3.2.1"
+      ]
+    },
+    {
+      "id": "pkg-d3-shape-bsd-3-clause",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-shape",
+      "license": "BSD-3-Clause",
+      "homepage": "https://d3js.org/d3-shape/",
+      "author": "Mike Bostock",
+      "description": "Graphical primitives for visualization, such as lines and areas.",
+      "versions": [
+        "1.3.7"
       ]
     },
     {
@@ -7951,7 +8843,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "A calculator for humanity’s peculiar conventions of time.",
       "versions": [
-        "3.1.0"
+        "3.1.0",
+        "3.1.1"
       ]
     },
     {
@@ -7964,7 +8857,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "A JavaScript time formatter and parser inspired by strftime and strptime.",
       "versions": [
-        "4.1.0"
+        "4.1.0",
+        "4.1.1"
       ]
     },
     {
@@ -7977,7 +8871,45 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "An efficient queue capable of managing thousands of concurrent animations.",
       "versions": [
+        "3.0.1",
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-transition-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-transition",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-transition/",
+      "author": "Mike Bostock",
+      "description": "Animated transitions for D3 selections.",
+      "versions": [
+        "3.0.2"
+      ]
+    },
+    {
+      "id": "pkg-d3-zoom-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "d3-zoom",
+      "license": "ISC",
+      "homepage": "https://d3js.org/d3-zoom/",
+      "author": "Mike Bostock",
+      "description": "Pan and zoom SVG, HTML or Canvas using mouse or touch input.",
+      "versions": [
         "3.0.1"
+      ]
+    },
+    {
+      "id": "pkg-dagre-d3-es-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "dagre-d3-es",
+      "license": "MIT",
+      "homepage": "https://github.com/tbo47/dagre-es#readme",
+      "versions": [
+        "7.0.14"
       ]
     },
     {
@@ -8016,6 +8948,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Modern JavaScript date utility library",
       "versions": [
         "4.1.0"
+      ]
+    },
+    {
+      "id": "pkg-dayjs-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "dayjs",
+      "license": "MIT",
+      "homepage": "https://day.js.org",
+      "author": "iamkun",
+      "description": "2KB immutable date time library alternative to Moment.js with the same modern API",
+      "versions": [
+        "1.11.23"
       ]
     },
     {
@@ -8171,6 +9116,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Recursively assign default properties. Lightweight and Fast!",
       "versions": [
         "6.1.7"
+      ]
+    },
+    {
+      "id": "pkg-delaunator-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "delaunator",
+      "license": "ISC",
+      "homepage": "https://github.com/mapbox/delaunator#readme",
+      "author": "Vladimir Agafonkin",
+      "description": "An incredibly fast JavaScript library for Delaunay triangulation of 2D points",
+      "versions": [
+        "5.1.0"
       ]
     },
     {
@@ -8694,6 +9652,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-es6-promise-pool-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "es6-promise-pool",
+      "license": "MIT",
+      "homepage": "https://github.com/timdp/es6-promise-pool#readme",
+      "author": "Tim De Pauw",
+      "description": "Runs Promises in a pool that limits their concurrency.",
+      "versions": [
+        "2.5.0"
+      ]
+    },
+    {
       "id": "pkg-esast-util-from-estree-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9107,6 +10078,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-fastdom-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fastdom",
+      "license": "MIT",
+      "homepage": "https://github.com/wilsonpage/fastdom",
+      "author": "Wilson Page",
+      "description": "Eliminates layout thrashing by batching DOM read/write operations",
+      "versions": [
+        "1.0.12"
+      ]
+    },
+    {
       "id": "pkg-fastq-isc",
       "kind": "package",
       "scope": "production-dependency",
@@ -9392,6 +10376,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-fuzzy-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fuzzy",
+      "license": "MIT",
+      "homepage": "https://github.com/mattyork/fuzzy",
+      "author": "Matt York",
+      "description": "small, standalone fuzzy search / fuzzy filter. browser or node",
+      "versions": [
+        "0.1.3"
+      ]
+    },
+    {
       "id": "pkg-fzstd-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9610,6 +10607,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-glur-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "glur",
+      "license": "MIT",
+      "homepage": "https://github.com/andr83/glur/issues",
+      "description": "Fast Gaussian Blur in pure JavaScript, via IIR filer. Speed does not depend on blur radius.",
+      "versions": [
+        "1.1.2"
+      ]
+    },
+    {
       "id": "pkg-goober-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9720,6 +10729,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "2.0.1-rc.20",
         "2.0.1-rc.31"
+      ]
+    },
+    {
+      "id": "pkg-hachure-fill-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "hachure-fill",
+      "license": "MIT",
+      "homepage": "https://github.com/pshihn/hachure-fill#readme",
+      "author": "Preet Shihn",
+      "description": "Fill a polygon with lines",
+      "versions": [
+        "0.5.2"
       ]
     },
     {
@@ -10238,6 +11260,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-image-blob-reduce-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "image-blob-reduce",
+      "license": "MIT",
+      "homepage": "https://github.com/nodeca/image-blob-reduce#readme",
+      "description": "High quality image resize in browser for blobs (`pica` wrapper with some sugar)",
+      "versions": [
+        "3.0.1"
+      ]
+    },
+    {
       "id": "pkg-image-dimensions-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -10262,6 +11296,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "10.2.0",
         "11.1.4"
+      ]
+    },
+    {
+      "id": "pkg-immutable-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "immutable",
+      "license": "MIT",
+      "homepage": "https://immutable-js.com",
+      "author": "Lee Byron",
+      "description": "Immutable Data Collections",
+      "versions": [
+        "4.3.9"
+      ]
+    },
+    {
+      "id": "pkg-import-meta-resolve-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "import-meta-resolve",
+      "license": "MIT",
+      "homepage": "https://github.com/wooorm/import-meta-resolve#readme",
+      "author": "Titus Wormer",
+      "description": "Resolve things like Node.js — ponyfill for `import.meta.resolve`",
+      "versions": [
+        "4.2.0"
       ]
     },
     {
@@ -10298,6 +11358,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Mike Bostock",
       "description": "Map and Set with automatic key interning",
       "versions": [
+        "1.0.1",
         "2.0.3"
       ]
     },
@@ -10378,6 +11439,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Check if a character is alphanumerical",
       "versions": [
         "2.0.1"
+      ]
+    },
+    {
+      "id": "pkg-is-binary-path-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-binary-path",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/is-binary-path#readme",
+      "author": "Sindre Sorhus",
+      "description": "Check if a file path is a binary file",
+      "versions": [
+        "2.1.0"
       ]
     },
     {
@@ -10677,6 +11751,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Daishi Kato",
       "description": "👻 Primitive and flexible state management for React",
       "versions": [
+        "2.11.0",
         "2.17.1"
       ]
     },
@@ -10691,6 +11766,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "👻🔁",
       "versions": [
         "2.2.3"
+      ]
+    },
+    {
+      "id": "pkg-jotai-scope-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "jotai-scope",
+      "license": "MIT",
+      "homepage": "https://github.com/jotaijs/jotai-scope#readme",
+      "author": "Daishi Kato",
+      "description": "👻🔭",
+      "versions": [
+        "0.7.2"
       ]
     },
     {
@@ -10902,6 +11990,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-khroma-unknown",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "khroma",
+      "license": "Unknown",
+      "homepage": "https://github.com/fabiospampinato/khroma#readme",
+      "description": "A collection of functions for manipulating CSS colors, inspired by SASS.",
+      "versions": [
+        "2.1.0"
+      ]
+    },
+    {
       "id": "pkg-kysely-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -10912,6 +12012,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Type safe SQL query builder",
       "versions": [
         "0.29.6"
+      ]
+    },
+    {
+      "id": "pkg-langium-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "langium",
+      "license": "MIT",
+      "homepage": "https://langium.org",
+      "author": "TypeFox",
+      "description": "A language engineering tool for the Language Server Protocol",
+      "versions": [
+        "3.3.1"
+      ]
+    },
+    {
+      "id": "pkg-layout-base-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "layout-base",
+      "license": "MIT",
+      "homepage": "https://github.com/iVis-at-Bilkent/layout-base#readme",
+      "description": "Basic layout model and some utilities for Cytoscape.js layout extensions",
+      "versions": [
+        "1.0.2",
+        "2.0.1"
       ]
     },
     {
@@ -11003,6 +12129,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-lodash-es-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "lodash-es",
+      "license": "MIT",
+      "homepage": "https://lodash.com/custom-builds",
+      "author": "John-David Dalton",
+      "description": "Lodash exported as ES modules.",
+      "versions": [
+        "4.17.21",
+        "4.18.1"
+      ]
+    },
+    {
       "id": "pkg-lodash-camelcase-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -11013,6 +12153,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "The lodash method `_.camelCase` exported as a module.",
       "versions": [
         "4.3.0"
+      ]
+    },
+    {
+      "id": "pkg-lodash-debounce-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "lodash.debounce",
+      "license": "MIT",
+      "homepage": "https://lodash.com/",
+      "author": "John-David Dalton",
+      "description": "The lodash method `_.debounce` exported as a module.",
+      "versions": [
+        "4.0.8"
       ]
     },
     {
@@ -11039,6 +12192,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "The Lodash method `_.isEqual` exported as a module.",
       "versions": [
         "4.5.0"
+      ]
+    },
+    {
+      "id": "pkg-lodash-throttle-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "lodash.throttle",
+      "license": "MIT",
+      "homepage": "https://lodash.com/",
+      "author": "John-David Dalton",
+      "description": "The lodash method `_.throttle` exported as a module.",
+      "versions": [
+        "4.1.1"
       ]
     },
     {
@@ -11352,6 +12518,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A markdown parser built for speed",
       "versions": [
         "14.0.0",
+        "16.4.2",
         "18.0.11",
         "18.0.13"
       ]
@@ -11664,6 +12831,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Merge multiple streams into one stream in sequence or parallel.",
       "versions": [
         "1.4.1"
+      ]
+    },
+    {
+      "id": "pkg-mermaid-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "mermaid",
+      "license": "MIT",
+      "homepage": "https://github.com/mermaid-js/mermaid#readme",
+      "author": "Knut Sveidqvist",
+      "description": "Markdown-ish syntax for generating flowcharts, mindmaps, sequence diagrams, class diagrams, gantt charts, git graphs and more.",
+      "versions": [
+        "11.17.2"
       ]
     },
     {
@@ -12391,6 +13571,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-multimath-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "multimath",
+      "license": "MIT",
+      "homepage": "https://github.com/nodeca/multimath#readme",
+      "description": "Core to create fast image math in WebAssembly and JS.",
+      "versions": [
+        "2.0.0"
+      ]
+    },
+    {
       "id": "pkg-mysql2-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -12438,8 +13630,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Andrey Sitnik",
       "description": "A tiny (118 bytes), secure URL-friendly unique string ID generator",
       "versions": [
+        "3.3.3",
         "3.3.16",
         "3.3.18",
+        "4.0.2",
         "5.1.5",
         "5.1.6"
       ]
@@ -12580,6 +13774,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Option parsing for Node, supporting types, shorthands, etc. Used by npm.",
       "versions": [
         "10.0.1"
+      ]
+    },
+    {
+      "id": "pkg-normalize-path-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "normalize-path",
+      "license": "MIT",
+      "homepage": "https://github.com/jonschlinkert/normalize-path",
+      "author": "Jon Schlinkert",
+      "description": "Normalize slashes in a file path to be posix/unix-like forward slashes. Also condenses repeat slashes to a single slash and removes and trailing slashes, unless disabled.",
+      "versions": [
+        "3.0.0"
       ]
     },
     {
@@ -12790,6 +13997,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-open-color-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "open-color",
+      "license": "MIT",
+      "homepage": "https://github.com/yeun/open-color",
+      "author": "Jeong Heeyeun",
+      "description": "Open color scheme for web UI",
+      "versions": [
+        "1.9.1"
+      ]
+    },
+    {
       "id": "pkg-openai-apache-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -12906,15 +14126,29 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-package-manager-detector-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "package-manager-detector",
+      "license": "MIT",
+      "homepage": "https://github.com/made-in-common/package-manager-detector#readme",
+      "author": "Anthony Fu",
+      "description": "Package manager detector",
+      "versions": [
+        "1.10.0"
+      ]
+    },
+    {
       "id": "pkg-pako-mit-and-zlib",
       "kind": "package",
       "scope": "production-dependency",
       "name": "pako",
       "license": "(MIT AND Zlib)",
-      "homepage": "https://github.com/nodeca/pako",
+      "homepage": "https://github.com/nodeca/pako#readme",
       "description": "zlib port to javascript - fast, modularized, with browser support",
       "versions": [
-        "1.0.11"
+        "1.0.11",
+        "2.0.3"
       ]
     },
     {
@@ -12992,6 +14226,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Parse partial JSON generated by LLM",
       "versions": [
         "0.1.7"
+      ]
+    },
+    {
+      "id": "pkg-path-data-parser-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "path-data-parser",
+      "license": "MIT",
+      "homepage": "https://github.com/pshihn/path-data-parser#readme",
+      "author": "Preet Shihn",
+      "description": "Yet another SVG path parser. This one's tiny",
+      "versions": [
+        "0.1.0"
       ]
     },
     {
@@ -13095,6 +14342,31 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-perfect-freehand-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "perfect-freehand",
+      "license": "MIT",
+      "homepage": "https://github.com/steveruizok/perfect-freehand#readme",
+      "author": "Steve Ruiz",
+      "description": "Draw perfect pressure-sensitive freehand strokes.",
+      "versions": [
+        "1.2.0"
+      ]
+    },
+    {
+      "id": "pkg-pica-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "pica",
+      "license": "MIT",
+      "homepage": "https://github.com/nodeca/pica",
+      "description": "High quality image resize in browser.",
+      "versions": [
+        "7.1.1"
+      ]
+    },
+    {
       "id": "pkg-picocolors-isc",
       "kind": "package",
       "scope": "production-dependency",
@@ -13148,6 +14420,45 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-png-chunk-text-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "png-chunk-text",
+      "license": "MIT",
+      "homepage": "https://github.com/hughsk/png-chunk-text",
+      "author": "Hugh Kennedy",
+      "description": "Create or parse a PNG tEXt chunk for storing uncompressed text data in PNG images",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "id": "pkg-png-chunks-encode-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "png-chunks-encode",
+      "license": "MIT",
+      "homepage": "https://github.com/hughsk/png-chunks-encode",
+      "author": "Hugh Kennedy",
+      "description": "Return a fresh PNG buffer given a set of PNG chunks",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "id": "pkg-png-chunks-extract-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "png-chunks-extract",
+      "license": "MIT",
+      "homepage": "https://github.com/hughsk/png-chunks-extract",
+      "author": "Hugh Kennedy",
+      "description": "Extract the data chunks from a PNG file",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
       "id": "pkg-pngjs-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -13157,6 +14468,33 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "PNG encoder/decoder in pure JS, supporting any bit size & interlace, async & sync with full test suite.",
       "versions": [
         "5.0.0"
+      ]
+    },
+    {
+      "id": "pkg-points-on-curve-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "points-on-curve",
+      "license": "MIT",
+      "homepage": "https://github.com/pshihn/bezier-points#readme",
+      "author": "Preet Shihn",
+      "description": "Estimate points on a bezier curve or a set of connexted bezier curves",
+      "versions": [
+        "0.2.0",
+        "1.0.1"
+      ]
+    },
+    {
+      "id": "pkg-points-on-path-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "points-on-path",
+      "license": "MIT",
+      "homepage": "https://github.com/pshihn/points-on-path#readme",
+      "author": "Preet Shihn",
+      "description": "Estimate points on a SVG path",
+      "versions": [
+        "0.2.1"
       ]
     },
     {
@@ -13656,6 +14994,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-pwacompat-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "pwacompat",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/GoogleChrome/pwacompat",
+      "author": "The Chromium Authors",
+      "description": "library to bring Web App Manifest contents to non-compliant browsers",
+      "versions": [
+        "2.0.17"
+      ]
+    },
+    {
       "id": "pkg-qrcode-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14033,6 +15384,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Thorsten Lorenz",
       "description": "Recursive version of fs.readdir with small RAM & CPU footprint",
       "versions": [
+        "3.6.0",
         "4.1.2",
         "5.0.0"
       ]
@@ -14559,6 +15911,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-roughjs-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "roughjs",
+      "license": "MIT",
+      "homepage": "https://roughjs.com",
+      "author": "Preet Shihn",
+      "description": "Create graphics using HTML Canvas or SVG with a hand-drawn, sketchy, appearance.",
+      "versions": [
+        "4.6.4",
+        "4.6.6"
+      ]
+    },
+    {
       "id": "pkg-router-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14611,6 +15977,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-rw-bsd-3-clause",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "rw",
+      "license": "BSD-3-Clause",
+      "homepage": "https://github.com/mbostock/rw",
+      "author": "Mike Bostock",
+      "description": "Now stdin and stdout are files.",
+      "versions": [
+        "1.3.3"
+      ]
+    },
+    {
       "id": "pkg-rxjs-apache-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -14647,6 +16026,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Modern Buffer API polyfill without footguns",
       "versions": [
         "2.1.2"
+      ]
+    },
+    {
+      "id": "pkg-sass-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "sass",
+      "license": "MIT",
+      "homepage": "https://github.com/sass/dart-sass",
+      "author": "Natalie Weizenbaum",
+      "description": "A pure JavaScript implementation of Sass.",
+      "versions": [
+        "1.51.0"
       ]
     },
     {
@@ -15008,6 +16400,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-sliced-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "sliced",
+      "license": "MIT",
+      "homepage": "https://github.com/aheckmann/sliced#readme",
+      "author": "Aaron Heckmann",
+      "description": "A faster Node.js alternative to Array.prototype.slice.call(arguments)",
+      "versions": [
+        "1.0.1"
+      ]
+    },
+    {
       "id": "pkg-smart-buffer-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -15216,6 +16621,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-strictdom-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "strictdom",
+      "license": "MIT",
+      "homepage": "https://github.com/wilsonpage/strictdom",
+      "author": "Wilson Page",
+      "description": "Throws errors when performance sensitive DOM APIs are called out of 'phase'",
+      "versions": [
+        "1.0.1"
+      ]
+    },
+    {
       "id": "pkg-string-decoder-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -15379,6 +16797,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A quick JavaScript runtime for Atomic CSS compilers.",
       "versions": [
         "0.2.1"
+      ]
+    },
+    {
+      "id": "pkg-stylis-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "stylis",
+      "license": "MIT",
+      "homepage": "https://github.com/thysultan/stylis.js",
+      "author": "Sultan Tarimo",
+      "description": "A Light–weight CSS Preprocessor",
+      "versions": [
+        "4.4.0"
       ]
     },
     {
@@ -15811,6 +17242,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-ts-dedent-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "ts-dedent",
+      "license": "MIT",
+      "homepage": "https://github.com/tamino-martinius/node-ts-dedent#readme",
+      "author": "Tamino Martinius",
+      "description": "TypeScript package which smartly trims and strips indentation from multi-line strings",
+      "versions": [
+        "2.2.0"
+      ]
+    },
+    {
       "id": "pkg-tsx-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -15823,6 +17267,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
         "4.21.0",
         "4.23.7",
         "4.23.13"
+      ]
+    },
+    {
+      "id": "pkg-tunnel-rat-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "tunnel-rat",
+      "license": "MIT",
+      "homepage": "https://github.com/pmndrs/tunnel-rat#readme",
+      "author": "Paul Henschel",
+      "description": "non gratum anus rodentum",
+      "versions": [
+        "0.1.2"
       ]
     },
     {
@@ -16275,7 +17732,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "9.0.1",
         "10.0.0",
-        "11.1.0"
+        "11.1.0",
+        "13.0.0"
       ]
     },
     {
@@ -16473,7 +17931,73 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Microsoft Corporation",
       "description": "A json rpc implementation over streams",
       "versions": [
+        "8.2.0",
         "9.0.1"
+      ]
+    },
+    {
+      "id": "pkg-vscode-languageserver-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "vscode-languageserver",
+      "license": "MIT",
+      "homepage": "https://github.com/Microsoft/vscode-languageserver-node#readme",
+      "author": "Microsoft Corporation",
+      "description": "Language server implementation for node",
+      "versions": [
+        "9.0.1"
+      ]
+    },
+    {
+      "id": "pkg-vscode-languageserver-protocol-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "vscode-languageserver-protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/Microsoft/vscode-languageserver-node#readme",
+      "author": "Microsoft Corporation",
+      "description": "VSCode Language Server Protocol implementation",
+      "versions": [
+        "3.17.5"
+      ]
+    },
+    {
+      "id": "pkg-vscode-languageserver-textdocument-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "vscode-languageserver-textdocument",
+      "license": "MIT",
+      "homepage": "https://github.com/microsoft/vscode-languageserver-node/tree/main/textDocument",
+      "author": "Microsoft Corporation",
+      "description": "A simple text document implementation for Node LSP servers",
+      "versions": [
+        "1.0.16"
+      ]
+    },
+    {
+      "id": "pkg-vscode-languageserver-types-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "vscode-languageserver-types",
+      "license": "MIT",
+      "homepage": "https://github.com/Microsoft/vscode-languageserver-node#readme",
+      "author": "Microsoft Corporation",
+      "description": "Types used by the Language server for node",
+      "versions": [
+        "3.17.5"
+      ]
+    },
+    {
+      "id": "pkg-vscode-uri-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "vscode-uri",
+      "license": "MIT",
+      "homepage": "https://github.com/microsoft/vscode-uri#readme",
+      "author": "Microsoft",
+      "description": "The URI implementation that is used by VS Code and its extensions",
+      "versions": [
+        "3.0.8"
       ]
     },
     {
@@ -16578,6 +18102,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Webpack Virtual Modules",
       "versions": [
         "0.6.2"
+      ]
+    },
+    {
+      "id": "pkg-webworkify-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "webworkify",
+      "license": "MIT",
+      "homepage": "https://github.com/substack/webworkify",
+      "author": "James Halliday",
+      "description": "launch a web worker that can require() in the browser with browserify",
+      "versions": [
+        "1.5.0"
       ]
     },
     {
@@ -16949,6 +18486,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Paul Henschel",
       "description": "🐻 Bear necessities for state management in React",
       "versions": [
+        "4.5.7",
         "5.0.11"
       ]
     },

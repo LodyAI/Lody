@@ -1043,6 +1043,8 @@ lody agent-config refresh-capabilities codex --workspace my-team
 
 Extensions are bundled with Lody; the CLI does not install or compile third-party extension code. Extension UI requires Developer mode and the Internal extensions Beta opt-in. No machine extensions are currently bundled; the `lody plugin` diagnostic and lifecycle commands apply only to registered machine definitions.
 
+Enable **Settings → Plugins → Excalidraw** to open `.excalidraw` files from a Session. You can edit writable files and preview attachments. Save the drawing, select shapes and click **Add to chat** to include the file path and selected element IDs in your draft. The agent can edit the same file without a separate MCP server.
+
 For a running encrypted workspace, pass `--encrypted-workspace <id>` to select that identity. An unavailable encrypted workspace is an error, not a fallback to the ordinary local workspace. Bundled workflows still require their business authorization; reloading does not issue a workflow grant.
 
 Workflow resource sharing uses awesome-lody recipes rather than executable plugin packages. Importing a recipe adds its Roles, Prompt Shortcuts and recurring schedules to one Agent on one machine; choosing the same folder again updates that installation and keeps the resources you edited.

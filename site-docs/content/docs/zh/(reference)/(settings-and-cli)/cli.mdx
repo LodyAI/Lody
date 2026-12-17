@@ -985,6 +985,8 @@ lody agent-config refresh-capabilities codex --workspace my-team
 
 扩展随 Lody 发布；CLI 不安装或编译第三方扩展代码。扩展界面需要同时开启 Developer mode 和 Internal extensions Beta 开关。当前没有内置机器扩展；`lody plugin` 的诊断与生命周期命令仅适用于已注册的机器扩展定义。
 
+在**设置 → 插件**中启用 **Excalidraw** 后，点击会话中的 `.excalidraw` 文件即可打开画板。可写文件支持编辑，附件只读。保存画板后，选中图形并点击「添加到聊天」，文件路径和选中元素的 ID 就会加入草稿。Agent 可以直接修改同一个文件，无需另装 MCP 服务。
+
 操作运行中的加密工作区时，传入 `--encrypted-workspace <id>` 选择对应身份。加密工作区不可用时会报错，不会回退到普通本机工作区。内置 workflow 仍需业务授权；重新加载不签发 workflow 授权。
 
 Workflow 资源通过 awesome-lody recipe 分享，不使用可执行插件包。导入 recipe 会把其中的角色、提示词快捷方式和周期性计划任务添加到你某台机器上的一个 Agent；再次选择同一个文件夹会更新这次安装，并保留你改过的资源。
