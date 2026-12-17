@@ -117,6 +117,27 @@ describe('computeTitleGenerationDefaults', () => {
     expect(result).not.toHaveProperty('model');
     expect(result['mode']).toBe('plan');
   });
+
+  it('selects the least-privileged _permission option for builtin Pi', () => {
+    const piOptions: AcpConfigOptionSummary[] = [
+      makeOption('model', 'model', 'anthropic/claude-sonnet-4-5', [
+        { value: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (anthropic)' },
+      ]),
+      makeOption('thinking', 'thought_level', 'high', [
+        { value: 'off', name: 'off' },
+        { value: 'low', name: 'low' },
+        { value: 'high', name: 'high' },
+      ]),
+      makeOption('permission_mode', '_permission', 'full-access', [
+        { value: 'ask', name: 'Ask' },
+        { value: 'full-access', name: 'Full Access' },
+      ]),
+    ];
+    expect(computeTitleGenerationDefaults('builtin', 'pi', piOptions)).toEqual({
+      thinking: 'low',
+      permission_mode: 'ask',
+    });
+  });
 });
 
 describe('acpOwnsSessionTitleGeneration', () => {
