@@ -406,11 +406,25 @@ impl LoroE2eeRuntimeEngine {
         let (recovery_bundle_json, recovery_file_name) =
             if let Some(pw) = p.recovery_password.as_ref() {
                 let secrets = &raw_custody.secrets;
+                let mut epoch_keys = serde_json::Map::new();
+                for ep in &raw_custody.container.installed_epochs {
+                    let key = loro_e2ee::custody::open_installed_epoch(
+                        &raw_custody.dek,
+                        &gid,
+                        &raw_custody.device_id,
+                        ep,
+                    )
+                    .map_err(|e| map_runtime_err(&e))?;
+                    let b64 = Zeroizing::new(BASE64_STANDARD.encode(*key));
+                    epoch_keys.insert(ep.epoch.to_string(), json!(b64.as_str()));
+                }
                 let payload = json!({
                     "formatVersion": 2,
                     "workspaceId": workspace_id,
                     "genesisHash": genesis_hash,
                     "deviceId": device_id_hex,
+                    "deviceCredential": raw_custody.credential_hex.as_ref().map(|c| c.as_str()),
+                    "epochKeys": epoch_keys,
                     "deviceSeeds": {
                         "signatureSeedBase64": BASE64_STANDARD.encode(secrets.signature_seed),
                         "encryptionSeedBase64": BASE64_STANDARD.encode(secrets.encryption_seed),

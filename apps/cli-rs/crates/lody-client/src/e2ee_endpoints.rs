@@ -212,6 +212,20 @@ pub enum E2eeConvexEndpoint {
     },
     E2eeRecoveryVaultHasAccountVault,
     E2eeRecoveryVaultReplacementState,
+    AccountSecurityEventsList {
+        cursor: Option<String>,
+        limit: Option<i64>,
+    },
+    E2eeRecoveryVaultReserveReplacementVault {
+        vault_id: String,
+    },
+    E2eeRecoveryVaultFinishReplacement {
+        old_vault_id: String,
+        new_vault_id: String,
+    },
+    E2eeRecoveryVaultAbandonReplacement {
+        vault_id: String,
+    },
 }
 
 impl std::fmt::Debug for E2eeConvexEndpoint {
@@ -243,7 +257,8 @@ impl E2eeConvexEndpoint {
             | Self::E2eeRecoveryVaultReadEntry { .. }
             | Self::E2eeRecoveryVaultReadIndex { .. }
             | Self::E2eeRecoveryVaultHasAccountVault
-            | Self::E2eeRecoveryVaultReplacementState => ConvexMethodKind::Query,
+            | Self::E2eeRecoveryVaultReplacementState
+            | Self::AccountSecurityEventsList { .. } => ConvexMethodKind::Query,
 
             Self::E2eeMachinePairingBegin { .. }
             | Self::E2eeMachinePairingCancel { .. }
@@ -257,7 +272,10 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRetire { .. }
             | Self::E2eeMailboxPut { .. }
             | Self::E2eeRecoveryVaultPutImmutable { .. }
-            | Self::E2eeRecoveryVaultCompareAndSwapIndex { .. } => ConvexMethodKind::Mutation,
+            | Self::E2eeRecoveryVaultCompareAndSwapIndex { .. }
+            | Self::E2eeRecoveryVaultReserveReplacementVault { .. }
+            | Self::E2eeRecoveryVaultFinishReplacement { .. }
+            | Self::E2eeRecoveryVaultAbandonReplacement { .. } => ConvexMethodKind::Mutation,
 
             Self::E2eeWorkspacesCreate { .. }
             | Self::E2eeWorkspacesAppendRecord { .. }
@@ -314,6 +332,16 @@ impl E2eeConvexEndpoint {
             }
             Self::E2eeRecoveryVaultHasAccountVault => "e2eeRecoveryVault:hasAccountVault",
             Self::E2eeRecoveryVaultReplacementState => "e2eeRecoveryVault:replacementState",
+            Self::AccountSecurityEventsList { .. } => "accountSecurityEvents:list",
+            Self::E2eeRecoveryVaultReserveReplacementVault { .. } => {
+                "e2eeRecoveryVault:reserveReplacementVault"
+            }
+            Self::E2eeRecoveryVaultFinishReplacement { .. } => {
+                "e2eeRecoveryVault:finishReplacement"
+            }
+            Self::E2eeRecoveryVaultAbandonReplacement { .. } => {
+                "e2eeRecoveryVault:abandonReplacement"
+            }
         }
     }
 
@@ -358,7 +386,11 @@ impl E2eeConvexEndpoint {
             | Self::E2eeRecoveryVaultPutImmutable { .. }
             | Self::E2eeRecoveryVaultCompareAndSwapIndex { .. }
             | Self::E2eeRecoveryVaultHasAccountVault
-            | Self::E2eeRecoveryVaultReplacementState => None,
+            | Self::E2eeRecoveryVaultReplacementState
+            | Self::AccountSecurityEventsList { .. }
+            | Self::E2eeRecoveryVaultReserveReplacementVault { .. }
+            | Self::E2eeRecoveryVaultFinishReplacement { .. }
+            | Self::E2eeRecoveryVaultAbandonReplacement { .. } => None,
         }
     }
 
@@ -713,6 +745,21 @@ impl E2eeConvexEndpoint {
             Self::E2eeRecoveryVaultHasAccountVault | Self::E2eeRecoveryVaultReplacementState => {
                 json!({})
             }
+            Self::AccountSecurityEventsList { cursor, limit } => json!({
+                "cursor": cursor,
+                "limit": limit,
+            }),
+            Self::E2eeRecoveryVaultReserveReplacementVault { vault_id }
+            | Self::E2eeRecoveryVaultAbandonReplacement { vault_id } => {
+                json!({ "vaultId": vault_id })
+            }
+            Self::E2eeRecoveryVaultFinishReplacement {
+                old_vault_id,
+                new_vault_id,
+            } => json!({
+                "oldVaultId": old_vault_id,
+                "newVaultId": new_vault_id,
+            }),
         };
         Ok(val)
     }
