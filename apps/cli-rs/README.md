@@ -21,6 +21,45 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Local MCP credentials on headless Linux
+
+For the experimental Rust daemon, a host without `/usr/bin/secret-tool` can
+supply a **file secret** named `LODY_MCP_CREDENTIALS`. The daemon reads it from
+`TONBO_SECRETS_DIR` or, if unset, systemd's `CREDENTIALS_DIRECTORY`. Use a private
+absolute directory visible to the daemon user and a regular file owned by that
+user or root, mode `0400` or `0600`, at most 256 KiB. Do not put the JSON in an
+environment variable, command line, repository or workspace catalog. On Tonbo,
+use file delivery. A daemon running as a different user needs a private readable
+mount for its own service. Keep other root secrets inaccessible.
+
+The file contains a JSON array. Replace the synthetic values in this example in
+the host's secret manager. Use the catalog entry ID, not its display name.
+
+```json
+[
+  {
+    "machineId": "machine-1",
+    "workspaceId": "workspace-1",
+    "userId": "account-1",
+    "serverId": "metrics-1",
+    "target": {
+      "transport": "http",
+      "url": "https://metrics.example.test/mcp",
+      "authentication": "local"
+    },
+    "settings": { "mode": "manual", "bearerToken": "<token>" }
+  }
+]
+```
+
+Each entry must match the verified machine account and exact connection target,
+including any shared header references. Rotate or remove the file secret through
+the host. The next mount reads the new contents once the host activates them.
+A locked vault, sign-out, invalid record or expired OAuth grant does not activate
+this fallback. A synced turn without a verified requester and selection cannot
+use either store, even if the server is checked. See the
+[local ownership decision](../../.agents/notes/implemented/architecture/2026-10-26-mcp-oauth-local-credentials.md).
+
 ## Single-file CLI and Web preview
 
 After installing the workspace dependencies and initializing the ACP submodules,

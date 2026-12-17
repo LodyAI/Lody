@@ -62,6 +62,8 @@ pub mod keys {
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
+    pub const TONBO_SECRETS_DIR: &str = "TONBO_SECRETS_DIR";
+    pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
@@ -112,7 +114,10 @@ pub const CHILD_E2EE_ENV_BLOCKLIST: [&str; 2] =
     [keys::LODY_E2EE_DEV_CUSTODY, keys::LODY_E2EE_OFFER];
 
 pub fn is_blocked_child_env_key(key: &str) -> bool {
-    CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST.contains(&key)
+    matches!(
+        key,
+        keys::TONBO_SECRETS_DIR | keys::CREDENTIALS_DIRECTORY | "LODY_MCP_CREDENTIALS"
+    ) || CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST.contains(&key)
         || CHILD_E2EE_ENV_BLOCKLIST.contains(&key)
         || key.to_ascii_uppercase().starts_with(CHILD_E2EE_ENV_PREFIX)
 }
@@ -900,6 +905,15 @@ fn managed_cloud_host(raw: Option<&str>) -> bool {
     raw.map(str::trim) == Some("cloud")
 }
 
+/// Only the daemon resolves these platform-managed directories. No secret is read from env.
+pub fn mcp_credentials_directory() -> Option<PathBuf> {
+    [keys::TONBO_SECRETS_DIR, keys::CREDENTIALS_DIRECTORY]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
 /// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
 pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
@@ -1065,7 +1079,18 @@ mod tests {
             "lower-secret".to_string(),
         );
 
+        let secret_sources = [
+            keys::TONBO_SECRETS_DIR,
+            keys::CREDENTIALS_DIRECTORY,
+            "LODY_MCP_CREDENTIALS",
+        ];
+        for key in secret_sources {
+            host_env
+                .inherited_env
+                .insert(key.into(), "private-mcp-source".into());
+        }
         let debug_output = format!("{host_env:?}");
+        assert!(!debug_output.contains("private-mcp-source"));
         assert!(!debug_output.contains(raw_offer));
         assert!(!debug_output.contains("custom-secret"));
         assert!(!debug_output.contains("lower-secret"));
@@ -1084,6 +1109,9 @@ mod tests {
                 None,
             ),
         ] {
+            for key in secret_sources {
+                assert!(!child_env.contains_key(key));
+            }
             assert!(!child_env.contains_key(keys::LODY_E2EE_DEV_CUSTODY));
             assert!(!child_env.contains_key(keys::LODY_E2EE_OFFER));
             assert!(!child_env.contains_key("LODY_E2EE_CUSTOM_CREDENTIAL"));

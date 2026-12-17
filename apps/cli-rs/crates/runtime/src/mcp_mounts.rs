@@ -132,13 +132,15 @@ impl fmt::Display for MountFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
+            Self::LocalAuth(CredentialFailure::AccountUnverified) | Self::LocalAccountUnverified =>
+                f.write_str("local MCP credentials require the verified machine account. This turn could not prove permission to use that account's credentials."),
+            #[cfg(target_os = "linux")]
+            Self::LocalAuth(CredentialFailure::Unavailable) =>
+                f.write_str("the local MCP credential store is unavailable. Check Secret Service or, if secret-tool is absent, the LODY_MCP_CREDENTIALS file secret."),
             Self::LocalAuth(failure) => write!(
                 f,
                 "{}; reauthenticate this MCP server in Settings → MCP",
                 failure.reason()
-            ),
-            Self::LocalAccountUnverified => f.write_str(
-                "local MCP credentials require the verified machine account; reauthenticate this MCP server on its executing machine",
             ),
             Self::MissingEnv { field, variable } => write!(
                 f,

@@ -4,14 +4,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SERVICE: &str = "Lody MCP Authentication";
 
-/// Read-only access to the OS vault used by the TypeScript MCP authentication service.
+/// Read-only access to credentials scoped to the executing machine and account.
 pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure>;
+    fn read(&self, key: &str) -> Result<Option<StoredCredential>, CredentialFailure>;
 }
 
 pub(super) struct SystemMcpCredentialResolver<'a> {
@@ -21,7 +22,7 @@ pub(super) struct SystemMcpCredentialResolver<'a> {
 }
 
 impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+    fn read(&self, key: &str) -> Result<Option<StoredCredential>, CredentialFailure> {
         if !self.verified.get_or_init(|| {
             matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
         }) {
@@ -29,9 +30,6 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            use std::process::Stdio;
-            use std::time::Duration;
-
             #[cfg(target_os = "macos")]
             let (program, args) = (
                 "/usr/bin/security",
@@ -43,35 +41,16 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
                 &["lookup", "service", SERVICE, "username", key][..],
             );
 
-            // The catalog reader calls this on a blocking thread with a Tokio handle.
-            let runtime = tokio::runtime::Handle::try_current()
-                .map_err(|_| CredentialFailure::Unavailable)?;
-            let output = runtime.block_on(async {
-                let mut command = tokio::process::Command::new(program);
-                command
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .kill_on_drop(true);
-                tokio::time::timeout(Duration::from_secs(30), command.output()).await
-            });
-            let output = output
-                .map_err(|_| CredentialFailure::Unavailable)?
-                .map_err(|_| CredentialFailure::Unavailable)?;
-            let raw = Zeroizing::new(output.stdout);
-            if output.status.success() {
-                return Ok(Some(raw));
-            }
-            #[cfg(target_os = "macos")]
-            let missing = output.status.code() == Some(44);
             #[cfg(target_os = "linux")]
-            let missing = output.status.code() == Some(1) && output.stderr.is_empty();
-            if missing {
-                Ok(None)
-            } else {
-                Err(CredentialFailure::Unavailable)
-            }
+            let directory = lody_env::mcp_credentials_directory();
+            #[cfg(target_os = "macos")]
+            let directory: Option<std::path::PathBuf> = None;
+            read_with_helper(
+                key,
+                std::path::Path::new(program),
+                args,
+                directory.as_deref(),
+            )
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -79,6 +58,141 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
             Err(CredentialFailure::Unavailable)
         }
     }
+}
+
+fn credential_key(
+    machine: &str,
+    workspace: &str,
+    user: &str,
+    server: &str,
+) -> Result<String, CredentialFailure> {
+    // TS hashes JSON.stringify([JSON.stringify([machine, workspace, user]), entry]).
+    let namespace = serde_json::to_string(&[machine, workspace, user])
+        .map_err(|_| CredentialFailure::Invalid)?;
+    let slot = serde_json::to_vec(&[namespace.as_str(), server])
+        .map_err(|_| CredentialFailure::Invalid)?;
+    Ok(hex::encode(Sha256::digest(slot)))
+}
+
+/// A missing Linux helper can use a host-mounted secret. Never override a vault
+/// miss (including sign-out), denial, locked store, invalid record or timeout.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_with_helper(
+    key: &str,
+    program: &std::path::Path,
+    args: &[&str],
+    directory: Option<&std::path::Path>,
+) -> Result<Option<StoredCredential>, CredentialFailure> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    // The catalog reader calls this on a blocking thread with a Tokio handle.
+    let runtime =
+        tokio::runtime::Handle::try_current().map_err(|_| CredentialFailure::Unavailable)?;
+    let output = runtime.block_on(async {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(30), command.output()).await
+    });
+    let output = output.map_err(|_| CredentialFailure::Unavailable)?;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return read_mounted_credentials(key, directory.ok_or(CredentialFailure::Unavailable)?);
+        }
+        Err(_) => return Err(CredentialFailure::Unavailable),
+    };
+    let raw = Zeroizing::new(output.stdout);
+    if output.status.success() {
+        return serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|_| CredentialFailure::Invalid);
+    }
+    #[cfg(target_os = "macos")]
+    let missing = output.status.code() == Some(44);
+    #[cfg(target_os = "linux")]
+    let missing = output.status.code() == Some(1) && output.stderr.is_empty();
+    if missing {
+        Ok(None)
+    } else {
+        Err(CredentialFailure::Unavailable)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_mounted_credentials(
+    key: &str,
+    directory: &std::path::Path,
+) -> Result<Option<StoredCredential>, CredentialFailure> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    const LIMIT: u64 = 256 * 1024;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let dir = open(directory, flags | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|_| CredentialFailure::Unavailable)?;
+    let file = std::fs::File::from(
+        openat(&dir, "LODY_MCP_CREDENTIALS", flags, Mode::empty())
+            .map_err(|_| CredentialFailure::Unavailable)?,
+    );
+    let meta = file
+        .metadata()
+        .map_err(|_| CredentialFailure::Unavailable)?;
+    if !meta.is_file()
+        || meta.len() > LIMIT
+        || meta.mode() & 0o077 != 0
+        || !(meta.uid() == 0 || meta.uid() == rustix::process::geteuid().as_raw())
+    {
+        return Err(CredentialFailure::Invalid);
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    file.take(LIMIT + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| CredentialFailure::Unavailable)?;
+    if raw.len() as u64 > LIMIT {
+        return Err(CredentialFailure::Invalid);
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Entry {
+        machine_id: String,
+        workspace_id: String,
+        user_id: String,
+        server_id: String,
+        target: serde_json::Value,
+        settings: Settings,
+        tokens: Option<OAuthToken>,
+        expires_at: Option<f64>,
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_slice(&raw).map_err(|_| CredentialFailure::Invalid)?;
+    let mut found = None;
+    for entry in entries {
+        if credential_key(
+            &entry.machine_id,
+            &entry.workspace_id,
+            &entry.user_id,
+            &entry.server_id,
+        )? != key
+        {
+            continue;
+        }
+        if found.is_some() || !entry.target.is_object() {
+            return Err(CredentialFailure::Invalid);
+        }
+        found = Some(StoredCredential {
+            target: entry.target.to_string(),
+            settings: entry.settings,
+            tokens: entry.tokens,
+            expires_at: entry.expires_at,
+        });
+    }
+    Ok(found)
 }
 
 pub(crate) struct LocalAuth<'a> {
@@ -112,7 +226,7 @@ impl CredentialFailure {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredCredential {
+pub(crate) struct StoredCredential {
     target: String,
     settings: Settings,
     tokens: Option<OAuthToken>,
@@ -168,19 +282,16 @@ impl LocalAuth<'_> {
         target: &serde_json::Value,
         transport: &str,
     ) -> Result<Credential, CredentialFailure> {
-        // TS hashes JSON.stringify([JSON.stringify([machine, workspace, user]), entry]).
-        let namespace =
-            serde_json::to_string(&[&self.machine.0, &self.workspace.0, &self.account.0])
-                .map_err(|_| CredentialFailure::Invalid)?;
-        let slot = serde_json::to_vec(&[namespace.as_str(), server_id])
-            .map_err(|_| CredentialFailure::Invalid)?;
-        let key = hex::encode(Sha256::digest(slot));
-        let raw = self
+        let key = credential_key(
+            &self.machine.0,
+            &self.workspace.0,
+            &self.account.0,
+            server_id,
+        )?;
+        let record = self
             .resolver
             .read(&key)?
             .ok_or(CredentialFailure::Missing)?;
-        let record: StoredCredential =
-            serde_json::from_slice(&raw).map_err(|_| CredentialFailure::Invalid)?;
         let stored_target: serde_json::Value =
             serde_json::from_str(&record.target).map_err(|_| CredentialFailure::Invalid)?;
         if &stored_target != target {

@@ -5,6 +5,7 @@ use lody_ports::{
     SessionId, UserId, WorkspaceId,
 };
 use lody_runtime::McpStdioMountBuilder;
+use mcp_mounts::auth_local::StoredCredential;
 use mcp_mounts::auth_local::{CredentialFailure, LocalAuth, LocalMcpCredentialResolver};
 use mcp_mounts::{
     McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding, MountEnv,
@@ -15,7 +16,6 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
 #[path = "../src/mcp_mounts.rs"]
 mod mcp_mounts;
@@ -351,7 +351,7 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
 struct VaultFixture(RwLock<Option<Value>>);
 
 impl LocalMcpCredentialResolver for VaultFixture {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+    fn read(&self, key: &str) -> Result<Option<StoredCredential>, CredentialFailure> {
         // Computed independently using Node's JSON.stringify and createHash.
         assert_eq!(
             key,
@@ -361,7 +361,7 @@ impl LocalMcpCredentialResolver for VaultFixture {
             .0
             .read()
             .as_ref()
-            .map(|record| Zeroizing::new(serde_json::to_vec(record).unwrap())))
+            .map(|record| serde_json::from_value(record.clone()).unwrap()))
     }
 }
 
@@ -523,4 +523,105 @@ fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credenti
     assert_eq!(resolve(verified()), &mounts[1..]);
     unlocked.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(resolve(verified()).is_empty());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn missing_linux_helper_uses_only_private_matching_machine_secrets() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    struct Helper<'a>(&'a Path, &'a str);
+    impl LocalMcpCredentialResolver for Helper<'_> {
+        fn read(&self, key: &str) -> Result<Option<StoredCredential>, CredentialFailure> {
+            mcp_mounts::auth_local::read_with_helper(key, &self.0.join(self.1), &[], Some(self.0))
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let secret = root.path().join("LODY_MCP_CREDENTIALS");
+    let machine = MachineId("headless".into());
+    let hub = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+    let ws = WorkspaceId("local".into());
+    let sid = SessionId("test".into());
+    let user = UserId("owner".into());
+    let target = json!({"transport":"http","url":"https://metrics.example.test/mcp","authentication":"local"});
+    put_server(&hub, &ws, "metrics", target.clone());
+    let entry = json!({
+        "machineId":machine.0, "workspaceId":ws.0, "userId":user.0, "serverId":"metrics",
+        "target":target, "settings":{"mode":"manual","bearerToken":"fixture-v1"}
+    });
+    let write = |data: &Value| {
+        fs::write(&secret, serde_json::to_vec(data).unwrap()).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let absent = Helper(root.path(), "missing-secret-tool");
+    fs::write(root.path().join("denied"), b"").unwrap();
+    let denied = Helper(root.path(), "denied");
+    let resolve = |resolver: Option<&dyn LocalMcpCredentialResolver>| {
+        load_external_mcp(
+            hub.as_ref(),
+            &ws,
+            &sid,
+            &["metrics".into()],
+            &MountEnv(Default::default()),
+            &McpMountContext {
+                binding: McpWorkspaceBinding::Plaintext,
+                auth: resolver.map(|resolver| LocalAuth {
+                    machine: &machine,
+                    workspace: &ws,
+                    account: &user,
+                    now_ms: &|| 1000,
+                    resolver,
+                }),
+            },
+        )
+    };
+    write(&json!([entry]));
+    assert!(resolve(None).is_empty());
+    assert!(resolve(Some(&denied)).is_empty());
+    let mounts = resolve(Some(&absent));
+    let [
+        McpServerMount {
+            transport: McpServerTransport::Http { headers, .. },
+            ..
+        },
+    ] = mounts.as_slice()
+    else {
+        panic!("expected one authenticated HTTP mount");
+    };
+    assert!(
+        headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("authorization")
+                && header.value == "Bearer fixture-v1")
+    );
+    assert!(!format!("{mounts:?}").contains("fixture-v1"));
+    let mut rotated = entry.clone();
+    rotated["settings"]["bearerToken"] = json!("fixture-v2");
+    write(&json!([rotated]));
+    let fresh = resolve(Some(&absent));
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(external_mcp_digest(&mounts), external_mcp_digest(&fresh));
+    for key in ["machineId", "workspaceId", "userId", "serverId"] {
+        let mut foreign = entry.clone();
+        foreign[key] = json!("other");
+        write(&json!([foreign]));
+        assert!(resolve(Some(&absent)).is_empty());
+    }
+    let mut changed = entry.clone();
+    changed["target"]["url"] = json!("https://different.example.test/mcp");
+    write(&json!([changed]));
+    assert!(resolve(Some(&absent)).is_empty());
+    write(&json!([entry, rotated]));
+    assert!(resolve(Some(&absent)).is_empty());
+    write(&json!([entry]));
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    write(&json!([entry]));
+    let moved = root.path().join("moved");
+    fs::rename(&secret, &moved).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
+    symlink(&moved, &secret).unwrap();
+    assert!(resolve(Some(&absent)).is_empty());
 }

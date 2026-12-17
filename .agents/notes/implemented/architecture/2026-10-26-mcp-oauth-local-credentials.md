@@ -71,6 +71,13 @@ Changing the requester retires MCP-bearing Sessions before another human reuses 
 Refresh rotation is serialized, and replacement records become durable before reuse.
 Browser codes/verifiers remain attempt-local; UI status contains no tokens.
 
+The [experimental Rust daemon](../../../../apps/cli-rs/README.md#local-mcp-credentials-on-headless-linux)
+can also read a host-provisioned file secret on Linux when the system helper is
+absent. This preserves machine-local provisioning without a desktop session.
+Lody never writes a second copy of a vault entry. A lookup miss or refusal must
+remain final so a stale file cannot silently undo sign-out. Neither storage path
+can turn a synced user ID into authority to read an account's credentials.
+
 ## Official catalog, headless sign-in and readiness
 
 The official catalog ([templates](../../../../packages/shared/src/official-mcp-catalog.ts))
