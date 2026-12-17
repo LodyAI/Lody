@@ -340,6 +340,8 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'sorbet',
   'codex-profiles',
   'agent-profiles',
+  'mcp-auth',
+  'plugin-config',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',

@@ -1002,6 +1002,7 @@ impl DaemonRuntime {
                 cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
                 tonbo_hold: Some(Arc::clone(&self.tonbo_hold)),
+                data_dir: self.project_catalog_data_dir.clone(),
             },
             Arc::clone(&self.deps),
             &spawner,

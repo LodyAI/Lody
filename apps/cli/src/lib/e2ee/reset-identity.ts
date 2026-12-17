@@ -1,12 +1,9 @@
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { Effect } from 'effect';
 import {
   archiveE2eeIdentity,
   leaseE2eeIdentity,
   completedE2eeIdentityReset,
 } from '@lody/shared/node/e2ee-identity';
-import { clearCachedCliE2eeKeyring } from './custody';
 import { cliE2eeIdentityDirectory } from './workspace-legacy';
 
 /** Called only after Fleet drains this workspace. Does not create, admit or
@@ -19,21 +16,7 @@ export const resetCliE2eeIdentity = Effect.fnUntraced(function* (input: {
 }) {
   const directory = cliE2eeIdentityDirectory(input.accountId, input.workspaceId);
   yield* leaseE2eeIdentity(directory, true);
-  yield* Effect.tryPromise({
-    try: async () => {
-      const selected = await readFile(join(directory, 'custody', 'protection'), 'utf8').catch(
-        () => null
-      );
-      // Unknown/lost protection cannot authorize a weaker selection. An existing
-      // explicitly file-protected machine may retain its prior protection class.
-      if (selected !== 'file')
-        await writeFile(`${directory}.require-os`, 'os-keystore', { mode: 0o600 });
-    },
-    catch: () => new Error('e2ee_storage'),
-  });
-  const archive = yield* archiveE2eeIdentity(directory, input.now, input.resetId);
-  clearCachedCliE2eeKeyring(join(directory, 'custody'));
-  return archive;
+  return yield* archiveE2eeIdentity(directory, input.now, input.resetId);
 });
 
 /** Receipt lookup does not open custody or stop a subsequently paired identity. */

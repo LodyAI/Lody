@@ -51,8 +51,5 @@ tokio = { workspace = true, features = ["test-util"] }
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework.workspace = true
-
 [lints]
 workspace = true

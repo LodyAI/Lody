@@ -3,38 +3,46 @@ import { stat, rm, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { systemMachineConfigVault, type MachineConfigVault } from './plugin-machine-config';
 
+const SETTINGS_DIR = 'settings-v2';
+const LEGACY_SETTINGS_DIR = 'settings';
 const wrappingKey = (root: string) => JSON.stringify(['encrypted-plugin-config', root]);
 
-/** Delete the exact credential before its on-disk ownership marker; a locked vault is retryable. */
-export async function eraseIdentityPluginCustody(
-  root: string,
-  os: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
-) {
-  const used = await stat(join(root, 'settings')).then(
+async function dirExists(path: string): Promise<boolean> {
+  return stat(path).then(
     () => true,
     (error) => {
       if (error.code === 'ENOENT') return false;
       throw error;
     }
   );
-  if (used) await os.remove(wrappingKey(root));
+}
+
+/** Delete the exact credential before its on-disk ownership marker; a storage error is retryable. */
+export async function eraseIdentityPluginCustody(
+  root: string,
+  vault: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
+) {
+  const used =
+    (await dirExists(join(root, SETTINGS_DIR))) ||
+    (await dirExists(join(root, LEGACY_SETTINGS_DIR)));
+  if (used) await vault.remove(wrappingKey(root));
   await rm(root, { recursive: true, force: true });
 }
-/** Only the wrapping key lives in the OS vault; revoking this identity erases its ciphertext. */
+/** Only the wrapping key lives in the local private vault; revoking this identity erases its ciphertext. */
 export function identityPluginVault(
   root: string,
-  os: MachineConfigVault = systemMachineConfigVault
+  vault: MachineConfigVault = systemMachineConfigVault
 ): MachineConfigVault {
-  const directory = join(root, 'settings');
+  const directory = join(root, SETTINGS_DIR);
   const namespace = wrappingKey(root);
   const file = (key: string) => join(directory, createHash('sha256').update(key).digest('hex'));
   let opening: Promise<Buffer> | undefined;
   async function open(create: boolean) {
-    const retained = await os.read(namespace);
+    const retained = await vault.read(namespace);
     if (retained) return Buffer.from(retained, 'base64');
     if (!create) throw Error('Plugin configuration wrapping key unavailable');
     const bytes = randomBytes(32);
-    await os.write(namespace, bytes.toString('base64'));
+    await vault.write(namespace, bytes.toString('base64'));
     return bytes;
   }
   const wrapping = (create: boolean) =>

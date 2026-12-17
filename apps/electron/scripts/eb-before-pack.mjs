@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url'
 
 import {
   installSorbetTargetBinaries,
-  installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
   installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
@@ -67,7 +66,6 @@ export default async function beforePack(context) {
   selectMainSqlitePrebuild(context.packager.config, { platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
-  installEmbeddedKeyringBinding({ platform, arch: archName })
   installEmbeddedEsbuildBinary({ platform, arch: archName })
   installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })

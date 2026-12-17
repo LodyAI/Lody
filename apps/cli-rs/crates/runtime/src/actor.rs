@@ -527,6 +527,7 @@ pub struct SessionSpawnOptions {
     pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
     pub tonbo_hold: Option<Arc<TonboHoldManager>>,
+    pub data_dir: Option<PathBuf>,
 }
 
 struct LiveAgentSlot {
@@ -1350,6 +1351,7 @@ impl SessionActor {
                         requester: admitted.verified_requester.clone(),
                         backend: Arc::clone(backend),
                         clock: Arc::clone(&self.deps.clock),
+                        data_dir: self.opts.data_dir.clone(),
                     })
                 }),
             },

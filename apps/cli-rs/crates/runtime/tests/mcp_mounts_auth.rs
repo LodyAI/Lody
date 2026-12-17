@@ -9,11 +9,12 @@ use lody_runtime::McpStdioMountBuilder;
 use mcp_mounts::auth_local::local_rpc::{LocalMcpRpc, list_http_tools};
 use mcp_mounts::auth_local::{
     CredentialFailure, LocalAuth, LocalMcpCredentialResolver, LocalMcpCredentialStore,
+    SystemMcpCredentialStore, credential_key, file_vault,
 };
 use mcp_mounts::{
-    McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding, MountEnv,
-    build_session_mcp_mounts, contains_reserved_mcp_env_reference, external_mcp_digest,
-    load_external_mcp, resolve_external_mcp,
+    McpMachineAccount, McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding,
+    MountEnv, build_session_mcp_mounts, contains_reserved_mcp_env_reference, external_mcp_digest,
+    load_external_mcp, resolve_external_mcp, resolve_external_mcp_for_turn,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -881,4 +882,290 @@ fn local_authentication_fails_closed_for_other_accounts_and_malformed_input() {
         json!({"type":"mcp/authentication","status":"error","hasCredentials":false,"reason":"unsupported"})
     );
     assert!(vault.0.lock().is_empty());
+}
+
+#[test]
+fn file_backed_mcp_credential_store_matches_ts_layout_and_enforces_owner_only_files() {
+    use sha2::{Digest, Sha256};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let store = SystemMcpCredentialStore::from_data_dir(data_dir.path());
+    let key = credential_key(
+        &MachineId("mcp-host".into()),
+        &WorkspaceId("ws-1".into()),
+        &UserId("user-1".into()),
+        "docs-mcp",
+    )
+    .expect("credential key");
+    let expected_name = format!("{}.secret", hex::encode(Sha256::digest(key.as_bytes())));
+    let expected_path = data_dir.path().join("mcp-auth").join(&expected_name);
+
+    assert!(store.read(&key).expect("missing read").is_none());
+    store
+        .write(&key, br#"{"mode":"manual","token":"first"}"#)
+        .expect("write");
+    assert_eq!(
+        std::fs::read(&expected_path).expect("raw file"),
+        br#"{"mode":"manual","token":"first"}"#
+    );
+    assert_eq!(
+        store
+            .read(&key)
+            .expect("read")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(br#"{"mode":"manual","token":"first"}"#.as_slice())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(data_dir.path().join("mcp-auth"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&expected_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&expected_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            store.read(&key),
+            Err(CredentialFailure::Unavailable)
+        ));
+        std::fs::set_permissions(&expected_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::fs::remove_file(&expected_path).unwrap();
+        let decoy = data_dir.path().join("decoy.txt");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        std::os::unix::fs::symlink(&decoy, &expected_path).unwrap();
+        assert!(matches!(
+            store.read(&key),
+            Err(CredentialFailure::Unavailable)
+        ));
+        assert!(matches!(
+            store.write(&key, b"new"),
+            Err(CredentialFailure::Unavailable)
+        ));
+        std::fs::remove_file(&expected_path).unwrap();
+    }
+
+    store
+        .write(&key, br#"{"mode":"manual","token":"second"}"#)
+        .expect("atomic overwrite");
+    assert_eq!(
+        store
+            .read(&key)
+            .expect("read")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(br#"{"mode":"manual","token":"second"}"#.as_slice())
+    );
+    store.remove(&key).expect("remove");
+    store.remove(&key).expect("idempotent remove");
+    assert!(store.read(&key).expect("after remove").is_none());
+}
+
+#[test]
+fn windows_mcp_auth_acl_script_initializes_only_when_requested_and_always_verifies() {
+    let dir = Path::new(r"C:\Users\alice\.lody\mcp-auth");
+    let init_script = file_vault::windows_owner_acl_script(dir, true);
+    assert!(init_script.contains("Set-Acl -LiteralPath $p -AclObject $a"));
+    assert!(init_script.contains("SetAccessRuleProtection($true, $false)"));
+    assert!(init_script.contains("ReparsePoint"));
+    assert!(init_script.contains("GetOwner([Security.Principal.SecurityIdentifier])"));
+    assert!(init_script.contains("$r.AccessControlType -eq 'Allow'"));
+
+    let verify_script = file_vault::windows_owner_acl_script(dir, false);
+    assert!(!verify_script.contains("Set-Acl"));
+    assert!(verify_script.contains("ReparsePoint"));
+    assert!(verify_script.contains("GetOwner([Security.Principal.SecurityIdentifier])"));
+    assert!(verify_script.contains("$r.AccessControlType -eq 'Allow'"));
+}
+
+#[tokio::test]
+async fn scoped_self_hosted_data_dir_shares_mcp_auth_between_rpc_and_turn_launch() {
+    use lody_ports::{
+        BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
+        ControlPlanePort, EpochMs, MachineAccessCheck, MachineAccessDecision, MonotonicMs,
+        PortResult, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
+    };
+
+    struct AccountBackend {
+        profile: BackendProfile,
+        account: UserId,
+    }
+    impl BackendPort for AccountBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self
+        }
+    }
+    impl ControlPlanePort for AccountBackend {
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(self.account.clone()))
+        }
+        fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            unreachable!()
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            unreachable!()
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            unreachable!()
+        }
+    }
+    struct FixedClock(u64);
+    impl ClockPort for FixedClock {
+        fn now_epoch_ms(&self) -> EpochMs {
+            EpochMs(self.0)
+        }
+        fn now_monotonic_ms(&self) -> MonotonicMs {
+            MonotonicMs(self.0)
+        }
+        fn now_iso_utc(&self) -> String {
+            "2026-01-01T00:00:00Z".to_string()
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let base_data_dir = root.path().join("base-data");
+    let scoped_data_dir = base_data_dir.join("servers").join("self-hosted-alpha");
+    std::fs::create_dir_all(&scoped_data_dir).unwrap();
+
+    let machine = MachineId("mcp-host".into());
+    let ws = WorkspaceId("local".into());
+    let sid = SessionId("self-hosted-turn".into());
+    let account = UserId("alice".into());
+    let hub = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+
+    let connection = json!({
+        "transport": "http",
+        "url": "https://mcp.selfhosted.test/mcp",
+        "authentication": "local",
+    });
+    put_server(&hub, &ws, "docs-mcp", connection.clone());
+
+    let store = SystemMcpCredentialStore::from_data_dir(&scoped_data_dir);
+    let host = MountEnv(Default::default());
+    let now = || 1_000_u64;
+    let rpc = LocalMcpRpc {
+        machine: &machine,
+        workspace: &ws,
+        owner: Some(&account),
+        store: &store,
+        host: &host,
+        now_ms: &now,
+    };
+    let saved = rpc
+        .authentication(&json!({
+            "action": "configure",
+            "requesterUserId": "alice",
+            "server": {
+                "id": "docs-mcp",
+                "name": "docs-mcp",
+                "transport": "http",
+                "connection": connection,
+            },
+            "authentication": {
+                "mode": "manual",
+                "bearerToken": "scoped-secret-token",
+            },
+        }))
+        .expect("save MCP auth into scoped server data dir");
+    assert_eq!(saved["status"], json!("authorized"));
+
+    let profile = BackendProfile {
+        profile_id: ProfileId("self-hosted".into()),
+        server_origin: "https://selfhosted.invalid".into(),
+        discovery: WellKnownDiscoveryDocument {
+            schema_version: 1,
+            instance_id: "self-hosted".into(),
+            control_api_url: "https://selfhosted.invalid".into(),
+            auth_issuer_url: "https://selfhosted.invalid".into(),
+            site_origin: None,
+            auth_methods: vec![],
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: CapabilitySet::default(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let backend: Arc<dyn BackendPort> = Arc::new(AccountBackend {
+        profile,
+        account: account.clone(),
+    });
+    let clock: Arc<dyn ClockPort> = Arc::new(FixedClock(1_500));
+
+    let make_context = |data_dir: Option<std::path::PathBuf>| McpTurnContext {
+        admission: Some(McpTurnAdmission {
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            was_encrypted: false,
+            trust: None,
+            turn_verified: true,
+        }),
+        machine_account: Some(McpMachineAccount {
+            machine: machine.clone(),
+            requester: account.clone(),
+            backend: Arc::clone(&backend),
+            clock: Arc::clone(&clock),
+            data_dir,
+        }),
+    };
+
+    let scoped_mounts = resolve_external_mcp_for_turn(
+        Some(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>),
+        &ws,
+        &sid,
+        vec!["docs-mcp".into()],
+        make_context(Some(scoped_data_dir.clone())),
+    )
+    .await;
+    assert_eq!(scoped_mounts.len(), 1);
+    let McpServerTransport::Http { headers, .. } = &scoped_mounts[0].transport else {
+        panic!("expected HTTP mount");
+    };
+    assert!(headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("authorization") && h.value == "Bearer scoped-secret-token"
+    }));
+
+    // Credentials stored under the scoped self-hosted dir must not bleed into the base data dir.
+    let base_mounts = resolve_external_mcp_for_turn(
+        Some(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>),
+        &ws,
+        &sid,
+        vec!["docs-mcp".into()],
+        make_context(Some(base_data_dir)),
+    )
+    .await;
+    assert!(
+        base_mounts.is_empty(),
+        "base data dir must not resolve or mount self-hosted server credentials"
+    );
 }

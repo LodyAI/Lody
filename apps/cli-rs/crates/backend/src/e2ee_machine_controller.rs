@@ -237,7 +237,7 @@ pub trait E2eeWipeFencePort: Send + Sync {
 /// Configures how [`E2eeMachineLifecycleController`] wraps workspace KEKs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControllerCustodyMode {
-    /// Production custody via [`MachineCustody`] (OS keystore + private file fallback).
+    /// Production custody via [`MachineCustody`] (owner-only private file protection).
     #[default]
     OsOrFile,
     /// Deterministic test-only KEK custody backed by `lody-core/dev-custody`.
@@ -742,16 +742,18 @@ impl E2eeMachineLifecycleController {
     ) -> PortResult<Arc<dyn MachineKekCustody>> {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
-        ensure_private_dir(&custody_dir)?;
         match self.cfg.custody_mode {
             ControllerCustodyMode::OsOrFile => Ok(Arc::new(MachineCustody::new(
                 MachineCustodyConfig::new(custody_dir),
             ))),
             #[cfg(feature = "dev-custody")]
-            ControllerCustodyMode::DeterministicDev => Ok(Arc::new(DeterministicDevCustody::new(
-                custody_dir,
-                workspace_id,
-            ))),
+            ControllerCustodyMode::DeterministicDev => {
+                ensure_private_dir(&custody_dir)?;
+                Ok(Arc::new(DeterministicDevCustody::new(
+                    custody_dir,
+                    workspace_id,
+                )))
+            }
         }
     }
 
@@ -762,18 +764,27 @@ impl E2eeMachineLifecycleController {
     ) -> PortResult<(Arc<dyn MachineKekCustody>, MachineKeyProtection)> {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
-        ensure_private_dir(&custody_dir)?;
         match self.cfg.custody_mode {
             ControllerCustodyMode::OsOrFile => {
                 let mc = Arc::new(MachineCustody::new(MachineCustodyConfig::new(custody_dir)));
                 let prot = match mc.protection().await {
                     Ok(CustodyProtection::OsKeystore) => MachineKeyProtection::OsKeystore,
-                    Ok(CustodyProtection::File) | Err(_) => MachineKeyProtection::File,
+                    Ok(CustodyProtection::File) => MachineKeyProtection::File,
+                    Err(MachineKekCustodyError::IdentityLost(detail)) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            format!(
+                                "e2ee_identity_lost: {detail}. Reset this machine's E2EE identity and pair again."
+                            ),
+                        ));
+                    }
+                    Err(err) => return Err(PortError::from(err)),
                 };
                 Ok((mc, prot))
             }
             #[cfg(feature = "dev-custody")]
             ControllerCustodyMode::DeterministicDev => {
+                ensure_private_dir(&custody_dir)?;
                 let dev = Arc::new(DeterministicDevCustody::new(custody_dir, workspace_id));
                 Ok((dev, MachineKeyProtection::File))
             }
