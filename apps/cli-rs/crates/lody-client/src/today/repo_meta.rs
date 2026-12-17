@@ -13,9 +13,10 @@ use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::{ReadMode, RepoClient};
 use parking_lot::RwLock;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 fn block_on_tokio<F, R>(handle: &Handle, fut: F) -> R
@@ -156,7 +157,8 @@ impl RepoTodayMetaStore {
         )?;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
         let scan = scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await?;
-        let mut has_m = false;
+        let mut has_m_user = false;
+        let mut has_m_date = false;
         let mut has_e_true = false;
         for (key, val) in scan.rows.values() {
             if key.get(1).and_then(Value::as_str) != Some(doc_id.as_str()) {
@@ -171,13 +173,20 @@ impl RepoTodayMetaStore {
                         has_e_true = true;
                     }
                 }
-                Some("m") if !val.is_null() => {
-                    has_m = true;
+                Some("m")
+                    if key.get(2).and_then(Value::as_str) == Some("userId") && !val.is_null() =>
+                {
+                    has_m_user = true;
+                }
+                Some("m")
+                    if key.get(2).and_then(Value::as_str) == Some("date") && !val.is_null() =>
+                {
+                    has_m_date = true;
                 }
                 _ => {}
             }
         }
-        Ok(has_e_true || has_m)
+        Ok(has_e_true && has_m_user && has_m_date)
     }
 
     async fn register_date_async(
@@ -196,6 +205,7 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
+        let remote_for_sync = remote_id.clone();
         let ns = crate::util::open_guarded_namespace_for_engine(
             &self.repo_client,
             e2ee.as_ref(),
@@ -203,10 +213,86 @@ impl RepoTodayMetaStore {
             remote_id,
             false,
         )?;
-        let ops = vec![flock_put(&["e", &doc_id], &Value::Bool(true))?];
+        let ops = vec![
+            flock_put(&["e", &doc_id], &Value::Bool(true))?,
+            flock_put(
+                &["m", &doc_id, "userId"],
+                &Value::String(user_id.to_string()),
+            )?,
+            flock_put(
+                &["m", &doc_id, "date"],
+                &Value::String(date.as_str().to_string()),
+            )?,
+        ];
         ns.meta().batch(ops, None).await.map_err(map_client_err)?;
+        let is_offline = self
+            .runtime
+            .read()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|rt| rt.read_only_offline());
+        if !is_offline && remote_for_sync.is_some() {
+            drop(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ns.sync_rooms(vec![RoomKey::meta()], remote_for_sync.as_deref(), false),
+                )
+                .await,
+            );
+        }
         Ok(true)
     }
+}
+
+/// Scans `{ws}:meta` Flock and groups non-deleted Today dates (newest-first) by `userId`.
+pub(crate) async fn scan_all_today_dates_by_user(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+) -> PortResult<BTreeMap<String, Vec<String>>> {
+    let scan = scan_flock_room_all(repo_client, workspace_id, RoomKey::meta()).await?;
+    let mut deleted = BTreeSet::new();
+    for (key, val) in scan.rows.values() {
+        if key.first().and_then(Value::as_str) == Some("e")
+            && key.len() == 2
+            && let Some(doc_id) = key.get(1).and_then(Value::as_str)
+            && *val == Value::Bool(false)
+        {
+            deleted.insert(doc_id.to_string());
+        }
+    }
+    let mut by_user: BTreeMap<String, BTreeSet<TodayDate>> = BTreeMap::new();
+    for (key, val) in scan.rows.values() {
+        let Some(kind) = key.first().and_then(Value::as_str) else {
+            continue;
+        };
+        if (kind != "e" && kind != "m") || key.len() < 2 {
+            continue;
+        }
+        if val.is_null() || (kind == "e" && *val == Value::Bool(false)) {
+            continue;
+        }
+        let Some(doc_id) = key.get(1).and_then(Value::as_str) else {
+            continue;
+        };
+        if deleted.contains(doc_id) {
+            continue;
+        }
+        if let Some(parsed) = parse_today_doc_id(doc_id) {
+            by_user
+                .entry(parsed.user_id)
+                .or_default()
+                .insert(parsed.date);
+        }
+    }
+    Ok(by_user
+        .into_iter()
+        .map(|(uid, set)| {
+            (
+                uid,
+                set.into_iter().rev().map(TodayDate::into_string).collect(),
+            )
+        })
+        .collect())
 }
 
 impl TodayMetaPort for RepoTodayMetaStore {

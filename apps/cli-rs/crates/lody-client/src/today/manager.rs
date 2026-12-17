@@ -23,11 +23,20 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::tracing;
 use loro::{ExportMode, LoroDoc, Subscription};
-use loro_repo_client::{DocHandle, Observed, RepoClient};
-use std::collections::{BTreeSet, HashMap};
+use loro_repo_client::loro_repo_types::{RemoteHealthState, RoomKey};
+use loro_repo_client::{DocHandle, Namespace, Observed, RepoClient};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+type ResolvedTodayRepoDoc = (
+    Namespace,
+    DocHandle,
+    Option<Arc<dyn ClientE2eeEngine>>,
+    Option<String>,
+);
 
 /// Persistence/index port for registered non-empty Today dates per `(workspace, user)`.
 pub trait TodayMetaPort: Send + Sync {
@@ -135,6 +144,8 @@ struct PageRuntimeMeta {
     registered_in_meta: bool,
     importing: bool,
     in_command: bool,
+    user_opened: bool,
+    background_holds: usize,
     last_focus_intent: Option<FocusIntent>,
 }
 
@@ -184,10 +195,17 @@ impl OpenTodayPage {
     }
 }
 
+enum OutboundMsg {
+    Update(Vec<u8>),
+    Barrier(oneshot::Sender<()>),
+}
+
 struct TodayPageSyncHandle {
     inbound_task: JoinHandle<()>,
     outbound_task: JoinHandle<()>,
+    status_task: Option<JoinHandle<()>>,
     local_sub: Subscription,
+    outbound_tx: mpsc::UnboundedSender<OutboundMsg>,
 }
 
 impl TodayPageSyncHandle {
@@ -195,6 +213,9 @@ impl TodayPageSyncHandle {
         self.local_sub.unsubscribe();
         self.inbound_task.abort();
         self.outbound_task.abort();
+        if let Some(st) = self.status_task {
+            st.abort();
+        }
     }
 }
 
@@ -203,6 +224,8 @@ struct TodayRepoBinding {
     e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
     remote_id: Option<String>,
     sync_handles: HashMap<PageKey, TodayPageSyncHandle>,
+    remote_offline_by_ws: HashMap<String, bool>,
+    meta_watcher_task: Option<JoinHandle<()>>,
 }
 
 /// High-level Today manager mirroring the 8 commands + 2 events of `runtime/today.ts`.
@@ -265,7 +288,10 @@ impl TodayManager {
         remote_id: Option<String>,
     ) {
         if let Ok(mut guard) = self.repo_binding.lock() {
-            if let Some(prev) = guard.take() {
+            if let Some(mut prev) = guard.take() {
+                if let Some(mw) = prev.meta_watcher_task.take() {
+                    mw.abort();
+                }
                 for (_, h) in prev.sync_handles {
                     h.stop();
                 }
@@ -275,8 +301,93 @@ impl TodayManager {
                 e2ee_engine,
                 remote_id,
                 sync_handles: HashMap::new(),
+                remote_offline_by_ws: HashMap::new(),
+                meta_watcher_task: None,
             });
         }
+    }
+
+    /// Starts observing remote `:meta` Flock updates on attached workspaces so remote Today
+    /// page creations/deletions emit `TodayDatesChanged` without reopening Today.
+    pub fn start_meta_watcher(self: &Arc<Self>) {
+        let runtime = self.runtime.read().as_ref().and_then(Weak::upgrade);
+        let Some(rt) = runtime else {
+            return;
+        };
+        let Ok(mut guard) = self.repo_binding.lock() else {
+            return;
+        };
+        let Some(binding) = guard.as_mut() else {
+            return;
+        };
+        if binding
+            .meta_watcher_task
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
+            return;
+        }
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let repo_client = Arc::clone(&binding.repo_client);
+        let listeners = Arc::clone(&self.listeners);
+        let mut rx = rt.catalog_sync().subscribe_meta_updates();
+        let mgr_weak = Arc::downgrade(self);
+        binding.meta_watcher_task = Some(rt_handle.spawn(async move {
+            let mut last_dates: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+            loop {
+                let ws = match rx.recv().await {
+                    Ok(ws) => ws,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if mgr_weak.upgrade().is_none() {
+                    break;
+                }
+                let Ok(by_user) =
+                    crate::today::repo_meta::scan_all_today_dates_by_user(&repo_client, &ws).await
+                else {
+                    continue;
+                };
+                let mut seen_users = BTreeSet::new();
+                for (user_id, dates) in by_user {
+                    seen_users.insert(user_id.clone());
+                    let key = (ws.0.clone(), user_id.clone());
+                    if last_dates.get(&key) != Some(&dates) {
+                        last_dates.insert(key, dates.clone());
+                        if !dates.is_empty() {
+                            emit_to_listeners(
+                                &listeners,
+                                TodayEvent::TodayDatesChanged(TodayDatesChangedEvent {
+                                    workspace_id: ws.0.clone(),
+                                    user_id,
+                                    dates,
+                                }),
+                            );
+                        }
+                    }
+                }
+                let cleared: Vec<(String, String)> = last_dates
+                    .keys()
+                    .filter(|(w, u)| w == &ws.0 && !seen_users.contains(u))
+                    .cloned()
+                    .collect();
+                for k in cleared {
+                    let prev = last_dates.remove(&k);
+                    if prev.is_some_and(|v| !v.is_empty()) {
+                        emit_to_listeners(
+                            &listeners,
+                            TodayEvent::TodayDatesChanged(TodayDatesChangedEvent {
+                                workspace_id: k.0,
+                                user_id: k.1,
+                                dates: Vec::new(),
+                            }),
+                        );
+                    }
+                }
+            }
+        }));
     }
 
     /// Subscribes a listener to `TodayPageUpdated` and `TodayDatesChanged` events.
@@ -329,6 +440,17 @@ impl TodayManager {
         date: &str,
         cached_snapshot_base64: Option<&str>,
     ) -> PortResult<TodayPageSnapshotPayload> {
+        self.open_page_with_mode(workspace_id, user_id, date, cached_snapshot_base64, true)
+    }
+
+    fn open_page_with_mode(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+        cached_snapshot_base64: Option<&str>,
+        user_opened: bool,
+    ) -> PortResult<TodayPageSnapshotPayload> {
         validate_non_empty(workspace_id, "workspace_id")?;
         validate_non_empty(user_id, "user_id")?;
         let parsed_date = parse_today_date(date).ok_or_else(|| {
@@ -340,6 +462,9 @@ impl TodayManager {
         let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
 
         if let Some(existing) = self.get_open_page(&key)? {
+            if user_opened && let Ok(mut meta) = existing.meta.lock() {
+                meta.user_opened = true;
+            }
             return build_snapshot_payload(&existing, false);
         }
 
@@ -378,6 +503,8 @@ impl TodayManager {
                 registered_in_meta,
                 importing: false,
                 in_command: false,
+                user_opened,
+                background_holds: 0,
                 last_focus_intent: None,
             }),
             doc_sub: Mutex::new(None),
@@ -473,6 +600,9 @@ impl TodayManager {
                 PortError::new(PortErrorKind::Internal, "today pages lock poisoned")
             })?;
             if let Some(raced) = guard.get(&key) {
+                if user_opened && let Ok(mut meta) = raced.meta.lock() {
+                    meta.user_opened = true;
+                }
                 page.dispose();
                 Arc::clone(raced)
             } else {
@@ -978,10 +1108,20 @@ impl TodayManager {
                     register_page_and_emit(&page, &self.meta_port, &self.listeners);
                 }
             }
-            if let Some(ref other) = other_page
-                && let Ok(mut meta) = other.meta.lock()
-            {
-                meta.revision = meta.revision.saturating_add(1);
+            if let Some(ref other) = other_page {
+                if let Ok(mut meta) = other.meta.lock() {
+                    meta.revision = meta.revision.saturating_add(1);
+                }
+                if !other.outline.get_snapshot().is_empty {
+                    let needs_reg = other
+                        .meta
+                        .lock()
+                        .map(|g| !g.registered_in_meta)
+                        .unwrap_or(false);
+                    if needs_reg {
+                        register_page_and_emit(other, &self.meta_port, &self.listeners);
+                    }
+                }
             }
         }
 
@@ -1267,11 +1407,11 @@ impl TodayManager {
         self.repo_binding.lock().is_ok_and(|g| g.is_some())
     }
 
-    fn resolve_repo_doc_handle(
+    fn resolve_repo_namespace_and_doc(
         &self,
         workspace_id: &str,
         doc_id: &str,
-    ) -> PortResult<(DocHandle, Option<Arc<dyn ClientE2eeEngine>>)> {
+    ) -> PortResult<ResolvedTodayRepoDoc> {
         let guard = self.repo_binding.lock().map_err(|_| {
             PortError::new(PortErrorKind::Internal, "today repo binding lock poisoned")
         })?;
@@ -1292,11 +1432,39 @@ impl TodayManager {
             &binding.repo_client,
             binding.e2ee_engine.as_ref(),
             &ws,
-            remote_id,
+            remote_id.clone(),
             true,
         )?;
         let handle = ns.doc(doc_id, None);
-        Ok((handle, binding.e2ee_engine.clone()))
+        Ok((ns, handle, binding.e2ee_engine.clone(), remote_id))
+    }
+
+    fn is_remote_offline_for(&self, workspace_id: &str) -> bool {
+        let ws = WorkspaceId(workspace_id.to_string());
+        if let Some(rt) = self.runtime.read().as_ref().and_then(Weak::upgrade)
+            && (rt.read_only_offline() || rt.effective_remote_id_for(&ws).is_none())
+        {
+            return true;
+        }
+        self.repo_binding.lock().is_ok_and(|g| {
+            g.as_ref().is_some_and(|b| {
+                b.remote_id.is_none()
+                    || b.remote_offline_by_ws
+                        .get(workspace_id)
+                        .copied()
+                        .unwrap_or(false)
+            })
+        })
+    }
+
+    fn set_remote_offline_for(&self, workspace_id: &str, offline: bool) {
+        if let Ok(mut guard) = self.repo_binding.lock()
+            && let Some(binding) = guard.as_mut()
+        {
+            binding
+                .remote_offline_by_ws
+                .insert(workspace_id.to_string(), offline);
+        }
     }
 
     /// Opens a Today page backed directly by `RepoClient`, reading its initial baseline and
@@ -1308,6 +1476,18 @@ impl TodayManager {
         user_id: &str,
         date: &str,
     ) -> PortResult<TodayPageSnapshotPayload> {
+        self.open_page_synced_with_mode(workspace_id, user_id, date, true)
+            .await
+    }
+
+    async fn open_page_synced_with_mode(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+        user_opened: bool,
+    ) -> PortResult<TodayPageSnapshotPayload> {
+        self.start_meta_watcher();
         let parsed_date = parse_today_date(date).ok_or_else(|| {
             PortError::new(
                 PortErrorKind::InvalidInput,
@@ -1315,9 +1495,17 @@ impl TodayManager {
             )
         })?;
         let doc_id = get_today_doc_id(user_id, &parsed_date)?;
-        let (handle, e2ee_engine) = self.resolve_repo_doc_handle(workspace_id, &doc_id)?;
-
         let ws = WorkspaceId(workspace_id.to_string());
+        let runtime = self.runtime.read().as_ref().and_then(Weak::upgrade);
+        if let Some(rt) = runtime
+            && !rt.read_only_offline()
+            && rt.effective_remote_id_for(&ws).is_none()
+        {
+            drop(rt.attach_workspace(&ws, None).await);
+        }
+        let (ns, handle, e2ee_engine, remote_id) =
+            self.resolve_repo_namespace_and_doc(workspace_id, &doc_id)?;
+
         if let Some(ref e2ee) = e2ee_engine {
             drop(e2ee.open_inbound_bytes(&ws, &[]).await?);
         }
@@ -1338,7 +1526,25 @@ impl TodayManager {
             }
         };
 
-        drop(self.open_page(workspace_id, user_id, date, None)?);
+        drop(self.open_page_with_mode(workspace_id, user_id, date, None, user_opened)?);
+        let read_only_offline = self
+            .runtime
+            .read()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|rt| rt.read_only_offline());
+        let remote_configured = remote_id.is_some() && !read_only_offline;
+        drop(self.set_sync_state(
+            workspace_id,
+            user_id,
+            date,
+            if remote_configured {
+                TodaySyncState::Syncing
+            } else {
+                TodaySyncState::Offline
+            },
+        )?);
+
         let baseline_bytes = if let Some(ref e2ee) = e2ee_engine {
             if baseline.bytes.is_empty() {
                 Vec::new()
@@ -1364,11 +1570,69 @@ impl TodayManager {
             }
         }
 
+        let initial_sync_ok = if remote_configured {
+            let res = tokio::time::timeout(
+                Duration::from_millis(1_500),
+                ns.sync_rooms(vec![RoomKey::doc(&doc_id)], remote_id.as_deref(), true),
+            )
+            .await;
+            match res {
+                Ok(Ok(report)) => {
+                    if report.pulled_frames > 0 {
+                        while let Ok(Some(ev)) =
+                            tokio::time::timeout(Duration::from_millis(50), obs.next()).await
+                        {
+                            match ev {
+                                Observed::Snapshot(snap) if !snap.bytes.is_empty() => {
+                                    let bytes = if let Some(ref e2ee) = e2ee_engine {
+                                        e2ee.open_inbound_bytes(&ws, &snap.bytes).await?
+                                    } else {
+                                        snap.bytes
+                                    };
+                                    if !bytes.is_empty() {
+                                        drop(self.apply_remote_update(
+                                            workspace_id,
+                                            user_id,
+                                            date,
+                                            &bytes,
+                                        )?);
+                                    }
+                                }
+                                Observed::Delta(delta) => {
+                                    for frame in delta.updates {
+                                        let bytes = if let Some(ref e2ee) = e2ee_engine {
+                                            e2ee.open_inbound_bytes(&ws, &frame).await?
+                                        } else {
+                                            frame
+                                        };
+                                        if !bytes.is_empty() {
+                                            drop(self.apply_remote_update(
+                                                workspace_id,
+                                                user_id,
+                                                date,
+                                                &bytes,
+                                            )?);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    report.blocked_rooms == 0
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
         let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
         let page = self.require_open_page(workspace_id, user_id, date)?;
-        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<OutboundMsg>();
+        let outbound_tx_handle = local_tx.clone();
         let local_sub = page.doc.subscribe_local_update(Box::new(move |bytes| {
-            drop(local_tx.send(bytes.to_vec()));
+            drop(local_tx.send(OutboundMsg::Update(bytes.to_vec())));
             true
         }));
 
@@ -1379,7 +1643,14 @@ impl TodayManager {
         let handle_out = handle.clone();
         let e2ee_out = e2ee_engine.clone();
         let outbound_task = tokio::spawn(async move {
-            while let Some(raw_bytes) = local_rx.recv().await {
+            while let Some(msg) = local_rx.recv().await {
+                let raw_bytes = match msg {
+                    OutboundMsg::Update(b) => b,
+                    OutboundMsg::Barrier(tx) => {
+                        let _sent = tx.send(());
+                        continue;
+                    }
+                };
                 if raw_bytes.is_empty() {
                     continue;
                 }
@@ -1405,7 +1676,7 @@ impl TodayManager {
                         &date_out,
                         TodaySyncState::Offline,
                     ));
-                } else {
+                } else if !mgr_out.is_remote_offline_for(&ws_out.0) {
                     drop(mgr_out.set_sync_state(
                         &ws_out.0,
                         &uid_out,
@@ -1446,12 +1717,14 @@ impl TodayManager {
                             None => snap.bytes,
                         };
                         drop(mgr_in.apply_remote_update(&ws_in.0, &uid_in, &date_in, &bytes));
-                        drop(mgr_in.set_sync_state(
-                            &ws_in.0,
-                            &uid_in,
-                            &date_in,
-                            TodaySyncState::Live,
-                        ));
+                        if !mgr_in.is_remote_offline_for(&ws_in.0) {
+                            drop(mgr_in.set_sync_state(
+                                &ws_in.0,
+                                &uid_in,
+                                &date_in,
+                                TodaySyncState::Live,
+                            ));
+                        }
                     }
                     Observed::Delta(delta) => {
                         for frame in delta.updates {
@@ -1470,16 +1743,73 @@ impl TodayManager {
                                 );
                             }
                         }
-                        drop(mgr_in.set_sync_state(
-                            &ws_in.0,
-                            &uid_in,
-                            &date_in,
-                            TodaySyncState::Live,
-                        ));
+                        if !mgr_in.is_remote_offline_for(&ws_in.0) {
+                            drop(mgr_in.set_sync_state(
+                                &ws_in.0,
+                                &uid_in,
+                                &date_in,
+                                TodaySyncState::Live,
+                            ));
+                        }
                     }
                 }
             }
         });
+
+        let status_task = if remote_configured {
+            let mgr_st = Arc::clone(self);
+            let ws_st = ws.clone();
+            let uid_st = user_id.to_string();
+            let date_st = parsed_date.as_str().to_string();
+            let ns_st = ns.clone();
+            Some(tokio::spawn(async move {
+                let Ok(mut status_obs) = ns_st.subscribe_remote_status(None).await else {
+                    return;
+                };
+                while let Some(statuses) = status_obs.next().await {
+                    let relevant: Vec<_> =
+                        statuses.iter().filter(|s| s.namespace == ws_st.0).collect();
+                    if relevant.is_empty() {
+                        continue;
+                    }
+                    let disconnected = relevant.iter().any(|s| {
+                        s.paused
+                            || matches!(
+                                s.health,
+                                RemoteHealthState::AuthRequired
+                                    | RemoteHealthState::WriteDenied
+                                    | RemoteHealthState::ProtectionBlocked
+                                    | RemoteHealthState::Retrying
+                                    | RemoteHealthState::Paused
+                            )
+                    });
+                    if disconnected {
+                        mgr_st.set_remote_offline_for(&ws_st.0, true);
+                        drop(mgr_st.set_sync_state(
+                            &ws_st.0,
+                            &uid_st,
+                            &date_st,
+                            TodaySyncState::Offline,
+                        ));
+                    } else if relevant.iter().all(|s| {
+                        matches!(
+                            s.health,
+                            RemoteHealthState::Current | RemoteHealthState::Idle
+                        )
+                    }) {
+                        mgr_st.set_remote_offline_for(&ws_st.0, false);
+                        drop(mgr_st.set_sync_state(
+                            &ws_st.0,
+                            &uid_st,
+                            &date_st,
+                            TodaySyncState::Live,
+                        ));
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         if let Ok(mut guard) = self.repo_binding.lock()
             && let Some(binding) = guard.as_mut()
@@ -1488,14 +1818,72 @@ impl TodayManager {
                 TodayPageSyncHandle {
                     inbound_task,
                     outbound_task,
+                    status_task,
                     local_sub,
+                    outbound_tx: outbound_tx_handle,
                 },
             )
         {
             prev.stop();
         }
 
-        self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+        if !remote_configured {
+            self.set_remote_offline_for(workspace_id, true);
+            return self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Offline);
+        }
+
+        if initial_sync_ok {
+            self.set_remote_offline_for(workspace_id, false);
+            self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+        } else {
+            self.set_remote_offline_for(workspace_id, true);
+            self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Offline)
+        }
+    }
+
+    /// Waits for already-emitted incremental local updates on `date` to flush through
+    /// `outbound_task` without re-exporting full CRDT history on every keystroke.
+    /// Falls back to [`Self::sync_page`] only when the page has no active `outbound_task`.
+    pub async fn flush_page_updates(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+    ) -> PortResult<()> {
+        let parsed_date = parse_today_date(date).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_today_date: '{date}'"),
+            )
+        })?;
+        let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
+        let outbound_tx = self.repo_binding.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|b| b.sync_handles.get(&key).map(|h| h.outbound_tx.clone()))
+        });
+        if let Some(tx) = outbound_tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(OutboundMsg::Barrier(ack_tx)).is_ok() {
+                drop(ack_rx.await);
+                if !self.is_remote_offline_for(workspace_id)
+                    && let Ok(doc_id) = get_today_doc_id(user_id, &parsed_date)
+                    && let Ok((ns, _h, _e2ee, remote_id)) =
+                        self.resolve_repo_namespace_and_doc(workspace_id, &doc_id)
+                    && remote_id.is_some()
+                {
+                    drop(
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ns.sync_rooms(vec![RoomKey::doc(&doc_id)], remote_id.as_deref(), false),
+                        )
+                        .await,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        drop(self.sync_page(workspace_id, user_id, date).await?);
+        Ok(())
     }
 
     /// Flushes local page updates directly to the attached `RepoClient` handle.
@@ -1506,7 +1894,8 @@ impl TodayManager {
         date: &str,
     ) -> PortResult<TodayPageSnapshotPayload> {
         let page = self.require_open_page(workspace_id, user_id, date)?;
-        let (handle, e2ee_engine) = self.resolve_repo_doc_handle(workspace_id, &page.doc_id)?;
+        let (_ns, handle, e2ee_engine, _remote_id) =
+            self.resolve_repo_namespace_and_doc(workspace_id, &page.doc_id)?;
         let updates = self.export_all_updates_bytes(workspace_id, user_id, date)?;
         let frame = if let Some(ref e2ee) = e2ee_engine {
             e2ee.seal_outbound_bytes(&WorkspaceId(workspace_id.to_string()), &updates)
@@ -1517,7 +1906,12 @@ impl TodayManager {
         if !frame.is_empty() {
             handle.import_raw(&frame).await.map_err(map_client_err)?;
         }
-        self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+        let target_state = if self.is_remote_offline_for(workspace_id) {
+            TodaySyncState::Offline
+        } else {
+            TodaySyncState::Live
+        };
+        self.set_sync_state(workspace_id, user_id, date, target_state)
     }
 
     /// Synced variant of [`Self::append_session`] that hydrates an existing persisted page from
@@ -1540,29 +1934,50 @@ impl TodayManager {
             )
         })?;
         let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
-        let was_already_open = self.get_open_page(&key)?.is_some();
-        if !was_already_open {
+        if self.get_open_page(&key)?.is_none() {
             if let Some(b64) = cached_snapshot_base64
                 && !b64.is_empty()
             {
-                drop(self.open_page(workspace_id, user_id, date, Some(b64))?);
+                drop(self.open_page_with_mode(workspace_id, user_id, date, Some(b64), false)?);
             }
-            drop(self.open_page_synced(workspace_id, user_id, date).await?);
+            drop(
+                self.open_page_synced_with_mode(workspace_id, user_id, date, false)
+                    .await?,
+            );
         }
-        let result = self.append_session(workspace_id, user_id, date, session_id, None)?;
-        drop(self.sync_page(workspace_id, user_id, date).await?);
-        if !was_already_open {
-            self.close_page(workspace_id, user_id, date)?;
+        let page_ref = self.require_open_page(workspace_id, user_id, date)?;
+        if let Ok(mut meta) = page_ref.meta.lock() {
+            meta.background_holds = meta.background_holds.saturating_add(1);
         }
-        Ok(result)
+
+        let op_result = async {
+            let result = self.append_session(workspace_id, user_id, date, session_id, None)?;
+            self.flush_page_updates(workspace_id, user_id, date).await?;
+            Ok::<TodayAppendSessionResult, PortError>(result)
+        }
+        .await;
+
+        let should_close = if let Ok(mut meta) = page_ref.meta.lock() {
+            meta.background_holds = meta.background_holds.saturating_sub(1);
+            !meta.user_opened && meta.background_holds == 0
+        } else {
+            false
+        };
+        if should_close {
+            drop(self.close_page(workspace_id, user_id, date));
+        }
+        op_result
     }
 }
 
 impl Drop for TodayManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.repo_binding.lock()
-            && let Some(binding) = guard.take()
+            && let Some(mut binding) = guard.take()
         {
+            if let Some(mw) = binding.meta_watcher_task.take() {
+                mw.abort();
+            }
             for (_, sync_handle) in binding.sync_handles {
                 sync_handle.stop();
             }

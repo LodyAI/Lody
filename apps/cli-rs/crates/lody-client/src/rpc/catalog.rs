@@ -1,8 +1,6 @@
 //! Catalog, workspace, project, agent, and session-list runtime RPC handlers.
 
-use crate::catalog_sync::{
-    WorkspaceCatalogCoordinator, canonical_flock_key, map_to_flock_rows, scan_flock_room_all,
-};
+use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
 use crate::error::map_client_err;
 use crate::rooms::{session_doc_id, wire_value_from_json};
@@ -18,9 +16,7 @@ use lody_mobile_projection::{
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::Namespace;
-use loro_repo_client::loro_repo_types::repo_meta::{
-    ensure_doc, mark_doc_deleted, set_doc_meta_field,
-};
+use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WritePrecondition};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -303,64 +299,7 @@ pub(super) async fn handle_restore_sessions(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let parsed: RestoreSessionsParams = decode_params("restoreSessions", params.clone())?;
-    let target_ids = parsed.target_ids();
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace.clone()).await?;
-
-    if !target_ids.is_empty() {
-        let mut restored_meta = false;
-        for attempt in 0..S1_META_CAS_RETRIES {
-            let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-            let meta_rows = map_to_flock_rows(&scan.rows);
-            let mut ops = Vec::new();
-            for id in &target_ids {
-                let doc_id = session_doc_id(&SessionId(id.clone()));
-                let e_key = canonical_flock_key(&[
-                    Value::String("e".into()),
-                    Value::String(doc_id.clone()),
-                ])?;
-                let deleted_flag =
-                    scan.rows.get(&e_key).map(|(_, v)| v) == Some(&Value::Bool(false));
-                let fields = doc_fields_from_meta(&meta_rows, &doc_id);
-                let archived_flag = fields.get("isArchived").and_then(Value::as_bool) == Some(true);
-                if deleted_flag {
-                    ops.push(ensure_doc(&doc_id));
-                }
-                if archived_flag {
-                    ops.push(set_doc_meta_field(
-                        &doc_id,
-                        "isArchived",
-                        wire_value_from_json(&json!(false))?,
-                    ));
-                }
-            }
-            if ops.is_empty() {
-                restored_meta = true;
-                break;
-            }
-            let pre = WritePrecondition::Cas {
-                expected_room_tx_id: scan.room_tx_id,
-            };
-            match ns.meta().batch(ops, Some(pre)).await {
-                Ok(_) => {
-                    coord.flush_after_mutation().await?;
-                    restored_meta = true;
-                    break;
-                }
-                Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                    continue;
-                }
-                Err(err) => return Err(map_client_err(err)),
-            }
-        }
-        if !restored_meta {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "restoreSessions exceeded CAS retry budget",
-            ));
-        }
-    }
-
+    let _parsed: RestoreSessionsParams = decode_params("restoreSessions", params.clone())?;
     super::session::handle_restore_session_subscriptions(runtime, effective_workspace, params)
         .await?;
     Ok(json!({}))
@@ -619,7 +558,7 @@ pub(super) async fn handle_local_projects(
                     require_writable(runtime)?;
                     (
                         machine_id,
-                        "created",
+                        "directoryCreated",
                         json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
                     )
                 }

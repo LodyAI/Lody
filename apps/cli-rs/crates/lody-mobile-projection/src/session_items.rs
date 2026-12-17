@@ -1039,7 +1039,8 @@ pub(crate) fn summarize_item(
         "system_notice" => {
             let name = raw.get("name").and_then(Value::as_str).unwrap_or("");
             let mut meta_map = Map::new();
-            if let Some(raw_meta) = raw.get("meta").and_then(Value::as_object) {
+            let raw_meta_obj = raw.get("meta").and_then(Value::as_object);
+            if let Some(raw_meta) = raw_meta_obj {
                 for k in [
                     "reason",
                     "code",
@@ -1056,14 +1057,21 @@ pub(crate) fn summarize_item(
                     meta_map.insert("truncated".to_string(), json!(true));
                 }
             }
+            let proposal = raw_meta_obj.and_then(|rm| project_system_notice_proposal(name, rm));
             let meta_val = Value::Object(meta_map);
-            let rev = tracker.bump(key, json!({ "name": name, "meta": meta_val }).to_string());
+            let rev = tracker.bump(
+                key,
+                json!({ "name": name, "meta": meta_val, "proposal": proposal }).to_string(),
+            );
             let mut out = Map::new();
             out.insert("itemId".to_string(), json!(item_id));
             out.insert("rev".to_string(), json!(rev));
             out.insert("type".to_string(), json!("system_notice"));
             out.insert("name".to_string(), json!(name));
             out.insert("meta".to_string(), meta_val);
+            if let Some(p) = proposal {
+                out.insert("proposal".to_string(), p);
+            }
             Value::Object(out)
         }
         "worktree_script"
@@ -2378,14 +2386,152 @@ pub(crate) fn summarize_queued_item(item: &Value) -> Value {
     if item.get("paused").and_then(Value::as_bool) == Some(true) {
         out.insert("paused".to_string(), json!(true));
     }
+    if item.get("steering").and_then(Value::as_bool) == Some(true) {
+        out.insert("steering".to_string(), json!(true));
+    }
     if is_editing {
         out.insert("isEditing".to_string(), json!(true));
     }
     if let Some(es) = finite_number(item.get("editingStartedAt")) {
         out.insert("editingStartedAt".to_string(), json!(es));
     }
+    if let Some(rc) = config.and_then(project_queued_run_config) {
+        out.insert("runConfig".to_string(), rc);
+    }
     out.insert("canSteer".to_string(), json!(!is_editing));
     Value::Object(out)
+}
+
+fn project_queued_run_config(config: &Value) -> Option<Value> {
+    let map = config.as_object()?;
+    let mut rc = Map::new();
+    for k in [
+        "modelId",
+        "modeId",
+        "effort",
+        "agentRoleId",
+        "agentRoleName",
+    ] {
+        if let Some(s) = trimmed_non_empty(map.get(k)) {
+            rc.insert(k.to_string(), json!(s));
+        }
+    }
+    if let Some(cov) = map.get("configOptionValues").and_then(Value::as_object)
+        && !cov.is_empty()
+    {
+        if !rc.contains_key("effort")
+            && let Some(e) = trimmed_non_empty(cov.get("reasoning_effort"))
+        {
+            rc.insert("effort".to_string(), json!(e));
+        }
+        rc.insert("configOptionValues".to_string(), Value::Object(cov.clone()));
+    }
+    (!rc.is_empty()).then_some(Value::Object(rc))
+}
+
+fn project_system_notice_proposal(name: &str, rm: &Map<String, Value>) -> Option<Value> {
+    match name {
+        "agent_role_proposal" => {
+            let cmd = rm.get("command").and_then(Value::as_object)?;
+            let action = trimmed_non_empty(cmd.get("action"))?;
+            let role_id = trimmed_non_empty(rm.get("roleId"))?;
+            let requester_user_id = trimmed_non_empty(rm.get("requesterUserId"))?;
+            let fields = if action == "update" {
+                cmd.get("patch")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                let mut f = Map::new();
+                for k in ["name", "description", "promptPrefix"] {
+                    if let Some(v) = cmd.get(k)
+                        && !v.is_null()
+                    {
+                        f.insert(k.to_string(), v.clone());
+                    }
+                }
+                f
+            };
+            let mut out = Map::new();
+            out.insert("kind".to_string(), json!("agent_role"));
+            out.insert("action".to_string(), json!(action));
+            out.insert("roleId".to_string(), json!(role_id));
+            out.insert("requesterUserId".to_string(), json!(requester_user_id));
+            out.insert("fields".to_string(), Value::Object(fields));
+            if let Some(before) = rm.get("before").filter(|v| !v.is_null()) {
+                out.insert("before".to_string(), before.clone());
+            }
+            if let Some(outcome) = trimmed_non_empty(rm.get("outcome")) {
+                out.insert("outcome".to_string(), json!(outcome));
+            }
+            Some(Value::Object(out))
+        }
+        "schedule_proposal" => {
+            let proposal_id = trimmed_non_empty(rm.get("proposalId"))?;
+            let mut out = Map::new();
+            out.insert("kind".to_string(), json!("schedule"));
+            out.insert("proposalId".to_string(), json!(proposal_id));
+            for k in ["title", "prompt", "scheduleId", "outcome"] {
+                if let Some(s) = trimmed_non_empty(rm.get(k)) {
+                    out.insert(k.to_string(), json!(s));
+                }
+            }
+            if let Some(rule) = rm.get("rule").filter(|v| !v.is_null()) {
+                out.insert("rule".to_string(), rule.clone());
+            }
+            if let Some(dest) = rm.get("destination") {
+                if let Some(s) = dest.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.insert("destination".to_string(), json!(s));
+                } else if let Some(kind) = dest
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.insert("destination".to_string(), json!(kind));
+                }
+            }
+            Some(Value::Object(out))
+        }
+        "schedule_edit_proposal" => {
+            let proposal_id = trimmed_non_empty(rm.get("proposalId"))?;
+            let schedule_id = trimmed_non_empty(rm.get("scheduleId"))?;
+            let mut patch = Map::new();
+            if let Some(raw_patch) = rm.get("patch").and_then(Value::as_object) {
+                for k in ["title", "prompt", "rule"] {
+                    if let Some(v) = raw_patch.get(k)
+                        && !v.is_null()
+                    {
+                        patch.insert(k.to_string(), v.clone());
+                    }
+                }
+            } else {
+                for k in ["title", "prompt", "rule"] {
+                    if let Some(v) = rm.get(k)
+                        && !v.is_null()
+                    {
+                        patch.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+            let mut out = Map::new();
+            out.insert("kind".to_string(), json!("schedule_edit"));
+            out.insert("proposalId".to_string(), json!(proposal_id));
+            out.insert("scheduleId".to_string(), json!(schedule_id));
+            if let Some(title) = trimmed_non_empty(rm.get("title")) {
+                out.insert("title".to_string(), json!(title));
+            }
+            out.insert("patch".to_string(), Value::Object(patch));
+            if let Some(base) = trimmed_non_empty(rm.get("baseActivityId")) {
+                out.insert("baseActivityId".to_string(), json!(base));
+            }
+            if let Some(outcome) = trimmed_non_empty(rm.get("outcome")) {
+                out.insert("outcome".to_string(), json!(outcome));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn project_session_usage(
