@@ -48,6 +48,18 @@ export class McpCatalogEditingPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Edit MCP server|编辑 MCP 服务器)$/u,
     });
+    // An existing entry leads with this machine's result; the definition every
+    // machine shares is folded until opened.
+    await expect(editor.locator('[data-mcp-current-machine]')).toBeVisible();
+    await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toBeHidden();
+    await editor
+      .getByRole('button', {
+        name: /^(Shared configuration \(all machines\)|共享配置（所有机器）)$/u,
+      })
+      .click();
+    await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toHaveValue(
+      this.fixture.initialServerName
+    );
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.editedServerName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.editedDescription);
     await editor.getByRole('button', { name: /^(Save configuration|保存配置)$/u }).click();
