@@ -52,6 +52,25 @@ HTTP 中继绑定选中的条目、确切运行实例及请求者，Agent 拿到
 的 Session 先退出，防止另一用户复用旧进程。刷新串行执行，新记录落盘后才能复用。浏览器授权码
 和 verifier 仅在尝试中存活，界面状态不带 token。
 
+## 官方目录、无头登录与就绪状态
+
+官方目录（[模板](../../../../packages/shared/src/official-mcp-catalog.ts)）只用于生成普通的目录条目，
+因此会话、默认选择和授权都无需感知模板。条目不记录模板 id；设置页和 `lody_catalog` 通过 HTTPS 主机与路径、
+本机回环 HTTP 地址（Figma 等桌面 App）或 stdio 包名识别条目。Figma 远程服务器拒绝动态客户端注册（403），因此只收录其桌面版。Logo 是来自有授权来源的内联 SVG 路径（见 THIRD_PARTY_NOTICES.md），本地构建下目录
+不发起任何网络请求；DeepWiki 暂无授权来源的标志，保留字母图标。卡片以并排的显示器图标展示查看者自己的机器，
+悬停或聚焦显示机器名称与状态。
+
+无法直接访问浏览器的机器沿用同一次授权尝试、PKCE verifier 和 state。本机回调监听照常运行；`complete`
+动作接收浏览器最终停留的 `127.0.0.1/callback` 地址，在与该尝试自身的 `state` 匹配后完成同一次一次性换票。
+两条路径先到者生效，随后尝试结束。`lody mcp auth` 通过本机 Machine RPC 驱动本机守护进程，因此 SSH 或
+容器主机在自己身上登录，任何机器都不管理其他机器的凭证。该动作受 `mcpLocalAuthentication` v2 门控。
+
+卡片需要在不跨机 RPC 的前提下显示“你的 N 台机器中已就绪”。在机器所有者自己的状态查询、登录或工具列举
+之后，守护进程向 Machine Flock 发布 `mcpReadiness` 行：状态、工具数、观测时间和共享连接的指纹。其中不含
+token、请求头、URL、授权链接或账户；条目编辑后指纹不匹配即不再显示。设置页只统计查看者自己的机器，因为
+其他成员的登录不会服务查看者的会话。该行会透露机器所有者检查或登录过某个服务；能读取该 Machine Flock 的
+成员本就能看到其 Provider 和配额。状态查询不会把已列举工具的“就绪”降级为“已授权”。
+
 ## 证据与限制
 
 [服务测试](../../../../apps/cli/src/mcp/authentication/service.test.ts) 使用真实 SDK 的授权码、
@@ -73,6 +92,9 @@ Slim 真实账户同意、认证调用、生产 token 持久化和各系统凭�
 [Magpie](https://github.com/yetone/magpie/blob/main/internal/mcpauth/mcpauth.go) 仅作本机保管和
 中继参考，不证明所有服务兼容。标准参考：[RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)、
 [MCP 授权](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)。
-远程回调管理、服务方撤销和凭证分享仍不在本次实现范围内。
+管理其他机器的回调或凭证、服务方撤销和凭证分享仍不在本次实现范围内。模板、粘贴回调与就绪状态由
+[服务](../../../../apps/cli/src/mcp/authentication/service.test.ts)、
+[CLI](../../../../apps/cli/src/commands/mcp-auth.test.ts)、
+[Flock](../../../../packages/shared/tests/machine-flock.test.ts) 和设置页测试覆盖；官方模板的真实服务方授权未经验证。
 
 PR：[#1938](https://github.com/LodyAI/Lody/pull/1938)。

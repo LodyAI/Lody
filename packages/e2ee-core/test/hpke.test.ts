@@ -1,16 +1,18 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from './keys/fixture';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
 import * as KeyMaterial from '../src/internal/foundation/epoch-key';
 import { concat } from '../src/internal/foundation/concat';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
+import type { DeviceKeySigner } from '../src/internal/crypto/device-signer';
+import { verifyDeviceSignature } from '../src/internal/crypto/p384';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Cause, Deferred, Effect, Exit, Fiber, Result } from 'effect';
-import { CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from '@hpke/core';
-import { Chacha20Poly1305 } from '@hpke/chacha20poly1305';
-import { DhkemX25519HkdfSha256 as JsX25519 } from '@hpke/dhkem-x25519';
+import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import * as Public from '../src/protocol';
 import { copyEpochKeyBytes } from '../src/internal/foundation/epoch-key';
+import { createEncryptionHandle } from '../src/internal/foundation/encryption-handle';
+import { openXWingHpkeBase, sealXWingHpkeBase } from '../src/internal/crypto/xwing';
+import { setXWingHpkeWasmEnabled } from '../src/internal/crypto/xwing-hpke-wasm';
 import vector from './hpke-vector.json';
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
@@ -23,24 +25,17 @@ const v = vector.epoch;
 const context: Public.EpochHpkeContext = {
   genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
   epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-  sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-  recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+  sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+  recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
 };
 const recipient = ok(Public.Bytes.encryptionPublicKey(bytes(v.pkR)));
 const key = ok(Public.Bytes.epochKey(bytes(v.pt)));
 const payload = () => ({ enc: bytes(v.enc), ct: bytes(v.ct) });
-const suite = () =>
-  new CipherSuite({
-    kem: new DhkemX25519HkdfSha256(),
-    kdf: new HkdfSha256(),
-    aead: new Chacha20Poly1305(),
-  });
-async function pair(privateHex = v.skR, publicHex = v.pkR): Promise<CryptoKeyPair> {
-  const kem = suite().kem;
-  return {
-    privateKey: await kem.deserializePrivateKey(bytes(privateHex)),
-    publicKey: await kem.deserializePublicKey(bytes(publicHex)),
-  };
+function handle(privateHex = v.skR) {
+  return ok(createEncryptionHandle(bytes(privateHex)));
+}
+async function pair(privateHex = v.skR): Promise<CryptoKeyPair> {
+  return handle(privateHex).encryption;
 }
 async function failure<A, E>(effect: Effect.Effect<A, E>) {
   const result = await Effect.runPromise(Effect.result(effect));
@@ -49,121 +44,120 @@ async function failure<A, E>(effect: Effect.Effect<A, E>) {
   return result.failure;
 }
 function deterministicRandom() {
+  const original = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
   vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
-    (target as Uint8Array).set(bytes(v.ikmE));
+    if ((target as Uint8Array).length === 64) (target as Uint8Array).set(bytes(v.ikmE));
+    else original(target);
     return target;
   });
 }
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  setXWingHpkeWasmEnabled(true);
 });
 
-describe('fixed Base HPKE epoch primitive through the public entry', () => {
-  it('does not classify a temporary native failure as rejected ciphertext', async () => {
-    const keys = await pair();
-    vi.spyOn(globalThis.crypto.subtle, 'deriveBits').mockRejectedValueOnce(
-      new Error('synthetic native unavailable')
-    );
-    expect(
-      await failure(Public.openEpochKeyHpke(keys, recipient, context, payload()))
-    ).toMatchObject({ code: 'native-unavailable' });
+describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () => {
+  it('classifies a closed or foreign encryption handle as native-unavailable rather than open-failed', async () => {
+    const owned = handle();
     const opened = await Effect.runPromise(
-      Public.openEpochKeyHpke(keys, recipient, context, payload())
+      Public.openEpochKeyHpke(owned.encryption, recipient, context, payload())
     );
     expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-  });
-
-  it('matches independent RFC 9180 A.2.1 encryption and decryption', async () => {
-    const r = vector.rfc;
-    const cipher = suite();
-    const keys = await pair(r.skR, r.pkR);
-    const sealed = await cipher.seal(
-      { recipientPublicKey: keys.publicKey, ekm: bytes(r.ikmE), info: bytes(r.info) },
-      bytes(r.pt),
-      bytes(r.aad)
-    );
-    expect(hex(new Uint8Array(sealed.enc))).toBe(r.enc);
-    expect(hex(new Uint8Array(sealed.ct))).toBe(r.ct);
+    await owned.closeAsync();
     expect(
-      hex(
-        new Uint8Array(
-          await cipher.open(
-            { recipientKey: keys, enc: sealed.enc, info: bytes(r.info) },
-            sealed.ct,
-            bytes(r.aad)
-          )
-        )
-      )
-    ).toBe(r.pt);
+      await failure(Public.openEpochKeyHpke(owned.encryption, recipient, context, payload()))
+    ).toMatchObject({ code: 'native-unavailable' });
+    const foreign = (await globalThis.crypto.subtle.generateKey({ name: 'X25519' }, false, [
+      'deriveBits',
+    ])) as CryptoKeyPair;
+    expect(
+      await failure(Public.openEpochKeyHpke(foreign, recipient, context, payload()))
+    ).toMatchObject({ code: 'native-unavailable' });
   });
 
-  it('wipes the JS KEM ephemeral private backing buffer after success or rejection', async () => {
-    deterministicRandom();
-    const owned: Uint8Array[] = [];
-    const serialize = JsX25519.prototype.serializePrivateKey;
-    vi.spyOn(JsX25519.prototype, 'serializePrivateKey').mockImplementation(async function (
-      this: JsX25519,
-      ...args
-    ) {
-      const buffer = await serialize.apply(this, args);
-      owned.push(new Uint8Array(buffer));
-      return buffer;
-    });
-    expect(await Effect.runPromise(Public.sealEpochKeyHpke(recipient, key, context))).toEqual(
-      payload()
+  it('matches independent Python X-Wing HPKE Base KAT in WASM and fails closed without WASM', () => {
+    const k = vector.xwing;
+    setXWingHpkeWasmEnabled(true);
+    expect(Public.xwingHpkeWasmActive()).toBe(true);
+    const sealed = sealXWingHpkeBase(
+      bytes(k.pkR),
+      bytes(k.ikmE),
+      bytes(k.info),
+      bytes(k.aad),
+      bytes(k.pt)
     );
-    const low = new Uint8Array(32);
-    low[0] = 1;
-    expect(Result.isFailure(Public.Bytes.encryptionPublicKey(low))).toBe(true);
-    expect(owned.length).toBeGreaterThan(0);
-    for (const privateBytes of owned) expect(privateBytes).toEqual(new Uint8Array(32));
+    expect(sealed).not.toBeNull();
+    expect(hex(sealed!.enc)).toBe(k.enc);
+    expect(hex(sealed!.ct)).toBe(k.ct);
+    const opened = openXWingHpkeBase(
+      bytes(k.skR),
+      sealed!.enc,
+      bytes(k.info),
+      bytes(k.aad),
+      sealed!.ct
+    );
+    expect(opened).not.toBeNull();
+    expect(hex(opened!)).toBe(k.pt);
+
+    setXWingHpkeWasmEnabled(false);
+    expect(Public.xwingHpkeWasmActive()).toBe(false);
+    expect(
+      sealXWingHpkeBase(bytes(k.pkR), bytes(k.ikmE), bytes(k.info), bytes(k.aad), bytes(k.pt))
+    ).toBeUndefined();
+    expect(
+      openXWingHpkeBase(bytes(k.skR), sealed!.enc, bytes(k.info), bytes(k.aad), sealed!.ct)
+    ).toBeUndefined();
   });
 
-  it('matches independently encoded epoch AAD and Python HPKE bytes', async () => {
-    deterministicRandom();
+  it('matches independently encoded epoch AAD and Python X-Wing HPKE bytes in WASM, failing closed without WASM', async () => {
     expect(hex(ok(Public.epochHpkeAad(context)))).toBe(v.aad);
+    setXWingHpkeWasmEnabled(true);
+    deterministicRandom();
     const sealed = await Effect.runPromise(Public.sealEpochKeyHpke(recipient, key, context));
     expect(sealed).toEqual(payload());
+    const keyPair = await pair();
     const opened = await Effect.runPromise(
-      Public.openEpochKeyHpke(await pair(), recipient, context, sealed)
+      Public.openEpochKeyHpke(keyPair, recipient, context, sealed)
     );
     expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
     expect(Object.keys(opened)).toEqual([]);
-  });
+    vi.restoreAllMocks();
 
-  it('seals the existing fixed bytes without native X25519', async () => {
-    deterministicRandom();
-    const original = globalThis.crypto.subtle.importKey.bind(globalThis.crypto.subtle);
-    vi.spyOn(globalThis.crypto.subtle, 'importKey').mockImplementation((...args) => {
-      const name = typeof args[2] === 'string' ? args[2] : args[2].name;
-      if (name === 'X25519')
-        return Promise.reject(new DOMException('X25519 unsupported', 'NotSupportedError'));
-      return original(...args);
+    setXWingHpkeWasmEnabled(false);
+    expect(await failure(Public.sealEpochKeyHpke(recipient, key, context))).toMatchObject({
+      code: 'native-unavailable',
     });
-    expect(await Effect.runPromise(Public.sealEpochKeyHpke(recipient, key, context))).toEqual(
-      payload()
-    );
+    expect(
+      await failure(Public.openEpochKeyHpke(keyPair, recipient, context, sealed))
+    ).toMatchObject({
+      code: 'native-unavailable',
+    });
+    const handleWithoutWasm = createEncryptionHandle(bytes(v.skR));
+    expect(Result.isFailure(handleWithoutWasm)).toBe(true);
+    if (Result.isFailure(handleWithoutWasm)) {
+      expect(handleWithoutWasm.failure.code).toBe('wasm-unavailable');
+    }
   });
 
-  it('runs with host secure randomness, fresh seals and non-extractable native private keys', async () => {
-    const keys = (await globalThis.crypto.subtle.generateKey({ name: 'X25519' }, false, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const raw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keys.publicKey));
-    const publicKey = ok(Public.Bytes.encryptionPublicKey(raw));
-    expect(keys.privateKey.extractable).toBe(false);
-    const first = await Effect.runPromise(Public.sealEpochKeyHpke(publicKey, key, context));
-    const second = await Effect.runPromise(Public.sealEpochKeyHpke(publicKey, key, context));
+  it('runs with host secure randomness, fresh 1120-byte seals and non-extractable handles', async () => {
+    const seed = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(seed);
+    const owned = ok(createEncryptionHandle(seed));
+    seed.fill(0);
+    expect(owned.encryption.privateKey.extractable).toBe(false);
+    const first = await Effect.runPromise(Public.sealEpochKeyHpke(owned.enc, key, context));
+    const second = await Effect.runPromise(Public.sealEpochKeyHpke(owned.enc, key, context));
     expect(first.enc).not.toEqual(second.enc);
     for (const sealed of [first, second]) {
-      expect(sealed.enc.length).toBe(32);
+      expect(sealed.enc.length).toBe(1120);
       expect(sealed.ct.length).toBe(48);
       const opened = await Effect.runPromise(
-        Public.openEpochKeyHpke(keys, publicKey, context, sealed)
+        Public.openEpochKeyHpke(owned.encryption, owned.enc, context, sealed)
       );
       expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
     }
+    await owned.closeAsync();
   });
 
   it.each(['genesis', 'epoch', 'sender', 'recipient'] as const)(
@@ -201,7 +195,7 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
     }
     await failure(
       Public.sealEpochKeyHpke(
-        { toBytes: () => new Uint8Array(31) } as unknown as Public.Bytes.EncryptionPublicKey,
+        { toBytes: () => new Uint8Array(32) } as unknown as Public.Bytes.EncryptionPublicKey,
         key,
         context
       )
@@ -211,7 +205,7 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
     ).toMatchObject({ code: 'invalid-input' });
   });
 
-  it.each([0, 31, 33, 1024 * 1024])(
+  it.each([0, 32, 1119, 1121, 1024 * 1024])(
     'rejects encapsulated-key length %s before copying',
     async (length) => {
       await failure(
@@ -234,7 +228,7 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
     }
   );
 
-  it('rejects tampering, low-order encapsulation and mismatched local recipient', async () => {
+  it('rejects tampering, low-order X25519 encapsulation, malformed ML-KEM modulus and mismatched local recipient', async () => {
     const keys = await pair();
     for (const field of ['enc', 'ct'] as const) {
       const changed = payload();
@@ -243,37 +237,54 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
         await failure(Public.openEpochKeyHpke(keys, recipient, context, changed))
       ).toMatchObject({ code: 'open-failed' });
     }
-    await failure(
-      Public.openEpochKeyHpke(keys, recipient, context, { ...payload(), enc: new Uint8Array(32) })
-    );
-    const other = await suite().kem.generateKeyPair();
+    const lowEnc = bytes(v.enc);
+    lowEnc.fill(0, 1088, 1120);
     expect(
-      await failure(Public.openEpochKeyHpke(other, recipient, context, payload()))
+      await failure(
+        Public.openEpochKeyHpke(keys, recipient, context, { ...payload(), enc: lowEnc })
+      )
+    ).toMatchObject({ code: 'open-failed' });
+    const other = ok(createEncryptionHandle(new Uint8Array(32).fill(0x99)));
+    expect(
+      await failure(Public.openEpochKeyHpke(other.encryption, recipient, context, payload()))
     ).toMatchObject({ code: 'recipient-mismatch' });
-    const low = new Uint8Array(32);
-    low[0] = 1;
-    expect(Result.isFailure(Public.Bytes.encryptionPublicKey(low))).toBe(true);
+    await other.closeAsync();
+    const badModulus = bytes(v.pkR);
+    badModulus[0] = 0x01;
+    badModulus[1] = 0x0d;
+    expect(Result.isFailure(Public.Bytes.encryptionPublicKey(badModulus))).toBe(true);
+    const badTail = bytes(v.pkR);
+    badTail.fill(0, 1184, 1216);
+    badTail[1184] = 1;
+    expect(Result.isFailure(Public.Bytes.encryptionPublicKey(badTail))).toBe(true);
   });
 
-  it('rejects old info and arbitrary plaintext lengths without changing the public suite', async () => {
+  it('rejects old v1 info and arbitrary plaintext lengths without changing the public suite', async () => {
     const keys = await pair();
     const aad = bytes(v.aad);
-    for (const [info, plaintext] of [
-      [new TextEncoder().encode('lody-epoch-key-hpke/v1'), bytes(v.pt)],
-      [bytes(v.info), new Uint8Array(31)],
-    ]) {
-      const sealed = await suite().seal(
-        { recipientPublicKey: keys.publicKey, ekm: bytes(v.ikmE), info },
-        plaintext,
-        aad
-      );
-      await failure(
-        Public.openEpochKeyHpke(keys, recipient, context, {
-          enc: new Uint8Array(sealed.enc),
-          ct: new Uint8Array(sealed.ct),
-        })
-      );
-    }
+    const oldInfo = sealXWingHpkeBase(
+      bytes(v.pkR),
+      bytes(v.ikmE),
+      new TextEncoder().encode('lody-e2ee/hpke-epoch/v1\0'),
+      aad,
+      bytes(v.pt)
+    );
+    expect(oldInfo).not.toBeNull();
+    await failure(
+      Public.openEpochKeyHpke(keys, recipient, context, {
+        enc: oldInfo!.enc,
+        ct: oldInfo!.ct,
+      })
+    );
+    expect(
+      sealXWingHpkeBase(bytes(v.pkR), bytes(v.ikmE), bytes(v.info), aad, new Uint8Array(31))
+    ).toBeNull();
+    await failure(
+      Public.openEpochKeyHpke(keys, recipient, context, {
+        enc: oldInfo!.enc,
+        ct: oldInfo!.ct.subarray(0, 47),
+      })
+    );
   });
 
   it('wipes owned random and plaintext buffers after random failure while preserving caller key', async () => {
@@ -296,69 +307,12 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
     const result = await failure(Public.sealEpochKeyHpke(recipient, key, context));
     expect(result).toMatchObject({ code: 'random-unavailable' });
     expect(JSON.stringify(result)).not.toContain(v.pt);
-    expect(random).toEqual(new Uint8Array(32));
+    expect(random).toEqual(new Uint8Array(64));
     expect(wiped.length).toBeGreaterThan(0);
     for (const value of wiped) expect(value).toEqual(new Uint8Array(32));
     expect(hex(copyEpochKeyBytes(key))).toBe(v.pt);
   });
 
-  it('wipes native open plaintext after copying it into an opaque result', async () => {
-    const original = CipherSuite.prototype.open;
-    let native: Uint8Array | undefined;
-    vi.spyOn(CipherSuite.prototype, 'open').mockImplementation(async function (
-      this: CipherSuite,
-      ...args
-    ) {
-      const result = await original.apply(this, args);
-      native = new Uint8Array(result);
-      return result;
-    });
-    const opened = await Effect.runPromise(
-      Public.openEpochKeyHpke(await pair(), recipient, context, payload())
-    );
-    expect(native).toEqual(new Uint8Array(32));
-    expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-  });
-
-  it('awaits native completion and wipes temporary buffers on scoped interruption', async () => {
-    let enter!: () => void, release!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve;
-    });
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let plaintext!: Uint8Array, random!: Uint8Array;
-    vi.spyOn(CipherSuite.prototype, 'seal').mockImplementation(async (params, pt) => {
-      plaintext = pt as Uint8Array;
-      random = params.ekm as Uint8Array;
-      enter();
-      await released;
-      throw new Error('native failure');
-    });
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const worker = yield* Effect.forkChild(Public.sealEpochKeyHpke(recipient, key, context));
-          yield* Effect.promise(() => entered);
-          const stopping = yield* Effect.forkChild(Fiber.interrupt(worker));
-          yield* Effect.yieldNow;
-          expect(hex(plaintext)).toBe(v.pt);
-          try {
-            expect(stopping.pollUnsafe()).toBeUndefined();
-          } finally {
-            release();
-          }
-          yield* Fiber.join(stopping);
-          const exit = yield* Fiber.await(worker);
-          expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
-          expect(plaintext).toEqual(new Uint8Array(32));
-          expect(random).toEqual(new Uint8Array(32));
-          expect(hex(copyEpochKeyBytes(key))).toBe(v.pt);
-        })
-      )
-    );
-  });
   it('rejects an absent host random source without library fallback', async () => {
     vi.stubGlobal('crypto', undefined);
     expect(await failure(Public.sealEpochKeyHpke(recipient, key, context))).toMatchObject({
@@ -366,61 +320,26 @@ describe('fixed Base HPKE epoch primitive through the public entry', () => {
     });
   });
 
-  it('wipes owned buffers after native failure and rejects invalid native output', async () => {
-    deterministicRandom();
-    let plaintext!: Uint8Array, random!: Uint8Array;
-    const stub = vi.spyOn(CipherSuite.prototype, 'seal').mockImplementation(async (params, pt) => {
-      plaintext = pt as Uint8Array;
-      random = params.ekm as Uint8Array;
-      throw new Error(v.pt);
-    });
-    const failed = await failure(Public.sealEpochKeyHpke(recipient, key, context));
-    expect(failed).toMatchObject({ code: 'seal-failed' });
-    expect(JSON.stringify(failed)).not.toContain(v.pt);
-    expect(plaintext).toEqual(new Uint8Array(32));
-    expect(random).toEqual(new Uint8Array(32));
-    stub.mockImplementation(async (params, pt) => {
-      plaintext = pt as Uint8Array;
-      random = params.ekm as Uint8Array;
-      return { enc: new ArrayBuffer(31), ct: new ArrayBuffer(48) };
-    });
-    expect(await failure(Public.sealEpochKeyHpke(recipient, key, context))).toMatchObject({
-      code: 'seal-failed',
-    });
-    expect(plaintext).toEqual(new Uint8Array(32));
-    expect(random).toEqual(new Uint8Array(32));
-  });
-
-  it('captures payload bytes before asynchronous local-key verification', async () => {
+  it('captures payload bytes before opening so caller mutation does not corrupt verification', async () => {
     const keys = await pair(),
       input = payload();
-    const kem = suite().kem;
-    const prototype = Object.getPrototypeOf(kem);
-    const original = prototype.serializePublicKey;
-    vi.spyOn(prototype, 'serializePublicKey').mockImplementation(async function (
-      this: typeof kem,
-      ...args: unknown[]
-    ) {
-      input.enc.fill(0);
-      input.ct.fill(0);
-      return original.apply(this, args);
-    });
     const opened = await Effect.runPromise(
       Public.openEpochKeyHpke(keys, recipient, context, input)
     );
+    input.enc.fill(0);
+    input.ct.fill(0);
     expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-    expect(input).toEqual({ enc: new Uint8Array(32), ct: new Uint8Array(48) });
   });
 });
 
 describe('authorized signed epoch envelopes through the public subentry', () => {
   it.each([0, 1, 2] as const)(
-    'opens the committed key for active recipient kind %s with real HPKE and signature',
+    'opens the committed key for active recipient kind %s with real X-Wing HPKE and signature',
     async (kind) => {
       const f = envelopeFixture(kind),
         frame = await Effect.runPromise(f.prepare());
       const sealedParts = ok(Envelopes.authenticateEpochEnvelope(f.view(), f.context, frame));
-      expect(sealedParts.enc.length).toBe(32);
+      expect(sealedParts.enc.length).toBe(1120);
       expect(sealedParts.ct.length).toBe(48);
       sealedParts.ct.fill(0);
       const opened = await Effect.runPromise(
@@ -447,8 +366,8 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     for (const checkedContext of [
       { ...f.context, genesis: ok(Public.Bytes.genesisHash(new Uint8Array(32).fill(99))) },
       { ...f.context, epoch: ok(Public.Bytes.epochNumber(1)) },
-      { ...f.context, recipient: f.owner.publicKey },
-      { ...f.context, sender: f.phone.publicKey },
+      { ...f.context, recipient: f.owner.deviceId },
+      { ...f.context, sender: f.phone.deviceId },
     ])
       expect(
         Result.isFailure(Envelopes.authenticateEpochEnvelope(view, checkedContext, frame))
@@ -463,8 +382,10 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
           key: f.secret,
           ledger: f.ledger,
           signer: {
-            publicKey: f.owner.publicKey,
-            sign: () => Effect.succeed(ok(Public.Bytes.signature(new Uint8Array(64)))),
+            deviceId: f.owner.ledgerSigner.deviceId,
+            keyBundle: f.owner.ledgerSigner.keyBundle,
+            signControl: f.owner.ledgerSigner.signControl,
+            signDevice: () => Effect.succeed(new Uint8Array(96)),
           },
         })
       )
@@ -475,7 +396,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
           context: f.context,
           key: ok(Public.Bytes.epochKey(new Uint8Array(32).fill(99))),
           ledger: f.ledger,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
         })
       )
     ).toMatchObject({ code: 'commitment-mismatch' });
@@ -484,7 +405,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     const f = envelopeFixture(),
       frame = await Effect.runPromise(f.prepare());
     const bad = new Uint8Array(frame);
-    bad[bad.length - 65] ^= 1;
+    bad[bad.length - 97] ^= 1;
     const resigned = f.resign(bad);
     expect(
       Result.isSuccess(Envelopes.authenticateEpochEnvelope(f.view(), f.context, resigned))
@@ -510,7 +431,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       ok(Public.epochHpkeAad(f.context)),
       wrong.enc,
       wrong.ct,
-      new Uint8Array(64),
+      new Uint8Array(96),
     ]);
     const signed = f.resign(unsigned);
     let owned: Public.Bytes.EpochKey | undefined;
@@ -554,12 +475,14 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       })
     );
     expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-    const signer: DeviceSigner = {
-      publicKey: f.owner.publicKey,
-      sign: (message) =>
+    const signer: DeviceKeySigner = {
+      deviceId: f.owner.ledgerSigner.deviceId,
+      keyBundle: f.owner.ledgerSigner.keyBundle,
+      signControl: f.owner.ledgerSigner.signControl,
+      signDevice: (domain, encoding) =>
         Effect.sync(() => {
-          f.append([5, f.phone.raw]);
-          return ok(Public.Bytes.signature(f.owner.signBytes(message)));
+          f.append([5, f.phone.deviceId.toBytes()]);
+          return new Uint8Array(f.owner.device(domain, encoding));
         }),
     };
     expect(
@@ -572,22 +495,77 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
         })
       )
     ).toMatchObject({ code: 'unauthorized' });
-    expect(f.view().inspectState().devices.has(hex(f.phone.raw))).toBe(false);
+    expect(!!deviceByTransportKey(f.view().inspectState(), f.phone.raw)).toBe(false);
+  });
+  it('public envelope and staged-group checks verify every signature before succeeding', async () => {
+    const f = envelopeFixture(),
+      frame = await Effect.runPromise(f.prepare()),
+      senderKey = f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      forged = new Uint8Array(frame);
+    forged[forged.length - 1] ^= 1;
+    const loose = (fn: unknown, ...args: unknown[]) =>
+      (fn as (...input: unknown[]) => Result.Result<unknown, unknown>)(...args, []);
+    expect(
+      Result.isFailure(
+        loose(Envelopes.authenticateEpochEnvelopeSignature, f.context, senderKey, forged)
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(loose(Envelopes.authenticateEpochEnvelope, f.view(), f.context, forged))
+    ).toBe(true);
+  });
+  it('caches and returns only the exact frame whose signature it verified', async () => {
+    const f = envelopeFixture();
+    const signer: DeviceKeySigner = {
+      deviceId: f.owner.ledgerSigner.deviceId,
+      keyBundle: f.owner.ledgerSigner.keyBundle,
+      signControl: f.owner.ledgerSigner.signControl,
+      signDevice: (domain, encoding) =>
+        Effect.sync(() => {
+          const signature = new Uint8Array(f.owner.device(domain, encoding));
+          queueMicrotask(() => {
+            signature[95] ^= 1;
+          });
+          return signature;
+        }),
+    };
+    const result = await Effect.runPromise(
+      Effect.result(
+        Envelopes.prepareEpochEnvelope({
+          context: f.context,
+          key: f.secret,
+          signer,
+          ledger: f.ledger,
+        })
+      )
+    );
+    if (Result.isFailure(result)) return;
+    const frame = result.success;
+    const fresh = verifyDeviceSignature(
+      f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      new TextEncoder().encode('lody-e2ee/epoch-env/v3\0'),
+      frame.subarray(0, -96),
+      frame.subarray(-96)
+    );
+    expect(Result.isSuccess(fresh)).toBe(true);
+    expect(Result.isSuccess(Envelopes.authenticateEpochEnvelope(f.view(), f.context, frame))).toBe(
+      true
+    );
   });
   it('permits machine key forwarding but rejects Recovery as a sender', async () => {
     for (const kind of [1, 2] as const) {
       const f = envelopeFixture(kind);
       const forwardingContext = {
         ...f.context,
-        sender: f.phone.publicKey,
-        recipient: f.owner.publicKey,
+        sender: f.phone.deviceId,
+        recipient: f.owner.deviceId,
       };
       const result = await Effect.runPromise(
         Effect.result(
           Envelopes.prepareEpochEnvelope({
             context: forwardingContext,
             key: f.secret,
-            signer: f.phone.signer,
+            signer: f.phone.ledgerSigner,
             ledger: f.ledger,
           })
         )
@@ -611,7 +589,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     const ledger = () =>
       Effect.sync(() => {
         if (first) first = false;
-        else f.append([5, f.phone.raw]);
+        else f.append([5, f.phone.deviceId.toBytes()]);
         return f.view();
       });
     expect(

@@ -52,9 +52,11 @@ Lody does not add credential-refresh coordination or account scheduling.
 When a managed ChatGPT session opens with a confirmed reused refresh-token
 error, Lody keeps the shared credentials, ends the failed native process, waits
 briefly, rechecks the live provider binding, and retries once with a new process.
-Other refresh failures do not trigger this retry. This is startup recovery, not
-cross-process refresh serialization. Reauthentication must not replace an
-existing ChatGPT identity; users add a new provider when a new login is required.
+Other refresh failures do not trigger this retry. This is startup recovery, not cross-process refresh serialization. Re-authentication in place
+is permitted inside the profile's private home (see also
+[builtin agent account profiles](agent-account-profiles.md) for cross-provider rules and
+optional read-only shared host assets); changing endpoint or mode still requires a new
+provider.
 
 API key replacement stages a new vault generation, verifies a tools-free synthetic
 Responses request, and only then atomically changes the active generation. Failure

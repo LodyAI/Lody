@@ -98,6 +98,9 @@
   SQLite files. Do not add wall-clock sleep or live-provider timing assertions.
 
 - Complete-message reservations require schedules v3 and `messageVersion: 1`.
+  Explicit per-schedule `definition.mcpServerIds` requires schedules v4 (omitted
+  inherits defaults: existing destination chat selection, else project/workspace
+  default after confirming the catalog baseline; `[]` disables external MCPs).
   Preserve their payload in the fingerprint and frozen ledger; never dispatch a
   prompt-only projection. Published reservations retain staged local attachment
   bytes. Cancellation is acknowledged only after durable dispatch reconciliation;

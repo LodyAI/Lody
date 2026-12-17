@@ -8,6 +8,7 @@ import {
   DEFAULT_PROJECT_SKILL_DIR,
   applyProjectSkillsResultBudget,
   compareProjectSkillScope,
+  extractProjectSkillMetadata,
   getRegisteredGlobalSkillDirs,
   getRegisteredSkillDirs,
   getRegisteredSystemSkillDirs,
@@ -17,6 +18,18 @@ import {
 import { BUILTIN_AGENTS } from '../src/ai';
 
 describe('project skills helpers', () => {
+  it('keeps the invocation name separate from the optional display_name', () => {
+    expect(
+      extractProjectSkillMetadata(
+        '---\nname: review-code\ndisplay_name: "  代码审查  "\ndescription: Find regressions\n---',
+        'dir'
+      )
+    ).toEqual({ name: 'review-code', displayName: '代码审查', description: 'Find regressions' });
+    expect(extractProjectSkillMetadata("---\ndisplay_name: '  '\n---", 'dir')).toEqual({
+      name: 'dir',
+    });
+  });
+
   it('maps registered agents to provider-specific project directories', () => {
     const dirs = getRegisteredSkillDirs([
       { cliType: 'builtin', agentType: 'codex' },
@@ -154,6 +167,26 @@ describe('project skills helpers', () => {
     const agent = { cliType: 'builtin' as const, agentType: 'sorbet' };
     expect([...getRegisteredSkillDirs([agent])]).toEqual([DEFAULT_PROJECT_SKILL_DIR]);
     expect([...getRegisteredGlobalSkillDirs([agent])]).toEqual([DEFAULT_AGENTS_GLOBAL_SKILL_DIR]);
+  });
+
+  it('maps antigravity to its workspace, gemini, shared ~/.agents/skills, and built-in dirs', () => {
+    for (const agentType of ['antigravity', 'antigravity-cli']) {
+      const agent = { cliType: 'builtin' as const, agentType };
+      expect([...getRegisteredSkillDirs([agent])].sort()).toEqual(
+        [DEFAULT_PROJECT_SKILL_DIR, '.agent/skills'].sort()
+      );
+      expect([...getRegisteredGlobalSkillDirs([agent])].sort()).toEqual(
+        [
+          DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
+          '~/.gemini/antigravity-cli/skills',
+          '~/.gemini/config/skills',
+          '~/.gemini/skills',
+        ].sort()
+      );
+      expect([...getRegisteredSystemSkillDirs([agent])]).toEqual([
+        '~/.gemini/antigravity-cli/builtin/skills',
+      ]);
+    }
   });
 
   it('registers every builtin agent type so none falls back to an unfiltered menu', () => {

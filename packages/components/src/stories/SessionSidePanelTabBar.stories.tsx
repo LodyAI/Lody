@@ -3,13 +3,15 @@ import { useRef, useState, type CSSProperties } from 'react';
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { PanelRight } from 'lucide-react';
 import {
-  getSidePanelTabCloseFallback,
   SessionSidePanelEmptyState,
   SessionSidePanelTabBar,
   type SessionSidePanelOption,
   type SessionSidePanelTabItem,
-  type SidePanelTabSplit,
 } from '@/components/sessions/session-side-panel-tab-bar';
+import {
+  getSidePanelTabCloseFallback,
+  type SidePanelTabSplit,
+} from '@/components/sessions/side-panel';
 import { Button } from '@lody/ui/button';
 const storyLayoutStylesStyles = stylex.create({
   stack: {
@@ -168,10 +170,7 @@ function SidePanelTabBarStory({ pending = false }: { pending?: boolean }) {
 
   return (
     <div {...stylex.props(storyLayout.frame)}>
-      <div
-        data-testid="side-panel-story-frame"
-        {...stylex.props(storyLayoutStylesStyles.stack)}
-      >
+      <div data-testid="side-panel-story-frame" {...stylex.props(storyLayoutStylesStyles.stack)}>
         <SessionSidePanelTabBar
           tabs={tabs}
           activeTabId={activeTabId}
@@ -235,7 +234,7 @@ function DeviceSplitStory({ initialSplit }: { initialSplit: SidePanelTabSplit | 
   const [activeTabId, setActiveTabId] = useState<string | null>('ios-simulator');
   const [split, setSplit] = useState<SidePanelTabSplit | null>(initialSplit);
   const [ratio, setRatio] = useState(0.5);
-  const splitShown = split?.includes(activeTabId ?? '') ?? false;
+  const splitShown = Boolean(split && (split[0] === activeTabId || split[1] === activeTabId));
   const shownIds = splitShown && split ? split : [activeTabId];
 
   return (
@@ -247,7 +246,9 @@ function DeviceSplitStory({ initialSplit }: { initialSplit: SidePanelTabSplit | 
           onTabSelect={setActiveTabId}
           onTabClose={(tabId) => {
             setTabs((current) => current.filter((tab) => tab.id !== tabId));
-            setSplit((current) => (current?.includes(tabId) ? null : current));
+            setSplit((current) =>
+              current && (current[0] === tabId || current[1] === tabId) ? null : current
+            );
             setActiveTabId((current) =>
               current === tabId
                 ? getSidePanelTabCloseFallback(

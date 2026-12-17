@@ -73,7 +73,7 @@ export function seedPreparedInputs(directory: string, actor: string, prepared: L
     try {
       db.transaction(() => {
         for (const row of prepared.outbox) {
-          if (!/^(?:[0-9a-f]{2}){1,512}$/.test(row.frameHex))
+          if (!/^(?:[0-9a-f]{2}){1,2048}$/.test(row.frameHex))
             throw new Error('invalid-prepared-input');
           const bytes = Buffer.from(row.frameHex, 'hex'),
             prior = db.prepare('SELECT frame FROM epoch_delivery WHERE slot=?').get(row.slot) as

@@ -1,9 +1,27 @@
+import { MachinePluginSettings } from './plugin-inspector';
 import type { ManagedDaemonUpdateStatus } from '@lody/shared';
+import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
+import { CloudMachineComputeSection } from './cloud-machine-compute-section';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
+import {
+  buildCloudMachineDisplayInfo,
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
+  isErrorCloudMachineLifecycle,
+  isProvisioningCloudMachineLifecycle,
+} from '@/lib/cloud-machines';
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { MachineExecutionApprovals } from './machine-execution-approvals';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import {
+  WorkspaceFeatureNotice,
+  WorkspaceFeatureReasonNotice,
+} from '@/components/workspace-feature-notice';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue } from 'jotai';
@@ -21,9 +39,14 @@ import {
 } from '@lody/shared';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
+import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { listAddableProviders, type AgentConfigFormData } from './agent-config-dialog';
 import {
   Activity,
+  ArrowLeft,
   Bot,
   ChevronUp,
   Download,
@@ -48,14 +71,26 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
 import { MobileSettingsDetailHeader } from '@/components/mobile/mobile-settings-layout';
 import { MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { ProviderRow, type ProviderRefreshHandler } from './provider-row';
 import { ProviderSetupRow } from './provider-setup-row';
 import { DeviceResourceMonitor } from './device-resource-monitor';
-import { CompactSection, SettingsEmptyList, settingsRecordsCard } from './compact-layout';
+import {
+  CompactRow,
+  CompactSection,
+  SettingsEmptyList,
+  settingsRecordsCard,
+} from './compact-layout';
+import {
+  SettingsPageActions,
+  SettingsPageBreadcrumb,
+  SettingsPageLead,
+  useInSettingsPane,
+} from './settings-page-header';
 import { settingsSurface as surface } from './surface';
 import type { MachineMonitorViewState } from '@/hooks/use-machine-monitor';
 import {
@@ -64,6 +99,7 @@ import {
   type WorkspaceMachineAccordionMeta,
 } from './workspace-machine-accordion';
 import { settingsType as type } from './type.stylex';
+import { useVisibleSettingsTabs } from './settings-tabs';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
@@ -102,6 +138,15 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   wallGlyph: { width: '14px', height: '14px' },
+  readOnlyAgents: { margin: 0, padding: 0, paddingInline: space[3], listStyle: 'none' },
+  readOnlyAgent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    paddingBlock: space[2],
+    overflowWrap: 'anywhere',
+  },
   icon12: { width: '12px', height: '12px', flexShrink: 0 },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
   /** A glyph in a box that sizes it — a menu row's leading box, a badge's. */
@@ -224,19 +269,89 @@ const styles = stylex.create({
     gap: space[2],
     marginTop: space[3],
   },
+  updateNested: { marginTop: 0 },
   updateText: { minWidth: 0 },
+  updateActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    marginInlineStart: 'auto',
+  },
   updateTitle: { fontSize: uiText.footnoteSize, color: colors.label },
   updateVersion: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   body: { flexGrow: 1, minHeight: 0, overflowY: 'auto' },
   bodyInAccordion: { overflowY: 'visible' },
+
+  /** Nested desktop machine detail (Option B): breadcrumb + calm hero + 3 sub-tabs. */
+  nestedPane: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    width: '100%',
+    minWidth: 0,
+  },
+  nestedBackRow: { display: 'flex', alignItems: 'center' },
+  nestedBackBtn: { marginInlineStart: `calc(-1 * ${space[2]})` },
+  nestedHero: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: space[3],
+  },
+  nestedHeroMain: { display: 'flex', flexDirection: 'column', gap: space[1], minWidth: 0 },
+  nestedTitleRow: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
+  nestedTitle: {
+    margin: 0,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: uiText.titleSize,
+    fontWeight: 600,
+    lineHeight: uiText.titleLeading,
+    color: colors.label,
+  },
+  nestedMeta: {
+    margin: 0,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  nestedHeroActions: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: space[2] },
+  nestedPingOk: {
+    color: colors.success,
+    backgroundColor: `color-mix(in oklab, ${colors.success} 12%, transparent)`,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  /** One continuous page: every block is set apart by the same page gap. */
+  nestedTabBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[6],
+    minWidth: 0,
+  },
+  nestedRenameRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: '220px',
+  },
 });
 
 export type MachineProvidersSectionProps = {
   machine: MachineViewMeta;
+  /** Names who can manage the machine's Agents when this account cannot. */
+  ownerName?: string | null;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -272,6 +387,13 @@ function SupportedMachineProvidersSection({
 }: MachineProvidersSectionProps) {
   const { t } = useTranslation();
   const usageByConfig = useProviderUsage(machine.id, bare);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const localId = useAtomValue(localMachineIdAtom);
+  const starting = useAtomValue(localCliStartingAtom);
+  const online = useRealOnlineMachineIds();
+  const reachable = machine.id === localId ? !starting : online.has(machine.id);
+  const { checkBinaryStatus, installBinary } = useMachineAcpBinaryActions(runtime, workspaceId);
   const addButton = (
     <Tooltip.Root>
       <Tooltip.Trigger
@@ -313,6 +435,8 @@ function SupportedMachineProvidersSection({
         onEdit={onEditConfig}
         onDelete={onDeleteConfig}
         onRefresh={onRefreshConfig}
+        onCheckBinaryStatus={reachable && runtime && workspaceId ? checkBinaryStatus : undefined}
+        onInstallBinary={reachable && runtime && workspaceId ? installBinary : undefined}
         variant={bare ? 'card' : 'list'}
         usage={bare ? (usageByConfig.get(config.id) ?? EMPTY_USAGE) : undefined}
       />
@@ -387,6 +511,7 @@ function SupportedMachineProvidersSection({
 export type MachineDetailPaneProps = {
   mode?: 'agents' | 'devices';
   readOnly?: boolean;
+  showReadOnlyBadge?: boolean;
   machine: MachineViewMeta;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
@@ -399,7 +524,7 @@ export type MachineDetailPaneProps = {
   onDelete: (machine: MachineViewMeta) => Promise<void>;
   onSharedWithTeamChange?: (machineId: MachineId, sharedWithTeam: boolean) => Promise<void>;
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -426,6 +551,13 @@ export type MachineDetailPaneProps = {
   onTerminateMonitorSession?: (session: AcpSessionMonitorSnapshot) => Promise<void>;
   /** Extra owner-only information shown below the resource monitor. */
   footer?: ReactNode;
+  /** Desktop nested detail view (Option B): renders ← Machines breadcrumb + 3 sub-tabs. */
+  onBack?: () => void;
+  /** The machine's connected folders and agents, under the resource monitor. */
+  accessContent?: ReactNode;
+  /** Optional externally tracked Ping latency (shared with the Fleet List row). */
+  initialPingLatencyMs?: number | null;
+  onPingLatencyChange?: (machineId: MachineId, latencyMs: number) => void;
   /** Desktop Machines embeds the detail directly below its full-width accordion row. */
   accordion?: {
     meta: WorkspaceMachineAccordionMeta;
@@ -433,6 +565,16 @@ export type MachineDetailPaneProps = {
     /** The accordion list owns the stable summary row and mounts this pane as its body. */
     headerRenderedExternally?: boolean;
   };
+  cloudMachine?: CloudMachineSummary | null;
+  cloudMachineControlsEnabled?: boolean;
+  cloudAllowedShapes?: readonly CloudMachineShape[];
+  isRealOnline?: boolean;
+  isCloudWaking?: boolean;
+  onWakeCloudMachine?: (lodyMachineId: string) => Promise<void>;
+  onSleepCloudMachine?: (lodyMachineId: string) => Promise<void>;
+  onUpdateCloudMachineSpec?: (lodyMachineId: string, shape: CloudMachineShape) => Promise<void>;
+  onRetryCloudMachineProvision?: (cloudMachine: CloudMachineSummary) => Promise<void>;
+  onRemoveCloudMachine?: (lodyMachineId: string) => Promise<void>;
 };
 
 function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
@@ -440,6 +582,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     machine,
     mode = 'agents',
     readOnly = false,
+    showReadOnlyBadge,
     configs,
     setups = [],
     isOwn,
@@ -469,19 +612,85 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     onOpenMonitorSession,
     onTerminateMonitorSession,
     footer,
+    onBack,
+    accessContent,
+    initialPingLatencyMs = null,
+    onPingLatencyChange,
     accordion,
+    cloudMachine = null,
+    cloudMachineControlsEnabled = false,
+    cloudAllowedShapes,
+    isRealOnline,
+    isCloudWaking = false,
+    onWakeCloudMachine,
+    onSleepCloudMachine,
+    onUpdateCloudMachineSpec,
+    onRetryCloudMachineProvision,
+    onRemoveCloudMachine,
   } = props;
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const contentMode = useAtomValue(workspaceContentModeAtom);
   const ordinarySharing =
     !contentMode?.descriptor ||
     !('contentMode' in contentMode.descriptor) ||
     contentMode.descriptor.contentMode !== 'e2ee';
   const isMobile = useIsMobile();
+  const inSettingsPane = useInSettingsPane();
   const monitoredOnline = useMachineOnlineStatus(machine.id) === 'online';
   // The accordion list already owns the workspace-wide presence snapshot. Reuse
   // it so collapsing and expanding a row cannot briefly change the status dot.
   const isOnline = accordion ? accordion.meta.isOnline : monitoredOnline;
+  const effectiveRpcOnline = cloudMachine ? (isRealOnline ?? false) : isOnline;
+  const cloudDisplay = cloudMachine
+    ? buildCloudMachineDisplayInfo({
+        cloudMachine,
+        isRealOnline: isRealOnline ?? false,
+        isWaking: isCloudWaking,
+      })
+    : null;
+  const activeCloudSessionCount = monitorSnapshot
+    ? monitorSnapshot.sessions.length
+    : monitorSessionMetas.filter(
+        (m) =>
+          m.machineId === machine.id &&
+          (m.status?.type === 'running' ||
+            m.status?.type === 'requestPermission' ||
+            m.status?.type === 'initializing')
+      ).length;
+
+  const offlineSettingsActions = !cloudMachine ? (
+    <>
+      <Button
+        type="button"
+        variant="secondary"
+        size="small"
+        onClick={() => openSettings('agents', { machineId: machine.id })}
+      >
+        {t('settings.machines.viewAiProviders', 'View AI Providers')}
+      </Button>
+      <Button
+        type="button"
+        variant="secondary"
+        size="small"
+        onClick={() => openSettings('projects', { machineId: machine.id })}
+      >
+        {t('settings.machines.viewProjects', 'View projects')}
+      </Button>
+    </>
+  ) : null;
+
+  const trackedOnPing = useMemo(
+    () =>
+      onPing
+        ? async (machineId: MachineId) => {
+            const latency = await onPing(machineId);
+            onPingLatencyChange?.(machineId, latency);
+            return latency;
+          }
+        : undefined,
+    [onPing, onPingLatencyChange]
+  );
 
   const {
     renaming,
@@ -512,31 +721,47 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     onRename,
     onDelete,
     onSharedWithTeamChange,
-    onPing,
+    onPing: trackedOnPing,
     onRestartDaemon,
     onUpgradeDaemon,
   });
+  const effectivePingLatencyMs = pingLatencyMs ?? initialPingLatencyMs;
+  const peopleSettingsVisible = useVisibleSettingsTabs().some((tab) => tab.id === 'people');
   const pendingRenameRef = useRef(false);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revoking, setRevoking] = useState(false);
 
-  const manageableOwnMachine = isOwn && !readOnly;
+  const isCloudPendingOrError = Boolean(
+    cloudMachine &&
+    (isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState) ||
+      isErrorCloudMachineLifecycle(cloudMachine.lifecycleState))
+  );
+  const manageableOwnMachine = isOwn && !readOnly && !isCloudPendingOrError;
+  const isNestedDesktopView = !isMobile && mode === 'devices' && !!onBack;
   const shareControlVisible =
     !isMobile && !renaming && manageableOwnMachine && ordinarySharing && !!onSharedWithTeamChange;
-  const restartVisible = !isMobile && !renaming && !readOnly && !!onRestartDaemon;
+  const restartVisible =
+    !isMobile && !renaming && !readOnly && !isCloudPendingOrError && !!onRestartDaemon;
   const revokeVisible =
-    !isMobile && !renaming && !readOnly && canRevokeCredentials && !!onRevokeCredentials;
-  const removeVisible = !isMobile && !renaming && manageableOwnMachine;
+    !isMobile &&
+    !renaming &&
+    !readOnly &&
+    !isCloudPendingOrError &&
+    canRevokeCredentials &&
+    !!onRevokeCredentials;
+  const removeVisible = !isMobile && !renaming && manageableOwnMachine && !cloudMachine;
   const managementGroupVisible =
-    shareControlVisible || restartVisible || (!isMobile && !renaming && !!onPing);
+    shareControlVisible ||
+    restartVisible ||
+    (!isMobile && !renaming && !isCloudPendingOrError && !!onPing);
   const destructiveGroupVisible = revokeVisible || removeVisible;
-  const updateVisible = isOnline && !!daemonUpdate && !!onUpgradeDaemon;
-  // Desktop renders every action inline in the header (rename pencil, share
-  // switch, ping, restart, revoke, delete); the ⋮ menu is mobile-only.
+  const updateVisible =
+    !isCloudPendingOrError && effectiveRpcOnline && !!daemonUpdate && !!onUpgradeDaemon;
   const actionsMenuVisible =
     !renaming &&
     isMobile &&
     !readOnly &&
+    !isCloudPendingOrError &&
     (isOwn || canDelete || !!onRestartDaemon || !!onPing || (updateVisible && !!daemonUpdate));
   const externalAccordionHeader = accordion?.headerRenderedExternally === true;
   const detailToolbarVisible =
@@ -554,505 +779,1026 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
       {ownerName && !isOwn && (
         <Badge icon={<UserRound {...stylex.props(styles.iconFill)} />}>{ownerName}</Badge>
       )}
-      {isMobile && (
-        <span
-          aria-hidden
-          {...stylex.props(
-            styles.statusDot,
-            styles.statusDotSmall,
-            isOnline && styles.statusDotOnline
+      {cloudDisplay ? (
+        <>
+          {isMobile && (
+            <CloudMachineStatusIndicator
+              displayState={cloudDisplay.displayState}
+              label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+              size="sm"
+            />
           )}
-        />
+          <CloudMachineSpecBadge shape={cloudDisplay.shape} />
+          {isMobile && (
+            <Badge>{formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}</Badge>
+          )}
+          {cloudDisplay.region ? <Badge>{cloudDisplay.region}</Badge> : null}
+        </>
+      ) : (
+        <>
+          {isMobile && (
+            <span
+              aria-hidden
+              {...stylex.props(
+                styles.statusDot,
+                styles.statusDotSmall,
+                isOnline && styles.statusDotOnline
+              )}
+            />
+          )}
+          <Badge icon={<Laptop {...stylex.props(styles.iconFill)} />}>{machine.os || '-'}</Badge>
+          <Badge>
+            <span {...stylex.props(styles.mono)}>
+              {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
+            </span>
+          </Badge>
+        </>
       )}
-      <Badge icon={<Laptop {...stylex.props(styles.iconFill)} />}>{machine.os || '-'}</Badge>
-      <Badge>
-        <span {...stylex.props(styles.mono)}>
-          {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
-        </span>
-      </Badge>
     </>
   );
 
+  const nestedHeroActions = manageableOwnMachine ? (
+    <>
+      {onPing ? (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          disabled={!effectiveRpcOnline || pinging}
+          xstyle={
+            effectiveRpcOnline && effectivePingLatencyMs !== null ? styles.nestedPingOk : undefined
+          }
+          onClick={() => void handlePing()}
+        >
+          {pinging ? (
+            <Spinner size="small" label={null} />
+          ) : (
+            <Activity {...stylex.props(styles.icon14)} />
+          )}
+          {effectiveRpcOnline && effectivePingLatencyMs !== null
+            ? `${t('settings.agent.machinePing.latency', '{{latency}} ms', {
+                latency: String(effectivePingLatencyMs),
+              })} · ${t('settings.agent.machinePing.button', 'Ping')}`
+            : t('settings.agent.machinePing.button', 'Ping')}
+        </Button>
+      ) : null}
+      {onRestartDaemon ? (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          disabled={!effectiveRpcOnline || restartingDaemon || upgradingDaemon}
+          onClick={() => void handleRestartDaemon()}
+        >
+          {restartingDaemon ? (
+            <Spinner size="small" label={null} />
+          ) : (
+            <RotateCcw {...stylex.props(styles.icon14)} />
+          )}
+          {t('settings.machines.restartShort', 'Restart')}
+        </Button>
+      ) : null}
+    </>
+  ) : null;
+
+  const renderOwnedBy = () => {
+    if (!ownerName) return null;
+    const label = t('workspace.machines.ownedBy', {
+      owner: ownerName,
+      defaultValue: 'Owned by {{owner}}',
+    });
+    const ownerIndex = label.indexOf(ownerName);
+    if (!peopleSettingsVisible || ownerIndex < 0) return label;
+    return (
+      <>
+        {label.slice(0, ownerIndex)}
+        <Button
+          type="button"
+          variant="link"
+          fontSize="inherit"
+          onClick={() => openSettings('people')}
+        >
+          {ownerName}
+        </Button>
+        {label.slice(ownerIndex + ownerName.length)}
+      </>
+    );
+  };
+
+  const nestedMetaContent = cloudDisplay ? (
+    <>
+      <span>
+        {cloudDisplay.displayState === 'provisioning'
+          ? formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)
+          : formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+      </span>
+      {ownerName && !isOwn ? (
+        <>
+          <span aria-hidden> · </span>
+          <span>{renderOwnedBy()}</span>
+        </>
+      ) : null}
+      {cloudDisplay.region ? (
+        <>
+          <span aria-hidden> · </span>
+          <span>{cloudDisplay.region}</span>
+        </>
+      ) : null}
+      {machine.cliVersion ? (
+        <>
+          <span aria-hidden> · </span>
+          <span {...stylex.props(styles.mono)}>{`v${machine.cliVersion}`}</span>
+        </>
+      ) : null}
+    </>
+  ) : (
+    <>
+      <span>
+        {isOnline
+          ? t('workspace.machines.online', 'Online')
+          : t('workspace.machines.offline', 'Offline')}
+      </span>
+      {ownerName && !isOwn ? (
+        <>
+          <span aria-hidden> · </span>
+          <span>{renderOwnedBy()}</span>
+        </>
+      ) : null}
+      <span aria-hidden> · </span>
+      <span>{machine.os || '-'}</span>
+      <span aria-hidden> · </span>
+      <span {...stylex.props(styles.mono)}>
+        {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
+      </span>
+    </>
+  );
+
+  const nestedLeadingDot = cloudDisplay ? (
+    <CloudMachineStatusIndicator
+      displayState={cloudDisplay.displayState}
+      label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+      size="md"
+    />
+  ) : (
+    <span
+      role="img"
+      aria-label={
+        isOnline
+          ? t('workspace.machines.online', 'Online')
+          : t('workspace.machines.offline', 'Offline')
+      }
+      {...stylex.props(styles.statusDot, isOnline && styles.statusDotOnline)}
+    />
+  );
+
+  const readOnlyBadgeVisible = showReadOnlyBadge ?? !isOwn;
+  const nestedTrailingBadges = (
+    <>
+      {manageableOwnMachine && !renaming ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="mini"
+          icon
+          aria-label={t('workspace.machines.editName', 'Edit machine name')}
+          onClick={() => setRenaming(true)}
+        >
+          <Pencil {...stylex.props(styles.iconFill)} />
+        </Button>
+      ) : null}
+      {renameSaving ? <Spinner size="small" /> : null}
+      {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
+      {isLocal ? <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge> : null}
+      {readOnlyBadgeVisible ? <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge> : null}
+    </>
+  );
+
+  const nestedRenameEditor = renaming ? (
+    <Input
+      ref={inputRef}
+      value={renameDraft}
+      disabled={renameSaving}
+      size="small"
+      className={stylex.props(styles.renameInput).className}
+      onChange={(event) => setRenameDraft(event.target.value.replace(/[\r\n]+/g, ' '))}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setRenameDraft(machine.name);
+          setRenaming(false);
+          return;
+        }
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          event.currentTarget.blur();
+        }
+      }}
+      onBlur={() => void commitRename()}
+    />
+  ) : null;
+
   return (
     <div {...stylex.props(styles.pane, accordion && styles.paneInAccordion)}>
-      {detailToolbarVisible ? (
-        <header
-          {...stylex.props(
-            styles.header,
-            externalAccordionHeader && styles.headerCompact,
-            accordion && !externalAccordionHeader && styles.headerSticky
-          )}
-        >
-          <MobileSettingsDetailHeader active={isMobile}>
-            <div {...stylex.props(styles.toolbar)}>
-              {accordion && !externalAccordionHeader ? (
-                <span
-                  role="img"
-                  aria-label={
-                    isOnline
-                      ? t('workspace.machines.online', 'Online')
-                      : t('workspace.machines.offline', 'Offline')
-                  }
-                  {...stylex.props(styles.statusDot, isOnline && styles.statusDotOnline)}
-                />
-              ) : null}
-              <div {...stylex.props(isMobile ? styles.titleGroupMobile : styles.titleGroup)}>
-                {renaming ? (
-                  <Input
-                    ref={inputRef}
-                    value={renameDraft}
-                    disabled={renameSaving}
-                    size="small"
-                    className={stylex.props(styles.renameInput).className}
-                    onChange={(event) =>
-                      setRenameDraft(event.target.value.replace(/[\r\n]+/g, ' '))
-                    }
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') {
-                        event.preventDefault();
-                        setRenameDraft(machine.name);
-                        setRenaming(false);
-                        return;
-                      }
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        event.currentTarget.blur();
-                      }
-                    }}
-                    onBlur={() => void commitRename()}
-                  />
-                ) : externalAccordionHeader ? (
-                  manageableOwnMachine ? (
-                    <Button variant="ghost" size="small" onClick={() => setRenaming(true)}>
-                      <Pencil {...stylex.props(styles.icon12)} />
-                      {t('workspace.machines.editName', 'Edit machine name')}
-                    </Button>
-                  ) : null
-                ) : (
+      {isNestedDesktopView ? (
+        <div {...stylex.props(styles.nestedPane)}>
+          {inSettingsPane && onBack ? (
+            <>
+              <SettingsPageBreadcrumb
+                label={renaming ? '' : machine.name || machine.id}
+                onBack={onBack}
+                leading={
                   <>
-                    <h2 {...stylex.props(styles.title, isMobile && styles.titleMobile)}>
-                      {machine.name || machine.id}
-                    </h2>
-                    {renameSaving && <Spinner size="small" />}
-                    {!isMobile && manageableOwnMachine && (
-                      <Button
-                        variant="ghost"
-                        size="mini"
-                        icon
-                        aria-label={t('workspace.machines.editName', 'Edit machine name')}
-                        onClick={() => setRenaming(true)}
-                      >
-                        <Pencil {...stylex.props(styles.iconFill)} />
-                      </Button>
-                    )}
+                    {nestedLeadingDot}
+                    {nestedRenameEditor}
                   </>
-                )}
-              </div>
-              {onPing && !renaming && !isMobile && (
-                <div {...stylex.props(styles.ping, !shareControlVisible && styles.pushEnd)}>
-                  <Button
-                    variant="ghost"
-                    size="small"
-                    disabled={pinging}
-                    onClick={() => void handlePing()}
-                  >
-                    {pinging ? (
-                      <Spinner size="small" />
-                    ) : (
-                      <Activity {...stylex.props(styles.icon14)} />
-                    )}
-                    {t('settings.agent.machinePing.button', 'Ping')}
-                  </Button>
-                  {pingLatencyMs !== null && (
-                    <span {...stylex.props(styles.latency)}>
-                      {t('settings.agent.machinePing.latency', '{{latency}} ms', {
-                        latency: String(pingLatencyMs),
-                      })}
-                    </span>
-                  )}
-                </div>
-              )}
-              {shareControlVisible && (
-                <div {...stylex.props(styles.share)}>
-                  <span {...stylex.props(styles.shareLabel)}>
-                    {t('workspace.machines.shareMachineLabel', 'Share machine')}
-                  </span>
-                  {sharing ? (
-                    <Spinner size="small" />
-                  ) : (
-                    <Switch
-                      checked={effectiveShared}
-                      onCheckedChange={(checked) => void handleSharedToggle(checked)}
-                      aria-label={t('workspace.machines.shareToggle', {
-                        machineName: machine.name,
-                        defaultValue: 'Share {{machineName}} with the team',
-                      })}
-                    />
-                  )}
-                </div>
-              )}
-              {restartVisible && (
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        icon
-                        aria-label={t(
-                          'settings.agent.machineLifecycle.restartButton',
-                          'Restart daemon'
-                        )}
-                        disabled={restartingDaemon || upgradingDaemon}
-                        onClick={() => void handleRestartDaemon()}
-                      >
-                        {restartingDaemon ? (
-                          <Spinner size="small" />
-                        ) : (
-                          <RotateCcw {...stylex.props(styles.iconFill)} />
-                        )}
-                      </Button>
-                    }
-                  />
-                  <Tooltip.Content>
-                    {t('settings.agent.machineLifecycle.restartButton', 'Restart daemon')}
-                  </Tooltip.Content>
-                </Tooltip.Root>
-              )}
-              {managementGroupVisible && destructiveGroupVisible && (
-                <div aria-hidden {...stylex.props(styles.groupRule)} />
-              )}
-              {revokeVisible && (
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        icon
-                        tone="destructive"
-                        aria-label={t(
-                          'settings.devices.credentials.disconnect',
-                          'Revoke machine access'
-                        )}
-                        onClick={() => setRevokeOpen(true)}
-                      >
-                        <Unplug {...stylex.props(styles.iconFill)} />
-                      </Button>
-                    }
-                  />
-                  <Tooltip.Content>
-                    {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
-                  </Tooltip.Content>
-                </Tooltip.Root>
-              )}
-              {removeVisible ? (
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <span {...stylex.props(styles.tooltipAnchor)}>
-                        <Button
-                          variant="ghost"
-                          size="small"
-                          tone="destructive"
-                          aria-label={t(
-                            'workspace.machines.removeFromWorkspace',
-                            'Remove from workspace'
-                          )}
-                          disabled={!canDelete}
-                          onClick={() => setDeleteOpen(true)}
-                        >
-                          <LogOut {...stylex.props(styles.icon14)} />
-                          {t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
-                        </Button>
-                      </span>
-                    }
-                  />
-                  {!canDelete ? (
-                    <Tooltip.Content>
-                      {t(
-                        'workspace.machines.removeUnavailableOnline',
-                        'Stop Lody on this machine before removing it from this workspace.'
-                      )}
-                    </Tooltip.Content>
-                  ) : null}
-                </Tooltip.Root>
+                }
+                trailing={nestedTrailingBadges}
+              />
+              {nestedHeroActions ? (
+                <SettingsPageActions>{nestedHeroActions}</SettingsPageActions>
               ) : null}
-              {actionsMenuVisible && (
-                <Menu.Root>
-                  <Menu.Trigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        icon
-                        aria-label={t('workspace.machines.moreActions', 'Machine options')}
-                      >
-                        {sharing ? (
-                          <Spinner size="small" />
-                        ) : (
-                          <MoreHorizontal {...stylex.props(styles.iconFill)} />
-                        )}
-                      </Button>
-                    }
-                  />
-                  <Menu.Content
-                    align="end"
-                    finalFocus={() => {
-                      if (!pendingRenameRef.current) return undefined;
-                      pendingRenameRef.current = false;
-                      requestAnimationFrame(() => {
-                        inputRef.current?.focus();
-                        inputRef.current?.select();
-                      });
-                      return false;
-                    }}
-                  >
-                    {isMobile && manageableOwnMachine && (
-                      <Menu.Item
-                        icon={Pencil}
-                        onClick={() => {
-                          pendingRenameRef.current = true;
-                          setRenaming(true);
-                        }}
-                      >
-                        {t('workspace.machines.editName', 'Edit machine name')}
-                      </Menu.Item>
-                    )}
-                    {isMobile &&
-                      manageableOwnMachine &&
-                      ordinarySharing &&
-                      onSharedWithTeamChange && (
-                        <Menu.Item
-                          closeOnClick={false}
-                          onClick={() => {
-                            if (sharing) return;
-                            void handleSharedToggle(!effectiveShared);
-                          }}
-                          disabled={sharing}
-                          icon={Users}
-                          endContent={
-                            <Switch
-                              checked={effectiveShared}
-                              disabled={sharing}
-                              aria-hidden
-                              tabIndex={-1}
-                              className={stylex.props(styles.switchInMenu).className}
-                            />
-                          }
-                        >
-                          {t('workspace.machines.shareMachineLabel', 'Share machine')}
-                        </Menu.Item>
-                      )}
-                    {isMobile &&
-                      isOwn &&
-                      (onPing || (updateVisible && daemonUpdate) || onRestartDaemon) && (
-                        <Menu.Separator />
-                      )}
-                    {isMobile && onPing && (
-                      <Menu.Item
-                        closeOnClick={false}
-                        onClick={() => {
-                          void handlePing();
-                        }}
-                        disabled={pinging}
-                        icon={pinging ? <Spinner size="small" /> : Activity}
-                        shortcut={
-                          pingLatencyMs !== null ? (
-                            <span {...stylex.props(styles.mono)}>
-                              {t('settings.agent.machinePing.latency', '{{latency}} ms', {
-                                latency: String(pingLatencyMs),
-                              })}
-                            </span>
-                          ) : undefined
-                        }
-                      >
-                        {t('settings.agent.machinePing.button', 'Ping')}
-                      </Menu.Item>
-                    )}
-                    {isMobile && updateVisible && daemonUpdate && (
-                      <Menu.Item
-                        onClick={() => void handleUpgradeDaemon()}
-                        disabled={restartingDaemon || upgradingDaemon}
-                        icon={upgradingDaemon ? <Spinner size="small" /> : Download}
-                      >
-                        {t(
-                          'settings.agent.machineLifecycle.upgradeAndRestartButton',
-                          'Update and restart'
-                        )}
-                      </Menu.Item>
-                    )}
-                    {onRestartDaemon && (
-                      <Menu.Item
-                        onClick={() => void handleRestartDaemon()}
-                        disabled={restartingDaemon || upgradingDaemon}
-                        icon={restartingDaemon ? <Spinner size="small" /> : RotateCcw}
-                      >
-                        {t('settings.agent.machineLifecycle.restartButton', 'Restart daemon')}
-                      </Menu.Item>
-                    )}
-                    {isMobile && isOwn && (
-                      <>
-                        <Menu.Separator />
-                        <Menu.Item
-                          closeOnClick={false}
-                          onClick={() => {
-                            setDeleteOpen(true);
-                          }}
-                          disabled={!canDelete}
-                          tone="destructive"
-                          icon={LogOut}
-                        >
-                          {canDelete
-                            ? t('workspace.machines.removeFromWorkspace', 'Remove from workspace')
-                            : t(
-                                'workspace.machines.removeUnavailableOnlineShort',
-                                'Stop machine before removing'
-                              )}
-                        </Menu.Item>
-                      </>
-                    )}
-                  </Menu.Content>
-                </Menu.Root>
-              )}
-              {accordion && !externalAccordionHeader ? (
+              <SettingsPageLead>{nestedMetaContent}</SettingsPageLead>
+            </>
+          ) : (
+            <>
+              <div {...stylex.props(styles.nestedBackRow)}>
                 <Button
                   type="button"
                   variant="ghost"
                   size="small"
-                  icon
-                  aria-label={t('settings.machines.collapseMachine', {
-                    machine: machine.name || machine.id,
-                    defaultValue: 'Collapse {{machine}}',
-                  })}
-                  aria-expanded={true}
-                  onClick={accordion.onCollapse}
+                  xstyle={styles.nestedBackBtn}
+                  onClick={onBack}
                 >
-                  <ChevronUp {...stylex.props(styles.iconFill)} aria-hidden />
+                  <ArrowLeft {...stylex.props(styles.icon14)} />
+                  {t('settings.tabs.machines', 'Machines')}
                 </Button>
-              ) : null}
-              {accordion && !externalAccordionHeader ? (
-                <WorkspaceMachineOwnerAvatar owner={accordion.meta.owner} />
-              ) : null}
-            </div>
-          </MobileSettingsDetailHeader>
-          {/* Desktop (story) keeps the meta badges in the header; on mobile they
-            move to the first line of the content, flush with the body. */}
-          {!isMobile && accordion ? (
-            externalAccordionHeader ? null : (
-              <div {...stylex.props(styles.summaryRow)}>
-                <WorkspaceMachineAccordionSummary meta={accordion.meta} showOwner={false} />
               </div>
-            )
-          ) : !isMobile ? (
-            <div {...stylex.props(styles.metaRow)}>{metaBadges}</div>
-          ) : null}
-          {daemonUpdateStatus && (
-            <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
-              {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {
-                defaultValue: {
-                  preparing: 'Downloading and checking update',
-                  prepared: 'Update prepared',
-                  waiting: 'Waiting for running tasks to finish',
-                  switching: 'Switching daemon version',
-                  observing: 'Checking the new daemon',
-                  applied: 'Daemon updated to v{{version}}',
-                  'rollback-stop': 'Restoring the previous daemon',
-                  'rolled-back': 'Update failed; restored v{{previous}}',
-                  blocked: 'Update needs local recovery',
-                  failed: 'Update canceled or preparation failed; previous daemon retained',
-                  unconfirmed: 'Update outcome is not yet confirmed',
-                }[daemonUpdateStatus.phase],
-                version: daemonUpdateStatus.targetVersion,
-                previous: daemonUpdateStatus.previousVersion,
-              })}
-            </div>
-          )}
-          {updateVisible && daemonUpdate && (
-            <div {...stylex.props(surface.formBlock, styles.update)}>
-              <div {...stylex.props(styles.updateText)}>
-                <div {...stylex.props(styles.updateTitle)}>
-                  {t('settings.agent.machineLifecycle.updateAvailable', 'Update available')}
+              <header {...stylex.props(styles.nestedHero)}>
+                <div {...stylex.props(styles.nestedHeroMain)}>
+                  <div {...stylex.props(styles.nestedTitleRow)}>
+                    {nestedLeadingDot}
+                    {nestedRenameEditor ?? (
+                      <h2 {...stylex.props(styles.nestedTitle)}>{machine.name || machine.id}</h2>
+                    )}
+                    {nestedTrailingBadges}
+                  </div>
+                  <p {...stylex.props(styles.nestedMeta)}>{nestedMetaContent}</p>
                 </div>
-                <div {...stylex.props(styles.updateVersion)}>
-                  {t(
-                    'settings.agent.machineLifecycle.updateVersion',
-                    'v{{current}} → v{{latest}}',
-                    {
-                      current: daemonUpdate.currentVersion,
-                      latest: daemonUpdate.latestVersion,
+                {nestedHeroActions ? (
+                  <div {...stylex.props(styles.nestedHeroActions)}>{nestedHeroActions}</div>
+                ) : null}
+              </header>
+            </>
+          )}
+
+          <div {...stylex.props(styles.nestedTabBody)}>
+            {daemonUpdateStatus ? (
+              <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
+                {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {
+                  defaultValue: {
+                    preparing: 'Downloading and checking update',
+                    prepared: 'Update prepared',
+                    waiting: 'Waiting for running tasks to finish',
+                    switching: 'Switching daemon version',
+                    observing: 'Checking the new daemon',
+                    applied: 'Daemon updated to v{{version}}',
+                    'rollback-stop': 'Restoring the previous daemon',
+                    'rolled-back': 'Update failed; restored v{{previous}}',
+                    blocked: 'Update needs local recovery',
+                    failed: 'Update canceled or preparation failed; previous daemon retained',
+                    unconfirmed: 'Update outcome is not yet confirmed',
+                  }[daemonUpdateStatus.phase],
+                  version: daemonUpdateStatus.targetVersion,
+                  previous: daemonUpdateStatus.previousVersion,
+                })}
+              </div>
+            ) : null}
+            {updateVisible && daemonUpdate ? (
+              <div {...stylex.props(surface.formBlock, styles.update, styles.updateNested)}>
+                <div {...stylex.props(styles.updateText)}>
+                  <div {...stylex.props(styles.updateTitle)}>
+                    {t('settings.agent.machineLifecycle.updateAvailable', 'Update available')}
+                  </div>
+                  <div {...stylex.props(styles.updateVersion)}>
+                    {t(
+                      'settings.agent.machineLifecycle.updateVersion',
+                      'v{{current}} → v{{latest}}',
+                      {
+                        current: daemonUpdate.currentVersion,
+                        latest: daemonUpdate.latestVersion,
+                      }
+                    )}
+                  </div>
+                </div>
+                <div {...stylex.props(styles.updateActions)}>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      render={
+                        <Button
+                          size="small"
+                          variant="secondary"
+                          disabled={restartingDaemon || upgradingDaemon}
+                          onClick={() => void handleUpgradeDaemon('immediate')}
+                        >
+                          {t(
+                            'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                            'Update now'
+                          )}
+                        </Button>
+                      }
+                    />
+                    <Tooltip.Content>
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                        'Interrupts running conversations'
+                      )}
+                    </Tooltip.Content>
+                  </Tooltip.Root>
+                  <Button
+                    size="small"
+                    disabled={restartingDaemon || upgradingDaemon}
+                    onClick={() => void handleUpgradeDaemon()}
+                  >
+                    {upgradingDaemon ? (
+                      <Spinner size="small" />
+                    ) : (
+                      <Download {...stylex.props(styles.icon14)} />
+                    )}
+                    {t(
+                      'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                      'Update when idle'
+                    )}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {cloudMachine ? (
+              <CloudMachineComputeSection
+                cloudMachine={cloudMachine}
+                controlsEnabled={cloudMachineControlsEnabled}
+                allowedShapes={cloudAllowedShapes}
+                isRealOnline={isRealOnline ?? false}
+                isWaking={isCloudWaking}
+                activeSessionCount={activeCloudSessionCount}
+                flush
+                onWake={onWakeCloudMachine}
+                onSleep={onSleepCloudMachine}
+                onUpdateSpec={onUpdateCloudMachineSpec}
+                onRetryProvision={onRetryCloudMachineProvision}
+                onRemove={onRemoveCloudMachine}
+              />
+            ) : null}
+
+            {!isCloudPendingOrError ? (
+              <DeviceResourceMonitor
+                flush
+                snapshot={monitorSnapshot}
+                state={monitorState}
+                os={machine.os}
+                cliVersion={machine.cliVersion}
+                sessionMetas={monitorSessionMetas}
+                agentConfigs={configs}
+                onOpenSession={onOpenMonitorSession}
+                onTerminateSession={onTerminateMonitorSession}
+                offlineActions={offlineSettingsActions}
+              />
+            ) : null}
+
+            {!isCloudPendingOrError ? (accessContent ?? footer) : null}
+
+            {manageableOwnMachine &&
+            ((ordinarySharing && onSharedWithTeamChange) || props.onRestoreIdentity) ? (
+              <CompactSection boxed>
+                {ordinarySharing && onSharedWithTeamChange ? (
+                  <CompactRow
+                    label={t('workspace.machines.shareMachineLabel', 'Share machine')}
+                    helper={t(
+                      'settings.machines.shareMachineHelper',
+                      'Allow teammates to see shared folders and run sessions on this machine.'
+                    )}
+                  >
+                    {sharing ? (
+                      <Spinner size="small" />
+                    ) : (
+                      <Switch
+                        checked={effectiveShared}
+                        onCheckedChange={(checked) => void handleSharedToggle(checked)}
+                        aria-label={t('workspace.machines.shareToggle', {
+                          machineName: machine.name,
+                          defaultValue: 'Share {{machineName}} with the team',
+                        })}
+                      />
+                    )}
+                  </CompactRow>
+                ) : null}
+                {props.onRestoreIdentity ? (
+                  <MachineIdentityRestore
+                    key={machine.id}
+                    inline
+                    machine={machine}
+                    candidates={props.restoreIdentityCandidates ?? []}
+                    encryptedWorkspace={!ordinarySharing}
+                    onRestore={props.onRestoreIdentity}
+                  />
+                ) : null}
+              </CompactSection>
+            ) : null}
+
+            {manageableOwnMachine &&
+            (!cloudMachine || (canRevokeCredentials && onRevokeCredentials)) ? (
+              <CompactSection
+                title={t('settings.machines.dangerZone', 'Danger zone')}
+                tone="danger"
+                boxed
+              >
+                {canRevokeCredentials && onRevokeCredentials ? (
+                  <CompactRow
+                    label={t('settings.devices.credentials.disconnect', 'Revoke machine access')}
+                    helper={t(
+                      'settings.machines.revokeHelper',
+                      'Signs this machine out of every workspace. Reconnecting requires a new pairing.'
+                    )}
+                  >
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      tone="destructive"
+                      aria-label={t(
+                        'settings.devices.credentials.disconnect',
+                        'Revoke machine access'
+                      )}
+                      onClick={() => setRevokeOpen(true)}
+                    >
+                      {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
+                    </Button>
+                  </CompactRow>
+                ) : null}
+                {!cloudMachine ? (
+                  <CompactRow
+                    label={t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
+                    helper={
+                      canDelete
+                        ? t(
+                            'settings.machines.removeOfflineHelper',
+                            'Remove this offline machine from the workspace.'
+                          )
+                        : t(
+                            'workspace.machines.removeUnavailableOnline',
+                            'Stop Lody on this machine before removing it from this workspace.'
+                          )
                     }
+                  >
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      tone="destructive"
+                      aria-label={t(
+                        'workspace.machines.removeFromWorkspace',
+                        'Remove from workspace'
+                      )}
+                      disabled={!canDelete}
+                      onClick={() => setDeleteOpen(true)}
+                    >
+                      {t('workspace.machines.removeAction', 'Remove')}
+                    </Button>
+                  </CompactRow>
+                ) : null}
+              </CompactSection>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <>
+          {detailToolbarVisible ? (
+            <header
+              {...stylex.props(
+                styles.header,
+                externalAccordionHeader && styles.headerCompact,
+                accordion && !externalAccordionHeader && styles.headerSticky
+              )}
+            >
+              <MobileSettingsDetailHeader active={isMobile}>
+                <div {...stylex.props(styles.toolbar)}>
+                  {accordion && !externalAccordionHeader ? (
+                    cloudDisplay ? (
+                      <CloudMachineStatusIndicator
+                        displayState={cloudDisplay.displayState}
+                        label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+                        size="md"
+                      />
+                    ) : (
+                      <span
+                        role="img"
+                        aria-label={
+                          isOnline
+                            ? t('workspace.machines.online', 'Online')
+                            : t('workspace.machines.offline', 'Offline')
+                        }
+                        {...stylex.props(styles.statusDot, isOnline && styles.statusDotOnline)}
+                      />
+                    )
+                  ) : null}
+                  <div {...stylex.props(isMobile ? styles.titleGroupMobile : styles.titleGroup)}>
+                    {renaming ? (
+                      <Input
+                        ref={inputRef}
+                        value={renameDraft}
+                        disabled={renameSaving}
+                        size="small"
+                        className={stylex.props(styles.renameInput).className}
+                        onChange={(event) =>
+                          setRenameDraft(event.target.value.replace(/[\r\n]+/g, ' '))
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape') {
+                            event.preventDefault();
+                            setRenameDraft(machine.name);
+                            setRenaming(false);
+                            return;
+                          }
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            event.currentTarget.blur();
+                          }
+                        }}
+                        onBlur={() => void commitRename()}
+                      />
+                    ) : externalAccordionHeader ? (
+                      manageableOwnMachine ? (
+                        <Button variant="ghost" size="small" onClick={() => setRenaming(true)}>
+                          <Pencil {...stylex.props(styles.icon12)} />
+                          {t('workspace.machines.editName', 'Edit machine name')}
+                        </Button>
+                      ) : null
+                    ) : (
+                      <>
+                        <h2 {...stylex.props(styles.title, isMobile && styles.titleMobile)}>
+                          {machine.name || machine.id}
+                        </h2>
+                        {renameSaving && <Spinner size="small" />}
+                        {!isMobile && manageableOwnMachine && (
+                          <Button
+                            variant="ghost"
+                            size="mini"
+                            icon
+                            aria-label={t('workspace.machines.editName', 'Edit machine name')}
+                            onClick={() => setRenaming(true)}
+                          >
+                            <Pencil {...stylex.props(styles.iconFill)} />
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  {onPing && !renaming && !isMobile && !isCloudPendingOrError && (
+                    <div {...stylex.props(styles.ping, !shareControlVisible && styles.pushEnd)}>
+                      <Button
+                        variant="ghost"
+                        size="small"
+                        disabled={pinging}
+                        onClick={() => void handlePing()}
+                      >
+                        {pinging ? (
+                          <Spinner size="small" />
+                        ) : (
+                          <Activity {...stylex.props(styles.icon14)} />
+                        )}
+                        {t('settings.agent.machinePing.button', 'Ping')}
+                      </Button>
+                      {pingLatencyMs !== null && (
+                        <span {...stylex.props(styles.latency)}>
+                          {t('settings.agent.machinePing.latency', '{{latency}} ms', {
+                            latency: String(pingLatencyMs),
+                          })}
+                        </span>
+                      )}
+                    </div>
                   )}
+                  {shareControlVisible && (
+                    <div {...stylex.props(styles.share)}>
+                      <span {...stylex.props(styles.shareLabel)}>
+                        {t('workspace.machines.shareMachineLabel', 'Share machine')}
+                      </span>
+                      {sharing ? (
+                        <Spinner size="small" />
+                      ) : (
+                        <Switch
+                          checked={effectiveShared}
+                          onCheckedChange={(checked) => void handleSharedToggle(checked)}
+                          aria-label={t('workspace.machines.shareToggle', {
+                            machineName: machine.name,
+                            defaultValue: 'Share {{machineName}} with the team',
+                          })}
+                        />
+                      )}
+                    </div>
+                  )}
+                  {restartVisible && (
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            icon
+                            aria-label={t(
+                              'settings.agent.machineLifecycle.restartButton',
+                              'Restart daemon'
+                            )}
+                            disabled={restartingDaemon || upgradingDaemon}
+                            onClick={() => void handleRestartDaemon()}
+                          >
+                            {restartingDaemon ? (
+                              <Spinner size="small" />
+                            ) : (
+                              <RotateCcw {...stylex.props(styles.iconFill)} />
+                            )}
+                          </Button>
+                        }
+                      />
+                      <Tooltip.Content>
+                        {t('settings.agent.machineLifecycle.restartButton', 'Restart daemon')}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  )}
+                  {managementGroupVisible && destructiveGroupVisible && (
+                    <div aria-hidden {...stylex.props(styles.groupRule)} />
+                  )}
+                  {revokeVisible && (
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            icon
+                            tone="destructive"
+                            aria-label={t(
+                              'settings.devices.credentials.disconnect',
+                              'Revoke machine access'
+                            )}
+                            onClick={() => setRevokeOpen(true)}
+                          >
+                            <Unplug {...stylex.props(styles.iconFill)} />
+                          </Button>
+                        }
+                      />
+                      <Tooltip.Content>
+                        {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  )}
+                  {removeVisible ? (
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <span {...stylex.props(styles.tooltipAnchor)}>
+                            <Button
+                              variant="ghost"
+                              size="small"
+                              tone="destructive"
+                              aria-label={t(
+                                'workspace.machines.removeFromWorkspace',
+                                'Remove from workspace'
+                              )}
+                              disabled={!canDelete}
+                              onClick={() => setDeleteOpen(true)}
+                            >
+                              <LogOut {...stylex.props(styles.icon14)} />
+                              {t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
+                            </Button>
+                          </span>
+                        }
+                      />
+                      {!canDelete ? (
+                        <Tooltip.Content>
+                          {t(
+                            'workspace.machines.removeUnavailableOnline',
+                            'Stop Lody on this machine before removing it from this workspace.'
+                          )}
+                        </Tooltip.Content>
+                      ) : null}
+                    </Tooltip.Root>
+                  ) : null}
+                  {actionsMenuVisible && (
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            icon
+                            aria-label={t('workspace.machines.moreActions', 'Machine options')}
+                          >
+                            {sharing ? (
+                              <Spinner size="small" />
+                            ) : (
+                              <MoreHorizontal {...stylex.props(styles.iconFill)} />
+                            )}
+                          </Button>
+                        }
+                      />
+                      <Menu.Content
+                        align="end"
+                        finalFocus={() => {
+                          if (!pendingRenameRef.current) return undefined;
+                          pendingRenameRef.current = false;
+                          requestAnimationFrame(() => {
+                            inputRef.current?.focus();
+                            inputRef.current?.select();
+                          });
+                          return false;
+                        }}
+                      >
+                        {isMobile && manageableOwnMachine && (
+                          <Menu.Item
+                            icon={Pencil}
+                            onClick={() => {
+                              pendingRenameRef.current = true;
+                              setRenaming(true);
+                            }}
+                          >
+                            {t('workspace.machines.editName', 'Edit machine name')}
+                          </Menu.Item>
+                        )}
+                        {isMobile &&
+                          manageableOwnMachine &&
+                          ordinarySharing &&
+                          onSharedWithTeamChange && (
+                            <Menu.Item
+                              closeOnClick={false}
+                              onClick={() => {
+                                if (sharing) return;
+                                void handleSharedToggle(!effectiveShared);
+                              }}
+                              disabled={sharing}
+                              icon={Users}
+                              endContent={
+                                <Switch
+                                  checked={effectiveShared}
+                                  disabled={sharing}
+                                  aria-hidden
+                                  tabIndex={-1}
+                                  className={stylex.props(styles.switchInMenu).className}
+                                />
+                              }
+                            >
+                              {t('workspace.machines.shareMachineLabel', 'Share machine')}
+                            </Menu.Item>
+                          )}
+                        {isMobile &&
+                          isOwn &&
+                          (onPing || (updateVisible && daemonUpdate) || onRestartDaemon) && (
+                            <Menu.Separator />
+                          )}
+                        {isMobile && onPing && (
+                          <Menu.Item
+                            closeOnClick={false}
+                            onClick={() => {
+                              void handlePing();
+                            }}
+                            disabled={pinging}
+                            icon={pinging ? <Spinner size="small" /> : Activity}
+                            shortcut={
+                              pingLatencyMs !== null ? (
+                                <span {...stylex.props(styles.mono)}>
+                                  {t('settings.agent.machinePing.latency', '{{latency}} ms', {
+                                    latency: String(pingLatencyMs),
+                                  })}
+                                </span>
+                              ) : undefined
+                            }
+                          >
+                            {t('settings.agent.machinePing.button', 'Ping')}
+                          </Menu.Item>
+                        )}
+                        {isMobile && updateVisible && daemonUpdate && (
+                          <Menu.Item
+                            onClick={() => void handleUpgradeDaemon()}
+                            disabled={restartingDaemon || upgradingDaemon}
+                            icon={upgradingDaemon ? <Spinner size="small" /> : Download}
+                          >
+                            {t(
+                              'settings.agent.machineLifecycle.upgradeAndRestartButton',
+                              'Update and restart'
+                            )}
+                          </Menu.Item>
+                        )}
+                        {onRestartDaemon && (
+                          <Menu.Item
+                            onClick={() => void handleRestartDaemon()}
+                            disabled={restartingDaemon || upgradingDaemon}
+                            icon={restartingDaemon ? <Spinner size="small" /> : RotateCcw}
+                          >
+                            {t('settings.agent.machineLifecycle.restartButton', 'Restart daemon')}
+                          </Menu.Item>
+                        )}
+                        {isMobile && isOwn && !cloudMachine && (
+                          <>
+                            <Menu.Separator />
+                            <Menu.Item
+                              closeOnClick={false}
+                              onClick={() => {
+                                setDeleteOpen(true);
+                              }}
+                              disabled={!canDelete}
+                              tone="destructive"
+                              icon={LogOut}
+                            >
+                              {canDelete
+                                ? t(
+                                    'workspace.machines.removeFromWorkspace',
+                                    'Remove from workspace'
+                                  )
+                                : t(
+                                    'workspace.machines.removeUnavailableOnlineShort',
+                                    'Stop machine before removing'
+                                  )}
+                            </Menu.Item>
+                          </>
+                        )}
+                      </Menu.Content>
+                    </Menu.Root>
+                  )}
+                  {accordion && !externalAccordionHeader ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="small"
+                      icon
+                      aria-label={t('settings.machines.collapseMachine', {
+                        machine: machine.name || machine.id,
+                        defaultValue: 'Collapse {{machine}}',
+                      })}
+                      aria-expanded={true}
+                      onClick={accordion.onCollapse}
+                    >
+                      <ChevronUp {...stylex.props(styles.iconFill)} aria-hidden />
+                    </Button>
+                  ) : null}
+                  {accordion && !externalAccordionHeader ? (
+                    <WorkspaceMachineOwnerAvatar owner={accordion.meta.owner} />
+                  ) : null}
                 </div>
-              </div>
-              <Button
-                size="small"
-                disabled={restartingDaemon || upgradingDaemon}
-                onClick={() => void handleUpgradeDaemon()}
-              >
-                {upgradingDaemon ? (
-                  <Spinner size="small" />
-                ) : (
-                  <Download {...stylex.props(styles.icon14)} />
-                )}
-                {t('settings.agent.machineLifecycle.upgradeAfterIdleButton', 'Update when idle')}
-              </Button>
-              <Button
-                size="small"
-                variant="ghost"
-                disabled={restartingDaemon || upgradingDaemon}
-                onClick={() => void handleUpgradeDaemon('immediate')}
-              >
-                {t(
-                  'settings.agent.machineLifecycle.upgradeImmediatelyButton',
-                  'Update now (interrupt conversations)'
-                )}
-              </Button>
-            </div>
-          )}
-        </header>
-      ) : null}
+              </MobileSettingsDetailHeader>
+              {/* Desktop (story) keeps the meta badges in the header; on mobile they
+            move to the first line of the content, flush with the body. */}
+              {!isMobile && accordion ? (
+                externalAccordionHeader ? null : (
+                  <div {...stylex.props(styles.summaryRow)}>
+                    <WorkspaceMachineAccordionSummary meta={accordion.meta} showOwner={false} />
+                  </div>
+                )
+              ) : !isMobile ? (
+                <div {...stylex.props(styles.metaRow)}>{metaBadges}</div>
+              ) : null}
+              {daemonUpdateStatus && (
+                <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
+                  {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {
+                    defaultValue: {
+                      preparing: 'Downloading and checking update',
+                      prepared: 'Update prepared',
+                      waiting: 'Waiting for running tasks to finish',
+                      switching: 'Switching daemon version',
+                      observing: 'Checking the new daemon',
+                      applied: 'Daemon updated to v{{version}}',
+                      'rollback-stop': 'Restoring the previous daemon',
+                      'rolled-back': 'Update failed; restored v{{previous}}',
+                      blocked: 'Update needs local recovery',
+                      failed: 'Update canceled or preparation failed; previous daemon retained',
+                      unconfirmed: 'Update outcome is not yet confirmed',
+                    }[daemonUpdateStatus.phase],
+                    version: daemonUpdateStatus.targetVersion,
+                    previous: daemonUpdateStatus.previousVersion,
+                  })}
+                </div>
+              )}
+              {updateVisible && daemonUpdate && (
+                <div {...stylex.props(surface.formBlock, styles.update)}>
+                  <div {...stylex.props(styles.updateText)}>
+                    <div {...stylex.props(styles.updateTitle)}>
+                      {t('settings.agent.machineLifecycle.updateAvailable', 'Update available')}
+                    </div>
+                    <div {...stylex.props(styles.updateVersion)}>
+                      {t(
+                        'settings.agent.machineLifecycle.updateVersion',
+                        'v{{current}} → v{{latest}}',
+                        {
+                          current: daemonUpdate.currentVersion,
+                          latest: daemonUpdate.latestVersion,
+                        }
+                      )}
+                    </div>
+                  </div>
+                  <div {...stylex.props(styles.updateActions)}>
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <Button
+                            size="small"
+                            variant="secondary"
+                            disabled={restartingDaemon || upgradingDaemon}
+                            onClick={() => void handleUpgradeDaemon('immediate')}
+                          >
+                            {t(
+                              'settings.agent.machineLifecycle.upgradeImmediatelyButton',
+                              'Update now'
+                            )}
+                          </Button>
+                        }
+                      />
+                      <Tooltip.Content>
+                        {t(
+                          'settings.agent.machineLifecycle.upgradeImmediatelyHint',
+                          'Interrupts running conversations'
+                        )}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                    <Button
+                      size="small"
+                      disabled={restartingDaemon || upgradingDaemon}
+                      onClick={() => void handleUpgradeDaemon()}
+                    >
+                      {upgradingDaemon ? (
+                        <Spinner size="small" />
+                      ) : (
+                        <Download {...stylex.props(styles.icon14)} />
+                      )}
+                      {t(
+                        'settings.agent.machineLifecycle.upgradeAfterIdleButton',
+                        'Update when idle'
+                      )}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </header>
+          ) : null}
 
-      <div {...stylex.props(styles.body, accordion && styles.bodyInAccordion)}>
-        {isMobile && (
-          <div {...stylex.props(styles.metaRow, styles.metaRowMobile)}>{metaBadges}</div>
-        )}
-        {mode === 'devices' ? (
-          <>
-            {footer}
-            <DeviceResourceMonitor
-              snapshot={monitorSnapshot}
-              state={monitorState}
-              sessionMetas={monitorSessionMetas}
-              agentConfigs={configs}
-              onOpenSession={onOpenMonitorSession}
-              onTerminateSession={onTerminateMonitorSession}
+          <div {...stylex.props(styles.body, accordion && styles.bodyInAccordion)}>
+            {isMobile && (
+              <div {...stylex.props(styles.metaRow, styles.metaRowMobile)}>{metaBadges}</div>
+            )}
+            {mode === 'devices' ? (
+              <>
+                {cloudMachine ? (
+                  <CloudMachineComputeSection
+                    cloudMachine={cloudMachine}
+                    controlsEnabled={cloudMachineControlsEnabled}
+                    allowedShapes={cloudAllowedShapes}
+                    isRealOnline={isRealOnline ?? false}
+                    isWaking={isCloudWaking}
+                    activeSessionCount={activeCloudSessionCount}
+                    onWake={onWakeCloudMachine}
+                    onSleep={onSleepCloudMachine}
+                    onUpdateSpec={onUpdateCloudMachineSpec}
+                    onRetryProvision={onRetryCloudMachineProvision}
+                    onRemove={onRemoveCloudMachine}
+                  />
+                ) : null}
+                {!isCloudPendingOrError ? footer : null}
+                {!isCloudPendingOrError ? (
+                  <DeviceResourceMonitor
+                    snapshot={monitorSnapshot}
+                    state={monitorState}
+                    sessionMetas={monitorSessionMetas}
+                    agentConfigs={configs}
+                    onOpenSession={onOpenMonitorSession}
+                    onTerminateSession={onTerminateMonitorSession}
+                    offlineActions={offlineSettingsActions}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <MachineProvidersSection
+                machine={machine}
+                configs={configs}
+                setups={setups}
+                onAddConfig={onAddConfig}
+                onEditConfig={onEditConfig}
+                onDeleteConfig={onDeleteConfig}
+                onRefreshConfig={onRefreshConfig}
+                onRetrySetup={onRetrySetup}
+                onDeleteSetup={onDeleteSetup}
+              />
+            )}
+          </div>
+
+          {mode === 'devices' && isOwn && !readOnly && props.onRestoreIdentity ? (
+            <MachineIdentityRestore
+              key={machine.id}
+              machine={machine}
+              candidates={props.restoreIdentityCandidates ?? []}
+              encryptedWorkspace={!ordinarySharing}
+              onRestore={props.onRestoreIdentity}
             />
-          </>
-        ) : (
-          <MachineProvidersSection
-            machine={machine}
-            configs={configs}
-            setups={setups}
-            onAddConfig={onAddConfig}
-            onEditConfig={onEditConfig}
-            onDeleteConfig={onDeleteConfig}
-            onRefreshConfig={onRefreshConfig}
-            onRetrySetup={onRetrySetup}
-            onDeleteSetup={onDeleteSetup}
-          />
-        )}
-      </div>
-
-      {mode === 'devices' && isOwn && !readOnly && props.onRestoreIdentity ? (
-        <MachineIdentityRestore
-          key={machine.id}
-          machine={machine}
-          candidates={props.restoreIdentityCandidates ?? []}
-          encryptedWorkspace={!ordinarySharing}
-          onRestore={props.onRestoreIdentity}
-        />
-      ) : null}
+          ) : null}
+        </>
+      )}
+      {!isCloudPendingOrError ? <MachinePluginSettings machineId={machine.id} /> : null}
 
       <AlertDialog.Root open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialog.Content>
@@ -1190,14 +1936,12 @@ function AvailableProviders({
     () =>
       listAddableProviders(t).filter(
         (provider) =>
-          !configs.some((config) => {
-            const brandId = resolveAgentBrandId(config);
-            return provider.brandId
-              ? brandId === provider.brandId
-              : !brandId &&
-                  config.cliType === provider.cliType &&
-                  config.agentType === provider.agentType;
-          })
+          !configs.some(
+            (config) =>
+              !resolveAgentBrandId(config) &&
+              config.cliType === provider.cliType &&
+              config.agentType === provider.agentType
+          )
       ),
     [configs, t]
   );
@@ -1224,7 +1968,6 @@ function AvailableProviders({
               <AgentIcon
                 cliType={provider.cliType}
                 agentType={provider.agentType}
-                brandId={provider.brandId}
                 className={stylex.props(styles.wallGlyph).className}
               />
             </span>
@@ -1237,12 +1980,70 @@ function AvailableProviders({
 }
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
-  const allowed = useWorkspaceFeature('rpc');
-  const localMachineId = useAtomValue(localMachineIdAtom);
-  return allowed || props.machine.id === localMachineId ? (
-    <SupportedMachineProvidersSection {...props} />
-  ) : (
-    <WorkspaceFeatureNotice feature="rpc" />
+  const reason = useAgentManagementReason(props.machine, props.ownerName);
+  if (!reason)
+    return (
+      <>
+        <SupportedMachineProvidersSection {...props} />
+        <MachineExecutionApprovals machineId={props.machine.id} />
+      </>
+    );
+  return (
+    <>
+      <WorkspaceFeatureReasonNotice reason={reason} />
+      {props.configs.length > 0 ? (
+        <ul {...stylex.props(styles.readOnlyAgents)}>
+          {props.configs.map((config) => (
+            <li key={config.id} {...stylex.props(styles.readOnlyAgent)}>
+              <span {...stylex.props(styles.wallMark)}>
+                <AgentIcon
+                  cliType={config.cliType}
+                  agentType={config.agentType}
+                  brandId={config.brandId}
+                  className={stylex.props(styles.wallGlyph).className}
+                />
+              </span>
+              {config.name}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
+  );
+}
+
+function UnsupportedRemoteMachineDetailPane(props: MachineDetailPaneProps) {
+  const { t } = useTranslation();
+  const isMobile = useIsMobile();
+  const inSettingsPane = useInSettingsPane();
+  const isNestedDesktopView = !isMobile && props.mode === 'devices' && !!props.onBack;
+  const detailContent = props.mode === 'devices' ? (props.accessContent ?? props.footer) : null;
+  return (
+    <div {...stylex.props(styles.pane, props.accordion && styles.paneInAccordion)}>
+      {isNestedDesktopView ? (
+        inSettingsPane && props.onBack ? (
+          <SettingsPageBreadcrumb
+            label={props.machine.name || props.machine.id}
+            onBack={props.onBack}
+          />
+        ) : (
+          <div {...stylex.props(styles.nestedBackRow)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              xstyle={styles.nestedBackBtn}
+              onClick={props.onBack}
+            >
+              <ArrowLeft {...stylex.props(styles.icon14)} />
+              {t('settings.tabs.machines', 'Machines')}
+            </Button>
+          </div>
+        )
+      ) : null}
+      {detailContent}
+      <WorkspaceFeatureNotice feature="rpc" />
+    </div>
   );
 }
 
@@ -1251,9 +2052,6 @@ export function MachineDetailPane(props: MachineDetailPaneProps) {
   return allowed || props.isLocal ? (
     <SupportedMachineDetailPane {...props} />
   ) : (
-    <>
-      {props.mode === 'devices' ? props.footer : null}
-      <WorkspaceFeatureNotice feature="rpc" />
-    </>
+    <UnsupportedRemoteMachineDetailPane {...props} />
   );
 }

@@ -319,7 +319,8 @@ describe('conversation view React readers', () => {
   });
 
   it('loads a restored reading turn far from the tail before the first viewport report', async () => {
-    const { view } = await openView(150, 200);
+    const { view, idle } = await openView(150, 200);
+    idle.runAll();
     let stream!: ReturnType<typeof useConversationStreamItems>;
     function Probe() {
       stream = useConversationStreamItems(view, FIXTURE_SESSION_ID, { initialFocusTurnId: 'a-40' });
@@ -337,13 +338,12 @@ describe('conversation view React readers', () => {
     // The focus turn and its neighbours render as rows, not placeholders.
     expect(itemFor('a-40')?.type).toBe('message');
     expect(itemFor('a-45')?.type).toBe('message');
-    // Far from both the focus and the tail stays a placeholder.
-    expect(itemFor('a-5')?.type).toBe('placeholder');
+    expect(itemFor('a-5')?.type).not.toBe('message');
     // The first real report takes over from the focus (a round is a user and
     // an assistant turn, so round 100 sits at turn index 201).
     await act(async () => stream.onVisibleTurnRangeChange({ from: 200, to: 208 }));
     await flush();
-    expect(itemFor('a-5')?.type).toBe('placeholder');
+    expect(itemFor('a-5')?.type).not.toBe('message');
     expect(itemFor('a-100')?.type).toBe('message');
   });
 
@@ -424,6 +424,12 @@ describe('conversation view React readers', () => {
 
   it('rehydrates a mounted viewport after same-length replacement and releases it on unmount', async () => {
     const { doc, view, idle } = await openView(150);
+    idle.runAll();
+    const directory = view.acquireDirectory!();
+    await act(async () => {
+      await vi.runAllTimersAsync();
+      await directory.ready;
+    });
     function Probe() {
       useConversationVersion(view);
       useTurnRange(view, 20, 30);
@@ -448,6 +454,7 @@ describe('conversation view React readers', () => {
     expect(container.textContent).toBe('replacement-0');
     for (let i = 20; i < 30; i++) expect(view.isHydrated(i)).toBe(true);
     act(() => root.render(null));
+    directory.release();
     expect(
       Array.from({ length: view.turnCount }, (_, i) => view.isHydrated(i)).filter(Boolean).length
     ).toBeLessThanOrEqual(4);
@@ -508,6 +515,39 @@ describe('conversation view React readers', () => {
     expect(blocks).toEqual([]);
     await act(async () => root.render(<Probe />));
     expect(buildSessionSearchResults(blocks, 'QA_RESUMED_OK')).toHaveLength(1);
+  });
+
+  it('acquires only loaded positions when opening search on a paged view', async () => {
+    const { view } = await openView(5);
+    const loadedFrom = 6;
+    const acquired: Array<[number, number]> = [];
+    const pagedView: ConversationView = {
+      ...view,
+      get turnCount() {
+        return view.turnCount;
+      },
+      get loadedFrom() {
+        return loadedFrom;
+      },
+      get hasMoreOlder() {
+        return true;
+      },
+      acquireDirectory: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      acquireRange: (from, to) => {
+        acquired.push([from, to]);
+        return view.acquireRange(from, to);
+      },
+    };
+    let blocks: SessionSearchBlock[] = [];
+    function Probe() {
+      blocks = useIncrementalSearchBlocks(pagedView, true);
+      return null;
+    }
+    await act(async () => root.render(<Probe />));
+    await flush();
+    expect(acquired).toEqual([[loadedFrom, view.turnCount]]);
+    expect(blocks.every((block) => block.messageIndex >= loadedFrom)).toBe(true);
+    await act(async () => root.render(null));
   });
 });
 

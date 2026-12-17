@@ -3,11 +3,14 @@ import { popup as linkPopup } from '@lody/ui/popup/popup.tokens.stylex';
 import { control, radius as uiRadius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
   ChevronDown,
+  CircleAlert,
   CircleCheck,
+  CircleDashed,
   CircleDot,
   CircleMinus,
   CircleSlash,
@@ -23,15 +26,18 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  formatPullRequestNumber,
   getSessionPullRequestLegacyFields,
   hasWorkspaceChanges,
   isSessionGoalCleared,
   isSessionGoalResumable,
-  parseGitHubPrNumber,
+  parsePullRequestUrl,
+  pullRequestShortLabel,
   sanitizeGoalObjective,
   type GitHubCheckRun,
   type GitHubMergeMethod,
   type LineChange,
+  type MachineId,
   type PendingScheduledTask,
   type PrStatus,
   type SessionGoalCommand,
@@ -40,10 +46,10 @@ import {
   type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { INFO_BAR_PROSE_CLASS, INFO_BAR_TEXT_CLASS } from './info-bar-type';
@@ -55,9 +61,9 @@ import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
-import { PrMergeButton, PrMergeMethodLabel } from './pr-merge-button';
+import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -559,11 +565,15 @@ export function ScheduleSourceChip({
 
 export function StatusChip({
   state,
+  onWakeCloudMachine,
   ...itemMode
-}: { state: SessionStatusStripState } & InfoBarItemMode) {
-  const presentation = useSessionStatusPresentation(state);
+}: {
+  state: SessionStatusStripState;
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
+} & InfoBarItemMode) {
+  const presentation = useSessionStatusPresentation(state, { onWakeCloudMachine });
   if (!presentation) return null;
-  const { Icon, text, warning } = presentation;
+  const { Icon, text, warning, action } = presentation;
   const textClassName = stylex.props(warning ? styles.textWarning : styles.textMuted).className;
 
   if (itemMode.mode === 'cluster') {
@@ -576,7 +586,29 @@ export function StatusChip({
       />
     );
   }
-  return <StageChip icon={Icon} label={text} textClassName={textClassName} summary={text} />;
+  return (
+    <StageChip
+      icon={Icon}
+      label={text}
+      textClassName={textClassName}
+      summary={text}
+      trailing={
+        action ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            disabled={action.disabled}
+            aria-label={action.ariaLabel}
+            onClick={action.onClick}
+          >
+            {action.pending ? <Spinner size="small" /> : null}
+            {action.label}
+          </Button>
+        ) : null
+      }
+    />
+  );
 }
 
 /* ── Goal ────────────────────────────────────────────────────────────── */
@@ -853,6 +885,7 @@ export type ContextChipMergeAction = {
   kind: 'merge';
   id: 'merge';
   method: GitHubMergeMethod;
+  mode?: PrMergeButtonMode;
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
@@ -871,6 +904,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
       <PrMergeButton
         compact
         method={primaryAction.method}
+        mode={primaryAction.mode}
         isMerging={primaryAction.isMerging}
         disabled={primaryAction.disabled}
         onMerge={primaryAction.onMerge}
@@ -929,7 +963,7 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
                   {action.isMerging ? (
                     t('sessions.prTab.merging', 'Merging…')
                   ) : (
-                    <PrMergeMethodLabel method={action.method} />
+                    <PrMergeMethodLabel method={action.method} mode={action.mode} />
                   )}
                 </Menu.Item>
               ) : (
@@ -962,6 +996,7 @@ function LocationControl({
   path?: string | null;
   className?: string;
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const trimmedPath = path?.trim() || '';
   const canCopy = trimmedPath.length > 0;
@@ -985,7 +1020,7 @@ function LocationControl({
     void writeTextToClipboard(trimmedPath).then((ok) => {
       if (ok) toast.success(copiedMessage);
     });
-  }, [trimmedPath, copiedMessage]);
+  }, [writeTextToClipboard, trimmedPath, copiedMessage]);
 
   const Icon = isGitHub ? Github : isFolder ? Folder : WorktreeIcon;
   const glyphProps = stylex.props(styles.locationGlyph);
@@ -1068,13 +1103,17 @@ export function ContextChip({
    *  runs only list the checks; they never change this summary. */
   prCiState?: SessionPullRequestCiState | null;
 } & InfoBarItemMode) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const hasDiff = hasWorkspaceChanges(diffStat);
+  const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
   const trimmedBranch = branch?.trim() || '';
-  if (!pr && !projectName && !trimmedBranch && !hasDiff && !actions?.length) return null;
+  if (!pr && !hasPrLinks && !projectName && !trimmedBranch && !hasDiff && !actions?.length)
+    return null;
 
   const status: PrStatus | null = pr ? (pr.status ?? 'open') : null;
-  const statusMeta = status ? (PR_STATUS_META[status] ?? PR_STATUS_META.open) : null;
+  const prPresentation = pr ? resolveGitHostPresentationFromUrl(pr.url) : null;
+  const statusMeta = status && prPresentation ? prPresentation.getStatusVisual(status) : null;
   // The neutral leading glyph reflects the session's location/identity: the
   // GitHub mark for a GitHub session (always a worktree, so its worktree-ness is
   // noise), a worktree mark for a local worktree, a folder for a local folder,
@@ -1093,13 +1132,20 @@ export function ContextChip({
   // cluster stays uniform-width (the "#1234" label lived only here and caused
   // the layout jump on hand-off).
   const StatusIcon = statusMeta?.icon ?? LocationIcon;
-  const prNumber = pr
-    ? (parseGitHubPrNumber(pr.url) ?? getSessionPullRequestLegacyFields(pr).number)
-    : null;
-  const value = pr ? (prNumber ? `#${prNumber}` : 'PR') : undefined;
-  const label = pr
-    ? t('sessions.pr.openTab', 'Open pull request')
-    : trimmedBranch || projectName || t('sessions.infoBar.context', 'Work context');
+  const parsedPr = pr ? parsePullRequestUrl(pr.url) : null;
+  const prProvider = parsedPr?.provider ?? 'github';
+  const prNumber = pr ? (parsedPr?.number ?? getSessionPullRequestLegacyFields(pr).number) : null;
+  const value = pr
+    ? prNumber
+      ? formatPullRequestNumber(prProvider, prNumber)
+      : pullRequestShortLabel(prProvider)
+    : undefined;
+  const label =
+    pr || hasPrLinks
+      ? prProvider === 'gitlab'
+        ? t('sessions.pr.openMr', 'Open merge request')
+        : t('sessions.pr.openTab', 'Open pull request')
+      : trimmedBranch || projectName || t('sessions.infoBar.context', 'Work context');
 
   if (itemMode.mode === 'cluster') {
     return <ClusterChip icon={LocationIcon} label={label} onPromote={itemMode.onPromote} />;
@@ -1115,14 +1161,51 @@ export function ContextChip({
     });
   };
 
+  const leadLinkItem = !pr && hasPrLinks ? prLinks?.items[0] : undefined;
+  const fallbackPrMarker = leadLinkItem ? (
+    <>
+      {leadLinkItem.kind === 'associated' ? (
+        <SessionPrIcon
+          prStatus={leadLinkItem.view.status}
+          prCiState={leadLinkItem.view.ci}
+          provider={leadLinkItem.view.provider}
+          prUrl={leadLinkItem.url}
+        />
+      ) : leadLinkItem.reason === 'checking' ? (
+        <CircleDashed {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
+      ) : (
+        <CircleAlert {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
+      )}
+      <span {...stylex.props(themeStyles.layout)}>
+        {leadLinkItem.kind === 'associated'
+          ? leadLinkItem.view.number != null
+            ? formatPullRequestNumber(
+                leadLinkItem.view.provider ?? 'github',
+                leadLinkItem.view.number
+              )
+            : pullRequestShortLabel(leadLinkItem.view.provider ?? 'github')
+          : (() => {
+              const p = parsePullRequestUrl(leadLinkItem.url)?.provider ?? 'github';
+              return leadLinkItem.number != null
+                ? formatPullRequestNumber(p, leadLinkItem.number)
+                : pullRequestShortLabel(p);
+            })()}
+      </span>
+    </>
+  ) : null;
   const prMarker = (
     <>
-      <SessionPrIcon prStatus={status ?? 'open'} prCiState={prCiState} />
+      <SessionPrIcon
+        prStatus={status ?? 'open'}
+        prCiState={prCiState}
+        provider={prProvider}
+        prUrl={pr?.url}
+      />
       {value ? <span {...stylex.props(themeStyles.layout)}>{value}</span> : null}
     </>
   );
   const prControl = pr ? (
-    prLinks ? (
+    prLinks && hasPrLinks ? (
       <LinkedPrControl links={prLinks}>{prMarker}</LinkedPrControl>
     ) : prHistory && prHistory.length > 1 ? (
       <PrHistoryControl history={prHistory} onOpenCurrent={onOpenPr} onOpenOlder={onOpenHistoryPr}>
@@ -1132,8 +1215,16 @@ export function ContextChip({
       <button
         type="button"
         onClick={onOpenPr}
-        aria-label={t('sessions.pr.openTab', 'Open pull request')}
-        title={t('sessions.pr.openTab', 'Open pull request')}
+        aria-label={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
+        title={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
         className={cn(stylex.props(styles.prButton).className, INFO_BAR_TEXT_CLASS)}
       >
         {prMarker}
@@ -1141,6 +1232,8 @@ export function ContextChip({
     ) : (
       <span {...stylex.props(styles.prStatic)}>{prMarker}</span>
     )
+  ) : prLinks && hasPrLinks && fallbackPrMarker ? (
+    <LinkedPrControl links={prLinks}>{fallbackPrMarker}</LinkedPrControl>
   ) : undefined;
 
   const summary = (
@@ -1204,18 +1297,20 @@ export function ContextChip({
       // No PR: the leading icon IS the worktree/folder glyph, so make it the
       // interactive copy control. When a PR takes the leading (status) icon, the
       // control rides in the `leading` slot instead so both stay reachable.
-      iconOverride={pr ? prControl : (locationControl ?? undefined)}
+      iconOverride={prControl ?? locationControl ?? undefined}
       label={label}
       textClassName={stylex.props(styles.textMuted).className}
       summary={summary}
       leading={
-        pr ? (
+        prControl ? (
           <>
             {/* CI pill stays adjacent to the PR number; the location control
                 trails it, sitting right before the repo/branch summary. */}
-            <span {...stylex.props(styles.ciSlot)}>
-              <PrCiPill runs={prCiRuns} state={prCiState} onOpenRun={onOpenPrCiRun} />
-            </span>
+            {pr ? (
+              <span {...stylex.props(styles.ciSlot)}>
+                <PrCiPill runs={prCiRuns} state={prCiState} onOpenRun={onOpenPrCiRun} />
+              </span>
+            ) : null}
             {locationControl}
           </>
         ) : undefined
@@ -1318,9 +1413,16 @@ function PrHistoryControl({
                   : undefined;
               const content = (
                 <>
-                  <SessionPrIcon prStatus={view.status} prCiState={view.ci} />
+                  <SessionPrIcon
+                    prStatus={view.status}
+                    prCiState={view.ci}
+                    provider={view.provider}
+                    prUrl={view.url}
+                  />
                   <span {...stylex.props(prHistoryStyles.number)}>
-                    {view.number != null ? `#${view.number}` : 'PR'}
+                    {view.number != null
+                      ? formatPullRequestNumber(view.provider ?? 'github', view.number)
+                      : pullRequestShortLabel(view.provider ?? 'github')}
                   </span>
                   {isCurrent ? <Badge>{t('sessions.pr.historyCurrent', 'Current')}</Badge> : null}
                 </>

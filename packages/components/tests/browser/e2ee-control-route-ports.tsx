@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react';
+import { createContext, createElement, type ReactNode } from 'react';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 
 /** Browser equivalent of the owning route suite's injected platform and display ports.
@@ -24,14 +24,15 @@ export const createFileRoute = () => (options: { component: () => ReactNode }) =
 });
 export const useNavigate = () => noop;
 export const useSetAtom = () => noop;
-// The recovery switch is off here, so the console offers no backup restore.
+// The recovery switch is off here, so the page offers no backup restore.
 export const useAtomValue = () => false;
 export const e2eeRecoveryVaultFeatureEnabledAtom = {};
 export const getIpcServices = () => undefined;
 // Matches the recovery switch above: no passkey recovery port.
 export const useRecoveryPort = () => null;
 export const useE2eeRecoverySection = () => undefined;
-export const useWorkspaceRecoveryReady = () => undefined;
+export const useE2eeDeviceNotes = () => new Map();
+export const useLocalDeviceLabel = () => undefined;
 export const isElectronRenderer = () => false;
 export const isNativeAppShell = () => false;
 export const setWorkspaceContextAtom = {};
@@ -60,10 +61,12 @@ export const usePlatformWorkspaces = () => ({ status: 'ready', workspaces: [] })
 // No other workspace here, so "Workspaces" has no ordinary workspace to return to.
 export const getPreferredOrdinaryWorkspaceSlug = () => null;
 export const readPreferredWorkspaceSlug = () => null;
+export const isNavigableWorkspaceSlug = () => false;
+export const offerAddPhonePrompt = noop;
 export const useTranslation = () => ({ t: (key: string) => key });
 export const readWorkspaceModeEvidence = () => ({});
 export const readE2eeGenesisPin = () => fixture.genesisHash;
-export const readObservedLedgerCheckpoint = () => undefined;
+export const readObservedLedgerTip = () => undefined;
 export const recoverE2eeWorkspaceIdentity = async () => {};
 export const repairUnreadableE2eeCaches = noop;
 export const resetObservedLedgerProgress = noop;
@@ -74,7 +77,7 @@ export const retainEncryptedWorkspaceMode = (
 ) => {
   fixture.modes.push(mode.genesisHash);
 };
-export const retainObservedLedgerCheckpoint = (
+export const retainObservedLedgerTip = (
   _storage: unknown,
   _account: string,
   _workspace: string,
@@ -99,11 +102,14 @@ export const E2eeWorkspaceControlPage = ({
     failure ? 'failed' : (history?.view.length ?? 'loading')
   );
 export const E2eeRemoteMachinePairing = () => null;
-export const E2eeRemoteMachineDisclosure = ({ children }: { children?: ReactNode }) => children;
+export const E2eeRemoteMachineDisclosure = ({
+  children,
+}: {
+  children: (open: boolean) => ReactNode;
+}) => children(true);
 export const E2eeAddDeviceCard = () => null;
 export const E2eeIdentityRecovery = () => null;
 export const E2eeTeamSettingsHost = () => null;
-export const E2eePersonalPairing = () => null;
 export const E2eeAutomaticPairingPage = () => null;
 export const E2eeAccountPairingRequest = () => null;
 export const E2eeAccountPairingApprove = () => null;
@@ -116,5 +122,8 @@ export const useE2eeWorkspaceRemoval = () => undefined;
 export const E2eeDeviceApprovalGuide = () =>
   createElement('output', { 'data-approval-guide': true });
 export const E2eeLedgerAudit = () => null;
-// Places console content on a tab; the stub page above ignores tabs.
+export const RouteMessage = ({ testId }: { testId?: string }) =>
+  createElement('output', { 'data-testid': testId });
+export const RecoverySectionPlacementContext = createContext({});
+// Places content in a section; the stub page above ignores sections.
 export const E2eeConsoleSection = ({ children }: { children?: ReactNode }) => children;

@@ -12,7 +12,10 @@ import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
-import { seedScheduleAgentRunRef } from './schedule-agent-defaults';
+import {
+  reconcileScheduleAgentRunRef,
+  seedScheduleAgentRunRef,
+} from './schedule-agent-defaults';
 
 /**
  * The composer's own Agent controls — the run-config menu (Agent, model,
@@ -63,10 +66,17 @@ export function ScheduleAgentControls({
   const patch = (next: Partial<AgentRunRef>) => {
     if (value) onChange({ ...value, ...next });
   };
-  const patchOption = (configId: string, optionValue: AcpConfigOptionValue) =>
-    patch({
-      configOptionValues: { ...(value?.configOptionValues ?? {}), [configId]: optionValue },
-    });
+  const patchOption = (configId: string, optionValue: AcpConfigOptionValue) => {
+    if (!value) return;
+    const next: AgentRunRef = {
+      ...value,
+      configOptionValues: { ...(value.configOptionValues ?? {}), [configId]: optionValue },
+    };
+    const isModelOption = options.configOptionSelectors.some(
+      (selector) => selector.configId === configId && selector.category === 'model'
+    );
+    onChange(isModelOption ? reconcileScheduleAgentRunRef(next, selected, machine) : next);
+  };
   const editable = !disabledReason;
 
   return (
@@ -92,7 +102,14 @@ export function ScheduleAgentControls({
         }
         modelOptions={options.modelOptions}
         selectedModelId={value?.modelId ?? options.defaultModelId ?? null}
-        onModelChange={editable ? (modelId) => patch({ modelId }) : undefined}
+        onModelChange={
+          editable
+            ? (modelId) => {
+                if (value)
+                  onChange(reconcileScheduleAgentRunRef({ ...value, modelId }, selected, machine));
+              }
+            : undefined
+        }
         configOptionSelectors={options.configOptionSelectors}
         configOptionValues={optionValues}
         onConfigOptionChange={editable ? patchOption : undefined}

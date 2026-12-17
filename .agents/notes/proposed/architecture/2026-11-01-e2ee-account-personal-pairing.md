@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Repeated manual exchanges made second-device access cumbersome. The 128-bit secret-transfer protocol is implemented; the owner now chose automatic requests, a comparison code and one approval for the current workspace. The automatic implementation adds a committed ephemeral channel while retaining the existing admission journals, MACs and custody. Its approximately 20-bit visual comparison has a different security bound from manual secret transfer, so the protocol increment remains draft and native rollout is tracked separately from fixture verification. A 2026-11-12 owner decision adds scan-to-join in the reverse direction: a computer shows the code with the request at once and signs without a further confirmation, at the cost that anyone who sees the shown code can admit a device.
+A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would replace the automatic comparison path with the existing 128-bit pairing code, and the snapshot invitation and endorser pin with a join from the latest checkpoint before the MAC-bound admission record; this note stays current until that proposal is approved. Repeated manual exchanges made second-device access cumbersome. The 128-bit secret-transfer protocol is implemented; the owner now chose automatic requests, a comparison code and one approval for the current workspace. The automatic implementation adds a committed ephemeral channel while retaining the existing admission journals, MACs and custody. Its approximately 20-bit visual comparison has a different security bound from manual secret transfer, so the protocol increment remains draft and native rollout is tracked separately from fixture verification. A 2026-11-12 owner decision adds scan-to-join in the reverse direction: a computer shows the code with the request at once and signs without a further confirmation, at the cost that anyone who sees the shown code can admit a device.
 
 ## Problem
 
@@ -56,7 +56,7 @@ Each value is HKDF-SHA256 over `S` with salt `"lody-e2ee/pair/v1\0"` and its own
 credential hash)` row.
 - `approvalKey`: label `"approval-mac"`. `approvalTag` is
   `HMAC-SHA256(approvalKey, requestDigest || A's signing key || per-workspace
-(genesis, admission record hash, invitation digest))`.
+(genesis, admission record hash))` (approval v2, formats-v1 §17.2; the earlier invitation digest is retired).
 
 ### Flow
 
@@ -209,13 +209,13 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
 - **New device.** It proves possession for the membership that verified history assigns
   to the account's crypto user. On accept it finds the admission record by its
   tag-authenticated ledger hash, takes that record's signer as the endorser, and installs
-  the invitation through the existing per-workspace join journal.
-- **Member approvers.** A Member's invitation port returns `null`, so its row carries
-  an all-zero invitation digest (the relay body is a one-byte placeholder). The new
-  device then verifies the full signed history from the tag-authenticated genesis,
-  finds its admission by the authenticated record hash, takes its signer as endorser
-  and installs through the per-workspace history path. Rows with an invitation keep the
-  snapshot path. No wire or relay format changes.
+  from verified history through the existing per-workspace join journal.
+- **History only (approval v2).** Every approval row is `[genesis, admissionRecordHash]`
+  and no snapshot invitation is signed or relayed, whatever the approver's role. The new
+  device verifies the full signed history from the tag-authenticated genesis, finds its
+  admission by the authenticated record hash, takes its signer as endorser and installs
+  through the per-workspace history path. Relay entries keep only delivery hints
+  (`admissionRecordHex`, mailbox preview).
 - **After install.** The new device opens the workspace, refreshes it and runs one key
   round with its own credential, as the per-workspace claim does. This is best effort:
   opening the workspace later repeats it.
@@ -242,9 +242,9 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
   - An approval is published only after this device has verified its own approval tag.
     Its `approverSigningPublicKey` is the signer of the first row, sorted by genesis; each
     row's record hash binds that workspace's actual signer.
-- **New device.** It installs an invitation only after the approval tag verifies, the
-  approval binds its own request digest, its own expiry still holds and the invitation
-  digest matches. Anything else from the relay is ignored.
+- **New device.** It installs only after the approval tag verifies, the approval binds
+  its own request digest, its own expiry still holds and its verified history contains
+  the approved admission record. Anything else from the relay is ignored.
 - **Decoding.** Relayed bytes are decoded by core's strict `decodePairingRequest` and
   `decodePairingApproval`, which accept only canonical encodings.
 
@@ -269,6 +269,8 @@ mobile and Web new-device side, and the personal device host implements it.
 
 ## Automatic current-workspace verification (2026-11-10)
 
+Superseded on 2026-12-04 by [code-only approval](#code-only-approval-2026-12-04); kept as the record of the retired comparison exchange.
+
 The owner approved the Ryugi flow in session `318781d5`: a phone opens the workspace, displays a code, and continues automatically after one approval on an existing device. Only the current workspace is granted. Later preserves an inbox count and the same request. This is UI approval, not independent cryptographic review; the automatic foundations increment remains draft. The existing manual protocol and per-workspace fallback remain.
 
 The committed P-256 ECDH exchange binds account, workspace, genesis, request ID, name and original expiry. Before seeing the requester public key, the responder commits SHA-256 over this canonical domain-separated context, a random peer ID, its public key and a 256-bit random nonce. Both freeze their peer’s first message. HKDF-SHA256 over the shared key and complete transcript derives separate comparison and 128-bit pairing-secret outputs. The relay transports only public messages. The existing request/approval HMACs still authenticate admissions. The approving device asks the person to type the six-digit code the new device shows and signs only on a local match; it never displays its own code, and its third wrong entry ends the request (owner decision 2026-11-11 after design review `5b3fb2d9`, so a careless click cannot admit an attacker's device). This is approximately 20 bits of comparison, not the manual scheme’s 128-bit out-of-band authentication. Commitment ordering prevents selecting the responder key/nonce after observing the requester key. This is not a PAKE or a completed independent protocol audit.
@@ -281,7 +283,7 @@ The real coordinator/HMAC workflow tests and native-host fixture cover admission
 
 Running desktop apps can show one generic OS notification per locally verified request while backgrounded; only clicking it focuses Lody. Discovery uses a live query subscription, with scoped polling on subscription failure and while waiting for native progress. No new APNs/FCM path wakes a suspended mobile app.
 
-Approvals and their inbox hold [private telemetry surface leases](../../implemented/bug-fix/2026-10-29-workspace-telemetry-privacy.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
+Approvals and their inbox hold [private telemetry surface leases](../../implemented/simplification/2026-12-05-remove-telemetry-allowlist.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
 
 ## Instant QR join (2026-11-12)
 
@@ -290,3 +292,39 @@ The owner asked that a phone join right after scanning, with no further step (se
 A new computer also shows `lody://auto-pair?id=…&code=…` beside its six-digit comparison code. A phone approving the request with the in-app scanner scans it instead of typing; a scan for another request sends nothing, and a matching scan submits the code to the same local comparison and attempt counter. External `lody://auto-pair` and `lody://pair` links opened outside Lody are untrusted: `auto-pair` only opens/prefills the matching request without overwriting an active pairing surface, `pair` stays queued until a ready new-device join page opens and stages explicit confirmation there (replacing its own automatic request on confirm and cancelling only the derived lookup ID if abandoned or partially omitted), and both keep explicit user confirmation. Phones and tablets scan; computers show codes, and the role follows the device rather than the window width.
 
 Component tests in `packages/components/tests/e2ee-account-pairing.test.tsx` cover the immediate code in the window and its scope text, the single approval without a click, deferral after a code join, the scanned join that leaves discovery open, cancellation and partial joins, the request-id check, links from the system camera and the desktop/phone layouts. Real-camera decoding on iOS/Android, the native link delivery and packaged-app behavior are unverified.
+
+## One six-digit path (2026-11-27)
+
+Superseded on 2026-12-04 by [code-only approval](#code-only-approval-2026-12-04): the six-digit code, its QR payload and the `auto-pair` links are gone; the window layout, workspace selection and single native request below still hold.
+
+The owner approved this in session `911f5684` (relayed). It supersedes the Instant QR presentation recorded above, in the approval window and in Settings → Workspace → Add device, and the scan-to-join entry on the new-device page. The Add device card now explains the six-digit flow and keeps the offline pairing-code entry; the platform's `accountPairingCode` operation is untouched. Every new device shows its six-digit code directly, and a computer also shows it as `lody://auto-pair?id&code`. The approval window has one code field; a phone may scan the new screen instead of typing, and an external `auto-pair` link shows the carried code for comparison, still behind the explicit click, the local comparison and the attempt counter. The runtime no longer surfaces preparing reviews, which existed only to show that QR early.
+
+The window lists `E2eeAutomaticPairingReview.workspaces`, the request's own first, all ticked, the request's own one fixed, and passes exactly the listed ids. `approveAutomaticPairing(id, code, workspaceIds?)` checks the code first; the matching entry fixes the set, ignores ids outside the review and always includes the request's own workspace, and every retry signs that set, because the native workflow refuses a changed scope as `pairing-used`. Since the follow-up change the requester asks for every encrypted workspace the host lists (`requestAccountPairing` without `workspace`, the path Instant QR join already used) and ends its own submission with `pairing-unavailable` when the list lacks the workspace it opened, since no approver could answer it. It waits only for its own workspace to join; while syncing it keeps reading the request so the other approved workspaces' claims finish, and an unticked one is `omitted`, not pending. The native host still holds one request: a second window, even for another workspace, gets `pairing-elsewhere`, now with its workspace usually covered by the first window's request. The multi-window tests in `packages/e2ee-client/test/account-pairing.test.ts` timed out on this change only because their harness recognised the second window by the workspace it named; they now give that window its own host and assert the first request covers both workspaces. Default device names are `Lody desktop`, `Lody iOS`, `Lody Android` and `Lody Web`.
+
+A `lody://pair` link opened by the system camera no longer joins from the new-device page; that page shows its own code only. With no external consumer left, the native shell and the shared link queue accept only `auto-pair` links and drop a `pair` link instead of keeping its secret pending; the `auto-pair` queue still drops an unclaimed link 60 seconds after it arrives.
+
+## Code-only approval (2026-12-04)
+
+The owner approved §11 of the post-quantum proposal `2026-12-03-e2ee-pq-signatures-and-checkpoints` (LodyAI/Lody#3782). The committed P-256 comparison exchange is removed: its comparison code and pairing secret came from the ephemeral exchange alone, so a relay able to break P-256 within ten minutes could substitute keys without changing the code, and a post-quantum variant would need a new protocol and review. Every approval now transfers the existing 128-bit secret out of band.
+
+- **Requester.** Automatic requests remain. The new device asks its host for a `requester-shows` request with the announced deadline and no pairing string, so the host draws the secret and journals the request first; the page shows that code as text and, on a computer, as the ordinary `lody://pair/…` QR code. The announcement to the account's other devices carries only the public context; the code never reaches that relay. A retry after a lost reply finds the same retained request by its deadline; another window's open request has a different deadline and is refused as `pairing-elsewhere`, never adopted or replaced.
+- **Approver.** An announcement only opens the approval window. The person types, pastes or scans the new device's code; `verifyAutomaticPairingCode` has the host fetch and authenticate the request under that code and accepts it only if it names the announced workspace with the announced deadline (`pairing-code-mismatch` otherwise). Only then are the requested workspaces listed, all ticked except that the announced one is fixed, and `approveAutomaticPairing(id, workspaceIds?)` signs exactly that set through the manual protocol. A 128-bit code cannot be guessed, so a wrong entry ends nothing and there is no attempt counter.
+- **Links.** No surface acts on an OS-opened `lody://` pairing link any more; the `auto-pair` link queue, its shared parser and the mobile shell's forwarding are deleted, so the OS URL handler never carries a pairing secret. Both manual directions, the Add device card's manual entry and the retired Instant QR state are unchanged.
+- **Approval binding.** The approval MAC already covers each row's `admissionRecordHash`. `pairingApprovalOf` and `admissionRecordHash` in `packages/e2ee-client/src/account-pairing.ts` are the single place both sides choose the bound values, so ledger v2 (formats-v1 §17.2: v2 record hash, approver `deviceId`, no invitation digest) changes them there.
+
+Runtime tests in `packages/e2ee-client/test/account-pairing.test.ts` and component tests in `packages/components/tests/e2ee-account-pairing*.test.tsx` cover the request that never sends its code to the relay, refusal before a code, a code from no request, workspace deselection, retries and the multi-window refusal. Real-camera scanning and packaged apps are unverified.
+
+## Adding a phone from a computer (2026-12-10)
+
+The owner was offered (A) after the scan, one more click on the computer to allow the phone, or (B) scanning alone admits the phone, and answered "ok A". The accepted proposal also said that scanning happens inside Lody, the system camera is not supported for now, and the phone gets scan entries on its home screen and on the page where it waits to join. This brings back the code a computer shows, but not Instant QR: a captured code only lets a device of the same account ask.
+
+- **Computer** (`e2ee-add-phone.tsx`). Opening the dialog calls `accountPairingCode`. It watches the code's lookup key and polls `inspectAccountPairing` until a request verifies, then shows the device and its workspaces, all ticked. Only Allow calls `approveAccountPairing`, with the ticked set. The code lives in the dialog alone: closing it forgets the code and declines a request that already arrived under it.
+- **Phone** (`e2ee-scan-to-join.tsx`). The scanned or typed code is checked locally, then submitted with `requestAccountPairing({ pairingString })`, naming every encrypted workspace the phone can request. Once the request arrived, or when the person gives up, the phone withdraws its own automatic announcement, so the computer is not later asked for a code nobody shows. It keeps the announcement while a failed send can be retried, because the computer's window closes soon after it is gone. It polls `accountPairingRequest` and ends a partly approved request with `cancelAccountPairing({ expectedLookupId })` once the approved workspaces joined. The waiting page pauses its own request while the scanner is open.
+- **Endings.** The service keeps a code unique across accounts and answers `e2ee_account_pairing_conflict` once another account or phone used it or its request was refused. For an approver-shown code this becomes `pairing-used`: the phone ends its local request and asks for a new code, never a retry. Any other failed send stays retryable until the dialog closes, which cancels it. Cancelling an unanswered request under a shown code also declines it at the service, best effort and only if the service still holds this phone's own bytes; the computer keeps reading while it asks and stops offering Allow. A refusal that did not arrive is sent again by the next Refuse.
+- **What is shown is what is signed.** The service chooses request IDs, so they bind nothing. The first request that verifies under a code is kept until its authenticated expiry; any later read with other bytes or another tag is `pairing-tampered`. Allow reads the request once more before the first signature: a cancelled one signs nothing. If that read fails, approval continues with the displayed original.
+- **A phone that asks first.** When an announced request names a phone, the computer opens on this QR code, with typing the phone's code and refusing it beside it. The announced name is unauthenticated and only chooses the first screen. Every approved computer opens this window, so one closes itself when the announcement is gone and a successful read at least 30 seconds later still finds no request under its own code. A phone browser announces itself as `Lody Web`, so it opens on typing, which links to the QR code.
+- **Prompt.** Creating, pairing into or joining an encrypted workspace by invitation leaves a local marker; a computer then shows one dismissible card inside that workspace.
+
+Limits: a phone signed in to another account submits under that account, so the computer never sees it and the phone waits until expiry; its waiting text says to check the account. That scan also uses the code up, so after switching accounts the person shows a new one. A phone that scans a code after the dialog closed also waits until expiry, because no approver holds the code. A phone that cancels while offline cannot tell the computer, so the computer says only that the phone was allowed, not that it joined.
+
+`packages/components/tests/e2ee-add-phone.test.tsx` covers no signature before Allow, deselection, refusal, closing, expiry, reuse, an unverifiable request, an account change, cancellation, failed sends and refusals, unfinished workspaces, announced phones, paused recording and the waiting page. Real phone cameras and packaged apps are unverified.

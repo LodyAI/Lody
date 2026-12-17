@@ -12,7 +12,7 @@ import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabUpdateProvider } from '../src/platform/content-provider';
 import { makeLabDocumentStore } from '../src/platform/document-sqlite';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
-const [dir, url, genesisHex, publicKeyHex, requestedModel = 'loro'] = process.argv.slice(2);
+const [dir, url, genesisHex, deviceIdHex, requestedModel = 'loro'] = process.argv.slice(2);
 if (requestedModel !== 'loro' && requestedModel !== 'flock')
   throw new Error('unsupported synthetic model');
 const model = requestedModel;
@@ -22,9 +22,7 @@ await Effect.runPromise(
   Effect.scoped(
     Effect.gen(function* () {
       const genesis = ok(Bytes.genesisHash(new Uint8Array(Buffer.from(genesisHex!, 'hex'))));
-      const publicKey = ok(
-        Bytes.signingPublicKey(new Uint8Array(Buffer.from(publicKeyHex!, 'hex')))
-      );
+      const deviceId = ok(Bytes.deviceId(new Uint8Array(Buffer.from(deviceIdHex!, 'hex'))));
       const record = new Uint8Array(readFileSync(join(dir!, 'content-genesis.cbor')));
       const view = ok(
         verifyLedger({
@@ -37,7 +35,7 @@ await Effect.runPromise(
         path: join(dir!, 'content-keys.sqlite'),
         mode: 'open',
         genesis,
-        recipient: publicKey,
+        recipient: deviceId,
         ledger: () => Effect.succeed(view),
         protector: labSyntheticProtector,
       });
@@ -46,7 +44,12 @@ await Effect.runPromise(
         resource,
         model,
         writeEpoch: 0,
-        signer: { publicKey, sign: () => Effect.die('reopened reader has no signer') },
+        signer: {
+          deviceId: new Uint8Array(32),
+          keyBundle: undefined as never,
+          signControl: () => Effect.die('reopened reader has no signer'),
+          signDevice: () => Effect.die('reopened reader has no signer'),
+        },
         ledger: () => Effect.succeed(view),
         readEpochKey: keys.read,
       });

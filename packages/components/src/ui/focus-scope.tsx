@@ -5,9 +5,14 @@ import {
   type HTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import { atom, useAtomValue, useSetAtom } from 'jotai';
+import { atom, useSetAtom, useStore } from 'jotai';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 
+/**
+ * Which scope owns list keys. It changes on every pointer press or focus move
+ * between scopes, so only key handlers read it (`store.get`); a render-time
+ * subscription would re-render the sidebar and layout owners on every click.
+ */
 const activeFocusScopeAtom = atom<string | null>(null);
 const lastFocusedItemByScope = new Map<string, { element: HTMLElement; id: string | null }>();
 
@@ -270,8 +275,23 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
   forwardedRef
 ) {
   const localRef = useRef<HTMLDivElement | null>(null);
-  const activeScopeId = useAtomValue(activeFocusScopeAtom);
+  const focusedRow = useRef<{ element: HTMLElement; index: number } | null>(null);
+  const store = useStore();
   const setActiveScopeId = useSetAtom(activeFocusScopeAtom);
+
+  // Development builds outline the active scope; the attribute is written
+  // directly so the scope's subtree never re-renders when activity moves.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return undefined;
+    const sync = () => {
+      const root = localRef.current;
+      if (!root) return;
+      if (store.get(activeFocusScopeAtom) === id) root.setAttribute('data-scope-active', '');
+      else root.removeAttribute('data-scope-active');
+    };
+    sync();
+    return store.sub(activeFocusScopeAtom, sync);
+  }, [id, store]);
 
   useEffect(
     () => () => {
@@ -281,11 +301,62 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
     [id, setActiveScopeId]
   );
 
-  const activate = (target: EventTarget | null) => {
+  useEffect(() => {
+    const root = localRef.current;
+    if (!root) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const remembered = focusedRow.current;
+      if (
+        remembered &&
+        event.target instanceof Node &&
+        !remembered.element.contains(event.target)
+      ) {
+        focusedRow.current = null;
+      }
+    };
+    const onFocusOut = () => {
+      const remembered = focusedRow.current;
+      // Removal may itself emit blur; only a still-mounted row can be voluntarily left.
+      queueMicrotask(() => {
+        if (
+          remembered &&
+          focusedRow.current === remembered &&
+          remembered.element.isConnected &&
+          !remembered.element.contains(document.activeElement)
+        )
+          focusedRow.current = null;
+      });
+    };
+    document.addEventListener('focusin', onFocusIn, true);
+    root.addEventListener('focusout', onFocusOut);
+    const observer = new MutationObserver(() => {
+      const remembered = focusedRow.current;
+      if (!remembered || root.contains(remembered.element)) return;
+      focusedRow.current = null;
+      if (document.activeElement !== document.body || !root.isConnected || !isVisible(root)) return;
+      const items = getScopeItems(root, DEFAULT_ITEM_SELECTOR);
+      const next = items[Math.min(remembered.index, items.length - 1)];
+      if (next) focusScopeItem(id, next);
+      else root.focus({ preventScroll: true });
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('focusin', onFocusIn, true);
+      root.removeEventListener('focusout', onFocusOut);
+    };
+  }, [id]);
+
+  const activate = (target: EventTarget | null, recordFocus = false) => {
     setActiveScopeId(id);
     if (!(target instanceof HTMLElement)) return;
     const item = target.closest<HTMLElement>(DEFAULT_ITEM_SELECTOR);
     if (item?.closest('[data-focus-scope]') === localRef.current) {
+      if (recordFocus)
+        focusedRow.current = {
+          element: item,
+          index: getScopeItems(localRef.current!, DEFAULT_ITEM_SELECTOR).indexOf(item),
+        };
       rememberScopeItem(id, item);
       return;
     }
@@ -309,11 +380,10 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
         else if (forwardedRef) forwardedRef.current = node;
       }}
       data-focus-scope={id}
-      data-scope-active={import.meta.env.DEV && activeScopeId === id ? '' : undefined}
       tabIndex={props.tabIndex ?? -1}
       onFocusCapture={(event) => {
         onFocusCapture?.(event);
-        activate(event.target);
+        activate(event.target, true);
       }}
       onPointerDownCapture={(event) => {
         onPointerDownCapture?.(event);
@@ -336,10 +406,6 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
   );
 });
 
-export function useFocusScopeActive(scopeId: string): boolean {
-  return useAtomValue(activeFocusScopeAtom) === scopeId;
-}
-
 /**
  * Moves through the visible items owned by one active scope. Local controls get
  * first refusal: handled events and text inputs are never intercepted.
@@ -351,7 +417,7 @@ export function useListKeyboardNavigation(options: {
   loop?: boolean;
   onItemFocus?: (item: HTMLElement) => void;
 }): void {
-  const activeScopeId = useAtomValue(activeFocusScopeAtom);
+  const store = useStore();
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -372,6 +438,7 @@ export function useListKeyboardNavigation(options: {
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
+      const activeScopeId = store.get(activeFocusScopeAtom);
       if (activeScopeId && activeScopeId !== options.scopeId) return;
       if (isImeComposingNativeKeyboardEvent(event) || isTextInput(event.target)) return;
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -386,12 +453,12 @@ export function useListKeyboardNavigation(options: {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeScopeId, options.enabled, options.scopeId]);
+  }, [options.enabled, options.scopeId, store]);
 }
 
 /** Switches between visible sibling/leaf scopes with Left and Right. Mount once. */
 export function useFocusScopeSwitcher(options: { enabled?: boolean } = {}): void {
-  const activeScopeId = useAtomValue(activeFocusScopeAtom);
+  const store = useStore();
   const setActiveScopeId = useSetAtom(activeFocusScopeAtom);
 
   // While a switcher is mounted, scope elements run it on their own Left/Right;
@@ -408,6 +475,7 @@ export function useFocusScopeSwitcher(options: { enabled?: boolean } = {}): void
     if (options.enabled === false || typeof window === 'undefined') return undefined;
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const activeScopeId = store.get(activeFocusScopeAtom);
       if (event.defaultPrevented || !activeScopeId) return;
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       if (isImeComposingNativeKeyboardEvent(event) || isTextInput(event.target)) return;
@@ -422,5 +490,5 @@ export function useFocusScopeSwitcher(options: { enabled?: boolean } = {}): void
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeScopeId, options.enabled, setActiveScopeId]);
+  }, [options.enabled, setActiveScopeId, store]);
 }

@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Result, Schema } from 'effect';
 import { keyId } from '../foundation/identifiers';
-import type { LedgerView } from '../ledger';
+import { type DeviceIdHex, type LedgerView } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { KeyMailbox } from '../../services/keys';
@@ -94,7 +94,7 @@ export class KeyRepair extends Context.Service<
     KeyRepair,
     Effect.gen(function* () {
       const org = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const self = keyId(ownIdentity(yield* DeviceIdentity).signer.publicKey.toBytes());
+      const self = keyId(ownIdentity(yield* DeviceIdentity).ledgerSigner.deviceId) as DeviceIdHex;
       const ledger = yield* VerifiedLedger;
       const mailbox = own(yield* KeyMailbox);
       const journal = own(yield* RepairJournal);
@@ -125,7 +125,7 @@ export class KeyRepair extends Context.Service<
       ): 'Obsolete' | 'Revoked' | null => {
         const state = view.inspectState();
         if (state.epoch.number !== task.epoch) return 'Obsolete';
-        return state.devices.get(self) ? null : 'Revoked';
+        return state.devices.has(self) ? null : 'Revoked';
       };
       const finish = Effect.fnUntraced(function* (
         task: RepairTaskRow,

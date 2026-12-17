@@ -15,6 +15,10 @@ Parent instructions apply. `CLAUDE.md` is a symlink; edit `AGENTS.md` only.
   reordering and unchanged results stay silent; announcements must not move focus
   or imply that the whole recovery completed.
 
+## Device names
+
+`e2ee-device-note.tsx` and `useE2eeDeviceNotes` are the only source of device names; keep the device ID beside them. A surface that approves a device calls `rememberE2eeDeviceApproval` with exactly the label it showed, before the approval, and never awaits or branches on it. Format and limits: [device notes](../../../../../specs/e2ee/device-notes.md).
+
 ## Local agent approval
 
 The sibling `../e2ee-local-agent-approval.tsx` requires explicit consent and file-custody disclosure. Hide approval without a local credential. Re-prepare on retry; retain consent only for the same session, and require fresh consent for a replacement session. Local status failures must remain retryable. Credentials stay in main; UI consumes availability only. Hide the offer, and stop waiting rechecks, while the live local CLI reports this workspace in its runtime `connectedWorkspaces` (only an activated identity starts an encrypted workspace); approval phase is per mount, so this is what keeps a remount from offering enablement again. Render nothing until the first CLI state snapshot arrives.

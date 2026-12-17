@@ -21,9 +21,8 @@ Rules:
 - Renderer metadata is imported into the meta Flock with no transport; the
   metadata live monitor must start at repo init (`ready()`), or
   `getDocMeta` stays stale and dispatch misses `latestUserMsgId`.
-- Never open docs in a loop over `listAliveRoomIds` or any other workspace-wide
-  enumeration. A long-lived workspace holds thousands of historical session
-  rooms; opening them all stalls startup and floods the Streams backend.
+- Never open every workspace doc (e.g. via `listAliveRoomIds`). Thousands of
+  historical rooms would stall startup and flood Streams.
 - Bulk/startup/recovery scans must first filter to candidates through indexes
   that do not join rooms: `repo.getDocMeta(roomId)` meta records, the `e/`
   existence index (`lib/loro/repo-existence.ts`), or a purpose-built local index
@@ -36,6 +35,8 @@ Rules:
   so slow rooms still converge and no one-off read holds the room forever. A
   failed wrapper cleanup never replaces the completed read
   ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+- Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
+  calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).
 - To drop a doc you opened for inspection, first prove no other holder adopted
   it: `LoroDocumentManager.sessions` is a shared cache with **no refcounting**,
   and `cleanSessionDoc`/`destroy` disposes every holder's mirror/subscriptions
@@ -60,7 +61,7 @@ Per identity, share `repo.sqlite3`, not replicas. Meta/Flock cursors use
 Process seeds are captured with document loading in one SQLite transaction and
 require nonempty peer clocks covered by the synchronized document's applied version
 and no pending updates;
-process saves and deletions stay in memory. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
+process cursors persist monotonically in `cli_process_doc_cursors` after `persistDocNow`, never writing shared daemon rows. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
 explains why unchecked shared reads lose data. Never use a shared `remoteCursorStore`
 or schedule-only `onPersist*`. The incomplete-recovery scope survives reattachment.
 Its metadata persists independently of cursors; only daemons publish it.
@@ -123,8 +124,8 @@ Share Promise Repo; close readers first. Timeouts end waiters.
 Retry baseline errors in-place. Only metadata and the workspace Flock stay joined;
 any other catalog is released after `TRANSIENT_CATALOG_IDLE_MS` without a read
 and stops retrying then. Role writes confirm remote sync.
-Default MCP fallback requires an actual persisted remote cursor for that workspace
-Flock, not local rows or an empty checkpoint generation. Keep the pinned SQLite
+Local-first catalog and default MCP fallback require an actual persisted remote cursor
+for metadata (`'meta'`) or that Flock (`'flock:<id>'`), not local rows or an empty generation. Keep the pinned SQLite
 checkpoint reader read-only; cover receipt, restart and purge through real Streams
 persistence when changing this SDK-format compatibility boundary.
 
@@ -170,3 +171,5 @@ means a doc/Flock failure: report `rooms-degraded`, retry that room with 1s to 3
 backoff, and keep cloud side effects running. While a room stays `error`, the 30s
 watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
 reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+
+[Tonbo resume](../../../../../docker/tonbo-machine/README.md) probes only attached Streams Meta (1.5s).

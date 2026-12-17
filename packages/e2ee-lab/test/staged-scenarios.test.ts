@@ -279,7 +279,7 @@ it('stages concurrent genuine management candidates through HTTP, commits one, i
             path: witnessInput.keys.keyStore.path,
             mode: 'open',
             genesis: f.genesis,
-            recipient: f.devices.get('witness')!.publicKey,
+            recipient: f.devices.get('witness')!.deviceId,
             ledger: f.ledger,
             protector: labSyntheticProtector,
           });
@@ -412,7 +412,7 @@ it('uses one genuine atomic removal publication and stages only its active posts
           );
           for (const id of ['witness', 'guest-recovery'])
             expect(group!.envelopes.map((row) => row.recipient)).not.toContain(
-              hex(f.devices.get(id)!.publicKey.toBytes())
+              hex(f.devices.get(id)!.deviceId.toBytes())
             );
           expect(yield* survivor.receiveCommittedEpoch()).toEqual({
             staged: true,

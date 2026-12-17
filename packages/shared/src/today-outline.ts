@@ -128,6 +128,8 @@ export type TodayOutline = {
   moveTo(ids: readonly TodayNodeId[], target: TodayMoveTarget): boolean;
   cycleTodo(ids: readonly TodayNodeId[]): boolean;
   setTodo(ids: readonly TodayNodeId[], state: TodayTodoState | undefined): boolean;
+  /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
+  replaceText(id: TodayNodeId, rich: TodayRichText): boolean;
   /**
    * Fold or unfold a node for this viewer and in the document. Not an undo
    * step (its commit uses a `sys:` origin).
@@ -158,6 +160,8 @@ export type TodayOutline = {
   convertToMention(id: TodayNodeId, mention: TodayMentionTarget, snapshot: TodayRichText): boolean;
   extract(ids: readonly TodayNodeId[]): TodayFragment[];
   paste(position: TodayPastePosition, fragments: readonly TodayFragment[]): FocusIntent;
+  /** New subtrees from `fragments` at `target`, in order; the new roots, none when the parent is gone. */
+  insertFragments(target: TodayMoveTarget, fragments: readonly TodayFragment[]): TodayNodeId[];
 };
 
 /** Writers must configure the mention style before marking (Loro rejects unconfigured marks). */
@@ -372,15 +376,21 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   };
   /**
    * Every node's fold as this viewer first sees it: an imported change then
-   * keeps this viewer's previous fold of that node.
+   * keeps this viewer's previous fold of that node. Populates `kids` in the same
+   * pass so the first `getSnapshot()` does not walk the entire WASM tree twice.
    */
-  const registerAll = (nodes: Node[]) => {
+  const registerAll = (parentKey: string, nodes: Node[]) => {
+    const childIds: string[] = [];
     for (const node of nodes) {
       readAttrs(node);
-      registerAll(node.children() ?? []);
+      const id = node.id as string;
+      childIds.push(id);
+      registerAll(id, node.children() ?? []);
     }
+    if (childIds.length > 0 || parentKey === ROOT_KEY) kids.set(parentKey, childIds);
   };
-  registerAll(tree.roots());
+  registerAll(ROOT_KEY, tree.roots());
+  mirrorBroken = false;
   const stopFoldWatch = doc.subscribe((batch) => {
     for (const event of batch.events) {
       if (event.diff.type === 'tree') {
@@ -702,9 +712,27 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       let isEmpty = true;
       ensureMirror();
       const visit = (key: string, depth: number, hidden: boolean, parentId: TodayNodeId | null) => {
+        if (hidden && !isEmpty) return;
         for (const raw of kids.get(key) ?? []) {
           const id = raw as TodayNodeId;
           const children = kids.get(raw);
+          if (hidden) {
+            // Inside a collapsed subtree while `isEmpty` is still unknown: only check
+            // whether any hidden descendant has non-empty text, then stop descending.
+            if (!isEmpty) return;
+            let rich = richCache.get(raw);
+            if (!rich) {
+              const node = live(id);
+              if (!node) continue;
+              rich = cachedRich(node);
+            }
+            if (rich.text.trim()) {
+              isEmpty = false;
+              return;
+            }
+            if (children && children.length > 0) visit(raw, depth + 1, true, id);
+            continue;
+          }
           let rich = richCache.get(raw);
           let attrs = attrCache.get(raw);
           if (!rich || !attrs) {
@@ -716,34 +744,32 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
           const collapsed = viewFolds.get(raw) ?? attrs.collapsed;
           const hasChildren = !!children && children.length > 0;
           if (isEmpty && rich.text.trim()) isEmpty = false;
-          if (!hidden) {
-            // Unchanged rows keep their object, so memoized rows skip rendering.
-            const old = viewById.get(raw);
-            const nodeView =
-              old &&
-              old.text === rich.text &&
-              old.mentions === rich.mentions &&
-              old.parentId === parentId &&
-              old.depth === depth &&
-              old.collapsed === collapsed &&
-              old.hasChildren === hasChildren &&
-              old.todo === attrs.todo
-                ? old
-                : {
-                    id,
-                    parentId,
-                    depth,
-                    text: rich.text,
-                    mentions: rich.mentions,
-                    collapsed,
-                    hasChildren,
-                    ...(attrs.todo ? { todo: attrs.todo } : {}),
-                  };
-            if (nodeView !== old) viewById.set(raw, nodeView);
-            nextIndex.set(raw, visible.length);
-            visible.push(nodeView);
-          }
-          visit(raw, depth + 1, hidden || collapsed, id);
+          // Unchanged rows keep their object, so memoized rows skip rendering.
+          const old = viewById.get(raw);
+          const nodeView =
+            old &&
+            old.text === rich.text &&
+            old.mentions === rich.mentions &&
+            old.parentId === parentId &&
+            old.depth === depth &&
+            old.collapsed === collapsed &&
+            old.hasChildren === hasChildren &&
+            old.todo === attrs.todo
+              ? old
+              : {
+                  id,
+                  parentId,
+                  depth,
+                  text: rich.text,
+                  mentions: rich.mentions,
+                  collapsed,
+                  hasChildren,
+                  ...(attrs.todo ? { todo: attrs.todo } : {}),
+                };
+          if (nodeView !== old) viewById.set(raw, nodeView);
+          nextIndex.set(raw, visible.length);
+          visible.push(nodeView);
+          if (hasChildren) visit(raw, depth + 1, collapsed, id);
         }
       };
       visit(ROOT_KEY, 0, false, null);
@@ -1004,6 +1030,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       return changed;
     },
 
+    replaceText: (id, rich) => {
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!text) return false;
+      if (sameTodayRich(readTodayText(text), rich)) return true;
+      if (text.length > 0) text.delete(0, text.length);
+      insertTodayRich(text, 0, rich);
+      commit();
+      return true;
+    },
+
     setCollapsed: (id, collapsed) => {
       const node = live(id);
       if (!node || isCollapsed(node) === collapsed) return;
@@ -1083,6 +1120,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     extract: (ids) => {
       const nodes = liveAll(ids);
       return nodes ? nodes.map(toFragment) : [];
+    },
+
+    insertFragments: (target, fragments) => {
+      const parent = target.parentId === null ? undefined : live(target.parentId);
+      if ((target.parentId !== null && !parent) || fragments.length === 0) return [];
+      const start = Math.min(Math.max(target.index, 0), childrenOf(parent).length);
+      const roots = fragments.map(
+        (fragment, offset) => createFragment(parent, start + offset, fragment).id
+      );
+      commit();
+      return roots;
     },
 
     paste: (position, fragments) => {
@@ -1208,8 +1256,13 @@ export type TodayPageUndo = {
   canRedo(): boolean;
   clear(): void;
   onRestore(listener: (intent: FocusIntent) => void): () => void;
+  /** The page's document version now: any later commit, local or a peer's, leaves it. */
+  checkpoint(): TodayUndoCheckpoint;
+  isAt(checkpoint: TodayUndoCheckpoint): boolean;
   dispose(): void;
 };
+
+export type TodayUndoCheckpoint = string & { readonly __todayUndoCheckpoint: unique symbol };
 
 /** Idle gap that closes a typing group. */
 export const TODAY_TYPING_GROUP_IDLE_MS = 1000;
@@ -1245,7 +1298,10 @@ export function createTodayPageUndo(
         if ('blockSelect' in selection) {
           return { value: { blockSelect: selection.blockSelect }, cursors: [] };
         }
-        const text = doc.getTree(TODAY_OUTLINE_TREE).getNodeByID(selection.nodeId)?.data.get('text');
+        const text = doc
+          .getTree(TODAY_OUTLINE_TREE)
+          .getNodeByID(selection.nodeId)
+          ?.data.get('text');
         const cursor = text instanceof LoroText ? text.getCursor(selection.focus) : undefined;
         return { value: { nodeId: selection.nodeId }, cursors: cursor ? [cursor] : [] };
       },
@@ -1255,6 +1311,13 @@ export function createTodayPageUndo(
       },
     });
   let manager = createManager();
+  const versionOf = () =>
+    JSON.stringify(
+      doc
+        .oplogFrontiers()
+        .map(({ peer, counter }) => `${peer}:${counter}`)
+        .sort()
+    ) as TodayUndoCheckpoint;
 
   const restoredIntent = (value: unknown, cursors: Cursor[]): FocusIntent => {
     if (!value || typeof value !== 'object') return null;
@@ -1342,6 +1405,8 @@ export function createTodayPageUndo(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    checkpoint: () => versionOf(),
+    isAt: (checkpoint) => versionOf() === checkpoint,
     dispose: () => {
       endGroup();
       listeners.clear();
@@ -1349,3 +1414,103 @@ export function createTodayPageUndo(
     },
   };
 }
+
+/** A Today page as the cross-day move and its undo see it. */
+export type TodayMovablePage = { outline: TodayOutline; undo: TodayPageUndo };
+
+/**
+ * Move subtrees from one day's page to another's (another document): they are
+ * written at `target` and then deleted from `source`, each page's change its own
+ * undo step. `createTodayLinkedHistory` joins the two steps. Returns the new
+ * roots; nothing changes when the nodes or the target parent are gone.
+ */
+export function moveTodayNodesBetweenPages(
+  source: TodayMovablePage,
+  ids: readonly TodayNodeId[],
+  target: TodayMovablePage,
+  at: TodayMoveTarget,
+  options: { within?: TodayNodeId; expandParent?: boolean } = {}
+): TodayNodeId[] {
+  const fragments = source.outline.extract(ids);
+  if (fragments.length === 0 || fragments.length !== ids.length) return [];
+  if (at.parentId !== null && !target.outline.getNode(at.parentId)) return [];
+  // Undoing the insertion leaves nothing there to select.
+  target.undo.setSelection(null);
+  const moved = target.undo.structural(() => {
+    if (options.expandParent && at.parentId) target.outline.setCollapsed(at.parentId, false);
+    return target.outline.insertFragments(at, fragments);
+  });
+  if (moved.length === 0) return [];
+  source.undo.structural(() => source.outline.deleteNodes(ids, { within: options.within }));
+  return moved;
+}
+
+/**
+ * Joins the two undo steps of the last cross-day move, so one undo (or redo)
+ * on either page steps both. It holds only while neither page has changed
+ * since (by this client or a peer); after that each page undoes on its own.
+ */
+export function createTodayLinkedHistory<P extends TodayMovablePage>() {
+  let link: {
+    source: P;
+    target: P;
+    sourceAt: TodayUndoCheckpoint;
+    targetAt: TodayUndoCheckpoint;
+    undone: boolean;
+  } | null = null;
+  return {
+    record(source: P, target: P) {
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: false,
+      };
+    },
+    /**
+     * Undo or redo the joined move from `page`. Returns the page the moved
+     * nodes are now on (where focus belongs), or null when `page` should
+     * step alone.
+     */
+    step(page: P, direction: 'undo' | 'redo'): P | null {
+      if (!link || (page !== link.source && page !== link.target)) return null;
+      if (!link.source.undo.isAt(link.sourceAt) || !link.target.undo.isAt(link.targetAt)) {
+        link = null;
+        return null;
+      }
+      if (link.undone !== (direction === 'redo')) return null;
+      const { source, target } = link;
+      // The page focus goes to steps last, so its restored selection wins.
+      if (direction === 'undo') {
+        target.undo.undo();
+        source.undo.undo();
+      } else {
+        source.undo.redo();
+        target.undo.redo();
+      }
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: direction === 'undo',
+      };
+      return direction === 'undo' ? source : target;
+    },
+    /** The other page of the joined move, while `page` is one of its two. */
+    partner(page: P): P | null {
+      if (!link) return null;
+      if (page === link.source) return link.target;
+      if (page === link.target) return link.source;
+      return null;
+    },
+    clear() {
+      link = null;
+    },
+  };
+}
+
+export type TodayLinkedHistory<P extends TodayMovablePage> = ReturnType<
+  typeof createTodayLinkedHistory<P>
+>;

@@ -47,6 +47,17 @@ void test('the effective Nightly builder config registers only Nightly and prese
   )
   assert.equal(config.mac.entitlementsInherit, 'build/entitlements.mac.inherit.plist')
   assert.equal(config.mac.notarize, true)
+  assert.equal(config.dmg.format, 'ULFO')
+  const cloudConfig = createElectronBuilderConfig({
+    baseConfigPath: path.join(repoRoot, 'apps/electron/electron-builder.cloud.yml'),
+    repoRoot,
+    version: profile.version,
+    releaseProfile: profile,
+    updateBaseUrl: 'https://updates.example.com/production/nightly',
+    updateChannel: 'nightly'
+  })
+  await validateConfiguration(cloudConfig, { isEnabled: false })
+  assert.equal(cloudConfig.dmg.format, 'ULFO')
   assert.equal(config.extraMetadata.version, profile.version)
   assert.equal(config.extraMetadata.desktopName, 'ai.lody.desktop.nightly.desktop')
   assert.equal(config.publish.channel, 'nightly')
@@ -112,6 +123,40 @@ function writeChangelog(changelogRoot, locale, name, { version, date, body, draf
     'utf8'
   )
 }
+
+void test('loads all 8 localized changelogs when present', (t) => {
+  const { repoRoot, changelogRoot } = createFixture()
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }))
+  const localizedDirs = [
+    ['en', 'en', '- English notes'],
+    ['zh_CN', 'zh', '- 简体中文说明'],
+    ['zh_Hant', 'zh-hant', '- 繁體中文說明'],
+    ['ja', 'ja', '- 日本語ノート'],
+    ['ko', 'ko', '- 한국어 노트'],
+    ['es', 'es', '- Notas en español'],
+    ['fr', 'fr', '- Notes en français'],
+    ['ru', 'ru', '- Заметки на русском']
+  ]
+  for (const [, dir, body] of localizedDirs) {
+    mkdirSync(path.join(changelogRoot, dir), { recursive: true })
+    writeChangelog(changelogRoot, dir, dir, {
+      version: '1.2.3',
+      date: '2026-08-10',
+      body
+    })
+  }
+
+  assert.deepEqual(loadElectronUpdateReleaseInfo({ repoRoot, version: '1.2.3' }), {
+    releaseNotes: '- English notes',
+    releaseDate: '2026-08-10',
+    vendor: {
+      lodyChangelog: {
+        contentVersion: '1.2.3',
+        locales: Object.fromEntries(localizedDirs.map(([locale, , body]) => [locale, body]))
+      }
+    }
+  })
+})
 
 void test('loads exact-version localized notes for a prerelease package', (t) => {
   const { repoRoot, changelogRoot } = createFixture()

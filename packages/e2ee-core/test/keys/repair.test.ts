@@ -25,7 +25,7 @@ afterEach(() => {
 const slot = (f: ReturnType<typeof envelopeFixture>) => ({
   genesis: hex(f.context.genesis.toBytes()),
   epoch: 0,
-  recipient: hex(f.phone.raw),
+  recipient: hex(f.phone.deviceId.toBytes()),
 });
 const rows = (file: string) => {
   const db = new Database(file);
@@ -52,12 +52,13 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote: {
               repair: (target, id, digest) =>
@@ -98,12 +99,13 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'open',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote,
           });
@@ -137,14 +139,15 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            remote = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            remote = ok(host.bind(f.phone.deviceId));
           yield* sender.put('ac'.repeat(16), frame);
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote,
           });
@@ -174,17 +177,18 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote,
           });
           yield* queue.enqueue('revoked');
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(yield* queue.flush()).toEqual({ processed: 1, blocked: [], next: null });
           expect(yield* queue.results()).toEqual({
             items: [{ id: 'revoked', outcome: 'Revoked' }],
@@ -205,12 +209,13 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: recovery.context.genesis,
               ledger: recovery.ledger,
             }),
-            remote = ok(host.bind(recovery.phone.publicKey));
+            remote = ok(host.bind(recovery.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: path.join(rdir, 'repair.sqlite'),
             mode: 'create',
             genesis: recovery.context.genesis,
             recipient: recovery.phone.publicKey,
+            ledgerSigner: recovery.phone.ledgerSigner,
             ledger: recovery.ledger,
             remote,
           });
@@ -231,6 +236,7 @@ describe('durable stable-ID mailbox repair episodes', () => {
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: () => Effect.succeed({ ...f.view() }),
             remote: { repair: () => Effect.void },
           });
@@ -253,12 +259,13 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote,
           });
@@ -303,8 +310,8 @@ describe('durable stable-ID mailbox repair episodes', () => {
                 genesis: f.context.genesis,
                 ledger: f.ledger,
               }),
-              sender = ok(host.bind(f.owner.publicKey)),
-              remote = ok(host.bind(f.phone.publicKey));
+              sender = ok(host.bind(f.owner.deviceId)),
+              remote = ok(host.bind(f.phone.deviceId));
             yield* sender.put('bc'.repeat(16), frame);
             const digest = mailboxDigest(frame),
               queue = yield* makeSqliteMailboxRepair({
@@ -312,6 +319,7 @@ describe('durable stable-ID mailbox repair episodes', () => {
                 mode: 'create',
                 genesis: f.context.genesis,
                 recipient: f.phone.publicKey,
+                ledgerSigner: f.phone.ledgerSigner,
                 ledger: f.ledger,
                 remote,
               });
@@ -393,12 +401,13 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const queue = yield* makeSqliteMailboxRepair({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger,
             remote,
           });
@@ -449,7 +458,7 @@ describe('durable stable-ID mailbox repair episodes', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const scope = yield* Scope.make(),
             entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
@@ -458,6 +467,7 @@ describe('durable stable-ID mailbox repair episodes', () => {
             mode: 'create',
             genesis: f.context.genesis,
             recipient: f.phone.publicKey,
+            ledgerSigner: f.phone.ledgerSigner,
             ledger: f.ledger,
             remote: {
               repair: (target, id, digest) =>
@@ -502,12 +512,13 @@ describe('repair authority observations survive failed pin writes', () => {
               genesis: f.context.genesis,
               ledger: () => Effect.succeed(old),
             });
-            const remote = ok(host.bind(f.phone.publicKey));
+            const remote = ok(host.bind(f.phone.deviceId));
             const queue = yield* makeSqliteMailboxRepair({
               path: journal,
               mode: 'create',
               genesis: f.context.genesis,
               recipient: f.phone.publicKey,
+              ledgerSigner: f.phone.ledgerSigner,
               ledger: () => Effect.succeed(current),
               remote,
             });
@@ -521,16 +532,16 @@ describe('repair authority observations survive failed pin writes', () => {
                 );
               else
                 pins.exec(
-                  `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
+                  `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=3` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
                 );
-              f.append([5, f.phone.raw]);
+              f.append([5, f.phone.deviceId.toBytes()]);
               const high = f.view();
               current = high;
               expect(Exit.isFailure(yield* Effect.exit(queue.enqueue('rejected')))).toBe(true);
               expect(pins.prepare('SELECT genesis,count FROM ledger_pin WHERE id=1').get()).toEqual(
                 {
                   genesis: hex(f.context.genesis.toBytes()),
-                  count: 2,
+                  count: 3,
                 }
               );
               expect(db.prepare('SELECT id,phase FROM repair_tasks').all()).toEqual([

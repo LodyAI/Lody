@@ -2,6 +2,7 @@ import { duration, ease, radius, space, text } from '@lody/ui/tokens/scales.styl
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import {
+  CalendarArrowUp,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +22,7 @@ import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { todayFullWidthAtom } from '@/atoms/sidebar-state';
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -32,6 +34,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  GLOBAL_SHORTCUT_DEFAULTS,
   TODAY_MENTION_CHAR,
   buildTodayLink,
   getSessionRoomId,
@@ -43,6 +46,7 @@ import {
   type TodayRichText,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { Kbd } from '@lody/ui/kbd';
 import { Menu } from '@lody/ui/menu';
 import { Popover } from '@lody/ui/popover';
 import { Toggle } from '@lody/ui/toggle';
@@ -56,16 +60,20 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { withClassName } from '@/lib/stylex';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { runtimeAtom } from '@/atoms/runtime';
+import { useGlobalShortcuts } from '@/hooks/use-global-shortcuts';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { MobileEdgeBackSwipeZone } from '@/components/mobile/mobile-edge-back-swipe';
 import { UserAvatar } from '../user-avatar';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { toast } from '@/lib/toast';
@@ -83,22 +91,59 @@ import { TodayEditorController } from './editor/today-editor-controller';
 import { TodayLiveSessionPicker } from './today-mention-picker';
 import { TodayMembersContext } from './today-members';
 import { TodayDaySection } from './today-day-section';
-import { TodayMoreAtEndContext, todayOutline, todaySurfaceMarker } from './outline.stylex';
-import { TodayConvertDialog } from './today-convert-dialog';
+import {
+  TodayMobileContext,
+  TodayMoreAtEndContext,
+  todayOutline,
+  todaySurfaceMarker,
+} from './outline.stylex';
 import { TodaySelectionBar } from './today-selection-bar';
 import { TodayMentionStatusMenuHost } from './today-mention-status-menu';
+
+type LoadedTodayConvertDialog = typeof import('./today-convert-dialog').TodayConvertDialog;
+let todayConvertDialogLoading: Promise<LoadedTodayConvertDialog> | undefined;
+let todayConvertDialogLoaded: LoadedTodayConvertDialog | undefined;
+
+function loadTodayConvertDialog(): Promise<LoadedTodayConvertDialog> {
+  if (todayConvertDialogLoaded) return Promise.resolve(todayConvertDialogLoaded);
+  return (todayConvertDialogLoading ??= import('./today-convert-dialog').then(
+    (module) => {
+      todayConvertDialogLoaded = module.TodayConvertDialog;
+      return module.TodayConvertDialog;
+    },
+    (error: unknown) => {
+      todayConvertDialogLoading = undefined;
+      throw error;
+    }
+  ));
+}
+import {
+  TodayMobileAncestorSheet,
+  TodayMobileBatchBar,
+  TodayMobileCalendarSheet,
+  TodayMobileHeader,
+  TodayMobileKeyboardBar,
+  TodayMobileMoreSheet,
+  TodayMobileNodeMenuSheet,
+  useMobileVisualViewportInset,
+} from './today-mobile-chrome';
 import { buildConvertPrompt, todayMentionMarkdown } from './editor/block-selection';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayNodeId } from '@lody/shared';
 import { buildDayStream, localTodayDate, todayDateToLocalDate } from './today-stream';
 import { TodayBreadcrumb, type TodayCrumb } from './today-breadcrumb';
 import { useTodayClock } from './use-today-clock';
+import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
 
 /**
  * What a Today surface shows: a member's stream around `date`, or with
  * `focus` only that day (`'day'`) or one node of it (its id).
  */
-export type TodayViewTarget = { member?: string; date?: string; focus?: string };
+export type TodayViewTarget = {
+  member?: string;
+  date?: string;
+  focus?: import('@lody/shared').TodayFocus;
+};
 
 /** Opens a conversation a mention points at; the host decides where it shows. */
 export type TodayOpenSession = (target: { sessionId: SessionId; workspaceId: string }) => void;
@@ -107,6 +152,11 @@ export type TodayOpenSession = (target: { sessionId: SessionId; workspaceId: str
 export const TODAY_READABLE_WIDTH = 720;
 
 const styles = stylex.create({
+  tooltipWithShortcut: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+  },
   root: {
     position: 'relative',
     display: 'flex',
@@ -172,6 +222,19 @@ const styles = stylex.create({
   // the rim, as laid out).
   scrollerAtWindowEdge: {
     paddingInlineStart: 'calc(30px - 3px - 5px)',
+  },
+  scrollerMobile: {
+    paddingInlineStart: todayOutline.mobilePage,
+    paddingInlineEnd: todayOutline.mobilePage,
+    paddingBottom: 'calc(80px + var(--safe-area-bottom, 0px))',
+    overflowX: 'hidden',
+  },
+  mobileEdgeZoneHost: {
+    position: 'relative',
+    flex: 1,
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column',
   },
   // The readable column (Obsidian 700px, Notion ~708px, AFFiNE ~752px of
   // text): centred, shrinking with the window inside the scroller's gutters.
@@ -243,10 +306,14 @@ export function TodayView(props: {
   onTogglePin?: () => void;
   /** Rendered as the desktop's standalone Today window. */
   standalone?: boolean;
+  ownerWindow?: Window;
+  onDayReady?: () => void;
   onOpenSession?: TodayOpenSession;
+  onMobileBack?: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const scope = useResolvedWorkspaceScope();
+  const viewportIsMobile = useIsMobile();
+  const scope = useResolvedWorkspaceScope({ docMetaRequired: false });
   const activeRuntime = useAtomValue(runtimeAtom);
   const runtime =
     scope.enabled && activeRuntime && scope.workspaceId === activeRuntime.workspaceId
@@ -254,13 +321,15 @@ export function TodayView(props: {
       : null;
   const self = useAtomValue(userAtom)?.id ?? null;
   const userId = props.target.member ?? self;
-  const today = useTodayClock();
+  const today = useTodayClock(undefined, props.ownerWindow);
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const anchor = props.target.date ? (parseTodayDate(props.target.date) ?? undefined) : undefined;
   const [registered, setRegistered] = useState<readonly TodayDate[]>([]);
   const [fullWidth, setFullWidth] = useAtom(todayFullWidthAtom);
   const [empty, setEmpty] = useState<ReadonlySet<TodayDate>>(new Set());
   const [moreOpen, setMoreOpen] = useState(false);
+  const [mobileCalendarOpen, setMobileCalendarOpen] = useState(false);
+  const [mobileAncestorOpen, setMobileAncestorOpen] = useState(false);
   const { members, isMultiMember } = useWorkspaceMembers();
   const membersById = useMemo(
     () => new Map(members.map((member) => [member.userId, member] as const)),
@@ -271,6 +340,7 @@ export function TodayView(props: {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const standalone = props.standalone ?? false;
   const pinnedColumn = !standalone && (props.pinned ?? false);
+  const isMobile = viewportIsMobile && !standalone && !pinnedColumn;
   const openSession = useRef<TodayOpenSession>(openSessionDeepLink);
   openSession.current = props.onOpenSession ?? openSessionDeepLink;
 
@@ -278,6 +348,7 @@ export function TodayView(props: {
     setRegistered([]);
     setEmpty(new Set());
     if (!runtime || !userId) return undefined;
+    markTodayWindowBoot('view-runtime');
     return runtime.todayPages.observeDates(userId, setRegistered);
   }, [runtime, userId]);
 
@@ -301,10 +372,14 @@ export function TodayView(props: {
   const jotai = useStore();
   const [controller, setController] = useState<TodayEditorController | null>(null);
   useEffect(() => {
+    if (controller) controller.today = today;
+  }, [controller, today]);
+  useEffect(() => {
     if (!cache) return undefined;
     const created = new TodayEditorController(cache);
     const workspaceId = runtime?.workspaceId ?? null;
     created.workspaceId = workspaceId;
+    created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
     created.mentionText = (mention) =>
       todayMentionMarkdown(mention, {
         workspaceId,
@@ -328,10 +403,15 @@ export function TodayView(props: {
       setController(null);
     };
   }, [cache, jotai]);
-  const memberName =
-    userId && userId !== self
-      ? members.find((member) => member.userId === userId)?.name
-      : undefined;
+  useEffect(() => {
+    if (controller) controller.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
+  }, [controller, runtime?.workspaceSlug, workspaceSlug]);
+  useEffect(() => {
+    if (controller) controller.mobile = isMobile;
+  }, [controller, isMobile]);
+  const viewingMember =
+    userId && userId !== self ? (members.find((member) => member.userId === userId) ?? null) : null;
+  const memberName = viewingMember?.name;
   useEffect(
     () => controller?.setFocus(focusDate ? { date: focusDate, rootId: zoomRoot } : null),
     [controller, focusDate, zoomRoot]
@@ -384,13 +464,30 @@ export function TodayView(props: {
     return restoreScrollAnchor(controller?.getSurface() ?? null, anchor);
   }, [controller, focusDate]);
 
+  const handleMobileBack = useCallback(() => {
+    if (controller?.getBlockSelection()) {
+      controller.clearBlockSelection();
+      return;
+    }
+    if (controller?.getActive()) {
+      controller.deactivate();
+      return;
+    }
+    if (focusDate) {
+      navRef.current.zoomOut();
+      return;
+    }
+    props.onMobileBack?.();
+  }, [controller, focusDate, props.onMobileBack]);
+
+  useMobileBackHandler(handleMobileBack, { enabled: isMobile, layer: 'page' });
+
   if (!runtime || !userId) return null;
   const toolbarSurface: TodayToolbarSurface = standalone
     ? 'standalone'
     : pinnedColumn
       ? 'pinned'
       : 'page';
-  const openWindowLabel = t('today.openWindow', 'Open in new window');
   // Keep Toggle aria-label static to match aria-pressed; the tooltip states the next action.
   const pinControlLabel = standalone
     ? t('today.pinWindow', 'Keep on top')
@@ -403,201 +500,280 @@ export function TodayView(props: {
       ? t('today.unpin', 'Unpin')
       : pinControlLabel;
   const moreLabel = t('today.more', 'More');
+  const rootLabel = memberName
+    ? t('today.memberTitle', '{{name}}’s Today', { name: memberName })
+    : t('today.nav', 'Today');
+  const mobileBackLabel = (() => {
+    if (!focusDate) return t('common.back', 'Back');
+    if (!zoomRoot) return rootLabel;
+    const parentId = focusPage()?.outline.getNode(zoomRoot)?.parentId ?? null;
+    if (!parentId) return focusDate;
+    const parentText = focusPage()
+      ?.outline.getNode(parentId)
+      ?.text.replaceAll(TODAY_MENTION_CHAR, '')
+      .trim();
+    return parentText || t('today.untitledNode', 'Untitled');
+  })();
+  const copyCurrentLink = () => {
+    void writeTextToClipboard(buildTodayLink(runtime.workspaceId, userId, anchor ?? today)).then(
+      (copied) => {
+        if (copied) toast.success(t('today.linkCopied', 'Link copied'));
+      }
+    );
+  };
   return (
-    <TodayEditorContext.Provider value={controller}>
-      <TodayMembersContext.Provider value={membersById}>
-        <div {...stylex.props(styles.root)} data-testid="today-view">
-          <TodayToolbar
-            surface={toolbarSurface}
-            title={
-              focusDate ? (
-                <TodayFocusCrumbs
-                  page={focusPage}
-                  date={focusDate}
-                  zoomRoot={zoomRoot}
-                  rootLabel={
-                    memberName
-                      ? t('today.memberTitle', '{{name}}’s Today', { name: memberName })
-                      : t('today.nav', 'Today')
-                  }
-                  onStream={leaveFocus}
-                  onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
-                />
-              ) : memberName ? (
-                t('today.memberTitle', '{{name}}’s Today', { name: memberName })
-              ) : null
-            }
-            interactiveTitle={!!focusDate}
-          >
-            <Tooltip.Provider delay={400}>
-              <TodayCalendar
-                today={today}
-                selected={anchor ?? today}
-                registered={registered}
-                language={i18n.language}
-                onPick={(date) =>
-                  props.onNavigate({ ...props.target, date: date === today ? undefined : date })
+    <TodayMobileContext.Provider value={isMobile}>
+      <TodayEditorContext.Provider value={controller}>
+        <TodayMembersContext.Provider value={membersById}>
+          <div {...stylex.props(styles.root)} data-testid="today-view">
+            {isMobile ? (
+              <TodayMobileHeader
+                title={focusDate ? (zoomRoot ? t('today.nav', 'Today') : focusDate) : rootLabel}
+                backLabel={mobileBackLabel}
+                isFocus={!!focusDate}
+                onBack={handleMobileBack}
+                onLongPressBack={focusDate ? () => setMobileAncestorOpen(true) : undefined}
+                onOpenCalendar={() => setMobileCalendarOpen(true)}
+                onOpenMore={() => setMoreOpen(true)}
+                viewingMember={viewingMember}
+                onReturnToMyToday={
+                  viewingMember
+                    ? () => props.onNavigate({ date: props.target.date, member: undefined })
+                    : undefined
                 }
               />
-              {!standalone && workspaceSlug && isElectronRenderer() ? (
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        icon
-                        aria-label={openWindowLabel}
-                        onClick={() =>
-                          openTodayWindow({
-                            workspace: workspaceSlug,
-                            member: props.target.member,
-                            date: props.target.date,
-                          })
-                        }
-                      >
-                        <PictureInPicture2 size={16} strokeWidth={1.5} />
-                      </Button>
+            ) : (
+              <TodayToolbar
+                surface={toolbarSurface}
+                title={
+                  focusDate ? (
+                    <TodayFocusCrumbs
+                      page={focusPage}
+                      date={focusDate}
+                      zoomRoot={zoomRoot}
+                      rootLabel={rootLabel}
+                      onStream={leaveFocus}
+                      onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
+                    />
+                  ) : memberName ? (
+                    t('today.memberTitle', '{{name}}’s Today', { name: memberName })
+                  ) : null
+                }
+                interactiveTitle={!!focusDate}
+              >
+                <Tooltip.Provider delay={400}>
+                  <TodayCalendar
+                    today={today}
+                    selected={anchor ?? today}
+                    registered={registered}
+                    language={i18n.language}
+                    onPick={(date) =>
+                      props.onNavigate({ ...props.target, date: date === today ? undefined : date })
                     }
                   />
-                  <Tooltip.Content side="bottom">{openWindowLabel}</Tooltip.Content>
-                </Tooltip.Root>
-              ) : null}
-              {props.onTogglePin ? (
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <Toggle
-                        size="small"
-                        icon
-                        pressed={props.pinned ?? false}
-                        aria-label={pinControlLabel}
-                        onPressedChange={() => props.onTogglePin?.()}
-                      >
-                        <Pin
-                          size={16}
-                          strokeWidth={1.5}
-                          fill="none"
-                          {...stylex.props(styles.pinIcon, !props.pinned && styles.pinUnpinned)}
-                        />
-                      </Toggle>
-                    }
-                  />
-                  <Tooltip.Content side="bottom">{pinTooltip}</Tooltip.Content>
-                </Tooltip.Root>
-              ) : null}
-              <Menu.Root open={moreOpen} onOpenChange={setMoreOpen}>
-                <Tooltip.Root disabled={moreOpen}>
-                  <Tooltip.Trigger
-                    render={
-                      <Menu.Trigger
+                  {!standalone && workspaceSlug && isElectronRenderer() ? (
+                    <TodayOpenWindowButton
+                      workspaceSlug={workspaceSlug}
+                      member={props.target.member}
+                      date={props.target.date}
+                    />
+                  ) : null}
+                  {props.onTogglePin ? (
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
                         render={
-                          <Button variant="ghost" size="small" icon aria-label={moreLabel}>
-                            <MoreHorizontal size={16} strokeWidth={1.5} />
-                          </Button>
+                          <Toggle
+                            size="small"
+                            icon
+                            pressed={props.pinned ?? false}
+                            aria-label={pinControlLabel}
+                            onPressedChange={() => props.onTogglePin?.()}
+                          >
+                            <Pin
+                              size={16}
+                              strokeWidth={1.5}
+                              fill="none"
+                              {...stylex.props(styles.pinIcon, !props.pinned && styles.pinUnpinned)}
+                            />
+                          </Toggle>
                         }
                       />
-                    }
-                  />
-                  <Tooltip.Content side="bottom">{moreLabel}</Tooltip.Content>
-                </Tooltip.Root>
-                <Menu.Content>
-                  {isMultiMember ? (
-                    <Menu.Submenu>
-                      <Menu.SubmenuTrigger>
-                        {t('today.viewMember', "View a member's Today")}
-                      </Menu.SubmenuTrigger>
-                      <Menu.Content>
-                        {members.map((member) => (
-                          <Menu.Item
-                            key={member.userId}
-                            icon={
-                              <UserAvatar user={{ id: member.userId, ...member }} size="mini" />
-                            }
-                            onClick={() =>
-                              props.onNavigate({
-                                date: props.target.date,
-                                member: member.userId === self ? undefined : member.userId,
-                              })
-                            }
-                          >
-                            {member.name}
-                          </Menu.Item>
-                        ))}
-                      </Menu.Content>
-                    </Menu.Submenu>
+                      <Tooltip.Content side="bottom">{pinTooltip}</Tooltip.Content>
+                    </Tooltip.Root>
                   ) : null}
-                  {pinnedColumn || standalone ? null : (
-                    <Menu.CheckboxItem
-                      checked={fullWidth}
-                      indicatorSide="end"
-                      onCheckedChange={(checked) => setFullWidth(checked)}
-                    >
-                      {t('today.fullWidth', 'Full width')}
-                    </Menu.CheckboxItem>
-                  )}
-                  <Menu.Item
-                    onClick={() => {
-                      void writeTextToClipboard(
-                        buildTodayLink(runtime.workspaceId, userId, anchor ?? today)
-                      ).then((copied) => {
-                        if (copied) toast.success(t('today.linkCopied', 'Link copied'));
-                      });
-                    }}
-                  >
-                    {t('today.copyLink', 'Copy link')}
-                  </Menu.Item>
-                </Menu.Content>
-              </Menu.Root>
-            </Tooltip.Provider>
-          </TodayToolbar>
-          <TodayOutlineSurface
-            controller={controller}
-            fullWidth={pinnedColumn || standalone || fullWidth}
-            placement={
-              standalone
-                ? 'pinned'
-                : pinnedColumn
-                  ? sidebarVisible
-                    ? 'pinned'
-                    : 'pinnedAtWindowEdge'
-                  : 'page'
-            }
-          >
-            {days.map((date, index) => (
-              <TodayDaySection
-                key={`${userId}:${date}`}
-                cache={runtime.todayPages}
-                userId={userId}
-                date={date}
-                today={today}
-                isTop={index === 0}
-                onEmptyChange={onEmptyChange}
-                zoomRoot={zoomRoot}
-                onOpenDay={focusDate ? undefined : nav.openDay}
-              />
-            ))}
-          </TodayOutlineSurface>
-          <TodayLiveSessionPicker />
-          <TodayNodeActions pinned={pinnedColumn} />
-          <TodayMentionStatusMenuHost />
-          {anchor && anchor !== today && !focusDate ? (
-            <div {...stylex.props(styles.back)}>
-              <span {...stylex.props(styles.backButton)}>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  shape="pill"
-                  onClick={() => props.onNavigate({ ...props.target, date: undefined })}
-                >
-                  {t('today.backToToday', 'Back to today')}
-                </Button>
-              </span>
+                  <Menu.Root open={moreOpen} onOpenChange={setMoreOpen}>
+                    <Tooltip.Root disabled={moreOpen}>
+                      <Tooltip.Trigger
+                        render={
+                          <Menu.Trigger
+                            render={
+                              <Button variant="ghost" size="small" icon aria-label={moreLabel}>
+                                <MoreHorizontal size={16} strokeWidth={1.5} />
+                              </Button>
+                            }
+                          />
+                        }
+                      />
+                      <Tooltip.Content side="bottom">{moreLabel}</Tooltip.Content>
+                    </Tooltip.Root>
+                    <Menu.Content>
+                      {isMultiMember ? (
+                        <Menu.Submenu>
+                          <Menu.SubmenuTrigger>
+                            {t('today.viewMember', "View a member's Today")}
+                          </Menu.SubmenuTrigger>
+                          <Menu.Content>
+                            {members.map((member) => (
+                              <Menu.Item
+                                key={member.userId}
+                                icon={
+                                  <UserAvatar user={{ id: member.userId, ...member }} size="mini" />
+                                }
+                                onClick={() =>
+                                  props.onNavigate({
+                                    date: props.target.date,
+                                    member: member.userId === self ? undefined : member.userId,
+                                  })
+                                }
+                              >
+                                {member.name}
+                              </Menu.Item>
+                            ))}
+                          </Menu.Content>
+                        </Menu.Submenu>
+                      ) : null}
+                      {pinnedColumn || standalone ? null : (
+                        <Menu.CheckboxItem
+                          checked={fullWidth}
+                          indicatorSide="end"
+                          onCheckedChange={(checked) => setFullWidth(checked)}
+                        >
+                          {t('today.fullWidth', 'Full width')}
+                        </Menu.CheckboxItem>
+                      )}
+                      <Menu.Item onClick={copyCurrentLink}>
+                        {t('today.copyLink', 'Copy link')}
+                      </Menu.Item>
+                    </Menu.Content>
+                  </Menu.Root>
+                </Tooltip.Provider>
+              </TodayToolbar>
+            )}
+            <div
+              {...stylex.props(isMobile && styles.mobileEdgeZoneHost)}
+              style={!isMobile ? { display: 'contents' } : undefined}
+            >
+              {isMobile && focusDate ? (
+                <MobileEdgeBackSwipeZone
+                  isNativeApp={isNativeAppShell()}
+                  onBack={() => navRef.current.zoomOut()}
+                  zIndex={60}
+                />
+              ) : null}
+              <TodayOutlineSurface
+                controller={controller}
+                fullWidth={isMobile || pinnedColumn || standalone || fullWidth}
+                placement={
+                  isMobile
+                    ? 'mobile'
+                    : standalone
+                      ? 'pinned'
+                      : pinnedColumn
+                        ? sidebarVisible
+                          ? 'pinned'
+                          : 'pinnedAtWindowEdge'
+                        : 'page'
+                }
+              >
+                {isMobile && focusDate ? (
+                  <TodayFocusCrumbs
+                    page={focusPage}
+                    date={focusDate}
+                    zoomRoot={zoomRoot}
+                    rootLabel={rootLabel}
+                    onStream={leaveFocus}
+                    onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
+                    onOpenEllipsis={() => setMobileAncestorOpen(true)}
+                  />
+                ) : null}
+                {days.map((date, index) => (
+                  <TodayDaySection
+                    key={`${userId}:${date}`}
+                    cache={runtime.todayPages}
+                    userId={userId}
+                    date={date}
+                    today={today}
+                    isTop={index === 0}
+                    onPageReady={index === 0 ? props.onDayReady : undefined}
+                    onEmptyChange={onEmptyChange}
+                    zoomRoot={zoomRoot}
+                    onOpenDay={focusDate ? undefined : nav.openDay}
+                  />
+                ))}
+              </TodayOutlineSurface>
             </div>
-          ) : null}
-        </div>
-      </TodayMembersContext.Provider>
-    </TodayEditorContext.Provider>
+            <TodayLiveSessionPicker />
+            <TodayNodeActions pinned={pinnedColumn} />
+            <TodayMentionStatusMenuHost />
+            {isMobile ? (
+              <>
+                <TodayMobileCalendarSheet
+                  open={mobileCalendarOpen}
+                  onOpenChange={setMobileCalendarOpen}
+                  today={today}
+                  selected={anchor ?? today}
+                  registered={registered}
+                  language={i18n.language}
+                  onPick={(date) =>
+                    props.onNavigate({ ...props.target, date: date === today ? undefined : date })
+                  }
+                />
+                <TodayMobileMoreSheet
+                  open={moreOpen}
+                  onOpenChange={setMoreOpen}
+                  members={members}
+                  isMultiMember={isMultiMember}
+                  currentMemberId={userId}
+                  onSelectMember={(memberId) =>
+                    props.onNavigate({
+                      date: props.target.date,
+                      member: memberId === self ? undefined : memberId,
+                    })
+                  }
+                  onCopyLink={copyCurrentLink}
+                />
+                {focusDate ? (
+                  <TodayMobileAncestorSheetHost
+                    open={mobileAncestorOpen}
+                    onOpenChange={setMobileAncestorOpen}
+                    page={focusPage}
+                    date={focusDate}
+                    zoomRoot={zoomRoot}
+                    rootLabel={rootLabel}
+                    onStream={leaveFocus}
+                    onFocus={(next) => props.onNavigate({ ...props.target, focus: next })}
+                  />
+                ) : null}
+              </>
+            ) : null}
+            {anchor && anchor !== today && !focusDate ? (
+              <div {...stylex.props(styles.back)}>
+                <span {...stylex.props(styles.backButton)}>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    shape="pill"
+                    onClick={() => props.onNavigate({ ...props.target, date: undefined })}
+                  >
+                    {t('today.backToToday', 'Back to today')}
+                  </Button>
+                </span>
+              </div>
+            ) : null}
+          </div>
+        </TodayMembersContext.Provider>
+      </TodayEditorContext.Provider>
+    </TodayMobileContext.Provider>
   );
 }
 
@@ -620,39 +796,32 @@ export function TodayToolbar(props: {
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const showSidebar = useSetAtom(showNavigationSidebarAtom);
   const fullscreen = useElectronFullscreen();
-  const dragClass = useWindowDragRegionClass();
-  const captionPadClass = useWindowsCaptionPadClass();
-  const captionRowPadClass = useWindowsCaptionRowPadClass();
-  const trafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const dragStyle = useWindowDragRegionStyle();
+  const captionPadStyle = useWindowsCaptionPadStyle();
+  const captionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const trafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
   const surface = props.surface ?? 'page';
   const standalone = surface === 'standalone';
-  const exemptClassName = dragClass ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
+  const exemptClassName = dragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
   const besideTrafficLights =
     (standalone || !sidebarVisible) &&
     !isNativeAppShell() &&
     isMacOSElectronRenderer() &&
     !fullscreen;
-  const chromeClassName = [
-    dragClass,
-    surface === 'pinned' ? undefined : captionPadClass,
-    captionRowPadClass,
-    trafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
   return (
     <div
-      {...withClassName(
-        stylex.props(
-          styles.toolbar,
-          styles.windowRowToolbar,
-          besideTrafficLights && styles.toolbarBesideTrafficLights,
-          trafficLightRowPadClass !== undefined && styles.toolbarOnTrafficLightLine
-        ),
-        chromeClassName
+      {...stylex.props(
+        styles.toolbar,
+        styles.windowRowToolbar,
+        besideTrafficLights && styles.toolbarBesideTrafficLights,
+        trafficLightRowPadStyle !== undefined && styles.toolbarOnTrafficLightLine,
+        dragStyle,
+        surface === 'pinned' ? undefined : captionPadStyle,
+        captionRowPadStyle,
+        trafficLightRowPadStyle
       )}
       data-testid="today-toolbar"
     >
@@ -691,7 +860,7 @@ function TodayNodeMenu(props: {
   const node = store.outline.getNode(nodeId);
   const positioned = useMemo(
     () =>
-      anchor instanceof HTMLElement
+      'getBoundingClientRect' in anchor
         ? anchor
         : {
             getBoundingClientRect: () => new DOMRect(anchor.x, anchor.y, 0, 0),
@@ -740,6 +909,18 @@ function TodayNodeMenu(props: {
         >
           {t('today.convertToTask', 'Convert to task')}
         </Menu.Item>
+        {controller.canMoveToToday(store) && controller.zoomRoot(store) !== nodeId ? (
+          <Menu.Item
+            icon={<CalendarArrowUp size={16} />}
+            onClick={() => {
+              props.onClose(false);
+              // After the menu's own close clears the selection, so the moved nodes stay selected.
+              queueMicrotask(() => void controller.moveToToday(store, [nodeId]));
+            }}
+          >
+            {t('today.moveToToday', 'Move to today')}
+          </Menu.Item>
+        ) : null}
         <Menu.Separator />
         <Menu.Item
           icon={<Copy size={16} />}
@@ -819,8 +1000,37 @@ export function TodayFocusCrumbs(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
+  onOpenEllipsis?: () => void;
 }) {
+  const crumbs = useTodayFocusCrumbs(props);
+  return <TodayBreadcrumb crumbs={crumbs} onOpenEllipsis={props.onOpenEllipsis} />;
+}
+
+function TodayMobileAncestorSheetHost(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  page: () => TodayPageStore | undefined;
+  date: TodayDate;
+  zoomRoot: TodayNodeId | null;
+  rootLabel: string;
+  onStream: () => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
+}) {
+  const crumbs = useTodayFocusCrumbs(props);
+  return (
+    <TodayMobileAncestorSheet open={props.open} onOpenChange={props.onOpenChange} crumbs={crumbs} />
+  );
+}
+
+function useTodayFocusCrumbs(props: {
+  page: () => TodayPageStore | undefined;
+  date: TodayDate;
+  zoomRoot: TodayNodeId | null;
+  rootLabel: string;
+  onStream: () => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
+}): TodayCrumb[] {
   const { t } = useTranslation();
   const { zoomRoot } = props;
   useTodayEditor();
@@ -838,7 +1048,7 @@ export function TodayFocusCrumbs(props: {
   ) {
     ancestors.unshift(parent);
   }
-  const crumbs: TodayCrumb[] = [
+  return [
     { key: 'stream', label: props.rootLabel, onSelect: props.onStream },
     {
       key: 'day',
@@ -848,7 +1058,6 @@ export function TodayFocusCrumbs(props: {
     ...ancestors.map((id) => ({ key: id, label: label(id), onSelect: () => props.onFocus(id) })),
     ...(zoomRoot ? [{ key: zoomRoot, label: label(zoomRoot) }] : []),
   ];
-  return <TodayBreadcrumb crumbs={crumbs} />;
 }
 
 const noopSubscribe = () => () => {};
@@ -860,11 +1069,13 @@ export function TodayOutlineSurface(props: {
   /** Span the whole width instead of the readable column (the pinned column is narrow anyway). */
   fullWidth?: boolean;
   /** Where the surface sits: its gutters follow (default `page`). */
-  placement?: 'page' | 'pinned' | 'pinnedAtWindowEdge';
+  placement?: 'page' | 'pinned' | 'pinnedAtWindowEdge' | 'mobile';
   children: React.ReactNode;
 }) {
   const { controller } = props;
   const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const mobile = props.placement === 'mobile';
+  const vvInset = useMobileVisualViewportInset();
   useEffect(() => {
     const element = surfaceRef.current;
     if (!element || !controller) return undefined;
@@ -883,9 +1094,23 @@ export function TodayOutlineSurface(props: {
       {...stylex.props(
         todaySurfaceMarker,
         styles.scroller,
-        props.placement !== undefined && props.placement !== 'page' && styles.scrollerPinned,
-        props.placement === 'pinnedAtWindowEdge' && styles.scrollerAtWindowEdge
+        props.placement !== undefined &&
+          props.placement !== 'page' &&
+          props.placement !== 'mobile' &&
+          styles.scrollerPinned,
+        props.placement === 'pinnedAtWindowEdge' && styles.scrollerAtWindowEdge,
+        mobile && styles.scrollerMobile
       )}
+      style={
+        mobile
+          ? {
+              paddingBottom:
+                vvInset > 0
+                  ? `calc(var(--native-keyboard-height, 0px) + ${vvInset}px + 84px)`
+                  : 'calc(var(--native-keyboard-height, 0px) + var(--safe-area-bottom, 0px) + 84px)',
+            }
+          : undefined
+      }
       ref={(element) => {
         surfaceRef.current = element;
         controller?.attachSurface(element);
@@ -1005,6 +1230,10 @@ function TodayDragLayer() {
   const controller = useTodayEditor();
   const indicator = controller?.getDropIndicator() ?? null;
   const ghost = controller?.getDragGhost() ?? null;
+  const viewWidth = controller?.getSurface()?.ownerDocument.defaultView?.innerWidth ?? 0;
+  const touchWidth = viewWidth > 0 ? Math.min(280, viewWidth - 24) : 280;
+  const touchLeft = (x: number) =>
+    Math.max(12, Math.min(x - 100, viewWidth > 0 ? viewWidth - 12 - touchWidth : x - 100));
   return (
     <>
       {indicator?.kind === 'line' ? (
@@ -1020,17 +1249,40 @@ function TodayDragLayer() {
           {...stylex.props(dragStyles.blocked)}
           style={{ top: indicator.y + 16, left: indicator.x + 12 }}
         >
-          {t('today.cannotMoveToOtherDay', "Can't move to another date")}
+          {t('today.cannotDropHere', "Can't drop here")}
         </div>
       ) : null}
       {ghost ? (
         <div
           {...stylex.props(dragStyles.ghost, ghost.settling && dragStyles.ghostSettling)}
-          style={{ top: ghost.y + 8, left: ghost.x + 12 }}
+          style={
+            ghost.touch
+              ? {
+                  top: Math.max(8, ghost.y - 44),
+                  left: touchLeft(ghost.x),
+                  maxWidth: touchWidth,
+                }
+              : { top: ghost.y + 8, left: ghost.x + 12 }
+          }
         >
           {ghost.count > 1
             ? t('today.movingNodes', 'Moving {{count}} nodes', { count: ghost.count })
             : ghost.label || '\u00a0'}
+          {ghost.touch && (ghost.descendantCount ?? 0) > 0 ? (
+            <span
+              style={{
+                marginInlineStart: 6,
+                padding: '1px 5px',
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 600,
+                backgroundColor: 'var(--accent)',
+                color: 'var(--accent-foreground)',
+              }}
+            >
+              +{ghost.descendantCount}
+            </span>
+          ) : null}
         </div>
       ) : null}
     </>
@@ -1043,6 +1295,7 @@ export type TodayConvertDialogComponent = ComponentType<{
   promptWithAncestors?: string | null;
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 }>;
 
 /**
@@ -1056,8 +1309,10 @@ export function TodayNodeActions(props: {
   pinned: boolean;
   ConvertDialog?: TodayConvertDialogComponent;
 }) {
+  const { t } = useTranslation();
   const controller = useTodayEditor();
-  const ConvertDialog = props.ConvertDialog ?? TodayConvertDialog;
+  const mobile = useContext(TodayMobileContext);
+  const CustomConvertDialog = props.ConvertDialog;
   const [converting, setConverting] = useState<{
     store: TodayPageStore;
     nodeId: TodayNodeId;
@@ -1081,6 +1336,27 @@ export function TodayNodeActions(props: {
       controller.onNodeMenu = null;
     };
   }, [controller]);
+  const [LoadedConvertDialog, setLoadedConvertDialog] = useState<LoadedTodayConvertDialog | null>(
+    () => todayConvertDialogLoaded ?? null
+  );
+  useEffect(() => {
+    if (CustomConvertDialog || converting === null || LoadedConvertDialog) return undefined;
+    let cancelled = false;
+    void loadTodayConvertDialog().then(
+      (component) => {
+        if (!cancelled) setLoadedConvertDialog(() => component);
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        setConverting(null);
+        controller?.clearBlockSelection();
+        toast.error(error instanceof Error ? error.message : t('common.error', 'Error'));
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [CustomConvertDialog, LoadedConvertDialog, controller, converting, t]);
   const convert = (store: TodayPageStore, nodeId: TodayNodeId) => {
     const [fragment] = store.outline.extract([nodeId]);
     const text = store.outline.getText(nodeId);
@@ -1106,51 +1382,159 @@ export function TodayNodeActions(props: {
       snapshot: readTodayText(text),
     });
   };
+  const convertDialogProps = {
+    open: converting !== null,
+    prompt: converting?.prompt ?? '',
+    promptWithAncestors: converting?.promptWithAncestors ?? null,
+    onPresented: () => controller?.deactivate(),
+    onOpenChange: (open: boolean) => {
+      if (!open) {
+        setConverting(null);
+        controller?.clearBlockSelection();
+      }
+    },
+    onAccepted: (sessionId: SessionId) => {
+      const target = converting;
+      if (!target) return;
+      const { store, nodeId, snapshot } = target;
+      const mention = { kind: 'session', id: sessionId };
+      const converted = store.undo.structural(() =>
+        store.outline.convertToMention(nodeId, mention, snapshot)
+      );
+      if (!converted) {
+        store.undo.structural(() =>
+          store.outline.insertMentionNode(
+            { parentId: null, index: Number.MAX_SAFE_INTEGER },
+            mention
+          )
+        );
+      }
+      if (props.pinned) controller?.onOpenSession?.(sessionId);
+      else if (mobile) {
+        toast.success(t('today.mobile.converted', 'Converted to task'), {
+          action: {
+            label: t('today.mobile.openMention', 'Open'),
+            onClick: () => controller?.onOpenSession?.(sessionId),
+          },
+        });
+      }
+    },
+  };
   return (
     <>
-      {converting || nodeMenu ? null : <TodaySelectionBar onConvert={convert} />}
+      {mobile ? (
+        <>
+          <TodayMobileKeyboardBar
+            onConvert={convert}
+            onOpenNodeMenu={(store, nodeId, anchor) => {
+              controller?.selectBlocks(store, [nodeId]);
+              setNodeMenu({ store, nodeId, anchor });
+            }}
+            onOpenMentionSheet={(sessionId) => {
+              const anchor = controller?.getEditorRoot();
+              if (anchor) controller?.onMentionMenu?.(sessionId, anchor);
+            }}
+          />
+          {converting || nodeMenu ? null : <TodayMobileBatchBar onConvert={convert} />}
+        </>
+      ) : converting || nodeMenu ? null : (
+        <TodaySelectionBar onConvert={convert} />
+      )}
       {nodeMenu && controller ? (
-        <TodayNodeMenu
-          {...nodeMenu}
-          controller={controller}
-          onConvert={() => convert(nodeMenu.store, nodeMenu.nodeId)}
-          onClose={(keepSelection) => {
-            setNodeMenu(null);
-            if (!keepSelection) controller.clearBlockSelection();
-          }}
-        />
+        mobile ? (
+          <TodayMobileNodeMenuSheet
+            store={nodeMenu.store}
+            nodeId={nodeMenu.nodeId}
+            controller={controller}
+            onConvert={() => convert(nodeMenu.store, nodeMenu.nodeId)}
+            onClose={(keepSelection) => {
+              setNodeMenu(null);
+              if (!keepSelection) controller.clearBlockSelection();
+            }}
+          />
+        ) : (
+          <TodayNodeMenu
+            {...nodeMenu}
+            controller={controller}
+            onConvert={() => convert(nodeMenu.store, nodeMenu.nodeId)}
+            onClose={(keepSelection) => {
+              setNodeMenu(null);
+              if (!keepSelection) controller.clearBlockSelection();
+            }}
+          />
+        )
       ) : null}
-      <ConvertDialog
-        open={converting !== null}
-        prompt={converting?.prompt ?? ''}
-        promptWithAncestors={converting?.promptWithAncestors ?? null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConverting(null);
-            controller?.clearBlockSelection();
-          }
-        }}
-        onAccepted={(sessionId) => {
-          const target = converting;
-          if (!target) return;
-          const { store, nodeId, snapshot } = target;
-          const mention = { kind: 'session', id: sessionId };
-          const converted = store.undo.structural(() =>
-            store.outline.convertToMention(nodeId, mention, snapshot)
-          );
-          if (!converted) {
-            store.undo.structural(() =>
-              store.outline.insertMentionNode(
-                { parentId: null, index: Number.MAX_SAFE_INTEGER },
-                mention
-              )
-            );
-          }
-          if (props.pinned) controller?.onOpenSession?.(sessionId);
-        }}
-      />
+      {CustomConvertDialog ? (
+        <CustomConvertDialog {...convertDialogProps} />
+      ) : converting !== null && LoadedConvertDialog ? (
+        <LoadedConvertDialog {...convertDialogProps} />
+      ) : null}
     </>
   );
+}
+
+function TodayOpenWindowButton(props: {
+  workspaceSlug: string;
+  member?: string;
+  date?: string;
+}) {
+  const { t } = useTranslation();
+  const { shortcuts: globalShortcuts } = useGlobalShortcuts();
+  const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');
+  const toggleWindowBinding = toggleWindowEntry
+    ? toggleWindowEntry.binding
+    : GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'];
+  const openWindowLabel = t('today.openWindow', 'Open in new window');
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <Button
+            variant="ghost"
+            size="small"
+            icon
+            aria-label={openWindowLabel}
+            onClick={() =>
+              openTodayWindow({
+                workspace: props.workspaceSlug,
+                member: props.member,
+                date: props.date,
+              })
+            }
+          >
+            <PictureInPicture2 size={16} strokeWidth={1.5} />
+          </Button>
+        }
+      />
+      <Tooltip.Content side="bottom">
+        {toggleWindowBinding ? (
+          <span {...stylex.props(styles.tooltipWithShortcut)}>
+            {openWindowLabel}
+            <Kbd>{formatKeyBinding(toggleWindowBinding)}</Kbd>
+          </span>
+        ) : (
+          openWindowLabel
+        )}
+      </Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
+const calendarFormattersCache = new Map<
+  string,
+  { weekday: Intl.DateTimeFormat; month: Intl.DateTimeFormat }
+>();
+
+function getCalendarFormatters(locale: string) {
+  let cached = calendarFormattersCache.get(locale);
+  if (!cached) {
+    cached = {
+      weekday: new Intl.DateTimeFormat(locale, { weekday: 'narrow' }),
+      month: new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }),
+    };
+    calendarFormattersCache.set(locale, cached);
+  }
+  return cached;
 }
 
 function TodayCalendar(props: {
@@ -1165,13 +1549,9 @@ function TodayCalendar(props: {
   const [month, setMonth] = useState(() => todayDateToLocalDate(props.selected));
   const marked = useMemo(() => new Set(props.registered), [props.registered]);
   const cells = useMemo(() => monthCells(month), [month]);
-  const weekdayFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    weekday: 'narrow',
-  });
-  const monthFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    year: 'numeric',
-    month: 'long',
-  });
+  const { weekday: weekdayFormat, month: monthFormat } = getCalendarFormatters(
+    toIntlLocaleOrEn(props.language)
+  );
   const calendarLabel = t('today.calendar', 'Pick a date');
   return (
     <Popover.Root

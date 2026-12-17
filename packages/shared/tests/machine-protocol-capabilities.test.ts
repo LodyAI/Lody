@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
+  machineSupportsManagedCloudSchedules,
+  machineSupportsSchedulesProtocol,
   negotiatedAcpCapabilitiesRefreshForce,
   negotiatedAcpModelOptionsRead,
   resolveNewSessionHistoryBackend,
@@ -112,5 +116,23 @@ describe('model option read negotiation', () => {
     expect(MachineAcpCapabilitiesRefreshRequestSchema.safeParse(request).success).toBe(true);
     expect(safeParseLocalSessionControlRequest(JSON.stringify(request)).success).toBe(true);
     expect(previousGenerationRequestSchema.safeParse(request).success).toBe(false);
+  });
+});
+
+describe('managed cloud schedules protocol capability', () => {
+  it('advertises managedCloudSchedules on current builds while keeping legacy private schedule gating intact', () => {
+    expect(
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES[MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules]
+    ).toBe(MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION);
+    expect(
+      machineSupportsManagedCloudSchedules({
+        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      })
+    ).toBe(true);
+
+    const preUpgradeDaemon = { protocolCapabilities: { schedules: 4 } };
+    expect(machineSupportsSchedulesProtocol(preUpgradeDaemon)).toBe(true);
+    expect(machineSupportsManagedCloudSchedules(preUpgradeDaemon)).toBe(false);
+    expect(machineSupportsManagedCloudSchedules(undefined)).toBe(false);
   });
 });

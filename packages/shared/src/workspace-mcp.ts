@@ -1,3 +1,4 @@
+import { remoteRepoKey } from './git-host';
 import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 
@@ -399,8 +400,11 @@ export const describeMcpConnection = (
   return parts.join(' ') || undefined;
 };
 
-/** A project replaces the workspace defaults as one selection; [] means none. */
-export type ProjectMcpDefault = { ids: McpServerId[] };
+/** A scoped default list replacing lower-precedence defaults; `[]` disables all. */
+export type McpDefaultSelection = { readonly ids: readonly McpServerId[] };
+
+/** @deprecated Alias of `McpDefaultSelection` kept for existing project-default callers. */
+export type ProjectMcpDefault = McpDefaultSelection;
 
 /** Identity is workspace-scoped and independent of branch/worktree location. */
 export const getProjectMcpKey = (
@@ -411,6 +415,11 @@ export const getProjectMcpKey = (
   if (project.kind === 'github') {
     const repo = project.repoFullName.trim().toLowerCase();
     return repo ? JSON.stringify(['v1', 'github', repo]) : undefined;
+  }
+  if (project.kind === 'gitlab') {
+    const machine = machineId?.trim();
+    const key = remoteRepoKey(project.remoteRepo);
+    return machine && key ? JSON.stringify(['v1', 'gitlab', machine, key]) : undefined;
   }
   const machine = machineId?.trim();
   const id = project.localProjectId.trim();
@@ -424,7 +433,7 @@ export const isProjectMcpKey = (value: string): boolean => {
       Array.isArray(parts) &&
       parts[0] === 'v1' &&
       ((parts[1] === 'github' && parts.length === 3) ||
-        (parts[1] === 'local' && parts.length === 4)) &&
+        ((parts[1] === 'local' || parts[1] === 'gitlab') && parts.length === 4)) &&
       parts.slice(2).every((part) => typeof part === 'string' && part.trim().length > 0) &&
       JSON.stringify(parts) === value
     );
@@ -433,7 +442,7 @@ export const isProjectMcpKey = (value: string): boolean => {
   }
 };
 
-export const normalizeProjectMcpDefault = (value: unknown): ProjectMcpDefault | undefined => {
+export const normalizeMcpDefaultSelection = (value: unknown): McpDefaultSelection | undefined => {
   if (
     !isRecord(value) ||
     !Array.isArray(value.ids) ||
@@ -443,12 +452,30 @@ export const normalizeProjectMcpDefault = (value: unknown): ProjectMcpDefault | 
   return { ids: normalizeMcpServerIdSelection(value.ids) ?? [] };
 };
 
+export const normalizeProjectMcpDefault = normalizeMcpDefaultSelection;
+
+export const toggleMcpDefaultId = (
+  ids: readonly McpServerId[],
+  id: McpServerId,
+  enabled: boolean
+): McpServerId[] => {
+  const without = ids.filter((existing) => existing !== id);
+  return enabled ? [...without, id] : without;
+};
+
+/**
+ * Resolves effective default MCP server ids in precedence order:
+ * `project > machine > workspace enabledByDefault`, filtering deleted ids.
+ */
 export const getEffectiveDefaultMcpIds = (
   servers: readonly WorkspaceMcpServerMeta[],
-  preference?: ProjectMcpDefault
+  overrides?: {
+    project?: McpDefaultSelection;
+    machine?: McpDefaultSelection;
+  }
 ): McpServerId[] => {
   const available = new Set(servers.map((server) => server.id));
-  return [...new Set(preference?.ids ?? getDefaultSelectedMcpServerIds(servers))].filter((id) =>
-    available.has(id)
-  );
+  const selected =
+    overrides?.project?.ids ?? overrides?.machine?.ids ?? getDefaultSelectedMcpServerIds(servers);
+  return [...new Set(selected)].filter((id) => available.has(id));
 };

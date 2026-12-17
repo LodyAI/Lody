@@ -1,7 +1,9 @@
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
-import { useMachineRpcFeatureReason } from '@/hooks/use-workspace-feature';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import { machineAgentErrorMessage, type MachineAgentEdit } from '@/lib/machine-agent-control';
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -9,6 +11,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { PlatformContext } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { AgentCreateLinkTarget } from '@lody/shared/session-link';
@@ -26,6 +29,7 @@ import {
   getAcpCapabilityCacheKey,
   getStaticBuiltinAcpCapabilities,
   getBuiltinTitleGenerationDefaults,
+  getManagedBuiltinRuntimeByAgentType,
   getRegistryAcpLaunchKind,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
@@ -34,12 +38,14 @@ import {
   getDeepSeekHarnessProviderConfigPath,
   getMachineFlockDotlodyPath,
   MACHINE_PROTOCOL_CAPABILITIES,
+  AgentAccountProfileSchema,
   CodexAuthProfileSchema,
+  machineSupportsAgentAccountProfiles,
+  type AgentAccountProfile,
   type CodexAuthProfile,
   machineSupportsPiExtensions,
   machineSupportsAntigravitySkipPermissions,
   type MachinePiExtensionsResponse,
-  isManagedBuiltinAgentType,
   isAcpCapabilityCacheEntryCurrent,
   parseCustomAcpCommandLine,
   serializeCustomAcpLaunchSpec,
@@ -56,14 +62,15 @@ import {
   type ManagedBuiltinAgentType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
-  type MachineAcpBinaryProgressMessage,
   type MachineAcpBinaryStatusResponse,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineId,
   type MachineViewMeta,
+  type AgentSessionDefaults,
   type TitleGenerationConfig,
 } from '@lody/shared';
 import {
+  buildAcpSelectorOptions,
   buildAllConfigOptionSelectors,
   isConfigOptionValueValid,
   type AcpConfigOptionSelector,
@@ -94,10 +101,9 @@ import { Spinner } from '@lody/ui/spinner';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scroll-into-view';
-import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { formatModelOptionsProgressText } from './model-options-progress';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { Collapsible } from '@lody/ui/collapsible';
@@ -108,6 +114,13 @@ import { Switch } from '@lody/ui/switch';
 import { Select } from '@lody/ui/select';
 import { Tabs } from '@lody/ui/tabs';
 import { OptionSelector } from '@/components/shared/option-selector';
+import {
+  canBePermissionDefault,
+  readAgentPermissionDefault,
+  writeAgentPermissionDefault,
+  type PermissionDefaultSource,
+} from '@/lib/agent-permission-default';
+import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { shouldOfferOptionSearch } from '@/lib/fuzzy-option-filter';
 import { EnvVarsTextarea, envVarsToText } from './env-vars-textarea';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -124,6 +137,14 @@ import {
   radius,
   space,
 } from '@lody/ui/tokens/scales.stylex';
+import {
+  applyAccountModeSelection,
+  countExistingNativeBuiltinProviders,
+  effectiveRuntimeOverridesForAccountMode,
+  getRestrictedAccountModeMessage,
+  resolveBuiltinAccountModeState,
+  type BuiltinAccountModeSelection,
+} from './agent-account-mode';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { LodyAgentConnectionsController } from './lody-agent-connections-controller';
 import { Field } from './form-primitives';
@@ -132,6 +153,7 @@ import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
 import { ProviderSetupRow } from './provider-setup-row';
 import {
+  getAgentConfigsByMachineAtomFamily,
   getAgentMetaByIdAtomFamily,
   getProviderSetupsByMachineAtomFamily,
   cmdRetryProviderSetupAtom,
@@ -139,6 +161,15 @@ import {
 } from '@/atoms/agents';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import {
+  formatCloudMachineProvisionStage,
+  isCloudMachineWakeable,
+  isProvisioningCloudMachineLifecycle,
+  isReadyCloudMachineLifecycle,
+} from '@/lib/cloud-machines';
 
 type Translate = ReturnType<typeof useTranslation>['t'];
 
@@ -185,6 +216,14 @@ const PANEL_STYLE_NARROW: CSSProperties = {
 };
 
 const styles = stylex.create({
+  storedValue: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minWidth: 0,
+  },
+  storedValueName: { minWidth: 0, overflowWrap: 'anywhere' },
   /** The picker and the form, side by side. */
   layout: {
     display: 'flex',
@@ -420,6 +459,15 @@ const styles = stylex.create({
   note: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
   /** A status inside the form: the region rung's fill, copy at the caption step. */
   status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: '12px' },
+  runtimeRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: space[2],
+    fontSize: '12px',
+    overflowWrap: 'anywhere',
+  },
   statusText: { margin: 0, lineHeight: 1.375, color: colors.secondaryLabel },
   statusWarning: { margin: 0, lineHeight: 1.375, color: colors.warning },
   statusBusy: {
@@ -452,7 +500,6 @@ const styles = stylex.create({
     color: colors.warning,
   },
   warningBody: { minWidth: 0 },
-  answer: { alignSelf: 'flex-start' },
   /**
    * The injected-variables disclosure reads as a caption that opens, not a
    * control: a text trigger on the column's edge, colour on hover, a ring only
@@ -1068,6 +1115,16 @@ const BUILTIN_OPTIONS: AgentTypeOption[] = [
   },
   {
     kind: 'builtin',
+    value: 'builtin:minimax',
+    label: 'MiniMax Code',
+    descriptionKey: 'settings.agent.dialog.option.minimax.description',
+    descriptionDefault: 'Use your installed MiniMax Code CLI (you manage its version)',
+    cliType: 'builtin',
+    agentType: 'minimax',
+    searchKeys: 'minimax mcode minimax-code acp',
+  },
+  {
+    kind: 'builtin',
     value: 'builtin:sorbet',
     label: 'Lody Agent',
     descriptionKey: 'settings.agent.dialog.option.sorbet.description',
@@ -1125,6 +1182,8 @@ const ALL_OPTIONS: AgentTypeOption[] = [
 
 export type AgentConfigFormData = {
   codexAuth?: CodexAuthProfile;
+  accountProfile?: AgentAccountProfile;
+  profileSharedAssets?: boolean;
   name: string;
   cliType: AgentConfigCliType;
   agentType: string;
@@ -1145,9 +1204,14 @@ export type AgentConfigFormData = {
   deepseekCustomBaseUrl?: string;
 };
 
+/** The default-permission picker's "no fixed default" entry. */
+const PERMISSION_DEFAULT_LAST_USED = '\u0000last-used';
+
 export type AgentConfigSubmitPayload = {
   magpieGatewayUrl?: string;
   codexAuth?: CodexAuthProfile;
+  accountProfile?: AgentAccountProfile;
+  profileSharedAssets?: boolean;
   id: AgentConfigId;
   name: string;
   cliType: AgentConfigCliType;
@@ -1163,11 +1227,16 @@ export type AgentConfigSubmitPayload = {
   brandId?: AgentBrandId;
   /** Persist as a durable target-machine setup instead of publishing immediately. */
   backgroundSetup?: true;
+  /** Present only when the default permission was changed in this dialog. */
+  sessionDefaults?: AgentSessionDefaults;
+  /** What this save starts from when the machine owns its Agents; ignored elsewhere. */
+  edit: MachineAgentEdit;
 };
 
 export type AgentConfigDialogMode =
   | { kind: 'create'; initialForm?: Partial<AgentConfigFormData> }
-  | { kind: 'edit'; config: AgentConfigMeta };
+  /** `edit` comes with a `config` read from its machine, whose `env` lacks the stored secrets. */
+  | { kind: 'edit'; config: AgentConfigMeta; edit?: MachineAgentEdit };
 
 type RefreshArgs = {
   machineId: MachineId;
@@ -1175,44 +1244,24 @@ type RefreshArgs = {
   onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
 };
 
-/** Whether a registry agent's platform binary is present on the target machine. */
-export type AgentBinaryInstallStatus =
-  | 'not-applicable'
-  | 'unsupported-platform'
-  | 'incompatible-host'
-  | 'not-installed'
-  | 'installed';
+export type AgentBinaryInstallStatus = Exclude<MachineAcpBinaryStatusResponse['status'], 'error'>;
+export type { MachineAcpBinaryActionArgs as BinaryActionArgs } from '@/hooks/use-machine-acp-binary-actions';
 
-type AgentBinaryRuntimeStatus =
-  | AgentBinaryInstallStatus
-  | MachineAcpBinaryProgressMessage['status'];
-
-export type BinaryActionArgs = {
-  machineId: MachineId;
-  agentType: string;
-};
-
-export type AgentConfigDialogProps = {
+export type AgentConfigDialogProps = BinaryActions & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Fires when the open/close transition finishes — the caller's cleanup hook. */
   onOpenChangeComplete?: (open: boolean) => void;
   mode: AgentConfigDialogMode;
   machine: MachineViewMeta;
-  onSubmit: (payload: AgentConfigSubmitPayload) => Promise<void>;
+  existingConfigs?: readonly AgentConfigMeta[];
+  /** Resolves to the new revision when the machine owns its Agents. */
+  onSubmit: (payload: AgentConfigSubmitPayload) => Promise<number | undefined | void>;
   onRefreshCapabilities: (args: RefreshArgs) => Promise<MachineAcpCapabilitiesRefreshResponse>;
   onScanPiExtensions?: (args: {
     machineId: MachineId;
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
-  /** Check a registry binary or managed builtin runtime on the target machine. */
-  onCheckBinaryStatus?: (
-    args: BinaryActionArgs
-  ) => Promise<
-    Pick<MachineAcpBinaryStatusResponse, 'status' | 'command' | 'version' | 'current' | 'required'>
-  >;
-  /** Download + unpack the agent's platform binary. Rejects on failure. */
-  onInstallBinary?: (args: BinaryActionArgs) => Promise<void>;
   /** Raise the selected managed runtime above onboarding's background queue. */
   onManagedRuntimeSelected?: (agentType: ManagedBuiltinAgentType) => void;
 };
@@ -1277,19 +1326,17 @@ export type AddableProvider = {
   description: string | undefined;
   cliType: AgentConfigCliType;
   agentType: string;
-  /** Set for a preset, whose config carries the brand rather than its own runtime. */
-  brandId: AgentBrandId | undefined;
   initialForm: Partial<AgentConfigFormData>;
 };
 
 /**
- * The builtin runtimes and the presets, in the dialog's order, each with the
- * form that opens the dialog straight on it. Experimental runtimes, registry
- * agents and custom commands stay behind the dialog's own rail.
+ * The builtin runtimes, in the dialog's order, each with the form that opens
+ * the dialog straight on it. Experimental runtimes, registry agents and custom
+ * commands stay behind the dialog's own rail.
  */
 export function listAddableProviders(t: Translate): AddableProvider[] {
   // Lody Agent is set up from its own settings page, not added beside other providers.
-  const builtins = BUILTIN_OPTIONS.filter(
+  return BUILTIN_OPTIONS.filter(
     (option) => !option.experimental && option.agentType !== 'sorbet'
   ).map((option) => ({
     key: option.value,
@@ -1297,23 +1344,12 @@ export function listAddableProviders(t: Translate): AddableProvider[] {
     description: getOptionDescription(t, option) ?? option.descriptionDefault,
     cliType: option.cliType,
     agentType: option.agentType,
-    brandId: undefined,
     initialForm: {
       cliType: option.cliType,
       agentType: option.agentType,
       name: getOptionLabel(t, option),
     },
   }));
-  const presets = PRESETS.map((preset) => ({
-    key: `preset:${preset.id}`,
-    label: t(preset.labelKey, preset.label),
-    description: t(preset.descriptionKey, preset.descriptionDefault),
-    cliType: preset.cliType,
-    agentType: preset.agentType,
-    brandId: preset.brandId,
-    initialForm: buildPresetCreateForm(preset.id),
-  }));
-  return [...builtins, ...presets];
 }
 
 export function buildCreateFormFromLinkTarget(
@@ -1501,6 +1537,8 @@ function buildPresetInjectedEnvPreview(
   return env;
 }
 
+const PUBLISHED_CUSTOM_SOURCE_VERSION = 'custom:';
+
 // For an existing custom config, returns the command "key" to pre-seed as
 // already-tested IFF the machine still has current cached capabilities whose
 // source version matches the saved command (same derivation the CLI uses in
@@ -1514,9 +1552,10 @@ function resolveInitialTestedCustomKey(
   if (config.cliType !== 'custom' || !config.customAcp) return null;
   const entry = machine.acpCapabilities?.[getAcpCapabilityCacheKey(config.id)];
   if (!isAcpCapabilityCacheEntryCurrent(entry)) return null;
-  if (entry.sourceVersion !== `custom:${serializeCustomAcpLaunchSpec(config.customAcp)}`) {
-    return null;
-  }
+  const testedVersion = mode.edit
+    ? PUBLISHED_CUSTOM_SOURCE_VERSION
+    : `custom:${serializeCustomAcpLaunchSpec(config.customAcp)}`;
+  if (entry.sourceVersion !== testedVersion) return null;
   // A degraded persisted entry (e.g. an empty model catalog) never proves a
   // working provider — the config needs a fresh test instead of inheriting the
   // degraded verification.
@@ -1525,10 +1564,8 @@ function resolveInitialTestedCustomKey(
 }
 
 export function AgentConfigDialog(props: AgentConfigDialogProps) {
-  const reason = useMachineRpcFeatureReason(props.machine.id);
+  const reason = useAgentManagementReason(props.machine);
   const { t } = useTranslation();
-  // The header action and retained dialogs must respect the same boundary as
-  // the provider list. Signed file RPC support does not admit provider probes.
   if (reason) {
     return (
       <Dialog.Root
@@ -1546,6 +1583,41 @@ export function AgentConfigDialog(props: AgentConfigDialogProps) {
   return <SupportedAgentConfigDialog {...props} />;
 }
 
+function CloudMachineAutoWakeBridge({
+  intentKey,
+  machineId,
+  enabled,
+}: {
+  intentKey: string | null;
+  machineId: MachineId;
+  enabled: boolean;
+}) {
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const cloudMachine = cloudMachinesById.get(machineId);
+  const isWakeable = isCloudMachineWakeable(cloudMachine);
+  const lastWokenIntentKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const resolvedKey = enabled && intentKey ? intentKey : null;
+    if (!resolvedKey) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    if (lastWokenIntentKeyRef.current === resolvedKey) {
+      return;
+    }
+    if (!isWakeable) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    lastWokenIntentKeyRef.current = resolvedKey;
+    void ensureCloudMachineAwake(machineId, { reason: 'send' });
+  }, [enabled, ensureCloudMachineAwake, intentKey, isWakeable, machineId]);
+
+  return null;
+}
+
 function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const {
     open,
@@ -1553,6 +1625,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     onOpenChangeComplete,
     mode,
     machine,
+    existingConfigs,
     onSubmit,
     onRefreshCapabilities,
     onScanPiExtensions,
@@ -1561,6 +1634,21 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     onManagedRuntimeSelected,
   } = props;
   const { t } = useTranslation();
+  const platform = useContext(PlatformContext);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const cloudMachine = cloudMachinesById.get(machine.id) ?? null;
+  const isCloudProvisioning = Boolean(
+    cloudMachine && isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState)
+  );
+  const isReadyCloudMachine = Boolean(
+    cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
+  );
+  const isCloudWakingForConfig = isReadyCloudMachine && !realOnlineMachineIds.has(machine.id);
+  const shouldDeferRuntimeCheckForCloud = isCloudProvisioning || isCloudWakingForConfig;
+  const canAutoWakeCloudMachine = Boolean(
+    platform?.capabilities.has('cloudAccount') && isCloudWakingForConfig && open
+  );
   const [accountsRefreshVersion, setAccountsRefreshVersion] = useState(0);
   const draftConfigIdRef = useRef<AgentConfigId | null>(null);
   const agentConfigId =
@@ -1568,7 +1656,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       ? mode.config.id
       : (draftConfigIdRef.current ??= uuidv4() as AgentConfigId);
   const publishedConfig = useAtomValue(getAgentMetaByIdAtomFamily(agentConfigId));
+  const machineConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(machine.id));
   const setups = useAtomValue(getProviderSetupsByMachineAtomFamily(machine.id));
+  const resolvedExistingConfigs = existingConfigs ?? machineConfigs;
   const retrySetup = useSetAtom(cmdRetryProviderSetupAtom);
   const deleteSetup = useSetAtom(deleteProviderSetupAtom);
   // Creation observes the daemon-owned setup instead of launching a competing
@@ -1580,6 +1670,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     publishedConfig.cliType === 'builtin' &&
     (publishedConfig.agentType === 'bub' ||
       publishedConfig.agentType === 'dimcode' ||
+      publishedConfig.agentType === 'minimax' ||
       publishedConfig.agentType === 'sorbet');
   const builtinSetup = testingBuiltinSetup
     ? setups.find((setup) => setup.id === agentConfigId)
@@ -1588,9 +1679,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const initialForm = useMemo<AgentConfigFormData>(() => {
     if (mode.kind === 'edit') {
+      const endpointHidden = mode.edit?.keepEnv.includes(DEEPSEEK_HARNESS_BASE_URL_ENV);
       return hydrateDeepSeekEndpointForm({
+        ...(endpointHidden
+          ? { deepseekEndpointMode: 'custom' as const, deepseekCustomBaseUrl: '' }
+          : {}),
         name: mode.config.name,
         codexAuth: mode.config.codexAuth,
+        accountProfile: mode.config.accountProfile,
+        profileSharedAssets: mode.config.profileSharedAssets,
         cliType: mode.config.cliType,
         agentType: mode.config.agentType,
         customCommandLine: mode.config.customAcp
@@ -1606,23 +1703,87 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [mode]);
 
   const [formData, setFormData] = useState<AgentConfigFormData>(initialForm);
-  const codexProfileId = useRef(uuidv4());
-  const supportsCodexProfiles = machineSupportsProtocolCapability(machine, 'codexAuthProfiles');
-  const managedCodexForm =
-    formData.cliType === 'builtin' && formData.agentType === 'codex' && supportsCodexProfiles;
-  const codexAuth = useMemo(
+  const initialKeepEnv = useMemo(
     () =>
-      managedCodexForm
-        ? (formData.codexAuth ??
-          (mode.kind === 'create'
-            ? { mode: 'chatgpt' as const, profileId: codexProfileId.current }
-            : undefined))
-        : formData.codexAuth,
-    [managedCodexForm, formData.codexAuth, mode.kind]
+      (mode.kind === 'edit' ? (mode.edit?.keepEnv ?? []) : []).filter(
+        (name) => name !== LEGACY_DSH_MODELS_ENV
+      ),
+    [mode]
   );
-  const unsupportedCodexProfile = !!codexAuth && !supportsCodexProfiles;
+  const [keepEnv, setKeepEnv] = useState<readonly string[]>(initialKeepEnv);
+  const initialRevision = mode.kind === 'edit' ? (mode.edit?.revision ?? null) : null;
+  const revisionRef = useRef<number | null>(initialRevision);
+  const draftProfileIdRef = useRef(uuidv4());
+  const [explicitAccountMode, setExplicitAccountMode] =
+    useState<BuiltinAccountModeSelection | null>(null);
+  const supportsCodexProfiles = machineSupportsProtocolCapability(machine, 'codexAuthProfiles');
+  const supportsAgentProfiles = machineSupportsAgentAccountProfiles(machine);
+  const isPresetDraft = !!formData.presetId;
+  const resolvedDraftBrandId =
+    (formData.presetId ? PRESETS_BY_ID[formData.presetId]?.brandId : undefined) ??
+    (mode.kind === 'edit' ? mode.config.brandId : undefined);
+  const isMagpieDraft = mode.kind === 'edit' && Boolean(mode.config.magpieGatewayUrl);
+  const existingSameAgentCount = useMemo(
+    () =>
+      mode.kind === 'create' && formData.cliType === 'builtin'
+        ? countExistingNativeBuiltinProviders(
+            resolvedExistingConfigs,
+            setups,
+            machine.id,
+            formData.agentType,
+            agentConfigId
+          )
+        : 0,
+    [
+      agentConfigId,
+      formData.agentType,
+      formData.cliType,
+      machine.id,
+      mode.kind,
+      resolvedExistingConfigs,
+      setups,
+    ]
+  );
+
+  const accountMode = useMemo(
+    () =>
+      resolveBuiltinAccountModeState({
+        modeKind: mode.kind,
+        cliType: formData.cliType,
+        agentType: formData.agentType,
+        isPreset: isPresetDraft,
+        brandId: resolvedDraftBrandId,
+        isMagpie: isMagpieDraft,
+        supportsCodexProfiles,
+        supportsAgentProfiles,
+        existingSameAgentCount,
+        explicitSelection: explicitAccountMode,
+        draftProfileId: draftProfileIdRef.current,
+        formCodexAuth: formData.codexAuth,
+        formAccountProfile: formData.accountProfile,
+      }),
+    [
+      existingSameAgentCount,
+      explicitAccountMode,
+      formData.accountProfile,
+      formData.agentType,
+      formData.cliType,
+      formData.codexAuth,
+      isMagpieDraft,
+      isPresetDraft,
+      mode.kind,
+      resolvedDraftBrandId,
+      supportsAgentProfiles,
+      supportsCodexProfiles,
+    ]
+  );
+  const { codexAuth, accountProfile, hasIsolatedAccount } = accountMode;
+  const effectiveRuntimeOverrides = effectiveRuntimeOverridesForAccountMode(
+    hasIsolatedAccount,
+    formData.runtimeOverrides
+  );
   const [submitting, setSubmitting] = useState(false);
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [saveError, setSaveError] = useState<{ detail?: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -1643,34 +1804,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // last tested. Editing the command clears readiness until it is re-tested,
   // because a config-id cache row can still be stale after an unsaved command edit.
   const [testedCustomKey, setTestedCustomKey] = useState<string | null>(null);
-  // Bind the resolved status to the agent it was computed for. A bare status
-  // state would, on switching from a non-binary (or already-installed) provider
-  // to a different binary-only agent, briefly read as ready before the per-agent
-  // check runs — letting the capability probe (and its implicit ensureBinary
-  // download) fire and bypass the explicit Download confirmation. Deriving the
-  // status only when `agentType` matches forces 'unknown' (not ready) across the
-  // switch until the new agent is actually checked.
-  const [binaryState, setBinaryState] = useState<{
-    agentType: string;
-    status: AgentBinaryRuntimeStatus;
-    downloadedBytes?: number;
-    totalBytes?: number;
-    percent?: number;
-    version?: string;
-    command?: string;
-    current?: string;
-    required?: string;
-    error?: string;
-  } | null>(null);
-  const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const liveBinaryState = useMachineAcpBinaryProgress(
-    workspaceRuntime,
-    machine.id,
-    formData.agentType
-  );
-  const effectiveBinaryState = liveBinaryState ?? binaryState;
-  const [installingBinary, setInstallingBinary] = useState(false);
-  const [binaryError, setBinaryError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   // For narrow viewports we run a 2-step flow: pick a type, then configure.
   // Edit mode skips the picker because the type is locked.
@@ -1687,8 +1820,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   useEffect(() => {
     if (open) {
       setTestingBuiltinSetup(false);
-      setSaveFailed(false);
+      setSaveError(null);
       setFormData(initialForm);
+      setKeepEnv(initialKeepEnv);
+      revisionRef.current = initialRevision;
+      setExplicitAccountMode(null);
       setManuallyTested(false);
       setAuthRequired(false);
       setProbeError(null);
@@ -1697,9 +1833,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       setBuiltinVerificationRevision((revision) => revision + 1);
       setVerifiedBuiltinContext(null);
       setPendingSubmitBuiltinContext(null);
-      setBinaryState(null);
-      setInstallingBinary(false);
-      setBinaryError(null);
       setQuery('');
       setMobileView(mode.kind === 'edit' ? 'form' : 'picker');
       titleDefaultsAppliedRef.current = false;
@@ -1708,7 +1841,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       // doesn't force a re-test. Any other case starts un-tested.
       setTestedCustomKey(resolveInitialTestedCustomKey(mode, machineRef.current));
     }
-  }, [open, initialForm, mode, machine.id]);
+  }, [open, initialForm, initialKeepEnv, initialRevision, mode, machine.id]);
 
   const activePreset = formData.presetId ? PRESETS_BY_ID[formData.presetId] : undefined;
   const isPreset = !!activePreset;
@@ -1733,10 +1866,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const isQueuedBuiltin =
     isBubBuiltin ||
     (formData.cliType === 'builtin' &&
-      (formData.agentType === 'dimcode' || formData.agentType === 'sorbet'));
+      (formData.agentType === 'dimcode' ||
+        formData.agentType === 'minimax' ||
+        formData.agentType === 'sorbet'));
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
-  const isManagedBuiltin =
-    formData.cliType === 'builtin' && isManagedBuiltinAgentType(formData.agentType);
+  const managedRuntime =
+    formData.cliType === 'builtin'
+      ? getManagedBuiltinRuntimeByAgentType(formData.agentType)
+      : undefined;
+  const isManagedBuiltin = !!managedRuntime;
   const builtinVerificationContext = `${machine.id}:${builtinVerificationRevision}`;
   // Saving a changed Pi extension selection must publish a matching catalog,
   // including when removing the last extension. Use the same revision fence as
@@ -1762,9 +1900,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // has a login of its own to run — this dialog is where re-authentication
   // lives, but preset / env-credential providers (DeepSeek, MiniMax, MiMo, GLM,
   // or a hand-rolled endpoint override) authenticate purely through env vars,
-  // so a sign-in would do nothing for them. Creating one only surfaces the
-  // panel when a live probe reported missing credentials, because that panel is
-  // the single way to unblock the creation-time verification gate.
+  // so a sign-in would do nothing for them. Creating a managed builtin also
+  // offers its sign-in action as soon as the managed runtime is installed
+  // (e.g. right after downloading `agy`), without waiting for a separate
+  // manual Test click; any other creation path still surfaces the panel when a
+  // live probe reports missing credentials.
   // Registry and custom providers authenticate through the standard ACP
   // exchange. Their agent publishes the available sign-in methods in its
   // `initialize` response, so the panel offers them directly: `initialize`
@@ -1777,41 +1917,18 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const usesProtocolAuthentication =
     usesAcpProtocolAuthentication(formData.cliType, formData.agentType) &&
     machineSupportsAcpProtocolAuthentication(machine);
-  const boundChatgptCodex =
-    mode.kind === 'edit' && managedCodexForm && codexAuth?.mode === 'chatgpt';
-  const showAuthenticationPanel =
-    mode.kind === 'edit'
-      ? !boundChatgptCodex &&
-        (supportsBuiltinAuthentication({
-          cliType: formData.cliType,
-          agentType: formData.agentType,
-          brandId: resolvedBrandId,
-          env: formData.env,
-        }) ||
-          usesProtocolAuthentication)
-      : authRequired &&
-        ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
-          usesProtocolAuthentication);
-  const builtinRuntimeOverrideKey =
-    formData.cliType !== 'builtin'
-      ? null
-      : formData.agentType === 'antigravity'
-        ? 'antigravityPath'
-        : formData.agentType === 'codex'
-          ? 'codexPath'
-          : formData.agentType === 'claude'
-            ? 'claudeCodeExecutable'
-            : formData.agentType === 'kimi'
-              ? 'kimiPath'
-              : formData.agentType === 'devin'
-                ? 'devinPath'
-                : formData.agentType === 'grok'
-                  ? 'grokPath'
-                  : formData.agentType === 'pi'
-                    ? 'piPath'
-                    : null;
+  const builtinAuthenticationSupported = supportsBuiltinAuthentication({
+    cliType: formData.cliType,
+    agentType: formData.agentType,
+    brandId: resolvedBrandId,
+    env: {
+      ...Object.fromEntries(keepEnv.map((name) => [name, 'stored'])),
+      ...formData.env,
+    },
+  });
+  const builtinRuntimeOverrideKey = managedRuntime?.pathKey;
   const builtinRuntimeOverrideValue = builtinRuntimeOverrideKey
-    ? (formData.runtimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
+    ? (effectiveRuntimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
     : '';
   const hasBuiltinRuntimeOverride = builtinRuntimeOverrideValue.trim().length > 0;
   const parsedCustomAcp = useMemo(
@@ -1838,17 +1955,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       configCapability.agentType === formData.agentType
       ? configCapability
       : undefined,
-    formData.runtimeOverrides
+    effectiveRuntimeOverrides
   );
   const acpProvidesSessionTitle = acpOwnsSessionTitleGeneration(
     formData.cliType,
     formData.agentType,
-    formData.runtimeOverrides,
+    effectiveRuntimeOverrides,
     cachedCapabilityAuthority !== 'unavailable' &&
       (!isCustom ||
         (!!parsedCustomAcp &&
-          configCapability?.sourceVersion ===
-            `custom:${serializeCustomAcpLaunchSpec(parsedCustomAcp)}`)) &&
+          (configCapability?.sourceVersion ===
+            `custom:${serializeCustomAcpLaunchSpec(parsedCustomAcp)}` ||
+            (configCapability?.sourceVersion === PUBLISHED_CUSTOM_SOURCE_VERSION &&
+              testedCustomKey === customAcpKey)))) &&
       configCapability?.sessionTitle === true
   );
   const hasCachedCaps =
@@ -1859,28 +1978,27 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     (getStaticBuiltinAcpCapabilities(
       formData.cliType,
       formData.agentType,
-      formData.runtimeOverrides
+      effectiveRuntimeOverrides
     )?.configOptions.length ?? 0) > 0;
   // Registry binary-only agents must be present before this dialog probes a live
   // agent. Built-in Codex/Claude download their managed runtime during refresh, so
   // the dialog should surface progress without blocking the initial selection.
   const binaryRequired = useMemo(() => {
-    if (isPreset) return false;
-    if (formData.cliType === 'builtin') {
-      return false;
-    }
-    if (formData.cliType !== 'registry') return false;
+    if (isPreset || formData.cliType !== 'registry') return false;
     const agent = REGISTRY_ACP_AGENTS.find((a) => a.id === formData.agentType);
     return agent ? getRegistryAcpLaunchKind(agent.distribution) === 'binary' : false;
   }, [isPreset, formData.cliType, formData.agentType]);
-  const binaryStatus: 'unknown' | AgentBinaryRuntimeStatus =
-    effectiveBinaryState && effectiveBinaryState.agentType === formData.agentType
-      ? effectiveBinaryState.status
-      : 'unknown';
-  const usesDefaultManagedRuntime =
-    formData.cliType === 'builtin' &&
-    isManagedBuiltinAgentType(formData.agentType) &&
-    !hasBuiltinRuntimeOverride;
+  const usesDefaultManagedRuntime = isManagedBuiltin && !hasBuiltinRuntimeOverride;
+  const binary = useAgentBinaryStatus({
+    machine,
+    agentType: formData.agentType,
+    enabled:
+      open && !shouldDeferRuntimeCheckForCloud && (binaryRequired || usesDefaultManagedRuntime),
+    managed: usesDefaultManagedRuntime,
+    onCheckBinaryStatus,
+    onInstallBinary,
+  });
+  const binaryStatus = binary.status;
   // Deferring hands the target daemon a durable `providerSetup` row, so it is
   // only safe once that daemon advertises the protocol. Derived here rather
   // than passed in: every host already gives us the target machine, and a
@@ -1893,7 +2011,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     supportsProviderSetup &&
     requiresBuiltinVerification &&
     (usesDefaultManagedRuntime || isQueuedBuiltin) &&
-    !hasBuiltinRuntimeOverrideValues(formData.runtimeOverrides);
+    !hasBuiltinRuntimeOverrideValues(effectiveRuntimeOverrides);
   const lastPersistedPayloadKeyRef = useRef<string | null>(null);
   const postHog = usePostHog();
   // Analytics only: whether a custom DeepSeek Harness base URL is saved. The URL
@@ -1901,6 +2019,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const deepSeekCustomBaseUrlConfiguredRef = useRef(
     isDeepSeekBuiltinForm(initialForm) && getDeepSeekEndpointMode(initialForm) === 'custom'
   );
+  // Undefined until the person changes the default permission here, so an
+  // untouched dialog never rewrites session defaults saved elsewhere.
+  const [permissionDefaultChoice, setPermissionDefaultChoice] = useState<
+    { source: PermissionDefaultSource; value: string | null } | undefined
+  >(undefined);
   const buildSubmitPayload = useCallback((): AgentConfigSubmitPayload => {
     let env = { ...formData.env };
     if (activePreset) {
@@ -1917,25 +2040,43 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     return {
       id: agentConfigId,
       codexAuth: codexAuth ? CodexAuthProfileSchema.parse(codexAuth) : undefined,
+      accountProfile: accountProfile ? AgentAccountProfileSchema.parse(accountProfile) : undefined,
+      profileSharedAssets:
+        hasIsolatedAccount && formData.profileSharedAssets === true ? true : undefined,
       name: formData.name.trim(),
       cliType: formData.cliType,
       agentType,
       customAcp: isCustom ? (parsedCustomAcp ?? undefined) : undefined,
-      runtimeOverrides: formData.runtimeOverrides,
+      runtimeOverrides: effectiveRuntimeOverrides,
       magpieGatewayUrl: mode.kind === 'edit' ? mode.config.magpieGatewayUrl : undefined,
       prompt: formData.prompt,
       env,
       titleGeneration,
       description: undefined,
       brandId: resolvedBrandId,
+      edit: { revision: revisionRef.current, keepEnv },
       ...(backgroundBuiltinSetup ? { backgroundSetup: true } : {}),
+      ...(permissionDefaultChoice && mode.kind === 'edit'
+        ? {
+            sessionDefaults: writeAgentPermissionDefault(
+              mode.config.sessionDefaults,
+              permissionDefaultChoice.source,
+              permissionDefaultChoice.value
+            ),
+          }
+        : {}),
     };
   }, [
+    permissionDefaultChoice,
+    keepEnv,
     activeCredentialMode,
     activePreset,
     acpProvidesSessionTitle,
     agentConfigId,
     codexAuth,
+    accountProfile,
+    hasIsolatedAccount,
+    effectiveRuntimeOverrides,
     backgroundBuiltinSetup,
     mode,
     formData,
@@ -1946,9 +2087,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   ]);
   const persistConfigBeforeMachineLaunch = useCallback(async (): Promise<void> => {
     const payload = buildSubmitPayload();
-    const payloadKey = JSON.stringify(payload);
+    const payloadKey = JSON.stringify({ ...payload, edit: payload.edit.keepEnv });
     if (lastPersistedPayloadKeyRef.current === payloadKey) return;
-    await onSubmit(payload);
+    revisionRef.current = (await onSubmit(payload)) ?? revisionRef.current;
     lastPersistedPayloadKeyRef.current = payloadKey;
     if (isDeepSeekBuiltinForm(formData)) {
       const configured = !isDeepSeekOfficialBaseUrl(payload.env[DEEPSEEK_HARNESS_BASE_URL_ENV]);
@@ -1963,29 +2104,30 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [buildSubmitPayload, formData, onSubmit, postHog]);
 
   useEffect(() => {
-    if (
-      !open ||
-      mode.kind !== 'create' ||
-      !usesDefaultManagedRuntime ||
-      !isManagedBuiltinAgentType(formData.agentType)
-    ) {
-      return;
+    if (open && mode.kind === 'create' && usesDefaultManagedRuntime) {
+      onManagedRuntimeSelected?.(managedRuntime.agentType);
     }
-    onManagedRuntimeSelected?.(formData.agentType);
-  }, [formData.agentType, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
-  const binaryReady =
-    !binaryRequired || binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  }, [managedRuntime, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
+  const binaryReady = binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  const showAuthenticationPanel =
+    mode.kind === 'edit'
+      ? builtinAuthenticationSupported || usesProtocolAuthentication
+      : (builtinAuthenticationSupported && usesDefaultManagedRuntime && binaryReady) ||
+        (authRequired &&
+          ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
+            usesProtocolAuthentication));
+  const missingRequiredBinary = binaryRequired && !binaryReady;
   const binaryStatusBlocksReady =
-    (binaryRequired && !binaryReady) ||
+    missingRequiredBinary ||
     (usesDefaultManagedRuntime &&
+      !binaryReady &&
       binaryStatus !== 'unknown' &&
-      binaryStatus !== 'installed' &&
-      binaryStatus !== 'not-applicable');
+      !(binary.checkFailed && binaryStatus === 'error'));
   // Custom: ready only when the exact current command has been tested this
   // session (cache can't be trusted alone — its key doesn't move with the
   // command). Builtin/registry: ready on cache hit, static builtin defaults, or
   // a manual probe, unless a live runtime check just proved the managed binary
-  // is missing/outdated.
+  // is missing or incompatible. An available update does not invalidate a usable runtime.
   const customReady = !!parsedCustomAcp && testedCustomKey === customAcpKey;
   const rawCapabilitiesReady = isCustom
     ? customReady
@@ -2001,91 +2143,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const builtinNeedsCredentialCheck =
     isManagedBuiltin &&
     (requiresBuiltinVerification ? !builtinVerified : !manuallyTested && !hasCachedCaps);
-  const binaryProgressActive =
-    binaryStatus === 'checking' ||
-    binaryStatus === 'downloading' ||
-    binaryStatus === 'verifying' ||
-    binaryStatus === 'extracting' ||
-    binaryStatus === 'publishing';
   const showBinaryPanel =
-    (binaryRequired && !binaryReady) ||
-    (usesDefaultManagedRuntime &&
-      binaryStatus !== 'unknown' &&
-      binaryStatus !== 'installed' &&
-      binaryStatus !== 'not-applicable');
+    binaryStatusBlocksReady || !!binary.installedVersion || binary.checkFailed;
   const incompatibleHostMessage =
     binaryStatus === 'incompatible-host'
       ? t(
           'settings.agent.dialog.nodeVersionRequired',
           'Kimi Code requires Node ≥{{required}}; this machine is using {{current}}.',
           {
-            required: effectiveBinaryState?.required ?? t('common.unknown', 'Unknown'),
-            current: effectiveBinaryState?.current ?? t('common.unknown', 'Unknown'),
+            required: binary.state?.required ?? t('common.unknown', 'Unknown'),
+            current: binary.state?.current ?? t('common.unknown', 'Unknown'),
           }
         )
       : null;
-
-  // Probe gates on the runtime being usable, so check registry binaries and
-  // managed builtins first. Kimi also reports the current/required Node version here.
-  useEffect(() => {
-    if (!open) return undefined;
-    const agentType = formData.agentType;
-    const shouldCheckRuntimeStatus = binaryRequired || usesDefaultManagedRuntime;
-    if (!shouldCheckRuntimeStatus || !onCheckBinaryStatus) {
-      setBinaryState({ agentType, status: 'not-applicable' });
-      return undefined;
-    }
-    let cancelled = false;
-    setBinaryState({ agentType, status: 'checking' });
-    setBinaryError(null);
-    void (async () => {
-      try {
-        const result = await onCheckBinaryStatus({ machineId: machine.id, agentType });
-        if (!cancelled) {
-          setBinaryState({
-            agentType,
-            status: result.status,
-            command: result.command,
-            version: result.version,
-            current: result.current,
-            required: result.required,
-          });
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setBinaryState({ agentType, status: 'not-installed' });
-          setBinaryError(error instanceof Error ? error.message : String(error));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    open,
-    binaryRequired,
-    usesDefaultManagedRuntime,
-    machine.id,
-    formData.agentType,
-    onCheckBinaryStatus,
-  ]);
-
-  const handleInstallBinary = async () => {
-    if (!onInstallBinary) return;
-    const agentType = formData.agentType;
-    setInstallingBinary(true);
-    setBinaryError(null);
-    try {
-      await onInstallBinary({ machineId: machine.id, agentType });
-      // Flipping to 'installed' unblocks the capability probe effect below.
-      setBinaryState({ agentType, status: 'installed' });
-    } catch (error) {
-      setBinaryState({ agentType, status: 'not-installed' });
-      setBinaryError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setInstallingBinary(false);
-    }
-  };
 
   const selectedTitleModelId =
     typeof formData.titleGeneration?.configOptionValues?.model === 'string'
@@ -2112,6 +2182,38 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     selectedTitleModelId,
   ]);
 
+  const permissionDefaultField = useMemo(() => {
+    if (!capabilitiesReady || mode.kind !== 'edit') return null;
+    const selectorOptions = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: formData.cliType,
+      agentType: formData.agentType,
+      runtimeOverrides: formData.runtimeOverrides,
+      machine,
+    });
+    const face = resolvePermissionModeFace({
+      modeOptions: selectorOptions.modeOptions,
+      selectedModeId: null,
+      configOptionSelectors: selectorOptions.configOptionSelectors,
+    });
+    if (!face.source) return null;
+    return {
+      source: face.source,
+      label: permissionModeControlLabel(face, t),
+      options: face.options.filter((option) => canBePermissionDefault(option.value)),
+      saved: readAgentPermissionDefault(mode.config.sessionDefaults, face.source),
+    };
+  }, [
+    agentConfigId,
+    capabilitiesReady,
+    formData.agentType,
+    formData.cliType,
+    formData.runtimeOverrides,
+    machine,
+    mode,
+    t,
+  ]);
+
   // Capability refresh is a real runtime probe. The dialog never starts it just
   // to render static builtin defaults; probeTick is bumped by Create or explicit
   // Test / Refresh actions.
@@ -2121,7 +2223,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     if (isCustom) return undefined;
     if (probeTick === 0) return undefined;
     // Don't launch a binary-distribution agent to probe it until it's installed.
-    if (binaryRequired && !binaryReady) return undefined;
+    if (missingRequiredBinary) return undefined;
     if (!formData.agentType.trim()) return undefined;
     let cancelled = false;
     setProbing(true);
@@ -2201,8 +2303,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     probeTick,
     isPreset,
     isCustom,
-    binaryRequired,
-    binaryReady,
+    missingRequiredBinary,
     requiresBuiltinVerification,
     builtinVerificationContext,
     persistConfigBeforeMachineLaunch,
@@ -2325,6 +2426,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [isPreset, titleSelectors, formData.titleGeneration?.configOptionValues]);
 
   const additionalEnv = isDeepSeekBuiltin ? omitDeepSeekProtectedEnv(formData.env) : formData.env;
+  const storedEnvNames = keepEnv.filter(
+    (name) =>
+      !Object.hasOwn(additionalEnv, name) &&
+      !(
+        isDeepSeekBuiltin &&
+        (name === DEEPSEEK_HARNESS_API_KEY_ENV || name === DEEPSEEK_HARNESS_BASE_URL_ENV)
+      )
+  );
   const envCount = Object.keys(additionalEnv).length;
 
   const invalidateBuiltinVerification = () => {
@@ -2364,6 +2473,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const selectOption = (opt: AgentTypeOption) => {
     if (testingBuiltinSetup) return;
     titleDefaultsAppliedRef.current = false;
+    setExplicitAccountMode(null);
     setManuallyTested(false);
     setAuthRequired(false);
     setProbeError(null);
@@ -2375,26 +2485,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     setFormData((prev) => {
       const autoName =
         prev.name.trim() === '' || isAutoGeneratedName(prev.name) ? opt.label : prev.name;
-      if (opt.kind === 'preset') {
-        const preset = opt.presetId ? PRESETS_BY_ID[opt.presetId] : undefined;
-        const isSamePreset = prev.presetId === opt.presetId;
-        const credentialMode = preset
-          ? getPresetCredentialMode(preset, isSamePreset ? prev.presetCredentialModeId : undefined)
-          : undefined;
-        return {
-          ...prev,
-          name: autoName,
-          cliType: opt.cliType,
-          agentType: opt.agentType,
-          presetId: opt.presetId,
-          presetToken: isSamePreset ? prev.presetToken : undefined,
-          presetCredentialModeId: credentialMode?.id,
-          presetBaseUrlOptionId: getDefaultBaseUrlOptionId(credentialMode),
-          presetBaseUrl: isSamePreset ? prev.presetBaseUrl : undefined,
-          runtimeOverrides: undefined,
-          titleGeneration: undefined,
-        };
-      }
       if (opt.kind === 'custom') {
         return {
           ...prev,
@@ -2404,6 +2494,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           // edits to the command keep probing under the same capability key.
           agentType:
             prev.cliType === 'custom' && prev.agentType ? prev.agentType : `custom-${uuidv4()}`,
+          codexAuth: undefined,
+          accountProfile: undefined,
+          profileSharedAssets: undefined,
           presetId: undefined,
           presetToken: undefined,
           presetCredentialModeId: undefined,
@@ -2419,6 +2512,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         cliType: opt.cliType,
         agentType: opt.agentType,
         customCommandLine: undefined,
+        codexAuth: undefined,
+        accountProfile: undefined,
+        profileSharedAssets: undefined,
         presetId: undefined,
         presetToken: undefined,
         presetCredentialModeId: undefined,
@@ -2505,6 +2601,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   };
 
   const disableReason: string | null = (() => {
+    if (isCloudProvisioning) {
+      return t(
+        'cloudMachines.provisioning.agentsPendingHint',
+        'Agent configuration will become available once this cloud machine finishes creating.'
+      );
+    }
     if (!formData.name.trim()) return t('agents.disableReason.missingName', 'Please enter a name');
     if (!formData.agentType.trim())
       return t('agents.disableReason.missingAgentType', 'Please select an agent type');
@@ -2515,7 +2617,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         'Update Lody on the target machine to finish this provider setup.'
       );
     }
-    if (binaryRequired && !binaryReady) {
+    if (missingRequiredBinary) {
+      if (binary.checkFailed)
+        return t('agents.acpBinary.statusError', 'Could not check the agent download');
       if (binaryStatus === 'unsupported-platform') {
         return t(
           'settings.agent.dialog.binaryUnsupported',
@@ -2524,16 +2628,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       }
       if (binaryStatus === 'error') {
         return (
-          effectiveBinaryState?.error ??
-          binaryError ??
+          binary.installError ??
           t('settings.agent.dialog.binaryDownloadFailed', 'The agent runtime download failed.')
         );
       }
       return formatBinaryStatusText(
         t,
-        binaryStatus,
-        effectiveBinaryState,
-        usesDefaultManagedRuntime
+        binary.progress?.status ?? binaryStatus,
+        binary.progress?.percent
       );
     }
     if (isCustom && !parsedCustomAcp) {
@@ -2541,7 +2643,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         ? t('agents.disableReason.invalidCustomCommand', 'The launch command has unclosed quotes')
         : t('agents.disableReason.missingCustomCommand', 'Please enter the launch command');
     }
-    if (isDeepSeekBuiltin && !formData.env[DEEPSEEK_HARNESS_API_KEY_ENV]?.trim()) {
+    if (
+      isDeepSeekBuiltin &&
+      !formData.env[DEEPSEEK_HARNESS_API_KEY_ENV]?.trim() &&
+      !keepEnv.includes(DEEPSEEK_HARNESS_API_KEY_ENV)
+    ) {
       return t('agents.disableReason.missingDeepseekApiKey', 'Please enter your DeepSeek API Key');
     }
     if (isDeepSeekBuiltin && deepseekEndpointMode === 'custom') {
@@ -2588,19 +2694,21 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const persistConfig = useCallback(async () => {
     try {
       setSubmitting(true);
-      setSaveFailed(false);
+      setSaveError(null);
       await persistConfigBeforeMachineLaunch();
       onOpenChange(false);
     } catch (error) {
       console.error('Failed to save agent config:', error);
-      setSaveFailed(true);
+      setSaveError({ detail: machineAgentErrorMessage(error, t) });
     } finally {
       setSubmitting(false);
     }
-  }, [onOpenChange, persistConfigBeforeMachineLaunch]);
+  }, [onOpenChange, persistConfigBeforeMachineLaunch, t]);
 
   const submit = async () => {
-    if (disableReason || unsupportedCodexProfile || submitting || waitingForBuiltinSetup) return;
+    if (disableReason || accountMode.unsupportedProfile || submitting || waitingForBuiltinSetup) {
+      return;
+    }
     if (requiresBuiltinVerification && !backgroundBuiltinSetup && !builtinVerified) {
       setPendingSubmitBuiltinContext(builtinVerificationContext);
       setAuthRequired(false);
@@ -2648,14 +2756,16 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
     return ALL_OPTIONS.filter(
-      (o) => o.agentType !== 'sorbet' && (!q || o.searchKeys.toLowerCase().includes(q))
+      (o) =>
+        o.kind !== 'preset' &&
+        o.agentType !== 'sorbet' &&
+        (!q || o.searchKeys.toLowerCase().includes(q))
     );
   }, [query]);
 
   const groupedOptions = useMemo(() => {
     return {
       builtin: filteredOptions.filter((o) => o.kind === 'builtin'),
-      preset: filteredOptions.filter((o) => o.kind === 'preset'),
       custom: filteredOptions.filter((o) => o.kind === 'custom'),
       registry: filteredOptions.filter((o) => o.kind === 'registry'),
     };
@@ -2743,20 +2853,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             />
           ))}
         </RailGroup>
-        {groupedOptions.preset.length > 0 && (
-          <RailGroup title={t('settings.agent.dialog.group.presets', 'Presets')}>
-            {groupedOptions.preset.map((opt) => (
-              <RailItem
-                key={opt.value}
-                option={opt}
-                selected={selectedOption?.value === opt.value}
-                disabled={mode.kind === 'edit' || testingBuiltinSetup}
-                chevron={isNarrowLayout}
-                onSelect={() => selectOption(opt)}
-              />
-            ))}
-          </RailGroup>
-        )}
         {groupedOptions.custom.length > 0 && (
           <RailGroup title={t('settings.agent.dialog.group.custom', 'Custom')}>
             {groupedOptions.custom.map((opt) => (
@@ -2891,6 +2987,40 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           stylex.props(catalog.editorBody, isNarrowLayout && styles.bodyNarrow).className,
         ].join(' ')}
       >
+        {canAutoWakeCloudMachine ? (
+          <CloudMachineAutoWakeBridge
+            intentKey={`agent-config-dialog:${machine.id}`}
+            machineId={machine.id}
+            enabled={open}
+          />
+        ) : null}
+        {isCloudProvisioning && cloudMachine ? (
+          <div role="status" {...stylex.props(surface.formBlock, styles.status)}>
+            <p {...stylex.props(styles.statusBusy)}>
+              <Spinner size="small" />
+              {formatCloudMachineProvisionStage(cloudMachine.provisionStage, t)}
+            </p>
+            <p {...stylex.props(styles.statusText)}>
+              {t(
+                'cloudMachines.provisioning.agentsPendingHint',
+                'Agent configuration will become available once this cloud machine finishes creating.'
+              )}
+            </p>
+          </div>
+        ) : isCloudWakingForConfig ? (
+          <div role="status" {...stylex.props(surface.formBlock, styles.status)}>
+            <p {...stylex.props(styles.statusBusy)}>
+              <Spinner size="small" />
+              {t('cloudMachines.wakingIndicator', 'Waking cloud machine…')}
+            </p>
+            <p {...stylex.props(styles.statusText)}>
+              {t(
+                'cloudMachines.wakingAgentConfigHint',
+                'Runtime checks will run automatically once the cloud machine is online.'
+              )}
+            </p>
+          </div>
+        ) : null}
         {waitingForBuiltinSetup &&
           (builtinSetup ? (
             <ProviderSetupRow
@@ -2962,47 +3092,66 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             />
           ) : null}
 
-          {managedCodexForm && codexAuth ? (
+          {accountMode.policy.kind === 'codex' || accountMode.policy.kind === 'managed-oauth' ? (
             <Field
-              label={t('settings.agent.codex.authentication', 'Authentication')}
-              info={t(
-                'settings.agent.codex.storage',
-                'Credentials stay on the selected machine. Each provider has its own account.'
-              )}
+              label={
+                accountMode.policy.kind === 'codex'
+                  ? t('settings.agent.codex.authentication', 'Authentication')
+                  : t('settings.agent.accountMode.label', 'Account mode')
+              }
+              info={
+                accountMode.policy.kind === 'codex'
+                  ? t(
+                      'settings.agent.codex.storage',
+                      'Credentials stay on the selected machine. Each provider has its own account.'
+                    )
+                  : t(
+                      'settings.agent.accountMode.storage',
+                      'Isolated accounts store separate login credentials on the selected machine without affecting your global CLI home.'
+                    )
+              }
             >
               <Tabs.Root
-                value={codexAuth.mode}
+                value={accountMode.policy.selectedTab}
                 onValueChange={(value) => {
                   if (mode.kind === 'edit') return;
-                  setFormData({
-                    ...formData,
-                    codexAuth:
-                      value === 'api-key'
-                        ? {
-                            mode: 'api-key',
-                            profileId: codexProfileId.current,
-                            baseUrl: 'https://api.openai.com/v1',
-                          }
-                        : { mode: 'chatgpt', profileId: codexProfileId.current },
-                  });
+                  invalidateBuiltinVerification();
+                  const selection = value as BuiltinAccountModeSelection;
+                  setExplicitAccountMode(selection);
+                  setFormData((prev) =>
+                    applyAccountModeSelection(prev, selection, draftProfileIdRef.current)
+                  );
                 }}
               >
                 <Tabs.List stretch>
-                  <Tabs.Tab
-                    value="chatgpt"
-                    disabled={mode.kind === 'edit' && codexAuth.mode !== 'chatgpt'}
-                  >
-                    ChatGPT
+                  <Tabs.Tab value="default" disabled={mode.kind === 'edit' && hasIsolatedAccount}>
+                    {t('settings.agent.accountMode.machineDefault', 'Machine default')}
                   </Tabs.Tab>
-                  <Tabs.Tab
-                    value="api-key"
-                    disabled={mode.kind === 'edit' && codexAuth.mode !== 'api-key'}
-                  >
-                    {t('settings.agent.codex.customApi', 'Custom API')}
-                  </Tabs.Tab>
+                  {accountMode.policy.kind === 'codex' ? (
+                    <>
+                      <Tabs.Tab
+                        value="chatgpt"
+                        disabled={mode.kind === 'edit' && codexAuth?.mode !== 'chatgpt'}
+                      >
+                        ChatGPT
+                      </Tabs.Tab>
+                      <Tabs.Tab
+                        value="api-key"
+                        disabled={mode.kind === 'edit' && codexAuth?.mode !== 'api-key'}
+                      >
+                        {t('settings.agent.codex.customApi', 'Custom API')}
+                      </Tabs.Tab>
+                    </>
+                  ) : (
+                    <Tabs.Tab value="oauth" disabled={mode.kind === 'edit' && !hasIsolatedAccount}>
+                      {mode.kind === 'edit'
+                        ? t('settings.agent.accountMode.isolated', 'Isolated account')
+                        : t('settings.agent.accountMode.newIsolated', 'New isolated account')}
+                    </Tabs.Tab>
+                  )}
                 </Tabs.List>
               </Tabs.Root>
-              {codexAuth.mode === 'api-key' ? (
+              {accountMode.policy.kind === 'codex' && codexAuth?.mode === 'api-key' ? (
                 <Field
                   htmlFor="codex-base-url"
                   label={t('settings.agent.codex.baseUrl', 'Base URL')}
@@ -3028,6 +3177,77 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             </Field>
           ) : null}
 
+          {accountMode.policy.kind === 'restricted' ? (
+            <Field label={t('settings.agent.accountMode.label', 'Account mode')}>
+              {accountMode.policy.multipleProviders ? (
+                <div role="note" {...stylex.props(styles.warning)}>
+                  <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
+                  <div {...stylex.props(styles.warningBody)}>
+                    {getRestrictedAccountModeMessage(accountMode.policy.agentType, true, t)}
+                  </div>
+                </div>
+              ) : (
+                <p role="note" {...stylex.props(styles.note)}>
+                  {getRestrictedAccountModeMessage(accountMode.policy.agentType, false, t)}
+                </p>
+              )}
+            </Field>
+          ) : null}
+
+          {accountMode.showSharedDefaultWarning ? (
+            <div role="note" {...stylex.props(styles.warning)}>
+              <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
+              <div {...stylex.props(styles.warningBody)}>
+                {t(
+                  'settings.agent.accountMode.sharedDefaultWarning',
+                  'This machine already has another provider for this agent. Using Machine default shares its global CLI login; choose an isolated account to keep logins separate.'
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {hasIsolatedAccount ? (
+            <>
+              <div {...stylex.props(styles.switchRow)}>
+                <div {...stylex.props(styles.switchText)}>
+                  <Field
+                    htmlFor="profile-shared-assets"
+                    label={t(
+                      'settings.agent.profileSharedAssets.label',
+                      'Share host skills and instruction files'
+                    )}
+                    icon={<Copy aria-hidden="true" {...stylex.props(catalog.icon)} />}
+                    hint={t(
+                      'settings.agent.profileSharedAssets.hint',
+                      'Link or copy read-only host skills and instruction files (CLAUDE.md, AGENTS.md) into this isolated account. Credentials, settings, and histories remain separate.'
+                    )}
+                  >
+                    {null}
+                  </Field>
+                </div>
+                <span {...stylex.props(styles.switchControl)}>
+                  <Switch
+                    id="profile-shared-assets"
+                    checked={formData.profileSharedAssets === true}
+                    onCheckedChange={(checked) => {
+                      invalidateBuiltinVerification();
+                      setFormData((prev) => ({
+                        ...prev,
+                        profileSharedAssets: checked ? true : undefined,
+                      }));
+                    }}
+                  />
+                </span>
+              </div>
+              <p {...stylex.props(styles.hint)}>
+                {t(
+                  'settings.agent.accountMode.complianceHint',
+                  "Intended for separating distinct accounts (such as personal, work, or regional accounts). Follow your provider's Terms of Service—do not share accounts or circumvent usage limits."
+                )}
+              </p>
+            </>
+          ) : null}
+
           {dshConfigPath ? (
             <p {...stylex.props(styles.hint, styles.configPath)}>
               {t('settings.agent.dialog.deepseek.configPath', { path: dshConfigPath })}
@@ -3039,6 +3259,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               endpointMode={deepseekEndpointMode}
               onEndpointModeChange={updateDeepSeekEndpointMode}
               apiKey={formData.env[DEEPSEEK_HARNESS_API_KEY_ENV] ?? ''}
+              apiKeyStored={keepEnv.includes(DEEPSEEK_HARNESS_API_KEY_ENV)}
               onApiKeyChange={updateDeepSeekApiKey}
               customBaseUrl={formData.deepseekCustomBaseUrl ?? ''}
               onCustomBaseUrlChange={updateDeepSeekCustomBaseUrl}
@@ -3083,7 +3304,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             </div>
           )}
 
-          {builtinRuntimeOverrideKey && !activePreset ? (
+          {showBinaryPanel && (
+            <AgentBinaryPanel
+              binary={binary}
+              runtimeName={usesDefaultManagedRuntime ? managedRuntime.displayName : undefined}
+              incompatibleHostMessage={incompatibleHostMessage}
+              backgroundSetup={backgroundBuiltinSetup}
+              probing={probing}
+            />
+          )}
+
+          {builtinRuntimeOverrideKey && !activePreset && !hasIsolatedAccount ? (
             <div {...stylex.props(styles.stack)}>
               <Field
                 htmlFor="builtin-runtime-path"
@@ -3199,13 +3430,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             </div>
           ) : null}
 
-          {saveFailed && (
+          {saveError && (
             <div role="alert" {...stylex.props(styles.warning)}>
               <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
               <div {...stylex.props(styles.warningBody)}>
                 {mode.kind === 'create'
                   ? t('agents.createConfigError', 'Failed to create configuration')
                   : t('agents.updateConfigError', 'Failed to update configuration')}
+                {saveError.detail ? <div>{saveError.detail}</div> : null}
               </div>
             </div>
           )}
@@ -3218,15 +3450,18 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           )}
           {probeError && isBubBuiltin && <BubInstallGuide />}
 
-          {boundChatgptCodex ? (
+          {!showAuthenticationPanel &&
+          mode.kind === 'edit' &&
+          hasIsolatedAccount &&
+          codexAuth?.mode !== 'api-key' ? (
             <Field
               label={t('settings.agent.dialog.section.account', 'Account')}
               icon={<KeyRound aria-hidden="true" {...stylex.props(catalog.icon)} />}
             >
               <p {...stylex.props(styles.statusText)}>
                 {t(
-                  'settings.agent.codex.boundChatgptAccount',
-                  'This provider is bound to its ChatGPT account. Add a new provider to use another account.'
+                  'settings.agent.accountMode.isolatedEditNote',
+                  'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
                 )}
               </p>
             </Field>
@@ -3256,26 +3491,34 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                       'settings.agent.dialog.authRequiredHint',
                       'This provider has no credentials on this machine yet.'
                     )
-                  : t(
-                      'settings.agent.dialog.reauthenticateHint',
-                      'Sign in again if this provider stopped accepting your account.'
-                    )
+                  : mode.kind === 'edit'
+                    ? hasIsolatedAccount && codexAuth?.mode !== 'api-key'
+                      ? t(
+                          'settings.agent.accountMode.isolatedEditNote',
+                          'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
+                        )
+                      : t(
+                          'settings.agent.dialog.reauthenticateHint',
+                          'Sign in again if this provider stopped accepting your account.'
+                        )
+                    : undefined
               }
               icon={<KeyRound aria-hidden="true" {...stylex.props(catalog.icon)} />}
             >
               <AcpAuthenticationPanel
-                key={JSON.stringify(codexAuth)}
+                key={JSON.stringify([codexAuth, accountProfile])}
                 codexAuthMode={codexAuth?.mode}
+                disableAutoOpenBrowser={hasIsolatedAccount}
                 machineId={machine.id}
                 configId={agentConfigId}
                 cliType={formData.cliType}
                 agentType={formData.agentType}
                 providerName={formData.name}
                 customAcp={parsedCustomAcp ?? undefined}
-                runtimeOverrides={formData.runtimeOverrides}
+                runtimeOverrides={effectiveRuntimeOverrides}
                 env={formData.env}
                 compact
-                reauthentication={!authRequired}
+                reauthentication={mode.kind === 'edit' && !authRequired}
                 onBeforeStart={persistConfigBeforeMachineLaunch}
                 onAuthenticated={() => {
                   setAuthRequired(false);
@@ -3303,7 +3546,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 configId={agentConfigId}
                 supported={
                   machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1) ||
-                  machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1)
+                  machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1) ||
+                  machineSupportsProtocolCapability(
+                    machine,
+                    MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+                    1
+                  )
                 }
                 refreshVersion={accountsRefreshVersion}
                 onProvidersChanged={async () => {
@@ -3321,86 +3569,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 }}
               />
             )}
-
-          {showBinaryPanel && (
-            <div {...stylex.props(surface.formBlock, styles.status)}>
-              {incompatibleHostMessage ? (
-                <p {...stylex.props(styles.statusWarning)}>{incompatibleHostMessage}</p>
-              ) : binaryStatus === 'unsupported-platform' ? (
-                <p {...stylex.props(styles.statusWarning)}>
-                  {t(
-                    'settings.agent.dialog.binaryUnsupported',
-                    "This agent isn't available for this machine's platform."
-                  )}
-                </p>
-              ) : binaryStatus === 'unknown' || binaryProgressActive ? (
-                <p {...stylex.props(styles.statusBusy)}>
-                  <Spinner size="small" />
-                  {formatBinaryStatusText(
-                    t,
-                    binaryStatus,
-                    effectiveBinaryState,
-                    usesDefaultManagedRuntime
-                  )}
-                </p>
-              ) : (
-                <div {...stylex.props(styles.status)}>
-                  <p {...stylex.props(styles.statusText)}>
-                    {binaryStatus === 'error'
-                      ? t(
-                          'settings.agent.dialog.binaryDownloadFailed',
-                          'The agent runtime download failed.'
-                        )
-                      : usesDefaultManagedRuntime
-                        ? backgroundBuiltinSetup
-                          ? t(
-                              'settings.agent.dialog.managedRuntimeQueuedAfterCreate',
-                              'The managed runtime is not downloaded or is out of date. Lody will download and verify it in the background after you add this provider.'
-                            )
-                          : t(
-                              'settings.agent.dialog.managedRuntimeNotInstalled',
-                              'The managed runtime is not downloaded or is out of date. Lody will download and verify it before creating this provider.'
-                            )
-                        : t(
-                            'settings.agent.dialog.binaryNotInstalled',
-                            'This agent must download a binary to this machine before it can be enabled.'
-                          )}
-                  </p>
-                  {(effectiveBinaryState?.error ?? binaryError) && (
-                    <p {...stylex.props(styles.statusWarning)}>
-                      {effectiveBinaryState?.error ?? binaryError}
-                    </p>
-                  )}
-                  {onInstallBinary &&
-                  (binaryStatus === 'not-installed' || binaryStatus === 'error') ? (
-                    <div {...stylex.props(styles.answer)}>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="small"
-                        disabled={installingBinary || probing}
-                        onClick={() => void handleInstallBinary()}
-                      >
-                        {installingBinary ? (
-                          <>
-                            <Spinner size="small" />
-                            {t('settings.agent.dialog.binaryDownloading', 'Downloading…')}
-                          </>
-                        ) : (
-                          <>
-                            <Download {...stylex.props(catalog.icon)} />
-                            {binaryStatus === 'error'
-                              ? t('settings.agent.dialog.binaryRetryDownload', 'Retry download')
-                              : t('settings.agent.dialog.binaryDownload', 'Download agent')}
-                          </>
-                        )}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          )}
 
           {/* The optional settings are one block — a card of ruled rows, each
               naming its setting and folding open in place — so they hold the
@@ -3442,6 +3610,45 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 </Section>
               )}
 
+            {permissionDefaultField && permissionDefaultField.options.length > 0 ? (
+              <Section
+                title={t('settings.agent.dialog.section.defaultPermission', 'Default permission')}
+                defaultOpen
+              >
+                <div {...stylex.props(styles.optionList)}>
+                  <div {...stylex.props(styles.optionRow)}>
+                    <UiField.Label>{permissionDefaultField.label}</UiField.Label>
+                    <OptionSelector
+                      options={[
+                        {
+                          value: PERMISSION_DEFAULT_LAST_USED,
+                          label: t(
+                            'settings.agent.dialog.defaultPermissionLastUsed',
+                            'Last one I picked'
+                          ),
+                        },
+                        ...permissionDefaultField.options,
+                      ]}
+                      value={
+                        (permissionDefaultChoice
+                          ? permissionDefaultChoice.value
+                          : permissionDefaultField.saved) ?? PERMISSION_DEFAULT_LAST_USED
+                      }
+                      onSelect={(option) =>
+                        setPermissionDefaultChoice({
+                          source: permissionDefaultField.source,
+                          value:
+                            option.value === PERMISSION_DEFAULT_LAST_USED ? null : option.value,
+                        })
+                      }
+                      side="bottom"
+                      avoidCollisions={false}
+                    />
+                  </div>
+                </div>
+              </Section>
+            ) : null}
+
             <Section
               title={t('settings.agent.dialog.section.prompt', 'Custom prompt')}
               action={
@@ -3470,7 +3677,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     )
                   : t('settings.agent.dialog.section.env', 'Environment variables')
               }
-              count={envCount}
+              count={envCount + storedEnvNames.length}
               action={
                 envCount > 0 ? (
                   <InlineCopyButton
@@ -3496,6 +3703,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                   )}
                 </p>
               ) : null}
+              <StoredEnvValues
+                names={storedEnvNames}
+                onRemove={(name) => {
+                  invalidateBuiltinVerification();
+                  setKeepEnv((names) => names.filter((entry) => entry !== name));
+                }}
+              />
               <EnvVarsTextarea
                 value={additionalEnv}
                 onChange={(env) => {
@@ -3573,9 +3787,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     size="small"
                     onClick={() => void submit()}
                     disabled={
-                      unsupportedCodexProfile ||
+                      accountMode.unsupportedProfile ||
                       (codexAuth !== undefined &&
                         !CodexAuthProfileSchema.safeParse(codexAuth).success) ||
+                      (accountProfile !== undefined &&
+                        !AgentAccountProfileSchema.safeParse(accountProfile).success) ||
                       !!disableReason ||
                       submitting ||
                       waitingForBuiltinSetup ||
@@ -3747,16 +3963,108 @@ function OptionIcon({ option, className }: { option: AgentTypeOption; className?
   );
 }
 
+function AgentBinaryPanel({
+  binary,
+  runtimeName,
+  incompatibleHostMessage,
+  backgroundSetup,
+  probing,
+}: {
+  binary: ReturnType<typeof useAgentBinaryStatus>;
+  runtimeName?: string;
+  incompatibleHostMessage: string | null;
+  backgroundSetup: boolean;
+  probing: boolean;
+}) {
+  const { t } = useTranslation();
+  const { status, progress, targetVersion, installedVersion, checkFailed, failed, action } = binary;
+  const unsupported =
+    incompatibleHostMessage ??
+    (status === 'unsupported-platform'
+      ? t(
+          'settings.agent.dialog.binaryUnsupported',
+          "This agent isn't available for this machine's platform."
+        )
+      : null);
+  const busy = progress ?? (status === 'checking' || status === 'unknown' ? { status } : null);
+  const ActionIcon = checkFailed ? RefreshCw : Download;
+  return (
+    <div {...stylex.props(surface.formBlock, styles.runtimeRow)}>
+      <div role="status" {...stylex.props(styles.status)}>
+        {installedVersion && (
+          <p data-text-selectable {...stylex.props(surface.rowLabel)}>
+            {t('settings.agent.dialog.runtimeInstalled', '{{name}} {{version}} is installed', {
+              name: runtimeName,
+              version: installedVersion,
+            })}
+          </p>
+        )}
+        {unsupported ? (
+          <p {...stylex.props(styles.statusWarning)}>{unsupported}</p>
+        ) : checkFailed ? (
+          <p {...stylex.props(styles.statusWarning)}>
+            {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+          </p>
+        ) : busy ? (
+          <p {...stylex.props(styles.statusBusy)}>
+            <Spinner size="small" />
+            {runtimeName && targetVersion ? (
+              <span>
+                {runtimeName} {targetVersion}
+              </span>
+            ) : null}
+            {formatBinaryStatusText(t, busy.status, progress?.percent)}
+          </p>
+        ) : failed ? (
+          <p {...stylex.props(styles.statusWarning)}>
+            {targetVersion && runtimeName ? `${runtimeName} ${targetVersion} · ` : null}
+            {t('settings.agent.dialog.binaryDownloadFailed', 'The agent runtime download failed.')}
+          </p>
+        ) : !installedVersion && status === 'not-installed' ? (
+          <p {...stylex.props(styles.statusText)}>
+            {runtimeName
+              ? backgroundSetup
+                ? t(
+                    'settings.agent.dialog.managedRuntimeQueuedAfterCreate',
+                    'The managed runtime is not downloaded or is out of date. Lody will download and verify it in the background after you add this provider.'
+                  )
+                : t(
+                    'settings.agent.dialog.runtimeMissing',
+                    '{{name}} is not installed on this machine.',
+                    { name: runtimeName }
+                  )
+              : t(
+                  'settings.agent.dialog.binaryNotInstalled',
+                  'This agent must download a binary to this machine before it can be enabled.'
+                )}
+          </p>
+        ) : null}
+      </div>
+      {action && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          disabled={probing && !checkFailed}
+          onClick={action.onClick}
+        >
+          <ActionIcon {...stylex.props(catalog.icon)} />
+          {action.label}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function formatBinaryStatusText(
   t: Translate,
-  status: 'unknown' | AgentBinaryRuntimeStatus,
-  state: { percent?: number } | null,
-  managedRuntime: boolean
+  status: ReturnType<typeof useAgentBinaryStatus>['status'],
+  percent?: number
 ): string {
   if (status === 'downloading') {
-    if (typeof state?.percent === 'number') {
+    if (typeof percent === 'number') {
       return t('settings.agent.dialog.binaryDownloadingPercent', 'Downloading… {{percent}}%', {
-        percent: Math.round(state.percent),
+        percent: Math.round(percent),
       });
     }
     return t('settings.agent.dialog.binaryDownloading', 'Downloading…');
@@ -3771,9 +4079,7 @@ function formatBinaryStatusText(
     return t('settings.agent.dialog.binaryPublishing', 'Installing runtime…');
   }
   if (status === 'not-installed') {
-    return managedRuntime
-      ? t('settings.agent.dialog.managedRuntimeDownloadRequired', 'Runtime download required…')
-      : t('settings.agent.dialog.binaryDownloadRequired', 'Agent download required…');
+    return t('settings.agent.dialog.binaryDownloadRequired', 'Agent download required…');
   }
   return t('settings.agent.dialog.binaryChecking', 'Checking download status…');
 }
@@ -3882,12 +4188,52 @@ function ProbeStatus({
   );
 }
 
+/** Values the machine holds but never returns: the owner can replace or remove them. */
+function StoredEnvValues({
+  names,
+  onRemove,
+}: {
+  names: readonly string[];
+  onRemove: (name: string) => void;
+}) {
+  const { t } = useTranslation();
+  if (names.length === 0) return null;
+  return (
+    <div {...stylex.props(styles.stack)}>
+      <p {...stylex.props(styles.note)}>
+        {t(
+          'settings.agent.machineOwned.storedValuesHint',
+          'These values are stored on the machine and are not shown. To replace one, enter NAME=value below.'
+        )}
+      </p>
+      {names.map((name) => (
+        <div key={name} {...stylex.props(styles.storedValue)}>
+          <code {...stylex.props(styles.storedValueName)}>{name}</code>
+          <Button
+            type="button"
+            variant="ghost"
+            size="small"
+            aria-label={t('settings.agent.machineOwned.removeStoredValue', 'Remove {{name}}', {
+              name,
+            })}
+            onClick={() => onRemove(name)}
+          >
+            {t('common.remove', 'Remove')}
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function DeepSeekApiKeyField({
   value,
+  stored,
   onChange,
   label,
 }: {
   value: string;
+  stored: boolean;
   onChange: (value: string) => void;
   label?: string;
 }) {
@@ -3909,7 +4255,14 @@ function DeepSeekApiKeyField({
         spellCheck={false}
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        placeholder={t('settings.agent.dialog.deepseek.apiKeyPlaceholder', 'sk-XXXXXXXXXXXX')}
+        placeholder={
+          stored
+            ? t(
+                'settings.agent.machineOwned.keyStored',
+                'A key is stored. Enter a new one to replace it.'
+              )
+            : t('settings.agent.dialog.deepseek.apiKeyPlaceholder', 'sk-XXXXXXXXXXXX')
+        }
       />
     </Field>
   );
@@ -3919,6 +4272,7 @@ function DeepSeekHarnessPanel({
   endpointMode,
   onEndpointModeChange,
   apiKey,
+  apiKeyStored,
   onApiKeyChange,
   customBaseUrl,
   onCustomBaseUrlChange,
@@ -3926,6 +4280,7 @@ function DeepSeekHarnessPanel({
   endpointMode: DeepSeekEndpointMode;
   onEndpointModeChange: (value: DeepSeekEndpointMode) => void;
   apiKey: string;
+  apiKeyStored: boolean;
   onApiKeyChange: (value: string) => void;
   customBaseUrl: string;
   onCustomBaseUrlChange: (value: string) => void;
@@ -3949,7 +4304,7 @@ function DeepSeekHarnessPanel({
         </Tabs.Tab>
       </Tabs.List>
       <Tabs.Panel value="official">
-        <DeepSeekApiKeyField value={apiKey} onChange={onApiKeyChange} />
+        <DeepSeekApiKeyField value={apiKey} stored={apiKeyStored} onChange={onApiKeyChange} />
       </Tabs.Panel>
       <Tabs.Panel value="custom">
         <div {...stylex.props(styles.stack)}>
@@ -3982,6 +4337,7 @@ function DeepSeekHarnessPanel({
           </p>
           <DeepSeekApiKeyField
             value={apiKey}
+            stored={apiKeyStored}
             onChange={onApiKeyChange}
             label={t('settings.agent.dialog.deepseek.customApiKeyLabel', 'API Key')}
           />

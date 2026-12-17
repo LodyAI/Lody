@@ -4,8 +4,16 @@ struct LodyHomeWidgetScope: Codable, Equatable {
     let userId: String
     let workspaceId: String
     var isValid: Bool { !userId.isEmpty && !workspaceId.isEmpty }
-    func contains(userId: String, workspaceId: String) -> Bool {
-        self.userId == userId && self.workspaceId == workspaceId
+
+    func ownsSnapshot(_ data: Data, version: Int) -> Bool {
+        guard isValid,
+              let owner = try? JSONDecoder().decode(SnapshotOwner.self, from: data) else { return false }
+        return owner.version == version && owner.summary == self
+    }
+
+    private struct SnapshotOwner: Decodable {
+        let version: Int
+        let summary: LodyHomeWidgetScope
     }
 }
 
@@ -53,7 +61,8 @@ struct LodyHomeWidgetSnapshot: Codable, Equatable {
     static let freshnessInterval: TimeInterval = 15 * 60
 
     func isFresh(at now: Date) -> Bool {
-        now >= updatedAt && now.timeIntervalSince(updatedAt) < Self.freshnessInterval
+        let age = now.timeIntervalSince1970 - updatedAt.timeIntervalSince1970
+        return age >= 0 && age < Self.freshnessInterval
     }
 }
 
@@ -70,9 +79,9 @@ enum LodyHomeWidgetStore {
         UserDefaults(suiteName: appGroupIdentifier)
     }
 
-    static func retainIfOwned(_ scope: LodyHomeWidgetScope, from defaults: UserDefaults, now: Date = Date()) -> Bool {
-        if let snapshot = load(from: defaults, now: now),
-           scope.contains(userId: snapshot.summary.userId, workspaceId: snapshot.summary.workspaceId) { return true }
+    static func retainIfOwned(_ scope: LodyHomeWidgetScope, from defaults: UserDefaults) -> Bool {
+        if let data = defaults.data(forKey: snapshotKey),
+           scope.ownsSnapshot(data, version: 2) { return true }
         clear(from: defaults)
         return false
     }
@@ -81,11 +90,9 @@ enum LodyHomeWidgetStore {
         guard let data = defaults.data(forKey: snapshotKey),
               let snapshot = try? JSONDecoder().decode(LodyHomeWidgetSnapshot.self, from: data),
               snapshot.version == 2,
-              snapshot.summary.isValid,
-              snapshot.updatedAt.timeIntervalSince1970.isFinite,
-              snapshot.updatedAt <= now else {
-            return nil
-        }
+              snapshot.summary.isValid else { return nil }
+        let updatedAt = snapshot.updatedAt.timeIntervalSince1970
+        guard updatedAt.isFinite, updatedAt <= now.timeIntervalSince1970 else { return nil }
         return snapshot
     }
 

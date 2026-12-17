@@ -99,7 +99,7 @@ describe('LocalProjectControlService file browsing security', () => {
       await expect(service.listProjectDirectory(rootPath, '.git')).rejects.toThrow(
         'Project directory is not browsable.'
       );
-      expect(service.readProjectFile(rootPath, '.git/config')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.git/config')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.git');
@@ -116,7 +116,7 @@ describe('LocalProjectControlService file browsing security', () => {
 
       const service = new LocalProjectControlService(createLogger());
 
-      expect(service.readProjectFile(rootPath, '.env')).toBeNull();
+      expect(await service.readProjectFileAsync(rootPath, '.env')).toBeNull();
 
       const rootList = await service.listProjectDirectory(rootPath, '');
       expect(rootList.entries.map((entry) => entry.name)).not.toContain('.env');
@@ -219,7 +219,10 @@ description: Checks diffs
     try {
       const skillPath = join(rootPath, '.agents', 'skills', 'review', 'SKILL.md');
       await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
-      await writeFile(skillPath, '---\nname: Review Bot\n---\nCheck the diff.\n');
+      await writeFile(
+        skillPath,
+        '---\nname: Review Bot\ndisplay_name: 审查助手\n---\nCheck the diff.\n'
+      );
       const service = new LocalProjectControlService(createLogger());
 
       const first = await service.listProjectSkills(rootPath, ['.agents/skills']);
@@ -228,6 +231,16 @@ description: Checks diffs
         content: 'Check the diff.',
       });
       expect(first.unchanged).toBeUndefined();
+      expect(first.groups[0]?.skills[0]).not.toHaveProperty('displayName');
+      const translated = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+        includeDisplayNames: true,
+      });
+      expect(translated.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        displayName: '审查助手',
+      });
+      expect(translated.contentFingerprint).not.toBe(first.contentFingerprint);
 
       const repeat = await service.listProjectSkills(rootPath, ['.agents/skills'], {
         knownFingerprint: first.contentFingerprint,
@@ -572,7 +585,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'logo.png'), pngBytes);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'logo.png');
+      const result = await service.readProjectFileAsync(rootPath, 'logo.png');
 
       expect(result).not.toBeNull();
       expect(result?.encoding).toBe('base64');
@@ -593,15 +606,40 @@ describe('LocalProjectControlService image reads', () => {
 
       // Backward compat: text reads must omit `encoding` entirely so older
       // `.strict()`-schema clients keep accepting the payload under version skew.
-      const text = service.readProjectFile(rootPath, 'notes.md');
+      const text = await service.readProjectFileAsync(rootPath, 'notes.md');
       expect(text?.encoding).toBeUndefined();
       expect(text && 'encoding' in text).toBe(false);
       expect(text?.content).toBe('# Hello\n');
 
       // SVG is XML text, so it stays text rather than base64 binary.
-      const svg = service.readProjectFile(rootPath, 'icon.svg');
+      const svg = await service.readProjectFileAsync(rootPath, 'icon.svg');
       expect(svg?.encoding).toBeUndefined();
       expect(svg?.content).toContain('<svg');
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('limits resolved remote images on free workspaces without changing local or paid reads', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 65);
+      await writeFile(join(rootPath, 'photo.png'), bytes);
+      const service = new LocalProjectControlService(createLogger());
+      const read = (remoteEntitlement?: () => Promise<boolean>) =>
+        service.readProjectFileAsync(rootPath, 'photo.png', {
+          maxBytes: bytes.length,
+          remoteEntitlement,
+        });
+      expect(await read(async () => false)).toMatchObject({
+        encoding: 'base64',
+        truncated: true,
+        content: '',
+      });
+      for (const result of [await read(), await read(async () => true)]) {
+        expect(result?.truncated).toBe(false);
+        expect(Buffer.from(result?.content ?? '', 'base64').equals(bytes)).toBe(true);
+      }
     } finally {
       await rm(rootPath, { recursive: true, force: true });
     }
@@ -614,7 +652,7 @@ describe('LocalProjectControlService image reads', () => {
       await writeFile(join(rootPath, 'big.png'), big);
 
       const service = new LocalProjectControlService(createLogger());
-      const result = service.readProjectFile(rootPath, 'big.png', { maxBytes: 16 });
+      const result = await service.readProjectFileAsync(rootPath, 'big.png', { maxBytes: 16 });
 
       expect(result?.encoding).toBe('base64');
       expect(result?.truncated).toBe(true);

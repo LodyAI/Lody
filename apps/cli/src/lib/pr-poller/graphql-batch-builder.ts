@@ -44,6 +44,7 @@ const PR_FIELDS = `      number
       headRepository { nameWithOwner }
       mergeable
       mergeStateStatus
+      mergeQueueEntry { id }
       commits(last: 1) {
         nodes {
           commit {

@@ -34,29 +34,37 @@ background agents keep running
 
 ## Public browser
 
-- The public browser (`services/public-browser-service.ts`) has NO network guard:
-  no resolver check, no per-request hostname policy — only engine routing, so a
-  loopback address is refused here and sent to Managed Preview. The view is a
-  sandboxed `WebContentsView` with no preload, script injection, page capture,
-  or agent-facing tool; the only reader of what it renders is the person looking
-  at it, so it is strictly less capable than the user's own Chrome and a guard
-  protects nothing. The one it used to have blocked every fake-IP proxy user.
-  Engine routing is a check on the hostname TEXT: a public name that RESOLVES to
-  loopback (`localtest.me`) still renders here, showing this machine's loopback
-  rather than the agent's. Do not describe the split as resolution-accurate — it
-  is a routing miss, not an exposure, and closing it means resolving every
-  hostname again.
-  Two triggers require bringing a guard back, and both are about who is on the
-  other end, not about the address. A non-human READER — agent DOM access,
-  screenshots, a preload bridge — makes rendered content exfiltratable. A
-  non-human NAVIGATOR already exists: a Managed Preview page is agent-authored
-  and can post navigation requests to the panel, so `session-browser-panel.tsx`
-  refuses private-LAN destinations from page content. Keep that refusal on the
-  panel side; this process cannot tell the two sources apart.
-  The engine-routing check runs on `will-navigate` AND `will-redirect`, like
-  `installNavigationGuard` in `window.ts`: `will-navigate` does not fire for a
-  server-side 3xx, so a public page redirecting to loopback would otherwise
-  commit here and never reach Managed Preview.
+- `PublicBrowserService` (`services/public-browser-service.ts`) uses hostname-text
+  engine routing only (no DNS/network guard; see
+  [sessions-browser.md](../../../../../.agents/docs/sessions-browser.md)). Enforce
+  `parsePublicWebUrl` on `will-navigate` AND `will-redirect` (covering 3xx hops),
+  and keep agent-authored private-LAN refusal in `session-browser-panel.tsx`. Bring a
+  network guard back if a non-human reader (agent DOM/screenshots/preload) is ever added.
+- All public-browser views and OAuth popups share `PUBLIC_BROWSER_PARTITION`
+  (`persist:lody-public-browser`), strictly isolated from `session.defaultSession` and
+  cleared on `hard` local reset (`local-reset-service.ts`). Strip `Electron/` and `Lody*/`
+  UA tokens on that session, share `PUBLIC_BROWSER_WEB_PREFERENCES` with popups, apply
+  `will-navigate`/`will-redirect` routing to popups (`about:blank` or `public-web` only),
+  and route context-menu navigation through `goBack`/`goForward`/`reload` so
+  `navigationSequence` stays accurate.
+- `BrowserCookieImportService` (`browser-cookie-import-service.ts`) MUST NEVER access
+  macOS Keychain during `listProfiles()` and MUST NEVER return cookie plaintext over IPC.
+  Scope imports/clears via the full Public Suffix List (`tldts` with ICANN + private
+  suffixes; unregistrable/IP/bare-suffix hosts stay exact-host-only). Skip partitioned/
+  container cookies (`top_frame_site_key` / `originAttributes` non-empty), convert Firefox
+  schema >= 16 millisecond expiries to seconds, read temp WAL SQLite snapshots, verify/strip
+  Chrome v24 32B `SHA-256(host_key)` prefixes, omit `domain` on host-only cookies, and fence
+  post-import/clear reloads on view identity + `navigationSequence` + `committedUrl`. Never
+  probe Safari TCC storage or Windows Chromium `v20` App-Bound decryption.
+- Docked `WebContentsView` focus acquires a revocable lease from
+  `window-shortcuts.ts` (never on detached passthrough windows), releases it on
+  blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`
+  before forwarding keyboard interaction signals.
+- `PublicBrowserService` is app-owned across windows and keeps `ownerWindow`
+  distinct from an explicit `hostWindow` (never falling back silently when
+  `targetWindowName` is missing or unknown). Gate interaction events on
+  `hostWindow.isFocused()`, re-home views on companion `close` before native
+  window teardown, and never dispose a healthy view on transient bounds errors.
 
 Product-window `beforeunload` vetoes always show native Stay/Leave confirmation
 (`../renderer-unload.ts`). Leave ignores only that document's veto. Quit closes
@@ -119,13 +127,15 @@ and [bootstrap](../../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 Fence opens/late D03 registration by identity/generation; pin D03 before signing.
 Workspace custody; reset binds account/generation; recheck after lock/drain before archive.
 No network or proxy lookup under locks; drain before release. Bad keys allow ledger open; core repairs.
-Account turns share the account barrier and lock only their identity directory; account switch, close, identity cleanup and account reset hold it exclusively, draining and fencing turns. Work must never re-enter it.
+Account turns share the barrier and lock only their directory; switch, close, cleanup, and reset hold it exclusively, draining and fencing turns without re-entry.
 Recovery keeps completed anchors; unfinished rebinding needs verified same-device admission and archived originals.
+`desktopE2eeHasWorkspaceIdentity` answers false only for `missing-binding`; an unreadable identity fails, so a vault replacement stops before reserving instead of leaving it out.
 Isolate verification/storage errors; bad input keeps readers.
 Originals precede feed/pin; compare overlaps, retain checkpoints, await history.
 Compaction failures warn only; retry after 64 records, keeping originals/pins.
 Conflicts refuse fallback. Failed close retains its fence; report restart-required.
-Opens join a closing workspace's drain once, outside the lock; never `closed`.
+Opens join one closing drain outside the lock (`openWithDrain`); `WorkspaceReaderRegistry` tracks refcounts and `senderEpoch`, keeping newer pages across stale teardown and detaching empty workspaces under the lock (`detachWorkspaceIfEmpty`) before draining outside.
+`power-state-broadcast.ts` owns the 2s wake coalescer (`subscribePowerLifecycle`): E2EE binds once at IPC registration, `e2ee-key-delivery.mts` aborts only pre-sleep rounds (`startedAt <= sleptAt`) and retries in-fiber, and `e2ee-runtime.mts` clears `currentRoundMailbox` on exit.
 Fixed cloud refs; auth/bound/abort; fence late disposed calls. Keep uncertain bytes; raw/SDK causes stay in main.
 Verified reads beat lost ACKs; cleanup keeps admission. `e2ee_staging_invalid` and `e2ee_staging_corrupt` are terminal.
 
@@ -140,16 +150,8 @@ denial/I/O cannot gate mailbox receipt. Show file protection; socket timeout sta
 
 Only rotate resumes candidates. Keep errors transport-free.
 
-A content frame the verified ledger has not caught up with (an epoch at most four
-ahead, or an unknown author at the current epoch) opens as retryable `key-pending`; the
-portable session applies the same bound, and frames further ahead keep their original
-failure. The shared content adapter's refresh catches up, at most once per interval.
+Content frames at most four epochs ahead or from an unknown current-epoch author open as retryable `key-pending` (same bound in portable sessions); further-ahead frames keep their original failure, and content-adapter refresh catches up at most once per interval.
 
-The iroh client (`e2ee-iroh.mts`) lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
+`e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
 
-Machine sharing uses `packages/e2ee-machine-sharing`.
-Passive inspection uses existing entries only; never call openWorkspace or
-readMachineSharing there. Counts are diagnostic, not authority.
-Policy errors affect dependent execution only. Invalidate sharing before exposing changed
-verified heads/counts; unchanged ingest keeps cache freshness. Narrow read/update methods keep keys
-and credentials in main; see [policy](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)).

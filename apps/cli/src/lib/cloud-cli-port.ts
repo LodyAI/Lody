@@ -1,5 +1,7 @@
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
+import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
 import { StreamsClient } from '@loro-dev/streams-client';
 import {
@@ -10,8 +12,8 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_SERVER_URL } from '@/utils/const';
-import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
+import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
+import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
@@ -49,6 +51,7 @@ import {
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
   type CloudUsageUpdateInput,
+  type CloudWorkspaceUserProfile,
   type WorkspaceSummary,
 } from '@lody/platform';
 import type { SessionUsageUpdate } from 'acp-extension-core';
@@ -56,6 +59,7 @@ import type { Logger } from '@/utils/logger';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import {
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
@@ -318,7 +322,7 @@ const consumeInlineMachineBootstrap = (key: string): E2eeMachineBootstrapReply |
 };
 
 export function createCloudE2eePort(
-  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'logger'> & { token?: string }
+  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'authSiteUrl' | 'logger'> & { token?: string }
 ): CloudE2eePort {
   const displayReports = new Map<string, string>();
   const reportDisplay = (input: { workspaceId: string; credential: string }) => {
@@ -344,7 +348,14 @@ export function createCloudE2eePort(
       });
   };
   const irohRelays = irohRelaysFromEnv();
+  const withTimeoutSignal = (timeoutMs: number, signal?: AbortSignal): AbortSignal => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  };
   const authBaseUrl = normalizeBaseUrl(options.authBaseUrl);
+  const authSiteUrl = normalizeBaseUrl(
+    options.authSiteUrl?.trim() || deriveConvexSiteUrl(authBaseUrl)
+  );
   const fetchImpl = getCliHttpFetch({ logger: options.logger });
   const transientGatewayStatuses = new Set([502, 503, 504]);
   const transientRetryDelaysMs = [60, 150] as const;
@@ -416,6 +427,7 @@ export function createCloudE2eePort(
       .optional(),
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
+    shardHostSuffix: z.string().min(1).max(253).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -448,8 +460,8 @@ export function createCloudE2eePort(
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const inlineMachineComplete = makeInlineMachineComplete();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineMailboxReads = new Map<string, string>();
   const inlineMailboxStatuses = new Map<
@@ -499,13 +511,19 @@ export function createCloudE2eePort(
     },
     ...(options.token === undefined
       ? {
-          completeMachinePairing: async (input: {
-            workspaceId: string;
-            credential: string;
-            pairingSessionId: string;
-          }) => {
+          completeMachinePairing: async (
+            input: {
+              workspaceId: string;
+              credential: string;
+              pairingSessionId: string;
+            },
+            signal?: AbortSignal
+          ) => {
             const reply = await inlineMachineComplete(input, (args) =>
-              client(AbortSignal.timeout(30_000)).mutation(api.e2eeMachinePairing.complete, args)
+              client(withTimeoutSignal(30_000, signal)).mutation(
+                api.e2eeMachinePairing.complete,
+                args
+              )
             );
             if (
               typeof reply === 'object' &&
@@ -548,11 +566,11 @@ export function createCloudE2eePort(
         atStart: result.result.atRetainedStart,
       };
     },
-    getHistory: async (input) => {
+    getHistory: async (input, signal) => {
       let status: number | undefined;
       try {
         const result = e2eeHistoryPageSchema.parse(
-          await client(AbortSignal.timeout(30_000), (value) => {
+          await client(withTimeoutSignal(30_000, signal), (value) => {
             status = value;
           }).action(api.e2eeWorkspaces.history, {
             ...input,
@@ -569,9 +587,9 @@ export function createCloudE2eePort(
         }
       }
     },
-    getContentToken: (input) => getContentToken(input, AbortSignal.timeout(30_000)),
-    readEpochGroup: (input) =>
-      client(AbortSignal.timeout(30_000)).query(api.e2eeEpochStaging.readGroup, {
+    getContentToken: (input, signal) => getContentToken(input, withTimeoutSignal(30_000, signal)),
+    readEpochGroup: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eeEpochStaging.readGroup, {
         workspaceId: input.workspaceId,
         credential: input.credential,
         // Native discovery also retains the publication signer. The wire key
@@ -584,8 +602,8 @@ export function createCloudE2eePort(
         },
         ...(options.token === undefined ? {} : { cliToken: options.token }),
       }),
-    mailboxCall: async (method, input) => {
-      const connection = client(AbortSignal.timeout(30_000));
+    mailboxCall: async (method, input, signal) => {
+      const connection = client(withTimeoutSignal(30_000, signal));
       const common = z.object({ workspaceId: z.string(), credential: z.string() });
       const slot = z.object({
         genesis: z.string(),
@@ -612,15 +630,20 @@ export function createCloudE2eePort(
         case 'put': {
           const parsedPut = common.extend({ id: z.string(), frameHex: z.string() }).parse(input);
           const accessArgs = accessOf(parsedPut);
-          selfStatusCache.invalidateAccess(accessArgs);
-          withinRoundCache.invalidateAccess(accessArgs);
-          const rawReply = await inlineMailboxPut(
-            {
-              ...parsedPut,
-              ...(options.token === undefined ? {} : { cliToken: options.token }),
-            },
-            (args) => connection.mutation(api.e2eeMailbox.put, args)
-          );
+          let rawReply: unknown;
+          try {
+            rawReply = await inlineMailboxPut(
+              {
+                ...parsedPut,
+                ...(options.token === undefined ? {} : { cliToken: options.token }),
+              },
+              (args) => connection.mutation(api.e2eeMailbox.put, args)
+            );
+          } catch (error) {
+            selfStatusCache.invalidateAccess(accessArgs);
+            withinRoundCache.invalidateAccess(accessArgs);
+            throw error;
+          }
           const receipt = e2eeMailboxReplySchemas.put.parse(rawReply);
           if (receipt !== null) {
             cacheBounded(
@@ -730,16 +753,19 @@ export function createCloudE2eePort(
             if (cachedStatus !== undefined) {
               reply = cachedStatus;
             } else {
-              let usedSingle = false;
-              const statusReply = await batchMailboxStatus(
+              if (signal?.aborted) {
+                throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+              }
+              const batchPromise = batchMailboxStatus(
                 { ...accessArgs, slot: parsedStatus.slot },
                 {
-                  single: async (args) => {
-                    usedSingle = true;
-                    return e2eeMailboxReplySchemas.status.parse(
-                      await client(AbortSignal.timeout(30_000)).query(api.e2eeMailbox.status, args)
-                    );
-                  },
+                  single: async (args) =>
+                    e2eeMailboxReplySchemas.status.parse(
+                      await client(withTimeoutSignal(30_000, signal)).query(
+                        api.e2eeMailbox.status,
+                        args
+                      )
+                    ),
                   batch: async (args) =>
                     e2eeMailboxReplySchemas.batchStatus.parse(
                       await client(AbortSignal.timeout(30_000)).query(
@@ -749,12 +775,29 @@ export function createCloudE2eePort(
                     ),
                 }
               );
-              if (usedSingle) {
-                if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
-                  selfStatusCache.set(accessArgs, statusReply);
-                } else {
-                  withinRoundCache.set(accessArgs, statusReply);
-                }
+              const statusReply = signal
+                ? await new Promise<z.infer<typeof e2eeMailboxReplySchemas.status>>(
+                    (resolve, reject) => {
+                      const onAbort = () =>
+                        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                      signal.addEventListener('abort', onAbort, { once: true });
+                      batchPromise.then(
+                        (value) => {
+                          signal.removeEventListener('abort', onAbort);
+                          resolve(value);
+                        },
+                        (error) => {
+                          signal.removeEventListener('abort', onAbort);
+                          reject(error);
+                        }
+                      );
+                    }
+                  )
+                : await batchPromise;
+              if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
+                selfStatusCache.set(accessArgs, statusReply);
+              } else {
+                withinRoundCache.set(accessArgs, statusReply);
               }
               reply = statusReply;
             }
@@ -779,6 +822,11 @@ export function createCloudE2eePort(
         let bucketId: string | undefined;
         const ports = makeLoroStreamsTokenWebPorts({
           credential: Effect.succeed(input.credential),
+          storage: {
+            getItem: () => null,
+            setItem: () => {},
+            removeItem: () => {},
+          },
           fetchImpl: async (_endpoint, init) => {
             const request = z
               .object({ workspaceId: z.string(), rejectedToken: z.string().optional() })
@@ -795,11 +843,16 @@ export function createCloudE2eePort(
           },
         });
         const provider = yield* makeLoroStreamsTokenProvider({
-          endpoint: authBaseUrl,
+          endpoint: input.rpcOnly ? `${authBaseUrl}#e2ee-rpc` : authBaseUrl,
           workspaceId: input.workspaceId,
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
       }),
+    snapshotRoutes: {
+      origin: authSiteUrl,
+      ...(options.token !== undefined ? { cliToken: options.token } : {}),
+      fetch: fetchImpl,
+    },
   };
 }
 
@@ -811,6 +864,22 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
   );
   const serverBaseUrl = normalizeBaseUrl(options.serverBaseUrl);
   const subscriptionClient = new ConvexClient(authBaseUrl);
+  const stopUsageSharingSync = subscriptionClient.onUpdate(
+    api.analytics.getUsageSharingForCliToken,
+    { cliToken: options.token },
+    (enabled: boolean | null) => {
+      if (typeof enabled !== 'boolean') return;
+      try {
+        syncAccountUsageSharing(enabled);
+        if (!enabled) clearCliAnalyticsBuffer();
+      } catch {
+        // Keep current local state if disk write fails.
+      }
+    },
+    () => {
+      // Older backends without the CLI query or transient outages leave local state unchanged.
+    }
+  );
   const notificationService = new NotificationService({
     convexUrl: authBaseUrl,
     cliToken: options.token,
@@ -1049,7 +1118,21 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     runtimeArtifacts: {
       baseUrl: resolveRuntimeArtifactsBaseUrl(options.runtimeArtifactsBaseUrl),
     },
+    ensureCloudMachineAwake: async (request) =>
+      await ensureCloudMachineAwakeForCliToken({
+        cliToken: options.token,
+        workspaceId: request.workspaceId,
+        lodyMachineId: request.machineId,
+        ...(request.requesterUserId !== undefined
+          ? { requesterUserId: request.requesterUserId }
+          : {}),
+        ...(request.localProjectId !== undefined ? { localProjectId: request.localProjectId } : {}),
+        ...(request.callerObservedOffline !== undefined
+          ? { callerObservedOffline: request.callerObservedOffline }
+          : {}),
+      }),
     dispose: async () => {
+      stopUsageSharingSync();
       await githubTokenManagers.shutdownAll();
       await streamsTokens.closeLegacy();
       await subscriptionClient.close();
@@ -1192,33 +1275,33 @@ export function createCloudE2eeMachinePort(options: {
             },
           }
         : {}),
-      getHistory: (input) => {
+      getHistory: (input, signal) => {
         bound(input);
-        return e2ee.getHistory(input);
+        return e2ee.getHistory(input, signal);
       },
-      getContentToken: (input) => {
+      getContentToken: (input, signal) => {
         bound(input);
-        return e2ee.getContentToken(input);
+        return e2ee.getContentToken(input, signal);
       },
       ...(readEpochGroup
         ? {
-            readEpochGroup: (input) => {
+            readEpochGroup: (input, signal) => {
               bound(input);
-              return readEpochGroup(input);
+              return readEpochGroup(input, signal);
             },
           }
         : {}),
       ...(completeMachinePairing
         ? {
-            completeMachinePairing: async (input) => {
+            completeMachinePairing: async (input, signal) => {
               bound(input);
-              await completeMachinePairing(input);
+              await completeMachinePairing(input, signal);
             },
           }
         : {}),
-      mailboxCall: (method, input) => {
+      mailboxCall: (method, input, signal) => {
         bound(input);
-        return e2ee.mailboxCall(method, input);
+        return e2ee.mailboxCall(method, input, signal);
       },
     },
     access: {
@@ -1278,7 +1361,18 @@ export function createCloudRemoteMachinePairingClaim(options: {
       body: originalBody,
       signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
     });
-    if (!response.ok) throw new Error('e2ee_pairing_unavailable_retry_same_command');
+    if (!response.ok) {
+      let code = 'e2ee_pairing_unavailable_retry_same_command';
+      const body = await response.json().catch(() => null);
+      if (body && typeof body === 'object' && 'code' in body && typeof body.code === 'string') {
+        code = body.code;
+      } else if (response.status === 409) {
+        code = 'e2ee_pairing_conflict_create_new_command';
+      } else if (response.status === 410) {
+        code = 'e2ee_pairing_expired_create_new_command';
+      }
+      throw Object.assign(new Error(code), { status: response.status });
+    }
     return response.json();
   };
 }
@@ -1306,4 +1400,63 @@ export async function canReadSessionForCliRequester(input: {
         { ...target, cliToken: token }
       )
     ).allowed;
+}
+
+export async function resolveWorkspaceUserProfileForCli(input: {
+  token: string;
+  workspaceId: string;
+  userId: string;
+  signal?: AbortSignal;
+}): Promise<CloudWorkspaceUserProfile | null> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) return null;
+  const client = new ConvexHttpClient(authUrl, {
+    ...(input.signal
+      ? {
+          fetch: (resource, init) => {
+            const combined =
+              init?.signal && input.signal
+                ? AbortSignal.any([init.signal, input.signal])
+                : (input.signal ?? init?.signal);
+            return fetch(resource, { ...init, signal: combined });
+          },
+        }
+      : {}),
+  });
+  const raw = await client.query(api.auth.getWorkspaceUserProfileForCliToken, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    userId: input.userId,
+  });
+  return raw ?? null;
+}
+
+/**
+ * Remove this machine from its owner's account with the machine's own credential.
+ * Bounded: uninstall continues locally when Lody is unreachable or refuses.
+ */
+export async function deregisterMachineFromCliToken(input: {
+  token: string;
+  machineId: string;
+  timeoutMs?: number;
+}): Promise<{ revokedCredentialCount: number; removedWorkspaceCount: number }> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) throw new Error('Lody is not configured in this build');
+  const signal = AbortSignal.timeout(input.timeoutMs ?? 15_000);
+  const client = new ConvexHttpClient(normalizeBaseUrl(authUrl), {
+    logger: false,
+    fetch: (resource, init) => fetch(resource, { ...init, signal }),
+  });
+  return z
+    .object({
+      revokedCredentialCount: z.number().int().nonnegative(),
+      removedWorkspaceCount: z.number().int().nonnegative(),
+    })
+    .strict()
+    .parse(
+      await client.mutation(api.machines.deregisterMachineFromCliToken, {
+        machineId: input.machineId,
+        cliToken: input.token,
+      })
+    );
 }

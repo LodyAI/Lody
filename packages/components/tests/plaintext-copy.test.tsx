@@ -15,6 +15,8 @@ import {
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { userAtom } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+import * as sessionImageCache from '../src/lib/session-image-cache';
 import {
   workspaceContentModeAtom,
   type WorkspaceContentMode,
@@ -414,7 +416,7 @@ it('does not save the actual PNG after runtime retirement precedes its UI public
 });
 
 it.each([false, true])(
-  'guards the actual PNG dialog and preserves cancelled selection (mobile: %s)',
+  'guards PNG width and preserves the selection and requested width on cancellation (mobile: %s)',
   async (mobile) => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -464,6 +466,28 @@ it.each([false, true])(
       )
     );
     container.append(outside);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(640);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(900);
+    const width = document.querySelector<HTMLInputElement>('input[aria-label="PNG width"]')!;
+    expect(width).not.toBeNull();
+    const enterWidth = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          width,
+          value
+        );
+        width.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await enterWidth('0');
+    expect(width.getAttribute('aria-invalid')).toBe('true');
+    for (const label of ['Copy image', 'Export PNG']) {
+      expect(
+        [...document.querySelectorAll('button')].find((b) => b.textContent === label)?.disabled
+      ).toBe(true);
+    }
+    await enterWidth('1080');
+    expect(width.getAttribute('aria-invalid')).not.toBe('true');
     await answer('Export PNG');
     expect(png.captured).toEqual([]);
     expect(png.saved).toEqual([]);
@@ -479,6 +503,7 @@ it.each([false, true])(
     expect(completed).toEqual([]);
     expect(document.body.textContent).toContain('selected-copy-sentinel');
     png.cancelSave = false;
+    expect(width.value).toBe('1080');
     await answer('Export PNG');
     await answer('Create decrypted copy');
     expect(completed).toEqual(['saved']);
@@ -531,3 +556,151 @@ it.each(['signed-out', 'different-account'] as const)(
     expect(artifacts).toEqual([]);
   }
 );
+
+it('binds share card image resolution to sourceRuntime, disables actions while pending, renders images, and exports', async () => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  Object.defineProperty(document, 'fonts', {
+    configurable: true,
+    value: { ready: Promise.resolve() },
+  });
+  Object.defineProperty(HTMLImageElement.prototype, 'decode', {
+    configurable: true,
+    value: async () => {},
+  });
+  vi.stubGlobal(
+    'createImageBitmap',
+    vi.fn(async () => ({ width: 200, height: 100, close: () => {} }))
+  );
+
+  const pendingBlob = Promise.withResolvers<Blob>();
+  const getBlobSpy = vi
+    .spyOn(sessionImageCache, 'getSessionImageBlob')
+    .mockImplementation(() => pendingBlob.promise);
+
+  const host = runtime('plaintext');
+  const otherHost = { ...runtime('plaintext'), workspaceId: 'other-workspace' as WorkspaceId };
+  const { store } = setup(host);
+  store.set(currentWorkspaceIdAtom, 'other-workspace' as WorkspaceId);
+  store.set(runtimeAtom, otherHost);
+
+  const completed: string[] = [];
+  await act(async () =>
+    root.render(
+      <PlatformContext.Provider value={cloudPlatform}>
+        <Provider store={store}>
+          <ChatShareImageDialog
+            open
+            onOpenChange={() => {}}
+            sourceRuntime={host}
+            session={{ id: 'selected', title: 'Shots' } as SessionMeta}
+            messages={[
+              {
+                id: 'm1',
+                role: 'user',
+                text: 'Look at this screenshot',
+                images: [
+                  {
+                    imageId: 'shot-1',
+                    mimeType: 'image/png',
+                    sizeBytes: 100,
+                    width: 200,
+                    height: 100,
+                  },
+                ],
+              },
+            ]}
+            onCompleted={(action) => {
+              completed.push(action);
+            }}
+          />
+        </Provider>
+      </PlatformContext.Provider>
+    )
+  );
+
+  const copyButton = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Copy image')
+  );
+  const exportButton = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Export PNG')
+  );
+  expect(copyButton?.disabled).toBe(true);
+  expect(exportButton?.disabled).toBe(true);
+  expect(getBlobSpy).toHaveBeenCalledTimes(1);
+  expect(getBlobSpy.mock.calls[0]?.[0].workspaceId).toBe('workspace');
+
+  await act(async () => {
+    pendingBlob.resolve(new Blob(['img:200x100'], { type: 'image/png' }));
+  });
+  await vi.waitFor(() => {
+    expect([...document.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toContain(
+      'data:image/png;base64,aW1nOjIwMHgxMDA='
+    );
+  });
+
+  await act(async () => {
+    store.set(currentWorkspaceIdAtom, 'workspace' as WorkspaceId);
+    store.set(runtimeAtom, host);
+  });
+  expect(getBlobSpy).toHaveBeenCalledTimes(1);
+  expect(exportButton?.disabled).toBe(false);
+
+  await answer('Export PNG');
+  expect(completed).toEqual(['saved']);
+  expect(png.saved).toHaveLength(1);
+  expect(png.saved[0]?.content).toContain('Look at this screenshot');
+});
+
+it('shows empty state and disables actions when an image-only selection loses every screenshot', async () => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const host = runtime('plaintext');
+  const { store } = setup(host);
+
+  await act(async () =>
+    root.render(
+      <PlatformContext.Provider value={cloudPlatform}>
+        <Provider store={store}>
+          <ChatShareImageDialog
+            open
+            onOpenChange={() => {}}
+            sourceRuntime={host}
+            session={{ id: 'selected', title: 'Shots' } as SessionMeta}
+            messages={[
+              {
+                id: 'm1',
+                role: 'user',
+                text: '',
+                images: [{ imageId: 'missing', mimeType: 'image/png', sizeBytes: 100 }],
+              },
+            ]}
+            imageResolver={async () => null}
+          />
+        </Provider>
+      </PlatformContext.Provider>
+    )
+  );
+
+  const copyButton = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Copy image')
+  );
+  const exportButton = [...document.querySelectorAll('button')].find((b) =>
+    b.textContent?.includes('Export PNG')
+  );
+  expect(document.body.textContent).toContain('No conversation to share');
+  expect(copyButton?.disabled).toBe(true);
+  expect(exportButton?.disabled).toBe(true);
+});

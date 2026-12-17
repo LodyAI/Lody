@@ -11,8 +11,34 @@ export const LODY_OPERATION_DEFAULT_DEADLINE_SECONDS = 86_400;
 export const LODY_OPERATION_MIN_DEADLINE_SECONDS = 60;
 export const LODY_OPERATION_MAX_DEADLINE_SECONDS = 604_800;
 export const LODY_OPERATION_COMMAND_MAX_BYTES = 256 * 1024;
-export const LODY_OPERATION_COMPLETION_MAX_BYTES = 64 * 1024;
+export const LODY_OPERATION_COMPLETION_MAX_BYTES = 128 * 1024;
 export const LODY_MAX_CHAIN_DEPTH = 16;
+/** Dispatches from a Turn at or beyond this depth report the remaining chain budget. */
+export const LODY_CHAIN_DEPTH_SOFT_LIMIT = 8;
+
+/** Remaining causal chain budget reported to the dispatching Agent past the soft limit. */
+export type LodyChainBudget = {
+  /** Depth of the delegated target Turn this Operation starts. */
+  hop: number;
+  max: number;
+  /** Further hops the chain may take after `hop`. */
+  remaining: number;
+  warning: string;
+};
+
+export const describeLodyChainBudget = (
+  initiatorChainDepth: number
+): LodyChainBudget | undefined => {
+  if (initiatorChainDepth < LODY_CHAIN_DEPTH_SOFT_LIMIT) return undefined;
+  const hop = initiatorChainDepth + 1;
+  const remaining = Math.max(0, LODY_MAX_CHAIN_DEPTH - hop);
+  return {
+    hop,
+    max: LODY_MAX_CHAIN_DEPTH,
+    remaining,
+    warning: `This delegation chain is at hop ${hop} of ${LODY_MAX_CHAIN_DEPTH}; ${remaining} hops remain. Each delegated Turn uses one hop, and a Turn at hop ${LODY_MAX_CHAIN_DEPTH} cannot create Sessions or send chats.`,
+  };
+};
 
 export const LodyOperationIdSchema = z
   .string()
@@ -39,23 +65,51 @@ export const LodyErrorSchema = z
 export type LodyError = z.infer<typeof LodyErrorSchema>;
 
 const OperationTargetSchema = z.object({ sessionId: z.string(), userTurnId: z.string() }).strict();
+const CharacterOffsetSchema = z.number().int().nonnegative();
 const OperationOutputPreviewSchema = z
   .object({
-    text: z.string(),
     truncated: z.literal(true).optional(),
+    totalChars: CharacterOffsetSchema.optional(),
+    omitted: z
+      .object({ from: CharacterOffsetSchema, to: CharacterOffsetSchema })
+      .strict()
+      .optional(),
+    continue: z
+      .object({ sessionId: z.string(), turnId: z.string(), offset: CharacterOffsetSchema })
+      .strict()
+      .optional(),
+    text: z.string(),
     omittedBytes: z.number().int().nonnegative().optional(),
   })
   .strict();
 
-export const LodyOperationItemSchema = z.discriminatedUnion('status', [
-  z
-    .object({
-      status: z.literal('active'),
-      label: z.string().optional(),
-      target: OperationTargetSchema,
-      inputDurable: z.boolean(),
-    })
-    .strict(),
+export const LodyOperationItemSchema = z.union([
+  z.discriminatedUnion('status', [
+    z
+      .object({
+        status: z.literal('active'),
+        label: z.string().optional(),
+        target: OperationTargetSchema,
+        inputDurable: z.boolean(),
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('failed'),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+        error: LodyErrorSchema,
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('cancelled'),
+        cancellationReason: z.literal('user_stop').optional(),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+      })
+      .strict(),
+  ]),
   z
     .object({
       status: z.literal('succeeded'),
@@ -67,18 +121,10 @@ export const LodyOperationItemSchema = z.discriminatedUnion('status', [
     .strict(),
   z
     .object({
-      status: z.literal('failed'),
+      status: z.literal('succeeded'),
       label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
-      error: LodyErrorSchema,
-    })
-    .strict(),
-  z
-    .object({
-      status: z.literal('cancelled'),
-      cancellationReason: z.literal('user_stop').optional(),
-      label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
+      target: OperationTargetSchema,
+      standalone: z.literal(true),
     })
     .strict(),
 ]);
@@ -117,10 +163,7 @@ export type LodyOperationKind =
   | 'session_chat'
   | 'session_chat_many';
 
-export type OperationProgressKind = Extract<
-  LodyOperationKind,
-  'session_create' | 'session_create_many'
->;
+export type OperationProgressKind = LodyOperationKind;
 
 export type OperationProgressStatus = 'created' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -150,9 +193,18 @@ export type LodyOperationItemTarget = {
   userTurnId: string;
 };
 
+/**
+ * Keys are written in this order so a reader that keeps only the start of the JSON still
+ * sees the omitted range and the `lody_session_history` read that returns it. Offsets
+ * count Unicode code points. Previews stored before this shape carry only `truncated`
+ * and `omittedBytes`.
+ */
 export type LodyOperationOutputPreview = {
-  text: string;
   truncated?: true;
+  totalChars?: number;
+  omitted?: { from: number; to: number };
+  continue?: { sessionId: string; turnId: string; offset: number };
+  text: string;
   omittedBytes?: number;
 };
 
@@ -167,8 +219,18 @@ export type LodyOperationItemResult =
       status: 'succeeded';
       label?: string;
       target: LodyOperationItemTarget;
+      standalone?: undefined;
       assistantTurnId: string;
       output?: LodyOperationOutputPreview;
+    }
+  | {
+      status: 'succeeded';
+      label?: string;
+      target: LodyOperationItemTarget;
+      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
+      standalone: true;
+      assistantTurnId?: undefined;
+      output?: undefined;
     }
   | {
       status: 'failed';
@@ -210,6 +272,7 @@ export type LodyOperationSnapshot =
       deadlineAt: string;
       progress?: { totalItems: number; terminalItems: number };
       items: LodyOperationItemResult[];
+      chainBudget?: LodyChainBudget;
     }
   | {
       id: string;
@@ -219,6 +282,7 @@ export type LodyOperationSnapshot =
       deadlineAt: string;
       finishedAt: string;
       completion: LodyOperationCompletion;
+      chainBudget?: LodyChainBudget;
     };
 
 export type FrozenOperationContinuationConfig = {

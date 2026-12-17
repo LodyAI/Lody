@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { WorkspaceProject } from '@lody/shared';
+import type { LocalProjectId, MachineId, WorkspaceProject } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
@@ -40,10 +40,14 @@ export function ProjectEditorHost() {
   const [removing, setRemoving] = useState(false);
   // Belongs to the open create editor; a later request replaces or clears it.
   const onCreatedRef = useRef<((projectId: string) => void) | undefined>(undefined);
+  const onFolderReadyRef = useRef<
+    ((folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void) | undefined
+  >(undefined);
 
   useEffect(() => {
     if (!request) return;
     onCreatedRef.current = request.kind === 'create' ? request.onCreated : undefined;
+    onFolderReadyRef.current = request.kind === 'create' ? request.onFolderReady : undefined;
     if (request.kind === 'edit' || request.kind === 'delete') {
       const project = projects.find((candidate) => candidate.id === request.projectId);
       if (!project) {
@@ -65,6 +69,7 @@ export function ProjectEditorHost() {
       seed
         ? {
             ...created,
+            seed: { sourceKey: request.seedSourceKey!, label: request.seedName ?? seed.label },
             value: addProjectGroupMember(
               { ...EMPTY_PROJECT_GROUP_FORM_VALUE, name: request.seedName ?? seed.label },
               resolveProjectEditorSource(request.seedSourceKey!, seed),
@@ -98,6 +103,7 @@ export function ProjectEditorHost() {
         onSaved={(project, { created }) => {
           if (created) onCreatedRef.current?.(project.id);
         }}
+        onFolderReady={(folder) => onFolderReadyRef.current?.(folder)}
       />
       <AlertDialog.Root
         open={pendingRemoval !== null}

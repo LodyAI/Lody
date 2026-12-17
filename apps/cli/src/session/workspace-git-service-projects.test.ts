@@ -2,7 +2,7 @@ import { worktreeGitLegacy } from './worktree/git-execution-legacy';
 import { archiveProjectGroup } from './worktree/project-worktree-archive';
 import { existsSync } from 'node:fs';
 import { materializeProjectGroup } from './worktree/project-worktrees';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +57,72 @@ describe('WorkspaceGitService', () => {
       allChangesDiffStats: { files: 3, allChange: null },
     });
     expect(meta.get(owner)?.diffStats).toEqual({ allChange: { add: 5, del: 3, files: 3 } });
+  });
+
+  it('identifies every failed project directory and preserves ready worktrees for retry', async () => {
+    await withRepo(async (web, git) => {
+      await git([
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '--allow-empty',
+        '-m',
+        'base',
+      ]);
+      const data = await realpath(await mkdtemp(join(tmpdir(), 'multi-git-group-')));
+      vi.stubEnv('LODY_DATA_DIR', data);
+      try {
+        const { meta, workspaceDocument } = fixture();
+        const run = projectRun();
+        const missing = ['api', 'docs'];
+        const root = (id: string) => (id === 'web' ? web : join(data, id));
+        for (const [o, id] of ['web', 'api', 'worker', 'docs'].entries()) {
+          if (id !== 'web') await git(['clone', web, root(id)]);
+          run.members[id as keyof typeof run.members] = {
+            o,
+            src: { kind: 'local', machineId: 'machine' as never, localProjectId: id as never },
+            placement: { kind: 'root', dir: id },
+            path: id,
+            base: missing.includes(id) ? `missing-${id}` : 'HEAD',
+          };
+        }
+        meta.set(owner, { projectRun: run, machineId: 'machine' as never });
+        const options = {
+          sessionId: owner,
+          machineId: 'machine',
+          workspaceDocument,
+          supportsAdditionalDirectories: true,
+          logger: { debug() {}, info() {}, warn() {}, trace() {} } as unknown as Logger,
+          resolveLocalRoot: async (id: string) => root(id),
+          brokerAuth: async () => undefined,
+          setup: async () => {},
+        };
+        const error = await materializeProjectGroup(options).catch((cause: unknown) => cause);
+        if (!(error instanceof AggregateError)) throw error;
+        expect(error.errors.map((cause: Error) => cause.message)).toEqual([
+          expect.stringContaining('missing-api'),
+          expect.stringContaining('missing-docs'),
+        ]);
+        expect(error.message).toMatch(/api: branch not found.*docs: branch not found/i);
+        expect(error.message).not.toContain('missing-');
+        const ready = Object.values(meta.get(owner)!.projectRun!.members).filter(
+          (member) => member.branch
+        );
+        expect(ready.map((member) => member.path)).toEqual(['web', 'worker']);
+        for (const id of missing) await git(['-C', root(id), 'branch', `missing-${id}`, 'HEAD']);
+        const prepared = await materializeProjectGroup(options);
+        expect(Object.values(prepared.run.members).every((member) => member.branch)).toBe(true);
+        for (const member of ready) {
+          expect(
+            await git(['-C', join(prepared.workdir, member.path), 'branch', '--show-current'])
+          ).toBe(member.branch + '\n');
+        }
+      } finally {
+        await rm(data, { recursive: true, force: true });
+      }
+    });
   });
 
   it('reconciles group aggregates and preserves other owner fields', async () => {
@@ -242,4 +308,63 @@ describe('WorkspaceGitService', () => {
     },
     180_000
   );
+
+  it('starts a local Project member from its fetched remote and reports the newer base', async () => {
+    await withRepo(async (web, git) => {
+      const commit = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit'];
+      await git([...commit, '--allow-empty', '-m', 'base']);
+      await git(['checkout', '-B', 'main']);
+      const data = await mkdtemp(join(tmpdir(), 'local-fetch-group-'));
+      const docs = await mkdtemp(join(tmpdir(), 'local-fetch-docs-'));
+      const remote = join(data, 'remote.git');
+      const teammate = join(data, 'teammate');
+      vi.stubEnv('LODY_DATA_DIR', data);
+      try {
+        await git(['init', '--bare', '-b', 'main', remote]);
+        await git(['remote', 'add', 'origin', remote]);
+        await git(['push', '-u', 'origin', 'main']);
+        await git(['clone', remote, teammate]);
+        await git(['-C', teammate, ...commit, '--allow-empty', '-m', 'teammate']);
+        await git(['-C', teammate, 'push', 'origin', 'main']);
+        const pushed = (await git(['-C', teammate, 'rev-parse', 'HEAD'])).trim();
+
+        const { meta, workspaceDocument } = fixture();
+        const run = projectRun();
+        for (const [id, member] of Object.entries(run.members)) {
+          member.src = {
+            kind: 'local',
+            machineId: 'machine' as never,
+            localProjectId: id as never,
+          };
+        }
+        meta.set(owner, { projectRun: run, machineId: 'machine' as never });
+        const warnings: string[] = [];
+        const prepared = await materializeProjectGroup({
+          sessionId: owner,
+          machineId: 'machine',
+          workspaceDocument,
+          supportsAdditionalDirectories: true,
+          logger: { debug() {}, info() {}, warn() {}, trace() {} } as unknown as Logger,
+          resolveLocalRoot: async (id: string) => (id === 'web' ? web : docs),
+          brokerAuth: async () => undefined,
+          setup: async () => {},
+          onAgentWarning: (warning) => warnings.push(warning.message),
+        });
+
+        const member = prepared.run.members['web' as keyof typeof prepared.run.members]!;
+        expect(member.base).toBe('refs/remotes/origin/main');
+        const head = await worktreeGitLegacy.run({
+          cwd: join(prepared.workdir, 'web'),
+          args: ['rev-parse', 'HEAD'],
+        });
+        expect(head).toBe(pushed);
+        expect(warnings).toEqual([
+          'web: Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        ]);
+      } finally {
+        await rm(data, { recursive: true, force: true });
+        await rm(docs, { recursive: true, force: true });
+      }
+    });
+  }, 180_000);
 });

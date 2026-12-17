@@ -254,13 +254,7 @@ export class DesktopLogin {
       try {
         const session = await Promise.race([operation, timeout])
         if (this.attempt !== attempt) return
-        this.update({ phase: 'authenticated', session, error: null, errorDetail: null })
-        // Post-login services (such as CLI restart) cannot undo authentication.
-        try {
-          this.dependencies.authenticated(session)
-        } catch {
-          /* best effort */
-        }
+        this.publishAuthenticated(session)
       } catch (error) {
         if (this.attempt !== attempt) return
         if (timedOut) {
@@ -281,6 +275,16 @@ export class DesktopLogin {
     if (this.completion === completion) this.completion = null
   }
 
+  publishAuthenticated(session: ElectronAuthCallbackSession): void {
+    this.update({ phase: 'authenticated', session, error: null, errorDetail: null })
+    // Post-login services (such as CLI restart) cannot undo authentication.
+    try {
+      this.dependencies.authenticated(session)
+    } catch {
+      /* best effort */
+    }
+  }
+
   cancel(): void {
     this.clearTimer()
     this.attempt?.controller.abort()
@@ -293,9 +297,9 @@ export function readDesktopLoginCallback(url: string, protocol = 'lody'): string
   try {
     const parsed = new URL(url)
     if (
-      parsed.protocol !== `${protocol}:` ||
+      parsed.protocol !== `${protocol.toLowerCase()}:` ||
       parsed.hostname !== 'auth' ||
-      parsed.pathname !== '/callback' ||
+      parsed.pathname.replace(/\/$/, '') !== '/callback' ||
       parsed.search
     )
       return null

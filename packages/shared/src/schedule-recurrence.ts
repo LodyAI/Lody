@@ -524,6 +524,7 @@ export function applyScheduleEditProposal(
     overlapPolicy: current.overlapPolicy,
     agent: current.agent,
     ...(current.project ? { project: current.project } : {}),
+    ...(current.mcpServerIds !== undefined ? { mcpServerIds: current.mcpServerIds } : {}),
     destination: current.destination,
     retryPolicy: current.retryPolicy,
   };

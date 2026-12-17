@@ -24,6 +24,25 @@
   "rules": {},
   "overrides": [
     {
+      "files": [
+        "**/*.tsx",
+        "**/*.jsx",
+        "packages/components/**/*.ts",
+        "packages/ui/**/*.ts",
+        "packages/platform/**/*.ts",
+        "packages/plugin-sdk/**/*.ts",
+        "packages/e2ee-client/**/*.ts",
+        "packages/code-review-helper/**/*.ts",
+        "apps/electron/src/renderer/**/*.ts",
+        "apps/mobile-capacitor/**/*.ts",
+        "site-docs/**/*.ts"
+      ],
+      "plugins": ["react"],
+      "rules": {
+        "react/rules-of-hooks": "error"
+      }
+    },
+    {
       "files": ["packages/components/src/**/*.ts", "packages/components/src/**/*.tsx"],
       "rules": {
         "no-restricted-imports": [

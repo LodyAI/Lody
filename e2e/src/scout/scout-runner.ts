@@ -105,7 +105,7 @@ async function setupJourney(
   const harness = new ElectronHarness(artifacts);
   let fixture: WorkSessionFixture | null = null;
   try {
-    await harness.launch();
+    await harness.launch({ forceOnboarding: true, telemetry: true });
     if (!harness.page) throw new Error('Electron did not open a main window');
     const onboarding = new OnboardingPage(harness.page);
     await onboarding.waitForLocalBootstrap();

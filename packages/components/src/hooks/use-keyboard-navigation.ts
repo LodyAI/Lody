@@ -14,6 +14,7 @@ import { toggleNavigationSidebarAtom } from '@/atoms/layout-state';
 import {
   commands,
   getCommandKeybindings,
+  isPreviewFocusCaptured,
   useCommand,
   type ShortcutCommandId,
 } from '@/lib/commands';
@@ -253,6 +254,7 @@ export function useKeyboardNavigation(): void {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
+        isPreviewFocusCaptured() ||
         event.key !== 'c' ||
         event.altKey ||
         event.ctrlKey ||

@@ -1,13 +1,40 @@
 name: Nightly cloud clients
 on:
   schedule:
-    - cron: 0 18 * * *
-  workflow_dispatch: null
+    # 10:00 AM Beijing Time (Asia/Shanghai, UTC+8)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Release mode (verified = full E2E + validate; emergency = skip all tests and validate; gate-only = run validate and E2E without publishing)
+        type: choice
+        required: true
+        default: verified
+        options:
+          - verified
+          - emergency
+          - gate-only
+      expected_sha:
+        description: Optional 40-char commit SHA on main to freeze and publish
+        type: string
+        required: false
+        default: ''
+      reason:
+        description: Audit reason (required when mode=emergency)
+        type: string
+        required: false
+        default: ''
+      harness_ref:
+        description: Private self-host E2E harness branch, tag or SHA (try fixture changes with mode=gate-only before merging them)
+        type: string
+        required: false
+        default: main
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: lody-desktop-nightly
+  # A gate-only trial must not hold the publishing lock.
+  group: lody-desktop-nightly${{ inputs.mode == 'gate-only' && '-gate-only' || '' }}
   queue: max
   cancel-in-progress: false
 jobs:
@@ -20,6 +47,8 @@ jobs:
       private-sha: ${{ steps.candidate.outputs.private-sha }}
       oss-sha: ${{ steps.candidate.outputs.oss-sha }}
       publish: ${{ steps.candidate.outputs.publish }}
+      mode: ${{ steps.candidate.outputs.mode }}
+      skip-validate: ${{ steps.candidate.outputs.skip-validate }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -36,11 +65,19 @@ jobs:
         with:
           name: nightly-candidate-${{ github.run_id }}
           path: candidate
+      - name: Reject an unmerged harness for a publishing run
+        if: inputs.harness_ref != '' && inputs.harness_ref != 'main' && inputs.mode != 'gate-only'
+        run: |-
+          echo '::error::harness_ref selects an unmerged harness and is accepted only with mode=gate-only.'
+          exit 1
       - name: Admit and freeze source pair
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
           NIGHTLY_BUILD_NUMBER_OFFSET: ${{ vars.NIGHTLY_BUILD_NUMBER_OFFSET }}
+          NIGHTLY_RELEASE_MODE: ${{ inputs.mode == 'gate-only' && 'verified' || inputs.mode || 'verified' }}
+          NIGHTLY_EXPECTED_SHA: ${{ inputs.expected_sha || '' }}
+          NIGHTLY_RELEASE_REASON: ${{ inputs.reason || '' }}
         run: |-
           mkdir -p candidate
           node .github/scripts/nightly-cloud-source.mjs candidate/candidate.json
@@ -56,6 +93,7 @@ jobs:
     needs:
       - candidate
       - validate
+      - e2e-gate
     runs-on: ubuntu-latest
     environment: cloud-nightly
     outputs:
@@ -92,10 +130,26 @@ jobs:
           STABLE_ELECTRON_VERSION_URL: ${{ vars.STABLE_ELECTRON_VERSION_URL }}
           VITE_ELECTRON_UPDATE_URL: ${{ vars.ELECTRON_UPDATE_URL_NIGHTLY }}
         run: node apps/electron/nightly-release.mjs prepare candidate/candidate.json
-    if: needs.candidate.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      inputs.mode != 'gate-only' &&
+      needs.candidate.result == 'success' &&
+      needs.candidate.outputs.publish == 'true' &&
+      needs.e2e-gate.outputs.preempted != 'true' &&
+      ((needs.validate.result == 'success' && needs.e2e-gate.result == 'success') ||
+      (needs.validate.result == 'skipped' && needs.e2e-gate.result == 'skipped' && needs.candidate.outputs.skip-validate == 'true'))
+  e2e-gate:
+    needs: candidate
+    if: needs.candidate.outputs.publish == 'true' && needs.candidate.outputs.skip-validate != 'true'
+    uses: ./.github/workflows/release-e2e-gate.yml
+    with:
+      source-sha: ${{ needs.candidate.outputs.oss-sha }}
+      target-environment: cloud-nightly
+      harness-ref: ${{ inputs.harness_ref || 'main' }}
+    secrets: inherit
   validate:
     needs: candidate
-    if: needs.candidate.outputs.publish == 'true'
+    if: needs.candidate.outputs.publish == 'true' && needs.candidate.outputs.skip-validate != 'true'
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: --max-old-space-size=6144
@@ -146,27 +200,16 @@ jobs:
           - typecheck-desktop-cli
           - typecheck-mobile
     name: validate (${{ matrix.check }})
-  build:
+  compile-desktop:
     needs:
       - candidate
       - prepare
-      - validate
     if: needs.prepare.outputs.publish == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: mac
-          - os: windows-2022
-            target: win
-          - os: ubuntu-latest
-            target: linux
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     environment: cloud-nightly
-    env:
+    outputs:
+      artifact-id: ${{ steps.cached.outputs.id || steps.upload.outputs.artifact-id }}
+    env: &desktop-build-env
       LODY_ENV: production
       LODY_RELEASE_CHANNEL: nightly
       LODY_NIGHTLY_VERSION: ${{ needs.prepare.outputs.version }}
@@ -191,6 +234,89 @@ jobs:
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
     steps:
+      - name: Find immutable desktop compilation from an earlier attempt
+        id: cached
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: nightly-desktop-compilation-${{ github.run_id }}
+        run: |
+          artifact_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" |
+            jq -sr --arg name "$ARTIFACT_NAME" '[.[].artifacts[] | select(.name == $name)] | if length == 0 then "" elif length != 1 or .[0].expired then error("Ambiguous or expired desktop compilation") else .[0].id end')"
+          echo "id=${artifact_id}" >> "$GITHUB_OUTPUT"
+        shell: bash
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.cached.outputs.id == ''
+        with:
+          ref: ${{ needs.candidate.outputs.private-sha }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.cached.outputs.id == ''
+        with:
+          name: nightly-candidate-${{ github.run_id }}
+          path: candidate
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: steps.cached.outputs.id == ''
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.cached.outputs.id == ''
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: steps.cached.outputs.id == ''
+        with:
+          bun-version: 1.4.4
+      - name: Install compilation dependencies
+        if: steps.cached.outputs.id == ''
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+        run: corepack pnpm install --frozen-lockfile --prefer-offline
+      - name: Export frozen identity
+        if: steps.cached.outputs.id == ''
+        run: node apps/electron/nightly-candidate.mjs export candidate/candidate.json
+      - name: Compile and archive desktop bundles
+        if: steps.cached.outputs.id == ''
+        run: |
+          corepack pnpm --dir apps/electron build:cli
+          corepack pnpm --dir apps/electron build:app
+          tar --exclude='*.map' -czf desktop-compilation.tar.gz apps/electron/out apps/cli/dist
+          sha256sum desktop-compilation.tar.gz > desktop-compilation.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload
+        if: steps.cached.outputs.id == ''
+        with:
+          name: nightly-desktop-compilation-${{ github.run_id }}
+          path: |
+            desktop-compilation.tar.gz
+            desktop-compilation.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+  build:
+    needs:
+      - candidate
+      - prepare
+      - compile-desktop
+    if: needs.prepare.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: mac-arm64
+          - os: macos-15
+            target: mac-x64
+          - os: windows-2022
+            target: win
+          - os: ubuntu-latest
+            target: linux
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    environment: cloud-nightly
+    env: *desktop-build-env
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.candidate.outputs.private-sha }}
@@ -206,7 +332,19 @@ jobs:
           node-version: 22.23.4
           cache: pnpm
       - name: Install exact composition dependencies
-        run: corepack pnpm install --frozen-lockfile --prefer-offline
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET}" == "win" || "${TARGET}" == "linux-arm64" ]]; then
+            corepack pnpm install --frozen-lockfile --prefer-offline
+          else
+            corepack pnpm --filter '{./apps/electron}...' --filter '{./apps/cli}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+          fi
       - name: Export frozen identity
         id: identity
         run: |
@@ -243,23 +381,38 @@ jobs:
         with:
           bun-version: 1.4.4
         if: steps.cached.outputs.id == '0'
-      - name: Build native Windows and Linux installers
-        if: steps.cached.outputs.id == '0' && matrix.target != 'mac'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
+        with:
+          artifact-ids: ${{ needs.compile-desktop.outputs.artifact-id }}
+          path: desktop-compilation
+          merge-multiple: true
+      - name: Restore desktop bundles and stage native CLI dependencies
+        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
+        run: |
+          (cd desktop-compilation && shasum -a 256 -c desktop-compilation.sha256)
+          tar -xzf desktop-compilation/desktop-compilation.tar.gz
+          corepack pnpm --dir apps/electron sync:cli
+      - name: Compile bundles on Windows and Linux arm64
+        if: steps.cached.outputs.id == '0' && (matrix.target == 'win' || matrix.target == 'linux-arm64')
+        run: corepack pnpm --dir apps/electron build
+      - name: Package native Windows and Linux installers
+        if: steps.cached.outputs.id == '0' && !startsWith(matrix.target, 'mac')
         env:
           TARGET: ${{ matrix.target }}
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
         run: |
-          corepack pnpm --dir apps/electron build
           corepack pnpm --dir apps/electron "package:nightly:${TARGET}"
           node apps/electron/nightly-artifacts.mjs stage "$TARGET" candidate/candidate.json release-assets
       - name: Prepare macOS Passkey credentials and native addons (nightly)
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           LODY_PASSKEY_EXPECTED_APP_ID: YTRMX32C99.ai.lody.desktop.nightly
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64:-}" ]]; then
@@ -267,8 +420,8 @@ jobs:
             exit 0
           fi
           bash .github/scripts/prepare-macos-passkey.sh
-      - name: Build, sign and notarize directly on native macOS
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+      - name: Package, sign and notarize on macOS
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
@@ -278,6 +431,7 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          PACKAGE_SCRIPT: ${{ matrix.target == 'mac-arm64' && 'package:nightly:mac:arm64' || 'package:nightly:mac:x64' }}
         run: >
           set -euo pipefail
 
@@ -295,14 +449,14 @@ jobs:
 
           unset APPLE_API_KEY_P8
 
-          APPLE_API_KEY="${key_file}" bash .github/scripts/observe-macos-build.sh corepack pnpm --dir apps/electron
-          build && APPLE_API_KEY="${key_file}" bash .github/scripts/observe-macos-build.sh corepack pnpm --dir
-          apps/electron package:nightly:mac
+          APPLE_API_KEY="${key_file}" bash .github/scripts/observe-macos-build.sh corepack pnpm --dir
+          apps/electron run "${PACKAGE_SCRIPT}"
       - name: Verify signed and notarized macOS archives
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           NIGHTLY_VERSION: ${{ steps.identity.outputs.version }}
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ "${LODY_ENABLE_PASSKEY:-}" == "1" ]]; then
@@ -315,7 +469,7 @@ jobs:
           fi
           verify_dir="$(mktemp -d "${RUNNER_TEMP}/nightly-signature.XXXXXX")"
           trap 'rm -rf "${verify_dir}"' EXIT
-          for arch in arm64 x64; do
+          for arch in ${LODY_PASSKEY_ARCHES}; do
             archive="apps/electron/dist/Lody-${NIGHTLY_VERSION}-${arch}-nightly.zip"
             app="${verify_dir}/${arch}/Lody Nightly.app"
             ditto -x -k "${archive}" "${verify_dir}/${arch}"
@@ -324,9 +478,10 @@ jobs:
             xcrun stapler validate "${app}"
           done
       - name: Sign arm64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-arm64'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
+          delta-compression: lzfse
           appcast-url: ${{ steps.identity.outputs.update-url }}/arm64/appcast.xml
           archive-dir: ${{ runner.temp }}/nightly-sparkle-arm64
           dist-dir: apps/electron/dist
@@ -339,9 +494,10 @@ jobs:
           current-version: ${{ steps.identity.outputs.version }}
           current-build-version: ${{ steps.identity.outputs.native-version }}
       - name: Sign x64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-x64'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
+          delta-compression: lzfse
           appcast-url: ${{ steps.identity.outputs.update-url }}/x64/appcast.xml
           archive-dir: ${{ runner.temp }}/nightly-sparkle-x64
           dist-dir: apps/electron/dist
@@ -356,7 +512,7 @@ jobs:
       - name: Stage and verify signed macOS assets
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         run: node apps/electron/nightly-artifacts.mjs stage ${{ matrix.target }} candidate/candidate.json release-assets
       - name: Verify cached release assets
         env:
@@ -366,6 +522,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: nightly-build-${{ github.run_id }}-${{ matrix.target }}
           path: release-assets/
           if-no-files-found: error
@@ -377,32 +534,20 @@ jobs:
     needs:
       - candidate
       - prepare
-      - validate
     if: needs.prepare.outputs.publish == 'true'
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     environment: cloud-nightly
     env:
       LODY_ENV: production
       NODE_OPTIONS: --max-old-space-size=8192
       LODY_NIGHTLY_VERSION: ${{ needs.prepare.outputs.version }}
-      LODY_AUTH_URL: ${{ vars.LODY_AUTH_URL }}
-      LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
-      LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
-      SITE_URL: ${{ vars.SITE_URL }}
-      VITE_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
-      VITE_CONVEX_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL || vars.LODY_AUTH_URL }}
-      VITE_CONVEX_DEPLOY_URL: ${{ vars.LODY_AUTH_URL }}
-      VITE_SITE_URL: ${{ vars.SITE_URL }}
-      VITE_SESSION_SHARE_ORIGIN: ${{ vars.VITE_SESSION_SHARE_ORIGIN }}
-      VITE_GITHUB_APP_NAME: ${{ vars.VITE_GITHUB_APP_NAME }}
-      VITE_ONESIGNAL_APP_ID: ${{ vars.VITE_ONESIGNAL_APP_ID || vars.ONESIGNAL_APP_ID }}
-      VITE_ONESIGNAL_SAFARI_WEB_ID: ${{ vars.VITE_ONESIGNAL_SAFARI_WEB_ID || vars.ONESIGNAL_SAFARI_WEB_ID }}
-      VITE_PUBLIC_POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
-      VITE_PUBLIC_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
-      VITE_VIBELOFT_WEB_AUTH_KEY: ${{ vars.VITE_VIBELOFT_WEB_AUTH_KEY }}
-      VITE_LORO_STREAMS_WS_ENABLED: '1'
-      LODY_PLATFORM: cloud
-      VITE_LODY_PLATFORM: cloud
+      CONVEX_URL: ${{ vars.LODY_AUTH_URL }}
+      CONVEX_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL || vars.LODY_AUTH_URL }}
+      CF_WORKER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
+      LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
+      LODY_ONESIGNAL_APP_ID: ${{ vars.VITE_ONESIGNAL_APP_ID || vars.ONESIGNAL_APP_ID }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -413,24 +558,11 @@ jobs:
         with:
           name: nightly-candidate-${{ github.run_id }}
           path: candidate
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.23.4
-          cache: pnpm
-      - name: Setup Java
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            apps/mobile-capacitor/android/**/*.gradle*
-            apps/mobile-capacitor/android/gradle/wrapper/gradle-wrapper.properties
-      - name: Install exact composition dependencies
-        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
-        env:
-          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          cache: npm
+          cache-dependency-path: apps/mobile/android/runtime/package-lock.json
       - name: Export frozen mobile identity
         run: >
           node --input-type=module <<'JS'
@@ -446,12 +578,12 @@ jobs:
           await appendFile(process.env.GITHUB_ENV,
           `MOBILE_VERSION_NAME=${identity.versionName}\nMOBILE_VERSION_CODE=${identity.versionCode}\n`);
 
-          const auth = new URL(process.env.VITE_CONVEX_SITE_URL);
+          const auth = new URL(process.env.CONVEX_SITE_URL);
 
           if (auth.hostname.endsWith('.convex.cloud')) auth.hostname = auth.hostname.replace(/\.convex\.cloud$/u,
           '.convex.site');
 
-          await appendFile(process.env.GITHUB_ENV, `VITE_CONVEX_SITE_URL=${auth.href.replace(/\/$/u, '')}\n`);
+          await appendFile(process.env.GITHUB_ENV, `CONVEX_SITE_URL=${auth.href.replace(/\/$/u, '')}\n`);
 
           JS
       - name: Find immutable platform artifact from an earlier attempt
@@ -473,23 +605,42 @@ jobs:
           artifact-ids: ${{ steps.cached.outputs.id }}
           path: release-assets
           merge-multiple: true
+      - name: Setup Java
+        if: steps.cached.outputs.id == '0'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            apps/mobile/android/**/*.gradle*
+            apps/mobile/android/gradle/libs.versions.toml
+            apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
       - name: Setup Android SDK
         if: steps.cached.outputs.id == '0'
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools
+      - name: Install native Android runtime dependencies
+        if: steps.cached.outputs.id == '0'
+        working-directory: apps/mobile/android/runtime
+        run: npm ci
+      - name: Configure native Android push properties
+        if: steps.cached.outputs.id == '0'
+        env:
+          PUSH_ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.PUSH_ANDROID_GOOGLE_SERVICES_JSON }}
+        run: node .github/scripts/android-native-firebase-props.mjs
       - name: Build signed Nightly APK
         if: steps.cached.outputs.id == '0'
         shell: bash
         env:
-          PUSH_ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.PUSH_ANDROID_GOOGLE_SERVICES_JSON }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for key in PUSH_ANDROID_GOOGLE_SERVICES_JSON VITE_SERVER_URL VITE_CONVEX_SITE_URL VITE_CONVEX_DEPLOY_URL VITE_SITE_URL VITE_ONESIGNAL_APP_ID ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+          for key in CONVEX_URL CONVEX_SITE_URL CF_WORKER_URL LODY_ONESIGNAL_APP_ID ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             test -n "${!key}" || { echo "Missing ${key}" >&2; exit 1; }
           done
           umask 077
@@ -497,19 +648,32 @@ jobs:
           trap 'rm -f "${ANDROID_KEYSTORE_PATH}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | sed -e 's/\\n//g' -e 's/\\r//g' | tr -d '[:space:]' | openssl base64 -A -d > "${ANDROID_KEYSTORE_PATH}"
           unset ANDROID_KEYSTORE_BASE64
-          corepack pnpm --filter @lody/mobile-capacitor run ci:sync:android:nightly
-          (cd apps/mobile-capacitor/android && ./gradlew --no-daemon :app:assembleRelease -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
-          APKANALYZER="$(command -v apkanalyzer)"
+          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
+          apk_path="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          test -f "${apk_path}" || { echo "Missing signed native Android APK: ${apk_path}" >&2; exit 1; }
+          APKANALYZER="$(command -v apkanalyzer || find "${ANDROID_HOME}/cmdline-tools" -name apkanalyzer -type f | sort | tail -n 1)"
+          test -n "${APKANALYZER}" || { echo "Missing apkanalyzer" >&2; exit 1; }
           export APKANALYZER
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort | tail -n 1)"
+          test -n "${APKSIGNER}" || { echo "Missing apksigner" >&2; exit 1; }
           export APKSIGNER
-          node apps/electron/nightly-mobile.mjs stage candidate/candidate.json release-assets "apps/mobile-capacitor/android/app/build/outputs/apk/release/lody-release-v${MOBILE_VERSION_NAME}+${MOBILE_VERSION_CODE}.apk"
+          node apps/electron/nightly-mobile.mjs stage candidate/candidate.json release-assets "${apk_path}"
+      - name: Upload bundled Android native symbols
+        if: steps.cached.outputs.id == '0'
+        working-directory: apps/mobile/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if compgen -G 'app/src/main/jniLibs/*/*.so' > /dev/null; then
+            ./gradlew --no-daemon :app:uploadCrashlyticsSymbolFileRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}"
+          fi
       - name: Verify cached Nightly APK
         if: steps.cached.outputs.id != '0'
         run: node apps/electron/nightly-mobile.mjs verify candidate/candidate.json release-assets
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: nightly-build-${{ github.run_id }}-android
           path: release-assets/
           if-no-files-found: error
@@ -518,7 +682,6 @@ jobs:
     needs:
       - candidate
       - prepare
-      - validate
       - publish-daemon
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -542,7 +705,6 @@ jobs:
     needs:
       - candidate
       - prepare
-      - validate
     if: needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/publish-ios-native.yml
     secrets: inherit
@@ -554,7 +716,6 @@ jobs:
       - candidate
       - prepare
       - build
-      - validate
       - verify-daemon-installation
     runs-on: ubuntu-latest
     environment: cloud-nightly
@@ -579,8 +740,12 @@ jobs:
           path: candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nightly-build-${{ github.run_id }}-mac
-          path: release-assets/mac
+          name: nightly-build-${{ github.run_id }}-mac-arm64
+          path: release-assets/mac-arm64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-build-${{ github.run_id }}-mac-x64
+          path: release-assets/mac-x64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-build-${{ github.run_id }}-win
@@ -616,7 +781,6 @@ jobs:
       - candidate
       - prepare
       - build-android
-      - validate
       - verify-daemon-installation
     runs-on: ubuntu-latest
     environment: cloud-nightly
@@ -655,7 +819,6 @@ jobs:
     needs:
       - candidate
       - prepare
-      - validate
       - verify-daemon-installation
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -671,6 +834,8 @@ jobs:
       LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
       LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
       SITE_URL: ${{ vars.SITE_URL }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      LODY_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       LODY_LORO_STREAMS_WS_ENABLED: '1'
       NODE_OPTIONS: --max-old-space-size=6144
       LODY_PLATFORM: cloud
@@ -768,7 +933,6 @@ jobs:
     needs:
       - candidate
       - prepare
-      - validate
     if: needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/publish-daemon-sea.yml
     with:
@@ -813,4 +977,44 @@ jobs:
               sha: process.env.NIGHTLY_SHA,
             });
 
-            core.info(`Published source tagged: ${tag}`);
+            if (tag) core.info(`Published source tagged: ${tag}`);
+            else core.warning('Published but not tagged: main changed workflow files after admission.');
+  notify-feishu:
+    needs:
+      - candidate
+      - validate
+      - e2e-gate
+      - prepare
+      - compile-desktop
+      - build
+      - build-android
+      - publish-daemon
+      - verify-daemon-installation
+      - publish-ios
+      - publish
+      - publish-android
+      - publish-cli
+      - tag-release
+    if: always() && needs.candidate.outputs.publish == 'true' && inputs.mode != 'gate-only'
+    runs-on: ubuntu-latest
+    environment: cloud-nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.candidate.outputs.private-sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - name: Send Feishu release notification
+        env:
+          FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
+          FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
+          FEISHU_NOTIFY_ON_SUCCESS: ${{ vars.FEISHU_NOTIFY_ON_SUCCESS || '' }}
+          RELEASE_CHANNEL: nightly
+          RELEASE_MODE: ${{ needs.candidate.outputs.mode || 'verified' }}
+          RELEASE_REASON: ${{ inputs.reason || '' }}
+          SOURCE_SHA: ${{ needs.candidate.outputs.oss-sha || github.sha }}
+          GATE_PREEMPTED: ${{ needs.e2e-gate.outputs.preempted || '' }}
+          JOB_RESULTS_JSON: ${{ toJSON(needs) }}
+        run: node .github/scripts/feishu-alert.mjs

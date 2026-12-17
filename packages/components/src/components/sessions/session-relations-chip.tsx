@@ -16,9 +16,14 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
-import { MessagesSquare } from 'lucide-react';
+import { CircleStop, GitBranchPlus, MessagesSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionLaunchConfigLegacyFields,
+  hasUnseenFailedLatestTurn,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
@@ -36,27 +41,47 @@ import {
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useWorkingHandOver } from '@/ui/working-status-mark';
 import { PopoverActionChip } from './info-chip';
+import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
+
+// Branches meet a 28px pill's centre (2px gap + 2px row inset + 14px); the
+// trunk runs under the parent's agent icon (2px inset + 8px padding + 7px).
+const ROW_CENTER = '18px';
+const TRUNK_INSET = '17px';
 
 const styles = stylex.create({
   relationRow: { display: 'flex', minWidth: 0, gap: themeSpace[1] },
-  children: { marginLeft: '14px' },
-  child: { position: 'relative', paddingLeft: themeSpace[4], paddingTop: themeSpace[1] },
+  children: { marginLeft: TRUNK_INSET },
+  child: { position: 'relative', paddingLeft: themeSpace[4], paddingTop: '2px' },
   trunk: {
     position: 'absolute',
     left: 0,
     top: 0,
+    bottom: 0,
     width: '1px',
     backgroundColor: themeColors.border,
   },
-  trunkEnd: { height: '18px' },
-  trunkContinued: { bottom: 0 },
   branch: {
     position: 'absolute',
     left: 0,
-    top: '18px',
+    top: ROW_CENTER,
     height: '1px',
     width: themeSpace[3],
     backgroundColor: themeColors.border,
+  },
+  /** The last child turns the trunk into a rounded elbow instead of a T. */
+  elbow: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    height: ROW_CENTER,
+    width: themeSpace[3],
+    borderLeftWidth: '1px',
+    borderBottomWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    borderTopWidth: 0,
+    borderRightWidth: 0,
+    borderBottomLeftRadius: '6px',
   },
   pill: {
     display: 'flex',
@@ -66,25 +91,31 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
     borderRadius: themeRadius.md,
-    borderWidth: '1px',
-    borderStyle: 'solid',
+    borderWidth: 0,
     paddingInline: themeSpace[2],
     textAlign: 'left',
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    color: themeColors.mutedForeground,
+    outlineOffset: '-1px',
+    transitionProperty: 'color, background-color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   current: {
-    borderColor: 'hsl(var(--foreground) / 0.15)',
-    backgroundColor: colors.selectedFill,
+    backgroundColor: 'hsl(var(--foreground) / 0.1)',
+    color: themeColors.foreground,
     fontWeight: themeFontWeight.medium,
   },
   other: {
-    borderColor: 'hsl(var(--border) / 0.6)',
-    backgroundColor: { default: null, ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+    backgroundColor: {
+      default: 'hsl(var(--muted-foreground) / 0.04)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.12)' },
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      '@media (hover: hover)': { ':hover': themeColors.foreground },
+    },
   },
   agent: {
     height: themeSpace[3.5],
@@ -101,26 +132,53 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    color: themeColors.foreground,
   },
   header: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    padding: space[2],
+    minHeight: themeSpace[9],
+    paddingBlock: space[1],
+    paddingInlineStart: space[4],
+    paddingInlineEnd: space[1.5],
     flexWrap: 'wrap',
-    borderBottom: `1px solid ${colors.separator}`,
   },
   label: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
+  /** Muted until reached for; the confirmation carries the warning. */
+  headerActions: { display: 'flex', alignItems: 'center', gap: space[1] },
+  editParent: {
+    gap: space[1],
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+  },
+  stop: {
+    gap: space[1],
+    // Button's `xstyle` accepts only flat conditions, not nested `@media`.
+    color: { default: colors.secondaryLabel, ':hover': colors.destructive },
+  },
+  stopIcon: { width: 12, height: 12, flexShrink: 0 },
   confirmation: { display: 'flex', flexDirection: 'column', gap: space[3], maxWidth: 320 },
   actions: { display: 'flex', justifyContent: 'flex-end', gap: space[2] },
-  status: { padding: space[2], fontSize: text.footnoteSize, color: colors.secondaryLabel },
+  status: {
+    marginInline: space[2],
+    marginBottom: space[1],
+    paddingBlock: space[1.5],
+    paddingInline: space[2],
+    borderRadius: themeRadius.md,
+    backgroundColor: 'hsl(var(--muted-foreground) / 0.08)',
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+  },
   error: { padding: space[2], fontSize: text.footnoteSize, color: colors.destructive },
-  tree: { maxHeight: 320, overflowY: 'auto', padding: space[1.5] },
+  tree: {
+    maxHeight: 320,
+    overflowY: 'auto',
+    paddingInline: space[1.5],
+    paddingBottom: space[1.5],
+  },
   scroll: { minWidth: 0, width: '100%' },
   hiddenTrack: { display: 'none' },
-  row: { display: 'flex', gap: space[1], padding: `calc(${space[1]} / 2)` },
+  row: { display: 'flex', gap: space[1], padding: '2px' },
   fade: (left: string, right: string) => ({
     maskImage: `linear-gradient(to right, transparent, black ${left}, black calc(100% - ${right}), transparent)`,
   }),
@@ -151,14 +209,24 @@ export function useHasSessionRelations(sessionId: SessionId): boolean {
  */
 export function CurrentSessionRelationsChip({
   sessionId,
+  readOnly = false,
   onOpenSession,
 }: {
   sessionId: SessionId;
+  readOnly?: boolean;
   onOpenSession: (target: SessionNavigationTarget) => void;
 }) {
   const sessions = useAtomValue(allActiveSessionsAtom);
   const { setTreeCollaborationStopped } = useSessionActions();
+  const openParentPicker = useOpenParentConversationPicker();
   const tree = useMemo(() => buildSessionRelationTree(sessions, sessionId), [sessions, sessionId]);
+  const currentSession = useMemo(
+    () => sessions.find((session) => session.id === sessionId) ?? null,
+    [sessions, sessionId]
+  );
+  const canEditParent = Boolean(
+    !readOnly && currentSession && !currentSession.parentSessionId && !currentSession.isArchived
+  );
   return tree ? (
     <SessionRelationsChip
       key={tree.session.id}
@@ -166,6 +234,15 @@ export function CurrentSessionRelationsChip({
       currentSessionId={sessionId}
       onOpenSession={onOpenSession}
       onSetCollaborationStopped={(stopped) => setTreeCollaborationStopped(tree.session.id, stopped)}
+      onEditParent={
+        canEditParent && currentSession
+          ? () =>
+              openParentPicker({
+                sessionId: currentSession.id,
+                sessionTitle: currentSession.title ?? '',
+              })
+          : undefined
+      }
     />
   ) : null;
 }
@@ -176,6 +253,7 @@ export function SessionRelationsChip({
   onOpenSession,
   defaultOpen,
   onSetCollaborationStopped,
+  onEditParent,
 }: {
   tree: SessionRelationTreeNode;
   currentSessionId: SessionId;
@@ -183,6 +261,7 @@ export function SessionRelationsChip({
   /** Storybook/testing aid. */
   defaultOpen?: boolean;
   onSetCollaborationStopped?: (stopped: boolean) => Promise<void>;
+  onEditParent?: () => void;
 }) {
   const { t } = useTranslation();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -219,77 +298,91 @@ export function SessionRelationsChip({
             <span {...stylex.props(styles.label)}>
               {t('sessions.relations.label', 'Related sessions')}
             </span>
-            {onSetCollaborationStopped ? (
-              stopped ? (
+            <div {...stylex.props(styles.headerActions)}>
+              {onEditParent ? (
                 <Button
                   size="mini"
-                  variant="secondary"
-                  disabled={pending}
-                  onClick={() => void apply(false)}
+                  variant="ghost"
+                  xstyle={styles.editParent}
+                  onClick={onEditParent}
                 >
-                  {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
+                  <GitBranchPlus aria-hidden="true" {...stylex.props(styles.stopIcon)} />
+                  {t('sessions.relations.changeParent', 'Parent…')}
                 </Button>
-              ) : (
-                <Popover.Root
-                  open={confirmOpen}
-                  onOpenChange={(open) => {
-                    if (!pending) setConfirmOpen(open);
-                  }}
-                >
-                  <Popover.Trigger
-                    render={<Button size="mini" variant="ghost" tone="destructive" />}
+              ) : null}
+              {onSetCollaborationStopped ? (
+                stopped ? (
+                  <Button
+                    size="mini"
+                    variant="secondary"
+                    disabled={pending}
+                    onClick={() => void apply(false)}
                   >
-                    {t(
-                      'sessions.relations.stopCollaboration',
-                      'Stop all conversation collaboration'
-                    )}
-                  </Popover.Trigger>
-                  <Popover.Content side="top" align="end" initialFocus={cancelRef}>
-                    <div {...stylex.props(styles.confirmation)}>
-                      <Popover.Title>
-                        {t(
-                          'sessions.relations.stopConfirmation',
-                          'This will stop all conversations in the conversation tree.'
-                        )}
-                      </Popover.Title>
-                      <Popover.Description>
-                        {t(
-                          'sessions.relations.stopDetails',
-                          'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
-                        )}
-                      </Popover.Description>
-                      {error ? (
-                        <p role="alert" {...stylex.props(styles.error)}>
+                    {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
+                  </Button>
+                ) : (
+                  <Popover.Root
+                    open={confirmOpen}
+                    onOpenChange={(open) => {
+                      if (!pending) setConfirmOpen(open);
+                    }}
+                  >
+                    <Popover.Trigger
+                      render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
+                    >
+                      <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
+                      {t(
+                        'sessions.relations.stopCollaboration',
+                        'Stop all conversation collaboration'
+                      )}
+                    </Popover.Trigger>
+                    <Popover.Content side="top" align="end" initialFocus={cancelRef}>
+                      <div {...stylex.props(styles.confirmation)}>
+                        <Popover.Title>
                           {t(
-                            'sessions.relations.controlFailed',
-                            'Could not update the whole tree. Check the connection and update all machines, then retry.'
+                            'sessions.relations.stopConfirmation',
+                            'This will stop all conversations in the conversation tree.'
                           )}
-                        </p>
-                      ) : null}
-                      <div {...stylex.props(styles.actions)}>
-                        <Button
-                          ref={cancelRef}
-                          size="small"
-                          variant="secondary"
-                          disabled={pending}
-                          onClick={() => setConfirmOpen(false)}
-                        >
-                          {t('sessions.relations.cancel', 'Cancel')}
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="destructive"
-                          disabled={pending}
-                          onClick={() => void apply(true)}
-                        >
-                          {t('sessions.relations.confirm', 'Confirm')}
-                        </Button>
+                        </Popover.Title>
+                        <Popover.Description>
+                          {t(
+                            'sessions.relations.stopDetails',
+                            'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
+                          )}
+                        </Popover.Description>
+                        {error ? (
+                          <p role="alert" {...stylex.props(styles.error)}>
+                            {t(
+                              'sessions.relations.controlFailed',
+                              'Could not update the whole tree. Check the connection and update all machines, then retry.'
+                            )}
+                          </p>
+                        ) : null}
+                        <div {...stylex.props(styles.actions)}>
+                          <Button
+                            ref={cancelRef}
+                            size="small"
+                            variant="secondary"
+                            disabled={pending}
+                            onClick={() => setConfirmOpen(false)}
+                          >
+                            {t('sessions.relations.cancel', 'Cancel')}
+                          </Button>
+                          <Button
+                            size="small"
+                            variant="destructive"
+                            disabled={pending}
+                            onClick={() => void apply(true)}
+                          >
+                            {t('sessions.relations.confirm', 'Confirm')}
+                          </Button>
+                        </div>
                       </div>
-                    </div>
-                  </Popover.Content>
-                </Popover.Root>
-              )
-            ) : null}
+                    </Popover.Content>
+                  </Popover.Root>
+                )
+              ) : null}
+            </div>
           </div>
           {stopped ? (
             <p role="status" {...stylex.props(styles.status)}>
@@ -400,14 +493,14 @@ function RelationTreeRow({
         <div {...stylex.props(styles.children)}>
           {node.children.map((child, index) => (
             <div key={child.session.id} {...stylex.props(styles.child)}>
-              <span
-                aria-hidden="true"
-                {...stylex.props(
-                  styles.trunk,
-                  index === node.children.length - 1 ? styles.trunkEnd : styles.trunkContinued
-                )}
-              />
-              <span aria-hidden="true" {...stylex.props(styles.branch)} />
+              {index === node.children.length - 1 ? (
+                <span aria-hidden="true" {...stylex.props(styles.elbow)} />
+              ) : (
+                <>
+                  <span aria-hidden="true" {...stylex.props(styles.trunk)} />
+                  <span aria-hidden="true" {...stylex.props(styles.branch)} />
+                </>
+              )}
               <RelationTreeRow
                 node={child}
                 currentSessionId={currentSessionId}
@@ -438,7 +531,8 @@ function RelationPill({
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
   const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const unread = !isCurrent && sessionHasUnreadMessages(session);
-  const working = useWorkingHandOver(liveStatus != null, unread);
+  const failedTurn = !isCurrent && hasUnseenFailedLatestTurn(session);
+  const working = useWorkingHandOver(liveStatus != null, unread, failedTurn);
   return (
     <button
       type="button"
@@ -455,10 +549,11 @@ function RelationPill({
         {...stylex.props(styles.agent)}
       />
       <span {...stylex.props(styles.title)}>{title}</span>
-      {/* `waiting > working > unread`, tested in that order. */}
+      {/* `waiting > working > failed > unread`, tested in that order. */}
       <SessionRowStatusIndicator
         isWaitingPermission={liveStatus?.type === 'requestPermission'}
         isWorking={working}
+        hasFailedTurn={failedTurn}
         hasUnreadMessages={unread}
       />
     </button>

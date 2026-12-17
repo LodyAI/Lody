@@ -22,5 +22,5 @@ Translation: current
 会话提示目前只显示条件等待，不显示原生恢复工作。
 
 [自动化协调器](../architecture/2026-10-25-session-automation-coordinator.md)负责持久化
-Session 边界。[定时继续](../bug-fix/2026-10-27-quota-recovery-legacy-schedule-overlap.zh.md)
+Session 边界。[定时继续](../../implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.zh.md)
 仍由 Schedule 执行方负责。合成测试覆盖额度和满载观察在重启后的恢复；真实 Provider 恢复尚未验证。

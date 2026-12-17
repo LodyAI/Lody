@@ -14,6 +14,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   projectFileRoots: 'projectFileRoots',
   projectRepositoryMembers: 'projectRepositoryMembers',
   operationInbox: 'operationInbox',
+  sessionCancelPolicy: 'sessionCancelPolicy',
   magpieImport: 'magpieImport',
   magpieCodexSkills: 'magpieCodexSkills',
   dshProviderIsolation: 'dshProviderIsolation',
@@ -27,8 +28,10 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
+  sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
+  agentAccountProfiles: 'agentAccountProfiles',
   builtinPi: 'builtinPi',
   subagentCancellation: 'subagentCancellation',
   subagentEvents: 'subagentEvents',
@@ -37,17 +40,20 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   e2eeSessionFork: 'e2eeSessionFork',
   e2eeSessionEditAndResend: 'e2eeSessionEditAndResend',
   e2eeRemoteControl: 'e2eeRemoteControl',
-  e2eeRoostHistory: 'e2eeRoostHistory',
+  e2eeRoostStreams: 'e2eeRoostStreams',
   acpAuthenticationMethodSelection: 'acpAuthenticationMethodSelection',
   localProjectRemoval: 'localProjectRemoval',
   localProjectCreateDirectory: 'localProjectCreateDirectory',
   localProjectBranchListing: 'localProjectBranchListing',
   providerSetup: 'providerSetup',
+  managedRuntimeUpdates: 'managedRuntimeUpdates',
   schedules: 'schedules',
+  managedCloudSchedules: 'managedCloudSchedules',
   sessionAutomations: 'sessionAutomations',
   remoteAutomationControl: 'remoteAutomationControl',
   preparedSessionInput: 'preparedSessionInput',
   messageQuotes: 'messageQuotes',
+  inlineAttachments: 'inlineAttachments',
   sessionInputAttachments: 'sessionInputAttachments',
   localAttachmentDownload: 'localAttachmentDownload',
   localFileResources: 'localFileResources',
@@ -71,6 +77,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   providerRateLimitsRefresh: 'providerRateLimitsRefresh',
   codeCollabAllChangesScope: 'codeCollabAllChangesScope',
   codeCollabDiffBlobs: 'codeCollabDiffBlobs',
+  codeCollabOnDemandQueries: 'codeCollabOnDemandQueries',
   sessionHistory: 'sessionHistory',
   sessionHistoryIncremental: 'sessionHistoryIncremental',
   sessionHistorySubscription: 'sessionHistorySubscription',
@@ -86,28 +93,50 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionInputWithdraw: 'sessionInputWithdraw',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
+  rpcSecretV2: 'rpcSecretV2',
+  sessionTitleRegeneration: 'sessionTitleRegeneration',
+  gitHostControl: 'gitHostControl',
+  sessionAgentSwitch: 'sessionAgentSwitch',
+  machineAgentConfig: 'machineAgentConfig',
 } as const;
 
+export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
+export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
 export const E2EE_SESSION_FORK_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/edit-and-resend` from the machine owner. */
 export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `E2EE_REMOTE_CONTROL_METHODS` (`e2ee-rpc.ts`). */
-export const E2EE_ROOST_HISTORY_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
+/** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
+export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
+/**
+ * This machine keeps its Agent configurations itself and changes them only through
+ * `machine/agent-config`; rows written to its shared document have no effect. Advertised per
+ * workspace, so it is not in `CURRENT_MACHINE_PROTOCOL_CAPABILITIES`.
+ */
+export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
-// v1 serves identity providers (Nowledge Mem). v2 adds account providers
-// (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall.
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 3;
+/**
+ * v1 serves identity providers (Nowledge Mem). v2 adds account providers
+ * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
+ * an explicit refresh ask a provider that caches its probe for a fresh read.
+ */
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
 export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
+/** v1: status/configure/authorize/cancel/signout. */
 export const MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION = 1;
-export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 1;
-export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 1;
+/** v2 adds `complete`: finish a waiting sign-in from a pasted callback URL. */
+export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
+/** v2 adds machine-wide authentication discovery before Provider publication. */
+export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
+export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
 /** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
 export const SORBET_PROVIDERS_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
@@ -119,11 +148,20 @@ export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
+export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
+/** Update patches may null `defaultChildModel`/`approvalReviewer` to clear them; older daemons reject null. */
+export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
+/** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
+export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
-export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 1;
+/**
+ * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
+ * `rpc-secret` (X-Wing). Clients require exactly this version.
+ */
+export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
 /** `start` accepts the `methodId` the reader picked from the agent's advertised methods. */
 export const ACP_AUTHENTICATION_METHOD_SELECTION_PROTOCOL_VERSION = 1;
@@ -137,13 +175,20 @@ export const PROVIDER_SETUP_PROTOCOL_VERSION = 1;
 const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 // v3 supports frozen full-message one-time schedules.
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+// v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
+const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
+export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
+export const INLINE_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
-export const PREVIEW_CONTROL_PROTOCOL_VERSION = 1;
+/** v1: dedicated preview-control handshake. v2: direct workspace Web preview create/status/revoke without handshake. */
+export const PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION = 1;
+export const PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION = 2;
+export const PREVIEW_CONTROL_PROTOCOL_VERSION = PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION;
 export const IOS_SIMULATOR_PROTOCOL_VERSION = 1;
 export const IOS_SIMULATOR_CONTROLS_PROTOCOL_VERSION = 2;
 export const PI_EXTENSIONS_PROTOCOL_VERSION = 1;
@@ -154,9 +199,11 @@ export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
-/** v4 adds purpose-bound member read/edit proofs; older strict payloads are incompatible. */
-export const SESSION_HISTORY_PROTOCOL_VERSION = 4;
-export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 1;
+/** Daemon serves pure-read on-demand session queries (`code-collab/search-files`, `code-collab/list-dir`, `code-collab/check-paths`). */
+export const CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION = 1;
+/** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
+export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
+export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_SUBSCRIPTION_PROTOCOL_VERSION = 1;
 export const SESSION_HISTORY_INSPECTION_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_PATCHES_PROTOCOL_VERSION = 1;
@@ -171,8 +218,17 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+const LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION = 2;
+/** Daemon answers `session/generate-title` to draft a title from recent session history. */
+export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
+export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
+/** Daemon answers `machine/git-host-control` v2 (adds MR details/actions and repo/branch browsing + managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 2;
+/** Daemon supports switching to another Agent Config on the same machine for the next turn. */
+export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
-type MachineProtocolCapabilityCarrier = {
+export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
 };
 
@@ -192,6 +248,16 @@ export function machineSupportsProtocolCapability(
   return getMachineProtocolCapabilityVersion(machine, capability) >= minimumVersion;
 }
 
+export function machineOwnsAgentConfig(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.machineAgentConfig,
+    MACHINE_AGENT_CONFIG_PROTOCOL_VERSION
+  );
+}
+
 export function machineSupportsMemoryProviders(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
@@ -199,6 +265,18 @@ export function machineSupportsMemoryProviders(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
     MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos). */
+export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  minimumVersion: 1 | 2 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    minimumVersion
   );
 }
 
@@ -215,6 +293,17 @@ export function machineSupportsAccountMemoryProviders(
 
 /** Whether the daemon can remove an installable provider's global package again. */
 export function machineSupportsMemoryProviderUninstall(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `fresh` on a `list` request; older ones reject the field. */
+export function machineSupportsFreshMemoryRead(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
@@ -244,10 +333,23 @@ export function machineSupportsSubagentCancellation(
 export const MULTI_REPO_PROJECT_PROTOCOL_VERSION = 1;
 export const PROJECT_FILE_ROOTS_PROTOCOL_VERSION = 1;
 export const PROJECT_REPOSITORY_MEMBERS_PROTOCOL_VERSION = 1;
+export const SESSION_CANCEL_POLICY_PROTOCOL_VERSION = 1;
+
+export function machineSupportsSessionCancelPolicy(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy,
+    SESSION_CANCEL_POLICY_PROTOCOL_VERSION
+  );
+}
 
 export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities = {
   [MACHINE_PROTOCOL_CAPABILITIES.machineIdentityRestore]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.codeCollabDiffBlobs]: CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries]:
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
@@ -260,6 +362,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.multiRepoProject]: MULTI_REPO_PROJECT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.projectFileRoots]: PROJECT_FILE_ROOTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: SESSION_CANCEL_POLICY_PROTOCOL_VERSION,
   providerRateLimitsRefresh: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieImport]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieCodexSkills]: 1,
@@ -267,12 +370,15 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.terminalNotifications]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.gitHostControl]: GIT_HOST_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
-  [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]: MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
+    MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectHistoryProvider]:
     LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentEvents]: SUBAGENT_EVENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.codexAuthProfiles]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles]: AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentCancellation]: SUBAGENT_CANCELLATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.acpAuthenticationInteractions]:
     ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION,
@@ -285,10 +391,13 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectBranchListing]:
     LOCAL_PROJECT_BRANCH_LISTING_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.providerSetup]: PROVIDER_SETUP_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.managedRuntimeUpdates]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.schedules]: SCHEDULES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules]: MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.preparedSessionInput]: PREPARED_SESSION_INPUT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.messageQuotes]: MESSAGE_QUOTES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments]: INLINE_ATTACHMENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localAttachmentDownload]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments]:
     SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION,
@@ -329,8 +438,26 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
-    LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+    LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
+
+/**
+ * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they
+ * cannot parse without replying, so a client sends only after this returns true.
+ */
+export function machineSupportsRpcSecretV2(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2,
+    RPC_SECRET_V2_PROTOCOL_VERSION
+  );
+}
 
 /**
  * Fits a local-project control request to what the target daemon understands:
@@ -339,7 +466,12 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
  * answer returns `null` so the caller never sends it.
  */
 export function adaptLocalProjectControlRequestToMachine<
-  TRequest extends { type: string; knownFingerprint?: string; magpieGatewayUrl?: string },
+  TRequest extends {
+    type: string;
+    knownFingerprint?: string;
+    magpieGatewayUrl?: string;
+    includeDisplayNames?: boolean;
+  },
 >(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
   request: TRequest
@@ -361,6 +493,17 @@ export function adaptLocalProjectControlRequestToMachine<
   ) {
     request = { ...request };
     delete request.magpieGatewayUrl;
+  }
+  if (
+    request.includeDisplayNames !== undefined &&
+    !machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint,
+      LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION
+    )
+  ) {
+    request = { ...request };
+    delete request.includeDisplayNames;
   }
   if (
     request.knownFingerprint !== undefined &&
@@ -443,6 +586,17 @@ export function machineSupportsSessionHistoryProtocol(
   );
 }
 
+/** Whether the target daemon syncs encrypted Roost history over `lody-ec` Streams (`LSCE v2`). */
+export function machineSupportsE2eeRoostStreams(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams,
+    E2EE_ROOST_STREAMS_PROTOCOL_VERSION
+  );
+}
+
 /** Negotiate only a new session's preference, before persisting its immutable choice. */
 export function resolveNewSessionHistoryBackend(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
@@ -469,14 +623,25 @@ export function machineSupportsSubagentEvents(
   );
 }
 
-/** Whether the daemon supports the dedicated Quick Tunnel control handshake. */
+/** Whether the daemon supports Quick Tunnel remote preview control (v1+ handshake or v2 direct Web preview). */
 export function machineSupportsPreviewControlProtocol(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.previewControl,
-    PREVIEW_CONTROL_PROTOCOL_VERSION
+    PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts Web preview create/status/revoke directly over workspace RPC without a proof handshake. */
+export function machineSupportsDirectWebPreviewControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.previewControl,
+    PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION
   );
 }
 
@@ -597,6 +762,17 @@ export function machineSupportsSchedulesProtocol(
   );
 }
 
+/** Whether a managed cloud machine daemon claims and runs workspace-member schedules. */
+export function machineSupportsManagedCloudSchedules(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules,
+    MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION
+  );
+}
+
 /** Whether the target daemon accepts inert `prepared` user turns. */
 export function machineSupportsPreparedSessionInputProtocol(
   machine: MachineProtocolCapabilityCarrier | null | undefined
@@ -615,6 +791,16 @@ export function machineSupportsMessageQuotes(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.messageQuotes,
     MESSAGE_QUOTES_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsInlineAttachments(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments,
+    INLINE_ATTACHMENTS_PROTOCOL_VERSION
   );
 }
 
@@ -783,6 +969,17 @@ export function machineSupportsScheduledMessagesProtocol(
   );
 }
 
+/** Older strict schedule schemas reject `definition.mcpServerIds`, so explicit selections require v4. */
+export function machineSupportsScheduleMcpProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_MCP_PROTOCOL_VERSION
+  );
+}
+
 export function machineSupportsAndroidEmulatorProtocol(
   machine: Parameters<typeof machineSupportsIosSimulatorProtocol>[0]
 ): boolean {
@@ -830,5 +1027,45 @@ export function machineSupportsAndroidEmulatorShutdown(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.androidEmulatorShutdown,
     1
+  );
+}
+
+export function machineSupportsSessionTitleRegeneration(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionAgentSwitch(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
+    SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsAgentAccountProfiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles,
+    AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabOnDemandQueries(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries,
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION
   );
 }

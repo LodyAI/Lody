@@ -34,7 +34,16 @@ function loadScope(scopePath) {
     const scope = JSON.parse(readFileSync(scopePath, 'utf8'));
     if (!scope || typeof scope !== 'object') return null;
     if (!['full', 'affected', 'skip-tests'].includes(scope.mode)) return null;
-    if (typeof scope.runTests !== 'boolean') return null;
+    if (
+      typeof scope.runTests !== 'boolean' ||
+      (scope.runScriptTests !== undefined && typeof scope.runScriptTests !== 'boolean') ||
+      (scope.mode === 'skip-tests' && (scope.runTests || scope.runScriptTests)) ||
+      (scope.mode === 'affected' &&
+        (!Array.isArray(scope.testPackages) ||
+          !scope.testPackages.every((name) => typeof name === 'string' && name !== '') ||
+          (!scope.runTests && scope.testPackages.length > 0)))
+    )
+      return null;
     return scope;
   } catch {
     return null;
@@ -55,10 +64,11 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     throw new Error(`Invalid shard for group ${group}: ${shard}`);
   }
   const forceFull = full || !scope || scope.mode === 'full' || typeof scope.runTests !== 'boolean';
-  if (!forceFull && scope.runTests === false) return [];
+  const runScriptTests = forceFull || scope?.runScriptTests === true;
+  if (!forceFull && scope.runTests === false && !runScriptTests) return [];
   const listed = !forceFull && Array.isArray(scope.testPackages) ? scope.testPackages : [];
   // An affected scope that names no package is not trusted to mean "nothing".
-  const runAll = listed.length === 0;
+  const runAll = forceFull || (listed.length === 0 && scope.runTests !== false);
   const relatedFiles = !runAll && related?.length ? related : null;
   const selected = (name) => runAll || listed.includes(name);
 
@@ -115,6 +125,7 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     commands.push(['--filter', '@lody/site-docs', 'run', 'test']);
     commands.push(restVitest(REST_PACKAGES.filter((dir) => dir !== SPLIT_REST_DIR)));
   } else {
+    if (runScriptTests) commands.push(['test:scripts']);
     const others = listed.filter((name) => name !== '@lody/electron' && !dedicated.includes(name));
     const restDirs = others
       .filter((name) => name in REST_PACKAGE_DIRS)
@@ -151,30 +162,37 @@ export function runCiTests({
   return commands;
 }
 
+function planCiMatrix(scope, full) {
+  return TEST_GROUPS.flatMap((group) => {
+    if (planCiTests({ scope, group, full }).length === 0) return [];
+    return group in DEDICATED_PACKAGES ? [`${group} 1/2`, `${group} 2/2`] : [group];
+  });
+}
+
 function parseArgs(argv) {
-  const options = { scopePath: null, group: null, shard: null, full: false, plan: false };
+  const options = { scopePath: null, group: null, shard: null, full: false, planMatrix: false };
   for (let index = 2; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--scope') options.scopePath = argv[++index] ?? null;
     else if (arg === '--group') options.group = argv[++index] ?? null;
     else if (arg === '--shard') options.shard = argv[++index] || null;
     else if (arg === '--full') options.full = true;
-    else if (arg === '--plan') options.plan = true;
+    else if (arg === '--plan-matrix') options.planMatrix = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  if (!options.group) throw new Error('--group is required');
+  if (!options.planMatrix && !options.group) throw new Error('--group is required');
   if (!options.full && !options.scopePath) throw new Error('--scope or --full is required');
   return options;
 }
 
-/** `--plan` prints `run=true|false` for $GITHUB_OUTPUT instead of running. */
+/** `--plan-matrix` prints the selected runner names as JSON instead of running. */
 export function main(argv = process.argv, deps = {}) {
   const options = parseArgs(argv);
   const scope = options.full ? null : loadScope(options.scopePath);
   const request = { scope, group: options.group, shard: options.shard, full: options.full };
-  if (options.plan) {
+  if (options.planMatrix) {
     const log = deps.log ?? console.log;
-    log(`run=${planCiTests(request).length > 0}`);
+    log(JSON.stringify(planCiMatrix(scope, options.full)));
     return;
   }
   runCiTests({ ...request, execFileSync: deps.execFileSync, cwd: deps.cwd });

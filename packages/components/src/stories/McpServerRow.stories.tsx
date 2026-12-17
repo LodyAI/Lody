@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { McpServerId, WorkspaceMcpServerMeta } from '@lody/shared';
+import { Tooltip } from '@lody/ui/tooltip';
 import { McpServerRow } from '@/components/settings/mcp-setting';
 const storyLayout = stylex.create({
   frame: {
@@ -28,17 +29,20 @@ const meta = {
   component: McpServerRow,
   args: {
     server: base,
-    onDiscoverTools: () => undefined,
-    canDiscoverTools: true,
+    local: { kind: 'unchecked' },
+    machines: [],
+    onCheck: () => undefined,
     onEdit: () => undefined,
     onToggleDefault: () => undefined,
     onRemove: () => undefined,
   },
   decorators: [
     (Story) => (
-      <div {...stylex.props(storyLayout.frame)}>
-        <Story />
-      </div>
+      <Tooltip.Provider delay={200}>
+        <div {...stylex.props(storyLayout.frame)}>
+          <Story />
+        </div>
+      </Tooltip.Provider>
     ),
   ],
 } satisfies Meta<typeof McpServerRow>;
@@ -67,13 +71,8 @@ export const Http: Story = {
 export const AuthorizationRequired: Story = {
   args: {
     ...Http.args,
-    toolList: { status: 'error' },
-    authentication: {
-      type: 'mcp/authentication',
-      status: 'required',
-      hasCredentials: false,
-      reason: 'oauth_required',
-    },
+    local: { kind: 'authorization_required' },
+    machines: [{ id: 'laptop', name: 'Laptop', local: true, state: 'authorization_required' }],
   },
 };
 export const WithoutConnection: Story = {
@@ -84,28 +83,32 @@ export const WithoutConnection: Story = {
       name: 'Not configured yet',
       connection: undefined,
     },
+    local: { kind: 'unavailable' },
   },
 };
 
+const tools = [
+  { name: 'read_file', description: 'Read a project file.' },
+  { name: 'list_directory', description: 'List files in a directory.' },
+  { name: 'search_files' },
+];
 export const Connected: Story = {
   args: {
-    toolList: {
-      status: 'success',
-      tools: [
-        { name: 'read_file', description: 'Read a project file.' },
-        { name: 'list_directory', description: 'List files in a directory.' },
-        { name: 'search_files' },
-      ],
-    },
+    local: { kind: 'ready', toolCount: tools.length, tools },
+    machines: [
+      { id: 'laptop', name: 'Laptop', local: true, state: 'ready', toolCount: tools.length },
+      { id: 'server', name: 'Build server', state: 'ready', toolCount: tools.length },
+    ],
   },
 };
-export const Connecting: Story = { args: { toolList: { status: 'loading' } } };
-export const ConnectionFailed: Story = { args: { toolList: { status: 'error' } } };
-export const NoTools: Story = { args: { toolList: { status: 'success', tools: [] } } };
+export const Connecting: Story = { args: { local: { kind: 'checking' } } };
+export const ConnectionFailed: Story = { args: { local: { kind: 'failed' } } };
+export const NoTools: Story = { args: { local: { kind: 'ready', toolCount: 0, tools: [] } } };
 export const ManyTools: Story = {
   args: {
-    toolList: {
-      status: 'success',
+    local: {
+      kind: 'ready',
+      toolCount: 24,
       tools: Array.from({ length: 24 }, (_, i) => ({ name: `workspace_project_tool_${i}` })),
     },
   },

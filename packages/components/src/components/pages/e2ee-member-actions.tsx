@@ -1,5 +1,6 @@
+import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { workspaceTransferErrorKey } from '../settings/workspace-transfer-errors';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MoreHorizontal } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -10,11 +11,6 @@ import { Checkbox } from '@lody/ui/checkbox';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import {
-  classifyRevocationFailure,
-  type E2eeActionableFailure,
-} from '@/lib/e2ee-actionable-failure';
-import { E2eeActionableError } from '@/components/e2ee/e2ee-actionable-error';
 
 const styles = stylex.create({
   effects: {
@@ -44,33 +40,47 @@ export function E2eeMemberActions(props: {
   member: LedgerMemberOverview;
   name: string;
   management: E2eeMemberManagement;
-  /** Reports the key update that followed a confirmed removal. The removal reloads the
-   * list and drops this row, so the caller owns what a failed update leaves on screen. */
-  onRotationSettled: (replaced: boolean) => void;
+  /** Runs the key replacement chosen with a removal. The removal drops this row, so the
+   * caller owns its progress and what a failure leaves on screen. */
+  replaceKey: (rotate: () => Promise<void>) => Promise<void>;
+  /** Lifts row-level errors (e.g. role change failures) above the list to avoid breaking row flex. */
+  onError?: (message: string | undefined) => void;
 }) {
   const { t } = useTranslation();
   const [confirming, setConfirming] = useState(false);
   const [transferring, setTransferring] = useState(false);
   const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<E2eeActionableFailure | null>(null);
-  const [transferError, setTransferError] = useState<string>();
+  const [failure, setFailure] = useState<string>();
   const [rotateAfter, setRotateAfter] = useState(true);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const { member, management } = props;
   if (member.role === 'owner') return null;
   const mayRemove = management.actorRole === 'owner' || member.role !== 'admin';
   const role = member.role === 'admin' ? 'member' : 'admin';
-  const run = async (work: () => Promise<void>) => {
+  const run = async (work: () => Promise<void>, inDialog = false) => {
     setPending(true);
-    setFailure(null);
-    setTransferError(undefined);
+    setFailure(undefined);
+    props.onError?.(undefined);
     try {
       await work();
-      setConfirming(false);
+      if (mountedRef.current) setConfirming(false);
     } catch (error) {
-      setTransferError(transferring ? workspaceTransferErrorKey(error) : undefined);
-      setFailure(classifyRevocationFailure(error));
+      const kind = managementFailureKind(error);
+      const message = transferring
+        ? workspaceTransferErrorKey(error)
+        : kind === 'generic'
+          ? 'e2ee.members.failed'
+          : `e2ee.members.error.${kind}`;
+      if (mountedRef.current) setFailure(message);
+      if (!inDialog) props.onError?.(message);
     } finally {
-      setPending(false);
+      if (mountedRef.current) setPending(false);
     }
   };
   if (!mayRemove && management.actorRole !== 'owner') return null;
@@ -109,7 +119,7 @@ export function E2eeMemberActions(props: {
               data-testid="e2ee-member-transfer"
               data-membership-id={member.membershipId}
               onClick={() => {
-                setFailure(null);
+                setFailure(undefined);
                 setTransferring(true);
               }}
             >
@@ -121,7 +131,7 @@ export function E2eeMemberActions(props: {
               data-testid="e2ee-member-remove"
               tone="destructive"
               onClick={() => {
-                setFailure(null);
+                setFailure(undefined);
                 // Each removal starts from the recommended choice.
                 setRotateAfter(true);
                 setConfirming(true);
@@ -132,26 +142,11 @@ export function E2eeMemberActions(props: {
           )}
         </Menu.Content>
       </Menu.Root>
-      {failure &&
-        !confirming &&
-        (transferError ? (
-          <Alert.Root tone="warning">
-            <Alert.Description>{t(transferError)}</Alert.Description>
-          </Alert.Root>
-        ) : (
-          <E2eeActionableError
-            failure={failure}
-            busy={pending}
-            onAction={{
-              refresh_state: () => {
-                setFailure(null);
-                props.onRotationSettled(false);
-              },
-              retry_saved: () => setFailure(null),
-              unlock_custody: () => setFailure(null),
-            }}
-          />
-        ))}
+      {failure && !confirming && !transferring && !props.onError && (
+        <Alert.Root tone="warning">
+          <Alert.Description>{t(failure)}</Alert.Description>
+        </Alert.Root>
+      )}
       <Dialog.Root
         open={transferring}
         onOpenChange={(open) => {
@@ -178,26 +173,11 @@ export function E2eeMemberActions(props: {
             <li>{t('e2ee.members.transferEffectYou')}</li>
             <li>{t('e2ee.members.transferEffectRecord')}</li>
           </ul>
-          {failure &&
-            (transferError ? (
-              <Alert.Root tone="warning">
-                <Alert.Description>{t(transferError)}</Alert.Description>
-              </Alert.Root>
-            ) : (
-              <E2eeActionableError
-                failure={failure}
-                busy={pending}
-                onAction={{
-                  refresh_state: () => {
-                    setFailure(null);
-                    setTransferring(false);
-                    props.onRotationSettled(false);
-                  },
-                  retry_saved: () => setFailure(null),
-                  unlock_custody: () => setFailure(null),
-                }}
-              />
-            ))}
+          {failure && (
+            <Alert.Root tone="warning">
+              <Alert.Description>{t(failure)}</Alert.Description>
+            </Alert.Root>
+          )}
           <Dialog.Footer>
             <Button variant="ghost" disabled={pending} onClick={() => setTransferring(false)}>
               {t('common.cancel')}
@@ -208,8 +188,8 @@ export function E2eeMemberActions(props: {
               onClick={() => {
                 void run(async () => {
                   await management.transfer!(member.membershipId);
-                  setTransferring(false);
-                });
+                  if (mountedRef.current) setTransferring(false);
+                }, true);
               }}
             >
               {t('e2ee.members.transfer')}
@@ -249,19 +229,9 @@ export function E2eeMemberActions(props: {
             </label>
           )}
           {failure && (
-            <E2eeActionableError
-              failure={failure}
-              busy={pending}
-              onAction={{
-                refresh_state: () => {
-                  setFailure(null);
-                  setConfirming(false);
-                  props.onRotationSettled(false);
-                },
-                retry_saved: () => setFailure(null),
-                unlock_custody: () => setFailure(null),
-              }}
-            />
+            <Alert.Root tone="warning">
+              <Alert.Description>{t(failure)}</Alert.Description>
+            </Alert.Root>
           )}
           <Dialog.Footer>
             <Button variant="ghost" disabled={pending} onClick={() => setConfirming(false)}>
@@ -274,17 +244,8 @@ export function E2eeMemberActions(props: {
               onClick={() => {
                 void run(async () => {
                   await management.remove(member.membershipId);
-                  if (!rotateAfter || !management.rotate) return;
-                  // The removal already committed; a failed key update must not
-                  // read as a failed removal. It stays a retryable key update.
-                  let replaced = true;
-                  try {
-                    await management.rotate();
-                  } catch {
-                    replaced = false;
-                  }
-                  props.onRotationSettled(replaced);
-                });
+                  if (rotateAfter && management.rotate) await props.replaceKey(management.rotate);
+                }, true);
               }}
             >
               {t('e2ee.members.remove')}

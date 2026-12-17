@@ -18,7 +18,10 @@ the owner approved whole-frame RPC sizing and canonical machine resource encodin
 on 2026-10-28. The MVP uses encrypted Streams RPC plus durable fallback, with
 iroh deferred to a later accelerator. The owner selected minimal plaintext presence
 on the existing 90-second channel, filtered before publication; product execution,
-presence filtering and latency remain unverified.
+presence filtering and latency remain unverified. A
+[2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would move RPC
+frames to content frame v1 with 175 bytes of overhead, and give iroh a transport key
+registered in the ledger instead of the device signing key.
 
 ## Decisions and alternatives
 
@@ -37,7 +40,7 @@ The previous audit and development-compatibility recommendation are superseded
 by the merged machine binding format: current-only old developer ledgers must be
 recreated, with no old machine-record reader or document-sync exception. Production
 has no encrypted workspaces requiring that compatibility. Signed tag4 and machine
-possession bind the strict UTF-8 machineId; credential-binding/v1 still binds the
+possession bind the strict UTF-8 machineId; credential binding (now v2, P-384) still binds the
 pairing session. Do not invent an extra machine-binding proof or capability code.
 `rotationRequired` remains an administrator prompt and alone blocks no seal, send
 or execution. Keep current authorization and epoch-key checks.

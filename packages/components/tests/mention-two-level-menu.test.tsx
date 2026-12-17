@@ -13,11 +13,17 @@ import {
 import {
   getMentionViewCandidates,
   selectMentionMenuViewForTrigger,
+  useMentionCategories,
   type MentionCandidate,
   type MentionCandidateDetail,
   type MentionCategory,
   type MentionMenuView,
 } from '../src/components/mentions/mention-registry';
+import {
+  formatAttachmentMentionToken,
+  type ComposerAttachmentMentionItem,
+} from '../src/components/mentions/mention-attachment-source';
+import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
 import { initI18n } from '../src/i18n';
 import { composerIn } from './composer-test-utils';
 
@@ -505,5 +511,111 @@ describe('MentionTwoLevelMenuBody', () => {
 
     expect(rowTitles()).toEqual([]);
     expect(container?.textContent).toContain('Nothing matches “zzz”');
+  });
+
+  it('pins unreferenced draft attachments at the top of bare @ and collapses >4 items into the category', () => {
+    const items: ComposerAttachmentMentionItem[] = Array.from({ length: 5 }, (_, idx) => ({
+      id: `att-${idx + 1}`,
+      kind: idx === 4 ? 'file' : 'image',
+      name: `shot-${idx + 1}.png`,
+      sizeLabel: `${100 + idx} KB`,
+      ordinal: idx + 1,
+      attachmentIndex: idx,
+    }));
+    let capturedCategories: MentionCategory[] = [];
+    function AttachmentMenuHarness({ pinOnRoot }: { pinOnRoot: boolean }) {
+      const attachmentCategories = useMentionCategories({
+        attachment: {
+          enabled: true,
+          status: 'ready',
+          items,
+          referencedIds: new Set(['att-1']),
+          pinOnRoot,
+        },
+      });
+      const all = React.useMemo(
+        () => [...attachmentCategories, ...makeCategories()],
+        [attachmentCategories]
+      );
+      capturedCategories = all;
+      return <Harness initialValue="@" categories={all} />;
+    }
+
+    act(() => root?.render(<AttachmentMenuHarness pinOnRoot />));
+    const pinnedOptions = Array.from(
+      container?.querySelectorAll<HTMLElement>('[data-slot="mention-item"]') ?? []
+    );
+    expect(pinnedOptions.slice(0, 4).map((el) => el.textContent)).toEqual([
+      expect.stringContaining('shot-2.png'),
+      expect.stringContaining('shot-3.png'),
+      expect.stringContaining('shot-4.png'),
+      expect.stringContaining('shot-5.png'),
+    ]);
+    expect(container?.textContent).toContain('Current attachments');
+
+    act(() => {
+      pinnedOptions[0]?.click();
+    });
+    const insertedToken = formatAttachmentMentionToken('shot-2.png');
+    expect(latest.inputValue).toBe(`${insertedToken} `);
+    expect(latest.mentions).toEqual([
+      { value: 'att-2', start: 0, end: insertedToken.length, kind: 'attachment' },
+    ]);
+
+    act(() => root?.render(<AttachmentMenuHarness pinOnRoot={false} />));
+    const rootView = selectMentionMenuViewForTrigger(capturedCategories, '@', '');
+    expect(rootView?.level).toBe('categories');
+    if (rootView?.level === 'categories') {
+      expect(rootView.pinnedGroups ?? []).toEqual([]);
+      expect(rootView.categories.map((c) => c.id)).toContain('attachment');
+    }
+  });
+
+  it('renders sent inline attachment chips with smart duplicate sizes and preview activation', () => {
+    let activatedIndex: number | null = null;
+    const text = 'Compare [Image #1: image.png] and [Image #2: image.png]';
+    act(() =>
+      root?.render(
+        <MessageTextWithChips
+          text={text}
+          spans={[
+            { start: 8, end: 29, kind: 'attachment', label: 'image.png', target: '0' },
+            { start: 34, end: 55, kind: 'attachment', label: 'image.png', target: '1' },
+          ]}
+          inlineAttachments={[
+            {
+              kind: 'image',
+              name: 'image.png',
+              sizeLabel: '646 KB',
+              ordinal: 1,
+              icon: <span data-testid="thumb-0" />,
+              onActivate: () => {
+                activatedIndex = 0;
+              },
+            },
+            {
+              kind: 'image',
+              name: 'image.png',
+              sizeLabel: '713 KB',
+              ordinal: 2,
+              icon: <span data-testid="thumb-1" />,
+              onActivate: () => {
+                activatedIndex = 1;
+              },
+            },
+          ]}
+        />
+      )
+    );
+
+    expect(container?.textContent).toContain('646 KB');
+    expect(container?.textContent).toContain('713 KB');
+    expect(container?.querySelector('[data-testid="thumb-0"]')).toBeTruthy();
+    const secondChip = container?.querySelector<HTMLElement>('[data-inline-attachment-index="1"]');
+    expect(secondChip).toBeTruthy();
+    act(() => {
+      secondChip?.click();
+    });
+    expect(activatedIndex).toBe(1);
   });
 });

@@ -1,6 +1,7 @@
 # 加密机器共享
 
-Status: approved · [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#机器共享)
+Status: approved · 白皮书 0.21 后量子策略签名修订（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#机器共享)
 Translation: current
 
 [English](machine-sharing.md)
@@ -11,7 +12,7 @@ Translation: current
 
 ## 谁能授权
 
-- 只有机器主人能授权：在自己活跃的个人设备上签署完整的共享策略。
+- 只有机器主人能授权：在自己活跃的个人设备上签署完整的共享策略。策略授予执行权，所以它带[控制签名](whitepaper.zh.md#2-密钥体系)（ML-DSA-65 + ECDSA-P384 复合签名）和签发者的完整公钥。验证方用这些公钥重算 deviceId，再与自己已核验账本状态里曾被准入的设备核对，所以签发设备被撤销后，策略仍能核验。策略放在加密帧里传输，帧保留外层的设备签名，服务端不解密就能核对它。
 - 服务端、工作区 Owner/Admin 和其他成员都不能共享别人的机器，只能只读查看策略。
 - 共享不写进成员账本。
 
@@ -34,7 +35,7 @@ Translation: current
 ## 移除和重新配对
 
 - 机器被移除后重新配对，就是新的*一代*（在账本里是一个全新身份）：默认私有，不继承旧授权，主人必须重新共享。
-- 原子换钥（不移除、直接替换机器密钥）属于同一代，保留原有策略。
+- 原子换钥（不移除、直接替换机器密钥，deviceId 也随之改变）属于同一代，保留原有策略。
 
 ## 不在范围内
 
@@ -54,3 +55,4 @@ Translation: current
 - 笔记：[机器共享](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)（细节、上限和攻击者模型）、[账本绑定](../../.agents/notes/proposed/architecture/2026-10-27-e2ee-machine-ledger-binding.zh.md)、[派生工作](../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.zh.md)。
 - PR：[#2014](https://github.com/LodyAI/Lody/pull/2014)、[#2018](https://github.com/LodyAI/Lody/pull/2018)、[#2033](https://github.com/LodyAI/Lody/pull/2033)、[#2144](https://github.com/LodyAI/Lody/pull/2144)、[#2147](https://github.com/LodyAI/Lody/pull/2147)、[#2171](https://github.com/LodyAI/Lody/pull/2171)、[#2175](https://github.com/LodyAI/Lody/pull/2175)。
 - 测试：[core](../../packages/e2ee-core/test/machine-sharing.test.ts)、[host](../../packages/e2ee-machine-sharing/test/host.test.ts)、[可见性](../../packages/components/tests/encrypted-shared-machines.test.ts)、[CLI 执行](../../apps/cli/tests/session-execution-service.test.ts)。
+- 差距：控制签名和签发者公钥是提案内容，尚未实现；现有代码只用加密帧上的 Ed25519 设备签名认证策略（[提案 §5](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）。

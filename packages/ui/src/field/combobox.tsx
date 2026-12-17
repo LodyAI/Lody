@@ -6,7 +6,7 @@ import { appendClassName } from '../internal/class-name';
 import { ChevronDownGlyph, TickGlyph } from '../internal/glyphs';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
 import { useForcedThemeClassNames } from '../theme/theme';
-import { surface } from '../popup/surface';
+import { hiddenSurfaceForSide, surface } from '../popup/surface';
 import { rowLabel } from '../popup/row-label';
 import { field } from './field.tokens.stylex';
 import { isInvalid } from './invalid';
@@ -89,6 +89,8 @@ export interface ComboboxContentProps extends Omit<
 
 export interface ComboboxItemProps extends Omit<ItemBaseProps, 'className' | 'children'> {
   children?: ReactNode;
+  /** Trailing detail before the tick, outside the label, as on `Select.Item`. */
+  endContent?: ReactNode;
   className?: string;
 }
 
@@ -313,7 +315,7 @@ export const ComboboxClear = forwardRef<HTMLButtonElement, ComboboxClearProps>(
 
 /** A row in the list: its label, and the tick when it holds the value. */
 export const ComboboxItem = forwardRef<HTMLDivElement, ComboboxItemProps>(function ComboboxItem(
-  { className, children, ...rest },
+  { className, children, endContent, ...rest },
   ref
 ) {
   return (
@@ -333,6 +335,7 @@ export const ComboboxItem = forwardRef<HTMLDivElement, ComboboxItemProps>(functi
       }
     >
       <span {...stylex.props(surface.itemText)}>{rowLabel(children)}</span>
+      {endContent}
       <span {...stylex.props(surface.indicator)}>
         <BaseCombobox.ItemIndicator
           className={stylex.props(surface.indicatorGlyph).className}
@@ -437,7 +440,7 @@ export const ComboboxContent = forwardRef<HTMLDivElement, ComboboxContentProps>(
               const hidden =
                 state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
               return appendClassName(
-                stylex.props(surface.popup, hidden && surface.popupHidden).className,
+                stylex.props(surface.popup, hidden && hiddenSurfaceForSide(state.side)).className,
                 className
               );
             }}

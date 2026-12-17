@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { composeEventHandlers, useComposedRefs } from '@diceui/shared';
 import type { VirtualElement } from '@floating-ui/react';
 import { createEmptyHistoryState, registerHistory } from '@lexical/history';
@@ -714,6 +714,30 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
               return range && typeof range.getClientRects === 'function'
                 ? Array.from(range.getClientRects())
                 : [];
+            },
+            getOffsetFromPoint: (clientX, clientY) => {
+              try {
+                const doc = element.ownerDocument as Document & {
+                  caretPositionFromPoint?: (
+                    x: number,
+                    y: number
+                  ) => { offsetNode: Node; offset: number } | null;
+                  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+                };
+                const pos = doc.caretPositionFromPoint?.(clientX, clientY);
+                if (pos?.offsetNode && element.contains(pos.offsetNode)) {
+                  return editor.read(() => $domPointToOffset(editor, pos.offsetNode, pos.offset));
+                }
+                const range = doc.caretRangeFromPoint?.(clientX, clientY);
+                if (range?.startContainer && element.contains(range.startContainer)) {
+                  return editor.read(() =>
+                    $domPointToOffset(editor, range.startContainer, range.startOffset)
+                  );
+                }
+              } catch {
+                return null;
+              }
+              return null;
             },
           }
         : null,

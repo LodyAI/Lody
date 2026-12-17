@@ -1,7 +1,15 @@
 import { McpAuthenticationView } from './mcp-authentication-view';
 import { useEffect, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import type { McpAuthenticationResult, WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  MACHINE_PROTOCOL_CAPABILITIES,
+  MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
+  machineSupportsProtocolCapability,
+  type MachineId,
+  type McpAuthenticationResult,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { userAtom } from '@/atoms';
@@ -36,6 +44,16 @@ export function McpAuthenticationPanel({
   const [busy, setBusy] = useState(false);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
+  const [callbackUrl, setCallbackUrl] = useState('');
+  const [callbackRejected, setCallbackRejected] = useState(false);
+  const machine = useAtomValue(
+    getMachineMetaByIdAtomFamily((machineId ?? undefined) as MachineId | undefined)
+  );
+  const canPasteCallback = machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication,
+    MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION
+  );
   const generation = useRef(0);
   const ownedAttempt = useRef<string | undefined>(undefined);
   const currentServer = useRef(server);
@@ -50,6 +68,8 @@ export function McpAuthenticationPanel({
     setBusy(false);
     setClientId('');
     setClientSecret('');
+    setCallbackUrl('');
+    setCallbackRejected(false);
     if (runtime && machineId && requesterUserId)
       void runtime
         .requestLocalMcpAuthentication(machineId, {
@@ -208,6 +228,36 @@ export function McpAuthenticationPanel({
       if (generation.current === current) setBusy(false);
     }
   };
+  const complete = async () => {
+    const attemptId = status?.attemptId ?? ownedAttempt.current;
+    const pasted = callbackUrl.trim();
+    if (!runtime || !machineId || !requesterUserId || !attemptId || !pasted) return;
+    const current = generation.current;
+    setBusy(true);
+    try {
+      const value = await runtime.requestLocalMcpAuthentication(machineId, {
+        requesterUserId: requesterUserId ?? '',
+        action: 'complete',
+        server: currentServer.current,
+        attemptId,
+        callbackUrl: pasted,
+      });
+      if (generation.current !== current) return;
+      if (value.status === 'error' && value.reason === 'oauth_required') {
+        setCallbackRejected(true);
+        return;
+      }
+      setCallbackUrl('');
+      setCallbackRejected(false);
+      ownedAttempt.current = undefined;
+      publish(value);
+      if (value.status === 'authorized') callbacks.current.onConnected(currentServer.current);
+    } catch {
+      if (generation.current === current) publish(failed);
+    } finally {
+      if (generation.current === current) setBusy(false);
+    }
+  };
   const check = async () => {
     if (!runtime || !machineId || !requesterUserId) return;
     const current = generation.current;
@@ -236,6 +286,19 @@ export function McpAuthenticationPanel({
       busy={busy}
       httpControls={httpControls}
       client={{ id: clientId, secret: clientSecret }}
+      callback={
+        canPasteCallback
+          ? {
+              value: callbackUrl,
+              rejected: callbackRejected,
+              onChange: (value: string) => {
+                setCallbackUrl(value);
+                setCallbackRejected(false);
+              },
+              onSubmit: () => void complete(),
+            }
+          : undefined
+      }
       onClientChange={(value) => {
         setClientId(value.id);
         setClientSecret(value.secret);

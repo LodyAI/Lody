@@ -1,7 +1,7 @@
 import { Effect, Layer, Result, Schema } from 'effect';
 import {
   ClientInstallationStore,
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   type ClientInstallation,
 } from '../../services/client-custody';
 import { failure } from './database';
@@ -23,7 +23,7 @@ import {
 import type { IndexedDbStoreOptions } from './index';
 
 const Wrapped = Schema.Struct({
-  purpose: Schema.Literals(['signing-private-key', 'encryption-private-key', 'device-credential']),
+  purpose: Schema.Literals(CLIENT_IDENTITY_PURPOSES),
   blob: Schema.Uint8Array,
 });
 const Installation = Schema.Struct({
@@ -41,7 +41,7 @@ const parseArchive = Schema.decodeUnknownSync(Installation, { onExcessProperty: 
 const raw = (row: ClientInstallation): typeof Installation.Type => {
   if (
     !Array.isArray(row.wrapped) ||
-    row.wrapped.length > 3 ||
+    row.wrapped.length > CLIENT_IDENTITY_PURPOSES.length ||
     row.wrapped.some((w) => !(w.blob instanceof Uint8Array) || w.blob.length > 24576)
   )
     throw failure('ClientInstallationStore', 'corrupt');
@@ -57,16 +57,14 @@ const own = (row: typeof Installation.Type): ClientInstallation => ({
   wrapped: row.wrapped.map((w) => ({ ...w, blob: new Uint8Array(w.blob) })),
 });
 const complete = (row: typeof Installation.Type) =>
-  row.wrapped.length === 3 &&
-  CLIENT_KEY_PURPOSES.slice(0, 3).every(
-    (p) => row.wrapped.filter((w) => w.purpose === p).length === 1
-  );
+  row.wrapped.length === CLIENT_IDENTITY_PURPOSES.length &&
+  CLIENT_IDENTITY_PURPOSES.every((p) => row.wrapped.filter((w) => w.purpose === p).length === 1);
 const valid = (row: typeof Installation.Type) => {
   const b = bindingRaw(publicBinding(row.binding));
   if (
     !equal(b, row.binding) ||
     !safeInt(row.revision) ||
-    row.wrapped.length > 3 ||
+    row.wrapped.length > CLIENT_IDENTITY_PURPOSES.length ||
     new Set(row.wrapped.map((w) => w.purpose)).size !== row.wrapped.length ||
     row.wrapped.some((w) => w.blob.length > 24576) ||
     (row.phase === 'prepared' && row.wrapped.length !== 0) ||
@@ -228,6 +226,7 @@ export const indexedDbClientInstallationStore = (input: IndexedDbStoreOptions) =
                       const v = archived(item.value);
                       if (
                         v.binding.device === n.binding.device ||
+                        v.binding.deviceId === n.binding.deviceId ||
                         v.binding.installationId === n.binding.installationId
                       )
                         throw failure('ClientInstallationStore', 'conflict');

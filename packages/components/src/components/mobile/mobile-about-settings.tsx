@@ -8,13 +8,18 @@ import { useAtom } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import {
+  cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
 } from '@/atoms/settings';
+import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from '@/components/settings/open-source-attributions-dialog';
 import { JoinCommunityButton } from '@/components/settings/join-community-dialog';
+import { UsageSharingRow } from '@/components/settings/usage-sharing-row';
+import { SyncDiagnosticsRow } from '@/components/settings/sync-diagnostics-row';
 import { openExternalUrl } from '@/lib/native-browser';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
@@ -150,8 +155,12 @@ const DEVELOPER_MODE_REVEAL_TAPS = 7;
 export function MobileAboutSettings() {
   const { t, i18n } = useTranslation();
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
+  const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
+  const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
+    cloudMachinesBetaEnabledAtom
+  );
   const [revealTaps, setRevealTaps] = useState(0);
   const updaterState = useElectronUpdaterState();
   const [isInstalling, setIsInstalling] = useState(false);
@@ -260,6 +269,9 @@ export function MobileAboutSettings() {
             </MobileSettingsRowGroup>
           </MobileSettingsSection>
 
+          <UsageSharingRow mobile />
+          <SyncDiagnosticsRow mobile />
+
           {updaterState && phase !== 'disabled' ? (
             <MobileSettingsSection title={t('settings.about.updatesTitle', 'Updates')}>
               <MobileSettingsRow
@@ -339,6 +351,15 @@ export function MobileAboutSettings() {
             <MobileSettingsSection title={t('settings.beta.title', 'Beta features')}>
               <MobileSettingsRowGroup>
                 <MobileSettingsRow
+                  label={t('settings.beta.internalExtensions', 'Internal extensions')}
+                >
+                  <Switch
+                    checked={internalExtensions}
+                    onCheckedChange={setInternalExtensions}
+                    aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+                  />
+                </MobileSettingsRow>
+                <MobileSettingsRow
                   label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
                   helper={t(
                     'settings.beta.e2eeWorkspaceHelper',
@@ -364,6 +385,26 @@ export function MobileAboutSettings() {
                     aria-label={t('settings.beta.inbox', 'Inbox')}
                   />
                 </MobileSettingsRow>
+                <div>
+                  <MobileSettingsRow
+                    hasDivider
+                    label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+                    helper={t(
+                      'settings.beta.cloudMachinesHelper',
+                      'Provision and manage cloud sandboxes for this workspace.'
+                    )}
+                  >
+                    <Switch
+                      checked={cloudMachinesBetaEnabled}
+                      onCheckedChange={setCloudMachinesBetaEnabled}
+                      aria-label={t(
+                        'settings.beta.cloudMachines',
+                        'Lody Cloud Machines (Experimental)'
+                      )}
+                    />
+                  </MobileSettingsRow>
+                  {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel mobile /> : null}
+                </div>
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
           ) : null}

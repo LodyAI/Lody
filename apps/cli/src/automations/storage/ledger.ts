@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   automationResultSchema,
+  automationFailureResultSchema,
   automationRegistrationSchema,
   automationRunSchema,
   type AutomationRegistration,
@@ -14,6 +15,7 @@ import {
 } from '@lody/shared/automations';
 import { isDeepStrictEqual } from 'node:util';
 import type {
+  AutomationCausalOrigin,
   AutomationEvent,
   AutomationReceipt,
   AutomationRule,
@@ -34,78 +36,25 @@ import {
   type DatabaseLocation,
 } from '../../orchestration/platform/database';
 import { evaluateCapacity } from '../runtime/capacity';
+import {
+  deliveryColumns,
+  eventColumns,
+  initializeAutomationLedgerSchema,
+  NONTERMINAL_STATES_SQL as nonterminal,
+  receiptColumns,
+  SESSION_BUSY_BLOCK_REASONS,
+  TERMINAL_STATES as terminal,
+  waitColumns,
+  workColumns,
+  type Delivery,
+  type JsonRow,
+  type SourceCheckpoint,
+} from './schema';
+
+export type { Delivery, SourceCheckpoint } from './schema';
 
 export const automationIdentity = (...parts: Array<string | number>): string =>
   createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-const terminal = new Set<AutomationState>(['settled', 'failed', 'cancelled', 'superseded']);
-const nonterminal = `'accepted','waiting','resolved','submitting','queued','running','blocked','unknown','cancelling'`;
-type JsonRow = { payload: string };
-
-/** The payload is the frozen acceptance record; every queried field lives in a real column. */
-const eventColumns = (event: AutomationEvent) => ({
-  type: event.type,
-  source: event.source,
-  subject: event.subject,
-  session_id: event.scope.sessionId ?? null,
-  project_id: event.scope.projectId ?? null,
-  work_id: typeof event.data.workId === 'string' ? event.data.workId : null,
-  observed_at: event.observedAt,
-});
-const receiptColumns = (receipt: AutomationReceipt) => ({
-  session_id: receipt.sessionId,
-  scope_session_id: receipt.rule.scope.sessionId ?? receipt.sessionId,
-  owner_user_id: receipt.rule.ownerUserId,
-  rule_id: receipt.rule.id,
-  action_kind: receipt.intent.action.kind,
-  event_type: receipt.event.type,
-  event_source: receipt.event.source,
-  event_id: receipt.event.id,
-  correlation_key: receipt.event.correlationId ?? receipt.deliveryId,
-  policy: receipt.rule.handler.kind === 'policy' ? receipt.rule.handler.policy : null,
-  work_id: typeof receipt.event.data.workId === 'string' ? receipt.event.data.workId : null,
-  retry_at: receipt.retryAt ?? 0,
-});
-const waitColumns = (wait: AutomationWait) => ({
-  session_id: wait.sessionId,
-  owner_user_id: wait.ownerUserId,
-  invocation_id: wait.invocationId ?? null,
-  created_at: wait.createdAt,
-  due_at: Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.MAX_SAFE_INTEGER),
-  run_pending: wait.run && wait.run.startedAt !== undefined && !wait.run.exit ? 1 : 0,
-});
-const workColumns = (work: PendingWork) => ({
-  session_id: work.sessionId,
-  owner_user_id: work.ownerUserId,
-  state: work.state,
-  turn_id: work.turnId,
-  invocation_id: work.invocationId ?? null,
-  updated_at: work.updatedAt,
-  binding_id: work.bindingId,
-  fingerprint: work.fingerprint,
-  model_id: work.modelId ?? null,
-});
-const deliveryColumns = (delivery: Delivery) => ({
-  rule_id: delivery.rule.id,
-  owner_user_id: delivery.rule.ownerUserId,
-  scope_session_id: delivery.rule.scope.sessionId ?? null,
-  event_source: delivery.event.source,
-  event_id: delivery.event.id,
-  event_work_id: typeof delivery.event.data.workId === 'string' ? delivery.event.data.workId : null,
-  updated_at: delivery.updatedAt,
-});
-export type Delivery = {
-  id: string;
-  rule: AutomationRule;
-  event: AutomationEvent;
-  state: 'accepted' | 'settled' | 'failed';
-  reason?: string;
-  updatedAt: number;
-};
-export type SourceCheckpoint = {
-  revision: string;
-  observedAt: number;
-  data: Record<string, unknown>;
-};
 
 /** One machine owner; facts, source checkpoints and frozen deliveries commit together. */
 export class AutomationLedger {
@@ -117,271 +66,19 @@ export class AutomationLedger {
   ) {
     this.connection = new OrchestrationConnection(location);
     try {
-      const db = this.connection.raw;
-      const version = Number(db.pragma('user_version', { simple: true }));
-      if (version > 4) throw new Error('AUTOMATION_DATABASE_VERSION_UNSUPPORTED');
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS events (
-          sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
-          payload TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS deliveries (
-          id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS delivery_state ON deliveries(state);
-        CREATE TABLE IF NOT EXISTS receipts (
-          id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL,
-          updated_at INTEGER NOT NULL, payload TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS receipt_state ON receipts(state, updated_at);
-        CREATE INDEX IF NOT EXISTS receipt_delivery ON receipts(delivery_id);
-        CREATE TABLE IF NOT EXISTS capacity (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, next_check_at INTEGER NOT NULL, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS turn_observations (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS wait_reads (
-          wait_id TEXT NOT NULL, resource TEXT NOT NULL,
-          PRIMARY KEY (wait_id, resource)
-        );
-      `);
-      if (version < 2)
-        this.connection.withImmediate(() => {
-          db.exec('ALTER TABLE turn_observations ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0');
-          db.pragma('user_version = 2');
-        });
-      if (version < 4) this.migrateQueryColumns();
-      db.exec(`
-        CREATE INDEX IF NOT EXISTS turn_observations_due ON turn_observations(retry_at);
-        CREATE INDEX IF NOT EXISTS events_session ON events(session_id, observed_at);
-        CREATE INDEX IF NOT EXISTS events_work ON events(work_id);
-        DROP INDEX IF EXISTS receipts_due;
-        CREATE INDEX IF NOT EXISTS receipts_due_active ON receipts(retry_at)
-        WHERE state IN (${nonterminal});
-        CREATE INDEX IF NOT EXISTS receipts_updated ON receipts(updated_at);
-        DROP INDEX IF EXISTS receipts_delivery;
-        DROP INDEX IF EXISTS deliveries_state;
-        CREATE INDEX IF NOT EXISTS receipts_rule ON receipts(rule_id);
-        CREATE INDEX IF NOT EXISTS receipts_invocation ON receipts(rule_id, action_kind, correlation_key);
-        CREATE INDEX IF NOT EXISTS receipts_session ON receipts(session_id);
-        CREATE INDEX IF NOT EXISTS receipts_event ON receipts(event_source, event_id);
-        CREATE INDEX IF NOT EXISTS receipts_capacity ON receipts(event_type, policy, state);
-        CREATE INDEX IF NOT EXISTS receipts_owner ON receipts(owner_user_id);
-        CREATE INDEX IF NOT EXISTS waits_due_at ON waits(state, due_at);
-        CREATE INDEX IF NOT EXISTS waits_owner ON waits(owner_user_id, session_id);
-        CREATE INDEX IF NOT EXISTS waits_session ON waits(session_id);
-        CREATE INDEX IF NOT EXISTS waits_run ON waits(state, run_pending);
-        CREATE INDEX IF NOT EXISTS wait_reads_resource ON wait_reads(resource, wait_id);
-        CREATE INDEX IF NOT EXISTS work_session ON work(session_id, state);
-        CREATE INDEX IF NOT EXISTS work_owner ON work(owner_user_id);
-        CREATE INDEX IF NOT EXISTS work_binding ON work(binding_id);
-        CREATE INDEX IF NOT EXISTS receipts_work ON receipts(work_id);
-        CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_source, event_id);
-        CREATE INDEX IF NOT EXISTS deliveries_work ON deliveries(event_work_id, rule_id);
-        CREATE INDEX IF NOT EXISTS deliveries_owner ON deliveries(owner_user_id);
-        CREATE INDEX IF NOT EXISTS turn_observations_owner ON turn_observations(user_id, observed_at);
-      `);
+      initializeAutomationLedgerSchema(this.connection);
     } catch (cause) {
       this.close();
       throw cause;
     }
   }
-  /** v3 lifts every predicate out of the payload into real columns, backfilled by the writer projections. */
-  private migrateQueryColumns(): void {
-    const db = this.connection.raw;
-    this.connection.withImmediate(() => {
-      const addColumns = (table: string, columns: Record<string, string>) => {
-        const existing = new Set(
-          (db.pragma(`table_info(${table})`) as Array<{ name: string }>).map((c) => c.name)
-        );
-        for (const [name, declaration] of Object.entries(columns))
-          if (!existing.has(name))
-            db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);
-      };
-      addColumns('events', {
-        type: 'TEXT',
-        source: 'TEXT',
-        subject: 'TEXT',
-        session_id: 'TEXT',
-        project_id: 'TEXT',
-        work_id: 'TEXT',
-        observed_at: 'INTEGER',
-      });
-      addColumns('receipts', {
-        session_id: 'TEXT',
-        scope_session_id: 'TEXT',
-        owner_user_id: 'TEXT',
-        rule_id: 'TEXT',
-        action_kind: 'TEXT',
-        event_type: 'TEXT',
-        event_source: 'TEXT',
-        event_id: 'TEXT',
-        correlation_key: 'TEXT',
-        policy: 'TEXT',
-        work_id: 'TEXT',
-        retry_at: 'INTEGER NOT NULL DEFAULT 0',
-      });
-      addColumns('waits', {
-        session_id: 'TEXT',
-        owner_user_id: 'TEXT',
-        invocation_id: 'TEXT',
-        created_at: 'INTEGER',
-        due_at: 'INTEGER',
-        run_pending: 'INTEGER NOT NULL DEFAULT 0',
-      });
-      addColumns('work', {
-        session_id: 'TEXT',
-        owner_user_id: 'TEXT',
-        state: 'TEXT',
-        turn_id: 'TEXT',
-        invocation_id: 'TEXT',
-        updated_at: 'INTEGER',
-        binding_id: 'TEXT',
-        fingerprint: 'TEXT',
-        model_id: 'TEXT',
-      });
-      addColumns('deliveries', {
-        rule_id: 'TEXT',
-        owner_user_id: 'TEXT',
-        scope_session_id: 'TEXT',
-        event_source: 'TEXT',
-        event_id: 'TEXT',
-        event_work_id: 'TEXT',
-        updated_at: 'INTEGER',
-      });
-      addColumns('turn_observations', {
-        user_id: 'TEXT',
-        session_id: 'TEXT',
-        observed_at: 'INTEGER',
-      });
-      db.exec('DROP INDEX IF EXISTS waits_due');
-      // Rowid-keyed batches bound upgrade memory; a write cursor cannot share a reading cursor.
-      const backfill = (
-        select: string,
-        apply: (row: JsonRow & { rowid: number; id: string }) => void
-      ) => {
-        const stmt = db.prepare(`${select} WHERE rowid>? ORDER BY rowid LIMIT 512`);
-        let after = 0;
-        for (;;) {
-          const rows = stmt.all(after) as Array<JsonRow & { rowid: number; id: string }>;
-          for (const row of rows) {
-            apply(row);
-            after = row.rowid;
-          }
-          if (rows.length < 512) return;
-        }
-      };
-      const events = db.prepare(
-        `UPDATE events SET type=?,source=?,subject=?,session_id=?,project_id=?,work_id=?,observed_at=?
-        WHERE sequence=?`
-      );
-      backfill('SELECT rowid AS rowid,payload FROM events', (row) => {
-        const c = eventColumns(JSON.parse(row.payload) as AutomationEvent);
-        events.run(
-          c.type,
-          c.source,
-          c.subject,
-          c.session_id,
-          c.project_id,
-          c.work_id,
-          c.observed_at,
-          row.rowid
-        );
-      });
-      const receipts = db.prepare(
-        `UPDATE receipts SET session_id=?,scope_session_id=?,owner_user_id=?,rule_id=?,action_kind=?,
-        event_type=?,event_source=?,event_id=?,correlation_key=?,policy=?,work_id=?,retry_at=? WHERE id=?`
-      );
-      backfill('SELECT rowid,id,payload FROM receipts', (row) => {
-        const c = receiptColumns(JSON.parse(row.payload) as AutomationReceipt);
-        receipts.run(
-          c.session_id,
-          c.scope_session_id,
-          c.owner_user_id,
-          c.rule_id,
-          c.action_kind,
-          c.event_type,
-          c.event_source,
-          c.event_id,
-          c.correlation_key,
-          c.policy,
-          c.work_id,
-          c.retry_at,
-          row.id
-        );
-      });
-      const waits = db.prepare(
-        `UPDATE waits SET session_id=?,owner_user_id=?,invocation_id=?,created_at=?,due_at=?,run_pending=?
-        WHERE id=?`
-      );
-      const insertRead = db.prepare('INSERT OR IGNORE INTO wait_reads VALUES (?,?)');
-      backfill('SELECT rowid,id,payload FROM waits', (row) => {
-        const wait = JSON.parse(row.payload) as AutomationWait;
-        const c = waitColumns(wait);
-        waits.run(
-          c.session_id,
-          c.owner_user_id,
-          c.invocation_id,
-          c.created_at,
-          c.due_at,
-          c.run_pending,
-          row.id
-        );
-        for (const resource of wait.reads ?? []) insertRead.run(row.id, resource);
-      });
-      const work = db.prepare(
-        `UPDATE work SET session_id=?,owner_user_id=?,state=?,turn_id=?,invocation_id=?,updated_at=?,
-        binding_id=?,fingerprint=?,model_id=? WHERE id=?`
-      );
-      backfill('SELECT rowid,id,payload FROM work', (row) => {
-        const c = workColumns(JSON.parse(row.payload) as PendingWork);
-        work.run(
-          c.session_id,
-          c.owner_user_id,
-          c.state,
-          c.turn_id,
-          c.invocation_id,
-          c.updated_at,
-          c.binding_id,
-          c.fingerprint,
-          c.model_id,
-          row.id
-        );
-      });
-      const deliveries = db.prepare(
-        `UPDATE deliveries SET rule_id=?,owner_user_id=?,scope_session_id=?,event_source=?,event_id=?,
-        event_work_id=?,updated_at=? WHERE id=?`
-      );
-      backfill('SELECT rowid,id,payload FROM deliveries', (row) => {
-        const c = deliveryColumns(JSON.parse(row.payload) as Delivery);
-        deliveries.run(
-          c.rule_id,
-          c.owner_user_id,
-          c.scope_session_id,
-          c.event_source,
-          c.event_id,
-          c.event_work_id,
-          c.updated_at,
-          row.id
-        );
-      });
-      const turns = db.prepare(
-        'UPDATE turn_observations SET user_id=?,session_id=?,observed_at=? WHERE id=?'
-      );
-      backfill('SELECT rowid,id,payload FROM turn_observations', (row) => {
-        const fact = JSON.parse(row.payload) as SessionAutomationObservation;
-        turns.run(fact.userId, fact.sessionId, fact.observedAt, row.id);
-      });
-      db.pragma('user_version = 4');
-    });
-  }
   registerWait(
     input: AutomationRegistration,
     sessionId: string,
     userId: string,
-    now: number
-  ): AutomationWait {
+    now: number,
+    causal?: AutomationCausalOrigin
+  ): { wait: AutomationWait; superseded: AutomationWait[] } {
     const registration = automationRegistrationSchema.parse(input);
     return this.connection.withImmediate(() => {
       const existing = this.waits(userId, sessionId).find(
@@ -392,11 +89,13 @@ export class AutomationLedger {
           wait.program === registration.program &&
           wait.intervalMs === registration.intervalMs &&
           wait.expiresAt === registration.expiresAt &&
-          wait.reason === registration.reason
+          wait.reason === registration.reason &&
+          (wait.key ?? '') === (registration.key ?? '')
       );
-      if (existing) return existing;
+      if (existing) return { wait: existing, superseded: [] };
       const wait: AutomationWait = {
         ...registration,
+        ...(causal ? { causal } : {}),
         id: randomUUID(),
         sessionId,
         workspaceId: this.workspaceId,
@@ -409,9 +108,46 @@ export class AutomationLedger {
         checks: 0,
         consecutiveErrors: 0,
       };
+      const superseded: AutomationWait[] = [];
+      for (const prior of this.connection.raw
+        .prepare(
+          `SELECT payload FROM waits WHERE session_id=? AND owner_user_id=? AND slot_key=?
+          AND state IN ('waiting','checking','matched','failed')`
+        )
+        .all(sessionId, userId, registration.key ?? '') as JsonRow[]) {
+        const old = JSON.parse(prior.payload) as AutomationWait;
+        if (!this.supersedeWaitLocked(old, now)) continue;
+        superseded.push(this.wait(old.id) ?? old);
+      }
       this.writeWait(wait);
-      return wait;
+      return { wait, superseded };
     });
+  }
+  /** Unmatched waits stop being checked; a live continuation receipt is durably fenced. */
+  private supersedeWaitLocked(wait: AutomationWait, now: number): boolean {
+    if (!['waiting', 'checking', 'matched', 'failed'].includes(wait.state)) return false;
+    const receipt = wait.invocationId && this.receipt(wait.invocationId);
+    const receiptLive = receipt && !terminal.has(receipt.state);
+    if (['matched', 'failed'].includes(wait.state) && !receiptLive) return false;
+    if (receipt && receiptLive) {
+      if (['submitting', 'queued', 'running', 'unknown'].includes(receipt.state)) {
+        this.update(
+          receipt.id,
+          receipt.state,
+          { state: 'cancelling', reason: 'guard:slot_superseded' },
+          now
+        );
+      } else {
+        this.update(
+          receipt.id,
+          receipt.state,
+          { state: 'superseded', reason: 'guard:slot_superseded' },
+          now
+        );
+      }
+    }
+    this.writeWait({ ...wait, state: 'superseded', updatedAt: now });
+    return true;
   }
   /** Matching unfinished runs deduplicate, so a repeated request never starts a second process. */
   registerRun(
@@ -419,7 +155,8 @@ export class AutomationLedger {
     sessionId: string,
     userId: string,
     logDirectory: string,
-    now: number
+    now: number,
+    causal?: AutomationCausalOrigin
   ): AutomationWait {
     const { reason, ...run } = automationRunSchema.parse(input);
     return this.connection.withImmediate(() => {
@@ -442,6 +179,7 @@ export class AutomationLedger {
       const id = randomUUID();
       const wait: AutomationWait = {
         id,
+        ...(causal ? { causal } : {}),
         sessionId,
         workspaceId: this.workspaceId,
         ownerUserId: userId,
@@ -513,11 +251,12 @@ export class AutomationLedger {
     const c = waitColumns(wait);
     this.connection.raw
       .prepare(`INSERT INTO waits
-      (id,state,next_check_at,session_id,owner_user_id,invocation_id,created_at,due_at,run_pending,payload)
-      VALUES (?,?,?,?,?,?,?,?,?,?)
+      (id,state,next_check_at,session_id,owner_user_id,invocation_id,slot_key,created_at,updated_at,due_at,run_pending,payload)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET state=excluded.state,next_check_at=excluded.next_check_at,
       session_id=excluded.session_id,owner_user_id=excluded.owner_user_id,
-      invocation_id=excluded.invocation_id,created_at=excluded.created_at,due_at=excluded.due_at,
+      invocation_id=excluded.invocation_id,slot_key=excluded.slot_key,
+      created_at=excluded.created_at,updated_at=excluded.updated_at,due_at=excluded.due_at,
       run_pending=excluded.run_pending,payload=excluded.payload`)
       .run(
         wait.id,
@@ -526,7 +265,9 @@ export class AutomationLedger {
         c.session_id,
         c.owner_user_id,
         c.invocation_id,
+        c.slot_key,
         c.created_at,
+        c.updated_at,
         c.due_at,
         c.run_pending,
         JSON.stringify(wait)
@@ -657,6 +398,88 @@ export class AutomationLedger {
         .all(sessionId, since, limit) as JsonRow[]
     ).map((row) => JSON.parse(row.payload) as AutomationEvent);
   }
+  /**
+   * The one-shot outcome pipeline shared by completion and terminal failure: freeze the
+   * invocation identity, publish exactly one outcome event through the wait's internal
+   * rule, and accept its single continuation. Both terminals commit with the wait state.
+   */
+  private commitOutcome(
+    wait: AutomationWait,
+    current: AutomationWait,
+    terminal: {
+      type: 'automation.condition.completed' | 'automation.condition.failed';
+      data: AutomationEvent['data'];
+    },
+    now: number
+  ): AutomationReceipt {
+    const invocation = {
+      target: {
+        kind: 'existing' as const,
+        sessionId: wait.sessionId,
+        onUnavailable: 'blocked' as const,
+      },
+      input: { kind: 'external_event' as const, ref: wait.id },
+      ifBusy: 'enqueue' as const,
+    };
+    const rule = this.upsert(
+      {
+        id: wait.id,
+        name: wait.reason?.slice(0, 200) || 'Session condition',
+        scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
+        selector: {
+          types: ['automation.condition.completed', 'automation.condition.failed'],
+          sources: [`automation/${wait.id}`],
+        },
+        enabled: true,
+        handler: { kind: 'agent', invocation },
+        grants: {
+          actions: ['agent.invoke'],
+          sessionIds: [wait.sessionId],
+          agentRoleIds: [],
+          bindingIds: [],
+          allowLinkedSession: false,
+          allowCapacityAttempt: false,
+        },
+        budget: {
+          maxActionsPerEvent: 1,
+          maxInvocationsPerCorrelation: 1,
+          maxPendingActions: 1,
+          maxDepth: 1,
+        },
+      },
+      wait.ownerUserId,
+      now
+    );
+    const event: AutomationEvent = {
+      id: wait.id,
+      source: `automation/${wait.id}`,
+      type: terminal.type,
+      version: 1,
+      subject: wait.id,
+      observedAt: now,
+      scope: rule.scope,
+      data: terminal.data,
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    };
+    const eventKey = this.publish(event);
+    const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
+    if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
+    const receipt = this.accept(
+      delivery,
+      {
+        key: 'resume',
+        condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
+        action: { kind: 'agent.invoke', parameters: invocation },
+      },
+      now,
+      current.evidence,
+      current.causal
+    );
+    this.finishDelivery(delivery, undefined, now);
+    return receipt;
+  }
   finishWait(
     wait: AutomationWait,
     result: AutomationResult,
@@ -680,71 +503,12 @@ export class AutomationLedger {
           },
           now
         );
-      const invocation = {
-        target: {
-          kind: 'existing' as const,
-          sessionId: wait.sessionId,
-          onUnavailable: 'blocked' as const,
-        },
-        input: { kind: 'external_event' as const, ref: wait.id },
-        ifBusy: 'enqueue' as const,
-      };
-      const rule = this.upsert(
-        {
-          id: wait.id,
-          name: wait.reason?.slice(0, 200) || 'Session condition',
-          scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
-          selector: {
-            types: ['automation.condition.completed'],
-            sources: [`automation/${wait.id}`],
-          },
-          enabled: true,
-          handler: { kind: 'agent', invocation },
-          grants: {
-            actions: ['agent.invoke'],
-            sessionIds: [wait.sessionId],
-            agentRoleIds: [],
-            bindingIds: [],
-            allowLinkedSession: false,
-            allowCapacityAttempt: false,
-          },
-          budget: {
-            maxActionsPerEvent: 1,
-            maxInvocationsPerCorrelation: 1,
-            maxPendingActions: 1,
-            maxDepth: 1,
-          },
-        },
-        wait.ownerUserId,
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.completed', data: result },
         now
       );
-      const event: AutomationEvent = {
-        id: wait.id,
-        source: `automation/${wait.id}`,
-        type: 'automation.condition.completed',
-        version: 1,
-        subject: wait.id,
-        observedAt: now,
-        scope: rule.scope,
-        data: result,
-        provenance: 'callback',
-        completeness: 'observed',
-        depth: 0,
-      };
-      const eventKey = this.publish(event);
-      const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
-      if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
-      const receipt = this.accept(
-        delivery,
-        {
-          key: 'resume',
-          condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
-          action: { kind: 'agent.invoke', parameters: invocation },
-        },
-        now,
-        current.evidence
-      );
-      this.finishDelivery(delivery, undefined, now);
       return this.updateWait(
         wait.id,
         'checking',
@@ -759,10 +523,49 @@ export class AutomationLedger {
       );
     });
   }
+  /**
+   * A terminal check failure is an outcome too: the registering Session needs the error
+   * to repair or drop the wait, so failure queues one continuation with the frozen facts,
+   * on the same continuation pipeline and causal budget as a match.
+   */
+  failWait(
+    wait: AutomationWait,
+    error: string,
+    attempts: number,
+    now: number
+  ): AutomationWait | undefined {
+    return this.connection.withImmediate(() => {
+      const current = this.wait(wait.id);
+      if (!current || current.state !== 'checking') return undefined;
+      const bounded = error.slice(0, 2000);
+      const result = automationFailureResultSchema.parse({
+        resumeText: `This automation wait failed and will not run again. ${wait.run ? `Command: ${[wait.run.command, ...wait.run.args].join(' ')}. ` : ''}${attempts > 1 ? `The check failed ${attempts} times in a row; the last error is frozen below.` : 'The check error is frozen below.'}`,
+        failure: { error: bounded, attempts },
+      });
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.failed', data: result },
+        now
+      );
+      return this.updateWait(
+        wait.id,
+        'checking',
+        {
+          state: 'failed',
+          invocationId: receipt.id,
+          consecutiveErrors: attempts,
+          lastError: bounded,
+        },
+        now
+      );
+    });
+  }
   cancelWait(id: string, now: number): AutomationWait | undefined {
     return this.connection.withImmediate(() => {
       const prior = this.wait(id);
-      if (!prior || ['cancelled', 'expired', 'failed'].includes(prior.state)) return prior;
+      if (!prior || ['cancelled', 'expired', 'failed', 'superseded'].includes(prior.state))
+        return prior;
       const rule = this.rule(id);
       if (rule) {
         const {
@@ -777,6 +580,35 @@ export class AutomationLedger {
         this.upsert({ ...draft, enabled: false }, ownerUserId, now, revision);
       }
       return this.updateWait(id, prior.state, { state: 'cancelled' }, now);
+    });
+  }
+  /** Waits whose continuation is still in flight are never pruned; receipts embed their frozen rule. */
+  pruneTerminalWaits(cutoff: number): number {
+    return this.connection.withImmediate(() => {
+      const rows = this.connection.raw
+        .prepare(
+          `SELECT id,payload FROM waits
+          WHERE state IN ('cancelled','expired','failed','superseded') AND updated_at<? LIMIT 500`
+        )
+        .all(cutoff) as Array<JsonRow & { id: string }>;
+      const matchedRows = this.connection.raw
+        .prepare(
+          `SELECT w.id,w.payload FROM waits w JOIN receipts r ON r.id=w.invocation_id
+          WHERE w.state='matched' AND r.state IN ('settled','failed','cancelled','superseded')
+          AND r.updated_at<? LIMIT 500`
+        )
+        .all(cutoff) as Array<JsonRow & { id: string }>;
+      let pruned = 0;
+      for (const row of [...rows, ...matchedRows]) {
+        const wait = JSON.parse(row.payload) as AutomationWait;
+        const receipt = wait.invocationId && this.receipt(wait.invocationId);
+        if (receipt && !terminal.has(receipt.state)) continue;
+        this.connection.raw.prepare('DELETE FROM wait_reads WHERE wait_id=?').run(wait.id);
+        this.connection.raw.prepare('DELETE FROM waits WHERE id=?').run(wait.id);
+        this.connection.raw.prepare('DELETE FROM rules WHERE id=?').run(wait.id);
+        pruned += 1;
+      }
+      return pruned;
     });
   }
   stageTurn(fact: SessionAutomationObservation): void {
@@ -997,7 +829,8 @@ export class AutomationLedger {
     delivery: Delivery,
     input: AutomationContinuation,
     now: number,
-    evidence?: AutomationEvidence[]
+    evidence?: AutomationEvidence[],
+    causal?: AutomationCausalOrigin
   ): AutomationReceipt {
     const intent = automationContinuationSchema.parse(input);
     return this.connection.withImmediate(() => {
@@ -1052,6 +885,7 @@ export class AutomationLedger {
         id,
         deliveryId: delivery.id,
         ...(evidence?.length ? { evidence } : {}),
+        ...(causal ? { causal } : {}),
         rule: delivery.rule,
         event: delivery.event,
         intent,
@@ -1222,6 +1056,25 @@ export class AutomationLedger {
         : {}),
     };
   }
+  /** Wakes session-busy blocked receipts on idle without disturbing quota or not_before timers. */
+  wakeSessionBlocked(sessionId: string, now: number): number {
+    return this.connection.withImmediate(() => {
+      const rows = this.connection.raw
+        .prepare(`SELECT id,payload FROM receipts WHERE session_id=? AND state='blocked'`)
+        .all(sessionId) as Array<{ id: string; payload: string }>;
+      let woken = 0;
+      for (const row of rows) {
+        const receipt = JSON.parse(row.payload) as AutomationReceipt;
+        if (!receipt.reason || !SESSION_BUSY_BLOCK_REASONS.has(receipt.reason)) continue;
+        if (receipt.retryAt === Number.MAX_SAFE_INTEGER) continue;
+        const revision = (receipt.capacityWakeRevision ?? 0) + 1;
+        const retryAt = Math.min(receipt.retryAt ?? now, now);
+        if (this.update(row.id, 'blocked', { retryAt, capacityWakeRevision: revision }, now))
+          woken += 1;
+      }
+      return woken;
+    });
+  }
   pending(now: number, limit = 100): AutomationReceipt[] {
     return (
       this.connection.raw
@@ -1290,6 +1143,19 @@ export class AutomationLedger {
                   : 'cancelled',
             updatedAt: now,
           });
+        const rule = this.rule(next.rule.id);
+        if (rule?.enabled && this.wait(next.rule.id)) {
+          const {
+            revision,
+            ownerUserId,
+            ownerMachineId: _machine,
+            activationSequence: _sequence,
+            createdAt: _created,
+            updatedAt: _updated,
+            ...draft
+          } = rule;
+          this.upsert({ ...draft, enabled: false }, ownerUserId, now, revision);
+        }
       }
       return next;
     });

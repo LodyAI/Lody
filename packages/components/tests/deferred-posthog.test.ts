@@ -157,4 +157,40 @@ describe('deferred PostHog initialization', () => {
     expect(client.capture).not.toHaveBeenCalled();
     expect(onDisabled).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves buffered startup events across a temporary preference-loading pause until reconfigured', () => {
+    const { calls, client } = createClient();
+    const scheduled = createScheduler({ withIdle: false });
+    const controller = createDeferredPostHogController(client, scheduled.scheduler);
+
+    controller.configure('project-key', {});
+    controller.client.capture('app/launch', {});
+    controller.pauseInitialization();
+
+    // Startup timer was cancelled while preference loads, without wiping the buffered launch event.
+    expect(client.init).not.toHaveBeenCalled();
+    expect(client.capture).not.toHaveBeenCalled();
+
+    // Once preference resolves to enabled, re-configuring resumes and delivers the buffered event.
+    controller.configure('project-key', {});
+    scheduled.runDelay();
+
+    expect(calls.filter(({ method }) => method === 'capture').map(({ args }) => args[0])).toEqual([
+      'app/launch',
+    ]);
+  });
+
+  it('still runs reset on logout when telemetry has been disabled so prior identity does not persist', () => {
+    const { client } = createClient();
+    const scheduled = createScheduler({ withIdle: false });
+    const controller = createDeferredPostHogController(client, scheduled.scheduler);
+
+    controller.configure('project-key', {});
+    scheduled.runDelay();
+    controller.client.identify('user_a');
+    controller.configure('', {});
+    controller.client.reset();
+
+    expect(client.reset).toHaveBeenCalledTimes(1);
+  });
 });

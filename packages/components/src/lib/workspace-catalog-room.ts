@@ -2,12 +2,14 @@ import {
   applyWorkspaceFlockRowEvents,
   getProjectMcpDefaults,
   getWorkspaceFlockDocId,
+  getWorkspaceMemberGitIdentities,
   listWorkspaceAgentRoles,
   listWorkspaceMcpServers,
   listWorkspacePinSections,
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
+  type MemberGitIdentityPreference,
   type PinSection,
   type ProjectMcpDefault,
   type WorkspaceFlockEvent,
@@ -34,6 +36,8 @@ export type WorkspaceCatalogSnapshot = {
   pinSections: PinSection[];
   /** Explicit per-project default MCP selections, keyed by `getProjectMcpKey`. */
   projectMcpDefaults: Readonly<Record<string, ProjectMcpDefault>>;
+  /** Per-member Git commit identity preferences, keyed by userId. */
+  memberGitIdentities: Readonly<Record<string, MemberGitIdentityPreference>>;
   /**
    * True once the local document has been read. Defaults derived before this
    * would be derived from nothing, so default-dependent sends wait for it.
@@ -55,6 +59,7 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
+  memberGitIdentities: Object.freeze({}),
   loaded: false,
   failed: false,
   synced: false,
@@ -79,6 +84,18 @@ type SharedCatalogRoom = {
 // every consumer of a runtime shares one room here — the same reason
 // `use-machine-flock-rows.ts` ref-counts its rooms.
 const ROOMS = new WeakMap<WorkspaceRuntime, SharedCatalogRoom>();
+
+/**
+ * Synchronously peeks an already-opened workspace catalog snapshot so freshly
+ * mounted composers/landings do not wait an extra effect commit before submit
+ * controls become ready.
+ */
+export function peekWorkspaceCatalog(
+  runtime: WorkspaceRuntime | null | undefined
+): WorkspaceCatalogSnapshot | undefined {
+  if (!runtime) return undefined;
+  return ROOMS.get(runtime)?.snapshot;
+}
 
 /**
  * Keep the previous array when a family's contents did not move.
@@ -125,12 +142,17 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     previous.projectMcpDefaults,
     getProjectMcpDefaults(rows)
   );
+  const memberGitIdentities = reuseUnchangedRecord(
+    previous.memberGitIdentities,
+    getWorkspaceMemberGitIdentities(rows)
+  );
   if (
     servers === previous.servers &&
     roles === previous.roles &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
+    memberGitIdentities === previous.memberGitIdentities &&
     previous.loaded &&
     previous.synced === synced
   ) {
@@ -142,6 +164,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     projects,
     pinSections,
     projectMcpDefaults,
+    memberGitIdentities,
     loaded: true,
     failed: false,
     synced,

@@ -23,8 +23,9 @@ embedded clients pass them at startup, while local builds do not require them.
 ## Local persistence
 
 - `private-credential-file.ts` — publishes complete owner-only credential files
-  on POSIX using an exclusive temporary file and rename. Login and Git broker
-  state share it so replacement also removes permissive legacy file modes.
+  using an exclusive temporary file and rename, so an interrupted write keeps the
+  earlier file. Login, Git broker and Agent state share it; on POSIX, replacement
+  also removes permissive legacy file modes.
 
 - `local-workspace-catalog.ts` — cached workspace/identity discovery; mutations
   compose native FileLocks and keep the file write inside its lease. Read-cache
@@ -189,7 +190,11 @@ settles. A lost response does not authorize repeating an uncertain execution.
 - `session-gc-manager.ts` — idle cleanup plus memory-pressure reclamation. Idle also
   asks the native agent (`AgentClient.getNativeWork`, from Core `sessionActivity`)
   whether it still runs or waits on background tasks
-  ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-18-gc-respects-native-agent-work.md)). Per-OS
+  ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-18-gc-respects-native-agent-work.md)),
+  and probes descendant OS process CPU deltas (`session-child-process-activity.ts`) on
+  demand so agents without `sessionActivity` keep active background children alive for up
+  to `activeChildProcessMaxIdleMs` (default 2 hours, including during Loro WASM pressure)
+  and are deprioritized behind purely idle sessions under memory pressure. Per-OS
   measurement rationale:
   [`.agents/docs/cli-lib-memory-pressure.md`](../../../../.agents/docs/cli-lib-memory-pressure.md).
   GC inspects the latest goal through local storage queries. See the
@@ -245,8 +250,11 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   are repaired on the next history change or flush.
   At startup the daemon configures Loro's WASM-wide budget. Reclamation starts
   at 200 MiB of live allocations and aims for 160 MiB. Loro checks a 512 MiB
-  hard budget for both live allocations and linear memory at its admission
-  points. The daemon logs allocated WASM pages, which stay reserved until exit.
+  hard limit on live allocations and a separate 2 GiB limit on linear memory,
+  which stays reserved until exit. The daemon logs both. Pressure and
+  global-budget rejections unload idle docs at once; past either hard limit a
+  supervised daemon drains turns and restarts, and foreground `lody start` keeps running degraded
+  ([memory pressure](../../../../.agents/docs/cli-lib-memory-pressure.md#loros-webassembly-heap)).
   Loro and LoroRepo preserve received remote updates that are still
   waiting for causal dependencies through the existing SQLite journal. A durable
   save does not establish complete synchronization or advance another replica's

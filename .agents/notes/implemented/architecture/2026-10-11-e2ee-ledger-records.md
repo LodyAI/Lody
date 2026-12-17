@@ -9,7 +9,7 @@ PR: [#1418](https://github.com/LodyAI/Lody/pull/1418)
 
 ## Abstract
 
-The candidate ledger accepted fabricated authority through a reflected view constructor or a caller-provided permissive verifier. This extraction uses the merged foundation verifier and private, closure-backed views for strict record parsing, chain checking and deterministic permission replay. Trust comes from caller-pinned genesis and expected chain endpoint, never a URL, snapshot or journal. Snapshot endorsement/restoration and obsolete non-atomic member removal remain unavailable; product integration is later work.
+The candidate ledger accepted fabricated authority through a reflected view constructor or a caller-provided permissive verifier. This extraction uses the merged foundation verifier and private, closure-backed views for strict record parsing, chain checking and deterministic permission replay. Trust comes from caller-pinned genesis and expected chain endpoint, never a URL, snapshot or journal. Snapshot endorsement/restoration and obsolete non-atomic member removal remain unavailable; product integration is later work. A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would change the record envelope to `[body, controlSignature]`, with a composite ML-DSA-65 + ECDSA-P384 signature and a record hash over the signed body only.
 
 ## Scope and evidence
 

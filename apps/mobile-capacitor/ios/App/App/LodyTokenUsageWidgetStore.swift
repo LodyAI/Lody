@@ -77,7 +77,8 @@ struct LodyTokenWidgetSnapshot: Codable, Equatable {
 
     func isFresh(at now: Date) -> Bool {
         // A foreground write cannot make an old server window fresh again.
-        now >= updatedAt && now.timeIntervalSince1970 * 1000 <
+        let currentTime = now.timeIntervalSince1970
+        return currentTime >= updatedAt.timeIntervalSince1970 && currentTime * 1000 <
             summary.endMs + Self.freshnessInterval * 1000
     }
 }
@@ -89,9 +90,11 @@ enum LodyTokenUsageWidgetStore {
     static func load(from defaults: UserDefaults, now: Date = Date()) -> LodyTokenWidgetSnapshot? {
         guard let data = defaults.data(forKey: snapshotKey),
               let snapshot = try? JSONDecoder().decode(LodyTokenWidgetSnapshot.self, from: data),
-              snapshot.version == 1, snapshot.summary.isValid,
-              snapshot.updatedAt.timeIntervalSince1970.isFinite, snapshot.updatedAt <= now,
-              snapshot.summary.endMs <= now.timeIntervalSince1970 * 1000 + 60_000 else { return nil }
+              snapshot.version == 1, snapshot.summary.isValid else { return nil }
+        let updatedAt = snapshot.updatedAt.timeIntervalSince1970
+        let currentTime = now.timeIntervalSince1970
+        guard updatedAt.isFinite, updatedAt <= currentTime,
+              snapshot.summary.endMs <= currentTime * 1000 + 60_000 else { return nil }
         return snapshot
     }
 

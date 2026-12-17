@@ -438,7 +438,7 @@ function DevicesDesktopLayout({
           onAddConfig={fn()}
           onEditConfig={fn()}
           onDeleteConfig={fn(async () => {})}
-          onRefreshConfig={fn(async () => {})}
+          onRefreshConfig={fn(async () => ({ success: true }))}
           onPing={fixture.isOwn ? fn(async () => 18) : undefined}
           onRestartDaemon={fixture.isOwn && fixture.isOnline ? fn(async () => {}) : undefined}
           canRevokeCredentials={fixture.isOwn}
@@ -562,4 +562,19 @@ function MachineOnlineStatusPreview() {
 
 export const OnlineStatusMotion: Story = {
   render: () => <MachineOnlineStatusPreview />,
+};
+
+/** The nested desktop detail's one card for a machine's folders and agents. */
+export const ConnectedResourcesCard: Story = {
+  render: () => (
+    <MachineConnectedResources
+      machineId={'machine-mbp' as MachineId}
+      configs={agentConfigs('machine-mbp' as MachineId)}
+      preloadedProjects={connectedProjects('machine-mbp' as MachineId)}
+      projectsLoading={false}
+      readOnly
+      flush
+      onManageAgents={fn()}
+    />
+  ),
 };

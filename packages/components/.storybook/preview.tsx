@@ -142,6 +142,8 @@ void i18next.use(initReactI18next).init({
   fallbackLng: 'en',
   defaultNS,
   ns: [defaultNS],
+  // Flat dotted keys, as the app's i18n reads them (`src/i18n`).
+  keySeparator: false,
   debug: false,
   resources,
   interpolation: {
@@ -158,6 +160,11 @@ const preview: Preview = {
     (Story, context) => {
       const theme = context.globals.theme || 'light';
       const locale = context.globals.locale || 'en';
+      /* The app keeps its language in `languageAtom` (local storage) and shows it
+         in Preferences › Language; keep that the story's locale too. */
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('lody-language', JSON.stringify(locale));
+      }
 
       useEffect(() => {
         /* zh_CN is lazy-loaded; switching before its bundle arrives falls

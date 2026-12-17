@@ -11,12 +11,15 @@ import { RepoSyncError, RepoTransportError } from 'loro-repo';
 import { registerLoroSyncErrorFormatter } from '../../utils/format-error';
 import {
   CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
+  createLoroStreamsWebSocketAuth,
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsShardUrls,
   isCodeCollabFileIndexFlockDocId,
+  loroStreamsWebSocketOptions,
   isCodeCollabFileIndexSignalFlockDocId,
   LORO_STREAMS_BUCKET_ID,
+  type LoroStreamsWebSocketOptions,
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
@@ -72,6 +75,9 @@ export async function createCliStreamsTransport(args: {
   /** Protected content must name its dedicated bucket explicitly. */
   bucketId?: string;
   workspaceId: WorkspaceId;
+  /** Live reads and appends share one gateway WebSocket per workspace; HTTP stays the fallback. */
+  webSocketEnabled: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   tokenProvider: LoroStreamsTokenProviderLegacy;
   repo: LoroRepo;
   /** Owner bound to the manager's replica/account/content lifetime. */
@@ -100,12 +106,37 @@ export async function createCliStreamsTransport(args: {
   const tokenProvider = args.tokenProvider;
   const gatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(tokenProvider);
   const auth = tokenProvider.createAuthCallback();
+  const basePersistence = createRepoStreamsPersistence(args.repo, {
+    documentRemoteCursorStore: args.documentRemoteCursorStore,
+  });
+  const processDocumentCursors =
+    args.documentRemoteCursorStore instanceof ProcessDocumentRemoteCursorStore
+      ? args.documentRemoteCursorStore
+      : null;
+  const basePersistDoc = basePersistence.persistDoc;
+  const persistence =
+    processDocumentCursors && basePersistDoc
+      ? {
+          ...basePersistence,
+          persistDoc: async (
+            docId: string,
+            doc: Parameters<typeof basePersistDoc>[1]
+          ): Promise<void> => {
+            await basePersistDoc(docId, doc);
+            processDocumentCursors.recordPersistedDocument(
+              getLoroStreamIdForDocId(args.workspaceId, docId),
+              docId,
+              doc
+            );
+          },
+        }
+      : basePersistence;
 
   return {
     gatewayBaseUrl,
     tokenProvider,
     adapter: createWorkspaceStreamsTransportAdapter(
-      (persistence) =>
+      (resolvedPersistence) =>
         new CliStreamsTransportAdapter(
           {
             incompleteRecoveryScope: args.incompleteRecoveryScope,
@@ -133,6 +164,12 @@ export async function createCliStreamsTransport(args: {
               content.mode === 'protected'
                 ? (content.snapshotCodec ?? streamsSnapshotCodec)
                 : streamsSnapshotCodec,
+            ...loroStreamsWebSocketOptions(
+              args.webSocketEnabled,
+              gatewayBaseUrl,
+              args.workspaceId,
+              args.webSocketAuth ?? createLoroStreamsWebSocketAuth(auth)
+            ),
             baseUrl: gatewayBaseUrl,
             shardUrls: getLoroStreamsShardUrls(gatewayBaseUrl, tokenProvider.getShardHostSuffix()),
             snapshotUpload:
@@ -155,7 +192,7 @@ export async function createCliStreamsTransport(args: {
                   }) satisfies StreamsRoomPayloadProtectionResolver,
                 }
               : { payloadProtection: undefined }),
-            persistence,
+            persistence: resolvedPersistence,
           },
           args.documentRemoteCursorStore,
           (docId) => getLoroStreamIdForDocId(args.workspaceId, docId)
@@ -163,9 +200,7 @@ export async function createCliStreamsTransport(args: {
       {
         auth,
         owner: args.incompleteRecoveryScope ?? args.repo,
-        persistence: createRepoStreamsPersistence(args.repo, {
-          documentRemoteCursorStore: args.documentRemoteCursorStore,
-        }),
+        persistence,
         recoverFlockCheckpointsOnTimeout: true,
       }
     ),

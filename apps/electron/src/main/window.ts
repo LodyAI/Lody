@@ -1,3 +1,5 @@
+import { allowTodayCompanion } from './today-windows'
+import { allowDetachedPanelWindow } from './detached-panel-windows'
 import { installRendererUnloadConfirmation } from './renderer-unload'
 import { isAppResourceLink } from '@lody/shared/session-link'
 import { getWindowTargetPath, presentWindowTarget } from './window-target'
@@ -24,9 +26,8 @@ import {
 } from './window-persistence'
 import {
   applyResolvedWindowTheme,
-  getInitialMainWindowThemeSource,
-  getMainWindowBackgroundColor,
-  getMainWindowTitleBarOverlay
+  getBaseWindowChromeOptions,
+  getInitialMainWindowThemeSource
 } from './window-theme'
 import { readStartupThemeSource } from './theme-settings'
 import { formatUnknownError, normalizeExternalHttpUrl } from './utils'
@@ -35,8 +36,14 @@ import { captureElectronMainException } from './posthog-error-reporting'
 import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
+import { installTodayEmbedReferrer } from './embed-frames'
+import { isLocalPlatform, desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
-import { E2EE_CLIENT_LOSS_PROBE, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
+import {
+  E2EE_CLIENT_LOSS_PROBE,
+  NATIVE_WORKSPACE_META_IPC_ARGUMENT,
+  type ElectronWindowTarget
+} from '@lody/shared/electron-ipc'
 import { clientLossProbeEnabled } from './services/e2ee-client-loss-gate'
 import { serializePreferredSystemLanguagesArgument } from '../system-language-argument'
 import { isDevbarRendererEnabled } from './services/devbar/service'
@@ -47,6 +54,7 @@ import {
   disposeWatchdogState,
   isInRecovery,
   loadRecoveryPage,
+  loadRendererTarget,
   persistRendererFatalError,
   requestRendererReload,
   setReloadTarget,
@@ -55,14 +63,24 @@ import {
   type RecoveryContext
 } from './renderer-recovery'
 
+declare const __LODY_CLOUD_ENDPOINTS__: Readonly<Record<string, string>>
+
 let productWindowIcon = ''
 
 type CreateMainWindowOptions = {
   icon?: string
   initialPath?: string
   auxiliary?: boolean
-  /** A single-surface companion window: its own size, centred, never the primary window. */
-  companion?: { width: number; height: number; minWidth: number; minHeight: number }
+  /** A single-surface companion window: its own bounds, never the primary window. */
+  companion?: {
+    width: number
+    height: number
+    minWidth: number
+    minHeight: number
+    x?: number
+    y?: number
+    center?: boolean
+  }
   hideWindowOnAutoLaunch?: boolean
   onDidFinishLoad?: () => void
   /**
@@ -194,13 +212,6 @@ function resolveRecoveryTarget(): ReloadTarget {
     }
   }
   return { type: 'file', filePath: join(__dirname, '../renderer/recovery.html') }
-}
-
-function loadRendererTarget(window: BrowserWindow, target: ReloadTarget): Promise<void> {
-  if (target.type === 'url') {
-    return window.loadURL(target.url)
-  }
-  return window.loadFile(target.filePath, target.hash ? { hash: target.hash } : undefined)
 }
 
 function readCurrentRendererPath(window: BrowserWindow): string {
@@ -398,28 +409,13 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   const resolvedTheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
   const window = new BrowserWindow({
     ...(options.companion
-      ? { ...options.companion, center: true }
+      ? options.companion
       : {
           ...getMainWindowConstructorOptions(),
           ...(options.auxiliary ? { width: 1000, height: 760 } : {})
         }),
-    show: false,
-    backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-    autoHideMenuBar: true,
+    ...getBaseWindowChromeOptions(resolvedTheme, process.platform),
     ...(process.platform === 'linux' ? { icon: productWindowIcon } : {}),
-    // Keep equal 16px window insets and the first light's 23px centre on the
-    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
-    ...(process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
-      : {}),
-    // Windows: hide the native title bar and retain OS-drawn caption buttons
-    // over a transparent background, with glyphs tinted to match the theme.
-    ...(process.platform === 'win32'
-      ? {
-          titleBarStyle: 'hidden',
-          titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme)
-        }
-      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       backgroundThrottling: runtimePolicy.backgroundThrottling,
@@ -428,8 +424,14 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       // language detection does not mistake the available .pak for user intent.
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
+        ...(isLocalPlatform()
+          ? []
+          : [
+              `--lody-cloud-endpoints=${encodeURIComponent(JSON.stringify(__LODY_CLOUD_ENDPOINTS__))}`
+            ]),
         // Preload admits the probe channels only when main registered them.
-        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : [])
+        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
+        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,
@@ -455,6 +457,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   const trustedTargets = [standardTarget, devbarTarget, recoveryTarget]
   installNavigationGuard(window, trustedTargets)
   registerRendererHangDocument(window, (url) => isTrustedNavigation(url, trustedTargets))
+  installTodayEmbedReferrer(window.webContents.session, desktopInstallationProfile.desktopAppId)
   installContextMenu(window)
   setReloadTarget(window, mainTarget)
   attachMainWindowDiagnostics(window, recoveryTarget)
@@ -489,6 +492,10 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
 
   window.webContents.setWindowOpenHandler((details) => {
+    const today = allowTodayCompanion(window, details)
+    if (today) return today
+    const detachedPanel = allowDetachedPanelWindow(window, details)
+    if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
       window.webContents.send('app.deepLink', details.url)
       return { action: 'deny' }
@@ -679,8 +686,9 @@ export function bindMainWindowTarget(window: BrowserWindow, target: ElectronWind
 /** Adopt a prepared view without navigating or replacing its renderer. */
 export function adoptPreparedMainWindow(window: BrowserWindow, target: ElectronWindowTarget): void {
   unmarkWarmWindow(window)
-  setReloadTarget(
-    window,
-    resolveMainRendererTarget(getWindowTargetPath(target), isDevbarRendererEnabled(), true)
-  )
+  adoptAuxiliaryReloadPath(window, getWindowTargetPath(target))
+}
+
+export function adoptAuxiliaryReloadPath(window: BrowserWindow, path: string): void {
+  setReloadTarget(window, resolveMainRendererTarget(path, isDevbarRendererEnabled(), true))
 }

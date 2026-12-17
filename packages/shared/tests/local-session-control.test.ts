@@ -1,5 +1,9 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
+import {
+  LocalSessionControlRequestSchema,
+  LocalSessionControlResponseSchema,
+} from '../src/message-schemas';
 
 import {
   isLocalSessionControlRequest,
@@ -16,6 +20,39 @@ const {
 };
 
 describe('local session control node validators', () => {
+  it('keeps the launchable version and a separate update across desktop control guards', () => {
+    const scope = { machineId: 'machine-1', agentType: 'codex' };
+    const request = { type: 'machine/acp-binary-status', ...scope, workspaceId: 'workspace-1' };
+    const response = {
+      type: 'machine/acp-binary-status_response',
+      ...scope,
+      success: true,
+      status: 'installed',
+      version: '1.0',
+    };
+    const runtimeUpdate = { targetVersion: '1.1', phase: 'downloading', percent: 42 };
+    for (const check of [
+      isLocalSessionControlRequest,
+      isLocalSessionControlRequestCjs,
+      (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+    ]) {
+      expect(check(request)).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: true })).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: '1.1' })).toBe(false);
+    }
+    for (const check of [
+      isLocalSessionControlResponse,
+      isLocalSessionControlResponseCjs,
+      (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+    ]) {
+      expect(check(response)).toBe(true);
+      expect(check({ ...response, runtimeUpdate })).toBe(true);
+      for (const invalid of [{ percent: 102 }, { targetVersion: '' }, { phase: 'installed' }]) {
+        expect(check({ ...response, runtimeUpdate: { ...runtimeUpdate, ...invalid } })).toBe(false);
+      }
+    }
+  });
+
   it('lets desktop prepare and resolve local images across both IPC guards', () => {
     const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
     const image = {
@@ -354,5 +391,129 @@ it('carries local-only attachment preparation through both native validators', (
     expect(
       validate({ type: 'session/attachment-prepare_response', sessionId: 'session', success: true })
     ).toBe(false);
+  }
+});
+
+it('validates protocol v5 history queries, subscriptions, and responses identically in ts and cjs', () => {
+  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
+  const subscriptionId = '00000000-0000-4000-8000-000000000001';
+  const validRequests = [
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readTurns', turnIds: ['t-1', 't-2'], atCheckpoint: 'cp-1' },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readOldestPage', limit: 40, withCheckpoint: true },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readNewerPage', cursor: '00000000000000000000000000000001', limit: 25 },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readChanges', checkpoint: 'cp-1', includeBodies: true, latestLimit: 40 },
+    },
+    {
+      ...scope,
+      type: 'session/history-subscription',
+      subscription: {
+        action: 'open',
+        id: subscriptionId,
+        checkpoint: 'cp-1',
+        includeBodies: true,
+        latestLimit: 40,
+      },
+    },
+  ];
+  const invalidRequests = [
+    { ...scope, type: 'session/history-read', query: { kind: 'readTurns', turnIds: [''] } },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readNewerPage', cursor: '', limit: 10 },
+    },
+    {
+      ...scope,
+      type: 'session/history-read',
+      query: { kind: 'readChanges', checkpoint: 'cp-1', latestLimit: 0 },
+    },
+    {
+      ...scope,
+      type: 'session/history-subscription',
+      subscription: { action: 'open', id: subscriptionId, latestLimit: 0 },
+    },
+  ];
+  for (const req of validRequests) {
+    expect(LocalSessionControlRequestSchema.safeParse(req).success).toBe(true);
+    expect(isLocalSessionControlRequest(req)).toBe(true);
+    expect(isLocalSessionControlRequestCjs(req)).toBe(true);
+  }
+  for (const req of invalidRequests) {
+    expect(LocalSessionControlRequestSchema.safeParse(req).success).toBe(false);
+  }
+  const validResponses = [
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: { rows: [], hasMoreOlder: false, cursor: null },
+      historyRevision: 2,
+      historyChange: { kind: 'structure' },
+    },
+    {
+      type: 'session/history-subscription_response',
+      sessionId: 'session-1',
+      subscriptionId,
+      event: 'publication',
+      publication: {
+        checkpoint: 'cp-2',
+        revision: 3,
+        delta: {
+          baseCheckpoint: 'cp-1',
+          includeBodies: true,
+          latestLimit: 40,
+          response: {
+            type: 'session/history-read_response',
+            sessionId: 'session-1',
+            success: true,
+            result: { state: 'ready', checkpoint: 'cp-2', ids: [] },
+            historyRevision: 3,
+          },
+        },
+      },
+    },
+  ];
+  const invalidResponses = [
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: [],
+      historyRevision: 2,
+      historyChange: { kind: 'structure', from: 1 },
+    },
+    {
+      type: 'session/history-read_response',
+      sessionId: 'session-1',
+      success: true,
+      result: [],
+      historyRevision: 2,
+      historyChange: { kind: 'structure', from: 5, to: 3 },
+    },
+  ];
+  for (const res of validResponses) {
+    expect(LocalSessionControlResponseSchema.safeParse(res).success).toBe(true);
+    expect(isLocalSessionControlResponse(res)).toBe(true);
+    expect(isLocalSessionControlResponseCjs(res)).toBe(true);
+  }
+  for (const res of invalidResponses) {
+    expect(LocalSessionControlResponseSchema.safeParse(res).success).toBe(false);
+    expect(isLocalSessionControlResponse(res)).toBe(false);
+    expect(isLocalSessionControlResponseCjs(res)).toBe(false);
   }
 });

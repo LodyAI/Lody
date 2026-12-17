@@ -7,6 +7,7 @@
  * the committed compile reports them as diagnostics.
  */
 import { Parser } from 'acorn';
+import jsx from 'acorn-jsx';
 import { scanBalanced } from './directives.js';
 import type { GenuiDiagnostic } from './errors.js';
 import type { AstNode } from './evaluate.js';
@@ -199,12 +200,13 @@ function skipSpace(view: string, i: number): number {
 }
 
 const EMPTY_HOLE = /^(\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*)*$/;
+const JsxExprParser = Parser.extend(jsx());
 
 function parseExpression(source: string): AstNode | null {
   const trimmed = source.trim();
   if (trimmed === '') return null;
   try {
-    const program = Parser.parse(trimmed, {
+    const program = JsxExprParser.parse(`(${trimmed}\n)`, {
       ecmaVersion: 'latest',
       sourceType: 'module',
     }) as unknown as { body: AstNode[] };

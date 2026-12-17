@@ -1,4 +1,5 @@
 import { SchedulesWorkspace } from '../schedules/schedules-workspace';
+import { Button } from '@lody/ui/button';
 import {
   forwardRef,
   Fragment,
@@ -14,6 +15,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   Archive,
   BellRing,
+  CalendarDays,
   CircleHelp,
   CircleCheckBig,
   Check,
@@ -34,6 +36,7 @@ import {
   SlidersHorizontal,
   Terminal,
   X,
+  ScanLine,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import * as stylex from '@stylexjs/stylex';
@@ -45,8 +48,9 @@ import type { IconType } from 'react-icons';
 import { isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { getDownloadPageUrl } from '@/lib/lody-urls';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { useMobileBackRevealClass } from './mobile-drill-page-layout';
 import { usePullToRefresh } from '@/hooks/use-pull-to-refresh';
@@ -1330,6 +1334,8 @@ export type MobileInboxItem = {
 export type MobileHomeOnboardingLabels = {
   title?: string;
   description?: string;
+  /** Primary action label for encrypted-workspace machine pairing (replaces the ordinary CLI installer card). */
+  encryptedActionLabel?: string;
   /** Heading for the one-command path (CLI / SSH / server). */
   commandHeading?: string;
   /** The shell command rendered inside the copyable pill. */
@@ -1467,6 +1473,8 @@ export type MobileHomeRecentProject =
   | ({ kind: 'github' } & MobileHomeRecentRepo);
 
 export type MobileHomeScreenLabels = {
+  /** Header action that scans the QR code shown on a computer. */
+  scanToJoin?: string;
   switchWorkspace?: string;
   /** Copy shown by the inline connection-status indicator in the home
      header's middle slot when the workspace's control connection is
@@ -1501,6 +1509,7 @@ export type MobileHomeScreenLabels = {
   schedulesTab?: string;
   /** aria-label for the header plus button on the Schedules tab. */
   newSchedule?: string;
+  todayEntry?: string;
   settingsTab?: string;
   /** aria-label for the archive-toggle chip in the header. Toggles the
      Chat tab between active and archived conversations. */
@@ -1672,6 +1681,9 @@ export type MobileHomeScreenProps = {
   /** Archive a chat from the swipe-to-reveal drawer (or from the
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
+  onChatAddToToday?: (chatId: string) => void;
+  /** Set or detach (`null`) a chat's parent conversation from its row menu. */
+  onChatSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   /** Restore (un-archive) a chat from the swipe-to-reveal drawer shown
      on rows of the *archived* Chat list. */
   onChatRestore?: (chatId: string) => void;
@@ -1681,6 +1693,9 @@ export type MobileHomeScreenProps = {
      confirmation UX; this prop only carries out the destructive
      action. */
   onChatPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
+  onTodayOpen?: () => void;
+  /** Scan the QR code a computer shows to join encrypted workspaces on this phone. */
+  onScanToJoin?: () => void;
   /** Fires when the gear chip in the top header is tapped. Navigates to
      the settings surface. */
   onSettingsOpen?: () => void;
@@ -1691,6 +1706,8 @@ export type MobileHomeScreenProps = {
      actions — the payload a phone hands to a computer (the phone itself
      never navigates to it). Defaults to the production download page. */
   onboardingDownloadUrl?: string;
+  /** Encrypted workspaces cannot use the ordinary CLI installer; when set, onboarding routes directly to E2EE machine pairing or Encryption Settings. */
+  onOnboardingConnectMachine?: () => void;
   /** When true, the Chat tab renders the *archived* conversations
      (instead of the active ones) and the content area is tinted with
      `bg-muted` to give the "everything here is archived" feel. The
@@ -2487,11 +2504,16 @@ export function MobileHomeScreen({
   chatStatusPreferable,
   chatScopeHiddenCounts,
   onChatArchive,
+  onChatAddToToday,
+  onChatSetParentConversation,
   onChatRestore,
   onChatPermanentDelete,
+  onTodayOpen,
+  onScanToJoin,
   onSettingsOpen,
   onNewChat,
   onboardingDownloadUrl,
+  onOnboardingConnectMachine,
   showArchived = false,
   onShowArchivedToggle,
 }: MobileHomeScreenProps) {
@@ -2624,6 +2646,7 @@ export function MobileHomeScreen({
     connectionUiState === 'offline';
   /* Keep search mounted for the exit transition; opacity/transform are
      driven by `searchOpaque`. Pill only mounts once `statusRevealed`. */
+  const [searchFocused, setSearchFocused] = useState(false);
   const [searchOpaque, setSearchOpaque] = useState(() => !wantStatusSlot);
   const [statusRevealed, setStatusRevealed] = useState(() => wantStatusSlot);
   useEffect(() => {
@@ -2704,6 +2727,8 @@ export function MobileHomeScreen({
                 searchOpaque ? styles.searchSlotOpaque : styles.searchSlotHidden
               )}
               aria-hidden={!searchOpaque}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
             >
               <HeaderSearchInput
                 value={searchQuery}
@@ -2717,6 +2742,21 @@ export function MobileHomeScreen({
             {/* Trailing header actions — same canvas liquid-glass discs as
                the in-session mobile header (`GlassIconButton`). */}
             <div {...stylex.props(styles.headerTrailing)}>
+              {/* Leftmost, and gone while searching: typing gets its width back and no
+                 other disc moves. */}
+              {onScanToJoin && !searchFocused && !searchQuery ? (
+                <GlassIconButton
+                  label={labels.scanToJoin ?? 'Scan the QR code on your computer'}
+                  onClick={onScanToJoin}
+                >
+                  <ScanLine
+                    className={stylex.props(styles.icon5).className}
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                  />
+                </GlassIconButton>
+              ) : null}
+
               {selectedTab === 'chat' && onShowArchivedToggle ? (
                 <GlassIconButton
                   label={labels.archiveToggleLabel ?? '归档'}
@@ -2750,6 +2790,20 @@ export function MobileHomeScreen({
                   onClick={() => createScheduleRef.current?.()}
                 >
                   <Plus
+                    className={stylex.props(styles.icon5).className}
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                  />
+                </GlassIconButton>
+              ) : null}
+
+              {onTodayOpen ? (
+                <GlassIconButton
+                  label={labels.todayEntry ?? '每日笔记'}
+                  onClick={onTodayOpen}
+                  data-testid="mobile-home-today-entry"
+                >
+                  <CalendarDays
                     className={stylex.props(styles.icon5).className}
                     aria-hidden="true"
                     strokeWidth={1.75}
@@ -2937,6 +2991,7 @@ export function MobileHomeScreen({
                   <MobileHomeOnboarding
                     labels={labels.onboarding ?? {}}
                     downloadUrl={onboardingDownloadUrl}
+                    onConnectMachine={onOnboardingConnectMachine}
                   />
                 ) : (
                   <ChatsFlatView
@@ -2951,6 +3006,8 @@ export function MobileHomeScreen({
                     statusPreferable={chatStatusPreferable}
                     scopeHiddenCounts={chatScopeHiddenCounts}
                     onArchive={onChatArchive}
+                    onAddToToday={onChatAddToToday}
+                    onSetParentConversation={onChatSetParentConversation}
                     onRestore={onChatRestore}
                     archived={showArchived}
                     splitTargets={
@@ -3476,6 +3533,8 @@ function ChatsFlatView({
   onSelect,
   onTogglePin,
   onArchive,
+  onAddToToday,
+  onSetParentConversation,
   onRestore,
   archived,
   onPermanentDelete,
@@ -3500,6 +3559,8 @@ function ChatsFlatView({
   onSelect?: (chatId: string) => void;
   onTogglePin?: (chatId: string, nextPinned: boolean) => void;
   onArchive?: (chatId: string) => void;
+  onAddToToday?: (chatId: string) => void;
+  onSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   onRestore?: (chatId: string) => void;
   archived?: boolean;
   onPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
@@ -3587,7 +3648,7 @@ function ChatsFlatView({
         flatHeading={archived ? (labels.archivedChatsHeading ?? '归档对话') : undefined}
         firstGroupTrailing={firstGroupTrailing}
         onSelect={onSelect}
-        rowActions={{ onTogglePin, onArchive, onRestore }}
+        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore, onSetParentConversation }}
         archived={archived}
         onPermanentDelete={onPermanentDelete}
         selectionLabels={labels.archiveSelection}
@@ -3608,7 +3669,7 @@ function ChatsFlatView({
    + no conversations). The mobile app is a thin client over the user's own
    machines, so the only thing standing between a new user and their first
    task is getting ONE machine connected. The guide offers the two real
-   paths — the `lody daemon start` one-liner on any machine (including a
+   paths — the official installer one-liner on any machine (including a
    headless server reached over SSH, whose printed sign-in link can be
    opened right on this phone) and the desktop app on their computer —
    then previews what happens once a machine comes online.
@@ -3623,12 +3684,15 @@ function ChatsFlatView({
 export function MobileHomeOnboarding({
   labels,
   downloadUrl,
+  onConnectMachine,
 }: {
   labels: MobileHomeOnboardingLabels;
   /** Localized download-page URL carried by the share/copy actions. */
   downloadUrl?: string;
+  /** Encrypted workspaces route directly to E2EE machine pairing instead of the ordinary CLI installer. */
+  onConnectMachine?: () => void;
 }) {
-  const command = labels.command ?? 'npx lody daemon start';
+  const command = labels.command ?? buildDaemonInstallCommands().command;
   const copyLabel = labels.copyCommandLabel ?? '复制命令';
   const linkUrl = downloadUrl ?? getDownloadPageUrl(undefined);
   /* The pill displays the URL without its scheme — `lody.ai/download` is
@@ -3694,104 +3758,141 @@ export function MobileHomeOnboarding({
           </div>
         </div>
 
-        {/* Path 1 — one command on any machine. The command is the most
-            transferable artifact a phone can hand to a terminal: type it,
-            paste it into an SSH client, or share it to the computer. */}
-        <section {...stylex.props(styles.onboardingCard)}>
-          <div {...stylex.props(styles.onboardingCardHead)}>
-            <Terminal
-              className={stylex.props(styles.icon4ShrinkMuted).className}
-              strokeWidth={1.8}
-              aria-hidden="true"
-            />
-            <p {...stylex.props(styles.onboardingCardTitle)}>
-              {labels.commandHeading ?? '一行命令，接入任意机器'}
-            </p>
-          </div>
-          <div {...stylex.props(styles.onboardingCardActions)}>
-            <OnboardingArtifactPill
-              display={command}
-              ariaLabel={`${copyLabel}: ${command}`}
-              isCopied={copied === 'command'}
-              onCopy={() => void copyText(command, 'command')}
-            />
-            {canShare ? (
-              <OnboardingShareButton
-                label={labels.shareCommandLabel ?? '分享到电脑'}
-                onShare={shareSetup}
+        {onConnectMachine ? (
+          <section {...stylex.props(styles.onboardingCard)}>
+            <div {...stylex.props(styles.onboardingCardHead)}>
+              <Terminal
+                className={stylex.props(styles.icon4ShrinkMuted).className}
+                strokeWidth={1.8}
+                aria-hidden="true"
               />
+              <p {...stylex.props(styles.onboardingCardTitle)}>
+                {labels.commandHeading ?? labels.title}
+              </p>
+            </div>
+            {labels.commandHint ? (
+              <p {...stylex.props(styles.onboardingCardHint)}>{labels.commandHint}</p>
             ) : null}
-          </div>
-          <p {...stylex.props(styles.onboardingCardHint)}>
-            {labels.commandHint ??
-              '在服务器、虚拟机或你的电脑上运行（需 Node.js 22.23.4+（22.x）、24.22.1+（24.x）或 26.12.1+（26.x））。命令会发起登录；没有浏览器的机器会打印链接，用这台手机打开即可完成授权。'}
-          </p>
-        </section>
-
-        {/* Path 2 — the desktop app: friendlier on a personal computer and
-            needs no Node.js; signing in starts the bundled runtime. The share
-            sheet is the whole interaction — a URL wants a browser, and
-            AirDrop lands it there; no need to display the link itself. Only
-            when `navigator.share` is missing does the type/copy pill appear
-            as the fallback path. The phone never opens the page itself. */}
-        <section {...stylex.props(styles.onboardingCard)}>
-          <div {...stylex.props(styles.onboardingCardHead)}>
-            <MonitorDown
-              className={stylex.props(styles.icon4ShrinkMuted).className}
-              strokeWidth={1.8}
-              aria-hidden="true"
-            />
-            <p {...stylex.props(styles.onboardingCardTitle)}>
-              {labels.desktopHeading ?? '或者在电脑上装桌面端'}
-            </p>
-          </div>
-          {canShare ? (
             <div {...stylex.props(styles.onboardingCardActions)}>
-              <button
+              <Button
                 type="button"
-                onClick={shareDownload}
-                aria-label={labels.shareDownloadLabel ?? '发送到电脑'}
-                {...stylex.props(styles.onboardingShareButton, styles.onboardingShareButtonMotion)}
+                variant="primary"
+                size="small"
+                data-testid="mobile-e2ee-connect-machine"
+                onClick={onConnectMachine}
               >
-                <Share2
-                  className={stylex.props(styles.icon4Shrink).className}
+                {labels.encryptedActionLabel ?? labels.title}
+              </Button>
+            </div>
+          </section>
+        ) : (
+          <>
+            {/* Path 1 — one command on any machine. The command is the most
+                transferable artifact a phone can hand to a terminal: type it,
+                paste it into an SSH client, or share it to the computer. */}
+            <section {...stylex.props(styles.onboardingCard)}>
+              <div {...stylex.props(styles.onboardingCardHead)}>
+                <Terminal
+                  className={stylex.props(styles.icon4ShrinkMuted).className}
                   strokeWidth={1.8}
                   aria-hidden="true"
                 />
-                {labels.shareDownloadLabel ?? '发送到电脑'}
-              </button>
-              {/* Trailing copy accelerator — same coupled layout as the
-                  command pill's share button: primary action leads, the
-                  quiet icon button is the fallback. */}
-              <button
-                type="button"
-                onClick={() => void copyText(linkUrl, 'link')}
-                aria-label={`${labels.copyDownloadLabel ?? '复制下载链接'}: ${linkUrl}`}
-                title={labels.copyDownloadLabel ?? '复制下载链接'}
-                data-copied={copied === 'link' ? 'true' : 'false'}
-                {...stylex.props(styles.onboardingCopyButton, styles.onboardingCopyButtonMotion)}
-              >
-                <OnboardingCopiedIcon
-                  isCopied={copied === 'link'}
-                  className={stylex.props(styles.icon4).className ?? ''}
-                  strokeWidth={1.8}
+                <p {...stylex.props(styles.onboardingCardTitle)}>
+                  {labels.commandHeading ?? '一行命令，接入任意机器'}
+                </p>
+              </div>
+              <div {...stylex.props(styles.onboardingCardActions)}>
+                <OnboardingArtifactPill
+                  display={command}
+                  ariaLabel={`${copyLabel}: ${command}`}
+                  isCopied={copied === 'command'}
+                  onCopy={() => void copyText(command, 'command')}
                 />
-              </button>
-            </div>
-          ) : (
-            <div {...stylex.props(styles.onboardingCardActions)}>
-              <OnboardingArtifactPill
-                display={linkDisplay}
-                ariaLabel={`${labels.copyDownloadLabel ?? '复制下载链接'}: ${linkUrl}`}
-                isCopied={copied === 'link'}
-                onCopy={() => void copyText(linkUrl, 'link')}
-              />
-            </div>
-          )}
-          <p {...stylex.props(styles.onboardingCardHint)}>
-            {labels.desktopHint ?? '安装桌面端并登录，它会自动启动 Agent 运行环境。'}
-          </p>
-        </section>
+                {canShare ? (
+                  <OnboardingShareButton
+                    label={labels.shareCommandLabel ?? '分享到电脑'}
+                    onShare={shareSetup}
+                  />
+                ) : null}
+              </div>
+              <p {...stylex.props(styles.onboardingCardHint)}>
+                {labels.commandHint ??
+                  '在服务器、虚拟机或你的电脑上运行（需 Node.js 22.23.4+（22.x）、24.22.1+（24.x）或 26.12.1+（26.x））。命令会发起登录；没有浏览器的机器会打印链接，用这台手机打开即可完成授权。'}
+              </p>
+            </section>
+
+            {/* Path 2 — the desktop app: friendlier on a personal computer and
+                needs no Node.js; signing in starts the bundled runtime. The share
+                sheet is the whole interaction — a URL wants a browser, and
+                AirDrop lands it there; no need to display the link itself. Only
+                when `navigator.share` is missing does the type/copy pill appear
+                as the fallback path. The phone never opens the page itself. */}
+            <section {...stylex.props(styles.onboardingCard)}>
+              <div {...stylex.props(styles.onboardingCardHead)}>
+                <MonitorDown
+                  className={stylex.props(styles.icon4ShrinkMuted).className}
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                />
+                <p {...stylex.props(styles.onboardingCardTitle)}>
+                  {labels.desktopHeading ?? '或者在电脑上装桌面端'}
+                </p>
+              </div>
+              {canShare ? (
+                <div {...stylex.props(styles.onboardingCardActions)}>
+                  <button
+                    type="button"
+                    onClick={shareDownload}
+                    aria-label={labels.shareDownloadLabel ?? '发送到电脑'}
+                    {...stylex.props(
+                      styles.onboardingShareButton,
+                      styles.onboardingShareButtonMotion
+                    )}
+                  >
+                    <Share2
+                      className={stylex.props(styles.icon4Shrink).className}
+                      strokeWidth={1.8}
+                      aria-hidden="true"
+                    />
+                    {labels.shareDownloadLabel ?? '发送到电脑'}
+                  </button>
+                  {/* Trailing copy accelerator — same coupled layout as the
+                      command pill's share button: primary action leads, the
+                      quiet icon button is the fallback. */}
+                  <button
+                    type="button"
+                    onClick={() => void copyText(linkUrl, 'link')}
+                    aria-label={`${labels.copyDownloadLabel ?? '复制下载链接'}: ${linkUrl}`}
+                    title={labels.copyDownloadLabel ?? '复制下载链接'}
+                    data-copied={copied === 'link' ? 'true' : 'false'}
+                    {...stylex.props(
+                      styles.onboardingCopyButton,
+                      styles.onboardingCopyButtonMotion
+                    )}
+                  >
+                    <OnboardingCopiedIcon
+                      isCopied={copied === 'link'}
+                      className={stylex.props(styles.icon4).className ?? ''}
+                      strokeWidth={1.8}
+                    />
+                  </button>
+                </div>
+              ) : (
+                <div {...stylex.props(styles.onboardingCardActions)}>
+                  <OnboardingArtifactPill
+                    display={linkDisplay}
+                    ariaLabel={`${labels.copyDownloadLabel ?? '复制下载链接'}: ${linkUrl}`}
+                    isCopied={copied === 'link'}
+                    onCopy={() => void copyText(linkUrl, 'link')}
+                  />
+                </div>
+              )}
+              <p {...stylex.props(styles.onboardingCardHint)}>
+                {labels.desktopHint ?? '安装桌面端并登录，它会自动启动 Agent 运行环境。'}
+              </p>
+            </section>
+          </>
+        )}
 
         {/* What happens after the machine connects — so the user knows the
             flow continues on this phone. */}

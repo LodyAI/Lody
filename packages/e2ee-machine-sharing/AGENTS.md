@@ -13,10 +13,10 @@ remain in cloud-api.
 
 - Keep complete originals and request identity before any commit. Unknown results
   reconcile the original request before retrying; confirmed conflicts never rebase.
-- Derive generation only from core-verified local admission originals. Scope originals,
+- Derive generation only from core-verified ledger state (`generationId`). Scope originals,
   requests, pins and caches by generation; never migrate grants on readmission.
 - Persist resource-bound high water and ciphertext, never credentials or freshness.
-  Restart requires authenticated latest v3 reads. Verify only the latest original against
+  Restart requires authenticated latest v4 reads. Verify only the latest original against
   a historically admitted owner-personal signer and local high-water pin; revision gaps are allowed.
 - Recheck the current ledger and actual local project before admitting new work.
   Known withdrawal denies immediately; unknown changes have a RAM-only read-start

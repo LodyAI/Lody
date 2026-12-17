@@ -2,13 +2,19 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { LocalProjectId, MachineId, WorktreeSetupScriptConfig } from '@lody/shared';
+import type {
+  LocalProjectId,
+  MachineId,
+  WorkspaceId,
+  WorktreeSetupScriptConfig,
+} from '@lody/shared';
 import type { VisibleLocalProjectEntry } from '../src/lib/visible-local-project-index';
 
 const state = vi.hoisted(() => ({
   projects: new Map<string, VisibleLocalProjectEntry>(),
   online: new Set<MachineId>(),
   access: new Map(),
+  machineAccess: new Map(),
   setup: {} as Record<string, WorktreeSetupScriptConfig>,
   cleanup: {} as Record<string, WorktreeSetupScriptConfig>,
   requests: [] as {
@@ -42,7 +48,7 @@ vi.mock('../src/hooks/use-visible-local-projects', () => ({
   useVisibleLocalProjects: () => ({
     projects: state.projects,
     accessByProjectKey: state.access,
-    accessByMachineId: state.access,
+    accessByMachineId: state.machineAccess,
     isLoading: false,
   }),
 }));
@@ -51,6 +57,9 @@ vi.mock('../src/hooks/use-machine-online-status', () => ({
 }));
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
+}));
+vi.mock('../src/hooks/use-workspace-feature', () => ({
+  useLegacyWorkspaceQueryStatus: () => 'allowed',
 }));
 vi.mock('../src/hooks/use-legacy-workspace-query', () => ({
   useLegacyWorkspaceMutation: () => async () => {},
@@ -88,6 +97,7 @@ vi.mock('../src/lib/local-storage-cache', () => ({
 }));
 
 import {
+  buildLocalProjectAdminSections,
   useLocalProjectsAdmin,
   type LocalProjectsAdminData,
 } from '../src/hooks/use-local-projects-admin';
@@ -115,6 +125,8 @@ async function finish(config = { scripts: { bash: 'echo fresh' } }) {
 beforeEach(() => {
   state.projects.clear();
   state.online.clear();
+  state.access.clear();
+  state.machineAccess.clear();
   state.requests = [];
   state.setup = {};
   state.cleanup = {};
@@ -193,4 +205,125 @@ it('waits for an opened remote project to come online without probing other proj
   await finish();
   expect(row('project-3').worktreeSetup.scripts.bash).toBe('echo fresh');
   expect(row('project-4').worktreeSetup.scripts).toEqual({});
+});
+
+it('includes shared Cloud Machine projects as non-toggleable shared sections while isolating cross-workspace, unshared, and protected modes', () => {
+  const cloudId = 'cloud-1' as MachineId;
+  const ownRegId = 'own-reg' as MachineId;
+  const ownUnregId = 'own-unreg' as MachineId;
+  const otherCloudId = 'cloud-other' as MachineId;
+  const unsharedCloudId = 'cloud-unshared' as MachineId;
+
+  const mkEntry = (
+    machineId: MachineId,
+    ownerUserId: string,
+    projectId: string,
+    isMachineRegistered: boolean,
+    hostType: 'cloud' | 'user' = 'cloud'
+  ): VisibleLocalProjectEntry => ({
+    key: `${machineId}:${projectId}`,
+    machineId,
+    machine: {
+      id: machineId,
+      name: machineId,
+      ownerUserId,
+      hostType,
+      os: 'linux',
+      sessions: [],
+      raceLimits: {},
+    },
+    project: {
+      id: projectId as LocalProjectId,
+      name: projectId,
+      rootPath: `/workspace/${projectId}`,
+    },
+    isMachineRegistered,
+  });
+
+  const projects = new Map<string, VisibleLocalProjectEntry>([
+    [`${cloudId}:p-cloud`, mkEntry(cloudId, 'svc_ws_ws-1', 'p-cloud', true, 'cloud')],
+    [`${ownRegId}:p-own`, mkEntry(ownRegId, 'member-1', 'p-own', true, 'user')],
+    [`${ownUnregId}:p-prep`, mkEntry(ownUnregId, 'member-1', 'p-prep', false, 'user')],
+    [`${otherCloudId}:p-other`, mkEntry(otherCloudId, 'svc_ws_ws-2', 'p-other', true, 'cloud')],
+    [
+      `${unsharedCloudId}:p-unshared`,
+      mkEntry(unsharedCloudId, 'svc_ws_ws-1', 'p-unshared', true, 'cloud'),
+    ],
+  ]);
+  const accessByMachineId = new Map([
+    [
+      cloudId,
+      { machineId: cloudId, ownerUserId: 'svc_ws_ws-1', sharedWithTeam: true, updatedAt: 10 },
+    ],
+    [
+      ownRegId,
+      { machineId: ownRegId, ownerUserId: 'member-1', sharedWithTeam: true, updatedAt: 10 },
+    ],
+    [
+      ownUnregId,
+      { machineId: ownUnregId, ownerUserId: 'member-1', sharedWithTeam: false, updatedAt: 0 },
+    ],
+    [
+      otherCloudId,
+      { machineId: otherCloudId, ownerUserId: 'svc_ws_ws-2', sharedWithTeam: true, updatedAt: 10 },
+    ],
+    [
+      unsharedCloudId,
+      {
+        machineId: unsharedCloudId,
+        ownerUserId: 'svc_ws_ws-1',
+        sharedWithTeam: false,
+        updatedAt: 10,
+      },
+    ],
+  ]);
+
+  const sections = buildLocalProjectAdminSections({
+    projects,
+    accessByProjectKey: new Map(),
+    accessByMachineId,
+    currentUserId: 'member-1',
+    localMachineId: null,
+    workspaceId: 'ws-1' as WorkspaceId,
+    security: { mode: 'plaintext', workspaceId: 'ws-1' as WorkspaceId },
+    teamSharingAvailable: true,
+    isAuthenticated: true,
+    isConvexAuthLoading: false,
+  });
+
+  const rowsByProjectId = new Map(
+    sections.flatMap((s) => s.rows.map((r) => [r.project.id as string, r] as const))
+  );
+  expect([...rowsByProjectId.keys()].sort()).toEqual(['p-cloud', 'p-own', 'p-prep']);
+  expect(rowsByProjectId.get('p-cloud')?.sharing).toEqual({ kind: 'workspace_cloud_shared' });
+  expect(rowsByProjectId.get('p-own')?.sharing).toEqual({
+    kind: 'toggleable',
+    sharedWithTeam: false,
+    machineSharedWithTeam: true,
+    isUpdating: false,
+  });
+  expect(rowsByProjectId.get('p-prep')?.sharing).toEqual({
+    kind: 'preparing',
+    sharedWithTeam: false,
+    machineSharedWithTeam: false,
+  });
+
+  for (const security of [{ mode: 'e2ee' } as const, { mode: 'unverified' } as const]) {
+    const blocked = buildLocalProjectAdminSections({
+      projects,
+      accessByProjectKey: new Map(),
+      accessByMachineId,
+      currentUserId: 'member-1',
+      localMachineId: null,
+      workspaceId: 'ws-1' as WorkspaceId,
+      security,
+      teamSharingAvailable: true,
+      isAuthenticated: true,
+      isConvexAuthLoading: false,
+    });
+    expect(blocked.flatMap((s) => s.rows.map((r) => r.project.id)).sort()).toEqual([
+      'p-own',
+      'p-prep',
+    ]);
+  }
 });

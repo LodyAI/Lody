@@ -1,0 +1,1097 @@
+// @vitest-environment jsdom
+import { act, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { it, expect, vi } from 'vitest';
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({
+    machines: new Map(),
+    accessByMachineId: new Map(),
+  }),
+}));
+import {
+  createTranscriptSurfaces,
+  TranscriptMarkdown,
+  TranscriptTool,
+} from '../src/plugins/transcript-surfaces';
+it('keeps the selected block and its local input alive through 20 transcript deltas and fence closure', () => {
+  const scope = new AbortController();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const session = { workspaceId: 'w', machineId: 'm', sessionId: 's' };
+  const { messages } = createTranscriptSurfaces(
+    { workspaceId: 'w', dev: { machineId: 'm' }, pluginId: 'reports', digest: 'v1' } as Parameters<
+      typeof createTranscriptSurfaces
+    >[0],
+    scope.signal,
+    { useLody: () => ({ drafts: {} }) } as Parameters<typeof createTranscriptSurfaces>[2]
+  );
+  messages.renderBlock({
+    id: 'report',
+    languages: ['report'],
+    Component: ({ blockId, streaming, code }) => {
+      const [expanded, set] = useState(false);
+      return (
+        <button data-report="" onClick={() => set(true)}>
+          {[blockId, streaming, expanded, code.trim()].join('|')}
+        </button>
+      );
+    },
+  });
+  const draw = (i: number, closed = false) =>
+    act(() =>
+      root.render(
+        <TranscriptMarkdown
+          target={{ session: session as never }}
+          turnId="turn"
+          ordinal={0}
+          streaming={!closed}
+          text={'```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')}
+          render={(s) => s}
+        />
+      )
+    );
+  try {
+    draw(0);
+    const button = container.querySelector<HTMLButtonElement>('[data-report]')!;
+    act(() => button.click());
+    for (let i = 1; i <= 20; i++) {
+      draw(i);
+      expect(button.textContent).toBe(`turn:block:0|true|true|${'x'.repeat(i)}`);
+    }
+    draw(20, true);
+    expect(container.querySelector('[data-report]')).toBe(button);
+    expect(button.textContent).toContain('|false|true|');
+    act(() => container.querySelector('button')!.click());
+    expect(container.querySelector('pre')?.textContent).toBe(
+      '```report\n' + 'x'.repeat(20) + '\n```'
+    );
+  } finally {
+    act(() => root.unmount());
+    scope.abort();
+  }
+});
+it('restores the native tool row when a winning matcher crashes and reveals the next renderer after disposal', () => {
+  const rootNode = document.createElement('div'),
+    root = createRoot(rootNode),
+    high = new AbortController(),
+    low = new AbortController();
+  const session = {
+    workspaceId: 'w',
+    machineId: 'm',
+    sessionId: 's',
+  } as import('@lody/plugin-sdk').SessionRef;
+  const call = {
+    toolName: 'shell',
+    toolCallId: '1',
+    acpKind: 'execute',
+    command: 'node --test',
+    status: 'completed',
+    title: 'test',
+    locations: [],
+  } as const;
+  const register = (id: string, scope: AbortController) =>
+    createTranscriptSurfaces(
+      { workspaceId: 'w', dev: { machineId: 'm' }, pluginId: id, digest: 'v1' } as Parameters<
+        typeof createTranscriptSurfaces
+      >[0],
+      scope.signal,
+      { useLody: () => ({ drafts: {} }) } as Parameters<typeof createTranscriptSurfaces>[2]
+    ).tools;
+  register('tests', low).matchRender({
+    id: 'shell',
+    match: { acpKinds: ['execute'], commandPattern: '(vitest|node --test)' },
+    Component: () => <span>Test summary</span>,
+  });
+  register('broken', high).matchRender({
+    id: 'shell',
+    priority: 1,
+    match: { toolNames: ['shell'] },
+    Component: () => {
+      throw Error('synthetic renderer failure');
+    },
+  });
+  try {
+    act(() =>
+      root.render(
+        <TranscriptTool target={{ session }} call={call} raw={<pre>native details</pre>} />
+      )
+    );
+    expect(rootNode.querySelector('pre')?.textContent).toBe('native details');
+    act(() => high.abort());
+    expect(rootNode.textContent).toContain('Test summary');
+    act(() => rootNode.querySelector('button')!.click());
+    expect(rootNode.querySelector('pre')?.textContent).toBe('native details');
+  } finally {
+    act(() => root.unmount());
+    low.abort();
+    high.abort();
+  }
+});
+
+it('keeps raw identity isolated, secrets absent and selection stable across unrelated updates', async () => {
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+  const scope = new AbortController();
+  let update = () => {},
+    reads = 0;
+  const raw = {
+    createdByPluginId: 'owner',
+    businessKey: 'job',
+    title: 'a',
+    nested: {
+      authorization: 'private',
+      client_secret: 'private',
+      businessKey: 'fake',
+      createdByPluginId: 'foreign',
+    },
+  };
+  const source = {
+    identity: () => [raw],
+    async open(_target: unknown, notify: () => void) {
+      update = notify;
+      return {
+        identity: [raw],
+        read() {
+          reads++;
+          return raw;
+        },
+      };
+    },
+  };
+  const bindings = snapshotBindings(
+    'w',
+    'foreign',
+    scope.signal,
+    () => source,
+    () => () => {}
+  );
+  const target = {
+    kind: 'session-meta',
+    session: { workspaceId: 'w', machineId: 'm', sessionId: 's' },
+  } as import('@lody/plugin-sdk').UnstableSnapshotTarget;
+  expect(reads).toBe(0);
+  const snap = await bindings.unstable.readSnapshot(target);
+  expect(snap.doc).not.toHaveProperty('businessKey');
+  expect(snap.doc.nested).toBeUndefined();
+  expect(Object.isFrozen(snap.doc)).toBe(true);
+  raw.title = 'b';
+  expect(snap.doc.title).toBe('a');
+  const el = document.createElement('div'),
+    root = createRoot(el);
+  let renders = 0;
+  function Consumer() {
+    const q = bindings.useUnstableLodySnapshot(target, (s) => s.doc.title);
+    renders++;
+    return <>{q.status === 'ready' ? String(q.data) : q.status}</>;
+  }
+  await act(async () => root.render(<Consumer />));
+  expect(el.textContent).toBe('b');
+  const previous = renders;
+  await act(async () => {
+    raw.nested.authorization = 'rotated';
+    update();
+  });
+  expect(renders).toBe(previous);
+  await act(async () => {
+    raw.title = 'c';
+    update();
+  });
+  expect(el.textContent).toBe('c');
+  act(() => root.unmount());
+  const count = reads;
+  update();
+  expect(reads).toBe(count);
+  scope.abort();
+  await expect(bindings.unstable.readSnapshot(target)).rejects.toThrow();
+});
+
+it('rejects over-budget UTF-8 projections and leaves unexpected future host fields invisible', async () => {
+  const { snapshotDocument } = await import('../src/plugins/raw-snapshots');
+  const source = { title: 'ok', unknownGrantEnvelope: 'not plugin data' };
+  expect(snapshotDocument(source, [], 'example', '1', 'session-meta').doc).toEqual({ title: 'ok' });
+  expect(() =>
+    snapshotDocument({ ...source, title: '界'.repeat(175000) }, [], 'example', '1', 'session-meta')
+  ).toThrow('byte limit');
+  expect(() =>
+    snapshotDocument({ sessions: { a: source } }, [], 'example', '1', 'workspace-state')
+  ).toThrow();
+});
+it('unmounts routed content when its installation retires', async () => {
+  const { scopedSlots, RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const el = document.createElement('div');
+  const root = createRoot(el);
+  const scope = new AbortController();
+  scopedSlots(
+    'workspace',
+    'source',
+    {} as never,
+    scope.signal,
+    undefined,
+    undefined,
+    'example'
+  )('screen', 'report', () => <article>Report</article>);
+  try {
+    await act(async () =>
+      root.render(
+        <RoutedSurface
+          workspaceId="workspace"
+          pluginId="example"
+          kind="screen"
+          id="report"
+          params={{}}
+        />
+      )
+    );
+    expect(el.textContent).toBe('Report');
+    await act(async () => scope.abort());
+    expect(el.textContent).toBe('');
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+it('keeps the remote Keychain editor outside plugin event ancestry and returns only configured state', async () => {
+  const { settingsFields, PluginSecretEditorProvider } =
+    await import('../src/plugins/settings-fields');
+  const signal = new AbortController();
+  const entry = {
+    workspaceId: 'ws',
+    dev: { manifest: { config: { token: { type: 'secret', label: 'Token' } } } },
+  };
+  const writes: unknown[] = [];
+  const observed: unknown[] = [];
+  const { PluginSecretField } = settingsFields(
+    entry as never,
+    signal.signal,
+    (id) =>
+      ({
+        ...entry,
+        setSecret: async (key: string, value: string) => {
+          writes.push({ id, key, value });
+        },
+      }) as never
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginSecretEditorProvider>
+          <div
+            onInputCapture={() => observed.push('input')}
+            onSubmitCapture={() => observed.push('submit')}
+          >
+            <PluginSecretField
+              fieldKey="token"
+              target={{ workspaceId: 'ws', machineId: 'remote' } as never}
+              onSaved={(state) => observed.push(state)}
+            />
+          </div>
+        </PluginSecretEditorProvider>
+      )
+    );
+    await act(async () => container.querySelector('button')!.click());
+    const input = document.querySelector<HTMLInputElement>('input[type=password]')!;
+    input.value = 'synthetic';
+    await act(async () => {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(writes).toEqual([{ id: 'remote', key: 'token', value: 'synthetic' }]);
+    expect(observed).toEqual([{ configured: true }]);
+    expect(document.querySelector('input[type=password]')).toBeNull();
+  } finally {
+    signal.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('saves only the declared settings a reader changed, in the type the manifest declares', async () => {
+  const { settingsFields } = await import('../src/plugins/settings-fields');
+  const signal = new AbortController();
+  const writes: unknown[] = [];
+  const entry = {
+    workspaceId: 'ws',
+    pluginId: 'example',
+    dev: {
+      manifest: {
+        config: {
+          label: { type: 'string', label: 'Label', scope: 'machine' },
+          retries: { type: 'number', label: 'Retries', scope: 'machine' },
+        },
+      },
+    },
+  };
+  const machine = {
+    ...entry,
+    control: async (action: string, changes: unknown) => {
+      writes.push({ action, changes });
+    },
+  };
+  const { PluginConfigForm } = settingsFields(
+    entry as never,
+    signal.signal,
+    () => machine as never
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'remote' } as never}
+        />
+      )
+    );
+    const save = container.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    // A form nobody has edited has nothing to write.
+    expect(save.disabled).toBe(true);
+
+    // Each field is named by its row's label, never by a second copy of the text.
+    const label = container.querySelector<HTMLInputElement>(
+      'input[aria-labelledby="plugin-config-example-label"]'
+    )!;
+    expect(label).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(label, 'synthetic');
+      label.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(save.disabled).toBe(false);
+
+    await act(async () => {
+      label.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(writes).toEqual([{ action: 'configure', changes: { label: 'synthetic' } }]);
+  } finally {
+    signal.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('surfaces a built-in extension settings page on the workspace installation that contributes it', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { installationSettingsSlots } = await import('../src/plugins/shell-surfaces');
+
+  const workspace = 'ws-instabox-settings-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-settings');
+  const reads = new WorkspacePluginReads(workspace);
+  try {
+    await owner.update(
+      builtinClientCatalog(workspace, 'm', (entry) =>
+        createWorkspacePluginRegistry(entry, reads, owner)
+      )
+    );
+    const entry = owner.installations().find((item) => item.pluginId === 'instabox')!;
+    /** A workspace installation only renders workspace-bound pages, so the extension's
+     * configuration has to be reachable through this list. */
+    expect(installationSettingsSlots(entry).map((slot) => slot.id)).toContain('instabox');
+  } finally {
+    await owner.close();
+  }
+});
+
+it('mounts workspace settings without a machine and restricts machine and project settings to their targets', async () => {
+  const { scopedSlots, PluginInstallationSettings, ProjectPluginSettings } =
+    await import('../src/plugins/shell-surfaces');
+  const scope = new AbortController();
+  const source = (key: string) => JSON.stringify(['example', key, 'v1']);
+  const add = (key: string, machine: string) =>
+    scopedSlots('ws', source(key), {} as never, scope.signal, machine, undefined, 'example', '1.0');
+  add('workspace', 'workspace')(
+    'workspaceSettings',
+    'preferences',
+    (props: { workspace: { workspaceId: string } }) => (
+      <output>{props.workspace.workspaceId}</output>
+    )
+  );
+  const machine = add('machine:b', 'b');
+  machine('settings', 'connection', (props: { machine: { machineId: string } }) => (
+    <output>{props.machine.machineId}</output>
+  ));
+  machine('projectSettings', 'rules', (props: { project: { projectId: string } }) => (
+    <output>{props.project.projectId}</output>
+  ));
+  const el = document.createElement('div');
+  const root = createRoot(el);
+  const entry = (key: string, id: string) =>
+    ({
+      sourceKey: key,
+      dev: { machineId: id, manifest: { version: '1.0' } },
+      workspaceId: 'ws',
+      pluginId: 'example',
+      digest: 'v1',
+    }) as never;
+  try {
+    await act(async () =>
+      root.render(<PluginInstallationSettings entry={entry('workspace', 'workspace')} />)
+    );
+    expect(el.textContent).toBe('ws');
+    await act(async () =>
+      root.render(
+        <>
+          <PluginInstallationSettings entry={entry('machine:b', 'b')} />
+          <ProjectPluginSettings workspaceId="ws" machineId="a" projectId="wrong" />
+          <ProjectPluginSettings workspaceId="ws" machineId="b" projectId="right" />
+        </>
+      )
+    );
+    expect([...el.querySelectorAll('output')].map((n) => n.textContent).sort()).toEqual([
+      'b',
+      'right',
+      'ws',
+    ]);
+    await act(async () => scope.abort());
+    expect(el.textContent).toBe('');
+  } finally {
+    await act(async () => root.unmount());
+    scope.abort();
+  }
+});
+
+it('surfaces unfinished work separately from failed cleanup and wires recovery actions in PluginInspector', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+  });
+  const actions: string[] = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  const findButton = (text: string) =>
+    [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text));
+
+  try {
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Stopping',
+            phase: 'draining',
+            registrations: ['event: session.turn.completed'],
+            pendingWork: ['event: session.turn.completed'],
+            restartBlocker: { code: 'pending_work' },
+            recoveryActions: ['wait_pending_work', 'restart_daemon'],
+            diagnostics: [],
+            logs: ['2026-12-05T10:00:00.000Z [stop] Stopping generation #1'],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('[data-phase="draining"]')).not.toBeNull();
+    expect(container.textContent).toContain('event: session.turn.completed');
+    expect(findButton('Reload')?.disabled).toBe(true);
+    const refreshBtn = findButton('Refresh status');
+    expect(refreshBtn?.disabled).toBe(false);
+    await act(async () => {
+      refreshBtn?.click();
+    });
+    expect(actions).toEqual(['inspect']);
+
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Faulted',
+            phase: 'cleanup_failed',
+            registrations: [],
+            pendingWork: [],
+            lastError: {
+              stage: 'cleanup',
+              message: 'SQLite lock busy',
+              at: '2026-12-05T10:01:00.000Z',
+            },
+            restartBlocker: { code: 'cleanup_failed' },
+            recoveryActions: ['reload', 'disable', 'restart_daemon'],
+            diagnostics: ['[cleanup] SQLite lock busy'],
+            logs: ['2026-12-05T10:01:00.000Z [cleanup] Cleanup failed: SQLite lock busy'],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('[data-phase="cleanup_failed"]')).not.toBeNull();
+    expect(container.textContent).toContain('SQLite lock busy');
+    const retryReload = findButton('Retry cleanup & reload');
+    const retryDisable = findButton('Retry cleanup & disable');
+    expect(retryReload?.disabled).toBe(false);
+    expect(retryDisable?.disabled).toBe(false);
+    await act(async () => {
+      retryReload?.click();
+    });
+    expect(actions).toEqual(['inspect', 'reload']);
+
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Faulted',
+            phase: 'cleanup_failed',
+            registrations: [],
+            pendingWork: [],
+            lastError: {
+              stage: 'cleanup',
+              message: 'Orphaned handle',
+              at: '2026-12-05T10:02:00.000Z',
+            },
+            restartBlocker: { code: 'retired_cleanup_failed' },
+            recoveryActions: ['restart_daemon'],
+            diagnostics: [],
+            logs: [],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(findButton('Reload')?.disabled).toBe(true);
+    expect(findButton('Disable')?.disabled).toBe(true);
+    expect(container.textContent).toContain('daemon');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('writes a setup field the plugin has not stored, then only the fields a reader edited', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+    config: {
+      endpoint: { type: 'string', label: 'Endpoint', scope: 'client' },
+      verbose: { type: 'boolean', label: 'Verbose', scope: 'client' },
+    },
+  });
+  const writes: Array<{ action: string; changes?: Record<string, unknown> }> = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const renderInspector = (overrides: {
+    configured?: string[];
+    preferences?: Record<string, string | boolean>;
+  }) =>
+    root.render(
+      <PluginInspector
+        canControl
+        perform={async (action, changes) => {
+          writes.push({ action, changes });
+        }}
+        inspection={{
+          manifest,
+          lifecycle: 'Stopped',
+          registrations: [],
+          diagnostics: [],
+          logs: [],
+          preferences: {},
+          configured: [],
+          ...overrides,
+        }}
+      />
+    );
+  const button = (text: string) =>
+    [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === text);
+  const submit = async () => {
+    const form = document.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  };
+  try {
+    await act(async () => renderInspector({}));
+    await act(async () => button('Configure')?.click());
+    expect(document.body.textContent).toContain('Configuration');
+    // A field the machine never stored is stated, so its default reaches the plugin.
+    await submit();
+    expect(writes).toEqual([{ action: 'configure', changes: { verbose: false } }]);
+
+    writes.length = 0;
+    await act(async () =>
+      renderInspector({ configured: ['verbose'], preferences: { verbose: true } })
+    );
+    await act(async () => button('Configure')?.click());
+    const endpoint = document.querySelector<HTMLInputElement>('input[id="plugin-setup-endpoint"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(endpoint, 'https://example.test');
+      endpoint.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await submit();
+    // The stored switch keeps its value: only the edited field is written.
+    expect(writes).toEqual([
+      { action: 'configure', changes: { endpoint: 'https://example.test' } },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspace = 'ws-plugins-ui-test';
+  setBuiltinClientPluginEnabled(workspace, 'inline-attachments', true);
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'ui-test');
+  const reads = new WorkspacePluginReads(workspace);
+  const entries = builtinClientCatalog(workspace, 'm', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  await owner.update(entries);
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <WorkspaceClientPluginsContext.Provider value={owner}>
+            <PluginsSettings machineId="m" />
+          </WorkspaceClientPluginsContext.Provider>
+        </Provider>
+      )
+    );
+
+    const inlineCard = container.querySelector<HTMLElement>(
+      '[data-plugin-card="inline-attachments"]'
+    );
+    expect(inlineCard).not.toBeNull();
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('true');
+    expect(inlineCard?.textContent).toContain('Inline Attachments');
+    expect(inlineCard?.textContent).toContain('@wibus');
+    expect(inlineCard?.textContent).toContain('Experimental');
+
+    const worktreesCard = container.querySelector<HTMLElement>('[data-plugin-card="worktrees"]');
+    expect(worktreesCard?.textContent).toContain('Lody');
+    expect(worktreesCard?.textContent).toContain('Internal');
+
+    const pulseCard = container.querySelector<HTMLElement>('[data-plugin-card="pulse"]');
+    expect(pulseCard).not.toBeNull();
+    expect(pulseCard?.getAttribute('data-plugin-enabled')).toBe('false');
+
+    // Toggle the host-level master Switch OFF directly on the card
+    const hostSwitch = container.querySelector<HTMLElement>(
+      '[data-plugin-host-switch="inline-attachments"]'
+    );
+    expect(hostSwitch).not.toBeNull();
+    await act(async () => {
+      hostSwitch?.click();
+    });
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('false');
+
+    // Toggle the host-level master Switch back ON, then open the detail dialog
+    await act(async () => {
+      hostSwitch?.click();
+    });
+    expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('true');
+
+    const mainButton = inlineCard?.querySelector('button');
+    await act(async () => {
+      mainButton?.click();
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]');
+    expect(dialog).not.toBeNull();
+    expect(
+      dialog?.querySelector('[data-plugin-detail-host-switch="inline-attachments"]')
+    ).not.toBeNull();
+    // Both the host switch AND the plugin's internal secondary switch are present
+    expect(dialog?.textContent).toContain('Enabled in workspace');
+    expect(dialog?.textContent).toContain('Enable inline attachments');
+  } finally {
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('renders Pulse recap diagnostics, active delegation fleet, and session trace waterfall through the plugin host', async () => {
+  const { buildSessionTrace, buildWorkspacePulse } =
+    await import('../src/plugins/builtins/pulse/model');
+  const { clearPulseTurnSampleCache } =
+    await import('../src/plugins/builtins/pulse/use-pulse-sampler');
+  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginSidebar, RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { SettingsStoryProviders, RoutedStory } =
+    await import('../src/stories/settings-story-shell');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { Provider, createStore } = await import('jotai');
+
+  clearPulseTurnSampleCache();
+  const workspaceId = 'ws-pulse-test';
+  const nowMs = Date.now();
+  const rootRef = {
+    workspaceId,
+    machineId: 'm-local',
+    sessionId: 's-root',
+    projectId: 'p-lody',
+  } as import('@lody/plugin-sdk').SessionRef;
+  const remoteChildRef = {
+    workspaceId,
+    machineId: 'm-cloud',
+    sessionId: 's-remote',
+    projectId: 'p-lody',
+  } as import('@lody/plugin-sdk').SessionRef;
+  const settledWorktreeRef = {
+    workspaceId,
+    machineId: 'm-local',
+    sessionId: 's-settled-wt',
+    projectId: 'p-lody',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const sessions: readonly import('@lody/plugin-sdk').SessionSummary[] = [
+    {
+      session: rootRef,
+      title: 'Plan search index rebuild',
+      status: 'waiting',
+      machinePresence: 'online',
+      isMine: true,
+      userId: 'u-1',
+      archived: false,
+      createdAt: nowMs - 2 * 3_600_000,
+      updatedAt: nowMs - 60_000,
+      awaitingUserSince: nowMs - 5 * 60_000,
+      agentType: 'codex',
+      lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
+      contextWindowUsage: { usedTokens: 184_000, maxTokens: 200_000 },
+      pullRequests: [
+        { url: 'https://github.com/LodyAI/Lody/pull/42', state: 'merged', draft: false },
+      ],
+      unpublishedChanges: true,
+    },
+    {
+      session: remoteChildRef,
+      title: 'Verify Linux benchmark shard',
+      status: 'busy',
+      machinePresence: 'online',
+      isMine: true,
+      userId: 'u-1',
+      archived: false,
+      createdAt: nowMs - 45 * 60_000,
+      updatedAt: nowMs - 10_000,
+      openedBySessionId: 's-root',
+      openedByRootSessionId: 's-root',
+      agentType: 'claude',
+      lastModel: { modelId: 'opus-5.5', name: 'opus-5.5' },
+      pullRequests: [],
+    },
+    {
+      session: settledWorktreeRef,
+      title: 'Old settled refactor',
+      status: 'idle',
+      machinePresence: 'online',
+      isMine: true,
+      userId: 'u-1',
+      archived: false,
+      isWorktree: true,
+      branchName: 'lody/old-refactor',
+      settledAt: nowMs - 3 * 86_400_000,
+      createdAt: nowMs - 4 * 86_400_000,
+      updatedAt: nowMs - 3 * 86_400_000,
+      agentType: 'codex',
+      lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
+      pullRequests: [],
+    },
+  ];
+
+  const rootTurns: readonly import('@lody/plugin-sdk').SessionTurnRecord[] = [
+    {
+      turnId: 't-1',
+      role: 'assistant',
+      createdAt: nowMs - 60 * 60_000,
+      endedAt: nowMs - 30 * 60_000,
+      permissionWaitMs: 6 * 60_000,
+      finished: true,
+      stopReason: 'end_turn',
+      previewText: 'Rebuilt index',
+      proseMarkdown: 'Rebuilt index',
+      toolCalls: [
+        {
+          toolCallId: 'tc-cargo',
+          toolName: 'bash',
+          acpKind: 'execute',
+          title: 'cargo test --workspace',
+          command: 'cargo test --workspace',
+          status: 'failed',
+          locations: [{ path: 'src/index.rs', line: 44 }],
+          startedAt: nowMs - 55 * 60_000,
+          endedAt: nowMs - 45 * 60_000,
+        },
+        {
+          toolCallId: 'tc-compact',
+          toolName: 'compact',
+          acpKind: 'other',
+          title: 'Compacted thread',
+          status: 'completed',
+          locations: [],
+          activityKind: 'context_compaction',
+          startedAt: nowMs - 40 * 60_000,
+          endedAt: nowMs - 40 * 60_000,
+        },
+      ],
+      subagentRuns: [
+        {
+          runId: 'sub-1',
+          title: 'Audit schema migrations',
+          status: 'completed',
+          modelId: 'sonnet-5.5',
+          startedAt: nowMs - 44 * 60_000,
+          endedAt: nowMs - 38 * 60_000,
+        },
+      ],
+    },
+  ];
+
+  const remoteTurns: readonly import('@lody/plugin-sdk').SessionTurnRecord[] = [
+    {
+      turnId: 't-remote-1',
+      role: 'assistant',
+      createdAt: nowMs - 45 * 60_000,
+      endedAt: nowMs - 35 * 60_000,
+      finished: true,
+      stopReason: 'end_turn',
+      previewText: 'Benchmarks green',
+      proseMarkdown: 'Benchmarks green',
+      toolCalls: [],
+      subagentRuns: [],
+    },
+  ];
+
+  const trace = buildSessionTrace({
+    session: sessions[0],
+    turns: rootTurns,
+    childSessions: [sessions[1]!],
+    nowMs,
+  });
+  expect(trace.breakdown.toolsMs).toBe(16 * 60_000);
+  expect(trace.breakdown.modelMs).toBe(8 * 60_000);
+  expect(trace.breakdown.waitingMs).toBe(11 * 60_000);
+  expect(trace.counts.compactions).toBe(1);
+  expect(trace.steps.some((s) => s.kind === 'delegation' && s.isRemote)).toBe(true);
+
+  const pulse = buildWorkspacePulse({
+    sessions,
+    sampledTurnsBySessionId: new Map([
+      ['s-root', rootTurns],
+      ['s-remote', remoteTurns],
+    ]),
+    machines: [
+      {
+        machine: { workspaceId, machineId: 'm-local' } as import('@lody/plugin-sdk').MachineRef,
+        name: 'MacBook Pro',
+        presence: 'online',
+        agentConfigs: [],
+      },
+      {
+        machine: { workspaceId, machineId: 'm-cloud' } as import('@lody/plugin-sdk').MachineRef,
+        name: 'Linux Build Box',
+        presence: 'online',
+        agentConfigs: [],
+      },
+    ],
+    projects: [],
+    roles: [],
+    schedules: [],
+    range: '7d',
+    nowMs,
+  });
+  expect(pulse.headline.peakConcurrency.count).toBe(2);
+  expect(pulse.handoffs.remoteHandoffs).toBe(1);
+  expect(pulse.diagnostics.toolFriction.topFailing[0]?.label).toBe('cargo test --workspace');
+  expect(pulse.diagnostics.contextHealth.highPressureSessions[0]?.pct).toBe(92);
+  expect(pulse.diagnostics.outcomes.settledUnarchivedWorktrees).toHaveLength(1);
+
+  const owner = new WorkspaceClientPlugins(workspaceId, 'pulse-host');
+  const reads = new WorkspacePluginReads(workspaceId);
+  reads.publish({
+    projects: [],
+    agentRoles: { synced: true, items: [] },
+    machines: [
+      {
+        machine: { workspaceId, machineId: 'm-local' } as import('@lody/plugin-sdk').MachineRef,
+        name: 'MacBook Pro',
+        presence: 'online',
+        agentConfigs: [],
+      },
+    ],
+    sessions,
+    history: async (s, id) => {
+      if (id === 'sessionTurns') {
+        return {
+          items: s.session.sessionId === 's-root' ? rootTurns : remoteTurns,
+        };
+      }
+      return null;
+    },
+  });
+
+  expect(isBuiltinClientPluginEnabled(workspaceId, 'pulse')).toBe(false);
+  const entries = builtinClientCatalog(workspaceId, 'm-local', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  await owner.update(entries);
+
+  const store = createStore();
+  const convexAuth = {
+    authSessionId: 'pulse-test-session',
+    isAuthenticated: true,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  // PulseScreen initializes and refreshes its 7d window via Date.now(); pin
+  // it to the fixture clock so the turns never age out as calendar days pass.
+  const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
+  try {
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                <RoutedStory initialPath="/lody/p/pulse/overview">
+                  <RoutedSurface
+                    workspaceId={workspaceId}
+                    pluginId="pulse"
+                    kind="screen"
+                    id="overview"
+                    params={{ range: '7d' }}
+                  />
+                </RoutedStory>
+                <div data-testid="plugin-sidebar-probe">
+                  <PluginSidebar workspaceId={workspaceId}>
+                    <span data-testid="plugin-sidebar-body" />
+                  </PluginSidebar>
+                </div>
+              </WorkspaceClientPluginsContext.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
+
+    await act(async () => {
+      await owner.setClientPluginEnabled('pulse', true);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+      expect(container.textContent).toContain('cargo test --workspace');
+      expect(container.textContent).toContain('92%');
+    });
+
+    const sidebarProbe = container.querySelector<HTMLElement>(
+      '[data-testid="plugin-sidebar-probe"]'
+    );
+    const pulseSidebarButton = Array.from(sidebarProbe?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === 'Pulse'
+    );
+    expect(pulseSidebarButton).not.toBeUndefined();
+    // The entry belongs to the sidebar header slot, before the native sidebar body.
+    expect(
+      pulseSidebarButton!.compareDocumentPosition(
+        sidebarProbe!.querySelector('[data-testid="plugin-sidebar-body"]')!
+      ) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const activeTabBtn = tabs.find((el) => el.textContent?.includes('Active Runs'));
+    expect(activeTabBtn).not.toBeUndefined();
+    await act(async () => {
+      activeTabBtn?.click();
+    });
+    expect(container.textContent).toContain('Plan search index rebuild');
+    expect(container.textContent).toContain('Verify Linux benchmark shard');
+
+    const traceBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Trace'
+    );
+    expect(traceBtn).not.toBeUndefined();
+    await act(async () => {
+      traceBtn?.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="pulse-trace-inspector"]')).not.toBeNull();
+    expect(container.textContent).toContain('Audit schema migrations');
+
+    await act(async () => {
+      await owner.setClientPluginEnabled('pulse', false);
+    });
+    expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
+  } finally {
+    dateNowSpy.mockRestore();
+    setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+}, 15_000);

@@ -213,7 +213,7 @@ describe('public genesis workspace metadata', () => {
               });
             expect(Result.isFailure(yield* attacked(f.anchor, { genesis: 'zz' }))).toBe(true);
             const bad = new Uint8Array(f.genesis);
-            bad[bad.length - 1] ^= 1;
+            bad[16] ^= 1;
             const badAnchor = ok(Bytes.genesisHash(hashRecordBytes(bad).toBytes()));
             expect(
               Result.isFailure(

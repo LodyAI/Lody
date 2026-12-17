@@ -1169,6 +1169,10 @@ describe('useSessionActions', () => {
       ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    runtime.repo.flush = flush;
     runtime.withSessionStore = async (_id, fn) =>
       fn({ ...control, sessionData: sessionDataOver([]) } as never);
     const rpcOptions: unknown[] = [];
@@ -1180,16 +1184,36 @@ describe('useSessionActions', () => {
       const actions = await renderActions(runtime);
       await actions.requestSessionCancel(sessionId, 'assistant-running', { interrupt: true });
 
-      expect(rpcOptions).toEqual([{ timeoutMs: 2_000, pauseInbox: false }]);
-      expect(control.getState().cancelRequest?.id).toBeUndefined();
+      const cancelRequest = control.getState().cancelRequest;
+      expect(cancelRequest).toMatchObject({
+        turnId: 'assistant-running',
+        pauseInbox: false,
+      });
+      expect(cancelRequest?.id).toEqual(expect.any(String));
+      expect(rpcOptions).toEqual([
+        { timeoutMs: 2_000, cancelId: cancelRequest!.id, pauseInbox: false },
+      ]);
       expect(control.getState().mq?.[0]?.paused).not.toBe(true);
-      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
+      expect(flush).not.toHaveBeenCalled();
+
+      // Older daemon lacking sessionCancelPolicy receives RPC only (no durable Stop marker).
+      metaRepo.setMeta(getMachineRoomId('machine-1'), {
+        protocolCapabilities: { operationInbox: 2 },
+      });
+      await actions.requestSessionCancel(sessionId, 'assistant-legacy', { interrupt: true });
+      expect(control.getState().cancelRequest?.turnId).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
     } finally {
       control.dispose();
     }
   });
 
-  it('persists Stop details before publishing only its marker, and reuses the request on RPC', async () => {
+  it('persists Stop details and reuses the request on RPC', async () => {
     const sessionId = 'session-stop-control' as SessionId;
     const metaRepo = createSessionMetaRepo([
       {
@@ -1234,17 +1258,24 @@ describe('useSessionActions', () => {
       ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    runtime.repo.flush = flush;
     runtime.withSessionStore = async (_id, fn) =>
       fn({ ...control, sessionData: sessionDataOver([]) } as never);
-    const flushEntered = createDeferred();
-    const durable = createDeferred();
-    let holdFlush = true;
-    runtime.repo.flush = async () => {
-      if (holdFlush) {
-        flushEntered.resolve();
-        await durable.promise;
+    const controlCommitEntered = createDeferred();
+    const finishControlCommit = createDeferred();
+    let holdControlCommit = true;
+    const baseWithSessionStore = runtime.sendResources.withSessionStore;
+    vi.spyOn(runtime.sendResources, 'withSessionStore').mockImplementation(async (...args) => {
+      const result = await baseWithSessionStore(...args);
+      if (holdControlCommit) {
+        controlCommitEntered.resolve();
+        await finishControlCommit.promise;
       }
-    };
+      return result;
+    });
     const rpcReceipts: { turnId: string; cancelId?: string }[] = [];
     runtime.requestSessionCancel = async (_machine, _session, turnId, options) => {
       rpcReceipts.push({ turnId, cancelId: options?.cancelId });
@@ -1253,18 +1284,12 @@ describe('useSessionActions', () => {
     try {
       const actions = await renderActions(runtime);
       const stopped = actions.requestSessionCancel(sessionId, 'assistant-stop');
-      await flushEntered.promise;
+      await controlCommitEntered.promise;
       expect(control.getState().cancelRequest?.turnId).toBe('assistant-stop');
       expect(control.getState().mq?.[0]).toMatchObject({ task: 'queued B', paused: true });
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBeUndefined();
-      expect(rpcReceipts).toEqual([
-        {
-          turnId: 'assistant-stop',
-          cancelId: control.getState().cancelRequest!.id,
-        },
-      ]);
-      holdFlush = false;
-      durable.resolve();
+      holdControlCommit = false;
+      finishControlCommit.resolve();
       await stopped;
       const first = control.getState().cancelRequest!;
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
@@ -1301,8 +1326,9 @@ describe('useSessionActions', () => {
       } finally {
         reopenedControl.dispose();
       }
+      expect(flush).not.toHaveBeenCalled();
     } finally {
-      durable.resolve();
+      finishControlCommit.resolve();
       control.dispose();
     }
   });
@@ -1379,22 +1405,28 @@ describe('useSessionActions', () => {
     await streamCreate.promise;
   });
 
-  it('records encrypted workspace daily activity after creating a session', async () => {
-    const sessionId = 'encrypted-dau' as SessionId;
-    const runtime = createRuntime({ contentMode: 'e2ee' });
-    const actions = await renderActions(runtime);
-    const created = await actions.startSession(createSessionPayload(sessionId), {
-      role: 'user',
-      userId: 'user-1',
-      timestamp: '2026-11-23T00:00:00.000Z',
-      items: [{ type: 'text', text: 'synthetic' }],
-      fileDiff: [],
-      inputConfig: { inputBlocks: [{ type: 'text', text: 'synthetic' }] },
-    } as never);
-    expect(created?.sessionId).toBe(sessionId);
-    expect(recordMyWorkspaceDailyActiveUser.mock.calls).toContainEqual([
-      { workspaceId: runtime.workspaceId },
-    ]);
+  it('records encrypted workspace daily activity after creating a session when usage sharing is allowed', async () => {
+    const { writeDeviceUsageSharing } = await import('../src/lib/usage-sharing');
+    writeDeviceUsageSharing(true);
+    try {
+      const sessionId = 'encrypted-dau' as SessionId;
+      const runtime = createRuntime({ contentMode: 'e2ee' });
+      const actions = await renderActions(runtime);
+      const created = await actions.startSession(createSessionPayload(sessionId), {
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-23T00:00:00.000Z',
+        items: [{ type: 'text', text: 'synthetic' }],
+        fileDiff: [],
+        inputConfig: { inputBlocks: [{ type: 'text', text: 'synthetic' }] },
+      } as never);
+      expect(created?.sessionId).toBe(sessionId);
+      expect(recordMyWorkspaceDailyActiveUser.mock.calls).toContainEqual([
+        { workspaceId: runtime.workspaceId },
+      ]);
+    } finally {
+      window.localStorage.clear();
+    }
   });
 
   it('blocks a new free session when the Flock metadata cache is at the limit', async () => {
@@ -1627,6 +1659,62 @@ describe('useSessionActions', () => {
     metaWrite.resolve();
     await dispatchPromise;
     expect(requestSessionDispatchTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a later activation watermark and advances an older one across a long history', async () => {
+    const sessionId = 'session-dispatch-watermark' as SessionId;
+    const machineId = 'machine-1' as MachineId;
+    const history = Array.from({ length: 300 }, (_, index) => ({
+      id: `turn-${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      userId: 'user-1',
+      timestamp: '2026-07-03T00:00:00.000Z',
+      status: 'pending',
+      read: false,
+      inputConfig: {
+        prompt: 'hello',
+        inputBlocks: [{ type: 'text', text: 'hello' }],
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    }));
+    const meta: { machineId: MachineId; latestUserMsgId?: string } = { machineId };
+    const runtime = createRuntime({
+      repo: {
+        getDocMeta: vi.fn(async () => ({ meta: { ...meta } })),
+        upsertDocMeta: vi.fn(async (_roomId: string, patch: { latestUserMsgId?: string }) => {
+          Object.assign(meta, patch);
+        }),
+      } as unknown as WorkspaceRuntime['repo'],
+    }) as WorkspaceRuntime & {
+      withSessionStore: WorkspaceRuntime['withSessionStore'];
+      requestSessionDispatchTurn: WorkspaceRuntime['requestSessionDispatchTurn'];
+    };
+    const control: { humanInputReceipts?: Record<string, { userId: string }> } = {};
+    runtime.withSessionStore = vi.fn(async (_sessionId: unknown, fn: (store: unknown) => unknown) =>
+      fn({
+        getState: vi.fn(() => ({ history })),
+        sessionData: sessionDataOver(history),
+        setState: (update: (draft: typeof control) => void) => update(control),
+        waitUntilSynced: vi.fn(async () => undefined),
+      })
+    ) as unknown as WorkspaceRuntime['withSessionStore'];
+    runtime.requestSessionDispatchTurn = vi.fn(async (_sessionId, userTurnId) => ({
+      type: 'session/dispatch-turn_response' as const,
+      sessionId,
+      userTurnId,
+      accepted: true,
+      disposition: 'accepted' as const,
+    })) as unknown as WorkspaceRuntime['requestSessionDispatchTurn'];
+    const actions = await renderActions(runtime);
+
+    meta.latestUserMsgId = 'turn-298';
+    await actions.requestSessionDispatch(sessionId, 'turn-0', { machineId });
+    expect(meta.latestUserMsgId).toBe('turn-298');
+
+    meta.latestUserMsgId = 'turn-0';
+    await actions.requestSessionDispatch(sessionId, 'turn-298', { machineId });
+    expect(meta.latestUserMsgId).toBe('turn-298');
   });
 
   it('resolves when the metadata write fails after RPC fast-path delivery', async () => {

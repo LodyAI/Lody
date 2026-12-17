@@ -71,7 +71,7 @@ not a launch-time lease or a second host OAuth implementation.
 The adapter mitigation is tracked separately in
 [acp-extension-codex PR #58](https://github.com/LodyAI/acp-extension-codex/pull/58).
 The merged adapter and matching Core pin are owned by the separate
-[dependency-upgrade note](2026-09-27-codex-adapter-core-pins.md) and
+dependency-upgrade note and
 [Lody #1067](https://github.com/LodyAI/Lody/pull/1067). This host change consumes
 that pair; it does not own the version transition.
 
@@ -100,7 +100,7 @@ Pinned upstream auth storage derives the native keyring account from canonical
 `CODEX_HOME`. Its refresh lock is process-local. Cross-application keychain ACLs
 blocked a manually seeded refresh experiment, which is not evidence of native
 refresh failure or success. The later
-[synthetic refresh probe](../../../../packages/acp-extension-codex/scripts/probe-refresh-contention.mjs)
+synthetic refresh probe
 used two pinned native app-server processes with one isolated file-backed home
 and a barriered local refresh endpoint. Both submitted the same old token; after
 one success and one simulated `refresh_token_reused`, only the winning process

@@ -63,6 +63,7 @@ function countProcesses(snapshot: RuntimeSnapshot, kinds?: ReadonlySet<string>):
 }
 
 const CLI_KINDS = new Set(['bundled-cli']);
+const NATIVE_HOST_KINDS = new Set(['native-repo-host']);
 const AGENT_KINDS = new Set(['agent-runtime']);
 const RENDERER_KINDS = new Set(['renderer']);
 
@@ -137,6 +138,29 @@ const METRICS: readonly MetricDefinition[] = [
     minimumNetChange: 0,
     leakSignal: false,
     read: (snapshot) => sumProcessMetric(snapshot, CLI_KINDS, 'cpuPercent'),
+  },
+  {
+    name: 'nativeHost.residentSetBytes',
+    unit: 'bytes',
+    minimumNetChange: 16 * MEBIBYTE,
+    leakSignal: true,
+    read: (snapshot) => sumProcessMetric(snapshot, NATIVE_HOST_KINDS, 'residentSetBytes'),
+  },
+  {
+    name: 'nativeHost.cpuPercent',
+    unit: 'percent',
+    minimumNetChange: 0,
+    leakSignal: false,
+    read: (snapshot) => sumProcessMetric(snapshot, NATIVE_HOST_KINDS, 'cpuPercent'),
+  },
+  {
+    name: 'total.residentSetBytes',
+    unit: 'bytes',
+    minimumNetChange: 16 * MEBIBYTE,
+    leakSignal: false,
+    analysisKind: 'observational',
+    read: (snapshot) =>
+      snapshot.processTree.reduce((total, proc) => total + proc.residentSetBytes, 0),
   },
   {
     name: 'agent.residentSetBytes',

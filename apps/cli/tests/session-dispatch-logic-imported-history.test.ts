@@ -344,4 +344,32 @@ describe('resolveSessionDispatchAction', () => {
 
     expect(resolveResumableAcpSessionId(meta)).toBe('live-lody-session');
   });
+
+  it('dispatches a deferred fork in continue mode without passing the parent thread as resume', () => {
+    const turn = createUserTurn({
+      id: 'first-fork-turn',
+      status: 'pending',
+      read: false,
+      items: [{ type: 'text', text: 'branch off here' }],
+    });
+
+    const meta = createMeta({
+      status: { type: 'idle' },
+      pendingAcpFork: {
+        sourceAcpSessionId: 'parent-codex-session' as never,
+        forkSessionTurnId: 'provider-turn-7',
+      },
+    });
+
+    const action = resolveSessionDispatchAction(
+      createSnapshot({
+        meta,
+        history: [turn],
+      }),
+      MACHINE_ID
+    );
+
+    expect(action).toEqual({ type: 'dispatch', mode: 'continue', turn });
+    expect(resolveDispatchAcpSessionId(meta)).toBeUndefined();
+  });
 });

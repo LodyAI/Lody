@@ -9,7 +9,7 @@ Translation: current
 
 ## 摘要
 
-包级受影响选择仍会运行每个依赖包的全部测试：`packages/shared` 改一个文件，`components` 和 `cli` 整套重跑。现在，当 affected PR 范围里的每个改动文件都是 `src/`、`test/` 或 `tests/` 目录下仍存在的模块时，`components`、`cli` 和单次启动的 rest Vitest 运行改用 `vitest related`，只运行导入图能到达改动文件的测试文件。Vitest 无法追踪的改动保持整套运行，`main` 推送仍是完整运行，漏掉的依赖会在合并后暴露，而不会无人测试。
+包级受影响选择仍会运行每个依赖包的全部测试：`packages/shared` 改一个文件，`components` 和 `cli` 整套重跑。现在，当 affected PR 范围里的每个改动文件都是 `src/`、`test/` 或 `tests/` 目录下仍存在的模块时，`components`、`cli` 和单次启动的 rest Vitest 运行改用 `vitest related`，只运行导入图能到达改动文件的测试文件。Vitest 无法追踪的改动保持整套运行，合并队列仍是完整运行，漏掉的依赖可以在合并前暴露。
 
 ## 决策
 
@@ -34,5 +34,5 @@ Translation: current
 
 ## 影响
 
-- PR 上会漏掉静态导入之外的影响：计算出的动态导入、从磁盘读取的文件、模块注册表技巧。`main` 和 `ci-full` 标签仍运行整套。
+- PR 上会漏掉静态导入之外的影响：计算出的动态导入、从磁盘读取的文件、模块注册表技巧。合并队列和 `ci-full` 标签仍运行整套。
 - 改动过的 setup 或配置文件若被改名到 setup/config 模式之外，需要同步修改该函数。

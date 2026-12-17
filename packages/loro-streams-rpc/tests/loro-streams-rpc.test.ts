@@ -4,7 +4,7 @@ import type {
   CodeCollabV2RpcContentEnvelope,
   LocalProjectId,
   MachineId,
-  RpcSecretEnvelope,
+  RpcSecretEnvelopeV2,
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
@@ -81,6 +81,7 @@ import {
   type WsAppendFrame,
 } from '@loro-dev/streams-client';
 import {
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LoroStreamsGatewayError,
   LoroStreamsLiveModePolicy,
@@ -941,6 +942,102 @@ describe('LoroStreamsMachineRpcClient', () => {
     client.stop();
   });
 
+  describe('a gateway 503 while appending a request', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const failAppendsWith503 = (fake: ReturnType<typeof createFakeStreamClient>, count: number) => {
+      const append = fake.streamClient.appendJson;
+      let failures = 0;
+      fake.streamClient.appendJson = vi.fn(async (streamId: string, value: unknown) => {
+        if (failures < count) {
+          failures += 1;
+          throw new LoroStreamsGatewayError('append to stream failed', 503, 'cluster_not_ready');
+        }
+        return await append(streamId, value);
+      });
+    };
+
+    it('retries a machine status read so it still reaches the machine', async () => {
+      vi.useFakeTimers();
+      const fake = createFakeStreamClient();
+      failAppendsWith503(fake, 2);
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId: 'workspace-1',
+        machineId: 'machine-1',
+        streamClient: fake.streamClient,
+      });
+
+      const responsePromise = client.requestMachineStatus({ timeoutMs: 5000 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fake.appended).toHaveLength(1);
+      const request = fake.appended[0]?.value as { id: string };
+      fake.pushBatch({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: request.id,
+            method: 'machine/status',
+            rpcVersion: '1',
+            machineId: 'machine-1',
+            result: { type: 'machine/status_response', machineId: 'machine-1', success: true },
+          },
+        ],
+        nextOffset: '1',
+        cursor: 'cursor-1',
+        upToDate: true,
+      });
+
+      await expect(responsePromise).resolves.toMatchObject({ success: true });
+      client.stop();
+    });
+
+    it('gives up on a status read once the outage outlasts the retries', async () => {
+      vi.useFakeTimers();
+      const fake = createFakeStreamClient();
+      failAppendsWith503(fake, Number.POSITIVE_INFINITY);
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId: 'workspace-1',
+        machineId: 'machine-1',
+        streamClient: fake.streamClient,
+      });
+
+      const responsePromise = client.requestMachineStatus({ timeoutMs: 5000 });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      await expect(responsePromise).resolves.toMatchObject({
+        success: false,
+        error: expect.stringContaining('append to stream failed'),
+      });
+      expect(fake.streamClient.appendJson).toHaveBeenCalledTimes(4);
+      client.stop();
+    });
+
+    it('never repeats an upgrade request, which may already have been delivered', async () => {
+      vi.useFakeTimers();
+      const fake = createFakeStreamClient();
+      failAppendsWith503(fake, 1);
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId: 'workspace-1',
+        machineId: 'machine-1',
+        streamClient: fake.streamClient,
+      });
+
+      const responsePromise = client.requestMachineUpgrade({
+        requesterUserId: 'user-1',
+        requestToken: 'signed-token',
+        requestId: 'upgrade-1',
+        targetVersion: 'latest',
+        timeoutMs: 5000,
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      await expect(responsePromise).resolves.toMatchObject({ success: false });
+      expect(fake.appended).toHaveLength(0);
+      client.stop();
+    });
+  });
+
   it('sends machine upgrade requests and resolves ack responses', async () => {
     const fake = createFakeStreamClient();
     const client = new LoroStreamsMachineRpcClient({
@@ -1157,6 +1254,57 @@ describe('LoroStreamsMachineRpcClient', () => {
 
     client.stop();
   });
+
+  it.each([true, false])(
+    'negotiates runtime status without changing legacy binary reads (updates %s)',
+    async (updates) => {
+      const fake = createFakeStreamClient();
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId: 'workspace-1',
+        machineId: 'machine-1',
+        streamClient: fake.streamClient,
+      });
+      try {
+        const params = {
+          agentType: 'claude',
+          ...(updates && { includeRuntimeUpdate: true as const }),
+        };
+        const response = client.requestMachineAcpBinaryStatus(params);
+        await fake.waitForAppendedCount(1);
+        const request = fake.appended[0]?.value as { id: string; params: unknown };
+        expect(request.params).toStrictEqual(params);
+        const result = {
+          type: 'machine/acp-binary-status_response',
+          machineId: 'machine-1',
+          agentType: 'claude',
+          success: true,
+          status: 'installed',
+          version: '1.2.0',
+          ...(updates && {
+            runtimeUpdate: { targetVersion: '1.3.0', phase: 'verifying', percent: 100 },
+          }),
+        };
+        fake.pushBatch({
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: request.id,
+              method: 'machine/acp-binary-status',
+              rpcVersion: '1',
+              machineId: 'machine-1',
+              result,
+            },
+          ],
+          nextOffset: '2',
+          cursor: 'cursor-2',
+          upToDate: true,
+        });
+        await expect(response).resolves.toEqual(result);
+      } finally {
+        client.stop();
+      }
+    }
+  );
 
   it('emits ACP binary progress without resolving the refresh request early', async () => {
     const fake = createFakeStreamClient();
@@ -1439,7 +1587,12 @@ describe('LoroStreamsMachineRpcClient', () => {
         configId,
       })
     );
-    expect(request.params).toEqual({ requestId: 'auth-1', action: 'start', configId });
+    expect(request.params).toEqual({
+      requestId: 'auth-1',
+      action: 'start',
+      configId,
+      rpcSecretVersion: 2,
+    });
 
     fake.pushBatch({
       messages: [
@@ -1565,7 +1718,7 @@ describe('LoroStreamsMachineRpcClient', () => {
 
     const request = fake.appended[1]?.value as {
       id: string;
-      params?: { authorizationCodeEnvelope?: RpcSecretEnvelope };
+      params?: { authorizationCodeEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(request)).not.toContain('browser-returned-code');
     expect(request.params).toEqual(
@@ -1574,8 +1727,8 @@ describe('LoroStreamsMachineRpcClient', () => {
         action: 'submit-code',
         authenticationRequestId: 'auth-claude',
         authorizationCodeEnvelope: expect.objectContaining({
-          type: 'rpc-secret-envelope-v1',
-          algorithm: 'ECDH-P256-AES-256-GCM',
+          type: 'rpc-secret-envelope-v2',
+          algorithm: 'XWING-HPKE-CHACHA20POLY1305',
         }),
       })
     );
@@ -1711,7 +1864,7 @@ describe('LoroStreamsMachineRpcClient', () => {
     await fake.waitForAppendedCount(2);
     const inputRequest = fake.appended[1]?.value as {
       id: string;
-      params?: { authenticationInputEnvelope?: RpcSecretEnvelope };
+      params?: { authenticationInputEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(inputRequest)).not.toContain('secret-code');
     await expect(
@@ -2371,6 +2524,43 @@ describe('createLoroStreamsJsonStreamClient', () => {
     expect(new URL(String(instance.options.url)).hostname).toMatch(/^api-[ab]\.streams\.invalid$/);
   });
 
+  it('caches ensured JSON streams across calls and re-ensures after append returns 404', async () => {
+    streamsClientMockFns.create.mockResolvedValue({
+      ok: true,
+      result: {
+        created: true,
+        contentType: 'application/json',
+        nextOffset: '-1',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.append.mockResolvedValueOnce({
+      ok: false,
+      result: {
+        code: 'not_found',
+        status: 404,
+        message: 'stream expired',
+      },
+    });
+
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(1);
+
+    await expect(
+      client.appendJson('workspace-1:rpc:req:machine-1', { id: 'msg-1' })
+    ).rejects.toThrow(LoroStreamsGatewayError);
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(2);
+  });
+
   it('routes hot JSON RPC appends and live reads through shard origins', async () => {
     streamsClientMockFns.append.mockResolvedValue({
       ok: true,
@@ -2935,6 +3125,38 @@ describe('createLoroStreamsJsonStreamClient', () => {
     ]);
   });
 
+  it('forwards unauthorized auth context to options.auth so HTTP 401 evicts rejected tokens', async () => {
+    streamsClientMockFns.append.mockResolvedValue({
+      ok: true,
+      result: { nextOffset: '1' },
+    });
+    const calls: unknown[] = [];
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'fallback-token',
+      auth: async (context) => {
+        calls.push(context);
+        return context?.reason === 'unauthorized' ? 'refreshed-token' : 'initial-token';
+      },
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.appendJson('workspace-1:rpc:req:machine-1', { id: 'msg-1' });
+    const streamsAuth = getLastStreamsClientInstance().options.auth as (context?: {
+      reason: 'request' | 'unauthorized';
+      status?: 401 | 403;
+      previousToken?: string;
+    }) => Promise<string>;
+    expect(await streamsAuth({ reason: 'request' })).toBe('initial-token');
+    expect(
+      await streamsAuth({ reason: 'unauthorized', status: 401, previousToken: 'initial-token' })
+    ).toBe('refreshed-token');
+    expect(calls).toEqual([
+      { reason: 'request' },
+      { reason: 'unauthorized', status: 401, previousToken: 'initial-token' },
+    ]);
+  });
+
   it('keeps long-poll mode when pinned even with WebSocket enabled', async () => {
     const webSocket = {
       enabled: true as const,
@@ -3126,6 +3348,188 @@ describe('createLoroStreamsJsonStreamClient', () => {
       useRealStreamsClient = false;
       await sub.leave().catch(() => {});
       lease.release();
+    }
+  });
+
+  it.each([
+    ['omitted timeout', undefined],
+    ['explicit undefined connectTimeoutMs', { connectTimeoutMs: undefined }],
+  ] as const)(
+    'defaults stalled JSON appends to 30s when created with %s',
+    async (_label, timeout) => {
+      vi.useFakeTimers();
+      useRealStreamsClient = true;
+      const stalledFetch = vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+      try {
+        const client = createLoroStreamsJsonStreamClient({
+          bucketId: 'bucket-1',
+          getToken: async () => 'token-1',
+          baseUrl: 'https://streams.example.com',
+          fetchImpl: stalledFetch as unknown as typeof fetch,
+          ...(timeout ? { timeout } : {}),
+        });
+
+        let settled = false;
+        const appendResult = client
+          .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-1' })
+          .then(
+            () => {
+              settled = true;
+              return undefined;
+            },
+            (error: unknown) => {
+              settled = true;
+              return error;
+            }
+          );
+
+        await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+        expect(stalledFetch).toHaveBeenCalledTimes(1);
+        expect(settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        const error = await appendResult;
+        expect(settled).toBe(true);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('code=timeout, phase=upload');
+        expect((error as Error).message).toContain(
+          `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+        );
+      } finally {
+        useRealStreamsClient = false;
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('defaults stalled stream ensure requests to 30s and honors explicit timeout overrides', async () => {
+    vi.useFakeTimers();
+    useRealStreamsClient = true;
+    const createStalledFetch = () =>
+      vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+    try {
+      const defaultClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+      });
+
+      let ensureSettled = false;
+      const ensureResult = defaultClient.ensureJsonStream('workspace-1:rpc:req:machine-1').then(
+        () => {
+          ensureSettled = true;
+          return undefined;
+        },
+        (error: unknown) => {
+          ensureSettled = true;
+          return error;
+        }
+      );
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+      expect(ensureSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const ensureError = await ensureResult;
+      expect(ensureError).toBeInstanceOf(Error);
+      expect((ensureError as Error).message).toContain('code=timeout, phase=connect');
+      expect((ensureError as Error).message).toContain(
+        `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+      );
+
+      const shortConnectClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000 },
+      });
+
+      let shortSettled = false;
+      const shortAppendResult = shortConnectClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-short' })
+        .then(
+          () => {
+            shortSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            shortSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(shortSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const shortError = await shortAppendResult;
+      expect(shortError).toBeInstanceOf(Error);
+      expect((shortError as Error).message).toContain('exceeded 5000ms');
+
+      const uploadOverrideClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000, uploadTimeoutMs: 12_000 },
+      });
+
+      let overrideSettled = false;
+      const overrideAppendResult = uploadOverrideClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-override' })
+        .then(
+          () => {
+            overrideSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            overrideSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(overrideSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const overrideError = await overrideAppendResult;
+      expect(overrideError).toBeInstanceOf(Error);
+      expect((overrideError as Error).message).toContain('exceeded 12000ms');
+    } finally {
+      useRealStreamsClient = false;
+      vi.useRealTimers();
     }
   });
 });
@@ -4089,6 +4493,358 @@ describe('LoroStreamsRpcResponseDispatcher response loop', () => {
       dispatcher.stop();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
+  it('uses proxyCall without opening a response stream and falls back lazily to streamClient', async () => {
+    const appended: unknown[] = [];
+    let readStarted = 0;
+    let dispatcher: LoroStreamsRpcResponseDispatcher | undefined;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: vi.fn(async () => {}),
+      appendJson: vi.fn(async (_streamId, payload) => {
+        appended.push(payload);
+        const req = payload as { id: string; method: string; machineId: string };
+        await dispatcher?.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          id: req.id,
+          rpcVersion: '1',
+          machineId: req.machineId,
+          method: req.method as 'session/cancel',
+          result: {
+            type: 'session/cancel_response',
+            sessionId: 'session-fallback',
+            success: true,
+          },
+        });
+        return 'next-offset';
+      }),
+      readJsonLive: vi.fn(async (_streamId, _state, _onBatch, options) => {
+        readStarted += 1;
+        await new Promise((_resolve, reject) =>
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          })
+        );
+      }),
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:proxy-test',
+    });
+
+    const proxyOutcomes: Array<
+      | { ok: true; result: unknown }
+      | { ok: false; error: string; code?: string }
+      | 'fallback'
+      | null
+    > = [
+      {
+        ok: true,
+        result: {
+          type: 'session/cancel_response',
+          sessionId: 'session-proxy',
+          success: true,
+        },
+      },
+      'fallback',
+    ];
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'workspace-1',
+      machineId: 'machine-remote',
+      streamClient,
+      responseDispatcher: dispatcher,
+      proxyCall: async () => proxyOutcomes.shift() ?? null,
+    });
+
+    try {
+      await client.start();
+      expect(readStarted).toBe(0);
+
+      const proxied = await client.requestSessionCancel({
+        sessionId: 'session-proxy' as SessionId,
+        turnId: 'turn-1',
+        timeoutMs: 5_000,
+      });
+      expect(proxied).toMatchObject({ sessionId: 'session-proxy', success: true });
+      expect(readStarted).toBe(0);
+      expect(appended).toHaveLength(0);
+
+      const fallback = await client.requestSessionCancel({
+        sessionId: 'session-fallback' as SessionId,
+        turnId: 'turn-2',
+        timeoutMs: 5_000,
+      });
+      expect(fallback).toMatchObject({ sessionId: 'session-fallback', success: true });
+      expect(appended).toHaveLength(1);
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('sends the exact signed control envelope without proxy rewriting or unsigned fallback', async () => {
+    let dispatcher: LoroStreamsRpcResponseDispatcher;
+    let appended: unknown;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_, payload) => {
+        appended = payload;
+        const req = payload as {
+          id: string;
+          machineId: string;
+          method: 'session/steer' | 'session/cancel';
+        };
+        await dispatcher.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          rpcVersion: '1',
+          machineId: req.machineId,
+          method: req.method,
+          id: req.id,
+          result:
+            req.method === 'session/steer'
+              ? {
+                  type: 'session/steer_response',
+                  sessionId: 'session-x',
+                  userTurnId: 'steer',
+                  applied: false,
+                  disposition: 'delivery-unknown',
+                  recoveryOwned: true,
+                }
+              : { type: 'session/cancel_response', sessionId: 'session-x', success: true },
+        });
+        return 'next';
+      },
+      readJsonLive: async (_stream, _cursor, _onBatch, opts) => {
+        await new Promise<never>((_, reject) =>
+          opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          })
+        );
+        throw new Error('unreachable');
+      },
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'ws',
+      streamClient,
+      responseStreamId: 'ws:rpc:res:a',
+    });
+    let signed = '';
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'ws',
+      machineId: 'dest',
+      streamClient,
+      responseDispatcher: dispatcher,
+      proxyCall: async () => {
+        throw new Error('cannot proxy signed control');
+      },
+      signSessionControl: async (intent, id) => {
+        signed = intent;
+        expect(JSON.parse(intent)).toMatchObject({
+          id,
+          machineId: 'dest',
+          workspaceId: 'ws',
+          replyTo: 'ws:rpc:res:a',
+          params: { sessionId: 'session-x' },
+        });
+        return 'one-use';
+      },
+    });
+    try {
+      await client.start();
+      expect(
+        await client.requestSessionCancel({ sessionId: 'session-x' as SessionId, turnId: 'turn' })
+      ).toMatchObject({ success: true });
+      expect(JSON.parse(signed)).toMatchObject({
+        method: 'session/cancel',
+        params: { turnId: 'turn' },
+      });
+      expect(appended).toEqual({
+        ...JSON.parse(signed),
+        params: { intent: signed, requestToken: 'one-use' },
+      });
+      expect(
+        await client.requestSessionSteer({
+          sessionId: 'session-x',
+          expectedTurnId: 'turn',
+          userTurnId: 'steer',
+          userId: 'owner',
+          timestamp: '2026-07-11T00:00:00.000Z',
+          inputConfig: { prompt: 'change direction' },
+        })
+      ).toMatchObject({ disposition: 'delivery-unknown', recoveryOwned: true });
+      const steer = JSON.parse(signed);
+      expect(steer.expiresAt - steer.sentAt).toBeGreaterThan(15000);
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('callRaw forwards validated requests over a shared responseDispatcher and preserves raw outcomes', async () => {
+    let dispatcher: LoroStreamsRpcResponseDispatcher | undefined;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: vi.fn(async () => {}),
+      appendJson: vi.fn(async (_streamId, payload) => {
+        const req = payload as { id: string; method: string; machineId: string };
+        await dispatcher?.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          id: req.id,
+          rpcVersion: '1',
+          machineId: req.machineId,
+          method: req.method as 'machine/status',
+          result: {
+            type: 'machine/status_response',
+            machineId: req.machineId,
+            success: true,
+          },
+        });
+        return 'next-offset';
+      }),
+      readJsonLive: vi.fn(async (_streamId, _state, _onBatch, options) => {
+        await new Promise((_resolve, reject) =>
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          })
+        );
+      }),
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:raw-test',
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'workspace-1',
+      machineId: 'machine-remote',
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+
+    try {
+      const expired = await client.callRaw({
+        method: 'machine/status',
+        params: {},
+        timeoutMs: 5_000,
+        expiresAt: Date.now() - 1_000,
+      });
+      expect(expired).toBeNull();
+      expect(streamClient.appendJson).not.toHaveBeenCalled();
+
+      const explicitExpiresAt = Date.now() + 2_500;
+      const outcome = await client.callRaw({
+        method: 'machine/status',
+        params: {},
+        timeoutMs: 5_000,
+        expiresAt: explicitExpiresAt,
+      });
+      expect(outcome).toEqual({
+        ok: true,
+        result: {
+          type: 'machine/status_response',
+          machineId: 'machine-remote',
+          success: true,
+        },
+      });
+      expect(streamClient.appendJson).toHaveBeenCalledWith(
+        'workspace-1:rpc:req:machine-remote',
+        expect.objectContaining({ expiresAt: explicitExpiresAt })
+      );
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('wake() aborts a half-open live read and resolves in-flight RPCs on the renewed connection', async () => {
+    let readCalls = 0;
+    let firstAborted = false;
+    let pendingRequestId: string | undefined;
+    let markFirstReadStarted: () => void = () => {};
+    const firstReadStarted = new Promise<void>((resolve) => {
+      markFirstReadStarted = resolve;
+    });
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: vi.fn(async () => {}),
+      appendJson: vi.fn(async (_streamId, payload) => {
+        pendingRequestId = (payload as { id: string }).id;
+        return '1';
+      }),
+      readJsonLive: vi.fn(async (_streamId, _state, onBatch, options) => {
+        readCalls += 1;
+        if (readCalls === 1) {
+          markFirstReadStarted();
+          await new Promise<void>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                firstAborted = true;
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+              },
+              { once: true }
+            );
+          });
+          return;
+        }
+        await onBatch({
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: pendingRequestId,
+              rpcVersion: '1',
+              machineId: 'machine-remote',
+              method: 'machine/preview-control',
+              result: {
+                type: 'machine/preview-control_response',
+                machineId: 'machine-remote',
+                success: true,
+                runtimeNonce: '00000000-0000-4000-8000-000000000099',
+              },
+            },
+          ],
+          nextOffset: '2',
+          upToDate: true,
+        });
+        await new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('stopped')), {
+            once: true,
+          });
+        });
+      }),
+    };
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:wake-test',
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'workspace-1',
+      machineId: 'machine-remote',
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+
+    try {
+      const responsePromise = client.requestPreviewControl({ timeoutMs: 5_000 });
+      await firstReadStarted;
+      await vi.waitFor(() => {
+        expect(pendingRequestId).toBeDefined();
+      });
+      dispatcher.wake();
+      await expect(responsePromise).resolves.toMatchObject({
+        type: 'machine/preview-control_response',
+        machineId: 'machine-remote',
+        success: true,
+        runtimeNonce: '00000000-0000-4000-8000-000000000099',
+      });
+      expect(firstAborted).toBe(true);
+      expect(readCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      client.stop();
+      dispatcher.stop();
     }
   });
 });

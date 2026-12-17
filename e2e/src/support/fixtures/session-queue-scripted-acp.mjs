@@ -60,8 +60,8 @@ function waitForReleaseSignal() {
 
 const agent = acp
   .agent({ name: 'lody-queue-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {},
     agentInfo: { name: 'Lody Queue E2E Agent', version: '1' },
   }))

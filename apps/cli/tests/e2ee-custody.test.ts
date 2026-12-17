@@ -64,7 +64,7 @@ describe('machine E2EE custody', () => {
     }
   });
 
-  it('keeps credentials per identity and refuses a corrupt keyed original', async () => {
+  it('names credentials by deviceId per identity and refuses a corrupt keyed original', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'machine-credential-identities-'));
     const keyring: MachineKeyring = async () => {
       throw new Error('synthetic unavailable');
@@ -79,13 +79,13 @@ describe('machine E2EE custody', () => {
             const custody = yield* makeCliE2eeCustody({ directory, keyring });
             const device = yield* custody.createDevice(genesis);
             return {
-              key: device.publicKey,
-              credential: yield* custody.prepareDeviceCredential(genesis, device.publicKey),
+              key: device.deviceId,
+              credential: yield* custody.prepareDeviceCredential(genesis, device.deviceId),
             };
           })
         )
       );
-      const firstHex = Buffer.from(first.key.toBytes()).toString('hex');
+      const firstHex = Buffer.from(first.key).toString('hex');
       unlinkSync(join(directory, `${genesisHex}.machine.device`));
       const second = await Effect.runPromise(
         Effect.scoped(
@@ -94,18 +94,18 @@ describe('machine E2EE custody', () => {
             const device = yield* custody.createDevice(genesis);
             expect(
               Result.isFailure(
-                yield* Effect.result(custody.deviceCredential(genesis, device.publicKey))
+                yield* Effect.result(custody.deviceCredential(genesis, device.deviceId))
               )
             ).toBe(true);
-            const credential = yield* custody.prepareDeviceCredential(genesis, device.publicKey);
+            const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId);
             expect(yield* custody.deviceCredential(genesis, first.key)).toBe(
               first.credential.credential
             );
-            return { key: device.publicKey, credential };
+            return { key: device.deviceId, credential };
           })
         )
       );
-      const secondHex = Buffer.from(second.key.toBytes()).toString('hex');
+      const secondHex = Buffer.from(second.key).toString('hex');
       expect(secondHex).not.toBe(firstHex);
       expect(second.credential).not.toEqual(first.credential);
       expect(existsSync(pathFor(secondHex))).toBe(true);
@@ -145,7 +145,7 @@ describe('machine E2EE custody', () => {
             Effect.gen(function* () {
               const custody = yield* makeCliE2eeCustody({ directory, keyring });
               const device = yield* custody.createDevice(genesis);
-              yield* custody.prepareDeviceCredential(genesis, device.publicKey);
+              yield* custody.prepareDeviceCredential(genesis, device.deviceId);
             })
           )
         );
@@ -249,7 +249,7 @@ describe('machine E2EE custody', () => {
             const device = yield* custody.createDevice(genesis);
             return {
               key: device.publicKey.toBytes(),
-              credential: yield* custody.prepareDeviceCredential(genesis, device.publicKey),
+              credential: yield* custody.prepareDeviceCredential(genesis, device.deviceId),
             };
           })
         )
@@ -261,7 +261,7 @@ describe('machine E2EE custody', () => {
             const custody = yield* makeCliE2eeCustody({ directory, keyring });
             const device = yield* custody.openDevice(genesis);
             expect(device.publicKey.toBytes()).toEqual(retained.key);
-            expect(yield* custody.prepareDeviceCredential(genesis, device.publicKey)).toEqual(
+            expect(yield* custody.prepareDeviceCredential(genesis, device.deviceId)).toEqual(
               retained.credential
             );
           })

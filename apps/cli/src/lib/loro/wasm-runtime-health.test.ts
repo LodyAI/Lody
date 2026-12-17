@@ -1,15 +1,21 @@
 import { EventEmitter } from 'node:events';
 import { getGlobalMemoryBudget, LoroDoc, setGlobalMemoryBudget } from 'loro-crdt';
-import { configureLoroWasmBudget, LORO_WASM_HARD_LIMIT_BYTES } from '@lody/shared/loro-wasm-budget';
+import {
+  configureLoroWasmBudget,
+  LORO_WASM_MAX_HEAP_BYTES,
+  LORO_WASM_MAX_LINEAR_BYTES,
+} from '@lody/shared/loro-wasm-budget';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger } from '@/utils/logger';
 import {
   installWasmFaultMonitor,
-  readLoroWasmHeapBytes,
+  isLoroGlobalMemoryLimitError,
+  isWasmFault,
+  readLoroWasmMemoryStats,
   reportIfWasmFault,
   resetWasmRuntimeHealthForTests,
-  resolveLoroWasmMemory,
   startWasmHeapMonitor,
+  type LoroWasmMemoryStats,
   type WasmFault,
 } from './wasm-runtime-health';
 
@@ -100,40 +106,56 @@ describe('WebAssembly fault monitor', () => {
   });
 });
 
+const MIB = 1024 * 1024;
+
 describe('Loro WebAssembly heap', () => {
-  it("reads the live instance's memory, which grows with document data", async () => {
-    expect(readLoroWasmHeapBytes()).toBeNull();
-    await resolveLoroWasmMemory();
-    const before = readLoroWasmHeapBytes();
-    expect(before).toBeGreaterThan(0);
+  it('reports live heap, which shrinks when a document is freed, apart from linear memory', () => {
+    const before = readLoroWasmMemoryStats();
+    expect(before?.linearBytes).toBeGreaterThan(0);
 
     const doc = new LoroDoc();
-    doc.getText('t').insert(0, 'x'.repeat(8 * 1024 * 1024));
+    doc.getText('t').insert(0, 'x'.repeat(8 * MIB));
     doc.commit();
+    const loaded = readLoroWasmMemoryStats();
+    expect(loaded?.liveHeapBytes).toBeGreaterThan((before?.liveHeapBytes ?? 0) + 4 * MIB);
+    expect(loaded?.linearBytes).toBeGreaterThanOrEqual(before?.linearBytes ?? 0);
 
-    expect(readLoroWasmHeapBytes()).toBeGreaterThan(before ?? 0);
     doc.free();
+    const freed = readLoroWasmMemoryStats();
+    expect(freed?.liveHeapBytes).toBeLessThan(loaded?.liveHeapBytes ?? 0);
+    // Linear memory never shrinks.
+    expect(freed?.linearBytes).toBe(loaded?.linearBytes);
+    expect(freed?.linearExceeded).toBe(false);
   });
 
-  it('rejects an oversized import before growing the daemon WASM heap', async () => {
+  it('budgets live heap at 512MiB and linear memory at 2GiB, rejecting a global overrun recoverably', () => {
     const previousBudget = getGlobalMemoryBudget();
-    const memory = await resolveLoroWasmMemory();
     configureLoroWasmBudget();
     const doc = new LoroDoc();
 
     try {
       expect(getGlobalMemoryBudget()).toMatchObject({
-        maxHeapBytes: 512 * 1024 * 1024,
-        maxWasmLinearBytes: 512 * 1024 * 1024,
-        highWatermarkBytes: 200 * 1024 * 1024,
-        targetWatermarkBytes: 160 * 1024 * 1024,
+        maxHeapBytes: 512 * MIB,
+        maxWasmLinearBytes: 2048 * MIB,
+        highWatermarkBytes: 200 * MIB,
+        targetWatermarkBytes: 160 * MIB,
       });
-      const before = memory?.buffer.byteLength;
-      const oversized = new Uint8Array(LORO_WASM_HARD_LIMIT_BYTES + 1);
-      expect(() => doc.import(oversized)).toThrow(
-        expect.objectContaining({ code: 'MemoryLimitExceeded', kind: 'GlobalBudget' })
+      const before = readLoroWasmMemoryStats()?.linearBytes;
+      const oversized = new Uint8Array(LORO_WASM_MAX_HEAP_BYTES + 1);
+      let rejection: unknown;
+      try {
+        doc.import(oversized);
+      } catch (error) {
+        rejection = error;
+      }
+      expect(rejection).toMatchObject({ code: 'MemoryLimitExceeded', kind: 'GlobalBudget' });
+      expect(isLoroGlobalMemoryLimitError(rejection)).toBe(true);
+      expect(isLoroGlobalMemoryLimitError(new Error('import failed', { cause: rejection }))).toBe(
+        true
       );
-      expect(memory?.buffer.byteLength).toBe(before);
+      // Not a trap: documents stay usable, so this is never a fault restart.
+      expect(isWasmFault(rejection)).toBe(false);
+      expect(readLoroWasmMemoryStats()?.linearBytes).toBe(before);
       doc.getMap('test').set('afterRejection', true);
       doc.tryCommit();
       expect(doc.toJSON()).toEqual({ test: { afterRejection: true } });
@@ -143,27 +165,57 @@ describe('Loro WebAssembly heap', () => {
     }
   });
 
-  it('warns once per threshold as the heap nears the configured budget', () => {
-    const logger = createTestLogger();
-    let bytes: number | null = 128 * 1024 * 1024;
-    const monitor = startWasmHeapMonitor(logger, () => bytes, {
-      setInterval: () => ({}),
-      clearInterval: () => {},
+  it('does not treat per-document budgets as global pressure', () => {
+    const docBudget = Object.assign(new Error('MemoryLimitExceeded:kind=doc_budget'), {
+      name: 'MemoryLimitExceededError',
+      kind: 'DocBudget',
     });
+    expect(isLoroGlobalMemoryLimitError(docBudget)).toBe(false);
+    expect(isLoroGlobalMemoryLimitError(new Error('network down'))).toBe(false);
+  });
+
+  it('warns once per threshold, comparing each metric with its own limit', () => {
+    const logger = createTestLogger();
+    let stats: LoroWasmMemoryStats | null = {
+      liveHeapBytes: 128 * MIB,
+      linearBytes: 600 * MIB,
+      linearExceeded: false,
+    };
+    const samples: LoroWasmMemoryStats[] = [];
+    const monitor = startWasmHeapMonitor(
+      logger,
+      () => stats,
+      { setInterval: () => ({}), clearInterval: () => {} },
+      undefined,
+      (sample) => samples.push(sample)
+    );
+    // 600MiB of linear memory was over the old 512MiB limit; against 2GiB it is 29%.
     expect(logger.warn).not.toHaveBeenCalled();
 
-    bytes = LORO_WASM_HARD_LIMIT_BYTES * 0.8;
+    stats = {
+      liveHeapBytes: LORO_WASM_MAX_HEAP_BYTES * 0.8,
+      linearBytes: 600 * MIB,
+      linearExceeded: false,
+    };
     monitor.sample();
     monitor.sample();
-    bytes = LORO_WASM_HARD_LIMIT_BYTES * 0.95;
+    stats = {
+      liveHeapBytes: LORO_WASM_MAX_HEAP_BYTES * 0.5,
+      linearBytes: LORO_WASM_MAX_LINEAR_BYTES * 0.95,
+      linearExceeded: false,
+    };
     monitor.sample();
-    bytes = null;
+    stats = null;
     monitor.sample();
 
     const warnings = vi.mocked(logger.warn).mock.calls.map(([message]) => String(message));
+    // Crossing both thresholds in one sample warns once.
     expect(warnings).toHaveLength(2);
-    expect(warnings[0]).toContain('80% of its 512MiB budget');
-    expect(warnings[1]).toContain('95% of its 512MiB budget');
-    expect(vi.mocked(logger.debug)).toHaveBeenCalledTimes(4);
+    expect(warnings[0]).toContain('live heap reached 410MiB, 80% of its 512MiB limit');
+    expect(warnings[1]).toContain('linear memory reached 1946MiB, 95% of its 2048MiB limit');
+    expect(String(vi.mocked(logger.debug).mock.calls[0]?.[0])).toBe(
+      '[wasm-heap] loro live heap 128MiB of 512MiB (25%), linear 600MiB of 2048MiB (29%)'
+    );
+    expect(samples).toHaveLength(4);
   });
 });

@@ -171,7 +171,7 @@ describe('Schedule persistence contract', () => {
           fingerprint: scheduleDeclarationSubject(document, manualRunKey).contentDigest,
           ...(manualRunKey ? { manualRunKey } : {}),
         });
-        return 'A'.repeat(131);
+        return 'A'.repeat(227);
       },
     });
     await save(protectedRepo);
@@ -185,7 +185,7 @@ describe('Schedule persistence contract', () => {
     expect(declared).toEqual([
       expect.objectContaining({
         definitionFingerprint: signed[0]!.fingerprint,
-        e2eeIntent: 'A'.repeat(131),
+        e2eeIntent: 'A'.repeat(227),
       }),
     ]);
     const unsigned = new ScheduleRepository(port, 'workspace' as never, { protectedContent: true });
@@ -446,6 +446,63 @@ describe('Chat-mode schedules carry no project', () => {
     };
     return port;
   };
+
+  it('persists imported schedules paused before publication and guards removal against edits during read', async () => {
+    const port = memoryPort();
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    const persisted: boolean[] = [];
+    port.flush = async () => {
+      const value = await repository.read('paused-import');
+      if (value) persisted.push(value.definition.enabled);
+    };
+    const created = await repository.save({
+      scheduleId: 'paused-import',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation',
+      activityId: 'created',
+      create: true,
+      initialEnabled: false,
+    });
+    expect(persisted.length).toBeGreaterThan(0);
+    expect(persisted.every((enabled) => !enabled)).toBe(true);
+    expect((await repository.list())[0]?.enabled).toBe(false);
+    await expect(
+      repository.save({
+        scheduleId: 'paused-import',
+        draft: chatDraft(),
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation',
+        activityId: 'edit',
+        initialEnabled: false,
+      })
+    ).rejects.toThrow('only valid when creating');
+    const open = port.openPersistedDoc;
+    let editDuringRead = true;
+    port.openPersistedDoc = async (id) => {
+      const handle = await open(id);
+      if (editDuringRead) {
+        editDuringRead = false;
+        (handle.doc as LoroDoc).getText('prompt').update('User edited during deletion');
+      }
+      return handle;
+    };
+    await expect(
+      repository.delete('paused-import', 'owner', 3, {
+        expected: { definition: created.definition, prompt: created.prompt },
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect(await repository.list()).toHaveLength(1);
+    const current = await repository.read('paused-import');
+    if (!current) throw Error('Schedule disappeared');
+    expect(current.prompt).toBe('User edited during deletion');
+    await repository.delete('paused-import', 'owner', 4, {
+      expected: { definition: current.definition, prompt: current.prompt },
+    });
+    expect(await repository.list()).toHaveLength(0);
+  });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
     const docs = new Map<string, LoroDoc>();
@@ -825,5 +882,142 @@ describe('legacy Schedule ACP value compatibility', () => {
       'fast-mode': true,
       fast_select: 'false',
     });
+  });
+});
+
+describe('Schedule MCP selection contract', () => {
+  const createRepo = () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => rows.set(JSON.stringify(key), value),
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+        },
+      }),
+      flush: async () => {},
+    };
+    return { docs, repo: new ScheduleRepository(port, 'workspace' as never) };
+  };
+
+  it('round-trips undefined, explicit empty [], explicit ids, and reset back to undefined across LoroDoc', async () => {
+    const { docs, repo } = createRepo();
+    const base = definition();
+    const {
+      scheduleId: _id,
+      ownerId: _owner,
+      enabled: _enabled,
+      activationId: _act,
+      activeFrom: _from,
+      createdAt: _created,
+      updatedAt: _updated,
+      createdBy: _by,
+      ...draftBase
+    } = base;
+
+    const inherited = await repo.save({
+      scheduleId: 'mcp-test',
+      actorId: 'owner',
+      now: 10,
+      activationId: 'act-1',
+      activityId: 'create-1',
+      create: true,
+      draft: { ...draftBase, prompt: 'Check status' },
+    });
+    expect(inherited.definition.mcpServerIds).toBeUndefined();
+    const rawInherited = docs.get('schedule-mcp-test')!.toJSON() as {
+      definition: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(rawInherited.definition, 'mcpServerIds')).toBe(false);
+    const inheritedFingerprint = scheduleDefinitionFingerprint(inherited);
+
+    const explicit = await repo.save({
+      scheduleId: 'mcp-test',
+      actorId: 'owner',
+      now: 20,
+      activationId: 'act-2',
+      activityId: 'edit-2',
+      draft: {
+        ...draftBase,
+        prompt: 'Check status',
+        mcpServerIds: [' mcp-a ' as never, 'mcp-a' as never, 'mcp-b' as never],
+      },
+    });
+    expect(explicit.definition.mcpServerIds).toEqual(['mcp-a', 'mcp-b']);
+    expect((await repo.read('mcp-test'))?.definition.mcpServerIds).toEqual(['mcp-a', 'mcp-b']);
+    const explicitFingerprint = scheduleDefinitionFingerprint(explicit);
+    expect(explicitFingerprint).not.toBe(inheritedFingerprint);
+    expect(scheduleDeclarationSubject(explicit).contentDigest).toBe(explicitFingerprint);
+
+    const disabled = await repo.save({
+      scheduleId: 'mcp-test',
+      actorId: 'owner',
+      now: 30,
+      activationId: 'act-3',
+      activityId: 'edit-3',
+      draft: { ...draftBase, prompt: 'Check status', mcpServerIds: [] },
+    });
+    expect(disabled.definition.mcpServerIds).toEqual([]);
+    expect((await repo.read('mcp-test'))?.definition.mcpServerIds).toEqual([]);
+    const disabledFingerprint = scheduleDefinitionFingerprint(disabled);
+    expect(disabledFingerprint).not.toBe(inheritedFingerprint);
+    expect(disabledFingerprint).not.toBe(explicitFingerprint);
+
+    // Resetting back to undefined removes the stored key so older daemons can read it again.
+    const reset = await repo.save({
+      scheduleId: 'mcp-test',
+      actorId: 'owner',
+      now: 40,
+      activationId: 'act-4',
+      activityId: 'edit-4',
+      draft: { ...draftBase, prompt: 'Check status' },
+    });
+    expect(reset.definition.mcpServerIds).toBeUndefined();
+    expect((await repo.read('mcp-test'))?.definition.mcpServerIds).toBeUndefined();
+    const rawReset = docs.get('schedule-mcp-test')!.toJSON() as {
+      definition: Record<string, unknown>;
+    };
+    expect(rawReset.definition.mcpServerIds).toBeUndefined();
+  });
+
+  it('preserves explicit mcpServerIds (including []) when applying an edit proposal', () => {
+    for (const mcpServerIds of [['mcp-github' as never], []] as const) {
+      const doc = {
+        definition: { ...definition(), mcpServerIds: [...mcpServerIds] },
+        prompt: 'Original prompt',
+        timeline: [{ id: 'create-1', kind: 'created' as const, actorId: 'owner', createdAt: 1 }],
+      };
+      const patched = applyScheduleEditProposal(
+        { baseActivityId: 'create-1', patch: { title: 'Updated title' } },
+        doc,
+        100,
+        'UTC',
+        'apply-1'
+      );
+      expect(patched).not.toBeNull();
+      expect(patched!.mcpServerIds).toEqual([...mcpServerIds]);
+    }
+  });
+
+  it('rejects setting definition.mcpServerIds alongside a scheduled message payload', () => {
+    expect(() =>
+      scheduleDefinitionFingerprint({
+        definition: {
+          ...definition(),
+          messageVersion: 1,
+          trigger: { kind: 'once', at: '2026-01-01T00:00:00.000Z' },
+          destination: { kind: 'existing_session', sessionId: 'chat-1' },
+          mcpServerIds: ['mcp-a' as never],
+        },
+        prompt: 'Hello',
+        message: { inputBlocks: [{ type: 'text', text: 'Hello' }], mcpServerIds: ['mcp-a'] },
+      })
+    ).toThrow('message payload');
   });
 });

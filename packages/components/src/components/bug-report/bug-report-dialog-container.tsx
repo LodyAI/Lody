@@ -13,9 +13,15 @@ import { readStoredAuthToken } from '@/lib/auth-bootstrap';
 import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 import {
   attachClientDiagnostics,
+  attachNativeDiagnostics,
   mintBugReportRequestToken,
   submitWebBugReport,
 } from '@/lib/bug-report-api';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import {
+  NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES,
+  NativeEngineDiagnosticsSchema,
+} from '@lody/cloud-api/native-engine-diagnostics';
 import { appendClientBuildInfo } from '@/lib/client-build-info';
 import { buildClientLogUploadWithin, recordClientLog } from '@/lib/client-log';
 import {
@@ -32,7 +38,27 @@ type PendingReport = {
   bugReportId: string;
   diagnostics: string;
   withLogs: boolean;
+  attachment: 'client' | 'native';
 };
+
+/**
+ * The desktop's native engine diagnostics for an encrypted workspace, as the text
+ * the dialog shows and sends. Anything outside the protocol's strict shape or
+ * size is never offered.
+ */
+async function loadNativeDiagnosticsPreview(workspaceId: string): Promise<string | null> {
+  const collect = getIpcServices()?.app.collectNativeDiagnostics;
+  if (!collect) return null;
+  const parsed = NativeEngineDiagnosticsSchema.safeParse(
+    await collect(workspaceId).catch(() => null)
+  );
+  // Only a workspace this desktop actually runs on the engine has anything to show.
+  if (!parsed.success || !parsed.data.workspace.attached) return null;
+  const preview = JSON.stringify(parsed.data, null, 2);
+  return new TextEncoder().encode(preview).byteLength <= NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES
+    ? preview
+    : null;
+}
 
 export function BugReportDialogContainer() {
   const { t } = useTranslation();
@@ -67,6 +93,27 @@ export function BugReportDialogContainer() {
           : 'unknown';
   const descriptionOnly = reportMode !== 'ordinary';
   const [state, setState] = useState<BugReportSubmitState>({ status: 'idle' });
+  // Encrypted workspaces may attach counts-only native diagnostics, previewed and
+  // included by default: the user sees the exact text and can leave it out.
+  const [nativePreview, setNativePreview] = useState<{
+    workspaceId: string;
+    text: string;
+  } | null>(null);
+  const [nativeIncluded, setNativeIncluded] = useState(true);
+  useEffect(() => {
+    setNativePreview(null);
+    setNativeIncluded(true);
+    if (!open || reportMode !== 'e2ee' || !workspaceId) return undefined;
+    let active = true;
+    void loadNativeDiagnosticsPreview(workspaceId).then((text) => {
+      if (active && text) setNativePreview({ workspaceId, text });
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, reportMode, workspaceId]);
+  const nativeDiagnostics =
+    nativePreview && nativePreview.workspaceId === workspaceId ? nativePreview.text : null;
   const pendingReport = useRef<PendingReport | null>(null);
   const submitting = useRef(false);
   const submissionGeneration = useRef(0);
@@ -95,14 +142,17 @@ export function BugReportDialogContainer() {
       status: 'success' as const,
       bugReportId: report.bugReportId,
       withLogs: report.withLogs,
+      attachment: report.attachment,
     };
     // The report is already durable. Optional diagnostics must never hold its ID
     // or dismissal hostage, including during a retry.
     setState({ ...saved, clientDiagnostics: 'uploading' });
     let attached = false;
     try {
+      const attach =
+        report.attachment === 'native' ? attachNativeDiagnostics : attachClientDiagnostics;
       attached = (
-        await attachClientDiagnostics({
+        await attach({
           workspaceId: report.workspaceId,
           bugReportId: report.bugReportId,
           diagnostics: report.diagnostics,
@@ -166,6 +216,7 @@ export function BugReportDialogContainer() {
             bugReportId,
             diagnostics,
             withLogs,
+            attachment: 'client',
           });
       };
       let diagnostics: string;
@@ -178,6 +229,17 @@ export function BugReportDialogContainer() {
             sessionToken: readStoredAuthToken() ?? '',
           });
           if (!isCurrent()) return;
+          if (result.ok && reportMode === 'e2ee' && nativeDiagnostics && nativeIncluded) {
+            void uploadDiagnostics({
+              workspaceId,
+              reporterUserId,
+              bugReportId: result.bugReportId,
+              diagnostics: nativeDiagnostics,
+              withLogs: false,
+              attachment: 'native',
+            });
+            return;
+          }
           setState(
             result.ok
               ? {
@@ -262,7 +324,17 @@ export function BugReportDialogContainer() {
         if (isCurrent()) submitting.current = false;
       }
     },
-    [descriptionOnly, runtime, t, user?.id, workspaceId, uploadDiagnostics]
+    [
+      descriptionOnly,
+      runtime,
+      t,
+      user?.id,
+      workspaceId,
+      uploadDiagnostics,
+      reportMode,
+      nativeDiagnostics,
+      nativeIncluded,
+    ]
   );
 
   const handleClose = useCallback(() => {
@@ -280,6 +352,15 @@ export function BugReportDialogContainer() {
         descriptionOnly ? (reportMode === 'e2ee' ? 'encrypted' : 'pending') : undefined
       }
       state={state}
+      {...(nativeDiagnostics
+        ? {
+            nativeDiagnostics: {
+              preview: nativeDiagnostics,
+              included: nativeIncluded,
+              onIncludedChange: setNativeIncluded,
+            },
+          }
+        : {})}
       onSubmit={(args) => {
         void handleSubmit(args);
       }}

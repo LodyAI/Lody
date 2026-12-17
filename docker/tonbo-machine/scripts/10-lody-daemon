@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -eq 0 ]; then
+  exec sudo -E -H -u lody /usr/local/bin/lody-cloud-ensure-running "$@"
+fi
+
+exec /usr/local/bin/lody-cloud-ensure-running "$@"

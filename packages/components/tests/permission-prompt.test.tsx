@@ -149,10 +149,14 @@ describe('PermissionPrompt', () => {
         { id: 'turn-1', role: 'assistant', items: [toolCall] },
       ] as unknown as SessionDoc['history'];
       let response: ReturnType<typeof buildAskUserQuestionElicitationResponse> | undefined;
-      responseBoundary.respond.mockImplementation(async (_sessionId, _requestId, outcome) => {
-        permission.outcome = outcome;
-        response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
-      });
+      let capturedOptions: { turnId?: string; prompt?: unknown } | undefined;
+      responseBoundary.respond.mockImplementation(
+        async (_sessionId, _requestId, outcome, options) => {
+          capturedOptions = options as { turnId?: string; prompt?: unknown } | undefined;
+          permission.outcome = outcome;
+          response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
+        }
+      );
       const show = () =>
         root.render(
           <FloatingPermissionRequest
@@ -188,6 +192,14 @@ describe('PermissionPrompt', () => {
           ? { action: 'accept', content: { question_0: 'SQLite' } }
           : { action: 'cancel' }
       );
+      expect(capturedOptions).toMatchObject({
+        turnId: 'turn-1',
+        prompt: {
+          toolCallId: toolCall.toolCallId,
+          title: 'Which storage should we use?',
+          kind: 'think',
+        },
+      });
       await act(async () => show());
       expect(hasPendingAskUserQuestion({ type: 'requestPermission' }, history)).toBe(false);
       expect(container.textContent).not.toContain('Which storage should we use?');
@@ -287,5 +299,31 @@ describe('PermissionPrompt', () => {
     await render(makeRequest([ALLOW_ONCE, REJECT_ONCE]), { autoFocus: true });
     expect(document.activeElement).toBe(input);
     input.remove();
+  });
+
+  it('invokes onRespond when the user clicks an approval option', async () => {
+    const onRespond = vi.fn();
+    responseBoundary.respond.mockResolvedValue(undefined);
+    const { toolCall } = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    const history = [
+      {
+        id: 'turn-1',
+        role: 'assistant',
+        items: [toolCall],
+      },
+    ] as unknown as SessionDoc['history'];
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          onRespond={onRespond}
+          sessionId={'session-test' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    await act(async () => optionButton('Yes')!.click());
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    expect(responseBoundary.respond).toHaveBeenCalledTimes(1);
   });
 });

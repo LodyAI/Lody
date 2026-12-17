@@ -1,18 +1,23 @@
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
-import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  getBuiltinAgentByAgentType,
+  getManagedBuiltinRuntimeByAgentType,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  resolveAgentAccountKind,
+  isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
   type AgentConfigMeta,
+  type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
-  parseRateLimitEntryKey,
 } from '@lody/shared';
 import { toast } from '@/lib/toast';
 import { Button } from '@lody/ui/button';
@@ -23,46 +28,43 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
-import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { formatModelOptionsProgressText } from './model-options-progress';
+import { useProviderRefresh, type ProviderRefreshHandler } from './use-provider-refresh';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
+import { Tooltip } from '@lody/ui/tooltip';
+import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { ProviderUsageSummary } from './provider-usage-summary';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
+import { ProviderProgressButton } from './provider-progress-button';
+import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
   getAgentRateLimitWindows,
 } from '@/lib/session-usage';
 
-/** Refreshes one Provider; `onModelOptionsProgress` names each model whose options are read. */
-export type ProviderRefreshHandler = (
-  config: AgentConfigMeta,
-  options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
-) => Promise<void>;
+export type { ProviderRefreshHandler } from './use-provider-refresh';
 
+const WIDE = '@container (min-width: 540px)';
+const NARROW = '@container (width < 540px)';
 const styles = stylex.create({
-  root: { minWidth: 0 },
+  root: { minWidth: 0, containerType: 'inline-size' },
   row: {
     display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    gridTemplateColumns: 'minmax(0, 1fr) fit-content(55%) auto',
     alignItems: 'center',
     minWidth: 0,
     paddingInlineEnd: space[4],
   },
-  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4], paddingBlock: space[2] },
-  // When quota follows on the next grid row, the main button's bottom padding
-  // becomes the inter-line gap instead of the row's edge — hand it to `usage`.
-  mainWithUsage: { paddingBlockEnd: 0 },
-  mainList: {
-    gridColumn: 1,
-    gridRow: 1,
-    gap: space[3],
-    paddingInline: space[4],
-    paddingBlock: space[3],
-  },
+  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4] },
+  mainList: { gap: space[3] },
+  // The identity, runtime and menu share a center line. Quota owns the bottom
+  // inset when present, even if a translated runtime message wraps.
+  inset: { paddingBlock: space[2] },
+  insetList: { paddingBlock: space[3] },
+  withUsage: { paddingBlockEnd: 0 },
   icon: {
     display: 'flex',
     flexShrink: 0,
@@ -76,11 +78,50 @@ const styles = stylex.create({
   glyph: { width: '16px', height: '16px' },
   glyphList: { width: '20px', height: '20px' },
   body: { flexGrow: 1, minWidth: 0 },
+  title: { alignItems: 'baseline' },
+  version: {
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    overflowWrap: 'anywhere',
+  },
+  runtime: {
+    gridColumn: { default: '1 / -1', [WIDE]: '2' },
+    gridRow: { default: '2', [WIDE]: '1' },
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: { default: 'flex-start', [WIDE]: 'flex-end' },
+    flexWrap: 'wrap',
+    columnGap: { default: space[2], [WIDE]: space[3] },
+    rowGap: space[1.5],
+    paddingInlineStart: { default: '50px', [WIDE]: 0 },
+    paddingInlineEnd: { default: 0, [WIDE]: space[2] },
+    minWidth: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  runtimeList: { paddingInlineStart: { default: '60px', [WIDE]: 0 } },
+  runtimeBelow: { paddingBlockStart: { [NARROW]: 0 } },
+  runtimeBelowWithUsage: { paddingBlockStart: { [NARROW]: space[1.5] } },
+  transfer: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    overflowWrap: 'anywhere',
+  },
+  failure: {
+    color: colors.warning,
+    overflowWrap: 'anywhere',
+    textAlign: { default: 'start', [WIDE]: 'end' },
+  },
   // Quota is never worth the name it would squeeze: it takes the line under
   // the identity, aligned with the name text, and wraps at full row width.
   usage: {
     gridColumn: '1 / -1',
-    gridRow: 2,
+    gridRow: 3,
     display: 'flex',
     justifyContent: 'flex-start',
     paddingInlineStart: '50px',
@@ -89,7 +130,7 @@ const styles = stylex.create({
   },
   usageList: { paddingInlineStart: '60px' },
   trailing: {
-    gridColumn: 2,
+    gridColumn: 3,
     gridRow: 1,
     display: 'flex',
     alignItems: 'center',
@@ -97,6 +138,7 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
+  tooltipDetail: { display: 'block', color: colors.secondaryLabel },
   progress: {
     paddingInlineStart: '50px',
     paddingInlineEnd: space[4],
@@ -106,10 +148,11 @@ const styles = stylex.create({
   },
 });
 
-export type ProviderRowProps = {
+export type ProviderRowProps = BinaryActions & {
   config: AgentConfigMeta;
   machine: MachineViewMeta | undefined;
-  onEdit: (config: AgentConfigMeta) => void;
+  /** The row shows progress while a returned promise is pending. */
+  onEdit: (config: AgentConfigMeta) => void | Promise<void>;
   onDelete?: (config: AgentConfigMeta) => Promise<void>;
   onRefresh?: ProviderRefreshHandler;
   /**
@@ -137,6 +180,8 @@ export function ProviderRow({
   onEdit,
   onDelete,
   onRefresh,
+  onCheckBinaryStatus,
+  onInstallBinary,
   variant = 'card',
   usage,
   className,
@@ -158,29 +203,9 @@ export function ProviderRow({
       ? (selector.modelOptions.find((option) => option.value === selector.defaultModelId)?.label ??
         null)
       : null;
-  useProviderQuotaRefresh(
-    machine?.id,
-    config.id,
-    machine?.acpCapabilities?.[config.id]?.rateLimits?.query === true &&
-      canShowSubscriptionRateLimits({
-        cliType,
-        agentType,
-        config,
-        capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-      })
-  );
-  const showRateLimits =
-    canShowSubscriptionRateLimits({
-      cliType,
-      agentType,
-      config,
-      capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-    }) &&
-    !!machine?.raceLimits &&
-    Object.keys(machine.raceLimits).some((key) => {
-      const parsed = parseRateLimitEntryKey(key);
-      return parsed.cliType === agentType && parsed.agentConfigId === config.id;
-    });
+  const capability = machine?.acpCapabilities?.[config.id]?.rateLimits;
+  const showRateLimits = canShowSubscriptionRateLimits({ cliType, agentType, config, capability });
+  useProviderQuotaRefresh(machine?.id, config.id, showRateLimits && capability?.query === true);
 
   // Reported subscription windows for this exact provider configuration.
   const rateLimitWindows = useMemo(() => {
@@ -192,9 +217,6 @@ export function ProviderRow({
     return [];
   }, [showRateLimits, machine?.raceLimits, agentType, config.id]);
 
-  // Codex-only: the third-party reset forecast for OpenAI's own usage limits.
-  const showResetForecast = canShowCodexResetForecast({ cliType, agentType, config });
-
   // What kind of provider this is, when it is not one Lody ships: a fact of the
   // meta line, in words, not a pill on every row.
   const kind =
@@ -203,15 +225,59 @@ export function ProviderRow({
       : cliType === 'custom'
         ? t('settings.agent.dialog.group.custom', 'Custom')
         : t('settings.agent.dialog.group.registry', 'ACP Provider');
+  const accountKind = resolveAgentAccountKind(config);
+  const isolatedAccount = accountKind !== undefined && accountKind !== 'gateway';
+  const accountModeFact =
+    cliType === 'builtin' &&
+    !config.brandId &&
+    accountKind !== 'gateway' &&
+    (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
+      ? accountKind === 'custom-api'
+        ? t('settings.agent.codex.customApi', 'Custom API')
+        : isolatedAccount
+          ? accountKind === 'isolated-shared'
+            ? t(
+                'settings.agent.provider.isolatedSharedAssets',
+                'Isolated account · Shared host assets'
+              )
+            : t('settings.agent.provider.isolatedAccount', 'Isolated account')
+          : t('settings.agent.provider.machineDefaultAccount', 'Machine default')
+      : null;
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
+  const [opening, setOpening] = useState(false);
+  const {
+    refreshing,
+    modelProgress,
+    refresh: handleRefresh,
+  } = useProviderRefresh({ config, machine, onRefresh });
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const managed =
+    cliType === 'builtin' &&
+    config.usesManagedRuntime &&
+    !config.needsReview &&
+    machine?.id === config.machineId
+      ? getManagedBuiltinRuntimeByAgentType(agentType)
+      : undefined;
+  const binary = useAgentBinaryStatus({
+    machine,
+    agentType,
+    enabled: !!managed && !config.runtimeOverrides?.[managed.pathKey]?.trim(),
+    managed: !!managed,
+    onCheckBinaryStatus,
+    onInstallBinary,
+  });
+  const { installedVersion, targetVersion, progress, failed, checkFailed, action } = binary;
+  const versionId = useId();
+  const versionLabel =
+    installedVersion && managed && config.name !== managed.displayName
+      ? `${managed.displayName} ${installedVersion}`
+      : installedVersion;
+  const ActionIcon = failed ? RefreshCw : Download;
   const binaryProgress = useMachineAcpBinaryProgress(
     runtime,
-    machine?.id ?? null,
+    refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
   const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
@@ -231,32 +297,41 @@ export function ProviderRow({
     }
   };
 
-  const handleRefresh = async () => {
-    if (!onRefresh) return;
+  const handleEdit = async () => {
+    if (opening) return;
+    const opened = onEdit(config);
+    if (!opened) return;
+    setOpening(true);
     try {
-      setRefreshing(true);
-      await onRefresh(config, { onModelOptionsProgress: setModelProgress });
-      toast.success(
-        t('settings.agent.provider.refreshSuccess', 'Refreshed {{name}}', { name: config.name })
-      );
-    } catch (error) {
-      toast.error(
-        t('settings.agent.provider.refreshFailed', 'Failed to refresh {{agent}}', {
-          agent: config.name,
-        }),
-        { description: error instanceof Error ? error.message : String(error) }
-      );
+      await opened;
     } finally {
-      setRefreshing(false);
-      setModelProgress(null);
+      setOpening(false);
     }
   };
 
+  // When the machine last read this provider's catalog, for the refresh tooltip.
+  const lastFetchedAt = (() => {
+    if (!machine || machine.id !== config.machineId) return undefined;
+    const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+      machine.acpCapabilities?.[config.id],
+      config.runtimeOverrides
+    );
+    return cached && Number.isFinite(cached.fetchedAt) && cached.fetchedAt > 0
+      ? cached.fetchedAt
+      : undefined;
+  })();
+
   const compact = variant === 'card';
-  const hasUsageSummary = rateLimitWindows.length > 0 || showResetForecast;
+  const hasUsageSummary = rateLimitWindows.length > 0;
+  const inset = [compact ? styles.inset : styles.insetList, hasUsageSummary && styles.withUsage];
+  const review = config.needsReview
+    ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
+    : null;
   const facts = compact
     ? [
+        review,
         kind,
+        accountModeFact,
         defaultModel,
         usage && usage.conversations > 0
           ? t('settings.agent.provider.conversationCount', '{{count}} conversations', {
@@ -270,7 +345,7 @@ export function ProviderRow({
           : null,
         envCount > 0 ? t('settings.agent.provider.envCount', { count: envCount }) : null,
       ].filter((fact): fact is string => fact != null)
-    : [kind].filter((fact): fact is string => fact != null);
+    : [review, kind, accountModeFact].filter((fact): fact is string => fact != null);
   return (
     <div
       data-testid="agent-provider"
@@ -281,13 +356,11 @@ export function ProviderRow({
       <div {...stylex.props(styles.row, surface.pressableLine)}>
         <button
           type="button"
-          onClick={() => onEdit(config)}
-          {...stylex.props(
-            catalog.rowMain,
-            compact ? styles.main : styles.mainList,
-            hasUsageSummary && styles.mainWithUsage
-          )}
+          onClick={() => void handleEdit()}
+          aria-busy={opening || undefined}
+          {...stylex.props(catalog.rowMain, styles.main, !compact && styles.mainList, inset)}
           aria-label={t('agents.editConfig', 'Edit config')}
+          aria-describedby={versionLabel ? versionId : undefined}
         >
           <div {...stylex.props(styles.icon, !compact && styles.iconList)}>
             <AgentIcon
@@ -299,10 +372,15 @@ export function ProviderRow({
             />
           </div>
           <div {...stylex.props(styles.body)}>
-            <div {...stylex.props(catalog.titleLine)}>
+            <div {...stylex.props(catalog.titleLine, styles.title)}>
               <span data-testid="agent-provider-name" {...stylex.props(catalog.name)}>
                 {config.name}
               </span>
+              {versionLabel && (
+                <span id={versionId} {...stylex.props(styles.version)}>
+                  {versionLabel}
+                </span>
+              )}
             </div>
             {facts.length > 0 ? (
               <span {...stylex.props(catalog.meta)}>
@@ -311,20 +389,83 @@ export function ProviderRow({
             ) : null}
           </div>
         </button>
+        {managed && (action || progress) && (
+          <div
+            {...stylex.props(
+              styles.runtime,
+              inset,
+              !compact && styles.runtimeList,
+              hasUsageSummary ? styles.runtimeBelowWithUsage : styles.runtimeBelow
+            )}
+          >
+            {checkFailed ? (
+              <span {...stylex.props(styles.failure)}>
+                {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+              </span>
+            ) : progress ? (
+              <span role="status" {...stylex.props(styles.transfer)}>
+                <Spinner size="small" />
+                {[targetVersion, formatBinaryProgressText(t, progress)].filter(Boolean).join(' · ')}
+              </span>
+            ) : failed ? (
+              <span {...stylex.props(styles.failure)}>
+                {[targetVersion, t('settings.agent.provider.binaryFailed', 'Download failed')]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : null}
+            {action && (
+              <ProviderProgressButton
+                {...action}
+                icon={checkFailed ? undefined : <ActionIcon {...stylex.props(catalog.icon)} />}
+              />
+            )}
+          </div>
+        )}
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
-            <ProviderUsageSummary
-              name={config.name}
-              windows={rateLimitWindows}
-              showResetForecast={showResetForecast}
-            />
+            <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
           </div>
         ) : null}
-        <div {...stylex.props(styles.trailing)}>
+        <div {...stylex.props(styles.trailing, inset)}>
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
-          {onRefresh || onDelete ? (
+          {onRefresh && !review ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    icon
+                    data-testid="agent-provider-refresh"
+                    disabled={refreshing || opening}
+                    aria-busy={refreshing || undefined}
+                    aria-label={t('settings.agent.provider.refreshNamed', 'Refresh {{name}}', {
+                      name: config.name,
+                    })}
+                    onClick={() => void handleRefresh()}
+                  >
+                    <RefreshGlyph spinning={refreshing} xstyle={catalog.icon} />
+                  </Button>
+                }
+              />
+              <Tooltip.Content>
+                {refreshing
+                  ? t('settings.agent.provider.refreshing', 'Refreshing models and modes…')
+                  : t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
+                {!refreshing && lastFetchedAt !== undefined ? (
+                  <span {...stylex.props(styles.tooltipDetail)}>
+                    {t('settings.agent.provider.lastRefreshed', 'Last read {{ago}}', {
+                      ago: formatLocalizedRelativeTime(lastFetchedAt, t),
+                    })}
+                  </span>
+                ) : null}
+              </Tooltip.Content>
+            </Tooltip.Root>
+          ) : null}
+          {onDelete ? (
             <Menu.Root>
               <Menu.Trigger
                 render={
@@ -332,12 +473,12 @@ export function ProviderRow({
                     variant="ghost"
                     size="small"
                     icon
-                    disabled={refreshing}
+                    disabled={refreshing || opening}
                     aria-label={t('settings.agent.provider.manage', 'Manage {{name}}', {
                       name: config.name,
                     })}
                   >
-                    {refreshing ? (
+                    {opening ? (
                       <Spinner size="small" />
                     ) : (
                       <MoreHorizontal {...stylex.props(catalog.icon)} />
@@ -346,22 +487,9 @@ export function ProviderRow({
                 }
               />
               <Menu.Content align="end" width="compact">
-                {onRefresh ? (
-                  <Menu.Item
-                    icon={RefreshCw}
-                    onClick={() => {
-                      void handleRefresh();
-                    }}
-                  >
-                    {t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
-                  </Menu.Item>
-                ) : null}
-                {onRefresh && onDelete ? <Menu.Separator /> : null}
-                {onDelete ? (
-                  <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
-                    {t('common.delete', 'Delete')}
-                  </Menu.Item>
-                ) : null}
+                <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
+                  {t('common.delete', 'Delete')}
+                </Menu.Item>
               </Menu.Content>
             </Menu.Root>
           ) : null}
@@ -379,11 +507,17 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {t('agents.deleteConfigConfirmDescription', {
-                name: config.name,
-                defaultValue:
-                  'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
-              })}
+              {isolatedAccount
+                ? t('settings.agent.provider.deleteIsolatedDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Delete "{{name}}"? Its isolated account credentials on this machine will be cleared, while existing conversation history is kept.',
+                  })
+                : t('agents.deleteConfigConfirmDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
+                  })}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
@@ -409,7 +543,7 @@ export function ProviderRow({
 
 function formatBinaryProgressText(
   t: ReturnType<typeof useTranslation>['t'],
-  progress: MachineAcpBinaryProgressMessage
+  progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'>
 ): string {
   if (progress.status === 'downloading') {
     if (typeof progress.percent === 'number') {
@@ -442,10 +576,11 @@ function formatBinaryProgressText(
 
 export function labelForAgent(cliType: AgentConfigCliType, agentType: string): string {
   if (cliType === 'builtin') {
+    if (agentType === 'sorbet') return 'Lody Agent';
     if (agentType === 'claude') return 'Claude';
     if (agentType === 'codex') return 'Codex';
     if (agentType === 'antigravity') return 'Antigravity';
-    return agentType;
+    return getBuiltinAgentByAgentType(agentType as BuiltinAgentType)?.displayName ?? agentType;
   }
   if (cliType === 'custom') {
     return 'Custom';

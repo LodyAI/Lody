@@ -1,5 +1,6 @@
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 // @vitest-environment jsdom
+import { clientPluginEvents } from '../src/plugins/client-events';
 import { LoroDoc } from 'loro-crdt';
 import { type MachineMeta, type ScheduleRepositoryPort } from '@lody/shared';
 import { userAtom } from '../src/atoms';
@@ -17,6 +18,7 @@ import {
 } from 'react';
 import { getDefaultStore } from 'jotai';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { readAgentStartDefaults } from '../src/lib/local-storage-cache';
 import { selectedMessageMarkdown } from '../src/components/ai-gui/message-quote-markdown';
 import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
@@ -37,7 +39,8 @@ import type {
   SessionMeta,
   SessionHistory,
   SessionInputBlock,
-  WorkspaceMcpServerMeta} from '@lody/shared';
+  WorkspaceMcpServerMeta,
+} from '@lody/shared';
 
 const scheduleMachine = vi.hoisted(() => ({ value: null as MachineMeta | null }));
 vi.mock('../src/hooks/use-resolved-machine-meta', () => ({
@@ -148,6 +151,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 
 import {
   SessionChatInputArea,
+  clearSessionChatInputDrafts,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -318,6 +322,7 @@ describe('SessionChatInputArea submission feedback', () => {
     getDefaultStore().set(sessionMetaCacheAtom, {});
     getDefaultStore().set(setWorkspaceContextAtom, { slug: null, workspaceId: null });
     vi.restoreAllMocks();
+    localStorage.removeItem('lody-mobile-keyboard-action');
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(window.navigator, 'userAgent');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
@@ -396,6 +401,96 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('edits a queued message in the composer and hands the stashed draft back', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submitted: SessionInputBlock[][] = [];
+    let cancelled = 0;
+    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const props = (editing: boolean) => ({
+      composerRef,
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+      overrides: {
+        initialInputText: 'My own unsent draft',
+        queueEdit: editing ? queueEdit : null,
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const sessionId = 'queue-edit-composer';
+    let textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Start: the draft steps aside, the row's text arrives, Send becomes Save + Cancel.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    expect(textarea.value).toBe('Queued text to fix');
+    expect(container!.querySelector('[data-queue-edit-banner]')?.textContent).toContain(
+      'Editing queued message 2'
+    );
+    expect(container!.querySelector('button[aria-label="Send"]')).toBeNull();
+    expect(container!.querySelector('[data-testid="composer-queue-edit-save"]')).toBeTruthy();
+
+    // Escape cancels without sending and restores the draft.
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+    expect(submitted).toEqual([]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Save: the edited text goes to the host, then the draft comes back.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    await act(async () => textarea.edit('Queued text, fixed', 'Queued text, fixed'.length));
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="composer-queue-edit-save"]')!
+        .click();
+    });
+    expect(submitted).toEqual([
+      [expect.objectContaining({ type: 'text', text: 'Queued text, fixed' })],
+    ]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+  });
+
+  it('closes an open menu before Escape ends a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    let cancelled = 0;
+    const textarea = await renderComposer({
+      composerRef,
+      onSendMessage: async () => true,
+      overrides: {
+        initialInputText: '',
+        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const claimed = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    claimed.preventDefault();
+    await act(async () => textarea.dispatchEvent(claimed));
+    expect(cancelled).toBe(0);
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+  });
+
   it('retires the shown prompt suggestion once a sent message is accepted', async () => {
     const store = getDefaultStore();
     let publish: ((text: string | null) => void) | undefined;
@@ -424,6 +519,15 @@ describe('SessionChatInputArea submission feedback', () => {
     });
     const accept = deferredBoolean();
     const submitted: unknown[] = [];
+    const controller = new AbortController();
+    const notices: string[] = [];
+    clientPluginEvents
+      .subscribe('workspace-upload', controller.signal, (error) => {
+        throw error;
+      })
+      .on('ui.message.submitted', (event) => {
+        notices.push(event.session.sessionId);
+      });
     const textarea = await renderComposer({
       sessionId: 'suggestion-send',
       onSendMessage: (blocks) => {
@@ -446,13 +550,67 @@ describe('SessionChatInputArea submission feedback', () => {
       );
     });
     expect(submitted).toHaveLength(1);
+    expect(notices).toEqual([]);
     await act(async () => accept.resolve(true));
+    controller.abort();
+    expect(notices).toEqual(['suggestion-send']);
     // The previous turn is still running: the daemon has not replaced the suggestion yet.
     await act(async () => publish?.('Run the tests'));
     expect(textarea.value).toBe('');
     expect(hint()).toBeNull();
     await act(async () => publish?.('Open a PR'));
     expect(hint()?.textContent).toContain('Open a PR');
+  });
+
+  it('makes a permission picked inside a conversation the next new conversation default', async () => {
+    const send = async (sessionId: string, modeId: string) => {
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async () => true,
+        overrides: {
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: 'machine-1',
+            agentConfigId: 'agent-learn',
+            cliType: 'builtin',
+            agentType: 'claude',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-11-26T00:00:00.000Z',
+          } as SessionMeta,
+          selectedModeId: modeId,
+          modeOptions: [
+            { value: 'default', label: 'Ask' },
+            { value: 'bypassPermissions', label: 'Full access' },
+            { value: 'plan', label: 'Plan' },
+          ],
+        },
+      });
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+    };
+    const startMode = () => readAgentStartDefaults({ id: 'agent-learn' as never })?.modeId;
+
+    await send('learn-full-access', 'bypassPermissions');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // Plan is a one-turn choice and keeps the permission learned before it.
+    await send('learn-plan', 'plan');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // A Role's values belong to the Role, not to the person's own defaults.
+    sessionAgentRoleState.control = {
+      items: [],
+      selectedRoleId: null,
+      onSelect: () => undefined,
+      turnSelection: { agentRoleId: 'role-1' as AgentRoleId, agentRoleRevision: 1 },
+    };
+    await send('learn-role', 'default');
+    expect(startMode()).toBe('bypassPermissions');
   });
 
   it('restores an archived conversation from the composer without losing its draft', async () => {
@@ -527,6 +685,212 @@ describe('SessionChatInputArea submission feedback', () => {
       report.mockRestore();
       notify.mockRestore();
     }
+  });
+
+  it.each([
+    { label: 'remote', sessionMachineId: 'machine-remote', localMachineId: 'machine-local' },
+    { label: 'same-machine', sessionMachineId: 'machine-local', localMachineId: 'machine-local' },
+  ])(
+    'offers project and machine skills for a $label local-project session and expands SKILL.md on send',
+    async ({ label, sessionMachineId, localMachineId }) => {
+      const store = getDefaultStore();
+      const workspaceId = `workspace-skills-${label}`;
+      const sessionId = `skill-session-${label}-${++nextSession}`;
+      const localProjectId = `local-project-${label}`;
+      store.set(userAtom, { id: 'user-1' } as never);
+      store.set(currentWorkspaceIdAtom, workspaceId as never);
+      store.set(localProbeResultAtom, { ok: true, machineId: localMachineId });
+
+      const control = vi.fn(
+        async (request: {
+          type: string;
+          machineId?: string;
+          workspaceId?: string;
+          localProjectId?: string;
+        }) => {
+          if (request.type === 'local-project/list-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'project',
+                    dir: '.agents/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'sample-skill',
+                        name: 'sample-skill',
+                        relativePath: '.agents/skills/sample-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'project-fingerprint',
+              },
+            };
+          }
+          if (request.type === 'local-project/list-global-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'global',
+                    dir: '~/.gemini/config/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'machine-skill',
+                        name: 'machine-skill',
+                        relativePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        absolutePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'global-fingerprint',
+              },
+            };
+          }
+          throw new Error(`Unexpected local project control request: ${request.type}`);
+        }
+      );
+      store.set(runtimeAtom, {
+        workspaceId,
+        sendResources: resources,
+        requestLocalProjectControl: control,
+      } as never);
+
+      const submitted: SessionInputBlock[][] = [];
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async (blocks) => {
+          submitted.push(blocks);
+          return true;
+        },
+        overrides: {
+          initialInputText: '',
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: sessionMachineId,
+            cliType: 'builtin',
+            agentType: 'antigravity',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-05T00:00:00.000Z',
+            project: { kind: 'local', localProjectId, branch: 'main' },
+          } as SessionMeta,
+        },
+      });
+
+      textarea.focus();
+      await act(async () => textarea.edit('¥', 1));
+      await act(async () => {});
+      await act(async () => {});
+
+      const projectRequest = control.mock.calls.find(
+        ([request]) => (request as { type: string }).type === 'local-project/list-skills'
+      )?.[0] as { machineId?: string; workspaceId?: string; localProjectId?: string } | undefined;
+      expect(projectRequest).toMatchObject({
+        machineId: sessionMachineId,
+        workspaceId,
+        localProjectId,
+      });
+      expect(
+        control.mock.calls.some(
+          ([request]) => (request as { type: string }).type === 'local-project/list-global-skills'
+        )
+      ).toBe(true);
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).toContain('machine-skill');
+
+      await act(async () => textarea.edit('', 0));
+      await act(async () => {});
+      await act(async () => textarea.edit('¥sample', 7));
+      await act(async () => {});
+      await act(async () => {});
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).not.toContain('machine-skill');
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+      expect(textarea.value.trimEnd()).toBe('$sample-skill');
+
+      await act(async () => {});
+      await submit('button');
+      expect(submitted).toEqual([
+        [
+          expect.objectContaining({
+            type: 'text',
+            text: 'use /sample-skill [Skill Path](.agents/skills/sample-skill/SKILL.md)',
+          }),
+        ],
+      ]);
+    }
+  );
+
+  it('keeps a no-project session free of project skill scans', async () => {
+    const store = getDefaultStore();
+    const workspaceId = 'workspace-no-project-skills';
+    const sessionId = `no-project-skill-${++nextSession}`;
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId as never);
+    const control = vi.fn(async (request: { type: string }) => {
+      if (request.type === 'local-project/list-global-skills') {
+        return {
+          ok: true,
+          type: request.type,
+          result: {
+            groups: [
+              {
+                scope: 'global',
+                dir: '~/.agents/skills',
+                truncated: false,
+                skills: [
+                  {
+                    id: 'machine-skill',
+                    name: 'machine-skill',
+                    relativePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    absolutePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    isSymlink: false,
+                  },
+                ],
+              },
+            ],
+            contentFingerprint: 'global-fingerprint',
+          },
+        };
+      }
+      throw new Error(`Unexpected local project control request: ${request.type}`);
+    });
+    store.set(runtimeAtom, {
+      workspaceId,
+      sendResources: resources,
+      requestLocalProjectControl: control,
+    } as never);
+
+    const textarea = await renderComposer({
+      sessionId,
+      onSendMessage: async () => true,
+      overrides: { initialInputText: '' },
+    });
+    textarea.focus();
+    textarea.type('¥');
+    await act(async () => {});
+    await act(async () => {});
+
+    expect(control.mock.calls.map(([request]) => (request as { type: string }).type)).toEqual([
+      'local-project/list-global-skills',
+    ]);
+    expect(document.body.textContent).toContain('machine-skill');
   });
 
   async function submit(source: 'keyboard' | 'button') {
@@ -1491,7 +1855,8 @@ describe('SessionChatInputArea submission feedback', () => {
   );
 
   for (const mobilePlatform of ['mobile-browser', 'wide-native'] as const) {
-    function setMobilePlatform() {
+    function setMobilePlatform(returnKey: 'send' | 'default' = 'send') {
+      if (returnKey === 'send') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
       let id = 0;
       const frames = new Map<number, FrameRequestCallback>();
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1544,11 +1909,13 @@ describe('SessionChatInputArea submission feedback', () => {
       }
     );
     it(`keeps ${mobilePlatform} open if the user resumes editing before dismissal`, async () => {
-      const paint = setMobilePlatform();
+      const paint = setMobilePlatform('default');
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
       await submit('keyboard');
+      expect(textarea.value).toContain('\n');
+      await submit('button');
       await act(async () => acceptance.resolve(true));
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
       await paint();
@@ -2073,5 +2440,194 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => load.finish());
       expect(composer.value).toBe('set from elsewhere');
     });
+
+    it('stops message recall at loadedFrom instead of walking unloaded sentinel slots', async () => {
+      const base = historyView();
+      const loadedFrom = 5;
+      const hydrated = new Set<number>([8]);
+      const probed: number[] = [];
+      const acquired: Array<[number, number]> = [];
+      const pagedView: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        get loadedFrom() {
+          return loadedFrom;
+        },
+        get hasMoreOlder() {
+          return true;
+        },
+        index: (i) => {
+          probed.push(i);
+          if (i < loadedFrom) {
+            return {
+              id: `__unloaded__:${i}`,
+              role: 'user',
+              timestamp: '',
+              itemCount: 0,
+            };
+          }
+          return base.index(i);
+        },
+        isHydrated: (i) => hydrated.has(i),
+        turn: (i) => (hydrated.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => {
+          acquired.push([from, to]);
+          for (let i = from; i < to; i += 1) hydrated.add(i);
+          return { ready: Promise.resolve(), release: () => undefined };
+        },
+      };
+      const composer = await renderRecall(pagedView);
+      composer.focus();
+
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(acquired).toEqual([[loadedFrom, 8]]);
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(probed.every((i) => i >= loadedFrom)).toBe(true);
+      expect(acquired.every(([from]) => from >= loadedFrom)).toBe(true);
+
+      const tailOnlyAssistant: ConversationView = {
+        ...pagedView,
+        get loadedFrom() {
+          return 8;
+        },
+      };
+      probed.length = 0;
+      const emptyComposer = await renderRecall(tailOnlyAssistant);
+      emptyComposer.focus();
+      expect((await press(emptyComposer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(emptyComposer.value).toBe('');
+      expect(probed.every((i) => i >= 8)).toBe(true);
+    });
+  });
+
+  it('restores a failed pending send into the composer, allows removing the broken image, and resends without re-uploading ready images', async () => {
+    const sessionId = 'session-restore-failed' as SessionId;
+    clearSessionChatInputDrafts(sessionId);
+    const sent: Array<{
+      blocks: SessionInputBlock[];
+      attachmentsCount: number;
+    }> = [];
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(SessionChatInputArea, {
+          ref: composerRef,
+          session: {
+            id: sessionId,
+            machineId: 'machine-1' as never,
+            userId: 'user-1',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-15T00:00:00.000Z',
+            cliType: 'claude',
+            agentType: 'claude-code',
+            agentConfigId: 'agent-1',
+          },
+          isDark: false,
+          isEmptyConversation: false,
+          selectedModeId: null,
+          selectedModelId: null,
+          modeOptions: [],
+          modelOptions: [],
+          configOptionSelectors: [],
+          configOptionValues: {},
+          onModeChange: () => undefined,
+          onModelChange: () => undefined,
+          onConfigOptionChange: () => undefined,
+          onSendMessage: async (blocks, _role, options) => {
+            sent.push({
+              blocks,
+              attachmentsCount: options?.attachments?.length ?? 0,
+            });
+            return true;
+          },
+          onStop: () => undefined,
+        })
+      );
+    });
+
+    const okFile = new File(['ok'], 'ok.png', { type: 'image/png' });
+    const badFile = new File(['bad'], 'broken.png', { type: 'image/png' });
+    let restored = false;
+    await act(async () => {
+      restored = composerRef.current!.restorePendingSendDraft({
+        text: 'Inspect this screenshot',
+        mentions: [],
+        images: [
+          {
+            localId: 'img-ok',
+            previewUrl: 'blob:ok',
+            ownsPreviewUrl: true,
+            file: okFile,
+            source: 'restored',
+            status: 'uploaded',
+            progress: 100,
+            uploaded: {
+              imageId: 'uploaded-img-1',
+              mimeType: 'image/png',
+              fileName: 'ok.png',
+              sizeBytes: 2,
+            },
+          },
+          {
+            localId: 'img-broken',
+            previewUrl: 'blob:broken',
+            ownsPreviewUrl: true,
+            file: badFile,
+            source: 'restored',
+            status: 'failed',
+            progress: 0,
+            error: 'Upload failed',
+          },
+        ],
+        files: [],
+        commentReferences: [],
+        visualAnnotationReferences: [],
+      });
+    });
+
+    expect(restored).toBe(true);
+    const composer = composerIn(container);
+    expect(composer.value).toBe('Inspect this screenshot');
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button[aria-label="Retry upload"]')).toHaveLength(1);
+
+    // Remove the failed image (second remove button) and resend.
+    const removeButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove image"]')
+    );
+    expect(removeButtons).toHaveLength(2);
+    await act(async () => {
+      removeButtons[1]!.click();
+    });
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(0);
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+
+    const sendButton = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+    await act(async () => {
+      sendButton.click();
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachmentsCount).toBe(0);
+    expect(sent[0]!.blocks).toEqual([
+      {
+        type: 'image',
+        imageId: 'uploaded-img-1',
+        mimeType: 'image/png',
+        fileName: 'ok.png',
+        sizeBytes: 2,
+      },
+      { type: 'text', text: 'Inspect this screenshot' },
+    ]);
   });
 });

@@ -353,11 +353,27 @@ describe('WorkspaceGitService', () => {
       await service.syncLocalWorkspace(owner, cwd);
       expect(meta.get(owner)).toEqual({
         branchName: 'feature/local',
-        project: { ...project, githubRepoFullName: 'owner/repo' },
+        project: {
+          ...project,
+          githubRepoFullName: 'owner/repo',
+          remoteRepo: {
+            provider: 'github',
+            baseUrl: 'https://github.com',
+            repoPath: 'owner/repo',
+          },
+        },
       });
       await git(['remote', 'set-url', 'origin', 'git@github.com:another/repo.git']);
       await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)?.project).toEqual({ ...project, githubRepoFullName: 'owner/repo' });
+      expect(meta.get(owner)?.project).toEqual({
+        ...project,
+        githubRepoFullName: 'owner/repo',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'owner/repo',
+        },
+      });
     });
   });
 

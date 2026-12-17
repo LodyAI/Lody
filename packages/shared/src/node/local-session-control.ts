@@ -93,14 +93,22 @@ function isSessionHistoryChange(value: unknown): boolean {
   if (value === null) return true;
   if (!isObjectRecord(value)) return false;
   if (value.kind === 'structure') {
-    return (
-      typeof value.from === 'number' &&
-      Number.isSafeInteger(value.from) &&
-      value.from >= 0 &&
-      typeof value.to === 'number' &&
-      Number.isSafeInteger(value.to) &&
-      value.to >= value.from
-    );
+    const hasFrom = typeof value.from !== 'undefined';
+    const hasTo = typeof value.to !== 'undefined';
+    if (hasFrom !== hasTo) return false;
+    const validBounds =
+      !hasFrom ||
+      (typeof value.from === 'number' &&
+        Number.isSafeInteger(value.from) &&
+        value.from >= 0 &&
+        typeof value.to === 'number' &&
+        Number.isSafeInteger(value.to) &&
+        value.to >= value.from);
+    const validIds =
+      typeof value.ids === 'undefined' ||
+      (Array.isArray(value.ids) &&
+        value.ids.every((id) => typeof id === 'string' && id.trim().length > 0));
+    return validBounds && validIds;
   }
   return (
     value.kind === 'changed' &&
@@ -280,11 +288,28 @@ function isProjectRef(value: unknown): boolean {
     return typeof value.repoFullName === 'string' && typeof value.branch === 'string';
   }
 
+  if (value.kind === 'gitlab') {
+    return (
+      isObjectRecord(value.remoteRepo) &&
+      value.remoteRepo.provider === 'gitlab' &&
+      typeof value.remoteRepo.baseUrl === 'string' &&
+      typeof value.remoteRepo.repoPath === 'string' &&
+      typeof value.branch === 'string'
+    );
+  }
+
   if (value.kind === 'local') {
+    const remoteRepoValid =
+      value.remoteRepo === undefined ||
+      (isObjectRecord(value.remoteRepo) &&
+        (value.remoteRepo.provider === 'github' || value.remoteRepo.provider === 'gitlab') &&
+        typeof value.remoteRepo.baseUrl === 'string' &&
+        typeof value.remoteRepo.repoPath === 'string');
     return (
       typeof value.localProjectId === 'string' &&
       isOptionalString(value.branch) &&
       isOptionalString(value.githubRepoFullName) &&
+      remoteRepoValid &&
       (value.useWorktree === undefined || typeof value.useWorktree === 'boolean')
     );
   }
@@ -478,6 +503,7 @@ function isACPSessionConfig(value: unknown): boolean {
     agentType === 'deepseek' ||
     agentType === 'bub' ||
     agentType === 'dimcode' ||
+    agentType === 'minimax' ||
     agentType === 'sorbet';
   if (
     typeof value.prompt !== 'string' ||
@@ -676,6 +702,8 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
 
   if (value.type === 'machine/acp-binary-status' || value.type === 'machine/acp-binary-install') {
     return (
+      (value.includeRuntimeUpdate === undefined ||
+        (value.type === 'machine/acp-binary-status' && value.includeRuntimeUpdate === true)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.agentType === 'string' &&
@@ -1062,7 +1090,20 @@ export function isLocalSessionControlResponse(
   }
 
   if (value.type === 'machine/acp-binary-status_response') {
+    const update = value.runtimeUpdate;
     return (
+      (update === undefined ||
+        (isObjectRecord(update) &&
+          typeof update.targetVersion === 'string' &&
+          update.targetVersion.trim().length > 0 &&
+          typeof update.phase === 'string' &&
+          ['available', 'downloading', 'verifying', 'extracting', 'publishing', 'failed'].includes(
+            update.phase
+          ) &&
+          (update.percent === undefined ||
+            (typeof update.percent === 'number' &&
+              update.percent >= 0 &&
+              update.percent <= 100)))) &&
       typeof value.machineId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0 &&
@@ -1240,9 +1281,7 @@ export function isLocalSessionControlResponse(
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (typeof value.pageTurns === 'undefined' || Array.isArray(value.pageTurns)) &&
       (!value.success ||
-        (Object.hasOwn(value, 'result') &&
-          typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number')) &&
+        (Object.hasOwn(value, 'result') && typeof value.historyRevision === 'number')) &&
       isOptionalString(value.error)
     );
   }
@@ -1266,7 +1305,6 @@ export function isLocalSessionControlResponse(
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
         (typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number' &&
           typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );

@@ -50,10 +50,10 @@ function writeSyntheticDiff(cwd, revision) {
 
 const agent = acp
   .agent({ name: 'lody-scripted-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => {
+  .onRequest(acp.methods.agent.initialize, async () => {
     record('initialize');
     return {
-      protocolVersion: params.protocolVersion,
+      protocolVersion: acp.PROTOCOL_VERSION,
       agentCapabilities: {},
       agentInfo: { name: 'Lody Scripted E2E Agent', version: '1' },
     };

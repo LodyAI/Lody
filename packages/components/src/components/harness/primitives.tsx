@@ -6,17 +6,11 @@
  * The product's actions, keys, switches, spinners and inputs are the design
  * system's: a control it already owns is not redrawn here.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Check, Copy } from 'lucide-react';
-import { SiXiaomi } from 'react-icons/si';
-
-import { AnthropicIcon } from '@/components/icons/anthropic-icon';
-import { DeepSeekIcon } from '@/components/icons/deepseek-icon';
-import { GlmIcon } from '@/components/icons/glm-icon';
-import { MinimaxIcon } from '@/components/icons/minimax-icon';
-import { OpenAIIcon } from '@/components/icons/openai-icon';
+import { motion, useReducedMotion } from 'framer-motion';
+import { AlertCircle, Info } from 'lucide-react';
+import { SorbetProviderIcon, sorbetProviderTint } from '../settings/sorbet-provider-icon';
 import {
   Button as AtomButton,
   Kbd as AtomKbd,
@@ -103,7 +97,7 @@ export function Segmented<T extends string>({
   size?: 'sm' | 'md';
   disabled?: boolean;
 }) {
-  const { containerRef, register, box } = useSlidingSelection(value);
+  const { containerRef, register, box, animate } = useSlidingSelection(value);
   return (
     <div
       ref={containerRef}
@@ -112,7 +106,10 @@ export function Segmented<T extends string>({
       aria-label={label}
       aria-disabled={disabled || undefined}
     >
-      <SelectionIndicator box={disabled ? null : box} variant="thumb" radius={6} />
+      {/* A control that cannot be changed still shows what it holds: hiding
+          the thumb on `disabled` blinked the selection away for the length of
+          every save that disabled this control. */}
+      <SelectionIndicator box={box} animate={animate} variant="thumb" radius={6} />
       {options.map((option) => {
         const active = option.id === value;
         return (
@@ -139,6 +136,26 @@ export function Segmented<T extends string>({
 }
 
 /**
+ * The measured box the indicator is drawn at, and whether it got there by
+ * travelling.
+ *
+ * `travels` is decided while measuring, against the box that was drawn before
+ * it: a first placement, or one after the box was hidden, sets instantly
+ * instead of flying in from the corner. Deciding it here — rather than from the
+ * selection in a later effect — is what keeps a selection change animated:
+ * that effect ran before the re-render carrying the new box and marked the
+ * change settled, so Framer was handed `duration: 0` for the one box it was
+ * supposed to travel to.
+ */
+interface PlacedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  travels: boolean;
+}
+
+/**
  * A group's selection indicator.
  *
  * The indicator belongs to the *container*, not to the selected item: one
@@ -150,25 +167,32 @@ export function Segmented<T extends string>({
 export function useSlidingSelection(active: string | null) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const itemsRef = useRef(new Map<string, HTMLElement>());
-  const [box, setBox] = useState<{ x: number; y: number; width: number; height: number } | null>(
-    null
-  );
+  const [placed, setPlaced] = useState<PlacedBox | null>(null);
 
   const measure = useCallback(() => {
     const container = containerRef.current;
     const item = active ? itemsRef.current.get(active) : null;
     if (!container || !item) {
-      setBox(null);
+      setPlaced((previous) => (previous === null ? previous : null));
       return;
     }
     const outer = container.getBoundingClientRect();
     const inner = item.getBoundingClientRect();
-    setBox({
-      x: inner.left - outer.left,
-      y: inner.top - outer.top,
-      width: inner.width,
-      height: inner.height,
-    });
+    const next = {
+      x: Math.round((inner.left - outer.left) * 2) / 2,
+      y: Math.round((inner.top - outer.top) * 2) / 2,
+      width: Math.round(inner.width * 2) / 2,
+      height: Math.round(inner.height * 2) / 2,
+    };
+    setPlaced((previous) =>
+      previous &&
+      previous.x === next.x &&
+      previous.y === next.y &&
+      previous.width === next.width &&
+      previous.height === next.height
+        ? previous
+        : { ...next, travels: previous !== null }
+    );
   }, [active]);
 
   useLayoutEffect(() => {
@@ -181,7 +205,7 @@ export function useSlidingSelection(active: string | null) {
       observer.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [measure]);
+  }, [active, measure]);
 
   const register = useCallback(
     (id: string) => (element: HTMLElement | null) => {
@@ -191,15 +215,17 @@ export function useSlidingSelection(active: string | null) {
     []
   );
 
-  return { containerRef, register, box };
+  return { containerRef, register, box: placed, animate: placed?.travels ?? false };
 }
 
 export function SelectionIndicator({
   box,
+  animate = true,
   variant = 'pill',
   radius,
 }: {
   box: { x: number; y: number; width: number; height: number } | null;
+  animate?: boolean;
   /**
    * `pill` is a tab's selection: a tint on the page. `thumb` is a segmented
    * control's: a raised chip on a sunken track. `ring` is a card's: accent.
@@ -207,6 +233,7 @@ export function SelectionIndicator({
   variant?: 'pill' | 'thumb' | 'ring';
   radius?: number | string;
 }) {
+  const reducedMotion = useReducedMotion();
   return (
     <motion.span
       {...stylex.props(
@@ -219,7 +246,11 @@ export function SelectionIndicator({
           ? { x: box.x, y: box.y, width: box.width, height: box.height, opacity: 1 }
           : { opacity: 0 }
       }
-      transition={{ type: 'spring', stiffness: 520, damping: 42, mass: 0.7 }}
+      transition={
+        !animate || reducedMotion
+          ? { duration: 0 }
+          : { type: 'spring', stiffness: 520, damping: 42, mass: 0.7 }
+      }
       style={{ borderRadius: radius }}
     />
   );
@@ -272,17 +303,13 @@ export function DrawnCheck({ size = 14 }: { size?: number }) {
  * picker and every session avatar draw — and the tinted letter for a provider
  * that has none (a custom endpoint, a local runtime).
  */
-const PROVIDER_GLYPHS: Record<string, (props: { className?: string }) => ReactNode> = {
-  deepseek: DeepSeekIcon,
-  mimo: ({ className }) => <SiXiaomi className={className} aria-hidden="true" />,
-  minimax: MinimaxIcon,
-  glm: GlmIcon,
-  anthropic: AnthropicIcon,
-  openai: OpenAIIcon,
-};
-
-export function ProviderMark({ provider, size = 28 }: { provider: Provider; size?: number }) {
-  const Glyph = PROVIDER_GLYPHS[provider.id];
+export function ProviderMark({
+  provider,
+  size = 28,
+}: {
+  provider: Pick<Provider, 'id' | 'name' | 'mark' | 'tint'>;
+  size?: number;
+}) {
   const glyph = stylex.props(parts.markGlyph);
   return (
     <span
@@ -292,10 +319,14 @@ export function ProviderMark({ provider, size = 28 }: { provider: Provider; size
         width: size,
         height: size,
         fontSize: size * 0.44,
-        ['--tint' as string]: provider.tint,
+        ['--tint' as string]: sorbetProviderTint(provider.id) ?? provider.tint,
       }}
     >
-      {Glyph ? <Glyph className={glyph.className} /> : provider.mark}
+      <SorbetProviderIcon
+        providerId={provider.id}
+        className={glyph.className}
+        fallback={provider.mark}
+      />
     </span>
   );
 }
@@ -351,65 +382,6 @@ export function DeviceGlyph({ kind, size = 20 }: { kind: DeviceKind; size?: numb
   );
 }
 
-export function useCopy(timeout = 1600) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), timeout);
-    return () => window.clearTimeout(timer);
-  }, [copied, timeout]);
-  return {
-    copied,
-    copy: (text: string) => {
-      navigator.clipboard?.writeText(text).catch(() => {});
-      setCopied(true);
-    },
-  };
-}
-
-export function CopyIcon({ copied }: { copied: boolean }) {
-  return (
-    <AnimatePresence mode="popLayout" initial={false}>
-      <motion.span
-        key={copied ? 'y' : 'n'}
-        {...stylex.props(parts.copyIcon)}
-        initial={{ opacity: 0, scale: 0.6, filter: 'blur(2px)' }}
-        animate={{ opacity: 1, scale: 1, filter: 'blur(0px)' }}
-        exit={{ opacity: 0, scale: 0.6, filter: 'blur(2px)' }}
-        transition={{ duration: 0.16 }}
-      >
-        {copied ? <Check size={13} strokeWidth={2.4} /> : <Copy size={13} />}
-      </motion.span>
-    </AnimatePresence>
-  );
-}
-
-/** Copies what it is given, and shows that it did for a moment. */
-export function CopyButton({
-  text,
-  label,
-  onCopied,
-}: {
-  text: string;
-  label: string;
-  onCopied?: () => void;
-}) {
-  const { copied, copy } = useCopy();
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      {...stylex.props(parts.iconBtn)}
-      onClick={() => {
-        copy(text);
-        onCopied?.();
-      }}
-    >
-      <CopyIcon copied={copied} />
-    </button>
-  );
-}
-
 /** Label + hint on the left, control on the right. */
 export function Row({
   title,
@@ -432,6 +404,87 @@ export function Row({
         {hint ? <div {...stylex.props(parts.rowHint)}>{hint}</div> : null}
       </div>
       <div {...stylex.props(parts.rowControl)}>{children}</div>
+    </div>
+  );
+}
+
+/**
+ * Machined inline status banner for read-only mirrors, unreachability, loading
+ * notes, and recoverable errors — replacing raw unstyled paragraphs.
+ */
+export function NoticeBanner({
+  tone = 'neutral',
+  title,
+  icon,
+  action,
+  role = 'status',
+  children,
+}: {
+  tone?: 'neutral' | 'info' | 'warning' | 'danger';
+  title?: ReactNode;
+  icon?: ReactNode;
+  action?: ReactNode;
+  role?: 'status' | 'alert';
+  children: ReactNode;
+}) {
+  const defaultIcon =
+    tone === 'danger' || tone === 'warning' ? <AlertCircle size={14} /> : <Info size={14} />;
+  return (
+    <div
+      role={role}
+      {...stylex.props(
+        parts.notice,
+        tone === 'info' && parts.noticeInfo,
+        tone === 'warning' && parts.noticeWarning,
+        tone === 'danger' && parts.noticeDanger
+      )}
+    >
+      <div {...stylex.props(parts.noticeLead)}>
+        <span {...stylex.props(parts.noticeIcon)} aria-hidden="true">
+          {icon ?? defaultIcon}
+        </span>
+        <div {...stylex.props(parts.noticeBody)}>
+          {title ? <strong {...stylex.props(parts.noticeTitle)}>{title}</strong> : null}
+          {children}
+        </div>
+      </div>
+      {action ? <div {...stylex.props(parts.noticeAction)}>{action}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * Calm architectural loading rows preserving exact list geometry while a cold
+ * remote machine read settles, preventing layout jumps and double loading text.
+ */
+export function SkeletonRows({ count = 3, label }: { count?: number; label?: ReactNode }) {
+  const reducedMotion = useReducedMotion();
+  return (
+    <div {...stylex.props(parts.skeletonWrap)} role="status" aria-busy="true">
+      {label ? (
+        <div {...stylex.props(parts.skeletonCaption)}>
+          <Spinner size={12} />
+          <span>{label}</span>
+        </div>
+      ) : null}
+      <motion.div
+        {...stylex.props(parts.rows)}
+        animate={reducedMotion ? undefined : { opacity: [0.58, 0.92, 0.58] }}
+        transition={
+          reducedMotion ? undefined : { duration: 1.8, repeat: Infinity, ease: 'easeInOut' }
+        }
+      >
+        {Array.from({ length: count }, (_, index) => (
+          <div key={index} {...stylex.props(parts.skeletonRow, index > 0 && parts.listRuled)}>
+            <span {...stylex.props(parts.skeletonMark)} aria-hidden="true" />
+            <div {...stylex.props(parts.skeletonLines)} aria-hidden="true">
+              <span {...stylex.props(parts.skeletonTitle)} />
+              <span {...stylex.props(parts.skeletonSub)} />
+            </div>
+            <span {...stylex.props(parts.skeletonPill)} aria-hidden="true" />
+          </div>
+        ))}
+      </motion.div>
     </div>
   );
 }

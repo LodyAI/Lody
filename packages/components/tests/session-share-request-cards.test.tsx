@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto';
-import { prepareSharePackage, createShareDeliveryKey } from '@lody/shared/session-sharing';
+import { prepareSharePackage, createShareDeliveryXWingKey } from '@lody/shared/session-sharing';
+import { xwingSealedBoxPort } from '@lody/loro-streams-rpc';
 import { act, Component, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
@@ -29,7 +30,13 @@ vi.mock('@lody/platform/react', async () => {
   const useCloudQueryState = (op: { name: string }) => {
     const management = op.name === 'sessionSharing:getManagement';
     const snapshot = useSyncExternalStore(management ? () => () => {} : subscribe, () =>
-      management ? null : cloud.queryError ? cloud.queryError : cloud.loaded ? cloud.status : undefined
+      management
+        ? null
+        : cloud.queryError
+          ? cloud.queryError
+          : cloud.loaded
+            ? cloud.status
+            : undefined
     );
     const retry = () => {
       for (const listener of cloud.listeners) listener();
@@ -45,7 +52,7 @@ vi.mock('@lody/platform/react', async () => {
           sessionIds: ['root'],
           status: snapshot,
           purpose: 'Review together',
-          deliveryPublicKey: cloud.publicKey,
+          deliveryXWingPublicKey: cloud.publicKey,
         },
       ],
       error: null,
@@ -140,7 +147,7 @@ beforeEach(async () => {
   vi.stubGlobal('crypto', webcrypto);
   vi.stubEnv('VITE_SESSION_SHARE_ORIGIN', 'https://share.test');
   vi.stubEnv('VITE_SERVER_URL', 'https://api.test');
-  cloud.publicKey = (await createShareDeliveryKey()).publicKey;
+  cloud.publicKey = (await createShareDeliveryXWingKey(xwingSealedBoxPort)).xwingPublicKey;
   getDefaultStore().set(activeWorkspaceRuntimeAtom, { workspaceId: 'workspace' } as never);
   cloud.capture.mockReset().mockResolvedValue(
     await prepareSharePackage({

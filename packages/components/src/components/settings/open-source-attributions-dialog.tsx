@@ -14,8 +14,7 @@ import * as stylex from '@stylexjs/stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button, Dialog } from '@/ui';
 
-/* Lazy so the generated attribution bundle (~380KB) stays out of the boot
-   chunk: it is fetched only when the dialog panel actually opens. */
+/* Keep the generated license notices out of the boot chunk. */
 const OpenSourceAttributionsContent = lazy(() =>
   import('./open-source-attributions-content').then((module) => ({
     default: module.OpenSourceAttributionsContent,

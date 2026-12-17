@@ -42,11 +42,15 @@ export function sameRowOrder(left: PinnedRowOrder, right: PinnedRowOrder): boole
   return true;
 }
 
-/** dnd-kit ids of pinned rows and of user sections. */
+/** dnd-kit ids of pinned rows, nested child rows, and user sections. */
 export const pinnedRowDndId = (rowId: string) => `pin-row:${rowId}`;
+export const pinnedChildRowDndId = (rowId: string) => `pin-child-row:${rowId}`;
 export const pinSectionDndId = (sectionId: string) => `pin-section:${sectionId}`;
 
-export type PinnedDndTarget = { kind: 'row'; id: string } | { kind: 'section'; id: string };
+export type PinnedDndTarget =
+  | { kind: 'row'; id: string }
+  | { kind: 'child-row'; id: string }
+  | { kind: 'section'; id: string };
 
 export function parsePinnedDndId(
   value: string | number | null | undefined
@@ -54,6 +58,9 @@ export function parsePinnedDndId(
   const id = typeof value === 'string' ? value : null;
   if (!id) return null;
   if (id.startsWith('pin-row:')) return { kind: 'row', id: id.slice('pin-row:'.length) };
+  if (id.startsWith('pin-child-row:')) {
+    return { kind: 'child-row', id: id.slice('pin-child-row:'.length) };
+  }
   if (id.startsWith('pin-section:'))
     return { kind: 'section', id: id.slice('pin-section:'.length) };
   return null;

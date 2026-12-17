@@ -29,6 +29,12 @@ export class StorageGuardIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async ignore(): Promise<void> {
+    assertProductWindowSender(getIpcContext().event)
+    getIpcServiceDeps().storageGuard.ignore()
+  }
+
+  @IpcMethod()
   async quit(): Promise<void> {
     assertProductWindowSender(getIpcContext().event)
     getIpcServiceDeps().storageGuard.quit()

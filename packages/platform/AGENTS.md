@@ -31,20 +31,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Telemetry privacy
 
-- E2EE and unconfirmed workspace scopes must not record or upload replay. Only a
-  matching account, route, workspace and verified plaintext descriptor may enable
-  it; an ordinary provisional runtime or listing is not plaintext proof. Pause
-  before switching targets and discard buffered work across that boundary.
-- Encrypted approval overlays on ordinary workspaces hold a private-surface lease
-  through actual DOM removal. Nested surfaces release only their own lease, and
-  a route commit cannot override an outstanding lease.
-- Automatic exceptions in those scopes use a fixed diagnostic vocabulary. Shared
-  main/daemon processes cannot infer one workspace mode and always use that
-  vocabulary. Restricted diagnostics retain only allowlisted category/source/runtime
-  fields, consumer-specific operation/stage/status values and bounded numeric versions; grouping uses these fixed fields, never
-  hashes of original messages/stacks. Reprojection must preserve safe diagnostics.
-  Preserve detailed local, user-submitted support reports.
-  [SDK buffering rationale](../../.agents/notes/implemented/bug-fix/2026-10-29-workspace-telemetry-privacy.md).
+- Cloud surfaces (desktop, web, mobile, and CLI) share product usage events and redacted errors by default and follow one unified account-level usage sharing switch in Settings → About. Honor opt-out before collection and delivery, including queued events, early boot reports, local PostHog storage, CLI daemons, and account-side analytics. Local composition always disables telemetry.
+
+- Disable session replay, DOM autocapture, network recording, pageview/pageleave browsing capture, analytics cookies, and workspace or person profile property updates in every workspace.
+- Project analytics at the upload boundary, including queued requests. Application events upload with the properties their callers capture; there is no event-name or per-event property allowlist ([decision](../../.agents/notes/implemented/simplification/2026-12-05-remove-telemetry-allowlist.md)). Every surface removes the keys in the shared `POSTHOG_PROPERTY_DENYLIST` (`@lody/shared/analytics`): credentials, URLs, paths, names, branch and repository names, and error text. Callers must not pass those values under other keys or put conversation content in analytics. SDK-reserved `$` events other than `$identify` and `$exception` are dropped, `$` fields are limited to ingestion and coarse platform/OS/SDK metadata, and exceptions keep fixed categories. User-submitted support reports have a separate delivery path.
 
 ## Streams token capability
 
@@ -93,10 +83,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Optional `memberProfiles` is a display directory scoped to the live account and
   workspace. Resolve its crypto user IDs through verified ledger members; it cannot
   grant permissions, pin keys, identify the creator, or block ledger availability.
-- Device display profiles are optional, untrusted labels keyed by the original
-  device signing public key. Attach owner names only through that device's verified
-  ledger member. Report only the current host's metadata; missing fields never borrow
-  another device's values. Labels cannot alter admission, keys or revocation targets.
+- Never show server-stored device display profiles as device names; names come from
+  [device notes](../../specs/e2ee/device-notes.md). Attach owner names only through a
+  device's verified ledger member. Report only the current host's metadata. Labels
+  cannot alter admission, keys or revocation targets.
 - Optional `subscribeLedgerHead` belongs to an open control reader. Its values are
   refresh hints, never verified checkpoints or permission grants; callers fetch
   and verify original suffixes and unsubscribe when their scope closes. Absence or

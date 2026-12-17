@@ -16,8 +16,11 @@ import {
 import {
   LODY_PRESENCE_HEARTBEAT_MS,
   LODY_PRESENCE_TTL_MS,
+  LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenShutdownFailed,
   type LoroStreamsTokenProvider,
+  type LoroStreamsWebSocketOptions,
+  type LodyMachinePresenceResources,
   type LodyPresenceInstanceId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -49,7 +52,9 @@ export interface PresenceRemoteOptions {
   readonly webSocketEnabled?: boolean;
   readonly streamsBaseUrl: string;
   readonly bucketId?: string;
+  readonly requireExplicitBucketId?: boolean;
   readonly shardHostSuffix?: string;
+  readonly webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   /** Borrowed from the workspace token owner. Remote detach never closes it. */
   readonly auth: (context?: {
     reason: string;
@@ -66,7 +71,7 @@ export class PresenceTransport extends Context.Service<
       store: EphemeralStore,
       options: PresenceRemoteOptions,
       generation: number
-    ) => Effect.Effect<PresenceStream, never, Scope.Scope>;
+    ) => Effect.Effect<PresenceStream, PresenceUnavailable, Scope.Scope>;
   }
 >()('lody/loro/PresenceTransport') {}
 export interface PresenceDiagnostic {
@@ -82,6 +87,7 @@ export class PresenceHost extends Context.Service<
   {
     readonly instanceId: () => LodyPresenceInstanceId;
     readonly serverOffsetMs: () => number;
+    readonly machineResources?: () => LodyMachinePresenceResources | undefined;
     readonly report: (workspaceId: WorkspaceId, event: PresenceDiagnostic) => void;
   }
 >()('lody/loro/PresenceHost') {}
@@ -154,7 +160,10 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
     return yield* Effect.die(new RangeError('Invalid presence release budget'));
   const scope = yield* Scope.make();
   const gate = yield* Semaphore.make(1);
-  const replica = new PresenceReplica(host.instanceId(), { minimal: options.minimal });
+  const replica = new PresenceReplica(host.instanceId(), {
+    minimal: options.minimal,
+    machineResources: host.machineResources,
+  });
   let generation: Generation | undefined;
   let sequence = 0;
   let stopped = false;
@@ -328,7 +337,13 @@ export const makeWorkspacePresence = Effect.fnUntraced(function* (
         if (generation.active) return undefined;
         return yield* Effect.fail(releaseError(generation));
       }
-      if (!remote.streamsBaseUrl)
+      if (
+        !remote.streamsBaseUrl ||
+        (remote.requireExplicitBucketId &&
+          (!remote.bucketId ||
+            remote.bucketId === LORO_STREAMS_BUCKET_ID ||
+            remote.bucketId === 'default'))
+      )
         return yield* Effect.fail(new PresenceUnavailable({ stage: 'configuration' }));
       const g: Generation = {
         id: ++sequence,

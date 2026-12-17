@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
@@ -9,7 +10,14 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { getEffectiveDefaultMcpIds, getProjectMcpKey, type McpServerId, type WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  getEffectiveDefaultMcpIds,
+  describeMcpServer,
+  getProjectMcpKey,
+  toggleMcpDefaultId,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 import {
   putProjectMcpDefault,
   resolveProjectMcpDefaultManagement,
@@ -24,12 +32,14 @@ export type ProjectDefaultMcpViewProps = {
   servers: readonly WorkspaceMcpServerMeta[];
   selectedIds: readonly McpServerId[];
   customized: boolean;
+  /** True when the project is inheriting a machine-specific default list rather than workspace defaults. */
+  inheritingMachineDefault?: boolean;
   readOnlyReason: Extract<ProjectMcpDefaultManagement, { kind: 'read_only' }>['reason'] | null;
   saving: boolean;
   saveFailed: boolean;
   onToggle: (id: McpServerId, enabled: boolean) => void;
   /** The catalog is managed in Settings > MCP; omitted where that page is unreachable. */
-  onManageMcp?: () => void;
+  onManageMcp?: (target?: { serverId?: McpServerId }) => void;
 };
 
 /**
@@ -43,16 +53,17 @@ export function ProjectDefaultMcpView({
   servers,
   selectedIds,
   customized,
+  inheritingMachineDefault,
   readOnlyReason,
   saving,
   saveFailed,
   onToggle,
   onManageMcp,
 }: ProjectDefaultMcpViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const selected = new Set(selectedIds);
   const manageAction = onManageMcp ? (
-    <Button type="button" size="small" variant="secondary" onClick={onManageMcp}>
+    <Button type="button" size="small" variant="secondary" onClick={() => onManageMcp()}>
       {t('workspace.projects.defaultMcp.manage', 'Manage MCP servers')}
     </Button>
   ) : undefined;
@@ -116,10 +127,23 @@ export function ProjectDefaultMcpView({
               'workspace.projects.defaultMcp.custom',
               'This project has its own list; servers later turned on for the whole workspace don’t join it.'
             )
-          : t(
-              'workspace.projects.defaultMcp.inherited',
-              'Following the workspace defaults until you change a switch here.'
-            )}
+          : inheritingMachineDefault
+            ? t(
+                'workspace.projects.defaultMcp.inheritedMachine',
+                'Following this machine’s defaults until you change a switch here.'
+              )
+            : t(
+                'workspace.projects.defaultMcp.inherited',
+                'Following the workspace defaults until you change a switch here.'
+              )}
+        {!customized && inheritingMachineDefault && onManageMcp ? (
+          <>
+            {' '}
+            <Button type="button" size="mini" variant="link" onClick={() => onManageMcp()}>
+              {t('workspace.projects.defaultMcp.editMachineDefaults', 'Edit machine defaults')}
+            </Button>
+          </>
+        ) : null}
       </p>
       {readOnlyNote ? <p {...stylex.props(styles.note)}>{readOnlyNote}</p> : null}
       {saveFailed ? (
@@ -138,7 +162,7 @@ export function ProjectDefaultMcpView({
               )}
             </span>
           ) : (
-            server.description
+            describeMcpServer(server, i18n.language)
           );
           return (
             <CompactRow
@@ -147,6 +171,16 @@ export function ProjectDefaultMcpView({
               helper={helper || undefined}
               disabled={readOnlyReason !== null}
             >
+              {missingConnection && onManageMcp ? (
+                <Button
+                  type="button"
+                  size="small"
+                  variant="secondary"
+                  onClick={() => onManageMcp({ serverId: server.id })}
+                >
+                  {t('workspace.projects.defaultMcp.addConnection', 'Add connection')}
+                </Button>
+              ) : null}
               <Switch
                 checked={selected.has(server.id)}
                 disabled={readOnlyReason !== null || saving}
@@ -163,6 +197,7 @@ export function ProjectDefaultMcpView({
           );
         })}
       </CompactSection>
+      {manageAction ? <div {...stylex.props(styles.actions)}>{manageAction}</div> : null}
     </>
   );
 }
@@ -175,38 +210,46 @@ export function ProjectDefaultMcpTab({
 }: {
   target: ProjectMcpDefaultTarget;
   access: ProjectMcpDefaultAccess;
-  onManageMcp?: () => void;
+  onManageMcp?: (target?: { serverId?: McpServerId }) => void;
 }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const catalog = useWorkspaceCatalog();
   const projectKey = getProjectMcpKey(target.project, target.machineId);
   const preference = projectKey ? catalog.projectMcpDefaults[projectKey] : undefined;
-  const selectedIds = getEffectiveDefaultMcpIds(catalog.servers, preference);
+  const machineDefault = useMachineMcpDefault(
+    catalog.loaded && target.project.kind === 'local' && !preference ? target.machineId : null
+  );
+  const machinePreference =
+    machineDefault.status === 'ready' ? machineDefault.preference : undefined;
+  const selectedIds = getEffectiveDefaultMcpIds(catalog.servers, {
+    project: preference,
+    machine: machinePreference,
+  });
   const management = resolveProjectMcpDefaultManagement(target, access);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'failed'>('idle');
 
   const setServerEnabled = async (id: McpServerId, enabled: boolean) => {
-      // The first edit writes the whole effective list with this change, so a
-      // project that customizes one switch keeps every other default it had.
-      const next = enabled
-        ? [...selectedIds.filter((selected) => selected !== id), id]
-        : selectedIds.filter((selected) => selected !== id);
-      setSaveState('saving');
-      try {
-        if (!runtime) throw new Error('Workspace runtime is unavailable');
-        await putProjectMcpDefault(runtime, target, access, next);
-        setSaveState('idle');
-      } catch (error) {
-        setSaveState('failed');
-        console.error('Failed to save project default MCP servers', error);
-      }
+    // The first edit writes the whole effective list with this change, so a
+    // project that customizes one switch keeps every other default it had.
+    const next = toggleMcpDefaultId(selectedIds, id, enabled);
+    setSaveState('saving');
+    try {
+      if (!runtime) throw new Error('Workspace runtime is unavailable');
+      await putProjectMcpDefault(runtime, target, access, next);
+      setSaveState('idle');
+    } catch (error) {
+      setSaveState('failed');
+      console.error('Failed to save project default MCP servers', error);
+    }
   };
 
-  const status: 'ready' | 'failed' | 'loading' = catalog.loaded
-    ? 'ready'
-    : catalog.failed
+  const machineReady = machineDefault.status === 'idle' || machineDefault.status === 'ready';
+  const status: 'ready' | 'failed' | 'loading' =
+    catalog.failed || machineDefault.status === 'failed'
       ? 'failed'
-      : 'loading';
+      : catalog.loaded && machineReady
+        ? 'ready'
+        : 'loading';
 
   return (
     <ProjectDefaultMcpView
@@ -214,6 +257,7 @@ export function ProjectDefaultMcpTab({
       servers={catalog.servers}
       selectedIds={selectedIds}
       customized={preference !== undefined}
+      inheritingMachineDefault={machinePreference !== undefined}
       readOnlyReason={management.kind === 'read_only' ? management.reason : null}
       saving={saveState === 'saving'}
       saveFailed={saveState === 'failed'}
@@ -235,4 +279,5 @@ const styles = stylex.create({
   },
   error: { color: colors.destructive },
   warning: { color: colors.warning },
+  actions: { display: 'flex', justifyContent: 'flex-end' },
 });

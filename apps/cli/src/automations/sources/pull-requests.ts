@@ -4,11 +4,17 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
-import type { PrObservation } from '@/lib/pr-poller/github-graphql-client';
+import type { PrObservation } from '@/lib/pr-poller/pr-poll-provider';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
 
 export type PullRequestCheckStatus = 'passed' | 'failed' | 'pending' | 'none';
-export type PullRequestMergeability = 'clean' | 'conflicts' | 'behind' | 'blocked' | 'unknown';
+export type PullRequestMergeability =
+  | 'clean'
+  | 'conflicts'
+  | 'behind'
+  | 'blocked'
+  | 'queued'
+  | 'unknown';
 
 export type NormalizedPullRequestObservation = {
   provider: PrPromptProvider;
@@ -134,7 +140,17 @@ export function observeNormalizedPullRequest(
               previous && observation.observedAt - previous.observedAt > 10 * 60_000
                 ? 'gap'
                 : 'observed',
-            correlationId: `${observation.provider}/repo/${repoFullName}/pr/${prNumber}`,
+            correlationId: (() => {
+              if (observation.provider === 'gitlab') {
+                try {
+                  const host = new URL(observation.url).host.toLowerCase();
+                  return `${observation.provider}/${host}/repo/${repoFullName}/pr/${prNumber}`;
+                } catch {
+                  // Fall back to provider-scoped key when URL is non-standard.
+                }
+              }
+              return `${observation.provider}/repo/${repoFullName}/pr/${prNumber}`;
+            })(),
             depth: 0,
           },
         ]
@@ -147,33 +163,39 @@ export function observePullRequests(
   meta: SessionMeta,
   repoFullName: string,
   observations: readonly PrObservation[],
-  now: number
+  now: number,
+  members?: readonly SessionMeta[]
 ): void {
+  const targets = members && members.length > 0 ? members : [meta];
   for (const observation of observations) {
     const providerUpdatedAt = Date.parse(observation.updatedAt);
     if (!Number.isFinite(providerUpdatedAt)) continue;
-    observeNormalizedPullRequest(
-      ledger,
-      meta,
-      {
-        provider: 'github',
-        url: observation.url,
-        repoFullName,
-        number: observation.number,
-        status: observation.status,
-        ...(observation.headSha ? { headSha: observation.headSha } : {}),
-        branch: observation.headRefName,
-        ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
-        checks: mapGitHubCiState(observation.ciState),
-        mergeability: mapGitHubMergeState(observation.mergeState),
-        observedAt: now,
-        providerUpdatedAt,
-      },
-      {
-        ciState: observation.ciState,
-        mergeState: observation.mergeState,
-        updatedAtRaw: observation.updatedAt,
-      }
-    );
+    for (const target of targets) {
+      observeNormalizedPullRequest(
+        ledger,
+        target,
+        {
+          provider: inferPullRequestProvider(observation.url),
+          url: observation.url,
+          repoFullName,
+          number: observation.number,
+          status: observation.status,
+          ...(observation.headSha ? { headSha: observation.headSha } : {}),
+          branch: observation.headRefName,
+          ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
+          checks: mapGitHubCiState(observation.ciState),
+          mergeability: observation.queuedForMerge
+            ? 'queued'
+            : mapGitHubMergeState(observation.mergeState),
+          observedAt: now,
+          providerUpdatedAt,
+        },
+        {
+          ciState: observation.ciState,
+          mergeState: observation.mergeState,
+          updatedAtRaw: observation.updatedAt,
+        }
+      );
+    }
   }
 }

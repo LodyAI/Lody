@@ -5,8 +5,10 @@ Design, invariants I1–I8 and the coverage lemma:
 [scroll-engine note](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md).
 
 - `controller.ts` owns the transaction logic and stays free of React and the DOM; it
-  reaches both only through `ScrollHost`. The adapter is
-  `components/ai-gui/conversation-list/engine-conversation-scroller.tsx`.
+  reaches both only through `ScrollHost`. `input-state.ts` owns the explicit
+  `InputState`, `TouchAdapterState` and `decideOriginShift` state machines; never
+  split touch, momentum, tail or shift ownership back into ad-hoc booleans. The
+  adapter is `components/ai-gui/conversation-list/engine-conversation-scroller.tsx`.
 - The engine is the viewport's ONLY programmatic `scrollTop` writer and owns the rows
   container's height. Never add another writer, `scrollTo`/`scrollIntoView` on the
   viewport, or a style that lets rows change the scroll range. Consumers go through
@@ -14,10 +16,20 @@ Design, invariants I1–I8 and the coverage lemma:
 - Every written position is derived from an anchor (`read`, `follow`, `sent`, glide
   frames interpolate `screenY`). Layout compensation in `read` is relative
   (`scrollBy`), navigation absolute.
-  On iOS hosts with native `scrollend`, positive read compensation during touch
-  scrolling shifts the content origin upward instead of writing the offset.
-  Absorb that shift at scroll end, physical top, cancellation or navigation;
-  shrinkage still writes immediately. Snapshot `contentTop` includes the shift.
+  On iOS hosts, read compensation during touch scrolling or overscroll shifts the
+  content origin (up for growth, down for shrinkage) instead of writing the
+  offset. The gesture ends at native `scrollend` or the adapter's bounded idle
+  watchdog (150ms without post-lift scroll or without native `scrollend`, 300ms
+  after native scroll events on `scrollend` hosts); without native `scrollend`, a
+  late first fling frame reopens it within 1s, never from an own-write scroll echo
+  or after shift absorption. Absorb the shift once the gesture has ended in bounds,
+  on cancellation or navigation, when a new touch or active drag hits physical zero
+  in bounds with a positive shift, or when a shrink shift's gap above the first row
+  would come within one overscan of `min(sampled, target)`; a follow intent keeps a
+  boundary-safe shift mid-gesture ([decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md#explicit-touch-and-shift-state-machines-2026-12-05)).
+  `isSettled()` never skips a commit while a pending shift requires absorption, and
+  `writePhase` refreshes sampled baselines before requesting a coverage commit.
+  Snapshot `contentTop` includes the shift.
   Handle offsets, sizes and `onScroll` use unshifted coordinates; `contentOffset`
   supplies their item origin. Native input checks use physical offsets.
   Relative writes use the raw host offset as their baseline, while anchors and
@@ -29,7 +41,8 @@ Design, invariants I1–I8 and the coverage lemma:
   `lastObserved` records only covered positions, and `onScroll` fires only for those.
   A React re-render that did not change the list must not start a new cycle (that
   layout-effect `onScroll` → setState loop is React #185). Never add timers, frame
-  retries or a hidden/reveal gate; the viewport is never hidden.
+  retries or a hidden/reveal gate; the viewport is never hidden. The touch tail
+  only ends input; it never retries layout.
 - The synchronous commit budget spans row changes and transaction restarts. Its
   microtask only resets bookkeeping, never retries layout. Exhaustion records
   `update-loop` and throws to the message-list boundary; only explicit retry
@@ -61,8 +74,10 @@ Design, invariants I1–I8 and the coverage lemma:
   not clamp upward, and shrinks as content grows or the reader scrolls; layout
   changes must not re-arm follow.
 - Upward conversation touch input releases follow before the first scroll event;
-  post-touch momentum is reader input too. Taps, pinches, horizontal gestures,
-  cancelled touches and nested scrolling must not arm conversation momentum.
+  post-touch momentum is reader input too. Touch listeners run in the capture
+  phase, and `touchcancel` after conversation movement ends the drag like
+  `touchend`. Taps, pinches, horizontal gestures, cancelled touches without
+  movement and nested scrolling must not arm conversation momentum.
   Explicit follow navigation supersedes old momentum even without `scrollend`.
 - Automatic follow requires conversation input evidence. Elastic offsets are
   sampled in the valid scroll range and must not trigger correction writes.
@@ -77,6 +92,13 @@ Design, invariants I1–I8 and the coverage lemma:
   [bottom ownership](../../../../../.agents/notes/implemented/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md).
 - `keyed-layout/` came from Lody's removed Virtua fork with its tests; engine
   extensions are marked `Engine:`. It is engine-owned: keep its MIT `LICENSE`.
+- Opening or reshowing an unread conversation feeds a render-phase `entryAnchor`
+  request (never a `useEffect` jump) that supersedes stale `savedState` intent
+  while keeping cached row sizes, aligns the last non-queued user row to
+  `contentTop` (`align: 'content-top'`) in `read` mode, settles to concrete
+  `screenY` once the viewport height is known so short streaming replies do not
+  drift upward, and allows one live-sync re-target until any reader input or
+  navigation command cancels it.
 - Change the transaction logic only with a model test in
   `tests/conversation-scroll-engine.test.ts` (seeded sequences included) and, for
   adapter changes, `tests/engine-conversation-scroller.test.tsx`.

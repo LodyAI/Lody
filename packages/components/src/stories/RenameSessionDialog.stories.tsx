@@ -29,6 +29,24 @@ type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {};
 
+export const WithAiTitleAction: Story = {
+  args: {
+    aiTitleAction: {
+      status: 'available',
+      onGenerate: async () => 'Refactor title regeneration flow',
+    },
+  },
+};
+
+export const WithAiTitleDisabled: Story = {
+  args: {
+    aiTitleAction: {
+      status: 'unavailable',
+      reason: 'Machine is offline.',
+    },
+  },
+};
+
 export const WrappingTitle: Story = {
   args: {
     target: {

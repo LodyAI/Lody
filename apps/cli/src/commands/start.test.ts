@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { resolveCliTypesSelection } from './start-options';
-import { createStartShutdownController } from './start-shutdown';
+import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
+import {
+  drainMachineTurnsForRestart,
+  pauseMachineTurnsIfIdle,
+  reserveMachineTurn,
+  resetMachineTurnAdmissionForTests,
+  activeMachineTurnCount,
+} from '@/session/machine-turn-admission';
 import type { Logger } from '@/utils/logger';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -246,5 +253,189 @@ describe('start shutdown controller', () => {
     await shutdownPromise;
 
     expect(exits).toEqual([130]);
+  });
+
+  it('exits 0 on graceful SIGTERM while preserving SIGINT and forced SIGTERM exit codes', async () => {
+    const exits: number[] = [];
+    const controller = createStartShutdownController({
+      signals: ['SIGTERM', 'SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        exits.push(code);
+      },
+    });
+
+    await controller.shutdown('SIGTERM');
+    expect(exits).toEqual([0]);
+
+    const repeatedExits: number[] = [];
+    const repeatedCleanup = createDeferred();
+    const repeatedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: () => repeatedCleanup.promise,
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        repeatedExits.push(code);
+      },
+    });
+    const firstSigterm = repeatedController.shutdown('SIGTERM');
+    await Promise.resolve();
+    await repeatedController.shutdown('SIGTERM');
+    expect(repeatedExits).toEqual([143]);
+    repeatedCleanup.resolve();
+    await firstSigterm;
+
+    const failedExits: number[] = [];
+    const failedController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {
+        throw new Error('cleanup boom');
+      },
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        failedExits.push(code);
+      },
+    });
+    await failedController.shutdown('SIGTERM');
+    expect(failedExits).toEqual([1]);
+
+    const sigintExits: number[] = [];
+    const sigintController = createStartShutdownController({
+      signals: ['SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        sigintExits.push(code);
+      },
+    });
+
+    await sigintController.shutdown({ signal: 'SIGINT' });
+    expect(sigintExits).toEqual([130]);
+
+    const ipcExits: number[] = [];
+    const ipcController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        ipcExits.push(code);
+      },
+    });
+
+    await ipcController.shutdown({ reason: 'supervisor shutdown' });
+    expect(ipcExits).toEqual([0]);
+  });
+});
+
+describe('Loro memory restart at the process boundary', () => {
+  afterEach(() => {
+    resetMachineTurnAdmissionForTests();
+  });
+
+  const issues: Array<{ code: string; severity: string }> = [];
+  const runtimeState = {
+    upsertIssue: (issue: { code: string; severity: string }) => void issues.push(issue),
+  };
+
+  it('a waiting-for-idle upgrade joins the memory restart instead of forcing exit mid-cleanup', async () => {
+    const logger = createTestLogger();
+    const exits: number[] = [];
+    const cleanup = createDeferred();
+    let cleanupFinished = false;
+    const controller = createStartShutdownController({
+      signals: [],
+      logger,
+      shutdown: async () => {
+        await cleanup.promise;
+        // Where `lody/managed-drained` is sent; a forced exit never reaches it.
+        cleanupFinished = true;
+      },
+      flushTelemetry: async () => {},
+      exit: (code) => void exits.push(code),
+      timeoutMs: 60_000,
+    });
+    const turn = reserveMachineTurn();
+    const restart = handleLoroMemoryRestart({ detail: 'linear memory past its ceiling' }, 60_000, {
+      supervised: true,
+      logger,
+      runtimeState,
+      shutdown: (request) => controller.shutdown(request),
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    });
+
+    // The last turn finishes; the waiting-for-idle upgrade then finds the machine idle too.
+    turn?.();
+    for (let step = 0; step < 10 && vi.mocked(logger.info).mock.calls.length === 0; step++) {
+      await Promise.resolve();
+    }
+    expect(logger.info).toHaveBeenCalledWith(
+      '\nShutting down gracefully (Loro WebAssembly memory)...'
+    );
+    expect(pauseMachineTurnsIfIdle()).toBe(true);
+    const upgrade = controller.shutdown({ exitCode: 43, reason: 'machine upgrade requested' });
+    await Promise.resolve();
+    expect(exits).toEqual([]);
+
+    cleanup.resolve();
+    await Promise.all([restart, upgrade]);
+    expect(cleanupFinished).toBe(true);
+    expect(exits).toEqual([43]);
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('forcing exit'));
+  });
+
+  it('an upgrade joining during the telemetry flush still exits once with its code', async () => {
+    const exits: number[] = [];
+    const telemetry = createDeferred();
+    let flushStarted = false;
+    const controller = createStartShutdownController({
+      signals: [],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {
+        flushStarted = true;
+        await telemetry.promise;
+      },
+      exit: (code) => void exits.push(code),
+      timeoutMs: 60_000,
+    });
+
+    const restart = controller.shutdown({ exitCode: 1, reason: 'Loro WebAssembly memory' });
+    for (let step = 0; step < 10 && !flushStarted; step++) await Promise.resolve();
+    expect(flushStarted).toBe(true);
+    const upgrade = controller.shutdown({ exitCode: 43, reason: 'machine upgrade requested' });
+    telemetry.resolve();
+    await Promise.all([restart, upgrade]);
+
+    expect(exits).toEqual([43]);
+  });
+
+  it('keeps an unsupervised foreground process running and admitting turns', async () => {
+    issues.length = 0;
+    const logger = createTestLogger();
+    const shutdown = vi.fn(async () => {});
+
+    await handleLoroMemoryRestart({ detail: 'linear memory past its ceiling' }, 60_000, {
+      supervised: false,
+      logger,
+      runtimeState,
+      shutdown,
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    });
+
+    expect(shutdown).not.toHaveBeenCalled();
+    const turn = reserveMachineTurn();
+    expect(turn).not.toBeNull();
+    turn?.();
+    expect(issues).toEqual([
+      expect.objectContaining({ code: 'loro_wasm_memory_degraded', severity: 'warning' }),
+    ]);
   });
 });

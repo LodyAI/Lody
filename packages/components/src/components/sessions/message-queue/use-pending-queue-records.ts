@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { MessageQueueItem, SessionId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { selectPendingQueueSends } from '@/lib/session-send-status';
+import { selectPendingQueueEdits, selectPendingQueueSends } from '@/lib/session-send-status';
 import { toast } from '@/lib/toast';
 
 const EMPTY: readonly PendingSessionSend[] = [];
@@ -39,6 +39,27 @@ export function usePendingQueueRecords(
   );
 }
 
+const EMPTY_EDITS: ReadonlyMap<string, PendingSessionSend> = new Map();
+
+/**
+ * Saved edits still preparing their new attachments, keyed by the row they
+ * replace. The row keeps its place and shows their progress or failure.
+ */
+export function usePendingQueueEdits(
+  sessionId: SessionId
+): ReadonlyMap<string, PendingSessionSend> {
+  const pending = useAtomValue(activeWorkspaceRuntimeAtom)?.pendingSends;
+  const sends = useSyncExternalStore(
+    pending?.subscribe ?? emptySubscribe,
+    pending?.getSnapshot ?? emptySnapshot,
+    emptySnapshot
+  );
+  return useMemo(() => {
+    const edits = selectPendingQueueEdits(sends, sessionId);
+    return edits.size > 0 ? edits : EMPTY_EDITS;
+  }, [sends, sessionId]);
+}
+
 /**
  * Whether the queue sheet has local rows to show. A boolean snapshot, so the
  * page that owns the sheet re-renders when rows appear or leave, never on
@@ -66,21 +87,40 @@ export function usePendingQueueActions() {
   const pending = useAtomValue(activeWorkspaceRuntimeAtom)?.pendingSends;
   const [busyId, setBusyId] = useState<string | null>(null);
   const run = useCallback(
-    async (send: PendingSessionSend, kind: 'retry' | 'cancel') => {
-      if (!pending) return;
+    async (send: PendingSessionSend, kind: 'retry' | 'cancel'): Promise<boolean> => {
+      if (!pending) return false;
       setBusyId(send.id);
       try {
         if (kind === 'cancel') await pending.cancel(send.id);
         else pending.retry(send.id);
+        return true;
       } catch (error) {
         toast.error(error instanceof Error ? error.message : t('sessions.sendError'), {
           id: `pending-queue-${send.id}`,
         });
+        return false;
       } finally {
         setBusyId(null);
       }
     },
     [pending, t]
   );
-  return { busyId, run };
+  const runAction = useCallback(
+    async (id: string, work: () => void | Promise<unknown>): Promise<boolean> => {
+      setBusyId(id);
+      try {
+        await work();
+        return true;
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : t('sessions.sendError'), {
+          id: `pending-queue-${id}`,
+        });
+        return false;
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [t]
+  );
+  return { busyId, run, runAction };
 }

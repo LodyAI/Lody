@@ -13,14 +13,123 @@ import {
   buildSidebarUpdatedBuckets,
   SidebarUpdatedSessionList,
   SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
+  toStatusViewSession,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
+import { SidebarIdleSessionsContext } from '@/components/sidebar-row-shared';
+import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
 import { buildOpenedBySessionTree } from '@/lib/session-opened-by-tree';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { initI18n } from '@/i18n';
-import { planManualOrderMove, sortByManualOrder } from '@lody/shared';
+import {
+  buildStatusViewLayout,
+  planManualOrderMove,
+  sortByManualOrder,
+  type StatusViewLayout,
+} from '@lody/shared';
 
 const NOW = Date.parse('2026-11-20T10:00:00.000Z');
+const DAY = 86_400_000;
+
+/** The sidebar's shared layout over these rows, as `loro-app-sidebar` builds it. */
+function layoutOf(items: SidebarUpdatedItem[], nowMs = NOW): StatusViewLayout {
+  return buildStatusViewLayout({
+    sessions: items.map(toStatusViewSession),
+    sections: [],
+    sectionsLoaded: true,
+    canManageSections: true,
+    nowMs,
+  });
+}
+
+const chatItem = (id: string, extra: Partial<SidebarUpdatedItem> = {}): SidebarUpdatedItem => ({
+  id,
+  kind: 'chat',
+  title: id,
+  sectionLabel: 'Chats',
+  latestMessageAt: NOW - 60_000,
+  ...extra,
+});
+
+describe('sidebar Status tiers come from the shared layout', () => {
+  // Settled newest settle first even when an older settle saw newer activity.
+  const settledItems = [
+    chatItem('settled-recently', { latestMessageAt: NOW - 10 * DAY, settledAt: NOW - DAY }),
+    chatItem('settled-earlier', { latestMessageAt: NOW - 4 * DAY, settledAt: NOW - 3 * DAY }),
+  ];
+  const quiet = chatItem('quiet-for-ten-days', { latestMessageAt: NOW - 10 * DAY });
+
+  it('keeps a conversation quiet for seven days in Focus and orders Settled by settle time', () => {
+    const items = [...settledItems, quiet];
+    const layout = layoutOf(items);
+    const buckets = buildSidebarUpdatedBuckets(items, 'status', NOW, layout);
+    expect(buckets.map((bucket) => [bucket.key, bucket.items.map((item) => item.id)])).toEqual([
+      ['focus', ['quiet-for-ten-days']],
+      ['settled', ['settled-recently', 'settled-earlier']],
+    ]);
+  });
+
+  it('renders Settled in the layout order instead of re-ranking it by activity', () => {
+    const items = [...settledItems, quiet];
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const listRoot = createRoot(container);
+    flushSync(() => {
+      listRoot.render(
+        React.createElement(SidebarUpdatedSessionList, {
+          items,
+          now: new Date(NOW),
+          grouping: 'status',
+          statusTiers: layoutOf(items),
+          collapsedBuckets: { settled: false },
+        })
+      );
+    });
+    const ids = Array.from(container.querySelectorAll('[data-sidebar-updated-id]')).map((row) =>
+      row.getAttribute('data-sidebar-updated-id')
+    );
+    expect(ids).toEqual(['quiet-for-ten-days', 'settled-recently', 'settled-earlier']);
+    flushSync(() => listRoot.unmount());
+    container.remove();
+  });
+
+  it('moves settled conversations out of the Updated list into one Settled section at the end', () => {
+    const items = [chatItem('fresh', { latestMessageAt: NOW }), ...settledItems, quiet];
+    const layout = layoutOf(items);
+    expect(
+      buildSidebarUpdatedBuckets(items, 'recency', NOW, layout).map((bucket) => [
+        bucket.key,
+        bucket.items.map((item) => item.id),
+      ])
+    ).toEqual([
+      ['all', ['fresh', 'quiet-for-ten-days']],
+      ['settled', ['settled-recently', 'settled-earlier']],
+    ]);
+    // The Workspace organize mode renders the Settled section on its own.
+    expect(
+      buildSidebarUpdatedBuckets(items, 'settled', NOW, layout).map((bucket) => [
+        bucket.key,
+        bucket.items.map((item) => item.id),
+      ])
+    ).toEqual([['settled', ['settled-recently', 'settled-earlier']]]);
+  });
+
+  it('marks idle rows from the layout in the Status view and from the shared rule elsewhere', () => {
+    const working = chatItem('quiet-but-working', {
+      latestMessageAt: NOW - 10 * DAY,
+      isWorking: true,
+    });
+    const items = [...settledItems, quiet, working, chatItem('fresh', { latestMessageAt: NOW })];
+    const layout = layoutOf(items);
+    const sessions = items.map(toStatusViewSession);
+    expect([...sidebarIdleSessionIds(layout, sessions, 'status', NOW)]).toEqual([
+      'quiet-for-ten-days',
+    ]);
+    expect([...sidebarIdleSessionIds(layout, sessions, 'workspace', NOW)]).toEqual([
+      'quiet-for-ten-days',
+    ]);
+  });
+});
 
 // Tier rules and their order are the shared golden vectors
 // (packages/shared/src/status-view/vectors); these cover the sidebar adapter.
@@ -297,6 +406,26 @@ describe('Status view row actions', () => {
     return row!;
   }
 
+  it('shows activity on folded Focus and keeps Later and Settled activity on the rows', () => {
+    const items = statusItems.map((item) => ({
+      ...item,
+      isWorking: item.id === 'later-row',
+      hasUnreadMessages: item.id === 'focus-row' || item.id === 'settled-row',
+    }));
+    renderList({ items, collapsedBuckets: { focus: true }, onToggleBucket: () => {} });
+
+    const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
+    expect(headers.map((header) => header.textContent)).toEqual(['Focus', 'Later1', 'Settled1']);
+    expect(headers[0]?.querySelector('[data-session-unread-dot]')).not.toBeNull();
+    for (const header of headers.slice(1)) {
+      expect(header.querySelector('[data-sidebar-group-activity]')).toBeNull();
+    }
+
+    renderList({ items });
+    expect(rowOf('later-row').querySelector('[data-working-grid]')).not.toBeNull();
+    expect(rowOf('settled-row').querySelector('[data-session-unread-dot]')).not.toBeNull();
+  });
+
   it('dismisses the session info card while the row menu is open', () => {
     vi.useFakeTimers();
     renderList({ onSnoozeItem: vi.fn() });
@@ -356,6 +485,67 @@ describe('Status view row actions', () => {
     const row = rowOf('focus-row');
     expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
     expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+  });
+
+  it('gives the Updated list a collapsed Settled section with the Settled row actions', () => {
+    const items = statusItems.map((item) =>
+      item.id === 'settled-row' ? { ...item, subtitle: 'lody-app' } : item
+    );
+    const statusTiers = layoutOf(items);
+    const onToggleBucket = vi.fn();
+    renderList({
+      items,
+      grouping: 'recency',
+      collapsedBuckets: undefined,
+      statusTiers,
+      onToggleBucket,
+    });
+    const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
+    expect(headers.map((header) => header.textContent)).toEqual(['Chats', 'Settled1']);
+    expect(container!.querySelector('[data-sidebar-updated-id="settled-row"]')).toBeNull();
+
+    renderList({
+      items,
+      grouping: 'recency',
+      collapsedBuckets: { settled: false },
+      statusTiers,
+      onMoveItemToFocus: vi.fn(),
+    });
+    const settledRow = rowOf('settled-row');
+    expect(settledRow.textContent).toContain('lody-app');
+    expect(settledRow.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+    expect(settledRow.querySelector('button[aria-label="Settle"]')).toBeNull();
+    flushSync(() => {
+      settledRow.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+      );
+    });
+    expect(document.body.querySelector('[role="menu"]')?.textContent).toContain('Move to Focus');
+  });
+
+  it('draws a quiet idle mark only while the row shows no status', () => {
+    const items = statusItems.map((item) =>
+      item.id === 'later-row' ? { ...item, hasUnreadMessages: true } : item
+    );
+    flushSync(() => {
+      root?.render(
+        React.createElement(
+          SidebarIdleSessionsContext.Provider,
+          { value: new Set(['focus-row', 'later-row']) },
+          React.createElement(SidebarUpdatedSessionList, {
+            items,
+            now: new Date(NOW),
+            grouping: 'status',
+            collapsedBuckets: { later: false },
+          })
+        )
+      );
+    });
+    const idle = rowOf('focus-row').querySelector('[data-session-idle]');
+    expect(idle?.getAttribute('aria-label')).toBe('Idle');
+    expect(idle?.getAttribute('title')).toBe('Quiet for 7 days');
+    expect(rowOf('later-row').querySelector('[data-session-idle]')).toBeNull();
+    expect(rowOf('later-row').querySelector('[data-session-unread-dot]')).not.toBeNull();
   });
 
   it('parks the snooze countdown last in the row trailing cluster', () => {

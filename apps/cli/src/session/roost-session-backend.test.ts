@@ -562,3 +562,39 @@ it('propagates a new-owner query failure without a legacy whole-history fallback
     await services.dispose?.();
   }
 });
+
+it('clamps oversized directory page limits on the Roost RPC reader', async () => {
+  const doc = { sessionId: 'clamped-rpc-reader' } as SessionDocument;
+  const seenLimits: number[] = [];
+  const services = createRoostRpcSessionServices(doc, {
+    read: async (query) => {
+      const parsed = SessionHistoryReadQuerySchema.parse(query);
+      if (parsed.kind !== 'readLatestPage' && parsed.kind !== 'readOlderPage')
+        throw new Error(`Unexpected ${parsed.kind}`);
+      seenLimits.push(parsed.limit);
+      return {
+        type: 'session/history-read_response',
+        sessionId: doc.sessionId,
+        success: true,
+        historyRevision: 1,
+        result: {
+          startPosition: 0,
+          totalCount: 1,
+          rows: [],
+          hasMoreOlder: false,
+          cursor: null,
+        },
+      };
+    },
+    write: async () => {
+      throw new Error('read-only');
+    },
+  });
+  try {
+    await services.sessionData.history.readLatestDirectoryPage!(8000);
+    await services.sessionData.history.readOlderDirectoryPage!('cursor-1', 8000);
+    expect(seenLimits).toEqual([500, 500]);
+  } finally {
+    await services.dispose?.();
+  }
+});

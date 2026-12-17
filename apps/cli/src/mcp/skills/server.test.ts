@@ -1,4 +1,8 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
 import { Effect } from 'effect';
@@ -64,6 +68,22 @@ async function readText(client: Client, uri: string): Promise<string> {
   return z.object({ text: z.string() }).parse(result.contents[0]).text;
 }
 
+const EXTERNAL_LINK_SCHEMES = new Set(['http:', 'https:', 'lody:']);
+
+async function collectRelativeFiles(rootDir: string, prefix = ''): Promise<string[]> {
+  const entries = await readdir(path.join(rootDir, prefix), { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      files.push(...(await collectRelativeFiles(rootDir, rel)));
+    } else if (entry.isFile()) {
+      files.push(rel);
+    }
+  }
+  return files.sort();
+}
+
 describe('Lody Skills MCP server contract', () => {
   it('discovers complete manifests without loading bodies and serves the exact advertised bytes', async () => {
     const { client } = await fixture();
@@ -71,29 +91,78 @@ describe('Lody Skills MCP server contract', () => {
       {}
     );
     expect(client.getServerCapabilities()?.resources).toBeDefined();
+    expect(client.getInstructions()).toContain('skill://lody/SKILL.md');
     const listed = await client.request({ method: 'skills/list', params: {} }, listingSchema);
-    expect(listed.skills).toHaveLength(2);
-    const entry = skillEntrySchema.parse(listed.skills[0]);
-    const fetched = await client.request(
-      { method: 'skills/get', params: { uri: entry.uri } },
-      z.object({ skill: skillEntrySchema })
-    );
-    expect(fetched.skill).toEqual(entry);
+    expect(listed.skills.map((skill) => skill.uri)).toEqual([
+      'skill://lody-automations/SKILL.md',
+      'skill://genui/SKILL.md',
+      'skill://lody/SKILL.md',
+    ]);
     const resourceUris = new Set((await client.listResources()).resources.map((file) => file.uri));
-    for (const file of entry.resources) {
-      expect(resourceUris.has(file.uri)).toBe(true);
-      const result = await client.readResource({ uri: file.uri });
-      const content = z.object({ uri: z.string(), text: z.string() }).parse(result.contents[0]);
-      expect(content.uri).toBe(file.uri);
-      expect(Buffer.byteLength(content.text)).toBe(file.size);
-      expect(`sha256:${createHash('sha256').update(content.text).digest('hex')}`).toBe(file.digest);
-      if (file.uri.endsWith('.md')) {
-        for (const link of content.text.matchAll(/\]\(([^)]+)\)/g)) {
-          const target = new URL(z.string().parse(link[1]), file.uri).href;
-          expect(resourceUris.has(target), `Unreachable skill link: ${target}`).toBe(true);
-          expect((await client.readResource({ uri: target })).contents.length).toBeGreaterThan(0);
+    for (const rawEntry of listed.skills) {
+      const entry = skillEntrySchema.parse(rawEntry);
+      const fetched = await client.request(
+        { method: 'skills/get', params: { uri: entry.uri } },
+        z.object({ skill: skillEntrySchema })
+      );
+      expect(fetched.skill).toEqual(entry);
+      for (const file of entry.resources) {
+        expect(resourceUris.has(file.uri)).toBe(true);
+        const result = await client.readResource({ uri: file.uri });
+        const content = z.object({ uri: z.string(), text: z.string() }).parse(result.contents[0]);
+        expect(content.uri).toBe(file.uri);
+        expect(Buffer.byteLength(content.text)).toBe(file.size);
+        expect(`sha256:${createHash('sha256').update(content.text).digest('hex')}`).toBe(
+          file.digest
+        );
+        if (file.uri.endsWith('.md')) {
+          for (const link of content.text.matchAll(/\]\(([^)]+)\)/g)) {
+            const rawTarget = z.string().parse(link[1]);
+            const resolved = new URL(rawTarget, file.uri);
+            if (EXTERNAL_LINK_SCHEMES.has(resolved.protocol)) continue;
+            expect(resolved.protocol, `Unexpected link scheme in ${file.uri}: ${rawTarget}`).toBe(
+              'skill:'
+            );
+            resolved.hash = '';
+            const target = resolved.href;
+            expect(resourceUris.has(target), `Unreachable skill link: ${target}`).toBe(true);
+            expect((await client.readResource({ uri: target })).contents.length).toBeGreaterThan(0);
+          }
         }
       }
+    }
+    const lodyEntry = listed.skills.find((skill) => skill.frontmatter.name === 'lody');
+    expect(lodyEntry?.resources.map((file) => file.uri)).toEqual([
+      'skill://lody/SKILL.md',
+      'skill://lody/references/agents-roles-and-mcp.md',
+      'skill://lody/references/best-practices.md',
+      'skill://lody/references/mental-model.md',
+      'skill://lody/references/orchestration-schedules-and-team.md',
+      'skill://lody/references/sessions-ui-and-collab.md',
+      'skill://lody/references/source-and-troubleshooting.md',
+    ]);
+  });
+
+  it('keeps the bundled lody skill in sync with the skills submodule when checked out', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..');
+    const submoduleLodyDir = path.join(repoRoot, 'skills/skills/lody');
+    if (!existsSync(path.join(submoduleLodyDir, 'SKILL.md'))) return;
+
+    const { client } = await fixture();
+    const { skill } = await client.request(
+      { method: 'skills/get', params: { uri: 'skill://lody/SKILL.md' } },
+      z.object({ skill: skillEntrySchema })
+    );
+    const submoduleFiles = await collectRelativeFiles(submoduleLodyDir);
+    const bundledFiles = skill.resources
+      .map((file) => file.uri.replace(/^skill:\/\/lody\//, ''))
+      .sort();
+    expect(bundledFiles).toEqual(submoduleFiles);
+
+    for (const rel of submoduleFiles) {
+      const expected = await readFile(path.join(submoduleLodyDir, rel), 'utf8');
+      const actual = await readText(client, `skill://lody/${rel}`);
+      expect(actual, `Bundled lody skill drifted from skills/skills/lody/${rel}`).toBe(expected);
     }
   });
 
@@ -167,6 +236,7 @@ describe('Lody Skills MCP server contract', () => {
       'file:///etc/passwd',
       'skill://lody-automations/../../AGENTS.md',
       'skill://lody-automations/%2e%2e/AGENTS.md',
+      'skill://lody/../../AGENTS.md',
     ]) {
       await expect(
         client.request({ method: 'skills/get', params: { uri } }, z.object({}))

@@ -16,5 +16,5 @@ PR: https://github.com/LodyAI/Lody/pull/598
 
 [侧边栏](../../../../packages/components/src/components/loro-sidebar.tsx)把既有的
 命令面板状态置为打开，因此重复触发是幂等的。它没有新增路由，也没有合成键盘事件。
-[Spec](../../../../specs/sidebar-search.md)记录了所要求的位置与行为。验证结果与任何
+Spec记录了所要求的位置与行为。验证结果与任何
 环境限制记录在 PR 中。

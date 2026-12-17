@@ -27,7 +27,8 @@ const binding = {
   installationId: range(64, 32).toString('hex'),
 };
 const purposes = [
-  'signing-private-key',
+  'signature-seed',
+  'transport-private-key',
   'encryption-private-key',
   'device-credential',
   'installed-epoch-key',

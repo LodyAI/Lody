@@ -34,6 +34,7 @@ import {
   Exit,
   Fiber,
   Layer,
+  Queue,
   References,
   Ref,
   Option,
@@ -56,6 +57,7 @@ const formatErrorMessage = (error: unknown): string =>
  * child, a real signal, or the host platform.
  */
 export interface NodeProcessApi {
+  readonly spawnIpcChild: typeof spawnIpcChild;
   readonly platform: NodeJS.Platform;
   /** Application-owned observation; never grants signal authority by itself. */
   readonly observeTree?: (tree: ProcessTree) => void;
@@ -77,7 +79,12 @@ export interface NodeProcessApi {
    * enumerate them. Scans the whole process table, so it is for the rare
    * check after a bounded wait, never for a polling loop.
    */
-  readonly listProcessGroup?: (pgid: number) => readonly ProcessGroupMember[] | null;
+  readonly listProcessGroup?: (
+    pgid: number,
+    signal?: AbortSignal
+  ) => readonly ProcessGroupMember[] | null | Promise<readonly ProcessGroupMember[] | null>;
+  /** Optional `/proc` reader override for deterministic Linux process-table tests. */
+  readonly readProcFile?: (filePath: string) => string | null;
 }
 
 export interface ProcessGroupMember {
@@ -180,24 +187,94 @@ const listLinuxProcessGroup = (pgid: number): readonly ProcessGroupMember[] | nu
   return members;
 };
 
-/** Other POSIX hosts (macOS): one bounded `ps` over every process. */
-const listPsProcessGroup = (pgid: number): readonly ProcessGroupMember[] | null => {
-  const result = spawn.sync('ps', ['-axo', 'pid=,pgid=,stat='], {
-    encoding: 'buffer',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 2_000,
+const PS_PROCESS_GROUP_TIMEOUT_MS = 2_000;
+const PS_PROCESS_GROUP_MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+
+/** Other POSIX hosts (macOS): one async bounded `ps` over every process without blocking the event loop. */
+const listPsProcessGroup = (
+  pgid: number,
+  signal?: AbortSignal
+): Promise<readonly ProcessGroupMember[] | null> => {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ChildProcess;
+    try {
+      child = spawn('ps', ['-axo', 'pid=,pgid=,stat='], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    const killChild = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already exited or inaccessible.
+      }
+    };
+
+    const finish = (value: readonly ProcessGroupMember[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish(null);
+    };
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish(null);
+    }, PS_PROCESS_GROUP_TIMEOUT_MS);
+    timer.unref?.();
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > PS_PROCESS_GROUP_MAX_STDOUT_BYTES) {
+        killChild();
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    child.once('error', () => {
+      finish(null);
+    });
+
+    child.once('close', (code, exitSignal) => {
+      if (settled) return;
+      if (code !== 0 || exitSignal !== null) {
+        finish(null);
+        return;
+      }
+      const stdout = Buffer.concat(chunks).toString('utf8');
+      const members: ProcessGroupMember[] = [];
+      for (const line of stdout.split('\n')) {
+        const [pid, group, state] = line.trim().split(/\s+/u);
+        if (!pid || !state || Number(group) !== pgid) continue;
+        members.push({ pid: Number(pid), zombie: state.startsWith('Z') });
+      }
+      finish(members);
+    });
   });
-  if (result.error || result.status !== 0) return null;
-  const members: ProcessGroupMember[] = [];
-  for (const line of result.stdout.toString('utf8').split('\n')) {
-    const [pid, group, state] = line.trim().split(/\s+/u);
-    if (!pid || !state || Number(group) !== pgid) continue;
-    members.push({ pid: Number(pid), zombie: state.startsWith('Z') });
-  }
-  return members;
 };
 
 export const nodeProcessLive: NodeProcessApi = {
+  spawnIpcChild: (spec) => spawnIpcChild(spec),
   platform: process.platform,
   spawn: (command, args, options) => {
     if (process.platform !== 'win32') return spawn(command, [...args], options);
@@ -219,9 +296,11 @@ export const nodeProcessLive: NodeProcessApi = {
   kill: (pid, signal) => {
     process.kill(pid, signal);
   },
-  listProcessGroup: (pgid) => {
+  listProcessGroup: (pgid, signal) => {
     if (process.platform === 'win32') return null;
-    return process.platform === 'linux' ? listLinuxProcessGroup(pgid) : listPsProcessGroup(pgid);
+    return process.platform === 'linux'
+      ? listLinuxProcessGroup(pgid)
+      : listPsProcessGroup(pgid, signal);
   },
 };
 
@@ -306,8 +385,18 @@ export const TREE_POLL_INTERVAL = Duration.millis(20);
 export const MEMBER_SCAN_DELAY = Duration.millis(250);
 export const TASKKILL_DEADLINE = Duration.seconds(10);
 const TREE_POLL_INTERVAL_MS = Duration.toMillis(TREE_POLL_INTERVAL);
-/** taskkill exit status when no process matched the pid. */
+/**
+ * taskkill exit status when no process matched the pid. A graceful `/T` also
+ * exits with 128 when it leaves the root alive because "one or more child
+ * processes of this process were still running", so the status alone does not
+ * prove the tree is gone.
+ */
 const TASKKILL_NOT_FOUND = 128;
+/**
+ * How long a root that taskkill did not find may take to show up as exited. The
+ * exit reaches Node through its event loop, moments after the process ended.
+ */
+export const EXIT_RECORD_WAIT = Duration.millis(250);
 
 export const hasExited = (child: ChildProcess): boolean =>
   (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
@@ -351,14 +440,17 @@ export const posixGroupTree = (np: NodeProcessApi, pgid: number): ProcessTree =>
     isAlive,
     ...(listMembers
       ? {
-          hasRunningMembers: Effect.suspend(() => {
-            const members = listMembers(pgid);
+          hasRunningMembers: Effect.gen(function* () {
+            const members = yield* Effect.tryPromise({
+              try: (signal) => Promise.resolve(listMembers(pgid, signal)),
+              catch: () => null,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
             if (members === null || members.some((member) => !member.zombie)) {
-              return Effect.succeed(true);
+              return true;
             }
             // Nothing visible: the group emptied after the wait, or a member is
             // hidden from this user (`hidepid`). Only the kernel can tell.
-            return members.length > 0 ? Effect.succeed(false) : isAlive;
+            return members.length > 0 ? false : yield* isAlive;
           }),
         }
       : {}),
@@ -410,6 +502,11 @@ export const childTree = (child: ChildProcess): ProcessTree => {
  * group; Windows `taskkill /T` walks its tree. The caller owns the authority for
  * this pid, which can be reused once the process exits. A pid of 1 or less
  * (init, our own group, every process) is never signalled.
+ *
+ * A taskkill status of 128 always reads as gone here, unlike in `windowsTree`:
+ * a bare pid has no identity, so a probe after a real "not found" could see a
+ * process that reused the pid, and escalating would force-kill it. A root that
+ * a graceful `/T` left running behind a child therefore still reads as gone.
  */
 export const pidTree = (np: NodeProcessApi, pid: number): ProcessTree => {
   const description = `process ${pid}`;
@@ -545,6 +642,13 @@ const runTaskkill = Effect.fnUntraced(function* (np: NodeProcessApi, args: reado
  * `taskkill /T` walks the tree from the root at call time. A descendant whose
  * parent already exited is no longer reachable from it; only a Job Object
  * could contain that case, and this tree does not claim to.
+ *
+ * A taskkill status of 128 reads as gone only once Node has recorded the
+ * root's exit. A root that taskkill really did not find has exited, but Node
+ * may not have recorded it yet; failing at once would escalate to `/F` on a pid
+ * that Node is about to release for reuse, so the signal waits up to
+ * `EXIT_RECORD_WAIT` for the record. A root still unrecorded afterwards is
+ * taken to be running, and the signal fails.
  */
 export const windowsTree = (
   np: NodeProcessApi,
@@ -567,7 +671,13 @@ export const windowsTree = (
           ...(force ? ['/F'] : []),
         ]).pipe(Effect.mapError((cause) => signalFailed(description, signal, cause)));
         if (code === 0) return 'delivered' as const;
-        if (code === TASKKILL_NOT_FOUND) return 'gone' as const;
+        if (code === TASKKILL_NOT_FOUND) {
+          const recorded = yield* pollWithin(
+            Effect.sync(() => (hasExited(root) ? Option.some(true) : Option.none())),
+            EXIT_RECORD_WAIT
+          );
+          if (Option.isSome(recorded)) return 'gone' as const;
+        }
         return yield* Effect.fail(
           signalFailed(description, signal, new Error(`taskkill exited with status ${code}`))
         );
@@ -581,10 +691,10 @@ export const windowsTree = (
  */
 export const childProcessTree = (
   child: ChildProcess,
-  options: { readonly processGroup: boolean }
+  options: { readonly processGroup: boolean; readonly singleProcessOnly?: boolean }
 ): Effect.Effect<ProcessTree, never, NodeProcess> =>
   Effect.map(NodeProcess, (np) => {
-    if (!hasPid(child)) return childTree(child);
+    if (!hasPid(child) || options.singleProcessOnly === true) return childTree(child);
     if (np.platform === 'win32') return windowsTree(np, child);
     return options.processGroup ? posixGroupTree(np, child.pid) : childTree(child);
   });
@@ -689,6 +799,12 @@ export interface SpawnSpec {
    * from the root pid instead.
    */
   readonly processGroup: boolean;
+  /**
+   * Terminate only the spawned root PID (never `taskkill /T` or a POSIX process
+   * group) and deliver stdin EOF before signalling. Used for thin connector
+   * proxies that may cold-start a shared detached service on Windows.
+   */
+  readonly singleProcessOnly?: boolean;
   /**
    * Windows only: start the child `detached`, with its own hidden console, so
    * it outlives the console that launched it (a daemon started from a
@@ -868,7 +984,10 @@ const acquireProcess = Effect.fnUntraced(function* (
     },
     catch: spawnFailed,
   });
-  const tree = yield* childProcessTree(child, { processGroup });
+  const tree = yield* childProcessTree(child, {
+    processGroup,
+    singleProcessOnly: spec.singleProcessOnly,
+  });
   try {
     np.observeTree?.(tree);
   } catch (cause) {
@@ -881,7 +1000,26 @@ const acquireProcess = Effect.fnUntraced(function* (
     started: Deferred.await(started),
     exited: Deferred.await(exited),
     closed: Deferred.await(closed),
-    terminate: (policy) => terminateTree(tree, policy),
+    terminate: (policy) =>
+      spec.singleProcessOnly
+        ? Effect.gen(function* () {
+            try {
+              const stdin = child.stdin;
+              if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+                stdin.end();
+              }
+            } catch {
+              // Best-effort EOF before signalling the owned connector PID.
+            }
+            if (
+              policy.graceMs > 0 &&
+              (yield* waitUntilGone(tree, Math.min(policy.graceMs, 3000)))
+            ) {
+              return;
+            }
+            yield* terminateTree(tree, policy);
+          })
+        : terminateTree(tree, policy),
   } satisfies ManagedProcess;
 });
 
@@ -1185,6 +1323,86 @@ export const spawnProcess = Effect.fnUntraced(function* (
   return (handle as ProcessHandleWithDetails)[processDetails];
 });
 
+export class ProcessIpcError extends Data.TaggedError('ProcessIpcError')<{ cause: unknown }> {}
+
+export const spawnIpcChild = Effect.fnUntraced(function* (spec: {
+  command: string;
+  args: readonly string[];
+  options?: Pick<SpawnOptions, 'cwd' | 'env' | 'windowsHide'>;
+}) {
+  const inbox = yield* Queue.bounded<unknown, ProcessIpcError | Cause.Done>(256);
+  const lines: string[] = [];
+  let bytes = 0;
+  const capture = (source: NodeJS.ReadableStream | null) => {
+    let pending = Buffer.alloc(0);
+    const flush = () => {
+      let line = pending.toString('utf8');
+      if (Buffer.byteLength(line) > 16384) {
+        const encoded = Buffer.from(line);
+        let end = 16384;
+        while ((encoded.readUInt8(end) & 0xc0) === 0x80) end--;
+        line = encoded.toString('utf8', 0, end);
+      }
+      pending = Buffer.alloc(0);
+      lines.push(line);
+      bytes += Buffer.byteLength(line);
+      while (lines.length > 500 || bytes > 262144) bytes -= Buffer.byteLength(lines.shift()!);
+    };
+    source
+      ?.on('data', (chunk: Buffer) => {
+        let start = 0;
+        while (start < chunk.length) {
+          const end = chunk.indexOf(10, start);
+          const limit = Math.min(end < 0 ? chunk.length : end, start + 16384 - pending.length);
+          if (limit > start) pending = Buffer.concat([pending, chunk.subarray(start, limit)]);
+          if (end < 0) break;
+          flush();
+          start = end + 1;
+        }
+      })
+      .once('end', () => {
+        if (pending.length) flush();
+      });
+  };
+  const managed = yield* spawnProcess({
+    ...spec,
+    processGroup: true,
+    options: { ...spec.options, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] },
+    onSpawned(child) {
+      capture(child.stdout);
+      capture(child.stderr);
+      child.on('message', (message) => {
+        if (!Queue.offerUnsafe(inbox, message))
+          Queue.failCauseUnsafe(
+            inbox,
+            Cause.fail(new ProcessIpcError({ cause: new Error('IPC receive backlog exceeded') }))
+          );
+      });
+      child.once('error', (cause) =>
+        Queue.failCauseUnsafe(inbox, Cause.fail(new ProcessIpcError({ cause })))
+      );
+      child.once('disconnect', () => Queue.endUnsafe(inbox));
+      child.once('close', () => Queue.endUnsafe(inbox));
+    },
+  });
+  return {
+    pid: yield* managed.started,
+    messages: Stream.fromQueue(inbox),
+    exit: managed.closed,
+    ringBuffer: Effect.sync((): readonly string[] => lines.slice()),
+    send: (message: Parameters<ChildProcess['send']>[0]) =>
+      Effect.callback<void, ProcessIpcError>((resume) => {
+        try {
+          managed.child.send(message, (error) =>
+            resume(error ? Effect.fail(new ProcessIpcError({ cause: error })) : Effect.void)
+          );
+        } catch (cause) {
+          resume(Effect.fail(new ProcessIpcError({ cause })));
+        }
+      }),
+  };
+});
+
 // ---- command --------------------------------------------------
 
 /** Node's `execFile` default, so migrated callers keep their output ceiling. */
@@ -1215,6 +1433,8 @@ export interface CommandSpec {
   readonly timeout?: Duration.Input;
   /** Combined ceiling per stream; exceeding it fails with `CommandOutputTooLarge`. */
   readonly maxOutputBytes?: number;
+  /** Completes early with exit 0 when stdout matches; Scope still terminates the tree under `abandonPolicy`. */
+  readonly completeWhenStdout?: (stdout: Buffer) => boolean;
   /** Runs right after the OS call, for a caller that must record the pid. */
   readonly onSpawned?: (child: ChildProcess) => void;
   /**
@@ -1296,7 +1516,7 @@ export const runCommand = (
           onSpawned: spec.onSpawned,
         },
         spec.abandonPolicy ?? ABANDONED_COMMAND_POLICY,
-        true
+        spec.completeWhenStdout === undefined
       );
       const handle = yield* spawner.spawn(command).pipe(
         Effect.catchCause((cause) =>
@@ -1313,8 +1533,10 @@ export const runCommand = (
           )
         )
       );
+      const early = spec.completeWhenStdout ? yield* Deferred.make<CommandOutput>() : undefined;
       const collect = Effect.fnUntraced(function* (
-        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>
+        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
+        onSnapshot?: (stdout: Buffer) => boolean
       ) {
         let bytes = 0;
         const chunks: Buffer[] = [];
@@ -1329,6 +1551,20 @@ export const runCommand = (
                 })
               );
             chunks.push(Buffer.from(chunk));
+            if (onSnapshot && early) {
+              const snapshot = Buffer.concat(chunks);
+              if (onSnapshot(snapshot)) {
+                Deferred.doneUnsafe(
+                  early,
+                  Effect.succeed({
+                    code: 0,
+                    signal: null,
+                    stdout: snapshot,
+                    stderr: Buffer.alloc(0),
+                  })
+                );
+              }
+            }
             return Effect.void;
           })
         ).pipe(
@@ -1355,7 +1591,7 @@ export const runCommand = (
       }
       const wait = Effect.gen(function* () {
         const [stdout, stderr] = yield* Effect.all(
-          [collect(handle.stdout), collect(handle.stderr)],
+          [collect(handle.stdout, spec.completeWhenStdout), collect(handle.stderr)],
           { concurrency: 'unbounded' }
         );
         const exit = yield* processDetails in handle
@@ -1373,8 +1609,9 @@ export const runCommand = (
             );
         return { ...exit, stdout, stderr };
       });
+      const outcome = early ? Effect.raceFirst(wait, Deferred.await(early)) : wait;
       return yield* spec.timeout
-        ? wait.pipe(
+        ? outcome.pipe(
             Effect.timeoutOrElse({
               duration: spec.timeout,
               orElse: () =>
@@ -1386,7 +1623,7 @@ export const runCommand = (
                 ),
             })
           )
-        : wait;
+        : outcome;
     })
   );
 
@@ -1498,6 +1735,64 @@ export const probePid = (pid: number): Effect.Effect<PidState, never, NodeProces
 /** Whether any process has this pid, including one owned by another user. */
 export const isPidAlive = (pid: number): Effect.Effect<boolean, never, NodeProcess> =>
   Effect.map(probePid(pid), (state) => state !== 'missing');
+
+/** Extract field 22 (`starttime`) from `/proc/<pid>/stat`, parsing past the last `)`. */
+export const parseLinuxProcStatStarttime = (stat: string): string | null => {
+  const rparen = stat.lastIndexOf(')');
+  if (rparen < 0) return null;
+  const rest = stat.slice(rparen + 1).trim();
+  if (!rest) return null;
+  const starttime = rest.split(/\s+/u)[19];
+  return starttime && /^\d+$/u.test(starttime) ? starttime : null;
+};
+
+const formatLinuxProcStartIdentity = (stat: string, bootId: string): string | null => {
+  const starttime = parseLinuxProcStatStarttime(stat);
+  const trimmedBootId = bootId.trim();
+  return starttime && trimmedBootId ? `${trimmedBootId}:${starttime}` : null;
+};
+
+const PROCESS_START_IDENTITY_TIMEOUT = Duration.seconds(2);
+
+/**
+ * Stable per-process start identity for PID-reuse detection, or `null` when
+ * unavailable on the current platform or the process does not exist.
+ */
+export const readProcessStartIdentity = Effect.fnUntraced(function* (
+  pid: number
+): Effect.fn.Return<string | null, never, NodeProcess | ChildProcessSpawner.ChildProcessSpawner> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const np = yield* NodeProcess;
+  if (np.platform === 'linux') {
+    const readProc = (filePath: string): string | null => {
+      try {
+        return np.readProcFile ? np.readProcFile(filePath) : readFileSync(filePath, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const stat = readProc(`/proc/${pid}/stat`);
+    const bootId = readProc('/proc/sys/kernel/random/boot_id');
+    return stat !== null && bootId !== null ? formatLinuxProcStartIdentity(stat, bootId) : null;
+  }
+  if (np.platform === 'darwin') {
+    const result = yield* Effect.result(
+      runCommand({
+        command: 'ps',
+        args: ['-o', 'lstart=', '-p', String(pid)],
+        timeout: PROCESS_START_IDENTITY_TIMEOUT,
+        maxOutputBytes: 4096,
+        abandonPolicy: READ_ONLY_ABANDON_POLICY,
+      })
+    );
+    if (Result.isFailure(result)) return null;
+    const { code, signal, stdout } = result.success;
+    if (code !== 0 || signal !== null) return null;
+    const lstart = stdout.toString('utf8').trim();
+    return lstart && !lstart.includes('\n') ? lstart : null;
+  }
+  return null;
+});
 
 // ---- promise facades ----------------------------------------------------
 
@@ -1751,3 +2046,13 @@ export const isPidAliveSyncLegacy = (pid: number, options: ProcessFacadeOptions 
  */
 export const probePidSyncLegacy = (pid: number, options: ProcessFacadeOptions = {}): PidState =>
   runSyncSquashed(Effect.provide(probePid(pid), processLayer(options)));
+
+/**
+ * @deprecated Only for unmigrated Promise callers. Compose
+ * readProcessStartIdentity in new Effect workflows and execute at the owning
+ * application entry point.
+ */
+export const readProcessStartIdentityLegacy = (
+  pid: number,
+  options: ProcessFacadeOptions = {}
+): Promise<string | null> => makeProcessRunnerLegacy(options)(readProcessStartIdentity(pid));

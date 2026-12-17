@@ -4,15 +4,37 @@ import { mapWithConcurrency } from '../bounded-concurrency';
 /** Same bound as `lody export`: syncing many rooms at once floods the Streams backend. */
 const PREPARE_CONCURRENCY = 4;
 import type { LoroDoc } from 'loro-crdt';
+import type { Flock } from '@loro-dev/flock-wasm';
 import type { JsonObject, LoroRepo } from 'loro-repo';
 import type { BundleWriter } from './bundle-file';
 import { classifyRoom, META_ROOM_ID, ROOST_ROOM_PREFIX } from './codecs';
 import type { BundleManifest, BundleSource } from './manifest';
 
+/**
+ * Workspace Meta as raw Flock bytes. Under native Workspace Meta it is the
+ * engine's room, and the repo holds no Meta Flock of its own.
+ */
+export type BundleMeta = {
+  exportFile(): Promise<Uint8Array>;
+  /** Applies `edit` to the current Meta and makes the result durable. */
+  update(edit: (meta: Flock) => Promise<void>): Promise<void>;
+};
+
+/** The repo's own Meta Flock (legacy Workspace Meta). */
+export const repoMeta = (repo: LoroRepo<JsonObject>): BundleMeta => ({
+  exportFile: async () => repo.getMeta().exportFile(),
+  async update(edit) {
+    await edit(repo.getMeta());
+    await repo.persistMetaNow();
+  },
+});
+
 export type ExportProgress = { phase: 'meta' | 'docs' | 'flocks'; done: number; total: number };
 
 export type ExportWorkspaceBundleInput = {
   repo: LoroRepo<JsonObject>;
+  /** Defaults to the repo's own Meta Flock. */
+  meta?: BundleMeta;
   workspaceId: string;
   writer: BundleWriter;
   source: Omit<BundleSource, 'finishedAt'>;
@@ -55,7 +77,7 @@ export async function exportWorkspaceBundle(
   await check();
   await writer.addRoom(
     { id: META_ROOM_ID, model: 'meta', codec: 'meta/v1', encoding: 'flock-file/v1' },
-    repo.getMeta().exportFile()
+    await (input.meta ?? repoMeta(repo)).exportFile()
   );
   input.onProgress?.({ phase: 'meta', done: 1, total: 1 });
 
@@ -83,14 +105,23 @@ export async function exportWorkspaceBundle(
     await check();
     if (!prepared(entry.docId, docFailures)) continue;
     const doc = await repo.openDetachedDoc(entry.docId);
-    // After a successful sync an empty body is genuinely empty; Meta carries it.
-    if (doc.frontiers().length === 0) continue;
-    await writer.addRoom(
-      { id: entry.docId, model: 'loro', codec: room.codec, encoding: room.encoding },
-      doc.export({ mode: 'snapshot' })
-    );
-    if (room.codec === 'session/v1' && input.sessionBlobs)
-      await input.sessionBlobs(entry.docId.slice('session-'.length), doc, writer);
+    let empty = false;
+    try {
+      // After a successful sync an empty body is genuinely empty; Meta carries it.
+      if (doc.frontiers().length === 0) {
+        empty = true;
+      } else {
+        await writer.addRoom(
+          { id: entry.docId, model: 'loro', codec: room.codec, encoding: room.encoding },
+          doc.export({ mode: 'snapshot' })
+        );
+        if (room.codec === 'session/v1' && input.sessionBlobs)
+          await input.sessionBlobs(entry.docId.slice('session-'.length), doc, writer);
+      }
+    } finally {
+      doc.free();
+    }
+    if (empty) continue;
     if (room.codec === 'session/v1' && entry.meta.historyBackend === 'roost')
       await exportRoostTurns(entry.docId, input);
     input.onProgress?.({ phase: 'docs', done, total: docs.length });

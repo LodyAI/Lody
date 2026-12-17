@@ -15,6 +15,7 @@ import {
   mobileKeyboardActionAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  steerForceInterruptAtom,
   userAtom,
 } from '@/atoms';
 import {
@@ -41,12 +42,14 @@ import { isMobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { QueuedMessageBehaviorControl } from '@/components/settings/queued-message-behavior-control';
+import { MobileGitCommitIdentitySection } from '@/components/settings/git-commit-identity-setting';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
 // compiler links a theme file on its own and does not follow bundler aliases.
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
+import { MobileAppearanceSettings } from './mobile-appearance-settings';
 
 const styles = stylex.create({
   queuedBehavior: { width: '100%' },
@@ -107,6 +110,7 @@ export function MobileGeneralSettings() {
     sessionSidebarCodeChangesOnlyAtom
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
+  const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -604,6 +608,7 @@ export function MobileGeneralSettings() {
         upper={
           <>
             <MobileInlinePickerCoordinator>
+              <MobileAppearanceSettings part="basic" />
               {/* Notifications surface above the keyboard-action row because
             users come here far more often to fix "I'm not getting
             notifications" than to flip the return-key behavior. */}
@@ -710,6 +715,28 @@ export function MobileGeneralSettings() {
                     xstyle={styles.queuedBehavior}
                   />
                 </MobileSettingsRow>
+                {queuedMessageBehavior === 'guide' ? (
+                  <MobileSettingsRow
+                    label={t(
+                      'settings.general.sessions.queuedMessageBehavior.forceInterrupt.label',
+                      "Force interrupt and send when steering isn't supported"
+                    )}
+                    helper={t(
+                      'settings.general.sessions.queuedMessageBehavior.forceInterrupt.helper',
+                      'For protocols that do not support mid-run steering, cancel the active turn and send your message instead of waiting for it to finish.'
+                    )}
+                  >
+                    <Switch
+                      id="steer-force-interrupt-toggle"
+                      aria-label={t(
+                        'settings.general.sessions.queuedMessageBehavior.forceInterrupt.label',
+                        "Force interrupt and send when steering isn't supported"
+                      )}
+                      checked={steerForceInterrupt}
+                      onCheckedChange={setSteerForceInterrupt}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
                 <MobileSettingsRow
                   label={t(
                     'settings.general.sessions.codeOnlyLineChanges.label',
@@ -731,6 +758,8 @@ export function MobileGeneralSettings() {
                 />
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
+
+            <MobileGitCommitIdentitySection />
 
             {isElectron && (
               <MobileSettingsSection title={t('settings.general.autoLaunch.title', 'Startup')}>
@@ -799,6 +828,7 @@ export function MobileGeneralSettings() {
                 </MobileSettingsRowGroup>
               </MobileSettingsSection>
             )}
+            <MobileAppearanceSettings part="display" />
           </>
         }
       />

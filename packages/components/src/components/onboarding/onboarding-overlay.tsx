@@ -1,3 +1,4 @@
+import { MotionConfig } from 'framer-motion';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
@@ -15,6 +16,7 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { lodyAgentFeatureEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
@@ -178,6 +180,8 @@ export function OnboardingOverlay({
   const providerSetups = useAtomValue(getAllProviderSetupsAtom);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const retryProviderSetup = useSetAtom(cmdRetryProviderSetupAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const setLodyAgentSpotlightSeen = useSetAtom(lodyAgentSpotlightSeenAtom);
   const selectedSetupId =
     draft.provider?.kind === 'providerSetup' ? draft.provider.providerSetupId : null;
   const localMachineId = useAtomValue(localMachineIdAtom);
@@ -283,13 +287,16 @@ export function OnboardingOverlay({
 
   const completeOnboarding = useCallback(
     async (entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>) => {
+      if (lodyAgentEnabled) {
+        setLodyAgentSpotlightSeen(true);
+      }
       return onCompleted({
         entryPoint,
         sourceStep: phase,
         sourceStepDurationMs: analytics.durationSince(stepStartedAtRef.current),
       });
     },
-    [analytics, onCompleted, phase]
+    [analytics, lodyAgentEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
   );
 
   useEffect(() => {
@@ -401,17 +408,19 @@ export function OnboardingOverlay({
   };
 
   return (
-    <OnboardingStepsProvider steps={visibleSteps}>
-      <div {...stylex.props(styles.overlay)}>
-        <WindowDragStrip xstyle={styles.dragStrip} />
-        {phase === 'ceremony' ? (
-          <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
-        ) : (
-          <div {...stylex.props(styles.screen)}>
-            <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
-          </div>
-        )}
-      </div>
-    </OnboardingStepsProvider>
+    <MotionConfig reducedMotion="user">
+      <OnboardingStepsProvider steps={visibleSteps}>
+        <div {...stylex.props(styles.overlay)}>
+          <WindowDragStrip xstyle={styles.dragStrip} />
+          {phase === 'ceremony' ? (
+            <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
+          ) : (
+            <div {...stylex.props(styles.screen)}>
+              <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
+            </div>
+          )}
+        </div>
+      </OnboardingStepsProvider>
+    </MotionConfig>
   );
 }

@@ -1,4 +1,9 @@
-import { historicalContentIdentity, type DeviceKind, type Role } from '@lody/e2ee-core/protocol';
+import {
+  deviceIdOf,
+  historicalDeviceIdentity,
+  type DeviceKind,
+  type Role,
+} from '@lody/e2ee-core/protocol';
 import { Result } from 'effect';
 import { bytesToHex, type VerifiedLedgerHistory } from './e2ee-ledger-history';
 
@@ -17,8 +22,14 @@ export interface LedgerMemberOverview extends LedgerMemberLabel {
 
 /** One history row: who did what to whom, all from verified record fields. */
 export type LedgerEventSummary =
-  | { type: 'genesis'; actor: LedgerMemberLabel }
-  | { type: 'admitMember'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel }
+  | { type: 'genesis'; actor: LedgerMemberLabel; device: string }
+  | {
+      type: 'admitMember';
+      actor: LedgerMemberLabel | null;
+      member: LedgerMemberLabel;
+      /** The new member's first device. */
+      device: string;
+    }
   | { type: 'setRole'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel; role: Role }
   | { type: 'admitDevice'; actor: LedgerMemberLabel | null; device: string; kind: DeviceKind }
   | {
@@ -38,7 +49,34 @@ export type LedgerEventSummary =
       epoch: number;
     }
   | { type: 'removeMember'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel }
-  | { type: 'declareCapabilities'; actor: LedgerMemberLabel | null; capabilities: string };
+  | { type: 'declareCapabilities'; actor: LedgerMemberLabel | null; capabilities: string }
+  | {
+      /** Tag 12: a device revocation and the next epoch in one record. */
+      type: 'revokeDeviceAndPublishEpoch';
+      actor: LedgerMemberLabel | null;
+      device: string;
+      owner: LedgerMemberLabel | null;
+      epoch: number;
+    }
+  /** Tag 13: a checkpoint of the authorization state after `parentPosition`. */
+  | { type: 'checkpoint'; actor: LedgerMemberLabel | null; parentPosition: number }
+  /** Tag 14: a cloud machine admitted, or rekeyed in place when `rekey`. */
+  | {
+      type: 'admitCloudMachine';
+      actor: LedgerMemberLabel | null;
+      machine: string;
+      machineId: string;
+      rekey: boolean;
+    }
+  /** Tag 15: a cloud machine revoked. */
+  | { type: 'revokeCloudMachine'; actor: LedgerMemberLabel | null; machine: string }
+  /** Tag 16: a cloud machine revoked and the next epoch in one record. */
+  | {
+      type: 'revokeCloudMachineAndPublishEpoch';
+      actor: LedgerMemberLabel | null;
+      machine: string;
+      epoch: number;
+    };
 
 export interface LedgerOverview {
   members: LedgerMemberOverview[];
@@ -48,7 +86,8 @@ export interface LedgerOverview {
   events: LedgerEventSummary[];
 }
 
-type ReadableSigner = import('@lody/e2ee-core/protocol').Bytes.SigningPublicKey;
+/** Records name devices by deviceId (formats-v1 §3.2). */
+type ReadableSigner = import('@lody/e2ee-core/protocol').Bytes.DeviceId;
 
 const ROLE_ORDER: Record<Role, number> = { owner: 0, admin: 1, member: 2, guest: 3 };
 
@@ -71,10 +110,22 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   const actorOf = (signer: ReadableSigner) => {
     const membership = deviceMember.get(bytesToHex(signer.toBytes()));
     if (membership !== undefined) return label(membership);
-    const identity = historicalContentIdentity(history.view, signer);
+    // Verified state keeps every historical device's deviceId and membership.
+    const identity = historicalDeviceIdentity(history.view, signer);
     return Result.isFailure(identity)
       ? null
       : label(bytesToHex(identity.success.memberInstance.toBytes()));
+  };
+  /** The revoked device and, when its admission or content identity is known, its member. */
+  const revoked = (target: import('@lody/e2ee-core/protocol').Bytes.DeviceId) => {
+    const device = bytesToHex(target.toBytes());
+    const identity = historicalDeviceIdentity(history.view, target);
+    const owner =
+      deviceMember.get(device) ??
+      (Result.isSuccess(identity)
+        ? bytesToHex(identity.success.memberInstance.toBytes())
+        : undefined);
+    return { device, owner: owner === undefined ? null : label(owner) };
   };
   const events = history.records.map((record, index): LedgerEventSummary => {
     if (record.index !== index) contiguousPrefix = false;
@@ -84,7 +135,7 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       const membership = bytesToHex(body.membershipId.toBytes());
       admit(membership);
       deviceMember.set(signer, membership);
-      return { type: 'genesis', actor: label(membership) };
+      return { type: 'genesis', actor: label(membership), device: signer };
     }
     const actor = actorOf(body.signer);
     const op = body.operation;
@@ -92,8 +143,9 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       case 'admitMember': {
         const membership = bytesToHex(op.membershipId.toBytes());
         admit(membership);
-        deviceMember.set(bytesToHex(op.request.signingPublicKey.toBytes()), membership);
-        return { type: 'admitMember', actor, member: label(membership) };
+        const device = bytesToHex(deviceIdOf(op.request.keyBundle));
+        deviceMember.set(device, membership);
+        return { type: 'admitMember', actor, member: label(membership), device };
       }
       case 'setRole':
         return {
@@ -103,26 +155,22 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
           role: op.role,
         };
       case 'admitDevice': {
-        const device = bytesToHex(op.signingPublicKey.toBytes());
+        const device = bytesToHex(deviceIdOf(op.keyBundle));
         // A device is admitted by a device of its own member.
         if (actor) deviceMember.set(device, actor.membershipId);
         return { type: 'admitDevice', actor, device, kind: op.kind };
       }
-      case 'revokeDevice': {
-        const device = bytesToHex(op.target.toBytes());
-        const identity = historicalContentIdentity(history.view, op.target);
-        const owner =
-          deviceMember.get(device) ??
-          (Result.isSuccess(identity)
-            ? bytesToHex(identity.success.memberInstance.toBytes())
-            : undefined);
+      case 'revokeDevice':
+        return { type: 'revokeDevice', actor, ...revoked(op.target) };
+      case 'revokeDeviceAndPublishEpoch':
         return {
-          type: 'revokeDevice',
+          type: 'revokeDeviceAndPublishEpoch',
           actor,
-          device,
-          owner: owner === undefined ? null : label(owner),
+          ...revoked(op.target),
+          epoch: op.epoch,
         };
-      }
+      case 'checkpoint':
+        return { type: 'checkpoint', actor, parentPosition: op.parentPosition };
       case 'transferOwner':
         return {
           type: 'transferOwner',
@@ -148,6 +196,23 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
         };
       case 'declareCapabilities':
         return { type: 'declareCapabilities', actor, capabilities: op.capabilities.join(', ') };
+      case 'admitCloudMachine':
+        return {
+          type: 'admitCloudMachine',
+          actor,
+          machine: bytesToHex(deviceIdOf(op.keyBundle)),
+          machineId: op.machineId,
+          rekey: op.replaces !== null,
+        };
+      case 'revokeCloudMachine':
+        return { type: 'revokeCloudMachine', actor, machine: bytesToHex(op.target.toBytes()) };
+      case 'revokeCloudMachineAndPublishEpoch':
+        return {
+          type: 'revokeCloudMachineAndPublishEpoch',
+          actor,
+          machine: bytesToHex(op.target.toBytes()),
+          epoch: op.epoch,
+        };
     }
     throw new Error('Unsupported ledger operation');
   });
@@ -182,5 +247,5 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   };
 }
 
-/** First 8 hex digits: enough to tell keys and IDs apart at a glance. */
-export const shortId = (hex: string) => hex.slice(0, 8);
+/** First 8 hex digits: enough to tell IDs apart at a glance. Devices and members alike. */
+export { shortE2eeDeviceId as shortId } from '@lody/shared/e2ee-device-notes';

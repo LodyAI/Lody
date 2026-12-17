@@ -18,7 +18,7 @@ PR: [#2316](https://github.com/LodyAI/Lody/pull/2316), [#2753](https://github.co
 
 增量 capability `codeCollabDiffBlobs` v1 控制 `open-diff-manifest` 与 `read-blob`。
 不支持时保留旧接口与原预算。两个新接口不启动监听、不修改证据；加密清单/blob 调用现属于
-会话读取，不使用执行 claim 或写操作日志：Owner 已决定（2026-11-23）持有该会话当前读取授权的 Guest 可查看其 diff，与 `session/history-read` 使用同一可撤销策略。保存及所有写通道 diff 接口仍拒绝 Guest；此分类不改变共享机器执行权限。明文缓存和兼容性约定记录在待人工审阅的
+会话读取，不使用执行 claim 或写操作日志：Owner 已决定（2026-11-23）持有该会话当前读取授权的 Guest 可查看其 diff，使用可撤销的 `session-read` 策略（此前与已移除的加密 `session/history-read` 共用）。保存及所有写通道 diff 接口仍拒绝 Guest；此分类不改变共享机器执行权限。明文缓存和兼容性约定记录在待人工审阅的
 [Spec 草案](../../../../specs/remote-diff-delivery.zh.md) 中。
 
 清单枚举已有的 turn、All Changes 或单路径变化集合，焦点文件优先，其后按变化量排序。

@@ -11,6 +11,10 @@ import {
   runToolAction,
 } from './tool-help';
 import { createSessionToolRegistrar, type SessionToolHandlers } from './session-tool-router';
+import { CATALOG_COLLAPSE_KEY, HELP_SECTION_KEY } from './tool-signature';
+
+const legacy = { [HELP_SECTION_KEY]: 'legacy' } as const;
+const batch = { [HELP_SECTION_KEY]: 'batch' } as const;
 
 describe('Lody command help over MCP', () => {
   it('loads full command documentation on demand without running the command or changing validation', async () => {
@@ -96,19 +100,36 @@ describe('Lody command help over MCP', () => {
       );
       const text = help.content.find((block) => block.type === 'text');
       if (!text || text.type !== 'text') throw new Error('Missing command help');
-      expect(JSON.parse(text.text)).toMatchObject({
+      expect(JSON.parse(text.text)).toEqual({
         command: 'lody_session_create',
+        summary,
         description,
-        inputSchema: {
-          properties: {
-            workContext: {
-              properties: {
-                kind: { description: 'Directory choice; rules in help.' },
-                description: { description: 'A field named description.' },
-              },
-            },
-          },
+        fields: {
+          'workContext.kind': 'Directory choice; rules in help.',
+          'workContext.description': 'A field named description.',
         },
+      });
+      const full = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_help',
+          arguments: { command: 'lody_session_create', detail: 'full' },
+        })
+      );
+      const fullText = full.content.find((block) => block.type === 'text');
+      if (!fullText || fullText.type !== 'text') throw new Error('Missing full help');
+      expect(JSON.parse(fullText.text)).toMatchObject({
+        title: 'Create a Lody session',
+        description,
+        signature: [
+          '{',
+          '  projectId: string; // Registered project id.',
+          '  workContext?: { // Independent directory.',
+          '    kind: "chat" | "local"; // Directory choice; rules in help.',
+          '    description?: string; // <=80 chars. A field named description.',
+          '    at?: string; // date-time',
+          '  };',
+          '}',
+        ].join('\n'),
       });
       const index = CallToolResultSchema.parse(
         await client.callTool({ name: 'lody_help', arguments: {} })
@@ -203,7 +224,7 @@ describe('Lody command help over MCP', () => {
       {
         summary: 'Manage Sessions.',
         description: 'Actions: rename and pr_list.',
-        inputSchema: actionToolInputSchema(actions, 'rename or pr_list.'),
+        inputSchema: actionToolInputSchema(actions, ['rename']),
         actions,
       },
       (input) => runToolAction(actions, input)
@@ -223,12 +244,11 @@ describe('Lody command help over MCP', () => {
       const tool = (await client.listTools()).tools.find(
         ({ name }) => name === 'lody_session_manage'
       );
-      // Eager: only the action enum and an open arguments object; per-action fields are help-only.
       expect(tool?.inputSchema).toEqual({
         type: 'object',
         properties: {
           action: {
-            description: 'rename or pr_list.',
+            description: 'rename{title} | pr_list',
             type: 'string',
             enum: ['rename', 'pr_list'],
           },
@@ -242,19 +262,33 @@ describe('Lody command help over MCP', () => {
         required: ['action'],
         additionalProperties: false,
       });
-      expect(JSON.stringify(tool)).not.toContain('title');
+      expect(JSON.stringify(tool)).not.toContain('200');
 
-      const full = JSON.parse((await help({ command: 'lody_session_manage' })).text);
-      expect(full.actions.map((entry: { action: string }) => entry.action)).toEqual([
-        'rename',
-        'pr_list',
+      const all = JSON.parse((await help({ command: 'lody_session_manage' })).text);
+      expect(all.actions).toEqual([
+        {
+          action: 'rename',
+          summary: 'Rename one Session.',
+          description: 'Set a user-directed title.',
+          arguments: 'title: string (1-200 chars)',
+        },
+        {
+          action: 'pr_list',
+          summary: 'List pull requests of this Session.',
+          description: 'Primary first.',
+          arguments: 'no fields',
+        },
       ]);
       expect(
-        JSON.parse((await help({ command: 'lody_session_manage', action: 'rename' })).text)
-      ).toMatchObject({
+        JSON.parse(
+          (await help({ command: 'lody_session_manage', action: 'rename', detail: 'full' })).text
+        )
+      ).toEqual({
+        command: 'lody_session_manage',
         action: 'rename',
+        summary: 'Rename one Session.',
         description: 'Set a user-directed title.',
-        argumentsSchema: { properties: { title: { maxLength: 200 } }, required: ['title'] },
+        signature: '{\n  title: string; // 1-200 chars\n}',
       });
       expect(await help({ command: 'lody_session_manage', action: 'delete' })).toEqual({
         isError: true,
@@ -266,22 +300,141 @@ describe('Lody command help over MCP', () => {
         { action: 'rename' },
         { action: 'rename', arguments: { title: '  ' } },
         { action: 'rename', arguments: { title: 'x', sessionId: 'other' } },
-        { action: 'delete', arguments: {} },
       ]) {
         const invalid = CallToolResultSchema.parse(
           await client.callTool({ name: 'lody_session_manage', arguments: args })
         );
         expect(invalid.isError).toBe(true);
-        expect(JSON.stringify(invalid.content)).toContain(
-          'lody_help({command:\\"lody_session_manage\\"})'
+        const text = JSON.stringify(invalid.content);
+        expect(text).toContain('rename fields: title: string (1-200 chars)');
+        expect(text).toContain(
+          'lody_help({command:\\"lody_session_manage\\",action:\\"rename\\"})'
         );
       }
+      const unknown = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_session_manage',
+          arguments: { action: 'delete', arguments: {} },
+        })
+      );
+      expect(JSON.stringify(unknown.content)).toContain(
+        'lody_help({command:\\"lody_session_manage\\"})'
+      );
       expect(renamed).toEqual([]);
       await client.callTool({
         name: 'lody_session_manage',
         arguments: { action: 'rename', arguments: { title: ' Review ' } },
       });
       expect(renamed).toEqual(['Review']);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it('serves batch and legacy fields only through their help sections, without relaxing validation', async () => {
+    const server = new McpServer({ name: 'lody-help-sections-test', version: '1' });
+    const received: unknown[] = [];
+    const item = z
+      .object({ prompt: z.string().min(1).describe('Item prompt.') })
+      .strict()
+      .meta({ title: 'Item' });
+    createToolHelpServer(server).registerTool(
+      'lody_session_create',
+      {
+        summary: 'Create.',
+        description: 'Single-mode rules.',
+        sections: { batch: 'Batch rules.', legacy: 'wait is legacy-only.' },
+        inputSchema: z
+          .object({
+            prompt: z.string().optional().describe('Task.'),
+            wait: z.boolean().optional().describe('Legacy wait.').meta(legacy),
+            items: z
+              .array(item)
+              .max(20)
+              .optional()
+              .describe('Batch items.')
+              .meta({ ...batch, [CATALOG_COLLAPSE_KEY]: 'Item fields: as single mode.' }),
+          })
+          .strict(),
+      },
+      async (args) => {
+        received.push(args);
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }
+    );
+    const client = new Client({ name: 'sections-test', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const help = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((entry) => entry.type === 'text');
+      if (!block || block.type !== 'text') throw new Error('Missing help');
+      return result.isError === true ? { error: block.text } : JSON.parse(block.text);
+    };
+    try {
+      const tool = (await client.listTools()).tools.find(
+        ({ name }) => name === 'lody_session_create'
+      );
+      expect(tool?.inputSchema).toEqual({
+        type: 'object',
+        properties: {
+          prompt: { description: 'Task.', type: 'string' },
+          items: {
+            description: 'Batch items. Item fields: as single mode.',
+            type: 'array',
+            maxItems: 20,
+            items: { type: 'object' },
+          },
+        },
+        additionalProperties: false,
+      });
+      expect(await help({ command: 'lody_session_create' })).toEqual({
+        command: 'lody_session_create',
+        summary: 'Create.',
+        description: 'Single-mode rules.',
+        sections: ['batch', 'legacy'],
+      });
+      expect((await help({ command: 'lody_session_create', detail: 'full' })).signature).toBe(
+        [
+          '{',
+          '  prompt?: string; // Task.',
+          '  items?: Item[]; // <=20 items. Batch items.',
+          '}',
+          'type Item = {',
+          '  prompt: string; // Item prompt.',
+          '};',
+        ].join('\n')
+      );
+      expect(await help({ command: 'lody_session_create', section: 'legacy' })).toEqual({
+        command: 'lody_session_create',
+        section: 'legacy',
+        description: 'wait is legacy-only.',
+        signature: '{\n  wait?: boolean; // Legacy wait.\n}',
+      });
+      expect((await help({ command: 'lody_session_create', section: 'batch' })).description).toBe(
+        'Batch rules.'
+      );
+      expect(
+        await help({ command: 'lody_session_create', section: 'batch', detail: 'full' })
+      ).toEqual({ error: 'Pass detail or section, not both.' });
+
+      for (const args of [
+        { wait: 'yes' },
+        { items: [{}] },
+        { items: Array(21).fill({ prompt: 'p' }) },
+      ])
+        expect(
+          CallToolResultSchema.parse(
+            await client.callTool({ name: 'lody_session_create', arguments: args })
+          ).isError
+        ).toBe(true);
+      await client.callTool({
+        name: 'lody_session_create',
+        arguments: { wait: true, items: [{ prompt: 'p' }] },
+      });
+      expect(received).toEqual([{ wait: true, items: [{ prompt: 'p' }] }]);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -337,6 +490,95 @@ describe('Lody command help over MCP', () => {
       expect(workspaces).toEqual([]);
     } finally {
       await handler.close();
+    }
+  });
+
+  it('normalizes multi-type arrays and boolean consts in eager schemas without relaxing validation', async () => {
+    const server = new McpServer({ name: 'lody-help-compat-test', version: '1' });
+    const received: unknown[] = [];
+    createToolHelpServer(server).registerTool(
+      'lody_compat_probe',
+      {
+        summary: 'Probe eager schema normalization.',
+        inputSchema: z
+          .object({
+            options: z
+              .record(z.string().min(1), z.union([z.string(), z.boolean()]))
+              .optional()
+              .describe('String or boolean values.'),
+            cursor: z.string().nullable().optional().describe('Nullable cursor.'),
+            wait: z.literal(true).optional().describe('Legacy wait flag.'),
+            kind: z.literal('chat').describe('Discriminator.'),
+          })
+          .strict(),
+      },
+      async (args) => {
+        received.push(args);
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }
+    );
+    const client = new Client({ name: 'compat-test-client', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const probe = tools.find(({ name }) => name === 'lody_compat_probe');
+      expect(probe?.inputSchema).toEqual({
+        type: 'object',
+        properties: {
+          options: {
+            description: 'String or boolean values.',
+            type: 'object',
+            propertyNames: { type: 'string', minLength: 1 },
+            additionalProperties: { anyOf: [{ type: 'string' }, { type: 'boolean' }] },
+          },
+          cursor: {
+            description: 'Nullable cursor.',
+            type: ['string', 'null'],
+          },
+          wait: {
+            description: 'Legacy wait flag.',
+            type: 'boolean',
+          },
+          kind: {
+            description: 'Discriminator.',
+            type: 'string',
+            const: 'chat',
+          },
+        },
+        required: ['kind'],
+        additionalProperties: false,
+      });
+
+      const badOption = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', options: { bad: 123 } },
+        })
+      );
+      expect(badOption.isError).toBe(true);
+
+      const badWait = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', wait: false },
+        })
+      );
+      expect(badWait.isError).toBe(true);
+      expect(received).toEqual([]);
+
+      const ok = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_compat_probe',
+          arguments: { kind: 'chat', wait: true, options: { mode: 'fast', enabled: true } },
+        })
+      );
+      expect(ok.isError).not.toBe(true);
+      expect(received).toEqual([
+        { kind: 'chat', wait: true, options: { mode: 'fast', enabled: true } },
+      ]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
     }
   });
 });

@@ -71,7 +71,7 @@ SIGINT/TERM 先停止接收新工作，再等待真实子进程终止。
 | `./content-session`、`src/platform/flock-session.ts`                     | Loro/Flock 适配，共用文档生命周期及原生状态/游标原子存储                                                 |
 | `./host`、`./http-identity`                                              | 合成 challenge/bearer HTTP、签名 genesis 发现、加入、mailbox 及有界控制/内容传输                         |
 | `./driver`、`./actions`、`./scenarios`                                   | 原生 Effect 放行、有限动作、真实进程崩溃及测量证据                                                       |
-| `./snapshot-cache`、`./reference-model`、`./replay`                      | 重验账本快照字节、独立预期及静态材料比较                                                                 |
+| `./reference-model`、`./replay`                                          | 独立预期及静态材料比较                                                                                   |
 
 receiver 拥有唯一的受保护已安装密钥存储；distributor 和完整会话借用它的
 `installedEpochKeys`，不重复打开存储 owner。原生阶段直接组合 Effect。
@@ -144,7 +144,7 @@ Control 复用具体 SDK adapter 同次验证的 genuine view，不再重放同�
 ## 尚未完成的边界
 
 - 生产 checkpoint 资格的取得；当前合成宿主已持久保存验证原件／checkpoint，并能续做创建与丢 ACK 间隙。
-- 内容快照的生产资格来源及历史保留政策；当前 content v0 字段认证精确续读位置。
+- 内容快照的生产资格来源及历史保留政策；当前 content v1 字段认证精确续读位置。
 - 恢复库及生产／原生候选保护。
 - 完整对抗／持续协作探索。原输入 replay／缩减、原密文读取及后端／旧钥攻击测量各有明确覆盖；不承诺重新加密得到相同密文。
 - 比较 note 的权威、严格 freshness B、原生存钥和产品接线。
@@ -168,13 +168,22 @@ P09 日志及接收器唯一 installed 存储；文档每次从真实账本选�
 metadata 不能选择权限。重开仍需相同显式起点和独立预期终点。读取启动无需重放旧前缀；
 P09 写入仍独立验证全历史。生产资格取得和 snapshot-only P09 写入尚未完成。
 
+## 检查点快照与加入
+
+control gateway 在每个 tag 13 检查点 CAS 之前用 `buildSnapshotArchive(view)` 构建快照，
+把 manifest 和分块按 `(genesis, stateDigest)` 存进自己的 `snapshotPath` SQLite；构建或存储失败即拒绝追加。
+宿主按 cloud-api 快照路由提供读取，使用 Lab bearer 凭据（Lab 没有单独的账户会话），`workspaceId` 为 genesis hex。
+只有已提交检查点携带该摘要时才提供对应行；恢复设备一律拒绝，已撤销的绑定设备只能读取其失效记录之前的检查点。
+Lab 没有按位置分页的 `history`；`labJoinSource` 把 Durable Streams control 读取和快照路由适配为 `LedgerJoinSource`，
+`nextOffset` 由 Riverrun 字节偏移推算，再由 feed 验证。`makeLabLedgerClient({ join })` 从 `joinFromAnchor` 检查点起点打开 `LedgerFeed`。
+
 ## 当前快照与原子移除消费者
 
 文档配置显式 `snapshotUpload: true` 才开放 `uploadSnapshot(id)`。Lab 调用已发布
 SDK 标为 internal 的 `uploadSnapshotForTesting`，不是产品公开上传 API。Provider header4
-仅为 `[4]`；content v0 在签名公钥后紧接 u16be 字节长度和原样 ASCII 续读位置，
-完整字段进入签名与 AEAD。四种文档 purpose 共用文档叶，docEpoch=0；update 的 content-frame
-开销保持 143 字节，快照另加2 字节及 offset 字节数。网关核对不晚于 native head 的真实记录边界，
+仅为 `[4]`；content v1 在 32 字节 `signerDeviceId` 后紧接 u16be 字节长度和原样 ASCII 续读位置，
+完整字段进入设备 P-384 签名与 AEAD。四种文档 purpose 共用文档叶，docEpoch=0；update 的 content-frame
+开销为 175 字节（96 字节 P-384 签名），快照另加2 字节及 offset 字节数。网关核对不晚于 native head 的真实记录边界，
 不解释调用方不透明 offset；接收方解密后对比精确位置，native 文档与 cursor 原子保存。
 [三角色计划](test/plan-snapshot.test.ts) 实际消费 Loro／Flock 快照加 tail，篡改响应位置时
 不推进持久状态，再通过新的真实 bootstrap 恢复；native 保留策略与普通读取410都保持原样。
@@ -257,7 +266,7 @@ occupied 元组，也不能删除别人的组。
 
 每个动作执行前记录独立预测，执行后比较真实结果；网络或存储失败不能证明权限拒绝，缺测保持 unavailable。`explore <目录> <目标和actors.json>` 为手动工具，使用 `OPENAI_API_KEY`、`E2EE_LAB_MODEL`，仅发送显式合成目标、角色配置和动作 schema，不进 CI。模型自报期望被丢弃；真实性质违规须经新进程确定性重放才计入发现。测试使用录制回复，不调用模型网络，接口见 [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs)。
 
-快照准入使用后端 `record-boundary` HTTP 扩展，不再读内部表；SQLite 0.3.0 精确依赖补丁承载相同的上游改动，不称已发布包原本具备此能力。
+快照准入使用 Riverrun 0.5.0 的原生反向读取，最多读取一字节。末尾分片证明请求位置是否对齐记录边界。到达保留下限时，使用原生快照的已存位置作为证据。即使保留下限已推进，已接纳原件在重新认证后仍可取回原回执。
 
 ## 合成出口 canary
 
@@ -271,7 +280,7 @@ occupied 元组，也不能删除别人的组。
 命令检查 UTF-8、hex 和 base64，只报告字段名、来源和偏移，不输出正文。退出码：
 0 无发现；2 明文泄漏或缺少出口观察；64 输入不合法。空观察不会通过。这是有限的
 canary 检查，不能证明压缩、任意编码或未捕获路由的安全性。`test/canary.test.ts`
-使用真实的加密 Loro/Flock 对端和本地 HTTP，扫描请求体及 Riverrun 原始存储，并验证
+使用真实的加密 Loro/Flock 对端和本地 HTTP，扫描请求体、Riverrun 条目和独立存放的快照文件，并验证
 主动注入明文会失败。完整产品验收仍须在真实应用操作中捕获全部 Convex、Worker、Streams 请求。
 
 控制账本网关在 `quotaPath` 的独立 SQLite 文件中预留每成员实例的自助配额（滚动 10/小时、30/天）。未知 CAS 结果保留预留，同一原件重试不重复计数；管理记录不计入。HTTP 超额返回 429、`self-service-rate-limited` 和 `retryAt`。这不是私有 Cloud 部署证据。

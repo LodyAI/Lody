@@ -5,12 +5,14 @@ import { bytesEqual } from '../foundation/cbor';
 import {
   decodeRecord,
   extendLedger,
+  checkAdmissionEvidence,
   extendLedgerEffect,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
-  hasVerifiedRecordHash,
+  hasVerifiedTip,
+  isSelfServiceRecord,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  verifiedRecordLength,
+  type LedgerTip,
   type LedgerError,
   type LedgerView,
 } from '../ledger';
@@ -24,11 +26,12 @@ import {
 } from '../../services/ledger';
 import { VerifiedLedger } from '../ledger/verified-ledger';
 import { WorkspaceScope } from '../../services/workspace';
+import { LedgerFeedStore } from '../../services/stores';
 
 /** Branded proof of a pre-CAS inspection for a specific submission turn. */
 export type PreCasInspection = {
   readonly outcome: SubmissionOutcome | null;
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 } & Brand.Brand<'PreCasInspection'>;
 const PreCasInspection = Brand.nominal<PreCasInspection>();
 
@@ -87,8 +90,16 @@ export type SubmissionFailure = SubmissionError | LedgerLogError | LedgerError;
 export class LedgerSubmission extends Context.Service<
   LedgerSubmission,
   {
-    /** Submit `record`, or continue it if it is already the one in flight. */
-    submit(record: Uint8Array): Effect.Effect<SubmissionResult, SubmissionFailure>;
+    /**
+     * Submit `record`, or continue it if it is already the one in flight. An
+     * admission (tag 1/4) must carry its exact possession `evidence`, whose digest
+     * is the record's `possessionDigest`; every other record carries none
+     * (`bad-proof` otherwise). Both are journaled together and resent unchanged.
+     */
+    submit(
+      record: Uint8Array,
+      evidence?: Uint8Array | null
+    ): Effect.Effect<SubmissionResult, SubmissionFailure>;
     /** Continue the in-flight submission, if any. */
     resume(): Effect.Effect<SubmissionResult | null, SubmissionFailure>;
     /** Release a finished result so the next record can be submitted. */
@@ -105,49 +116,54 @@ export class LedgerSubmission extends Context.Service<
       const journal = own(yield* SubmissionJournal);
       const log = own(yield* LedgerLog);
       const verifiedOpt = yield* Effect.serviceOption(VerifiedLedger);
+      const feedOpt = Option.map(yield* Effect.serviceOption(LedgerFeedStore), own);
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         effect.pipe(Effect.mapError(fromStore));
 
       const serial = Semaphore.makeUnsafe(1);
       const cachedPrefixRef = yield* Ref.make<VerifiedLedgerPrefix | null>(null);
+      const parentViewRef = yield* Ref.make<LedgerView | null>(null);
 
-      const inspect = Effect.fnUntraced(function* (
-        record: Uint8Array,
-        pin: LedgerCheckpoint | null
-      ) {
+      const inspect = Effect.fnUntraced(function* (record: Uint8Array, pin: LedgerTip | null) {
         const decoded = yield* Effect.fromResult(decodeRecord(record));
         if (decoded.body.type !== 'ordinary') return yield* fail('ordinary-only');
         const parent = decoded.body.previousHash;
         if (Option.isSome(verifiedOpt)) {
-          const base = yield* verifiedOpt.value
+          const current = yield* verifiedOpt.value
             .current()
             .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })));
-          // A push subscriber can verify this exact original before appendCas returns.
-          // Its genuine view already proves commitment; another network read cannot
-          // improve that proof and must not turn a successful append into a retry.
-          if (
-            (!pin || pin.length >= base.historyStart) &&
-            (yield* Effect.fromResult(hasVerifiedRecordHash(base, hashRecordBytes(record))))
-          ) {
-            if (pin && !(yield* Effect.fromResult(hasVerifiedCheckpoint(base, pin))))
-              return yield* fail('rollback');
-            return PreCasInspection({
-              outcome: 'Committed',
-              checkpoint: { head: base.head, length: base.length },
-            });
+          const held = yield* Effect.fromResult(
+            verifiedRecordLength(current, hashRecordBytes(record))
+          );
+          const recordAt = Option.isSome(feedOpt) ? feedOpt.value.recordAt : undefined;
+          if (held !== null && recordAt && (!pin || pin.length >= current.historyStart)) {
+            const frame = yield* recordAt(held).pipe(
+              Effect.mapError((cause) => new LedgerLogError({ cause }))
+            );
+            if (frame) {
+              if (pin && !(yield* Effect.fromResult(hasVerifiedTip(current, pin))))
+                return yield* fail('rollback');
+              return PreCasInspection({
+                outcome: bytesEqual(frame, record) ? 'Committed' : 'Conflict',
+                checkpoint: { head: current.head, length: current.length },
+              });
+            }
           }
-          if (
-            log.readFrom &&
-            base.head.equals(parent) &&
-            (!pin || pin.length >= base.historyStart)
-          ) {
+          const known = yield* Ref.get(parentViewRef);
+          const base = current.head.equals(parent)
+            ? current
+            : known?.head.equals(parent) && known.genesis.equals(current.genesis)
+              ? known
+              : null;
+          if (log.readFrom && base && (!pin || pin.length >= base.historyStart)) {
+            yield* Ref.set(parentViewRef, base);
             const incoming = yield* log.readFrom(anchor, base);
             const suffix: Uint8Array[] = [];
             for (const bytes of incoming.records)
               suffix.push((yield* Effect.fromResult(decodeRecord(bytes))).recordBytes);
             const view = yield* extendLedgerEffect(base, suffix, incoming.checkpoint);
             if (pin) {
-              const included = hasVerifiedCheckpoint(view, pin);
+              const included = hasVerifiedTip(view, pin);
               if (Result.isFailure(included) || !included.success) return yield* fail('rollback');
             }
             yield* Effect.fromResult(
@@ -248,7 +264,12 @@ export class LedgerSubmission extends Context.Service<
           // Even a typed lost-response failure requires readback. An interruption leaves
           // the saved original bytes for the next owning Scope to recover.
           const appended = yield* Effect.result(
-            log.appendCas(anchor, checked.checkpoint, new Uint8Array(record))
+            log.appendCas(
+              anchor,
+              checked.checkpoint,
+              new Uint8Array(record),
+              entry.evidence && new Uint8Array(entry.evidence)
+            )
           );
           if (
             Result.isFailure(appended) &&
@@ -256,10 +277,8 @@ export class LedgerSubmission extends Context.Service<
             creationRevision !== undefined &&
             attemptRevision === creationRevision + 1
           ) {
-            const decoded = yield* Effect.fromResult(decodeRecord(record));
             if (
-              decoded.body.type === 'ordinary' &&
-              ['admitDevice', 'revokeDevice'].includes(decoded.body.operation.type) &&
+              isSelfServiceRecord(yield* Effect.fromResult(decodeRecord(record))) &&
               (yield* store(
                 journal.rejectUnsent(anchor, record, checked.checkpoint, attemptRevision)
               ))
@@ -291,17 +310,23 @@ export class LedgerSubmission extends Context.Service<
       });
 
       return LedgerSubmission.of({
-        submit: Effect.fn('@lody/e2ee-core/LedgerSubmission.submit')(function* (input: Uint8Array) {
+        submit: Effect.fn('@lody/e2ee-core/LedgerSubmission.submit')(function* (
+          input: Uint8Array,
+          evidenceInput: Uint8Array | null = null
+        ) {
           return yield* serial.withPermit(
             Effect.gen(function* () {
               const record = (yield* Effect.fromResult(decodeRecord(input))).recordBytes;
+              const evidence = evidenceInput && new Uint8Array(evidenceInput);
+              yield* Effect.fromResult(checkAdmissionEvidence(record, evidence));
               const entry = yield* store(journal.load(anchor));
               if (entry.record && !bytesEqual(entry.record, record)) return yield* fail('busy');
               let creationRevision: number | undefined;
               let prepared: PreCasInspection | undefined;
               if (!entry.record) {
                 prepared = yield* inspect(record, entry.checkpoint);
-                creationRevision = (yield* store(journal.prepare(anchor, record))) ?? undefined;
+                creationRevision =
+                  (yield* store(journal.prepare(anchor, record, evidence))) ?? undefined;
               }
               const result = yield* recover(record, creationRevision, prepared);
               if (!result) return yield* fail('corrupt');

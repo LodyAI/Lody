@@ -7,10 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
 
 import {
+  MessageRowView,
   SessionChatStreamView,
   type ChatStreamItem,
   type SessionChatStreamHandle,
 } from '../src/components/ai-gui/view';
+import { Provider as JotaiProvider } from 'jotai';
+import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { createFrameHarness, type FrameHarness } from './support/scroll-frame-harness';
 import { clearSavedScrollStates } from '../src/lib/conversation-scroll/saved-state';
 import { initI18n } from '../src/i18n';
@@ -369,4 +372,134 @@ describe('conversation rows', () => {
       expect(row()!.getBoundingClientRect().top).toBe(sentScreenY);
     }
   );
+
+  it('shows queued status and keeps live activity on the streaming assistant when an unstarted user row trails it', async () => {
+    const renderRealStream = async (
+      rawHistory: Parameters<typeof createConversationViewFromHistory>[0]['getHistory']
+    ) => {
+      const view = createConversationViewFromHistory({
+        sessionId,
+        getHistory: rawHistory,
+        subscribe: () => () => {},
+      });
+      const { items, lastAssistantMessageId } = buildChatStreamItems(view, sessionId);
+      await act(async () =>
+        root.render(
+          <JotaiProvider>
+            <ForceDesktopLayoutProvider>
+              <SessionChatStreamView
+                initialWindowReady
+                items={items}
+                sessionId={sessionId}
+                lastAssistantMessageId={lastAssistantMessageId}
+                agentActivityLabel="Working"
+                agentActivityShimmer
+                renderMessageRow={({ message, sessionId: sid }) => (
+                  <MessageRowView message={message} sessionId={sid} />
+                )}
+              />
+            </ForceDesktopLayoutProvider>
+          </JotaiProvider>
+        )
+      );
+    };
+
+    await renderRealStream(() => [
+      {
+        id: 'u1',
+        role: 'user',
+        status: 'handled',
+        read: true,
+        timestamp: '2026-09-27T00:00:00Z',
+        items: [{ type: 'text', text: 'Start task' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: '2026-09-27T00:00:01Z',
+        items: [{ type: 'text', text: 'Still streaming output...' }],
+        fileDiff: [],
+        finished: false,
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        status: 'seen',
+        read: true,
+        timestamp: '2026-09-27T00:00:02Z',
+        items: [{ type: 'text', text: 'Follow-up from another agent' }],
+      },
+    ]);
+
+    expect(container.querySelector('[data-testid="user-message-queued-status"]')?.textContent).toBe(
+      'Queued'
+    );
+    expect(container.querySelector('[data-agent-activity-row-spacer]')).toBeNull();
+    expect(container.textContent).toContain('Working');
+
+    await renderRealStream(() => [
+      {
+        id: 'u1',
+        role: 'user',
+        status: 'handled',
+        read: true,
+        timestamp: '2026-09-27T00:00:00Z',
+        items: [{ type: 'text', text: 'Start task' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: '2026-09-27T00:00:01Z',
+        items: [{ type: 'text', text: 'Done streaming.' }],
+        fileDiff: [],
+        finished: true,
+        endedAt: Date.parse('2026-09-27T00:00:05Z'),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        status: 'seen',
+        read: true,
+        timestamp: '2026-09-27T00:00:02Z',
+        items: [{ type: 'text', text: 'Follow-up from another agent' }],
+      },
+    ]);
+
+    expect(container.querySelector('[data-testid="user-message-queued-status"]')).toBeNull();
+    expect(container.querySelector('[data-agent-activity-row-spacer]')).not.toBeNull();
+
+    await renderRealStream(() => [
+      {
+        id: 'u1',
+        role: 'user',
+        status: 'handled',
+        read: true,
+        timestamp: '2026-09-27T00:00:00Z',
+        items: [{ type: 'text', text: 'Start task' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: '2026-09-27T00:00:01Z',
+        items: [{ type: 'text', text: 'First half' }],
+        fileDiff: [],
+        finished: true,
+        endedAt: Date.parse('2026-09-27T00:00:03Z'),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        status: 'processing',
+        read: true,
+        timestamp: '2026-09-27T00:00:02Z',
+        items: [{ type: 'text', text: 'Redirect now' }],
+        inputConfig: { _lodyDeliveryKind: 'steer' },
+      },
+    ]);
+
+    expect(
+      container.querySelector('[data-testid="user-message-steered-status"]')?.textContent
+    ).toBe('Steered');
+    expect(container.querySelector('[data-testid="user-message-queued-status"]')).toBeNull();
+  });
 });

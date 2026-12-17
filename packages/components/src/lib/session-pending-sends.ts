@@ -1,4 +1,5 @@
 import type { MachineId, SessionId } from '@lody/shared';
+import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
 import type { SessionAttachmentDraft } from './session-attachment-draft';
 import type { UserTurnSend } from './session-send-delivery';
 
@@ -134,7 +135,9 @@ export function createPendingSessionSends(ports: PendingSessionSendsPorts) {
     } catch (error) {
       if (signal.aborted || !find(send.id)) return false;
       patch(send.id, {
-        error: error instanceof Error ? error.message : 'Message could not be sent',
+        error:
+          formatAttachmentWorkspaceAccessError(error) ??
+          (error instanceof Error ? error.message : 'Message could not be sent'),
       });
       return false;
     } finally {

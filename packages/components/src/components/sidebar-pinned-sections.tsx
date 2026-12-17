@@ -79,6 +79,7 @@ import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { toast } from '@/lib/toast';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
 import {
   pinnedDropIndexAt,
   SidebarUpdatedSessionList,
@@ -115,6 +116,8 @@ type SharedListProps = Omit<
   | 'toggleBucketLabel'
   | 'headerAction'
   | 'headerMenu'
+  | 'onSettleItem'
+  | 'showStatusActions'
   | 'pinSectionMenu'
   | 'pinSectionId'
   | 'onDropPinnedSession'
@@ -149,6 +152,12 @@ export type SidebarPinnedSectionsProps = {
   actions?: SidebarPinSectionActions;
   /** Status view: a pinned row released over Focus is unpinned into Focus at `toIndex`. */
   onDropIntoFocus?: (sessionId: string, toIndex: number) => void;
+  /**
+   * Status view: custom pin sections (`section.id !== null`) replace the desktop
+   * hover Archive button with one-click Settle and include Settle in the row menu.
+   * The default "Pinned" section keeps Archive.
+   */
+  onSettleSectionItem?: (sessionId: string) => void;
   listProps: SharedListProps;
   emptyTitle: string;
   emptyDescription: string;
@@ -176,6 +185,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   headerAction,
   actions,
   onDropIntoFocus,
+  onSettleSectionItem,
   listProps,
   emptyTitle,
   emptyDescription,
@@ -248,6 +258,36 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     return handlers;
   }, [listProps.isMobile, onDropItem, sectionHeads]);
 
+  const labelsBySection = useMemo(() => {
+    const map = new Map<
+      string | null,
+      { heading: string; emptyTitle: string; emptyDescription: string }
+    >();
+    for (const section of sectionHeads) {
+      map.set(section.id, {
+        heading: section.id === null ? defaultLabel : section.name,
+        emptyTitle,
+        emptyDescription,
+      });
+    }
+    return map;
+  }, [defaultLabel, emptyDescription, emptyTitle, sectionHeads]);
+
+  const toggleBySection = useMemo(() => {
+    const handlers = new Map<string | null, (() => void) | undefined>();
+    for (const section of sectionHeads) {
+      handlers.set(
+        section.id,
+        section.id === null
+          ? onToggleDefault
+          : onToggleSection
+            ? () => onToggleSection(section.id!)
+            : undefined
+      );
+    }
+    return handlers;
+  }, [onToggleDefault, onToggleSection, sectionHeads]);
+
   // ---- Drag and drop (dnd-kit): rows within and across sections, and sections.
   const canDragRows = Boolean(onDropItem) && !listProps.isMobile;
   const onMoveSection = actions?.onMoveSection;
@@ -272,7 +312,8 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       let cursor: SidebarUpdatedItem | undefined = item;
       while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
         seen.add(cursor.id);
-        cursor = cursor.openedByRowSessionId ? items.get(cursor.openedByRowSessionId) : undefined;
+        const parentId = resolveSidebarRowParentId(cursor);
+        cursor = parentId ? items.get(parentId) : undefined;
       }
       return cursor?.isPinned ? cursor.id : null;
     };
@@ -289,12 +330,17 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const rowOrder = pendingOrder ?? propsOrder;
   const itemsBySection = useMemo(() => {
     const bySection = new Map<string, SidebarUpdatedItem[]>();
+    const pinnedIds = new Set(Object.values(rowOrder).flat());
     for (const [key, ids] of Object.entries(rowOrder)) {
       bySection.set(
         key,
         ids.flatMap((id) => {
           const item = rowsById.items.get(id);
-          return item ? [item, ...(rowsById.carried.get(id) ?? [])] : [];
+          if (!item) return [];
+          const carried = (rowsById.carried.get(id) ?? []).filter(
+            (child) => !pinnedIds.has(child.id)
+          );
+          return [item, ...carried];
         })
       );
     }
@@ -343,11 +389,13 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     window.addEventListener('pointermove', track, true);
     stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
     const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row') return;
+    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
     setActiveRow(target.id);
-    // The overlay is a copy of the slot as it looked when it was picked up.
-    const slot = Array.from(document.querySelectorAll('[data-pin-node]')).find(
-      (node) => node.getAttribute('data-pin-node') === target.id
+    // Parent drags clone the whole slot (parent + children); child drags clone
+    // only that child row so it separates from its parent.
+    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+      (node) => node.getAttribute(slotAttr) === target.id
     );
     const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
     if (ghost) {
@@ -371,7 +419,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const handleDragMove = useCallback(
     (event: DragMoveEvent) => {
       const dragged = parsePinnedDndId(event.active.id);
-      if (dragged?.kind !== 'row') return;
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
         point ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget) : null
@@ -394,7 +442,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
         onMoveSection(dragged.id, to);
         return;
       }
-      if (dragged?.kind !== 'row') {
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') {
         endPointerDrag();
         return;
       }
@@ -553,9 +601,16 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
             const menu = sectionMenuFor(section);
             const action = index === 0 ? headerAction : undefined;
             const hiddenCount = collapsed ? 0 : (hiddenCounts?.[sectionKey] ?? 0);
+            const settleSectionItem = !isDefault ? onSettleSectionItem : undefined;
+            const sectionSelectedItemId =
+              listProps.selectedItemId &&
+              items.some((item) => item.id === listProps.selectedItemId)
+                ? listProps.selectedItemId
+                : null;
             const list = (renderHeader?: (header: ReactElement) => ReactNode) => (
               <SidebarUpdatedSessionList
                 {...listProps}
+                selectedItemId={sectionSelectedItemId}
                 renderHeader={renderHeader}
                 onDropPinnedSession={headerOnly ? undefined : dropBySection.get(sectionId)}
                 // Same gap between sections as between the sidebar's other groups.
@@ -571,18 +626,12 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
                 grouping="manual"
                 pinSectionId={headerOnly ? undefined : sectionId}
                 pinSectionMenu={menuBySection.get(sectionId)}
+                onSettleItem={settleSectionItem}
+                showStatusActions={Boolean(settleSectionItem)}
                 showPinnedIcon={false}
-                labels={{ heading: label, emptyTitle, emptyDescription }}
+                labels={labelsBySection.get(sectionId)}
                 collapsedBuckets={collapsed ? COLLAPSED : undefined}
-                onToggleBucket={
-                  headerOnly
-                    ? undefined
-                    : isDefault
-                      ? onToggleDefault
-                      : sectionId && onToggleSection
-                        ? () => onToggleSection(sectionId)
-                        : undefined
-                }
+                onToggleBucket={headerOnly ? undefined : toggleBySection.get(sectionId)}
                 toggleBucketLabel={label}
                 headerMenu={menu}
                 headerAction={action}

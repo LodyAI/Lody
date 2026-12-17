@@ -65,6 +65,7 @@ export type BufferedACPUpdate = {
   /** Stable across flush retries so a backend can resume a partially accepted batch. */
   operationId: string;
   notification: AcpSessionNotification;
+  configGeneration?: number;
   target: ACPUpdateTarget;
   /**
    * Rich content is uploaded/materialized before its history write. Preserve
@@ -110,6 +111,8 @@ export interface SessionState {
   suppressAcpReplayUntilTurnStart: boolean;
   suppressedAcpReplayCount: number;
 
+  applyingConfigDepth: number;
+  configGeneration: number;
   acpUpdateBuffer: BufferedACPUpdate[];
   acpFlushInFlight: Promise<void> | null;
   acpFlushTimer: NodeJS.Timeout | null;
@@ -146,6 +149,8 @@ function createSessionState(): SessionState {
     lateACPUpdateTarget: undefined,
     suppressAcpReplayUntilTurnStart: false,
     suppressedAcpReplayCount: 0,
+    applyingConfigDepth: 0,
+    configGeneration: 0,
     acpUpdateBuffer: [],
     acpFlushInFlight: null,
     acpFlushTimer: null,

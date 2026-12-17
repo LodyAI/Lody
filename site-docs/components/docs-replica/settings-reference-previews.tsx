@@ -1,46 +1,26 @@
 /**
- * Docs-owned, display-only previews for the Settings reference pages. These
- * replace the former static screenshots for:
+ * Docs previews for the Settings reference pages:
  *
- * - Subscription quota → `QuotaPreview`
- * - Token usage and estimated cost → `UsagePreview`
- * - Browser permission prompt / mobile OS notification banner
- *   → `NotificationPreview` (browser + mobile variants)
+ * - Subscription quota → `QuotaPreview` (`@lody/views/quota-card`)
+ * - Token usage and estimated cost → `UsagePreview` (`@lody/views/usage-calendar`)
+ * - Browser permission prompt / mobile OS notification banner → `NotificationPreview`
  *
- * The markup is copied/inspired from the app surfaces named in each component
- * comment below, but this file never imports app runtime code (`@/*`,
- * `@lody/*`, Convex, jotai, i18next, …). Data is synthetic and every preview
- * renders completely in prerendered HTML; see `site-docs/AGENTS.md` →
- * "Product replica boundary".
+ * All data is synthetic and renders completely in prerendered HTML; see
+ * `site-docs/AGENTS.md` → "Product replica boundary".
  */
 
-import { Bell, Coins, DollarSign, Pencil, X } from 'lucide-react';
+import { QuotaCard } from '@lody/views/quota-card';
+import { UsageCalendarView, type UsageCalendarDayItem } from '@lody/views/usage-calendar';
+import { localeCode, type SiteLocale } from '@site/src/site-pages/shared';
+import { Bell, X } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { AnthropicIcon, OpenAIIcon } from '../landing-replica/icons';
-import type { ReplicaLocale } from '../landing-replica/types';
-import { cn } from '../landing-replica/utils';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-type PreviewProps = { locale?: ReplicaLocale };
-
-function formatCompact(value: number, locale: ReplicaLocale): string {
-  return new Intl.NumberFormat(locale === 'zh' ? 'zh-CN' : 'en', {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(value);
-}
-
-function formatUsd(value: number, locale: ReplicaLocale): string {
-  return new Intl.NumberFormat(locale === 'zh' ? 'zh-CN' : 'en', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(value);
-}
+type PreviewProps = { locale?: SiteLocale };
 
 function PreviewFrame({ children, label }: { children: ReactNode; label: string }) {
   return (
@@ -83,7 +63,7 @@ type QuotaCopy = {
   codex: QuotaProviderCopy;
 };
 
-const QUOTA_COPY: Record<ReplicaLocale, QuotaCopy> = {
+const QUOTA_COPY: Record<SiteLocale, QuotaCopy> = {
   en: {
     caption:
       'Mock data illustration. Claude Code and Codex subscription quota windows for machines running the Lody CLI.',
@@ -135,121 +115,214 @@ const QUOTA_COPY: Record<ReplicaLocale, QuotaCopy> = {
       ],
     },
   },
+  'zh-hant': {
+    caption: '模擬資料示意。已執行 Lody CLI 的機器上，Claude Code 與 Codex 的訂閱額度視窗。',
+    machines: '機器',
+    myMachines: '我的機器',
+    otherMachines: '其他機器',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: '擁有者：Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: '10 小時後重設' },
+        { label: '7d', percent: 98, reset: '6 天後重設' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: '5 小時後重設' },
+        { label: '7d', percent: 100, reset: '5 天後重設' },
+      ],
+    },
+  },
+  ja: {
+    caption:
+      'モックデータの表示例です。Lody CLI を実行しているマシンでの Claude Code と Codex のサブスクリプションクォータ枠を示しています。',
+    machines: 'マシン',
+    myMachines: '自分のマシン',
+    otherMachines: '他のマシン',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: '所有者：Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: '10 時間後にリセット' },
+        { label: '7d', percent: 98, reset: '6 日後にリセット' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: '5 時間後にリセット' },
+        { label: '7d', percent: 100, reset: '5 日後にリセット' },
+      ],
+    },
+  },
+  ko: {
+    caption:
+      '모의 데이터 예시입니다. Lody CLI를 실행 중인 머신의 Claude Code 및 Codex 구독 할당량 구간을 보여줍니다.',
+    machines: '머신',
+    myMachines: '내 머신',
+    otherMachines: '다른 머신',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: '소유자: Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: '10시간 후 초기화' },
+        { label: '7d', percent: 98, reset: '6일 후 초기화' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: '5시간 후 초기화' },
+        { label: '7d', percent: 100, reset: '5일 후 초기화' },
+      ],
+    },
+  },
+  es: {
+    caption:
+      'Ilustración con datos de ejemplo. Ventanas de cuota de suscripción de Claude Code y Codex en máquinas que ejecutan Lody CLI.',
+    machines: 'Máquinas',
+    myMachines: 'Mis máquinas',
+    otherMachines: 'Otras máquinas',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: 'Propietario: Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: 'Se restablece en 10 h' },
+        { label: '7d', percent: 98, reset: 'Se restablece en 6 d' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: 'Se restablece en 5 h' },
+        { label: '7d', percent: 100, reset: 'Se restablece en 5 d' },
+      ],
+    },
+  },
+  fr: {
+    caption:
+      'Illustration avec des données factices. Fenêtres de quota d’abonnement Claude Code et Codex sur les machines exécutant Lody CLI.',
+    machines: 'Machines',
+    myMachines: 'Mes machines',
+    otherMachines: 'Autres machines',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: 'Propriétaire : Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: 'Réinitialisation dans 10 h' },
+        { label: '7d', percent: 98, reset: 'Réinitialisation dans 6 j' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: 'Réinitialisation dans 5 h' },
+        { label: '7d', percent: 100, reset: 'Réinitialisation dans 5 j' },
+      ],
+    },
+  },
+  ru: {
+    caption:
+      'Иллюстрация с демонстрационными данными. Окна квот подписок Claude Code и Codex для машин, на которых запущен Lody CLI.',
+    machines: 'Машины',
+    myMachines: 'Мои машины',
+    otherMachines: 'Другие машины',
+    machineName: 'machine',
+    machineMeta: 'linux | v0.31.13-next.1',
+    otherMachineName: 'jimmy',
+    otherMachineMeta: 'linux | v0.31.6-next.1',
+    owner: 'Владелец: Zixuan Chen',
+    claude: {
+      name: 'Claude',
+      windows: [
+        { label: '5h', percent: 90, reset: 'Сброс через 10 ч' },
+        { label: '7d', percent: 98, reset: 'Сброс через 6 дн.' },
+      ],
+    },
+    codex: {
+      name: 'Codex',
+      windows: [
+        { label: '5h', percent: 100, reset: 'Сброс через 5 ч' },
+        { label: '7d', percent: 100, reset: 'Сброс через 5 дн.' },
+      ],
+    },
+  },
 };
 
-function MachineIdentity({
-  name,
-  meta,
-  editable = false,
-}: {
-  name: string;
-  meta: string;
-  editable?: boolean;
-}) {
-  return (
-    <div className="flex min-w-0 items-start gap-2">
-      <span
-        aria-hidden="true"
-        className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-status-success"
-      />
-      <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-medium text-foreground">{name}</span>
-          {editable ? (
-            <Pencil aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          ) : null}
-        </div>
-        <p className="mt-0.5 text-xs text-muted-foreground">{meta}</p>
-      </div>
-    </div>
-  );
-}
-
-function QuotaWindowRow({ window }: { window: QuotaWindowCopy }) {
-  const percent = Math.min(100, Math.max(0, window.percent));
-  return (
-    <div className="min-w-0">
-      <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-none">
-        <span className="shrink-0 font-medium text-foreground/80">{window.label}</span>
-        <span className="relative h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
-          <span
-            className="absolute inset-y-0 left-0 rounded-full bg-muted-foreground/70"
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-        <span className="w-8 shrink-0 text-right tabular-nums text-foreground">
-          {window.percent}%
-        </span>
-      </div>
-      <p
-        className="mt-1 truncate text-[10px] leading-none text-muted-foreground"
-        title={window.reset}
-      >
-        {window.reset}
-      </p>
-    </div>
-  );
-}
-
-function ProviderQuotaCard({ provider }: { provider: QuotaProviderCopy }) {
-  const Icon = provider.name === 'Claude' ? AnthropicIcon : OpenAIIcon;
-  return (
-    <div className="min-w-0 rounded-lg border border-border bg-card px-3 py-2.5">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-card-foreground">
-        <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <span>{provider.name}</span>
-      </div>
-      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
-        {provider.windows.map((window) => (
-          <QuotaWindowRow key={window.label} window={window} />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/**
- * Display-only replica of the Machines quota section: the machine list shape
- * copied from `account-machines-overview.tsx`, the per-provider quota block
- * copied from `machine-quota-compact.tsx`, and the compact 5h/7d meter layout
- * from `provider-row.tsx`. The surrounding pane/detail structure follows
- * `machine-detail-pane.tsx` and the `MachineDetailPane` story.
- */
+/** Subscription quota preview rendered directly with @lody/views/quota-card. */
 export function QuotaPreview({ locale = 'en' }: PreviewProps) {
   const copy = QUOTA_COPY[locale];
 
   return (
     <div className="my-6">
-      <PreviewFrame label={copy.caption}>
-        <div className="border-b border-border px-4 py-2">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-            {copy.machines}
-          </p>
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm"
+      >
+        <div className="flex flex-col gap-3">
+          <QuotaCard
+            machine={{
+              id: 'my-machine',
+              name: copy.machineName,
+              meta: copy.machineMeta,
+              online: true,
+              providers: [
+                {
+                  provider: 'claude',
+                  name: copy.claude.name,
+                  windows: copy.claude.windows.map((w) => ({
+                    label: w.label,
+                    usedPercent: w.percent,
+                    resetLabel: w.reset,
+                  })),
+                },
+                {
+                  provider: 'codex',
+                  name: copy.codex.name,
+                  windows: copy.codex.windows.map((w) => ({
+                    label: w.label,
+                    usedPercent: w.percent,
+                    resetLabel: w.reset,
+                  })),
+                },
+              ],
+            }}
+          />
+          <QuotaCard
+            machine={{
+              id: 'other-machine',
+              name: copy.otherMachineName,
+              meta: copy.otherMachineMeta,
+              ownerLabel: copy.owner,
+              online: true,
+              providers: [],
+            }}
+          />
         </div>
-
-        <div className="px-4 py-3">
-          <p className="text-sm font-medium text-foreground">{copy.myMachines}</p>
-          <div className="mt-3 flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-6">
-            <div className="shrink-0 lg:w-52">
-              <MachineIdentity name={copy.machineName} meta={copy.machineMeta} editable />
-            </div>
-            <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
-              <ProviderQuotaCard provider={copy.claude} />
-              <ProviderQuotaCard provider={copy.codex} />
-            </div>
-          </div>
-        </div>
-
-        <div className="border-t border-border px-4 py-3">
-          <p className="text-sm font-medium text-foreground">{copy.otherMachines}</p>
-          <div className="mt-2">
-            <MachineIdentity
-              name={copy.otherMachineName}
-              meta={`${copy.otherMachineMeta} · ${copy.owner}`}
-            />
-          </div>
-        </div>
-      </PreviewFrame>
+      </SiteViewsPreviewScope>
       <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
@@ -266,9 +339,10 @@ type UsageCopy = {
   tokens: string;
   cost: string;
   byModel: string;
+  otherModel: string;
 };
 
-const USAGE_COPY: Record<ReplicaLocale, UsageCopy> = {
+const USAGE_COPY: Record<SiteLocale, UsageCopy> = {
   en: {
     caption:
       'Mock data illustration. Token and cost totals in Settings → Stats, with a by-model usage chart.',
@@ -277,6 +351,7 @@ const USAGE_COPY: Record<ReplicaLocale, UsageCopy> = {
     tokens: 'Tokens',
     cost: 'Cost (USD)',
     byModel: 'By model',
+    otherModel: 'Other',
   },
   zh: {
     caption: '模拟数据示意。设置 → Stats 中的 Token 与费用统计，以及按模型的用量图表。',
@@ -285,6 +360,66 @@ const USAGE_COPY: Record<ReplicaLocale, UsageCopy> = {
     tokens: 'Token',
     cost: '费用 (USD)',
     byModel: '按模型',
+    otherModel: '其他',
+  },
+  'zh-hant': {
+    caption: '模擬資料示意。設定 → Stats 中的 Token 與費用統計，以及依模型分類的使用量圖表。',
+    workspace: 'lody',
+    rangeLabels: { day: '日', week: '週', month: '月', total: '全部' },
+    tokens: 'Token',
+    cost: '費用 (USD)',
+    byModel: '依模型',
+    otherModel: '其他',
+  },
+  ja: {
+    caption:
+      'モックデータの表示例です。設定 → Stats のトークン数とコスト合計、およびモデル別使用量グラフを示しています。',
+    workspace: 'lody',
+    rangeLabels: { day: '日', week: '週', month: '月', total: '全期間' },
+    tokens: 'トークン',
+    cost: 'コスト (USD)',
+    byModel: 'モデル別',
+    otherModel: 'その他',
+  },
+  ko: {
+    caption:
+      '모의 데이터 예시입니다. 설정 → Stats의 토큰 및 비용 합계와 모델별 사용량 차트를 보여줍니다.',
+    workspace: 'lody',
+    rangeLabels: { day: '일', week: '주', month: '월', total: '전체' },
+    tokens: '토큰',
+    cost: '비용 (USD)',
+    byModel: '모델별',
+    otherModel: '기타',
+  },
+  es: {
+    caption:
+      'Ilustración con datos de ejemplo. Totales de tokens y coste en Ajustes → Stats, con un gráfico de uso por modelo.',
+    workspace: 'lody',
+    rangeLabels: { day: 'Día', week: 'Semana', month: 'Mes', total: 'Total' },
+    tokens: 'Tokens',
+    cost: 'Coste (USD)',
+    byModel: 'Por modelo',
+    otherModel: 'Otros',
+  },
+  fr: {
+    caption:
+      'Illustration avec des données factices. Totaux de jetons et de coût dans Paramètres → Stats, avec un graphique d’utilisation par modèle.',
+    workspace: 'lody',
+    rangeLabels: { day: 'Jour', week: 'Semaine', month: 'Mois', total: 'Total' },
+    tokens: 'Jetons',
+    cost: 'Coût (USD)',
+    byModel: 'Par modèle',
+    otherModel: 'Autres',
+  },
+  ru: {
+    caption:
+      'Иллюстрация с демонстрационными данными. Суммарные токены и расходы в Настройки → Stats с графиком использования по моделям.',
+    workspace: 'lody',
+    rangeLabels: { day: 'День', week: 'Неделя', month: 'Месяц', total: 'Всего' },
+    tokens: 'Токены',
+    cost: 'Расходы (USD)',
+    byModel: 'По моделям',
+    otherModel: 'Другие',
   },
 };
 
@@ -319,269 +454,40 @@ const USAGE_TOTAL_TOKENS = USAGE_MODEL_TOTALS.reduce((sum, model) => sum + model
 /** At the reference blend, one million tokens costs roughly one dollar. */
 const USAGE_TOTAL_COST = USAGE_TOTAL_TOKENS / 1_000_000;
 
-function niceCeil(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 1;
-  const magnitude = 10 ** Math.floor(Math.log10(value));
-  const normalized = value / magnitude;
-  const nice =
-    normalized <= 1
-      ? 1
-      : normalized <= 1.2
-        ? 1.2
-        : normalized <= 1.5
-          ? 1.5
-          : normalized <= 2
-            ? 2
-            : normalized <= 2.5
-              ? 2.5
-              : normalized <= 3
-                ? 3
-                : normalized <= 4
-                  ? 4
-                  : normalized <= 5
-                    ? 5
-                    : normalized <= 6
-                      ? 6
-                      : normalized <= 8
-                        ? 8
-                        : 10;
-  return nice * magnitude;
-}
+const DEMO_USAGE_DAYS: UsageCalendarDayItem[] = Array.from({ length: 140 }, (_, index) => {
+  const wave = Math.abs(Math.sin(index * 0.37) + Math.cos(index * 0.19));
+  const tokens = index % 7 === 0 ? 0 : Math.round(wave * 1_650_000);
+  const costUSD = Number(((tokens / 1_000_000) * 4.2).toFixed(2));
+  return {
+    date: `Day ${index + 1}`,
+    tokens,
+    costUSD,
+  };
+});
 
-type UsageChart = {
-  width: number;
-  height: number;
-  left: number;
-  right: number;
-  top: number;
-  bottom: number;
-  yMax: number;
-  yTicks: number[];
-  xTicks: { label: string; x: number }[];
-  areas: { id: string; color: string; areaPath: string; linePath: string }[];
-};
-
-function buildUsageChart(): UsageChart {
-  const width = 640;
-  const height = 220;
-  const left = 54;
-  const right = 16;
-  const top = 10;
-  const bottom = 28;
-  const plotWidth = width - left - right;
-  const plotHeight = height - top - bottom;
-
-  const bucketCount = USAGE_BUCKETS.length;
-  const maxBucket = Math.max(...USAGE_BUCKETS.map((bucket) => bucket.total));
-  const yMax = niceCeil(maxBucket * 1.05);
-
-  const xFor = (index: number) =>
-    bucketCount <= 1 ? left + plotWidth / 2 : left + (index / (bucketCount - 1)) * plotWidth;
-  const yFor = (value: number) => top + plotHeight - (value / yMax) * plotHeight;
-
-  const yTicks = Array.from({ length: 5 }, (_, index) => (yMax * index) / 4);
-  const xTicks = USAGE_BUCKETS.map((bucket, index) => ({
-    label: bucket.label,
-    x: xFor(index),
-  }));
-
-  const running = USAGE_BUCKETS.map(() => 0);
-  const areas = USAGE_MODELS.map((model, modelIndex) => {
-    const bottoms = running.slice();
-    const tops = running.map(
-      (accumulated, bucketIndex) => accumulated + USAGE_BUCKETS[bucketIndex].values[modelIndex]
-    );
-    for (let index = 0; index < tops.length; index += 1) running[index] = tops[index];
-
-    const upper = tops.map((value, index) => `${xFor(index)},${yFor(value)}`);
-    const lower = bottoms.map((value, index) => `${xFor(index)},${yFor(value)}`).reverse();
-
-    return {
-      id: model.id,
-      color: model.color,
-      areaPath: `M ${upper.join(' L ')} L ${lower.join(' L ')} Z`,
-      linePath: `M ${upper.join(' L ')}`,
-    };
-  });
-
-  return { width, height, left, right, top, bottom, yMax, yTicks, xTicks, areas };
-}
-
-const USAGE_CHART = buildUsageChart();
-
-function UsageRangeTabs({ copy }: { copy: UsageCopy }) {
-  return (
-    <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/60 bg-muted/40 p-0.5">
-      {(['day', 'week', 'month', 'total'] as const).map((range) => (
-        <span
-          key={range}
-          className={cn(
-            'rounded-md px-2.5 py-1 text-xs',
-            range === 'total' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-          )}
-        >
-          {copy.rangeLabels[range]}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function UsageKpiCard({
-  label,
-  value,
-  icon,
-}: {
-  label: string;
-  value: string;
-  icon: 'tokens' | 'cost';
-}) {
-  const Icon = icon === 'tokens' ? Coins : DollarSign;
-  return (
-    <div className="relative min-w-0 overflow-hidden rounded-lg border border-border/70 bg-card/60 p-4">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-2 truncate text-2xl font-normal tracking-tight tabular-nums text-foreground sm:text-3xl">
-        {value}
-      </p>
-      <Icon
-        aria-hidden="true"
-        className="pointer-events-none absolute -bottom-8 -right-8 h-28 w-28 text-muted-foreground/[0.08]"
-      />
-    </div>
-  );
-}
-
-function UsageStackedAreaChart({ locale }: { locale: ReplicaLocale }) {
-  const chart = USAGE_CHART;
-  const formatAxis = (value: number) => formatCompact(value, locale);
-
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox={`0 0 ${chart.width} ${chart.height}`}
-      className="block h-auto w-full"
-    >
-      <defs>
-        {chart.areas.map((area, index) => (
-          <linearGradient key={area.id} id={`docs-usage-area-${index}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={area.color} stopOpacity="0.42" />
-            <stop offset="100%" stopColor={area.color} stopOpacity="0.08" />
-          </linearGradient>
-        ))}
-      </defs>
-
-      {chart.yTicks.map((tick) => {
-        const y = chart.top + (1 - tick / chart.yMax) * (chart.height - chart.top - chart.bottom);
-        return (
-          <g key={tick}>
-            <line
-              x1={chart.left}
-              x2={chart.width - chart.right}
-              y1={y}
-              y2={y}
-              stroke="hsl(var(--border))"
-              strokeOpacity="0.45"
-            />
-            <text
-              x={chart.left - 8}
-              y={y + 3}
-              textAnchor="end"
-              fill="hsl(var(--muted-foreground))"
-              fontSize="10"
-            >
-              {formatAxis(tick)}
-            </text>
-          </g>
-        );
-      })}
-
-      {chart.xTicks.map((tick) => (
-        <text
-          key={tick.label}
-          x={tick.x}
-          y={chart.height - 8}
-          textAnchor="middle"
-          fill="hsl(var(--muted-foreground))"
-          fontSize="10"
-        >
-          {tick.label}
-        </text>
-      ))}
-
-      {chart.areas.map((area, index) => (
-        <g key={area.id}>
-          <path d={area.areaPath} fill={`url(#docs-usage-area-${index})`} />
-          <path
-            d={area.linePath}
-            fill="none"
-            stroke={area.color}
-            strokeOpacity="0.9"
-            strokeWidth="1.25"
-            strokeLinejoin="round"
-          />
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-/**
- * Compact, display-only replica of the Settings → Stats usage page. The KPI
- * cards, range tabs, and stacked model legend follow `stats-setting-pure.tsx`;
- * the chart follows the stacked-area shape from `usage-stacked-area-chart.tsx`.
- * The heavier calendar/skyline (`usage-calendar-visualization.tsx`) is omitted
- * so the preview stays compact and purely server-renderable.
- */
+/** Interactive usage calendar & breakdown powered by @lody/views/usage-calendar. */
 export function UsagePreview({ locale = 'en' }: PreviewProps) {
   const copy = USAGE_COPY[locale];
-  const modelTotals = USAGE_MODEL_TOTALS.map((model) => ({
-    ...model,
-    formattedTotal: formatCompact(model.total, locale),
-  }));
 
   return (
     <div className="my-6">
-      <PreviewFrame label={copy.caption}>
-        <div className="flex flex-wrap items-end justify-between gap-3 px-4 pb-1 pt-4">
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-foreground">{copy.workspace}</p>
-          </div>
-          <UsageRangeTabs copy={copy} />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 px-4 py-3">
-          <UsageKpiCard
-            icon="tokens"
-            label={copy.tokens}
-            value={formatCompact(USAGE_TOTAL_TOKENS, locale)}
-          />
-          <UsageKpiCard icon="cost" label={copy.cost} value={formatUsd(USAGE_TOTAL_COST, locale)} />
-        </div>
-
-        <div className="border-t border-border/60 px-4 pb-3 pt-2">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-            {copy.byModel}
-          </p>
-          <div className="mt-2">
-            <UsageStackedAreaChart locale={locale} />
-          </div>
-          <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1.5 border-t border-border/60 pt-2">
-            {modelTotals.map((model) => (
-              <span key={model.id} className="inline-flex min-w-0 items-center gap-1.5 text-xs">
-                <span
-                  aria-hidden="true"
-                  className="h-2.5 w-2.5 shrink-0 rounded-[3px]"
-                  style={{ backgroundColor: model.color }}
-                />
-                <span className="max-w-[180px] truncate text-muted-foreground">{model.label}</span>
-                <span className="shrink-0 tabular-nums text-foreground">
-                  {model.formattedTotal}
-                </span>
-              </span>
-            ))}
-          </div>
-        </div>
-      </PreviewFrame>
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-3 text-foreground shadow-sm sm:p-4"
+      >
+        <UsageCalendarView
+          days={DEMO_USAGE_DAYS}
+          totalTokens={USAGE_TOTAL_TOKENS}
+          totalCostUSD={USAGE_TOTAL_COST}
+          locale={localeCode(locale)}
+          topModels={USAGE_MODEL_TOTALS.map((model) => ({
+            modelId: model.id,
+            label: model.id === 'other' ? copy.otherModel : model.label,
+            tokens: model.total,
+            costUSD: Number(((model.total / USAGE_TOTAL_TOKENS) * USAGE_TOTAL_COST).toFixed(2)),
+          }))}
+        />
+      </SiteViewsPreviewScope>
       <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
@@ -612,7 +518,7 @@ type NotificationCopy = {
   mobile: MobileNotificationCopy;
 };
 
-const NOTIFICATION_COPY: Record<ReplicaLocale, NotificationCopy> = {
+const NOTIFICATION_COPY: Record<SiteLocale, NotificationCopy> = {
   en: {
     browser: {
       title: 'lody.ai wants to',
@@ -647,9 +553,114 @@ const NOTIFICATION_COPY: Record<ReplicaLocale, NotificationCopy> = {
       caption: '模拟 iOS 通知横幅。该横幅由操作系统提供，并非 Lody 应用界面。',
     },
   },
+  'zh-hant': {
+    browser: {
+      title: 'lody.ai 想要',
+      prompt: '顯示通知',
+      block: '封鎖',
+      allow: '允許',
+      caption: '模擬瀏覽器通知權限提示。此對話框由瀏覽器提供，並非 Lody 應用程式介面。',
+    },
+    mobile: {
+      app: '來自 Lody',
+      title: '縮小標題字型大小',
+      body: 'Pull Request #215 已準備好供審查',
+      now: '現在',
+      caption: '模擬 iOS 通知橫幅。此橫幅由作業系統提供，並非 Lody 應用程式介面。',
+    },
+  },
+  ja: {
+    browser: {
+      title: 'lody.ai が次の許可を求めています',
+      prompt: '通知を表示',
+      block: 'ブロック',
+      allow: '許可',
+      caption:
+        'ブラウザーの通知許可ダイアログの代表例です。このダイアログはブラウザー側が提供しており、Lody アプリの一部ではありません。',
+    },
+    mobile: {
+      app: 'Lody から',
+      title: 'タイトルの文字サイズを小さくする',
+      body: 'Pull Request #215 のレビュー準備が整いました',
+      now: 'たった今',
+      caption:
+        'iOS 通知バナーの代表例です。このバナーは OS が提供しており、Lody アプリの一部ではありません。',
+    },
+  },
+  ko: {
+    browser: {
+      title: 'lody.ai에서 다음 권한을 요청합니다',
+      prompt: '알림 표시',
+      block: '차단',
+      allow: '허용',
+      caption:
+        '브라우저 알림 권한 프롬프트 예시입니다. 이 대화상자는 브라우저가 제공하며 Lody 앱의 일부가 아닙니다.',
+    },
+    mobile: {
+      app: 'Lody에서 보냄',
+      title: '제목 글꼴 크기 줄이기',
+      body: 'Pull Request #215 검토 준비 완료',
+      now: '지금',
+      caption: 'iOS 알림 배너 예시입니다. 이 배너는 운영체제가 제공하며 Lody 앱의 일부가 아닙니다.',
+    },
+  },
+  es: {
+    browser: {
+      title: 'lody.ai quiere',
+      prompt: 'Mostrar notificaciones',
+      block: 'Bloquear',
+      allow: 'Permitir',
+      caption:
+        'Aviso de permisos del navegador de ejemplo. El navegador controla este diálogo; no forma parte de la aplicación Lody.',
+    },
+    mobile: {
+      app: 'de Lody',
+      title: 'Reducir el tamaño de fuente del título',
+      body: 'El Pull Request #215 está listo para revisar',
+      now: 'ahora',
+      caption:
+        'Banner de notificación de iOS de ejemplo. El sistema operativo controla este banner; no forma parte de la aplicación Lody.',
+    },
+  },
+  fr: {
+    browser: {
+      title: 'lody.ai souhaite',
+      prompt: 'Afficher les notifications',
+      block: 'Bloquer',
+      allow: 'Autoriser',
+      caption:
+        'Exemple de demande d’autorisation du navigateur. Cette boîte de dialogue appartient au navigateur et ne fait pas partie de l’application Lody.',
+    },
+    mobile: {
+      app: 'de Lody',
+      title: 'Réduire la taille de police du titre',
+      body: 'La Pull Request #215 est prête à être relue',
+      now: 'maintenant',
+      caption:
+        'Exemple de bannière de notification iOS. Cette bannière appartient au système d’exploitation et ne fait pas partie de l’application Lody.',
+    },
+  },
+  ru: {
+    browser: {
+      title: 'lody.ai запрашивает разрешение на',
+      prompt: 'Показ уведомлений',
+      block: 'Блокировать',
+      allow: 'Разрешить',
+      caption:
+        'Пример системного запроса разрешений браузера. Это окно принадлежит браузеру и не является частью приложения Lody.',
+    },
+    mobile: {
+      app: 'от Lody',
+      title: 'Уменьшить размер шрифта заголовка',
+      body: 'Pull Request #215 готов к ревью',
+      now: 'сейчас',
+      caption:
+        'Пример баннера уведомлений iOS. Этот баннер принадлежит операционной системе и не является частью приложения Lody.',
+    },
+  },
 };
 
-function BrowserNotificationPreview({ locale }: { locale: ReplicaLocale }) {
+function BrowserNotificationPreview({ locale }: { locale: SiteLocale }) {
   const copy = NOTIFICATION_COPY[locale].browser;
   return (
     <div className="inline-block w-full max-w-sm overflow-hidden rounded-xl border border-border bg-card p-3 text-card-foreground shadow-lg">
@@ -673,7 +684,7 @@ function BrowserNotificationPreview({ locale }: { locale: ReplicaLocale }) {
   );
 }
 
-function MobileNotificationPreview({ locale }: { locale: ReplicaLocale }) {
+function MobileNotificationPreview({ locale }: { locale: SiteLocale }) {
   const copy = NOTIFICATION_COPY[locale].mobile;
   return (
     <div className="mx-auto flex w-full max-w-md items-center gap-3 rounded-[20px] border border-border/70 bg-card/95 p-3 text-card-foreground shadow-lg backdrop-blur">

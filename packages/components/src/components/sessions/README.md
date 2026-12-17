@@ -78,7 +78,9 @@ rows; Tab navigation retains both the root and exact Tab ids.
 
 `session-machine-info.tsx` shows a monitor icon and machine name on desktop,
 or a compact icon button on mobile. Tap/click (also hover on desktop) opens its
-owner, device and connection details. A machine-only info bar has no raised
+owner, device, connection, and (when online/awake with fresh presence telemetry,
+subscribed lazily while open) CPU, memory, and available disk usage details via
+`MachineResourceSummary`. A machine-only info bar has no raised
 background. The
 [draft Spec](../../../../../specs/composer-machine-owner.md) and
 [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-composer-machine-info-card.md)
@@ -96,9 +98,9 @@ with the full access description in its accessible name/title.
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
-| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display contract](../../../../../specs/session-usage-indicator.md)) |
+| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
-| `pr-tab-container.tsx`, `pr-tab-view.tsx`                                    | PR side-panel tab                                                                                    |
+| `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |
 | `diff-pr-analytics.ts`                                                       | Analytics for diff and PR surfaces                                                                   |
 | `use-capacity-auto-retry.ts`                                                 | Capacity-error retry behaviour                                                                       |
@@ -171,7 +173,7 @@ See the [document-selection decision](../../../../../.agents/notes/implemented/f
 and [markup workspace update](../../../../../.agents/notes/implemented/feature/2026-10-31-image-markup-workspace.md),
 and the [JPEG markup decision](../../../../../.agents/notes/implemented/bug-fix/2026-11-03-image-markup-jpeg.md).
 
-`session-file-binary-preview.tsx` renders supported images, videos, PDFs, DOCX, XLSX, and
+`session-file-binary-preview.tsx` renders supported images, audio, videos, PDFs, DOCX, XLSX, and
 PPTX, and otherwise shows a binary notice. The [PDF viewer](session-file-pdf-preview.tsx) reads local
 resources in 64 KiB byte ranges, keeps page canvases within an 8-megapixel budget,
 and provides page and thumbnail navigation, rotation, fit and percentage zoom,
@@ -189,8 +191,12 @@ with a reason-specific next step. See the
 
 Binary previews share `SessionFileNoticeCard` with unavailable-file states, including
 the same card spacing, full-width actions and Copy file path callback.
+On desktop Web, a `paid_plan_required` response and a confirmed free entitlement
+show the viewer's size limit and a link to workspace billing. Unsupported hosts,
+files over the viewer limit and mobile layouts keep the standard notice.
 
-The [video viewer](session-file-video-preview.tsx) uses the shared custom
+The [media viewer](session-file-media-preview.tsx) uses native audio controls
+for browser-supported recordings and the shared custom
 [video player](../shared/video-player.tsx) (play/pause, scrubbing progress bar,
 time, volume, playback rate, fullscreen) for browser-decodable WebM, MP4/M4V,
 MOV, and OGV. It consumes authorized bytes or resource URLs, pauses and releases

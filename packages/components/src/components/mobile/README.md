@@ -42,7 +42,8 @@ directory index. Stories: `src/stories/Mobile*.stories.tsx`.
 
 The home list's Status grouping (`specs/sidebar-status-view.md#phones`) and the
 Pinned area of every grouping render the shared `buildStatusViewLayout` from
-`@lody/shared`; nothing here sorts or classifies those rows.
+`@lody/shared`; nothing here sorts or classifies those rows. Later and Settled
+headings show the conversation count. Activity indicators appear on the rows.
 
 - `mobile-status-view.ts` maps list rows onto the shared layout input. A row's
   `readOnly` (the session-management guard's predicate) and a read-only member
@@ -52,8 +53,18 @@ Pinned area of every grouping render the shared `buildStatusViewLayout` from
   without the write role, where no pin can be sealed either (`canPrefer: false`).
 - A row nested under its opener carries its own id (`data-status-row-id`) and
   its opener's (`data-status-root-id`). Its menu and swipes act on it alone
-  (the Spec's opened-by rule); it has no order of its own, so it does not drag
-  and drops land relative to its opener.
+  (the Spec's opened-by rule). It drags on its own like a desktop child row;
+  a drop on its own list is a no-op, elsewhere it lands as a top-level row.
+- Every other grouping takes explicitly settled conversations (the layout's
+  Settled tier) out of their groups into one collapsed Settled section at the
+  end, in layout order, each row labelled with its project; its rows have the
+  Status view's Settled menu and swipe. Rows quiet for 7 days stay put and
+  show the idle mark (`statusViewIdle`; in Status grouping, the layout's
+  `idle`), which changes nothing.
+- The row menu offers Settle on any pinned row (settling unpins; Undo re-pins),
+  and Set or Change parent conversation and Detach as standalone. A folded
+  opener shows its hidden children's highest status (Waiting > Working >
+  Failed > Unread) with counts in its title and label.
 - `use-mobile-status-list.tsx` owns the surface state the shared contract leaves
   to each surface: the clock (re-render at `nextChangeAt`, each minute while
   Later countdowns show, and on foreground), the order frozen while a row is
@@ -82,7 +93,8 @@ Pinned area of every grouping render the shared `buildStatusViewLayout` from
   so the lift and slot feedback stay silent on a freshly loaded page whose
   first gesture is a long press.
 - `MobileStatusSwipeRow`: a leading swipe pins or unpins; a trailing swipe gives
-  Settle and Later on Focus and Later rows, Archive on Settled and pinned rows.
+  Settle and Later on Focus and Later rows, Archive on Settled rows and the
+  default Pinned section, Settle on rows in a named pin section.
 - On a fold, one list instance portals its first bucket into the upper panel
   (`splitTargets`), so both panels share one layout, one drag and one planner
   input.

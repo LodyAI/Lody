@@ -1,0 +1,81 @@
+---
+title: GitLab 및 자체 호스팅 Git 연동
+description: 머신별로 gitlab.com과 자체 호스팅 GitLab을 연결해 Merge Request 추적, 파이프라인 상태 동기화, 로컬 전용 자격 증명 보안을 사용하세요.
+---
+
+# GitLab 및 자체 호스팅 Git 연동
+
+Lody는 **gitlab.com**과 **자체 호스팅 GitLab** 인스턴스를 머신 단위로 기본 지원합니다. 사내 도메인, 사용자 지정 포트, 하위 경로(`/gitlab`), 중첩 하위 그룹, SSH 호스트 별칭, 기업 사설 CA 인증서를 모두 지원합니다.
+
+클라우드 기반 [GitHub App 연동](/ko/docs/github)과 달리 GitLab 호스트는 머신별로 설정되며 해당 머신의 Lody CLI 데몬이 GitLab 서버와 직접 통신합니다. VPN이나 사내망 내부의 GitLab도 외부 노출 없이 바로 사용할 수 있으며, 오픈소스 로컬 전용 빌드에서도 동일하게 동작합니다.
+
+<Callout type="info" title="자격 증명은 해당 머신에만 저장됩니다">
+  Personal Access Token은 `~/.lody/git-host-credentials.json`(`0600` 권한)에만 저장됩니다. 토큰은 Loro 워크스페이스 문서나 클라우드로 동기화되지 않으며 파일 미리보기에서도 차단됩니다.
+</Callout>
+
+## 설정에서 구성하기
+
+<Steps>
+  <Step>
+    ### Git 연동 열기
+
+    **설정 → Git 연동**으로 이동해 **GitLab** 탭을 선택합니다. 워크스페이스에 여러 머신이 있다면 상단에서 대상 머신을 선택하세요.
+  </Step>
+  <Step>
+    ### 자체 호스팅 호스트 자동 감지
+
+    Lody는 다음 네 가지 로컬 소스에서 GitLab 후보를 자동 감지합니다.
+
+    - 등록된 [로컬 프로젝트](/ko/docs/local-project)의 Git 리모트
+    - `glab` CLI 설정(`glab-cli/config.yml`)
+    - `~/.ssh/config`의 `Host` / `HostName` 별칭
+    - `GITLAB_HOST` 환경 변수
+
+    감지된 호스트는 실시간 연결 확인 결과와 함께 **이 머신에서 감지됨**에 표시되며 **추가** 버튼으로 한 번에 등록할 수 있습니다.
+  </Step>
+  <Step>
+    ### 수동 추가 및 세부 설정
+
+    **호스트 추가**에서 기본 URL, SSH 호스트 별칭, 인증 모드(`auto` / `pat` / `env` / `cli`), 사용자 지정 환경 변수, 기업 CA PEM 경로 또는 인스턴스별 TLS 검증 건너뛰기를 설정할 수 있습니다. **테스트**로 연결, 계정, API 모드를 즉시 검증하세요.
+  </Step>
+</Steps>
+
+## CLI에서 구성하기
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+```
+
+전체 옵션은 [CLI 명령어](/ko/docs/cli)를 참고하세요.
+
+## 세션에서 Merge Request 추적
+
+GitLab 호스트와 일치하는 [로컬 프로젝트](/ko/docs/local-project)에서는 다음 기능이 자동으로 활성화됩니다.
+
+- **MR 상태 배지(`!iid`)**: Open / Draft / Merged / Closed 상태별 GitLab 전용 아이콘 표시
+- **브랜치 MR 자동 연결**: 푸시된 브랜치의 MR을 감지해 세션에 자동 연결
+- **파이프라인 / CI 상태 동기화**: GitLab 파이프라인 진행/성공/실패 상태를 실시간 반영
+- **빠른 작업**: **MR 생성** / **드래프트 MR 생성** 및 GitLab MR 페이지 바로 열기
+- **GraphQL 및 REST v4 폴백**: 구버전 자체 호스팅 GitLab 서버에도 자동 호환
+
+## 자주 묻는 질문
+
+### Lody 클라우드 서버가 사내 GitLab에 접속할 수 있어야 하나요?
+
+아니요. 모든 GitLab API 요청은 사용자 머신의 Lody CLI 데몬에서 직접 수행되므로 VPN이나 사내망의 GitLab을 외부에 공개할 필요가 없습니다.
+
+### 토큰은 어디에 저장되나요?
+
+호스트를 설정한 머신의 `~/.lody/git-host-credentials.json`(`0600`)에만 저장되며 Loro 문서나 클라우드로 업로드되지 않습니다.
+
+### 사설 기업 CA 인증서를 사용하는 GitLab은 어떻게 설정하나요?
+
+호스트 설정의 CA 인증서 파일(또는 `lody git-host add --ca-file`)에 PEM 번들 경로를 지정하면 해당 인스턴스 요청에만 적용됩니다.

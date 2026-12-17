@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { resolvePnpmInvocation } from '../../../scripts/pnpm-runner.mjs'
 
 export async function runTypechecks({ run = runConfig } = {}) {
   const results = await Promise.all(['tsconfig.node.json', 'tsconfig.web.json'].map(run))
   return results.every(Boolean)
 }
 function runConfig(config) {
+  const pnpm = resolvePnpmInvocation()
   return new Promise((resolve) => {
     const child = spawn(
-      'corepack',
-      ['pnpm', 'exec', 'tsgo', '--noEmit', '-p', config, '--composite', 'false'],
+      pnpm.command,
+      [...pnpm.args, 'exec', 'tsgo', '--noEmit', '-p', config, '--composite', 'false'],
       {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         stdio: 'inherit',
-        shell: process.platform === 'win32'
+        shell: pnpm.shell
       }
     )
     child.on('error', (error) => {

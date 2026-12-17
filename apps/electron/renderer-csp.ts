@@ -1,4 +1,5 @@
 import type { Plugin } from 'vite'
+import type { Selfhost } from './src/main/e2e-selfhost'
 
 type CloudRendererEnvironment = Record<string, string | undefined>
 
@@ -16,6 +17,7 @@ const REMOTE_AVATAR_SOURCES = [
   'https://cdn.discordapp.com',
   'https://secure.gravatar.com'
 ] as const
+const QUICK_TUNNEL_ORIGINS = ['https://*.trycloudflare.com'] as const
 const CSP_META_PATTERN = /<meta\b(?=[^>]*\bhttp-equiv="Content-Security-Policy")[^>]*>/i
 const CSP_CONTENT_PATTERN = /\bcontent="([^"]*)"/i
 
@@ -122,6 +124,19 @@ function injectCloudRendererCsp(
   return html.replace(meta, nextMeta)
 }
 
+export function injectSelfhostCsp(html: string, endpoints: Selfhost): string {
+  return injectCloudRendererCsp(html, {
+    'connect-src': [
+      endpoints.VITE_CONVEX_DEPLOY_URL,
+      toWebSocketOrigin(endpoints.VITE_CONVEX_DEPLOY_URL),
+      endpoints.VITE_CONVEX_SITE_URL,
+      endpoints.VITE_SERVER_URL,
+      toWebSocketOrigin(endpoints.VITE_LORO_STREAMS_BASE_URL)
+    ],
+    'img-src': [endpoints.VITE_SERVER_URL]
+  })
+}
+
 export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironment }): Plugin {
   const convexSiteOrigin = readHttpOrigin(options.env, 'VITE_CONVEX_SITE_URL', {
     required: true
@@ -150,6 +165,7 @@ export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironm
     ...HOSTED_LORO_STREAMS_CONNECT_SOURCES,
     ...GITHUB_API_CONNECT_SOURCES,
     ...REMOTE_AVATAR_SOURCES,
+    ...QUICK_TUNNEL_ORIGINS,
     ...(postHogOrigin ? [postHogOrigin] : []),
     ...(apiOrigin ? [apiOrigin] : []),
     ...(configuredStreamsOrigin
@@ -167,7 +183,7 @@ export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironm
       return injectCloudRendererCsp(html, {
         'connect-src': connectSources,
         'img-src': [serverOrigin, ...(apiOrigin ? [apiOrigin] : []), ...REMOTE_AVATAR_SOURCES],
-        'frame-src': ['https://*.trycloudflare.com']
+        'frame-src': QUICK_TUNNEL_ORIGINS
       })
     }
   }

@@ -2,6 +2,9 @@ import {
   TODAY_MENTION_CHAR,
   isTodayTodoState,
   parseTodayPasteText,
+  renderTodayRichText,
+  serializeTodayOutlineMarkdown,
+  topLevelTodaySelection,
   type TodayFragment,
   type TodayMention,
   type TodayMentionTarget,
@@ -35,22 +38,7 @@ export function blockRange(
  * Drop nodes whose ancestor is also selected: a selected parent carries its
  * subtree (folded children included), so operations apply to it once.
  */
-export function topLevelSelection(
-  visible: readonly TodayNodeView[],
-  ids: readonly TodayNodeId[]
-): TodayNodeId[] {
-  const selected = new Set(ids);
-  const byId = new Map(visible.map((node) => [node.id, node] as const));
-  return visible
-    .filter((node) => selected.has(node.id))
-    .filter((node) => {
-      for (let parent = node.parentId; parent; parent = byId.get(parent)?.parentId ?? null) {
-        if (selected.has(parent)) return false;
-      }
-      return true;
-    })
-    .map((node) => node.id);
-}
+export const topLevelSelection = topLevelTodaySelection;
 
 export type BlockIntent =
   | { type: 'clear' }
@@ -143,41 +131,10 @@ export function todayMentionMarkdown(
 }
 
 /** Node text with every mention written out; placeholders (no kind) drop. */
-export function todayRichToPlain(
-  rich: { text: string; mentions?: readonly TodayMention[] },
-  mentionText: TodayMentionText
-): string {
-  const byStart = new Map((rich.mentions ?? []).map((mention) => [mention.start, mention]));
-  let out = '';
-  for (let index = 0; index < rich.text.length; index += 1) {
-    const char = rich.text[index]!;
-    if (char !== TODAY_MENTION_CHAR) {
-      out += char;
-      continue;
-    }
-    const mention = byStart.get(index);
-    if (mention?.kind) out += mentionText(mention);
-  }
-  return out;
-}
+export const todayRichToPlain = renderTodayRichText;
 
 /** Plain-text form: `- ` bullets, two spaces per level, mentions as links. */
-export function serializeTodayFragments(
-  fragments: readonly TodayFragment[],
-  mentionText: TodayMentionText,
-  depth = 0
-): string {
-  return fragments
-    .map((fragment) => {
-      const label = todayRichToPlain(fragment, mentionText);
-      const indent = '  '.repeat(depth);
-      const marker = fragment.todo ? (fragment.todo === 'done' ? '[x] ' : '[ ] ') : '';
-      const line = `${indent}- ${marker}${label.replace(/\n/g, `\n${indent}  `)}`;
-      const children = serializeTodayFragments(fragment.children, mentionText, depth + 1);
-      return children ? `${line}\n${children}` : line;
-    })
-    .join('\n');
-}
+export const serializeTodayFragments = serializeTodayOutlineMarkdown;
 
 function isMention(value: unknown): value is TodayMention {
   if (!value || typeof value !== 'object') return false;
@@ -213,14 +170,19 @@ function readFragment(value: unknown): TodayFragment | null {
   };
 }
 
-/** A Markdown link (`[label](url)`) or a bare `<scheme>://session/…` link. */
+/**
+ * A Markdown link (`[label](url)`), a bare `<scheme>://session/…` deep link, or
+ * a bare `http(s)://…` URL (filtered by `resolve` so only same-workspace
+ * conversation URLs become mentions).
+ */
 const SESSION_LINK_PATTERN =
-  /\[(?:[^\]\\\n]|\\.)*\]\(([^)\s]+)\)|([a-zA-Z][a-zA-Z.+-]*:\/\/session\/[^\s)\]]+)/g;
+  /\[(?:[^\]\\\n]|\\.)*\]\(([^)\s]+)\)|([a-zA-Z][a-zA-Z.+-]*:\/\/session\/[^\s)\]]+)|(https?:\/\/[^\s)\]]+)/g;
 
 /**
  * Pasted text with every conversation link `resolve` accepts (a same-workspace
- * `lody://session` link, bare or Markdown) turned into a mention in place.
- * Other links stay text; a stray U+FFFC (no mark can come with plain text) drops.
+ * `lody://session` deep link or app conversation URL, bare or Markdown) turned
+ * into a mention in place. Other links stay text; a stray U+FFFC (no mark can
+ * come with plain text) drops.
  */
 export function linkifyTodayText(
   input: string,
@@ -232,8 +194,9 @@ export function linkifyTodayText(
   let cursor = 0;
   for (const match of source.matchAll(SESSION_LINK_PATTERN)) {
     let raw = match[0];
-    let link = match[1] ?? match[2] ?? '';
-    if (match[2]) {
+    const bare = match[2] ?? match[3];
+    let link = match[1] ?? bare ?? '';
+    if (bare) {
       // A bare link's trailing punctuation belongs to the sentence.
       const trimmed = link.replace(/[.,;:!?'"]+$/u, '');
       raw = raw.slice(0, raw.length - (link.length - trimmed.length));

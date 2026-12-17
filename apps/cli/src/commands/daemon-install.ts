@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { fetchCliRuntimeState } from '@lody/cli-supervisor';
+import { MACHINE_PAIRING_TOKEN_PREFIX, type CliRuntimeState } from '@lody/shared';
 import {
   inspectLocalCliHost,
   requestLocalCliHostUpgrade,
@@ -11,11 +13,17 @@ import { runCommandTextLegacy, terminatePidLegacy } from '@lody/shared/node/proc
 import { toShared } from '@/platform/process-options';
 import { readPidFileRecord, stopDaemonProcess } from './daemon-shared';
 import { Command } from 'commander';
-import { registerDaemonAutostart, runInstallCommand } from './daemon-autostart';
+import {
+  describeDaemonAutostart,
+  registerDaemonAutostart,
+  runInstallCommand,
+} from './daemon-autostart';
+import { COMMAND_SHIM_RECEIPT } from '@/lib/managed-uninstall';
 import { AuthClient, performLoginWithAuthCredential } from '@/lib/auth';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getLogger } from '@/utils/logger';
 import { ensureDaemonBackendAuth } from './daemon-auth-preflight';
+import { clearDaemonServiceMode, readDaemonServiceMode } from './daemon-service-mode';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   getSeaContext,
@@ -40,12 +48,17 @@ export const daemonInstallCommand = new Command('install')
   .option('--autostart', 'Register this fixed entry for the next login or boot')
   .option('--replace', 'Stop a running Lody (daemon, desktop app or terminal) without asking')
   .option('--no-modify-path', 'Install the lody command without changing PATH or shell profiles')
+  .option(
+    '--e2ee-offer <payload>',
+    'Pair this machine with an encrypted workspace using the command from Lody, then run it in the background'
+  )
   .action(async (options: InstallOptions & { modifyPath?: boolean }) => {
     try {
-      await installManagedDaemon({
+      const code = await installManagedDaemon({
         ...options,
         noModifyPath: options.modifyPath === false,
       });
+      if (code !== 0) process.exitCode = code;
     } catch (error) {
       if (!(error instanceof InstallActionRequiredError)) throw error;
       console.error(error.message);
@@ -59,6 +72,8 @@ type InstallOptions = {
   autostart?: boolean;
   replace?: boolean;
   noModifyPath?: boolean;
+  /** The encoded remote-machine offer; it holds the claim secret, so it is never persisted. */
+  e2eeOffer?: string;
 };
 
 /** Owner interaction and process control; replaceable in tests. */
@@ -72,10 +87,18 @@ export type InstallHostPorts = {
   terminate: (pid: number) => Promise<void>;
   /** The process runs as this OS user, so ending it cannot reach another account. */
   ownedByCurrentUser: (pid: number) => Promise<boolean>;
+  /** Local probe reader used to confirm cloud readiness after a pairing install. */
+  fetchRuntimeState?: () => Promise<CliRuntimeState | null>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  pairingCloudTimeoutMs?: number;
+  pairingCloudPollIntervalMs?: number;
 };
 
 // The daemon Supervisor drains its Worker for 30 seconds, then confirms exit within 5.
 const TERMINATION_POLICY = { graceMs: 36_000, killWaitMs: 5_000 };
+const PAIRING_CLOUD_CONNECTION_TIMEOUT_MS = 15_000;
+const PAIRING_CLOUD_CONNECTION_POLL_MS = 500;
 
 const defaultHostPorts: InstallHostPorts = {
   interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,
@@ -118,7 +141,7 @@ const defaultHostPorts: InstallHostPorts = {
   },
 };
 
-function describeHost(host: LocalCliHostRecord): { name: string; howToStop: string } {
+export function describeHost(host: LocalCliHostRecord): { name: string; howToStop: string } {
   switch (host.mode) {
     case 'electron':
       return { name: 'Lody desktop app', howToStop: 'quit it' };
@@ -146,9 +169,13 @@ async function releaseExistingHost(
   const { name, howToStop } = describeHost(host);
   const running = `${name} is running (PID ${host.pid}).`;
   const manual = `To stop it yourself, ${howToStop}, then rerun the installer.`;
+  const afterwards =
+    options.e2eeOffer === undefined
+      ? ''
+      : ' Afterwards Lody on this machine serves only the encrypted workspace being paired.';
   const agreed =
     options.replace ||
-    (ports.interactive && (await ports.confirm(`${running} Stop it and continue?`)));
+    (ports.interactive && (await ports.confirm(`${running}${afterwards} Stop it and continue?`)));
   if (!agreed)
     throw new InstallActionRequiredError(
       ports.interactive
@@ -177,10 +204,75 @@ async function releaseExistingHost(
     );
 }
 
+/** Refuses an unusable command before anything is stopped or installed. */
+async function checkE2eeOffer(options: InstallOptions & { e2eeOffer: string }): Promise<void> {
+  if (getCliPlatformKind() !== 'cloud')
+    throw new Error('--e2ee-offer is unavailable in the local product');
+  if (options.auth !== undefined || options.start || options.autostart)
+    throw new InstallActionRequiredError(
+      '--e2ee-offer pairs, starts and registers this machine itself; it cannot be combined with --auth, --start or --autostart.'
+    );
+  const [{ decodeRemoteMachineOffer }, { formatMachinePairingError }] = await Promise.all([
+    import('@/lib/e2ee/remote-pairing'),
+    import('./machine-pair'),
+  ]);
+  const offer = await decodeRemoteMachineOffer(options.e2eeOffer).catch(() => null);
+  if (!offer)
+    throw new InstallActionRequiredError(formatMachinePairingError('e2ee_pairing_invalid_command'));
+  if (offer.expiresAt <= Date.now())
+    throw new InstallActionRequiredError(
+      formatMachinePairingError('e2ee_pairing_expired_create_new_command')
+    );
+}
+
+async function waitForPairingCloudConnection(
+  ports: InstallHostPorts
+): Promise<
+  | { status: 'connected' }
+  | { status: 'rejected'; detail?: string }
+  | { status: 'pending'; detail?: string }
+> {
+  const fetchState = ports.fetchRuntimeState ?? (() => fetchCliRuntimeState({ timeoutMs: 1_000 }));
+  const now = ports.now ?? Date.now;
+  const sleep =
+    ports.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  const timeoutMs = ports.pairingCloudTimeoutMs ?? PAIRING_CLOUD_CONNECTION_TIMEOUT_MS;
+  const pollIntervalMs = ports.pairingCloudPollIntervalMs ?? PAIRING_CLOUD_CONNECTION_POLL_MS;
+  const deadline = now() + timeoutMs;
+  let lastState: CliRuntimeState | null = null;
+
+  for (;;) {
+    lastState = await fetchState().catch(() => null);
+    if (
+      lastState?.backend?.authorization === 'authorized' &&
+      lastState.backend.connection === 'connected'
+    ) {
+      return { status: 'connected' };
+    }
+    if (lastState?.backend?.authorization === 'rejected') {
+      const authIssue = lastState.issues.find((issue) => issue.code === 'auth_token_invalid');
+      return { status: 'rejected', detail: authIssue?.message };
+    }
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      const subscriptionIssue = lastState?.issues.find(
+        (issue) => issue.code === 'workspace_subscription_error'
+      );
+      return { status: 'pending', detail: subscriptionIssue?.message };
+    }
+    await sleep(Math.min(pollIntervalMs, remaining));
+  }
+}
+
+/** Returns the exit code; only encrypted pairing can end non-zero without throwing. */
 export async function installManagedDaemon(
   options: InstallOptions,
   ports: InstallHostPorts = defaultHostPorts
-): Promise<void> {
+): Promise<number> {
   const context = getSeaContext();
   if (!context)
     throw new Error('Run the downloaded SEA installer; npm keeps its JavaScript entry.');
@@ -188,6 +280,15 @@ export async function installManagedDaemon(
     throw new Error('--auth is unavailable in the local product');
   if (options.auth !== undefined && !options.auth.trim())
     throw new Error('Missing --auth credential');
+  const e2eeOffer = options.e2eeOffer;
+  if (e2eeOffer !== undefined) await checkE2eeOffer({ ...options, e2eeOffer });
+  let pairedService: ReturnType<typeof readDaemonServiceMode> = null;
+  try {
+    if (options.auth === undefined && e2eeOffer === undefined)
+      pairedService = readDaemonServiceMode();
+  } catch (error) {
+    throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
+  }
   const host = await inspectLocalCliHost();
   if (host) await releaseExistingHost(host, options, ports);
   {
@@ -198,9 +299,16 @@ export async function installManagedDaemon(
     });
     await publishManagedInstallation(context.metadata.product, service);
     console.log(`Installed Lody ${context.metadata.version}: ${service}`);
+    let shimPath: string | null = null;
+    let autostart = 'not registered';
     try {
       const shim = await installCommandShim(service, { noModifyPath: options.noModifyPath });
       if (shim.status === 'installed') {
+        await writeManagedRecord(path.join(managedDaemonRoot(), COMMAND_SHIM_RECEIPT), {
+          format: 1,
+          pathModified: shim.pathModified,
+        });
+        shimPath = shim.path;
         console.log(`Installed command shim: ${shim.path}`);
         if (shim.pathOnPath) console.log("Run 'lody --help' to get started.");
         else if (shim.pathModified)
@@ -216,7 +324,11 @@ export async function installManagedDaemon(
     } catch (error) {
       console.warn(`Could not install the lody command shim or update PATH: ${String(error)}`);
     }
-    if (options.auth || (options.start && getCliPlatformKind() === 'cloud')) {
+    if (e2eeOffer !== undefined) {
+      const { pairMachineWithOffer } = await import('./machine-pair');
+      return pairMachineWithOffer(e2eeOffer);
+    }
+    if (options.auth || (options.start && !pairedService && getCliPlatformKind() === 'cloud')) {
       const logger = getLogger('daemon-install');
       const authClient = new AuthClient(logger);
       if (options.auth) {
@@ -227,6 +339,7 @@ export async function installManagedDaemon(
           throw new InstallActionRequiredError(
             `Installed, but pairing failed: ${login.error}\nCreate a new pairing command in Lody and run it.`
           );
+        clearDaemonServiceMode();
       } else {
         const preflight = await ensureDaemonBackendAuth({ authClient, logger });
         if (preflight.status === 'failed')
@@ -238,20 +351,56 @@ export async function installManagedDaemon(
     if (options.autostart) {
       try {
         console.log(await registerDaemonAutostart({ service, dataDir: getLodyDataDir() }));
+        autostart = describeDaemonAutostart({ service, dataDir: getLodyDataDir() });
       } catch {
         console.warn(
           'Automatic startup could not be registered. The daemon can still run now; configure your user service with the installed fixed entry for future boots.'
         );
       }
     }
-    if (options.start)
-      await runInstallCommand(service, ['daemon', 'start', '--skip-auth-check'], 240000);
-    else console.log(`Start this fixed entry with: "${service}" daemon start`);
+    const commandLabel = shimPath ? 'lody' : `"${service}"`;
+    if (options.start) {
+      try {
+        await runInstallCommand(service, ['daemon', 'start', '--skip-auth-check'], 240000);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new InstallActionRequiredError(
+          `Installed${options.auth ? ' and signed in' : ''}, but the daemon did not finish starting: ${detail}\nCheck \`${commandLabel} daemon logs\`, then retry with \`${commandLabel} daemon restart\`.`
+        );
+      }
+      if (
+        options.auth?.trim().startsWith(MACHINE_PAIRING_TOKEN_PREFIX) &&
+        getCliPlatformKind() === 'cloud'
+      ) {
+        const cloudReadiness = await waitForPairingCloudConnection(ports);
+        if (cloudReadiness.status === 'rejected') {
+          console.warn(
+            `The daemon started locally, but Lody Cloud rejected the machine credential${cloudReadiness.detail ? ` (${cloudReadiness.detail})` : ''}. Create a new pairing command in Lody and run \`${commandLabel} daemon restart --auth <token>\`.`
+          );
+        } else if (cloudReadiness.status === 'pending') {
+          console.warn(
+            `The daemon started locally, but has not finished connecting to Lody Cloud yet${cloudReadiness.detail ? ` (${cloudReadiness.detail})` : ''}. It keeps retrying in the background; if the Lody app stays on "Machine is signing in", check outbound HTTPS/WebSocket connectivity and run \`${commandLabel} daemon status\`, \`${commandLabel} daemon logs\`, or \`${commandLabel} daemon restart\`.`
+          );
+        }
+      }
+    } else console.log(`Start this fixed entry with: "${service}" daemon start`);
     if (!options.autostart)
       console.log(
         'Use the installed absolute executable with daemon-runner in your user service; preserve LODY_DATA_DIR.'
       );
+    console.log(
+      [
+        '',
+        'Lody is installed:',
+        `  Program:   ${managedDaemonRoot()}`,
+        `  Command:   ${shimPath ?? `"${service}" (no lody command shim)`}`,
+        `  Data:      ${getLodyDataDir()}`,
+        `  Autostart: ${autostart}`,
+        `To uninstall: ${commandLabel} uninstall  (keeps your data; add --purge to delete it)`,
+      ].join('\n')
+    );
   }
+  return 0;
 }
 
 export const daemonUpdateStatusCommand = new Command('update-status')
@@ -261,6 +410,46 @@ export const daemonUpdateStatusCommand = new Command('update-status')
     console.log(JSON.stringify(await readManagedOperation(options.requestId)));
   });
 
+export type ManagedDaemonUpgradeRequest = {
+  targetVersion: string;
+  channel: string;
+  immediate?: boolean;
+  allowChannelChange?: boolean;
+  allowDowngrade?: boolean;
+};
+
+export async function requestManagedDaemonUpgrade(
+  options: ManagedDaemonUpgradeRequest,
+  requestId: string = randomUUID()
+): Promise<string> {
+  const record = readPidFileRecord();
+  if (!record) throw new Error('Managed daemon is not running');
+  const { ManagedDaemonUpgradeOptionsSchema } = await import('@lody/shared');
+  const upgrade = ManagedDaemonUpgradeOptionsSchema.parse({
+    protocol: 1,
+    channel: options.channel,
+    switchPolicy: options.immediate ? 'immediate' : 'when-idle',
+    confirmChannelChange: !!options.allowChannelChange,
+    confirmDowngrade: !!options.allowDowngrade,
+  });
+  const result = await requestLocalCliHostUpgrade({
+    instanceId: record.instanceId,
+    token: record.controlToken,
+    expectedPid: record.pid,
+    expectedMode: 'daemon',
+    requestId,
+    targetVersion:
+      options.targetVersion === 'latest' && options.channel !== 'stable'
+        ? options.channel
+        : options.targetVersion,
+    upgrade,
+    timeoutMs: 11 * 60_000,
+  });
+  if (!result.ok)
+    throw new Error(`Update outcome may be unconfirmed (${requestId}): ${result.error}`);
+  return requestId;
+}
+
 export const daemonUpgradeCommand = new Command('upgrade')
   .description('Prepare a checksummed managed daemon update; wait for idle by default')
   .option('--target-version <version>', 'Exact version or latest', 'latest')
@@ -268,42 +457,9 @@ export const daemonUpgradeCommand = new Command('upgrade')
   .option('--immediate', 'Interrupt running tasks after preparation')
   .option('--allow-channel-change', 'Confirm switching the installed channel')
   .option('--allow-downgrade', 'Confirm installing an older compatible version')
-  .action(
-    async (options: {
-      targetVersion: string;
-      channel: string;
-      immediate?: boolean;
-      allowChannelChange?: boolean;
-      allowDowngrade?: boolean;
-    }) => {
-      const record = readPidFileRecord();
-      if (!record) throw new Error('Managed daemon is not running');
-      const { ManagedDaemonUpgradeOptionsSchema } = await import('@lody/shared');
-      const upgrade = ManagedDaemonUpgradeOptionsSchema.parse({
-        protocol: 1,
-        channel: options.channel,
-        switchPolicy: options.immediate ? 'immediate' : 'when-idle',
-        confirmChannelChange: !!options.allowChannelChange,
-        confirmDowngrade: !!options.allowDowngrade,
-      });
-      const requestId = randomUUID();
-      const result = await requestLocalCliHostUpgrade({
-        instanceId: record.instanceId,
-        token: record.controlToken,
-        expectedPid: record.pid,
-        expectedMode: 'daemon',
-        requestId,
-        targetVersion:
-          options.targetVersion === 'latest' && options.channel !== 'stable'
-            ? options.channel
-            : options.targetVersion,
-        upgrade,
-        timeoutMs: 11 * 60_000,
-      });
-      if (!result.ok)
-        throw new Error(`Update outcome may be unconfirmed (${requestId}): ${result.error}`);
-      console.log(
-        `Update prepared and queued: ${requestId}. Use daemon update-status --request-id ${requestId} to observe the actual outcome.`
-      );
-    }
-  );
+  .action(async (options: ManagedDaemonUpgradeRequest) => {
+    const requestId = await requestManagedDaemonUpgrade(options);
+    console.log(
+      `Update prepared and queued: ${requestId}. Use daemon update-status --request-id ${requestId} to observe the actual outcome.`
+    );
+  });

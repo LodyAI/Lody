@@ -10,7 +10,16 @@ import {
   useTheme,
 } from '../src/theme-provider';
 
-// The app now ships exactly two themes, pinned by the provider.
+import {
+  activatePluginTheme,
+  createPluginAppearance,
+  deactivatePluginTheme,
+  isPluginThemeActive,
+} from '../src/plugins/appearance';
+import { builtinClientCatalog } from '../src/plugins/builtins/catalog';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
+import { WorkspacePluginReads } from '../src/plugins/workspace-client';
+import { createWorkspacePluginRegistry } from '../src/plugins/workspace-plugin-registry';
 const FIXED_LIGHT_THEME_ID = 'lody-light';
 const FIXED_DARK_THEME_ID = 'vesper';
 
@@ -136,6 +145,123 @@ describe('ThemeProvider', () => {
     } else {
       Reflect.deleteProperty(window, 'matchMedia');
     }
+  });
+
+  it('restores the host palette and removes managed styles after every plugin replacement', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root?.render(
+        React.createElement(ThemeProvider, {
+          defaultTheme: 'light',
+          children: React.createElement(ThemeProbe),
+        })
+      )
+    );
+    const key = { workspaceId: 'w', sourceKey: 'machine:m', pluginId: 'example' };
+    const spec = {
+      id: 'saffron',
+      label: 'Saffron',
+      appearance: 'dark' as const,
+      seed: { bg: '#102030', fg: '#eeddaa', accent: '#fff' },
+      tokens: {
+        fontSans: "'Lucida Grande', sans-serif",
+        geometry: { buttonRadiusSmall: '999px' },
+        paint: { buttonPrimaryBackground: 'linear-gradient(#102030, #304050)' },
+      },
+    };
+    const manifest = {
+      id: 'example',
+      title: 'Example',
+      sdk: '^1.0.0' as const,
+      version: '1.0.0',
+      themes: [spec],
+      styles: ['panel.css'],
+    };
+    const rootStyle = document.documentElement.style;
+    const previousColor = rootStyle.getPropertyValue('--vscode-editor-background');
+    for (let n = 0; n < 20; n++) {
+      const owner = new AbortController();
+      try {
+        const appearance = createPluginAppearance(
+          key,
+          manifest,
+          () => new TextEncoder().encode('.panel { padding: 1em }'),
+          owner.signal
+        );
+        appearance.styles.add({ id: 'extra', css: '.extra {}' });
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        flushSync(() => activatePluginTheme(key, 'saffron'));
+        expect(rootStyle.getPropertyValue('--vscode-editor-background').toLowerCase()).toBe(
+          '#102030'
+        );
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toContain('Lucida Grande');
+        expect(rootStyle.getPropertyValue('--font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('999px');
+        expect(rootStyle.getPropertyValue('--radius')).toBe('');
+        // A theme paints through token variables; it never mounts host CSS.
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        expect(isPluginThemeActive(key, 'saffron')).toBe(true);
+        expect(isPluginThemeActive({ ...key, sourceKey: 'workspace' }, 'saffron')).toBe(false);
+        flushSync(() => deactivatePluginTheme({ ...key, pluginId: 'other' }, 'saffron'));
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
+        flushSync(() => deactivatePluginTheme(key, 'saffron'));
+        expect(isPluginThemeActive(key, 'saffron')).toBe(false);
+        expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('');
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        flushSync(() => activatePluginTheme(key, 'saffron'));
+      } finally {
+        flushSync(() => owner.abort());
+      }
+      expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(0);
+      expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
+    }
+  });
+
+  it('offers bundled Aqua without a machine and releases its material on workspace close', async () => {
+    installMatchMediaMock(true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root?.render(
+        React.createElement(ThemeProvider, {
+          defaultTheme: 'system',
+          children: React.createElement(ThemeProbe),
+        })
+      )
+    );
+    const workspace = new WorkspaceClientPlugins('w', 'local');
+    const reads = new WorkspacePluginReads('w');
+    const catalog = builtinClientCatalog('w', 'workspace', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, workspace)
+    );
+    const rootStyle = document.documentElement.style;
+    try {
+      await workspace.update(catalog);
+      const entry = workspace.installations().find((e) => e.pluginId === 'aqua')!;
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
+      flushSync(() => activatePluginTheme(entry, entry.dev.manifest.themes![0]!.id));
+      expect(rootStyle.colorScheme).toBe('light');
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toContain(
+        'linear-gradient'
+      );
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('#2f7de0');
+      expect(document.head.querySelector('style[data-lody-plugin="aqua"]')).toBeNull();
+    } finally {
+      await workspace.close();
+    }
+    expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
   });
 
   it('pins the fixed VS Code theme per mode and persists the explicit mode', () => {

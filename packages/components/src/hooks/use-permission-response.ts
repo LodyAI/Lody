@@ -1,6 +1,10 @@
 import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
-import type { SessionId, PermissionOutcome } from '@lody/shared';
+import type {
+  SessionId,
+  PermissionOutcome,
+  PermissionResponsePromptBinding,
+} from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 
 /**
@@ -16,7 +20,7 @@ export function usePermissionResponse() {
       sessionId: SessionId,
       requestId: string,
       outcome: PermissionOutcome,
-      options?: { turnId?: string }
+      options?: { turnId?: string; prompt?: PermissionResponsePromptBinding | null }
     ): Promise<void> => {
       if (!runtime) {
         throw new Error('Runtime not ready');

@@ -80,6 +80,7 @@ export function useSessionMentionSource({
     workspaceId: effectiveWorkspaceId,
     sessionId: codeCollabSessionId,
     enabled: enableCodeCollabProvider,
+    acquireFileIndex: false,
     requestedRole: codeCollabRequestedRole,
     machineId: session.machineId,
     requestedByUserId: currentUser?.id ?? session.userId,
@@ -108,9 +109,7 @@ export function useSessionMentionSource({
                 localProjectId: session.project.localProjectId,
               }
             : undefined,
-        githubRepoFullName: isLocalSession
-          ? linkedLocalGithubRepo
-          : repoFullName || undefined,
+        githubRepoFullName: isLocalSession ? linkedLocalGithubRepo : repoFullName || undefined,
         isPublic: !isLocalSession || linkedLocalGithubRepo ? isRepoPublic : undefined,
         issuePrEnabled: isLocalSession ? Boolean(linkedLocalGithubRepo) : isRepoLinked !== false,
       };
@@ -151,6 +150,38 @@ export function useSessionMentionSource({
       };
     }
 
+    // A remote (or non-Electron) local-project session has no local file
+    // source, but Skill mentions still read the session's bound project on its
+    // machine. Keep that project identity on a provider-shaped source so the
+    // `@` file pipeline stays untouched until a real provider exists.
+    if (localProject && session.project?.kind === 'local' && !session.isWorktree) {
+      return {
+        kind: 'provider',
+        provider: null,
+        localProject: {
+          workspaceId: localProject.workspaceId,
+          machineId: session.machineId,
+          localProjectId: localProject.localProjectId,
+        },
+        githubRepoFullName: linkedLocalGithubRepo,
+        isPublic: linkedLocalGithubRepo ? isRepoPublic : undefined,
+        issuePrEnabled: Boolean(linkedLocalGithubRepo),
+      };
+    }
+
+    if (session.project?.kind === 'gitlab' && sessionLocalFileSource?.kind === 'session-worktree') {
+      return {
+        kind: 'github',
+        repoFullName: session.project.remoteRepo.repoPath,
+        issuePrEnabled: false,
+        localWorktree: {
+          machineId: session.machineId,
+          repoKey: sessionLocalFileSource.repoKey,
+          sessionId: sessionLocalFileSource.sessionId,
+        },
+      };
+    }
+
     if (repoFullName) {
       return {
         kind: 'github',
@@ -177,6 +208,7 @@ export function useSessionMentionSource({
     isRepoPublic,
     repoFullName,
     effectiveWorkspaceId,
+    session.isWorktree,
     session.machineId,
     session.project,
     sessionLocalFileSource,

@@ -39,6 +39,7 @@ export type ShortcutCommandId =
   | 'session.cycleProvider'
   | 'session.cycleModel'
   | 'session.cycleThinkEffort'
+  | 'session.togglePlan'
   | 'mention.toggleSessionProjectScope';
 
 type CommandKeybindings = Array<string | KeyBinding>;
@@ -68,7 +69,7 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // keyboard-shortcuts settings page (instead of an invisible native-menu accelerator).
   'workspace.openSettings': ['Mod+,'],
   'session.new': [electron('Mod+n'), web('Mod+Alt+n')],
-  // Open Today (experimental; specs/today-outline.md). D for Daily, as Roam and Tana
+  // Open Today (specs/today-outline.md). D for Daily, as Roam and Tana
   // bind their daily page. Free in browsers (only "Bookmark all tabs", which yields to
   // preventDefault), unlike ⌘D (bookmark; duplicate-line in editors) or ⌘⌥D (macOS
   // Dock toggle; AltGr+D on Windows layouts).
@@ -117,6 +118,11 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   'session.cycleProvider': [],
   'session.cycleModel': [],
   'session.cycleThinkEffort': [],
+  // ⌥⇧P toggles plan mode while the composer is focused: P for plan, and the
+  // plain Tab family is already spoken for (Tab accepts a suggestion or
+  // commits a mention, ⇧Tab cycles the agent mode, both mirrored in the
+  // mention menu contract). Not taken by any other binding.
+  'session.togglePlan': [whileComposerFocused('Alt+Shift+p')],
   'mention.toggleSessionProjectScope': [],
 };
 
@@ -149,6 +155,12 @@ export const GLOBAL_SHORTCUTS: GlobalShortcut[] = [
     titleKey: 'commands.app.focus',
     defaultTitle: 'Bring Lody to Front',
     binding: GLOBAL_SHORTCUT_DEFAULTS['app.focus'],
+  },
+  {
+    id: 'today.toggleWindow',
+    titleKey: 'commands.today.toggleWindow',
+    defaultTitle: 'Toggle Today Window',
+    binding: GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'],
   },
 ];
 

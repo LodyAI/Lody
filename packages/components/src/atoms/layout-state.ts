@@ -1,6 +1,5 @@
 import { atom } from 'jotai';
 import { sidebarCollapsedAtom, todayPinnedAtom } from './sidebar-state';
-import { todayFeatureEnabledAtom } from './settings';
 
 /**
  * Zen is a transient visibility override for the current app window. The
@@ -50,7 +49,7 @@ export const navigationSidebarVisibleAtom = atom(
 
 /** Pinned Today shows as a column (never in the compact layout). */
 export const todayColumnShownAtom = atom(
-  (get) => get(todayFeatureEnabledAtom) && get(todayPinnedAtom) && !get(compactDesktopLayoutAtom)
+  (get) => get(todayPinnedAtom) && !get(compactDesktopLayoutAtom)
 );
 
 /**

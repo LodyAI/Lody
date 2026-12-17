@@ -36,7 +36,7 @@ export interface CloudSessionSharingPort {
   getResult(
     input: Pick<
       SessionShareRequestInput,
-      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryPublicKey'
+      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryXWingPublicKey'
     > & { shareRequestId: string }
   ): Promise<SessionShareRequestResult>;
 }
@@ -67,6 +67,11 @@ export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
   /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
   readonly irohRelays?: E2eeIrohRelays;
+  readonly snapshotRoutes?: {
+    readonly origin: string;
+    readonly cliToken?: string;
+    readonly fetch?: typeof fetch;
+  };
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(
@@ -79,11 +84,14 @@ export interface CloudE2eePort {
     signal: AbortSignal
   ): Promise<{ messages: readonly Uint8Array[]; before: string; atStart: boolean }>;
 
-  completeMachinePairing?(input: {
-    workspaceId: string;
-    credential: string;
-    pairingSessionId: string;
-  }): Promise<void>;
+  completeMachinePairing?(
+    input: {
+      workspaceId: string;
+      credential: string;
+      pairingSessionId: string;
+    },
+    signal?: AbortSignal
+  ): Promise<void>;
   /** CLI-only native kernel assembled by its optional cloud composition. */
   createContentTokenProvider?(input: {
     workspaceId: string;
@@ -96,19 +104,32 @@ export interface CloudE2eePort {
   >;
 
   getHistory(
-    input: Omit<E2eeWorkspaceHistoryRequest, 'cliToken'> & { credential: string }
+    input: Omit<E2eeWorkspaceHistoryRequest, 'cliToken'> & { credential: string },
+    signal?: AbortSignal
   ): Promise<E2eeWorkspaceHistoryPage>;
-  getContentToken(input: Omit<E2eeContentTokenRequest, 'cliToken'>): Promise<E2eeContentToken>;
+  getContentToken(
+    input: Omit<E2eeContentTokenRequest, 'cliToken'>,
+    signal?: AbortSignal
+  ): Promise<E2eeContentToken>;
   /** Untrusted current publication originals; the native host verifies ledger binding and HPKE. */
   readEpochGroup?(
-    input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>
+    input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>,
+    signal?: AbortSignal
   ): Promise<import('@lody/cloud-api').EpochStagedGroupDto | null>;
   mailboxCall<K extends keyof E2eeMailboxRequests>(
     method: K,
-    input: Omit<E2eeMailboxRequests[K], 'cliToken'>
+    input: Omit<E2eeMailboxRequests[K], 'cliToken'>,
+    signal?: AbortSignal
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   /** Absent until the cloud can issue and verify scoped remote Automation proofs. */
   remoteAutomation?: {
     verifyControl(input: {
@@ -384,7 +405,10 @@ export interface CloudGithubWriteTokenContext {
 }
 
 export interface CloudGithubTokenManager {
-  getCredentialPolicy(context: CloudGithubWriteTokenContext, signal?: AbortSignal): Promise<{ personalEnabled: boolean }>;
+  getCredentialPolicy(
+    context: CloudGithubWriteTokenContext,
+    signal?: AbortSignal
+  ): Promise<{ personalEnabled: boolean }>;
   getCredentialCandidate(
     repoFullName: string,
     context: CloudGithubWriteTokenContext,

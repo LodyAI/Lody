@@ -88,10 +88,10 @@ function parseGoalControlParams(params) {
 
 const agent = acp
   .agent({ name: 'lody-goal-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => {
+  .onRequest(acp.methods.agent.initialize, async () => {
     record('initialize', { goalCapability: GOAL_CAPABILITY });
     return {
-      protocolVersion: params.protocolVersion,
+      protocolVersion: acp.PROTOCOL_VERSION,
       agentCapabilities: {
         _meta: {
           lody: {

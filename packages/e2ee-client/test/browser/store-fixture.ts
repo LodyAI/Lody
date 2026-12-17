@@ -4,7 +4,7 @@ import {
   indexedDbClientRpcOriginals,
   indexedDbClientApprovalEvidence,
 } from '@lody/e2ee-core/adapters/indexeddb';
-import { Bytes } from '@lody/e2ee-core/protocol';
+import { Bytes, makeDeviceKeySigner } from '@lody/e2ee-core/protocol';
 import {
   ClientRpcOriginalStore,
   ClientApprovalEvidenceStore,
@@ -22,6 +22,11 @@ export async function boot(mode: 'create-or-open' | 'open-existing' = 'create-or
         signingPrivate: new Uint8Array(32).fill(1),
         encryptionPrivate: new Uint8Array(32).fill(2),
       }).pipe(Effect.provideService(Scope.Scope, scope));
+      const ledgerSigner = yield* makeDeviceKeySigner({
+        signatureSeed: new Uint8Array(32).fill(4),
+        encryptionPublicKey: device.enc.toBytes(),
+        transportPublicKey: device.publicKey.toBytes(),
+      }).pipe(Effect.provideService(Scope.Scope, scope));
       const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(3)));
       const options = {
         databaseName: 'client-rpc',
@@ -31,6 +36,7 @@ export async function boot(mode: 'create-or-open' | 'open-existing' = 'create-or
           workspaceId: 'workspace',
           genesis,
           device: device.publicKey,
+          deviceId: Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId)),
           installationId: '11'.repeat(32),
         },
       };
@@ -41,7 +47,11 @@ export async function boot(mode: 'create-or-open' | 'open-existing' = 'create-or
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(WorkspaceScope, { genesis }),
-            Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption })
+            Layer.succeed(DeviceIdentity, {
+              signer: device,
+              ledgerSigner,
+              encryptionKeyPair: device.encryption,
+            })
           )
         )
       );

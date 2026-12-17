@@ -6,6 +6,7 @@ import {
   type ScheduleProposalMeta,
   type SessionMeta,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  type MachineId,
 } from '@lody/shared';
 import { resolveScheduleProposalTarget } from '../src/components/schedules/schedule-proposal-target';
 import { diffPromptLines } from '../src/components/schedules/schedule-prompt-diff';
@@ -17,6 +18,8 @@ import {
 } from '../src/components/schedules/schedule-save-blockers';
 import { createManagedStoreCache } from '../src/providers/store-ref-tracker';
 import { waitForScheduleWriteSync, withScheduleWrite } from '../src/providers/schedule-write-sync';
+import { WorkspaceTargetRouter } from '../src/providers/workspace-target-router';
+import { isNativeRoostLocalTarget } from '../src/providers/create-workspace-runtime';
 
 describe('schedule-proposal-target', () => {
   const reviewer = {
@@ -328,6 +331,50 @@ describe('schedule-save-blockers', () => {
       ).toContain(en['schedules.requireOwnedMachine']);
       expect(
         collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: {
+                ...machine!.protocolCapabilities,
+                managedCloudSchedules: 1,
+              },
+            },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toEqual([]);
+      const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+        machine!.protocolCapabilities ?? {};
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'owner',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
+            machineIsCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
           ready({ machine: { ...machine!, protocolCapabilities: {} } }),
           t
         )
@@ -384,6 +431,31 @@ describe('schedule-save-blockers', () => {
       // Before the first run there is no chat yet, so nothing is locked.
       expect(
         collectScheduleSaveBlockers(ready({ destination: { kind: 'own_session', epoch: 0 } }), t)
+      ).toEqual([]);
+    });
+
+    it('requires schedules v4 only when explicit mcpServerIds are configured', () => {
+      const v3Machine = {
+        ...machine!,
+        protocolCapabilities: { schedules: 3 },
+      };
+      // Inheriting defaults stays compatible with v3 machines.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: undefined }), t)
+      ).toEqual([]);
+      // Explicit empty [] or non-empty selections require v4.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: [] }), t)
+      ).toContain(en['schedules.mcp.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({ machine: v3Machine, mcpServerIds: ['mcp-github' as never] }),
+          t
+        )
+      ).toContain(en['schedules.mcp.upgrade']);
+      // Current protocol (v4) allows explicit selections.
+      expect(
+        collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)
       ).toEqual([]);
     });
   });
@@ -495,6 +567,54 @@ describe('schedule-write-sync', () => {
     );
     await cache.disposeAll();
   });
+
+  it('evicts the oldest idle stores immediately when idleCap is exceeded while keeping active stores', async () => {
+    const disposed: string[] = [];
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      idleCap: 2,
+      create: async (key: string) => ({
+        dispose() {
+          disposed.push(key);
+        },
+      }),
+    });
+    await cache.acquire('active');
+    await cache.acquire('s1');
+    await cache.acquire('s2');
+    await cache.acquire('s3');
+    cache.releaseRef('s1');
+    cache.releaseRef('s2');
+    expect(disposed).toEqual([]);
+    cache.releaseRef('s3');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(disposed).toEqual(['s1']);
+    expect(cache.peek('active')).toBeDefined();
+    expect(cache.peek('s2')).toBeDefined();
+    expect(cache.peek('s3')).toBeDefined();
+    await cache.disposeAll();
+  });
+
+  it('resolves native Roost local-target routing dynamically via targetRouter plane and local machine id', () => {
+    const repo = { getDocMeta: vi.fn(async () => undefined) };
+    const dualRouter = new WorkspaceTargetRouter({ repo, syncMode: 'dual' });
+    const machineLocal = 'machine-local' as MachineId;
+    const machineRemote = 'machine-remote' as MachineId;
+
+    expect(isNativeRoostLocalTarget(machineLocal, null, dualRouter)).toBe(false);
+    dualRouter.setLocalMachineId(machineLocal);
+    expect(isNativeRoostLocalTarget(machineLocal, null, dualRouter)).toBe(true);
+    expect(isNativeRoostLocalTarget(machineRemote, null, dualRouter)).toBe(false);
+
+    const localOnlyRouter = new WorkspaceTargetRouter({ repo, syncMode: 'local' });
+    expect(isNativeRoostLocalTarget(machineRemote, null, localOnlyRouter)).toBe(true);
+
+    const cloudRouter = new WorkspaceTargetRouter({ repo, syncMode: 'cloud' });
+    expect(isNativeRoostLocalTarget(machineLocal, null, cloudRouter)).toBe(false);
+    expect(isNativeRoostLocalTarget(machineLocal, machineLocal, cloudRouter)).toBe(true);
+    expect(isNativeRoostLocalTarget(machineRemote, machineLocal, cloudRouter)).toBe(false);
+  });
 });
 
 describe('the prompt diff on an edit proposal card', () => {
@@ -521,4 +641,3 @@ describe('the prompt diff on an edit proposal card', () => {
     expect(diffPromptLines('same\ntext', 'same\ntext')).toBe(null);
   });
 });
-

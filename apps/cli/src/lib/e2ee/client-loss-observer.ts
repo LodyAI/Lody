@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { randomUUID } from 'node:crypto';
 
 declare const __LODY_E2E_DAEMON_LOSS__: boolean;
@@ -31,8 +32,8 @@ export function readDaemonLossAuthority(
 ): DaemonLossAuthority | null {
   if (!snapshot) return null;
   const state = snapshot.view.inspectState();
-  const requester = state.devices.get(requesterDevice);
-  const owner = state.devices.get(ownerDevice);
+  const requester = deviceByTransportKey(state, requesterDevice);
+  const owner = deviceByTransportKey(state, ownerDevice);
   const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
   const member = membershipId ?? (requester ? hex(requester.membershipId.toBytes()) : null);
   return {

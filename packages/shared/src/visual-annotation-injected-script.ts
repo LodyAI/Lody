@@ -13,6 +13,8 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   var BROWSER_READY = "LODY_MANAGED_BROWSER_READY";
   var BROWSER_NAVIGATION_REQUEST = "LODY_MANAGED_BROWSER_NAVIGATION_REQUEST";
   var BROWSER_DOCUMENT_UNLOAD = "LODY_MANAGED_BROWSER_DOCUMENT_UNLOAD";
+  var BROWSER_FOCUS = "LODY_MANAGED_BROWSER_FOCUS";
+  var BROWSER_EXIT_FOCUS = "LODY_MANAGED_BROWSER_EXIT_FOCUS";
   var STATIC_HTML_PREVIEW_DOCUMENT_MARKER = "${STATIC_HTML_PREVIEW_DOCUMENT_MARKER}";
   var STATIC_HTML_PREVIEW_NAVIGATION_BASE = "https://html-file-preview.invalid/";
   var OVERLAY_ATTR = "data-lody-visual-annotation-overlay";
@@ -63,6 +65,7 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   var INLINE_TEXT_SELECTOR = "span,strong,em,b,i,small,code";
 
   var enabled = false;
+  var captureEscape = false;
   var destroyed = false;
   var staticHtmlPreviewDocument = document.documentElement.hasAttribute(
     STATIC_HTML_PREVIEW_DOCUMENT_MARKER
@@ -998,6 +1001,32 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     }
   }
 
+  function handleFrameInteractionFocus() {
+    if (destroyed || enabled) {
+      return;
+    }
+    postToParent({ type: BROWSER_FOCUS });
+  }
+
+  function handleFrameEscape(event) {
+    if (
+      destroyed ||
+      enabled ||
+      !captureEscape ||
+      event.key !== "Escape" ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.shiftKey ||
+      event.repeat
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    postToParent({ type: BROWSER_EXIT_FOCUS });
+  }
+
   function handleMessage(event) {
     if (event.source !== window.parent) {
       return;
@@ -1026,6 +1055,9 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
       postToParent(pending);
     }
     if (isSetMode) {
+      if (typeof data.captureEscape === "boolean") {
+        captureEscape = data.captureEscape;
+      }
       setEnabled(data.enabled);
       scheduleBrowserState();
       return;
@@ -1056,6 +1088,9 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     window.removeEventListener("popstate", scheduleBrowserState);
     window.removeEventListener("hashchange", scheduleBrowserState);
     window.removeEventListener("load", scheduleBrowserState);
+    window.removeEventListener("focusin", handleFrameInteractionFocus, true);
+    window.removeEventListener("pointerdown", handleFrameInteractionFocus, true);
+    window.removeEventListener("keydown", handleFrameEscape, true);
     document.removeEventListener("click", handleExternalLink, { capture: true });
     window.removeEventListener("click", handleStaticDocumentFragmentNavigation);
     document.removeEventListener("submit", handleExternalForm, { capture: true });
@@ -1094,6 +1129,9 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   window.addEventListener("popstate", scheduleBrowserState);
   window.addEventListener("hashchange", scheduleBrowserState);
   window.addEventListener("load", scheduleBrowserState);
+  window.addEventListener("focusin", handleFrameInteractionFocus, true);
+  window.addEventListener("pointerdown", handleFrameInteractionFocus, true);
+  window.addEventListener("keydown", handleFrameEscape, true);
   document.addEventListener("click", handleExternalLink, { capture: true, passive: false });
   window.addEventListener("click", handleStaticDocumentFragmentNavigation, { passive: false });
   document.addEventListener("submit", handleExternalForm, { capture: true, passive: false });

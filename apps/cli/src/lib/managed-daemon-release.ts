@@ -48,6 +48,17 @@ export function getSeaContext(): SeaContext | null {
 export function getCliNodeExecutable(): string {
   return getSeaContext()?.nodePath ?? process.execPath;
 }
+/**
+ * Packaged/dev Electron runs the embedded CLI through the Electron binary,
+ * which needs `ELECTRON_RUN_AS_NODE=1` when invoked from session shells that
+ * strip it. SEA uses a standalone Node binary instead.
+ */
+export function cliNodeExecutableRequiresElectronRunAsNode(): boolean {
+  return (
+    getSeaContext() === null &&
+    Boolean(process.versions.electron || process.env.ELECTRON_RUN_AS_NODE)
+  );
+}
 export function managedDaemonRoot(): string {
   return path.join(getLodyDataDir(), 'daemon-managed');
 }
@@ -450,16 +461,12 @@ export function npmMigrationTrust(
     },
   };
 }
-/** Target is resolved once; never accept a remote command or artifact URL. */
-export async function prepareManagedRelease(
+/** Fetch and verify the release manifest a target names, without downloading artifacts. */
+export async function resolveManagedRelease(
   context: ReleaseTrust,
   target: string,
-  options: {
-    signal?: AbortSignal;
-    baseUrl?: string;
-    onResolved?: (release: DaemonRelease) => Promise<void>;
-  } = {}
-): Promise<{ release: DaemonRelease; envelope: string; capsule: string }> {
+  options: { signal?: AbortSignal; baseUrl?: string } = {}
+): Promise<{ release: DaemonRelease; envelope: string }> {
   if (!/^(latest|next|nightly|\d+\.\d+\.\d+(?:-[\w.-]+)?)$/.test(target))
     throw new Error('Invalid daemon target');
   const base = resolveRuntimeArtifactsBaseUrl(options.baseUrl);
@@ -497,7 +504,22 @@ export async function prepareManagedRelease(
   const release = verifyDaemonRelease(envelope, context.metadata);
   if (floating ? release.channel !== channel : release.version !== target)
     throw new Error('Daemon target mismatch');
+  return { release, envelope };
+}
+/** Target is resolved once; never accept a remote command or artifact URL. */
+export async function prepareManagedRelease(
+  context: ReleaseTrust,
+  target: string,
+  options: {
+    signal?: AbortSignal;
+    baseUrl?: string;
+    onResolved?: (release: DaemonRelease) => Promise<void>;
+  } = {}
+): Promise<{ release: DaemonRelease; envelope: string; capsule: string }> {
+  const { release, envelope } = await resolveManagedRelease(context, target, options);
   await options.onResolved?.(release);
+  const base = resolveRuntimeArtifactsBaseUrl(options.baseUrl);
+  const prefix = `${base}/api/runtimes/${context.metadata.distribution}`;
   const directory = path.join(managedDaemonRoot(), 'releases', release.capsule.contentSha256);
   const capsule = path.join(directory, process.platform === 'win32' ? 'daemon.exe' : 'daemon');
   const releaseBase = `${prefix}/${release.version}/${release.platform}`;

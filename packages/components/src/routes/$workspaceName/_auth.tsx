@@ -1,7 +1,7 @@
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudMutation, useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createFileRoute } from '@tanstack/react-router';
 import { AuthenticatedWorkspaceContent } from '@/components/authenticated-workspace-content';
@@ -14,19 +14,20 @@ import { runtimeInitializingAtom, userAtom } from '@/atoms';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { usePostHog } from '@/lib/posthog-context';
-import { normalizeCurrentUserFromSessionUser } from '@/lib/current-user';
+import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { deriveConvexSiteUrl } from '@lody/shared';
 import {
   capturePostHogActiveUser,
   capturePostHogEvent,
+  capturePostHogOutcome,
   detectLaunchOsFromEnv,
   getAppLaunchPerformanceProperties,
   getDurationSinceMs,
   getPerformanceNowMs,
-  identifyPostHogWorkspace,
 } from '@/lib/posthog-analytics';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
+import { inferIsNewUser, readAndClearPendingOAuth } from '@/lib/oauth-return-analytics';
 import { installPushPort, schedulePushTask } from '@/lib/push-notifications';
 import { PreloadedMainLayout } from '@/components/preloaded-main-layout';
 import { RouteMessage } from '@/components/route-message';
@@ -43,7 +44,14 @@ import {
   useRecordWorkspaceDataReady,
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
+import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
+import {
+  useWorkspaceCloudMachineProvisionNotifications,
+  useWorkspaceCloudMachinesSync,
+} from '../../hooks/use-workspace-cloud-machines';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -122,7 +130,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     if (!session?.user) {
       return null;
     }
-    return normalizeCurrentUserFromSessionUser(session.user);
+    return safeNormalizeCurrentUserFromSessionUser(session.user);
   }, [session?.user]);
   const analyticsUserWorkspaceKey = useMemo(() => {
     if (!currentUser || !currentWorkspaceId) {
@@ -147,23 +155,29 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   }, [error, isPending, isRetrying, session?.user, sessionSettled, setRuntimeInitializing]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!postHog || !currentUser) {
       return;
     }
 
     identifyPostHogUser(postHog, currentUser);
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
-  }, [currentUser, currentWorkspaceId, postHog]);
+    const pendingOAuth = readAndClearPendingOAuth();
+    if (pendingOAuth) {
+      capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+        provider: pendingOAuth.provider,
+        login_surface: pendingOAuth.login_surface,
+        is_new_user: inferIsNewUser(session?.user),
+      });
+    }
+  }, [currentUser, currentWorkspaceId, postHog, session?.user]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey) {
       return;
     }
     if (!fireAuthReadyOnce(analyticsUserWorkspaceKey)) {
       return;
     }
 
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
     const authReadyProperties = {
       user_id: currentUser.id,
       workspace_id: currentWorkspaceId ?? null,
@@ -189,7 +203,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   ]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
       return;
     }
     if (!fireCliReadyOnce(analyticsUserWorkspaceKey)) {
@@ -350,6 +364,24 @@ function BillingOverviewPreloadHost() {
   return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
 }
 
+function WorkspaceCloudMachinesWakeFlushHost() {
+  useFlushPendingCloudMachineSendWakes();
+  return null;
+}
+
+/** Keeps ready cloud machines always-online and flushes pending wakes for every workspace member. */
+function WorkspaceCloudMachinesSyncHost() {
+  useWorkspaceCloudMachinesSync();
+  const { openSettings } = useOpenSettings();
+  useWorkspaceCloudMachineProvisionNotifications({ onOpenSettings: openSettings });
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const convexAuth = useOptionalAuthenticatedConvex();
+  if (!cloudAccountAvailable || !convexAuth?.isAuthenticated) {
+    return null;
+  }
+  return <WorkspaceCloudMachinesWakeFlushHost />;
+}
+
 function AuthedLayoutContent({
   hasLocalToken,
   workspaceName,
@@ -362,6 +394,7 @@ function AuthedLayoutContent({
       <LodyLiveActivityHost workspaceName={workspaceName} />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
+      <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>
   );

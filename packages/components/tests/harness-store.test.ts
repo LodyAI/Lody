@@ -5,8 +5,9 @@ import {
   effectiveConfig,
   overriddenKeys,
   getHarness,
+  isDeviceSetupDone,
+  deviceSetupStep,
 } from '../src/components/harness/store';
-import { MODELS } from '../src/components/harness/catalog';
 
 /**
  * The harness config model: one shared profile, per-device overrides that fall
@@ -59,7 +60,13 @@ describe('harness store', () => {
   });
 
   it('replaces a model whose provider leaves the machine read', () => {
-    const anthropicModel = MODELS.find((model) => model.provider === 'anthropic')!;
+    const anthropicModel = {
+      id: 'anthropic/runtime-model',
+      providerId: 'anthropic',
+      modelId: 'runtime-model',
+      displayName: 'Runtime model',
+      selector: 'anthropic/runtime-model',
+    };
     // What the machine reported last: anthropic had a key, now it is gone.
     harness.applyRemote({
       credentials: {
@@ -71,16 +78,39 @@ describe('harness store', () => {
         },
       },
       customs: [],
+      models: [anthropicModel],
       status: 'ready',
     });
     harness.set('profile', 'mainModel', anthropicModel.id);
 
-    harness.applyRemote({ credentials: {}, customs: [], status: 'ready' });
+    harness.applyRemote({ credentials: {}, customs: [], models: [], status: 'ready' });
 
     const config = getHarness().profile;
     // The machine no longer reports the provider, so the pick clears instead
     // of pointing at a model the agent cannot serve.
     expect(config.mainModel).toBe('');
+  });
+
+  it('clears an explicit profile model pick when its Provider is deleted', () => {
+    harness.setProfileDefault('mainModel', 'gateway/meridian');
+    harness.setProfileDefault('subModel', 'gateway/meridian');
+    harness.setProfileDefault('effort', 'high');
+
+    harness.forgetProviderModels('gateway');
+
+    expect(getHarness().profile.mainModel).toBe('');
+    expect(getHarness().profile.subModel).toBe('');
+    expect(getHarness().profile.effort).toBe('high');
+    expect(getHarness().profileKeys).toEqual(['effort']);
+  });
+
+  it('keeps a profile model pick whose Provider only shares the deleted id prefix', () => {
+    harness.setProfileDefault('mainModel', 'gateway-two/meridian');
+
+    harness.forgetProviderModels('gateway');
+
+    expect(getHarness().profile.mainModel).toBe('gateway-two/meridian');
+    expect(getHarness().profileKeys).toEqual(['mainModel']);
   });
 
   it('drops the overrides of a departed machine and selects another', () => {
@@ -102,4 +132,40 @@ describe('harness store', () => {
     // Machine-owned lists are a live view, never persisted.
     expect(stored.devices).toBeUndefined();
   });
+});
+
+it('retains explicit profile picks across machine loading, failures and empty inventories', () => {
+  harness.setProfileDefault('mainModel', 'chosen-model');
+  for (const status of ['loading', 'error', 'ready'] as const) {
+    harness.applyRemote({ credentials: {}, customs: [], models: [], status });
+    expect(getHarness().profile.mainModel).toBe('chosen-model');
+  }
+});
+
+it('drops the previous machine host settings before the new machine can be edited', () => {
+  harness.select('machine-a');
+  harness.applyHostSettings({ sandboxMode: 'workspace-write' }, true);
+  harness.select('machine-b');
+  expect(getHarness().hostSettings).toBeNull();
+  expect(getHarness().hostSettingsSupported).toBe(false);
+  expect(getHarness().status).toBe('loading');
+});
+
+it('tracks setup wizard progress per device so adding a second machine still runs setup', () => {
+  harness.select('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(0);
+
+  harness.step(2, 'machine-a');
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(2);
+  harness.finish('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
+
+  harness.select('machine-b');
+  expect(isDeviceSetupDone(getHarness(), 'machine-b')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(0);
+
+  harness.step(1, 'machine-b');
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(1);
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
 });

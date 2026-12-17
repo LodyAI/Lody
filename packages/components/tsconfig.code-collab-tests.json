@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/**/*",
+    "tests/code-collab-*.ts",
+    "tests/session-conversation-diff-panel.test.tsx",
+    "tests/use-session-conversation-diff-data.test.tsx",
+    "tests/file-tree*.test.*",
+    "tests/use-code-collab-save-text.test.tsx",
+    "tests/mention-file-fetch.test.tsx",
+    "tests/workspace-machine-rpc-facade.test.ts"
+  ]
+}

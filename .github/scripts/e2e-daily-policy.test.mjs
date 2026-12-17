@@ -192,6 +192,12 @@ void test('identifies one exact PR evidence artifact and rejects ambiguity', () 
     findPrEvidenceArtifact([{ id: 10, name: 'desktop-e2e-full-123', expired: false }], 123)?.suite,
     'full'
   );
+  // Agent-targeted PR runs (`E2E: <features>` in the PR body) report as their own suite.
+  assert.equal(
+    findPrEvidenceArtifact([{ id: 12, name: 'desktop-e2e-targeted-123', expired: false }], 123)
+      ?.suite,
+    'targeted'
+  );
   assert.equal(
     findPrEvidenceArtifact(
       [

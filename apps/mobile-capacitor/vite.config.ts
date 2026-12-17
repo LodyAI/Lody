@@ -7,18 +7,18 @@ import topLevelAwait from '../../packages/components/vite-top-level-await-fixed'
 import tsconfigPaths from 'vite-tsconfig-paths';
 import wasm from 'vite-plugin-wasm';
 import stylex from '@stylexjs/unplugin';
-import { stylexOptions } from '../../packages/ui/stylex-options';
+import { componentsStylexOptions } from '../../packages/components/stylex-options';
 import { execSync } from 'child_process';
 import {
   loroCrdtBundlerAlias,
   loroCrdtWasmUrlWorkaround,
 } from '../../packages/components/vite-wasm-workarounds';
 import { emojibaseAssetsPlugin } from '../../packages/components/vite-emojibase-assets';
-import { vibeloftTelemetryPlugin } from '../../packages/components/vite-vibeloft-telemetry';
 import { mobileWorkerPolyfills } from './vite-worker-polyfills';
 import { diffCssCompatPlugin } from './vite-diff-css-compat';
 import { preservePdfWorkerExports } from '../../packages/components/vite-pdf-worker';
 import { pdfAbortCompatPlugin } from './vite-pdf-abort-compat';
+import { stylexEntryGuardPlugin } from './vite-stylex-entry-guard';
 
 // Get git commit hash (first 8 hex characters = 4 bytes)
 function getGitCommitHash(): string {
@@ -71,10 +71,6 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: [
         ...loroCrdtBundlerAlias(),
-        {
-          find: /^@\/components\/settings\/account-setting$/,
-          replacement: `${__dirname}/src/recovery/recovery-account-setting.tsx`,
-        },
         ...(process.env.LODY_MOBILE_NIGHTLY_ICON === '1'
           ? [
               {
@@ -89,12 +85,17 @@ export default defineConfig(({ mode }) => {
       mobileWorkerPolyfills(),
       diffCssCompatPlugin(),
       pdfAbortCompatPlugin(),
-      stylex.vite(stylexOptions),
-      tsconfigPaths(),
+      stylex.vite(componentsStylexOptions),
+      stylexEntryGuardPlugin(),
+      tsconfigPaths({
+        projects: [
+          `${__dirname}/tsconfig.app.json`,
+          `${__dirname}/../../packages/components/tsconfig.json`,
+        ],
+      }),
       // frimousse constructs these JSON URLs at runtime, so Capacitor builds
       // must ship the same bundled dataset as the other app hosts.
       emojibaseAssetsPlugin(),
-      vibeloftTelemetryPlugin(),
       loroCrdtWasmUrlWorkaround(),
       wasm(),
       topLevelAwait(),
@@ -122,6 +123,7 @@ export default defineConfig(({ mode }) => {
       // disabling CSS minification too would leave PDF/Monaco nesting intact.
       cssMinify: 'lightningcss',
       minify: false,
+      reportCompressedSize: false,
       emptyOutDir: true,
     },
   };

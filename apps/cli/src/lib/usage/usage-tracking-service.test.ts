@@ -3,7 +3,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { ConvexHttpClient } from 'convex/browser';
 import type { Logger } from '@/utils/logger';
 import { UsageTrackingService, type RecordSessionUsageInput } from './usage-tracking-service';
-import { parseLodyExtensionMessage } from '@/agent/lody-acp-extension';
+import { parseLodyExtensionMessage } from '@/agent/drivers/extensions/lody-extensions';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 
 type Payload = Omit<RecordSessionUsageInput, 'update'> & RecordSessionUsageInput['update'];
@@ -309,6 +309,27 @@ describe('usage delivery', () => {
     deliver = accept;
     await service.flushSessionUsage('s');
     expect(persisted.map((p) => p.usage.inputTokens)).toEqual([100, 200]);
+  });
+
+  it('prices Codex gpt-6.3-astra usage including effort suffixes and leaves cache-write unpriced', async () => {
+    const usage = {
+      inputTokens: 1_000_000,
+      outputTokens: 400_000,
+      cacheReadInputTokens: 2_000_000,
+      reasoningOutputTokens: 600_000,
+    };
+    const report = input(0, 'codex');
+    report.update.usage = { ...usage };
+    report.update.modelUsage = {
+      'gpt-6.3-astra': { ...usage },
+      'gpt-6.3-astra/high': { ...usage },
+      'gpt-6.3-astra/max': { ...usage, cacheCreationInputTokens: 10 },
+    };
+    service.recordSessionUsageUpdate(report);
+    await service.flushSessionUsage('s');
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra'].costUSD).toBeCloseTo(48.8, 10);
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/high'].costUSD).toBeCloseTo(48.8, 10);
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/max'].costUSD).toBeUndefined();
   });
 
   it('forwards native Codex resets after acknowledgement without inventing history or cost', async () => {

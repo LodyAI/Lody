@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { corner, text } from '@lody/ui/tokens/scales.stylex';

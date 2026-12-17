@@ -6,13 +6,17 @@ import {
   createSurface,
   evaluate,
   evalValue,
+  isEvaluatedElement,
   surfaceScope,
 } from '../src/index.js';
-import type { UiElement, UiText } from '../src/index.js';
+import type { EvaluatedElement, UiElement, UiText } from '../src/index.js';
 import { Parser } from 'acorn';
+import jsx from 'acorn-jsx';
+
+const JsxParser = Parser.extend(jsx());
 
 const expr = (src: string) =>
-  Parser.parseExpressionAt(src, 0, {
+  JsxParser.parseExpressionAt(src, 0, {
     ecmaVersion: 'latest',
   }) as never as import('../src/index.js').AstNode;
 
@@ -57,6 +61,39 @@ describe('evaluate', () => {
   it('enforces a step budget on runaway programs', () => {
     expect(() => run('(() => { while (true) {} })()')).toThrow(/budget/);
   });
+
+  it('evaluates JSX elements and fragments inside conditionals and map arrows', () => {
+    const active = run('ok ? <Badge tone="success">Ready</Badge> : <Badge>Idle</Badge>', {
+      ok: true,
+    });
+    expect(isEvaluatedElement(active)).toBe(true);
+    expect(active).toEqual({
+      kind: 'genui-element',
+      tag: 'Badge',
+      props: { tone: 'success' },
+      children: ['Ready'],
+    });
+
+    const frag = run('show && <><Badge>A</Badge><Badge>B</Badge></>', { show: true });
+    expect(isEvaluatedElement(frag)).toBe(true);
+    expect((frag as EvaluatedElement).tag).toBe('#fragment');
+    expect((frag as EvaluatedElement).children).toHaveLength(2);
+
+    const clicked: string[] = [];
+    const buttons = run(
+      'items.map((item) => <Button key={item} onClick={() => pick(item)}>Run {item}</Button>)',
+      {
+        items: ['lint', 'test'],
+        pick: (name: string) => clicked.push(name),
+      }
+    ) as EvaluatedElement[];
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0].children).toEqual(['Run ', 'lint']);
+    expect(buttons[1].children).toEqual(['Run ', 'test']);
+    callValue(buttons[1].props.onClick, undefined, []);
+    callValue(buttons[0].props.onClick, undefined, []);
+    expect(clicked).toEqual(['test', 'lint']);
+  });
 });
 
 describe('compileSurface', () => {
@@ -74,6 +111,20 @@ describe('compileSurface', () => {
   it('reports malformed markup instead of throwing', () => {
     const program = compileSurface('<Card><oops');
     expect(program.diagnostics.length).toBeGreaterThan(0);
+  });
+
+  it('preserves standard JSX inline spaces around {expr} while dropping inter-tag indentation', () => {
+    const program = compileSurface(
+      '<Card>\n  <Text>Count: {n} items</Text>\n  <Text>{first} {last}</Text>\n</Card>'
+    );
+    expect(program.diagnostics).toEqual([]);
+    const card = (program.view as UiElement).children[0] as UiElement;
+    expect(card.children).toHaveLength(2);
+    const firstText = card.children[0] as UiElement;
+    expect((firstText.children[0] as UiText).parts).toEqual(['Count: ']);
+    expect((firstText.children[2] as UiText).parts).toEqual([' items']);
+    const secondText = card.children[1] as UiElement;
+    expect((secondText.children[1] as UiText).parts).toEqual([' ']);
   });
 });
 
@@ -150,6 +201,21 @@ describe('compileSurfacePartial', () => {
     const later = compileSurfacePartial('{@state const [v, setV] = useState(1)}\n<Text>{v}</Text>');
     const surface = createSurface('s', later);
     expect(surfaceScope(surface).v).toBe(1);
+  });
+
+  it('parses JSX inside expression holes during streaming and holds incomplete holes as pending', () => {
+    const waiting = compileSurfacePartial('<Row>{ok ? <Badge>Yes</Badge');
+    expect(waiting.diagnostics).toEqual([]);
+    expect(waiting.pending).toBe('{ok ? <Badge>Yes</Badge');
+
+    const committed = compileSurfacePartial(
+      '<Row>{ok ? <Badge>Yes</Badge> : <Badge>No</Badge>}</Row>'
+    );
+    expect(committed.diagnostics).toEqual([]);
+    expect(committed.pending).toBe('');
+    const row = kids(committed.view as UiElement)[0] as UiElement;
+    const hole = (row.children[0] as UiText).parts[0];
+    expect(hole).toMatchObject({ kind: 'expr' });
   });
 });
 

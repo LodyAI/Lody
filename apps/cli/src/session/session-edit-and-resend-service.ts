@@ -1,11 +1,13 @@
 import { resolveSessionConversationConfig, type MemoryBinding } from '@lody/shared';
 import {
+  areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
   getServerNow,
   getSessionRoomId,
   isSessionGoalActive,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
+  resolvePendingAgentSwitchHandover,
   resolveSessionMcpSelection,
   sessionEditAndResendFailure,
   SessionStatusFactory,
@@ -22,6 +24,7 @@ import {
 import {
   readSessionHistoryMetadata,
   resolveEditableTail,
+  type EditableTailTurn,
   type SessionHistoryMetadata,
   type SessionTurn,
 } from '@lody/shared/session-data';
@@ -31,7 +34,25 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { SessionExecutionService } from './session-execution-service';
 import type { ISession, SessionManager } from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
-import { createSessionBackend } from './session-backend';
+import { createSessionBackend, type SessionHistoryReadPort } from './session-backend';
+
+function isSameSessionProviderBinding(
+  a: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>,
+  b: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>
+): boolean {
+  return (
+    a.machineId === b.machineId &&
+    a.acpSessionId === b.acpSessionId &&
+    areConcreteAgentIdentitiesEqual(a, b)
+  );
+}
+
+const readEditableHistory = async (
+  backend: Pick<SessionHistoryReadPort, 'history' | 'readHistoryQuery'>
+) =>
+  typeof backend.readHistoryQuery === 'function'
+    ? await backend.readHistoryQuery()
+    : await readSessionHistoryMetadata(backend.history);
 
 export type SessionEditAndResendInput = Omit<SessionEditAndResendSpec, 'inputConfig'> & {
   inputConfig: SessionTurnInputConfig;
@@ -112,7 +133,10 @@ export class SessionEditAndResendService {
     }
 
     const backend = await createSessionBackend(sessionDoc, meta);
-    const history = await readSessionHistoryMetadata(backend.history);
+    const [history, editableTurns] = await Promise.all([
+      readSessionHistoryMetadata(backend.history),
+      typeof backend.readHistoryQuery === 'function' ? backend.readHistoryQuery() : null,
+    ]);
     const lastUser = lastUserIndex(history);
     if (history[lastUser]?.id === spec.replacementUserTurnId) {
       try {
@@ -135,7 +159,23 @@ export class SessionEditAndResendService {
         'The last user message changed before the edit was applied.'
       );
     }
-    const editable = resolveEditableTail(history, spec.expectedUserTurnId);
+    const pendingHandover = resolvePendingAgentSwitchHandover(meta);
+    if (pendingHandover) {
+      const pendingTriggerIndex = history.findIndex(
+        (entry) => entry.id === pendingHandover.triggerUserTurnId
+      );
+      if (pendingTriggerIndex < 0 || pendingTriggerIndex >= lastUser) {
+        return sessionEditAndResendFailure(
+          spec,
+          'USER_TURN_NOT_EDITABLE',
+          'The last user message has no safe provider turn boundary.'
+        );
+      }
+    }
+    const editable = resolveEditableTail<EditableTailTurn>(
+      editableTurns ?? history,
+      spec.expectedUserTurnId
+    );
     if (!editable) {
       return sessionEditAndResendFailure(
         spec,
@@ -168,26 +208,50 @@ export class SessionEditAndResendService {
     let runtime: ISession | null = null;
     let preparedSessionId: ACPSessionId | null = null;
     let oldAcpSessionId: ACPSessionId | null = null;
+    let ownsCreatedRuntime = false;
     let committed = false;
     let commitEditable = editable;
     let commitMeta = meta;
+    const discardPrepared = async (): Promise<void> => {
+      if (!runtime) return;
+      if (ownsCreatedRuntime) {
+        const created = runtime;
+        runtime = null;
+        preparedSessionId = null;
+        this.deps.sessionManager.detachSession?.(created);
+        await created.terminate?.(true).catch((error: unknown) => {
+          this.deps.logger.debug(
+            `[${spec.sessionId}] Failed to terminate uncommitted replacement ACP session: ${formatErrorMessage(error)}`
+          );
+        });
+        return;
+      }
+      if (preparedSessionId) {
+        await this.closePrepared(runtime, preparedSessionId);
+        preparedSessionId = null;
+      }
+    };
     try {
-      runtime = await this.getOrRestoreRuntime(
+      const acquired = await this.getOrRestoreRuntime(
         meta,
         spec.requestedByUserId,
         resolveSessionMcpSelection(history),
-        resolveSessionConversationConfig(history).memory
+        resolveSessionConversationConfig(history).memory,
+        { requireResume: editable.forkTurnId !== undefined }
       );
+      runtime = acquired.runtime;
+      ownsCreatedRuntime = acquired.ownsCreatedRuntime;
       const agentClient = runtime.agentClient;
-      oldAcpSessionId = runtime.acpSessionId;
-      if (!agentClient || !oldAcpSessionId) {
+      oldAcpSessionId = ownsCreatedRuntime ? null : runtime.acpSessionId;
+      if (!agentClient || (!ownsCreatedRuntime && !oldAcpSessionId)) {
+        await discardPrepared();
         return sessionEditAndResendFailure(
           spec,
           'ACP_SESSION_UNAVAILABLE',
           'The current ACP session is unavailable.'
         );
       }
-      if (meta.acpSessionId && oldAcpSessionId !== meta.acpSessionId) {
+      if (!ownsCreatedRuntime && meta.acpSessionId && oldAcpSessionId !== meta.acpSessionId) {
         return sessionEditAndResendFailure(
           spec,
           'ACP_SESSION_UNAVAILABLE',
@@ -196,31 +260,39 @@ export class SessionEditAndResendService {
       }
 
       try {
-        const prepared = await agentClient.prepareReplacementSession(editable.forkTurnId);
-        preparedSessionId = prepared.sessionId as ACPSessionId;
+        const prepared = ownsCreatedRuntime
+          ? null
+          : await agentClient.prepareReplacementSession(editable.forkTurnId);
+        preparedSessionId = (
+          ownsCreatedRuntime ? runtime.acpSessionId : prepared?.sessionId
+        ) as ACPSessionId | null;
+        if (!preparedSessionId) {
+          await discardPrepared();
+          return sessionEditAndResendFailure(
+            spec,
+            'ACP_SESSION_UNAVAILABLE',
+            'The current ACP session is unavailable.'
+          );
+        }
 
         const [freshMeta, freshHistory] = await Promise.all([
           sessionDoc.getMetaState(),
-          readSessionHistoryMetadata(backend.history),
+          readEditableHistory(backend),
         ]);
-        const freshEditable = resolveEditableTail(freshHistory, spec.expectedUserTurnId);
+        const freshEditable = resolveEditableTail<EditableTailTurn>(
+          freshHistory,
+          spec.expectedUserTurnId
+        );
         if (!freshMeta || !freshEditable || freshEditable.forkTurnId !== editable.forkTurnId) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'STALE_USER_TURN',
             'The editable history boundary changed while the provider session was prepared.'
           );
         }
-        if (
-          freshMeta.machineId !== meta.machineId ||
-          freshMeta.cliType !== meta.cliType ||
-          freshMeta.agentType !== meta.agentType ||
-          freshMeta.acpSessionId !== meta.acpSessionId
-        ) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+        if (!isSameSessionProviderBinding(freshMeta, meta)) {
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'STALE_USER_TURN',
@@ -228,8 +300,7 @@ export class SessionEditAndResendService {
           );
         }
         if (freshMeta.isArchived) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'SESSION_ARCHIVED',
@@ -240,8 +311,7 @@ export class SessionEditAndResendService {
         const freshGoal = (await backend.readLatestGoal()) ?? freshLegacyMeta.latestGoal;
         const freshExecution = this.deps.executionService.getExecutionSnapshot(spec.sessionId);
         if (isSessionGoalActive(freshGoal)) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'ACTIVE_AUTOMATION',
@@ -257,8 +327,7 @@ export class SessionEditAndResendService {
             this.deps.executionService.getActiveUserTurnId(spec.sessionId) !==
             spec.expectedUserTurnId
           ) {
-            await this.closePrepared(runtime, preparedSessionId);
-            preparedSessionId = null;
+            await discardPrepared();
             return sessionEditAndResendFailure(
               spec,
               'ACTIVE_AUTOMATION',
@@ -276,8 +345,7 @@ export class SessionEditAndResendService {
             { pendingInput: 'preserve', prePromptSession: 'keep', pauseInbox: false }
           );
           if (!cancelled.success) {
-            await this.closePrepared(runtime, preparedSessionId);
-            preparedSessionId = null;
+            await discardPrepared();
             return sessionEditAndResendFailure(
               spec,
               'CANCEL_FAILED',
@@ -291,13 +359,9 @@ export class SessionEditAndResendService {
         if (
           !preCommitMeta ||
           preCommitMeta.isArchived ||
-          preCommitMeta.machineId !== commitMeta.machineId ||
-          preCommitMeta.cliType !== commitMeta.cliType ||
-          preCommitMeta.agentType !== commitMeta.agentType ||
-          preCommitMeta.acpSessionId !== commitMeta.acpSessionId
+          !isSameSessionProviderBinding(preCommitMeta, commitMeta)
         ) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'STALE_USER_TURN',
@@ -307,10 +371,7 @@ export class SessionEditAndResendService {
         commitMeta = preCommitMeta;
 
         const rejectChangedSelection = async () => {
-          if (preparedSessionId && runtime) {
-            await this.closePrepared(runtime, preparedSessionId);
-            preparedSessionId = null;
-          }
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'STALE_USER_TURN',
@@ -349,8 +410,7 @@ export class SessionEditAndResendService {
           inputConfig,
         });
         if (!pending) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
             'USER_TURN_NOT_EDITABLE',
@@ -386,8 +446,7 @@ export class SessionEditAndResendService {
           fallbackGoal: (commitMeta as SessionMeta & SessionLegacyMetaFields).latestGoal ?? null,
         });
         if (rollbackResult.status === 'rejected') {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+          await discardPrepared();
           if (rollbackResult.reason.code === 'active_goal') {
             return sessionEditAndResendFailure(
               spec,
@@ -456,9 +515,23 @@ export class SessionEditAndResendService {
           throw error;
         }
 
-        agentClient.adoptPreparedSession(prepared);
+        if (prepared) {
+          agentClient.adoptPreparedSession(prepared);
+        }
         runtime.acpSessionId = preparedSessionId;
         committed = true;
+        try {
+          const { collectReplacedPluginResults } = await import('../plugins/tool-result-history');
+          await collectReplacedPluginResults(
+            this.deps.workspaceDocument.pluginResultRepository,
+            spec.sessionId,
+            backend
+          );
+        } catch (error) {
+          this.deps.logger.warn(
+            `[${spec.sessionId}] Plugin artifact cleanup failed: ${formatErrorMessage(error)}`
+          );
+        }
         await this.deps.executionService.acceptInboxHumanInput({
           sessionId: spec.sessionId,
           inputId: spec.replacementUserTurnId,
@@ -466,9 +539,8 @@ export class SessionEditAndResendService {
           config: inputConfig,
         });
       } catch (error) {
-        if (!committed && preparedSessionId && runtime) {
-          await this.closePrepared(runtime, preparedSessionId);
-          preparedSessionId = null;
+        if (!committed) {
+          await discardPrepared();
         }
         const message = formatErrorMessage(error);
         const code = message.includes('ACTIVE_AUTOMATION')
@@ -484,6 +556,9 @@ export class SessionEditAndResendService {
         return sessionEditAndResendFailure(spec, code, message);
       }
     } catch (error) {
+      if (!committed && ownsCreatedRuntime) {
+        await discardPrepared();
+      }
       const message = formatErrorMessage(error);
       this.deps.logger.error(`[${spec.sessionId}] ACP runtime restore failed: ${message}`);
       return sessionEditAndResendFailure(spec, 'ACP_SESSION_UNAVAILABLE', message);
@@ -517,6 +592,7 @@ export class SessionEditAndResendService {
     return {
       ...normalizeSessionTurnInputConfig(original.inputConfig),
       ...replacement,
+      ...(meta.agentConfigId ? { agentConfigId: meta.agentConfigId } : {}),
       cliType: meta.cliType,
       agentType: meta.agentType,
       resume: preparedSessionId,
@@ -527,11 +603,15 @@ export class SessionEditAndResendService {
     meta: SessionMeta,
     requestedByUserId: string,
     mcpServerIds: McpServerId[],
-    memory?: MemoryBinding
-  ): Promise<ISession> {
+    memory: MemoryBinding | undefined,
+    options: { requireResume: boolean }
+  ): Promise<{ runtime: ISession; ownsCreatedRuntime: boolean }> {
     const existing = this.deps.sessionManager.getSession(meta.id);
-    if (existing) return existing;
-    if (!meta.acpSessionId || !meta.agentConfigId) {
+    if (existing) return { runtime: existing, ownsCreatedRuntime: false };
+    if (!meta.agentConfigId) {
+      throw new Error('The session agent configuration is unavailable.');
+    }
+    if (options.requireResume && !meta.acpSessionId) {
       throw new Error('The session has no resumable ACP runtime identity.');
     }
     const [agentConfig, user] = await Promise.all([
@@ -541,7 +621,12 @@ export class SessionEditAndResendService {
     if (!agentConfig) {
       throw new Error('The session agent configuration is unavailable.');
     }
-    return await this.deps.sessionManager.createSession(
+    const residentAfterResolve = this.deps.sessionManager.getSession(meta.id);
+    if (residentAfterResolve) {
+      return { runtime: residentAfterResolve, ownsCreatedRuntime: false };
+    }
+    const hadPendingCreate = Boolean(this.deps.sessionManager.getPendingSession?.(meta.id));
+    const runtime = await this.deps.sessionManager.createSession(
       {
         workspaceId: this.deps.workspaceId as never,
         requesterUserId: requestedByUserId,
@@ -568,10 +653,13 @@ export class SessionEditAndResendService {
         userEmail: user.email,
       },
       {
-        resumeSessionId: meta.acpSessionId,
+        ...(options.requireResume && meta.acpSessionId
+          ? { resumeSessionId: meta.acpSessionId }
+          : {}),
         deferAcpSessionIdPersistence: true,
       }
     );
+    return { runtime, ownsCreatedRuntime: !options.requireResume && !hadPendingCreate };
   }
 
   private async closePrepared(runtime: ISession, sessionId: ACPSessionId): Promise<void> {

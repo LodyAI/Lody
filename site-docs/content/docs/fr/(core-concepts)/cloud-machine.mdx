@@ -1,0 +1,81 @@
+---
+title: Lody Cloud Machine
+description: "Un environnement Linux cloud géré intégré à votre espace de travail Lody : mise en veille à chaud automatique après 5 minutes d'inactivité en conservant mémoire et disque, accès direct à vos dépôts GitHub autorisés, et future facturation à l'usage réel du CPU et de la mémoire."
+---
+
+# Lody Cloud Machine
+
+**Lody Cloud Machine** est un environnement de développement Linux dans le cloud directement intégré à votre espace de travail Lody. Il appartient à l'espace de travail plutôt qu'à l'ordinateur portable ou au compte personnel d'un membre, afin que toute l'équipe puisse le sélectionner et l'utiliser à la demande.
+
+Cloud Machine complète ou remplace une machine locale lorsque :
+
+- **La puissance locale ne suffit plus** : les agents de code consomment beaucoup de CPU pour les builds, la vérification de types, le lint et les suites de tests complètes — en particulier sur plusieurs sessions en parallèle. Un ordinateur portable ralentit vite, tandis que louer une VM cloud puissante 24h/24 pour des pics ponctuels coûte cher.
+- **Aucun ordinateur personnel n'a besoin de rester allumé** : lancez un correctif depuis votre téléphone ou [transférez une session active à un collègue](/fr/docs/session-handoff/) sans dépendre d'un poste laissé ouvert.
+- **Exécution fiable des tâches planifiées** : exécutez des [tâches planifiées](/fr/docs/scheduled-tasks) à heure fixe sans laisser votre ordinateur allumé toute la nuit.
+
+## Tailles de calcul et environnement préinstallé
+
+Vous pouvez choisir et ajuster la capacité de calcul selon vos besoins :
+
+| Taille            | Usage recommandé                                  |
+| ----------------- | ------------------------------------------------- |
+| `4 vCPU · 8 Go`   | Taille par défaut pour le développement quotidien |
+| `8 vCPU · 16 Go`  | Dépôts de taille moyenne et tests en parallèle    |
+| `16 vCPU · 32 Go` | Builds lourds et vérifications multi-sessions     |
+
+Vous pouvez changer de taille à tout moment dans **Paramètres → Machines**. Le redimensionnement entraîne un bref redémarrage de 10 à 20 secondes tout en conservant tous les fichiers sur disque.
+
+Chaque Cloud Machine dispose d'un stockage persistant et inclut Node.js, pnpm, Git, GitHub CLI (`gh`), Python, ripgrep, `build-essential`, `jq` et Lody CLI. Les dépendances, outils et caches de build que vous installez restent conservés sur disque.
+
+## Mise en veille à chaud automatique et réveil à la demande
+
+Lody Cloud Machine gère automatiquement la veille et le réveil en fonction de l'activité réelle sur la machine :
+
+- **Jamais de mise en veille en plein travail** : tant qu'un tour d'agent est actif — qu'il exécute un build ou une suite de tests longue, ou qu'il attende la réponse du modèle — ou qu'une opération distante est en cours (fichiers, Git, synchronisation de session), Lody maintient la machine éveillée et **ne démarre pas** le compteur d'inactivité.
+- **Comment sont jugées les « 5 minutes d'inactivité »** : le compte à rebours de 5 minutes ne commence qu'une fois toutes les tâches en cours terminées (ou lorsque l'agent attend votre validation) et qu'aucun nouveau message, approbation ou interaction n'arrive. Toute nouvelle activité réinitialise immédiatement le compteur ; ce n'est qu'après 5 minutes consécutives sans activité que la machine passe en veille à chaud.
+- **La veille à chaud conserve la mémoire et le disque** : outre les fichiers sur disque (dépôts clonés, [worktrees](/fr/docs/worktrees), dépendances, caches), **l'état en mémoire et les processus en cours sont également préservés**. Au réveil, la machine reprend là où elle s'était arrêtée au lieu de redémarrer à froid.
+- **Réveil automatique sans friction** : inutile de démarrer une VM manuellement. Sélectionner la machine dans Lody, ouvrir une session existante, envoyer un message ou approuver une action la réveille automatiquement.
+- **Réveil automatique pour les tâches planifiées** : lorsqu'une [tâche planifiée](/fr/docs/scheduled-tasks) (cron, intervalle ou exécution unique) cible une Cloud Machine, Lody la pré-réveille avant l'échéance et la laisse se rendormir une fois l'exécution terminée.
+
+<Callout type="info">
+  Si un processus détaché de courte durée (par exemple un serveur de développement temporaire pour prévisualisation) doit maintenir la machine éveillée après la fin d'un tour, lancez-le avec `lody cloud-keepalive --for <durée> -- <commande>` (2 heures max ; libéré dès la fin de la commande). Vous pouvez aussi la réveiller ou la mettre en veille manuellement dans **Paramètres → Machines**.
+</Callout>
+
+## Accès direct à vos dépôts GitHub autorisés
+
+Lody Cloud Machine s'appuie directement sur l'[intégration GitHub](/fr/docs/github) de Lody — aucune clé SSH manuelle, aucun Personal Access Token ni `gh auth login` à configurer :
+
+1. Une fois vos dépôts autorisés via l'application GitHub Lody, sélectionnez la Cloud Machine sur bureau, web ou mobile, choisissez un dépôt et une branche, puis démarrez la session.
+2. Lody clone automatiquement le dépôt sur la machine cloud et crée un [worktree](/fr/docs/worktrees) isolé pour la branche choisie afin d'éviter tout conflit entre sessions parallèles.
+3. Les identifiants sont délivrés à la demande par le broker d'identifiants de Lody, avec par défaut des jetons éphémères limités à un seul dépôt plutôt que des `GH_TOKEN` durables ou des clés SSH privées stockées sur disque.
+4. Si vous activez votre **identité GitHub personnelle** dans les paramètres, les PR, commentaires de revue et fusions sont attribués à votre compte GitHub ; les autres membres de l'espace de travail n'héritent jamais de vos identifiants personnels.
+
+Les mentions `@` d'Issues ou de Pull Requests, le suivi CI, la synchronisation des [commentaires de diff](/fr/docs/diff-comments) vers GitHub et le Commit & Push automatique fonctionnent à l'identique d'une machine locale.
+
+## Future facturation à l'usage réel
+
+Le développement assisté par agents génère une charge **intermittente par pics** : les builds et suites de tests demandent beaucoup de CPU et de mémoire, tandis qu'une grande partie du temps la machine attend le modèle, une revue humaine ou reste inactive hors horaires de travail. Les VM cloud classiques facturent 24h/24 toute la capacité allouée.
+
+La future facturation de Lody Cloud Machine sera entièrement **à l'usage**, indexée uniquement sur votre **consommation réelle de CPU et de mémoire** :
+
+- **Aucune consommation de calcul en veille** : grâce à la veille à chaud après 5 minutes d'inactivité, les nuits, les attentes de revue et les intervalles entre tâches planifiées ne génèrent aucune consommation de calcul.
+- **Paiement au réel pendant l'éveil** : inutile de sous-dimensionner une machine qui peine sur les tests pour réduire la facture, ni de payer la capacité maximale pendant que l'agent attend le modèle.
+
+## Statut actuel et limites
+
+- **Bêta** : Lody Cloud Machine est actuellement en bêta. La facturation à l'usage réel du CPU et de la mémoire arrivera dans une prochaine version.
+- **Type d'espace de travail** : pris en charge uniquement dans les espaces de travail standard pour le moment ; la prise en charge des [espaces de travail chiffrés](/fr/docs/encrypted-workspaces) est prévue ultérieurement.
+
+## Questions fréquentes
+
+### La machine risque-t-elle de se mettre en veille pendant un build ou des tests longs ?
+
+Non. Tant qu'un tour d'agent est actif — y compris pendant un long build, une suite de tests ou l'attente d'une réponse du modèle — Lody maintient la machine éveillée et ne lance pas le compteur de 5 minutes. Le compte à rebours ne démarre qu'après la fin de toutes les tâches actives (ou la mise en pause en attente d'approbation), pendant 5 minutes consécutives sans nouvelle activité.
+
+### Mes outils installés, dépôts ou processus en cours sont-ils perdus lors de la mise en veille ?
+
+Non. Les fichiers sur disque (dépôts clonés, worktrees, dépendances, caches de build et outils installés) sont conservés, et la veille à chaud préserve également la mémoire et les processus en cours afin de reprendre exactement où la machine s'était arrêtée. Seul un changement explicite de taille de calcul redémarre les processus en cours, tout en conservant les fichiers sur disque.
+
+### Si mon équipe partage une Cloud Machine, mes collègues peuvent-ils utiliser mes identifiants GitHub personnels ?
+
+Non. Les identifiants sont délivrés par demandeur et par dépôt via le broker. Par défaut, les opérations utilisent des jetons éphémères mono-dépôt de l'application GitHub de l'espace de travail, et même si vous activez votre identité GitHub personnelle, aucun autre membre n'en hérite.

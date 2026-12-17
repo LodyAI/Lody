@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 import {
-  resolveApprovedOwnerIdentityLegacy,
-  resolveGitIdentityPolicyLegacy,
+  resolveAccountProfileLegacy,
+  resolveGitIdentityPreferenceLegacy,
 } from '../src/session/git-identity-policy';
-
 import { buildGitHubNoreplyEmail } from '../src/session/git-identity';
+import { SessionManager } from '../src/session/session-manager';
+import type { LoroDocumentManager } from '../src/lib/loro/doc';
+import type { Logger } from '../src/utils/logger';
+import { createTestCloudPort } from './test-cloud-port';
 
 describe('buildGitHubNoreplyEmail', () => {
   it('builds the canonical id+login attribution address', () => {
@@ -26,70 +30,42 @@ describe('buildGitHubNoreplyEmail', () => {
   });
 });
 
-describe('Git identity policy deadline', () => {
+describe('bounded Git identity account lookup', () => {
   const logger = { debug: () => {}, warn: () => {} };
   afterEach(() => vi.useRealTimers());
 
-  it('keeps the successful personal identity preference', async () => {
-    expect(
-      await resolveGitIdentityPolicyLegacy(async () => ({ personalEnabled: true }), logger, 'test')
-    ).toEqual({ personalEnabled: true });
+  it('returns the resolved account profile including GitHub metadata', async () => {
+    const profile = {
+      name: 'Owner',
+      email: 'owner@example.com',
+      githubLogin: 'owner-gh',
+      githubAccountId: '42',
+    };
+    expect(await resolveAccountProfileLegacy(async () => profile, logger, 'test')).toEqual(profile);
   });
 
-  it('retries a rejected lookup once and uses the second answer', async () => {
-    const lookup = vi
-      .fn<() => Promise<{ personalEnabled: boolean }>>()
-      .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValueOnce({ personalEnabled: true });
-    expect(await resolveGitIdentityPolicyLegacy(lookup, logger, 'test')).toEqual({
-      personalEnabled: true,
-    });
-  });
-
-  it('falls back after two rejections instead of retrying indefinitely', async () => {
-    const lookup = vi
-      .fn<() => Promise<{ personalEnabled: boolean }>>()
-      .mockRejectedValueOnce(new Error('unavailable'))
-      .mockRejectedValueOnce(new Error('still unavailable'))
-      .mockResolvedValue({ personalEnabled: true });
-    expect(await resolveGitIdentityPolicyLegacy(lookup, logger, 'test')).toEqual({
-      personalEnabled: false,
-    });
-  });
-
-  it('ignores a timed-out answer while the retry is in flight', async () => {
+  it('falls back to undefined when the account lookup hangs or fails', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const first = Promise.withResolvers<{ personalEnabled: boolean }>();
-    const second = Promise.withResolvers<{ personalEnabled: boolean }>();
-    const lookup = vi
-      .fn<() => Promise<{ personalEnabled: boolean }>>()
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
-    const pending = resolveGitIdentityPolicyLegacy(lookup, logger, 'test');
+    const pending = resolveAccountProfileLegacy(() => new Promise(() => {}), logger, 'test');
     await vi.advanceTimersByTimeAsync(3_000);
-    first.resolve({ personalEnabled: true });
-    second.resolve({ personalEnabled: false });
-    expect(await pending).toEqual({ personalEnabled: false });
-  });
-
-  it('bounds two hung requests and ignores late success after fallback', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const request = Promise.withResolvers<{ personalEnabled: boolean }>();
-    const pending = resolveGitIdentityPolicyLegacy(() => request.promise, logger, 'test');
-    await vi.advanceTimersByTimeAsync(6_000);
-    const result = await pending;
-    expect(result).toEqual({ personalEnabled: false });
-    request.resolve({ personalEnabled: true });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(result).toEqual({ personalEnabled: false });
+    expect(await pending).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
+    await expect(
+      resolveAccountProfileLegacy(
+        async () => {
+          throw new Error('offline');
+        },
+        logger,
+        'test'
+      )
+    ).resolves.toBeUndefined();
   });
 
-  it('cancels without fallback or retry and ignores late rejection', async () => {
+  it('cancels promptly without hanging timers', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const request = Promise.withResolvers<{ personalEnabled: boolean }>();
+    const request = Promise.withResolvers<{ name: string; email: string } | null>();
     const controller = new AbortController();
-    const pending = resolveGitIdentityPolicyLegacy(
+    const pending = resolveAccountProfileLegacy(
       () => request.promise,
       logger,
       'test',
@@ -99,36 +75,79 @@ describe('Git identity policy deadline', () => {
     controller.abort(new Error('cancelled'));
     await rejected;
     request.reject(new Error('late failure'));
-    await vi.advanceTimersByTimeAsync(6_000);
+    await vi.advanceTimersByTimeAsync(3_000);
     expect(vi.getTimerCount()).toBe(0);
   });
-});
 
-describe('approved owner identity lookup', () => {
-  const logger = { debug: () => {}, warn: () => {} };
-  afterEach(() => vi.useRealTimers());
-
-  it('returns the owner account identity', async () => {
-    const owner = { name: 'Owner', email: 'owner@example.com' };
-    expect(await resolveApprovedOwnerIdentityLegacy(async () => owner, logger, 'test')).toEqual(
-      owner
-    );
-  });
-
-  it('keeps local Git identity when the account lookup hangs or fails', async () => {
+  it('bounds WorkspaceFlock preference lookups and falls back to undefined on timeout or failure', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const pending = resolveApprovedOwnerIdentityLegacy(() => new Promise(() => {}), logger, 'test');
+    const pending = resolveGitIdentityPreferenceLegacy(() => new Promise(() => {}), logger, 'test');
     await vi.advanceTimersByTimeAsync(3_000);
     expect(await pending).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
     await expect(
-      resolveApprovedOwnerIdentityLegacy(
+      resolveGitIdentityPreferenceLegacy(
         async () => {
-          throw new Error('offline');
+          throw new Error('flock failed');
         },
         logger,
         'test'
       )
     ).resolves.toBeUndefined();
+  });
+
+  it('uses an injected clock for account-profile TTL caching and bounds stalled preference reads in SessionManager', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let now = 1_000;
+    let callCount = 0;
+    const resolveWorkspaceUser = vi.fn(async () => {
+      callCount += 1;
+      return {
+        id: 'guest',
+        name: `Guest ${callCount}`,
+        email: `guest-${callCount}@example.com`,
+      };
+    });
+    const cloudPort = createTestCloudPort({
+      kind: 'cloud',
+      identity: { userId: 'owner', token: 'token' },
+      access: { resolveWorkspaceUser },
+    });
+    const workspaceDoc = {
+      repo: {
+        openFlockDoc: () => new Promise(() => {}),
+      },
+    } as unknown as LoroDocumentManager;
+    const manager = new SessionManager(
+      logger as unknown as Logger,
+      'token',
+      'machine-1' as MachineId,
+      'ws-1' as WorkspaceId,
+      workspaceDoc,
+      { cloudPort, now: () => now }
+    );
+
+    const firstPending = manager.resolveGitIdentityOptions('guest');
+    await vi.advanceTimersByTimeAsync(3_000);
+    const first = await firstPending;
+    expect(first).toMatchObject({
+      preferMachineIdentity: false,
+      preference: { mode: 'auto', overrideMyMachine: false },
+      accountProfile: { name: 'Guest 1', email: 'guest-1@example.com' },
+    });
+
+    now += 4 * 60_000;
+    const secondPending = manager.resolveGitIdentityOptions('guest');
+    await vi.advanceTimersByTimeAsync(3_000);
+    const second = await secondPending;
+    expect(second.accountProfile).toEqual({ name: 'Guest 1', email: 'guest-1@example.com' });
+    expect(resolveWorkspaceUser).toHaveBeenCalledTimes(1);
+
+    now += 2 * 60_000;
+    const thirdPending = manager.resolveGitIdentityOptions('guest');
+    await vi.advanceTimersByTimeAsync(3_000);
+    const third = await thirdPending;
+    expect(third.accountProfile).toEqual({ name: 'Guest 2', email: 'guest-2@example.com' });
+    expect(resolveWorkspaceUser).toHaveBeenCalledTimes(2);
   });
 });

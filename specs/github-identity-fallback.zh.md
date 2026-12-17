@@ -10,7 +10,8 @@ Translation: current
 托管 GitHub 会话依次使用对话 owner 的个人凭据、owner 本人机器的原生凭据、
 实际目标仓库的 App token。每次操作每个来源只获取一次；凭据缺失、服务故障和
 访问通告失败直接进入下一来源，不查询独立身份策略、不重试同一来源、不自动恢复。
-本地项目保留原生认证。commit 作者独立处理，继续使用冻结的 turn requester。
+本地项目以及非云机器上机主本人的非 GitHub 会话保留原生认证，不安装托管 shim；
+非机主协作者与 Cloud Machine 仍进入托管隔离。commit 作者独立处理，继续使用冻结的 turn requester。
 
 宿主从可信会话元数据读取 owner；新会话尚未发布时使用创建者。参与者切换不改变
 网络身份。宿主原子写入工作区本地上下文，包含不透明 token 和机器凭据可用资格。
@@ -65,9 +66,15 @@ Git 保持标准 URL 和协议，通过工作区 GIT_EXEC_PATH 的 HTTP helper �
 分支保护和传输阶段错误直接报告，不重放。未知 Git 命令保守使用 receive-pack；
 匿名公开读取排在最后，写入不选择匿名。
 
-gh 不做 REST 权限预检，直接执行命令并流式输出。无输出的已知只读仓库命令或 REST 请求失败可降级；
-单个非 GraphQL、非分页 REST 请求明确返回 HTTP 401/403/404 且无输出时也可降级。
-复合命令、GraphQL、结果未知或部分完成的写入保留原生退出码，不跨身份重放。
+gh 不做 REST 权限预检，直接执行命令并流式输出。对具备资格的机主，显式非托管的
+`GH_TOKEN`/`GITHUB_TOKEN` 或 `LODY_GITHUB_AUTH=local` 直接走原生本地凭据并保留
+Session PR 自动关联（非机主使用 `LODY_GITHUB_AUTH=local` 时 fail-closed）。
+无输出的已知只读仓库命令或 REST 请求失败可降级；单个非 GraphQL、非分页 REST 请求
+明确返回 HTTP 401/403/404 且无输出时也可降级；单步写入命令（以及 REST 建 PR 的
+`POST /pulls` 阶段）在 `personal` 下明确返回 GitHub App 权限拒绝
+（`Resource not accessible by integration`）且无输出时，仅允许降级到具备资格的机主
+`local`（绝不降级到 `app`）。其他复合命令、结果未知或部分完成的写入保留原生退出码，
+不跨身份重放，并输出实际使用的凭据来源及（机主会话下的）`LODY_GITHUB_AUTH=local` 提示。
 无法解析或不支持的目标仅允许具备资格的 owner 使用原生身份，其他情况报告
 repository_required。帮助命令无需凭据且隔离机器配置。
 

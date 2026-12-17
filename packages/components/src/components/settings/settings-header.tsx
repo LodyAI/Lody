@@ -12,7 +12,7 @@ import { currentWorkspaceSlugAtom } from '@/atoms';
 const styles = stylex.create({
   /** Mobile only: on desktop the layout owns the title. No rule under it. */
   header: {
-    display: { default: 'block', '@media (min-width: 768px)': 'none' },
+    display: { default: 'block', '@media (min-width: 600px)': 'none' },
     backgroundColor: colors.background,
   },
   bar: {

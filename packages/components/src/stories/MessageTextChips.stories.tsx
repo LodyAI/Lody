@@ -10,7 +10,7 @@ import {
 } from '@/components/ai-gui/view';
 import { applyTextRewrites, type MessageTextSpan, type SessionId } from '@lody/shared';
 import { SettingsStoryProviders } from './settings-story-shell';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   conversationReadingFontSizeStyle,
   userTextCollapsedStyle,
@@ -389,5 +389,10 @@ export const SentRows: Story = {
 };
 
 const themeStyles = stylex.create({
-  column: { display: 'flex', height: '100dvh', flexDirection: 'column', backgroundColor: uiColors.background },
+  column: {
+    display: 'flex',
+    height: '100dvh',
+    flexDirection: 'column',
+    backgroundColor: uiColors.background,
+  },
 });

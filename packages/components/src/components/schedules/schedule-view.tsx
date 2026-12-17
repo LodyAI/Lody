@@ -352,6 +352,7 @@ export function ScheduleForm({
   revealIssues = false,
   now = getServerNow(),
   stickyFooter = false,
+  targetIsCloudMachine = false,
   onCancel,
   onSave,
 }: {
@@ -381,6 +382,7 @@ export function ScheduleForm({
   now?: number;
   /** Keep Save on screen at the bottom of a scrolling modal body. */
   stickyFooter?: boolean;
+  targetIsCloudMachine?: boolean;
   /** Shows Cancel beside Save. */
   onCancel?: () => void;
   onSave: (value: ScheduleFormValue) => void;
@@ -541,6 +543,7 @@ export function ScheduleForm({
                 onChange={setRecurrence}
                 now={now}
                 timeZone={timeZone}
+                targetIsCloudMachine={targetIsCloudMachine}
               />
               <div {...stylex.props(styles.nextRuns)} aria-live="polite" aria-atomic="true">
                 {resolved.error ? (

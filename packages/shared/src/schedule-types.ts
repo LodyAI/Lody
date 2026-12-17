@@ -7,10 +7,12 @@ import {
   SessionInputBlocksSchema,
   ACPTurnConfigSchema,
 } from './message-schemas';
+import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { isAcpFastModeConfigId } from './acp-run-config';
+import { normalizeMcpServerIdSelection } from './workspace-mcp';
 
 export const SCHEDULE_PROMPT_MAX_BYTES = 32 * 1024;
 export { SCHEDULES_PROTOCOL_VERSION as SCHEDULE_PROTOCOL_VERSION } from './machine-protocol-capabilities';
@@ -151,6 +153,13 @@ export const ScheduleDefinitionSchema = z
     // Optional: a schedule may be a plain chat with an Agent, with no
     // repository or working directory attached at all.
     project: ProjectRefSchema.transform((value) => value as ProjectRef).optional(),
+    // Absent inherits defaults (project/workspace default for new chats, or
+    // existing chat selection for chat destinations); `[]` disables all external MCPs.
+    mcpServerIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(100)
+      .transform((ids) => (normalizeMcpServerIdSelection(ids) ?? []) as McpServerId[])
+      .optional(),
     destination: ScheduleDestinationSchema.default(DEFAULT_SCHEDULE_DESTINATION),
     retryPolicy: z
       .object({
@@ -225,7 +234,7 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduledMessage: z.literal(true).optional(),
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
-  projectKind: z.enum(['local', 'github']).optional(),
+  projectKind: z.enum(['local', 'github', 'gitlab']).optional(),
   projectKey: z.string().min(1).optional(),
 });
 export type ScheduleRegistryRow = z.infer<typeof ScheduleRegistryRowSchema>;
@@ -267,6 +276,13 @@ export function validateSchedulePrompt(prompt: string): void {
   if (!prompt.trim() || new TextEncoder().encode(prompt).length > SCHEDULE_PROMPT_MAX_BYTES) {
     throw new Error('Schedule prompt must contain text and be at most 32 KiB');
   }
+}
+
+export function isWorkspaceServicePrincipalForWorkspace(
+  userId: string,
+  workspaceId: string
+): boolean {
+  return workspaceId.length > 0 && userId === `svc_ws_${workspaceId}`;
 }
 
 export function scheduleUsesElevatedPermissions(

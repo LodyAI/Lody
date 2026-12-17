@@ -117,7 +117,7 @@ export function GitHubReposSelector({
                 value: CONNECT_GIT_REPO_OPTION_VALUE,
                 label: t('repos.connect', { defaultValue: 'Connect GitHub repositories' }),
                 description: t('repos.connectHint', {
-                  defaultValue: 'Go to Settings → Integrations',
+                  defaultValue: 'Go to Settings → Projects → GitHub connection',
                 }),
                 startContent: (
                   <ArrowUpRight {...stylex.props(composerSurface.glyph16)} aria-hidden="true" />

@@ -26,7 +26,7 @@ export const CredentialsV3Schema = z
     user: z
       .object({
         id: z.string().min(1),
-        email: z.string().optional(),
+        email: z.string().nullable().optional(),
         name: z.string().nullable().optional(),
       })
       .passthrough(),
@@ -47,7 +47,7 @@ export interface CredentialsV3Write {
   token: string;
   user: {
     id: string;
-    email?: string;
+    email?: string | null;
     name?: string | null;
   };
   machine: {

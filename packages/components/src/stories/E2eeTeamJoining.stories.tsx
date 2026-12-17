@@ -3,7 +3,7 @@ import { E2eeMemberJoin } from '@/components/pages/e2ee-member-join';
 import { E2eeTeamSettings } from '@/components/settings/e2ee-team-settings';
 import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 const offer: E2eeMemberOffer = {
-  version: 1,
+  version: 2,
   workspaceId: 'synthetic-team',
   genesisHash: '11'.repeat(32),
   genesisRecordHex: 'abcd',
@@ -11,6 +11,8 @@ const offer: E2eeMemberOffer = {
   token: '33'.repeat(32),
   mode: 'email',
   expiresAt: Date.parse('2026-10-30T12:00:00Z'),
+  checkpointPosition: 0,
+  checkpointHash: '11'.repeat(32),
 };
 const request = {
   id: 'synthetic-request',
@@ -97,6 +99,30 @@ export const Ready: Story = {
     },
   },
 };
+export const WrongEmail: Story = {
+  args: {
+    email: 'other@example.test',
+    preview: {
+      ...meta.args.preview,
+      matchesRecipient: false,
+      recipientEmailMasked: 'r***@example.test',
+    },
+  },
+};
+export const Rejected: Story = {
+  args: {
+    runtime: {
+      ...meta.args.runtime,
+      pendingMemberJoin: async () => ({ offer, requestId: request.requestId }),
+      claimMemberJoin: async () => ({ ready: false, state: 'rejected' }),
+    },
+  },
+};
+export const Unavailable: Story = {
+  args: {
+    preview: { status: 'unavailable' as const },
+  },
+};
 export const DesktopHandoff: Story = { args: { runtime: undefined } };
 const pending: E2eeMemberReplies['pending'] = {
   items: [
@@ -133,15 +159,12 @@ export const ApprovalQueue: Story = {
     <div style={{ maxWidth: 600, margin: '24px auto', padding: 16 }}>
       <E2eeTeamSettings
         workspaceId={offer.workspaceId}
-        canPromote
-        members={[{ membershipId: '88'.repeat(16), role: 'member', name: 'Riley Chen' }]}
         runtime={{
           createMemberInvitation: async () => offer,
           memberJoinRequests: async () => pending,
           approveMemberJoin: async () => ({ admitted: true, keyPending: true }),
           rejectMemberJoin: async () => ({ state: 'rejected' }),
           revokeMemberInvitation: async () => ({ revoked: true }),
-          setMemberRole: async () => {},
         }}
       />
     </div>

@@ -99,6 +99,19 @@ describe('doc-meta-bootstrap', () => {
 });
 
 describe('doc-meta-batch', () => {
+  it('reads the native Meta projection from a repo with external metadata', async () => {
+    const rows = [{ docId: 'session-a', meta: { title: 'Native bootstrap' } }];
+    const repo = {
+      metadataMode: 'external',
+      getMeta: () => {
+        throw new Error('Legacy Meta Flock is not available');
+      },
+      listDoc: async () => rows,
+    } as unknown as LoroRepo;
+
+    await expect(listDocMetaEntries(repo)).resolves.toEqual(rows);
+  });
+
   describe('listDocMetaEntries', () => {
     it('skips metadata rows without an active existence marker', async () => {
       const scan = vi.fn(async ({ prefix }: { prefix?: readonly unknown[] } = {}) => {
@@ -130,6 +143,19 @@ describe('doc-meta-batch', () => {
           exists: true,
           meta: { id: 'machine-active' },
         },
+      ]);
+    });
+
+    it('reads external metadata through listDoc when the repo has no legacy Meta Flock', async () => {
+      const repo = {
+        getMeta: () => {
+          throw new Error('Legacy Meta Flock is unavailable in external metadata mode');
+        },
+        listDoc: vi.fn(async () => [{ docId: 'session-a', meta: { id: 'a' } }]),
+      } as unknown as LoroRepo;
+
+      await expect(listDocMetaEntries(repo)).resolves.toEqual([
+        { docId: 'session-a', meta: { id: 'a' } },
       ]);
     });
   });

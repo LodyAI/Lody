@@ -34,7 +34,7 @@ Harness 的固定版本，但这些结论均未改变。
 有两处「差一点」值得记录，因为它们会改变日后「加上标题支持」的成本。Kimi 的引擎已经跟踪
 `SessionTitleKind = 'replaceable' | 'generated' | 'custom'`，并且拥有真实生成器（`SessionTitleService`，
 背后是 Moonshot 托管的 `chat_title` 端点）——但该生成器只能从 kap-server 的 HTTP 路由与 node SDK 触达，
-而该 kind 在 `packages/acp-server/src/events-map.ts` 的 ACP 边界处被丢弃。DeepSeek Harness 在其依赖闭包中
+而该 kind 在 Kimi CLI 自身 `acp-server` 包的 `events-map.ts`（上游仓库路径，不在本仓库）的 ACP 边界处被丢弃。DeepSeek Harness 在其依赖闭包中
 固定了 `@deepseek-ai/dsh-session-title`，却从未在 `createDeepSeekHarnessCordisConfig` 中挂载它，因此该插件
 处于惰性状态。
 
@@ -114,7 +114,7 @@ Codex 在首轮完成之后才生成标题，并且在被恢复的会话上完�
 工具创建的会话（通常是一个 agent 派发另一个 agent）完全没有标题，因此 Codex 子会话在整个首轮期间都没有名字
 （实测从创建到推送标题历时 21 分钟），生成失败时则永远没有名字。现在 `prepareSessionInput` 在未给出显式标题
 时，按与输入框相同的 `deriveDraftSessionTitle` 规则，把提示词第一个非空行存为 `draft` 标题；推送的或本地
-生成的标题仍会替换它。显式标题（CLI 的 `--title`、定时任务的标题）现在存为 `titleSource: 'user'`。此前它没有
+生成的标题仍会替换它。显式标题（CLI 的 `--title`、定时任务的标题、MCP `lody_session_create` 的 `title`（[创建时标题](../feature/2026-12-01-mcp-create-and-catalog-readability.zh.md)））现在存为 `titleSource: 'user'`。此前它没有
 来源，因此能躲过 Lody 的独立生成器，却会被 Claude、Codex 或 Grok 推送的标题覆盖——调用方给的名字能否保留取决于
 agent。
 

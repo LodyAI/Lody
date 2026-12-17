@@ -10,6 +10,7 @@ import { Dialog } from '@/ui/dialog';
 import { Button } from '@lody/ui/button';
 import { Field as UiField } from '@lody/ui/field';
 import { Textarea } from '@lody/ui/textarea';
+import { Checkbox } from '@lody/ui/checkbox';
 import { CopyButton } from '@/ui/copy-button';
 import { Select } from '@lody/ui/select';
 
@@ -26,6 +27,8 @@ export type BugReportSubmitState =
       bugReportId: string;
       withLogs: boolean;
       clientDiagnostics: 'uploading' | 'uploaded' | 'failed' | 'omitted';
+      /** Which attachment `clientDiagnostics` reports on; client diagnostics by default. */
+      attachment?: 'client' | 'native';
     }
   | { status: 'error'; message: string };
 
@@ -41,6 +44,15 @@ export type BugReportDialogProps = {
   onSubmit: (args: { machineId: MachineId | null; description: string }) => void;
   onClose: () => void;
   onRetryClientDiagnostics?: () => void;
+  /**
+   * Encrypted workspaces on the desktop: the native engine diagnostics to attach.
+   * `preview` is exactly the text that is sent.
+   */
+  nativeDiagnostics?: {
+    preview: string;
+    included: boolean;
+    onIncludedChange: (included: boolean) => void;
+  };
 };
 
 const NO_MACHINE_VALUE = '__no_machine__';
@@ -87,6 +99,19 @@ const styles = stylex.create({
     color: colors.label,
   },
   body: { display: 'grid', gap: space[4] },
+  include: { display: 'flex', alignItems: 'center', gap: space[2] },
+  preview: {
+    margin: 0,
+    maxHeight: '200px',
+    overflow: 'auto',
+    padding: space[2],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    whiteSpace: 'pre',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+  },
   field: { display: 'grid', gap: space[1.5] },
   hint: {
     margin: 0,
@@ -111,6 +136,7 @@ export function BugReportDialog({
   onSubmit,
   onClose,
   onRetryClientDiagnostics,
+  nativeDiagnostics,
 }: BugReportDialogProps) {
   const { t } = useTranslation();
   const [description, setDescription] = useState('');
@@ -205,17 +231,35 @@ export function BugReportDialog({
                 role="status"
                 {...stylex.props(state.clientDiagnostics === 'failed' ? styles.error : styles.hint)}
               >
-                {state.clientDiagnostics === 'uploading'
-                  ? t(
-                      'bugReport.clientDiagnosticsUploading',
-                      'Client diagnostics are uploading. You can close this window.'
-                    )
-                  : state.clientDiagnostics === 'failed'
+                {state.attachment === 'native'
+                  ? state.clientDiagnostics === 'uploading'
                     ? t(
-                        'bugReport.clientDiagnosticsFailed',
-                        'Your report is saved, but client diagnostics could not be attached. Retry to upload them.'
+                        'bugReport.nativeDiagnosticsUploading',
+                        'Native engine diagnostics are uploading. You can close this window.'
                       )
-                    : t('bugReport.clientDiagnosticsUploaded', 'Client diagnostics were uploaded.')}
+                    : state.clientDiagnostics === 'failed'
+                      ? t(
+                          'bugReport.nativeDiagnosticsFailed',
+                          'Your report is saved, but native engine diagnostics could not be attached. Retry to upload them.'
+                        )
+                      : t(
+                          'bugReport.nativeDiagnosticsUploaded',
+                          'Native engine diagnostics were uploaded.'
+                        )
+                  : state.clientDiagnostics === 'uploading'
+                    ? t(
+                        'bugReport.clientDiagnosticsUploading',
+                        'Client diagnostics are uploading. You can close this window.'
+                      )
+                    : state.clientDiagnostics === 'failed'
+                      ? t(
+                          'bugReport.clientDiagnosticsFailed',
+                          'Your report is saved, but client diagnostics could not be attached. Retry to upload them.'
+                        )
+                      : t(
+                          'bugReport.clientDiagnosticsUploaded',
+                          'Client diagnostics were uploaded.'
+                        )}
               </p>
             )}
             <Dialog.Footer>
@@ -271,6 +315,34 @@ export function BugReportDialog({
                   onChange={(event) => setDescription(event.target.value)}
                 />
               </div>
+              {nativeDiagnostics ? (
+                <div {...stylex.props(styles.field)}>
+                  <label {...stylex.props(styles.include)}>
+                    <Checkbox
+                      checked={nativeDiagnostics.included}
+                      disabled={submitting}
+                      onCheckedChange={(checked) =>
+                        nativeDiagnostics.onIncludedChange(checked === true)
+                      }
+                    />
+                    {t('bugReport.nativeDiagnosticsInclude', 'Include native engine diagnostics')}
+                  </label>
+                  <p {...stylex.props(styles.hint)}>
+                    {t(
+                      'bugReport.nativeDiagnosticsHint',
+                      'Counts, minutes since events and states only: no content, keys, tokens or IDs. This is exactly what is sent.'
+                    )}
+                  </p>
+                  <details>
+                    <summary {...stylex.props(styles.hint)}>
+                      {t('bugReport.nativeDiagnosticsPreview', 'Show what will be sent')}
+                    </summary>
+                    <pre data-native-diagnostics-preview="" {...stylex.props(styles.preview)}>
+                      {nativeDiagnostics.preview}
+                    </pre>
+                  </details>
+                </div>
+              ) : null}
               {descriptionOnly ? null : (
                 <div {...stylex.props(styles.field)}>
                   <UiField.Label htmlFor="bug-report-machine">

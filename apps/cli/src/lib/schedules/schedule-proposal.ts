@@ -5,7 +5,7 @@ import {
   type ScheduleEditProposalMeta,
   type ScheduleProposalMeta,
 } from '@lody/shared';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryReadPort, SessionHistoryWritePort } from '@/session/session-backend';
 
 export type ScheduleProposalDraft = Pick<
   ScheduleProposalMeta,
@@ -19,7 +19,8 @@ export type ScheduleProposalPublishResult =
   | { pending: false; outcome: 'created'; scheduleId?: string }
   | { pending: false; outcome: 'dismissed' };
 
-type ProposalBackend = Pick<SessionBackend, 'readTurn' | 'appendHistoryTurn'>;
+type ProposalBackend = Pick<SessionHistoryReadPort, 'readTurn'> &
+  Pick<SessionHistoryWritePort, 'appendHistoryTurn'>;
 
 const sameDraft = (current: ScheduleProposalMeta, desired: ScheduleProposalMeta): boolean =>
   JSON.stringify({

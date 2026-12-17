@@ -3,8 +3,19 @@
 `CLAUDE.md` symlinks here. Edit `AGENTS.md` only.
 
 - `turn-notification-audience.ts` interprets exact input provenance, not Session
-  parent/opened-by metadata. Provenance is not authorization; requester identity
-  stays frozen in the execution invocation. Missing RPC history is unknown.
+  parent/opened-by metadata. `turnNotificationAudience(authorInput)` strictly
+  reflects causal sender provenance (`'agent'` vs `'user'`) and never overrides
+  causal sender for `_lodyStandaloneCreate`; `resolveEffectiveTurnAudience` and
+  `notificationOrigins` elevate `_lodyStandaloneCreate` to human alerting so
+  `getActiveInvocationContext().sender` stays accurate for `REVERSE_CHAT_FORBIDDEN`
+  and plugin telemetry. Provenance is not authorization; requester identity stays
+  frozen in the execution invocation. Missing RPC history is unknown.
+- Completion and in-turn upload activity updates pass `{ alertUser, settleIfLatest }`
+  through `SessionDocument.setLastMessageAt` via `computeActivityWatermarkPatch`
+  inside `activityWrites`: quiet Agent-consumed turns preserve any prior human
+  `unreadMessageAt` watermark (`shouldAlertUserForActiveTurn` gates in-turn upload
+  timestamps), and end-of-turn `settleIfLatest` never runs a second unserialized
+  `upsertDocMeta` that could lower `settledAt` or clobber a newer `snoozedUntil`.
 - Execution freezes one terminal fact after resource/Inbox settlement and the final
   Stop check. Release the prompt slot before awaiting `onTurnOutcome`; the existing Host
   work drain owns delivery through shutdown, independently of Inbox launch. Never retry the callback

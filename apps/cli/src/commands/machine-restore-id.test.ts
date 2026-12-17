@@ -4,10 +4,14 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getInstallationProfile, getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { getInstallationProfile } from '@lody/shared/node/installation-profile';
 import { acquireLocalCliHostLease } from '@lody/shared/node/local-cli-host-lease';
 import { readAnchorMachineId } from '@/lib/machine-identity';
 import { restoreLocalMachineId } from '@/lib/machine-identity-restore';
+import {
+  useDefaultTestInstallation,
+  useTestDataDirectory,
+} from '../../tests/temporary-installation';
 import { machineRestoreIdCommand } from './machine-restore-id';
 
 const tempDirs: string[] = [];
@@ -41,12 +45,7 @@ async function useIsolatedDefaultHome(): Promise<{
   anchorPath: string;
 }> {
   const homeDir = makeTempDir('lody-restore-home-');
-  const stateDir = path.join(homeDir, 'state');
-  vi.stubEnv('LODY_DATA_DIR', '');
-  vi.stubEnv('HOME', homeDir);
-  vi.stubEnv('USERPROFILE', homeDir);
-  vi.stubEnv('XDG_STATE_HOME', stateDir);
-  vi.stubEnv('LOCALAPPDATA', stateDir);
+  const { dataDir, stateDir } = useDefaultTestInstallation(homeDir);
   vi.stubEnv('LODY_E2E', '1');
   if (process.platform === 'win32') {
     vi.stubEnv(
@@ -56,7 +55,6 @@ async function useIsolatedDefaultHome(): Promise<{
   } else {
     vi.stubEnv('LODY_E2E_LOCAL_CLI_HOST_PORT', String(await reserveUnusedPort()));
   }
-  const dataDir = getLodyDataDir();
   const anchorPath = path.join(
     stateDir,
     getInstallationProfile().namespace,
@@ -185,8 +183,8 @@ describe('machine restore-id', () => {
   });
 
   it('rejects invalid machine IDs and corrupt credentials.json without mutating disk', async () => {
-    const dataDir = makeTempDir('lody-restore-corrupt-');
-    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    const dataDir = useTestDataDirectory(makeTempDir('lody-restore-corrupt-'));
+    fs.mkdirSync(dataDir);
     fs.writeFileSync(path.join(dataDir, 'machine-id'), 'current-id');
     fs.writeFileSync(path.join(dataDir, 'credentials.json'), '{not-valid-json');
 
@@ -196,8 +194,7 @@ describe('machine restore-id', () => {
   });
 
   it('runs end-to-end via Commander before login and emits structured --json output', async () => {
-    const dataDir = makeTempDir('lody-restore-cli-');
-    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    const dataDir = useTestDataDirectory(makeTempDir('lody-restore-cli-'));
     const logs: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args) => {
       logs.push(args.join(' '));

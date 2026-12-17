@@ -9,7 +9,7 @@ import {
 } from '@lody/shared';
 import { MessageHandler } from '../src/lib/message-handler';
 import type { AgentClient } from '../src/agent/agent-client';
-import { getBuiltinToolPermissionOutcome } from '../src/agent/lody-acp-extension';
+import { getBuiltinToolPermissionOutcome } from '../src/agent/drivers/v1/quirks/v1-provider-quirks';
 import {
   findPermissionOutcomeInHistory,
   updatePermissionOutcomeInHistory,

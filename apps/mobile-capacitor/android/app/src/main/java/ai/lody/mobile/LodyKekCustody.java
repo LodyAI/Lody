@@ -61,7 +61,7 @@ final class LodyKekCustody {
             return output.toByteArray();
         }
     }
-    static final String[] PURPOSES = {"signing-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"};
+    static final String[] PURPOSES = {"signature-seed", "transport-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"};
     private static byte[] hex32(String value) throws Failure {
         if (value.length() != 64) throw failure("INVALID_REQUEST");
         byte[] bytes = new byte[32];

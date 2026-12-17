@@ -174,6 +174,18 @@ const LocalLoroDetachMessageSchema = z.object({
   peerId: z.string().min(1),
 });
 
+/**
+ * The peer wants this workspace's workspace-level pushes (presence, prompt
+ * suggestions) without joining a room. A renderer with native Workspace Meta
+ * joins no Meta room, which would otherwise be its first message.
+ */
+const LocalLoroSubscribeMessageSchema = z.object({
+  type: z.literal('subscribe'),
+  protocolVersion: z.literal(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+  workspaceId: z.string().min(1),
+  peerId: z.string().min(1),
+});
+
 // Bidirectional local machine-monitor state. The renderer sends its observer
 // EphemeralStore bundle; the CLI replies with the merged observer/snapshot store.
 // This keeps local device sampling independent from the cloud remote bridge.
@@ -197,6 +209,7 @@ export const LocalLoroDataPlaneClientMessageSchema = z.discriminatedUnion('type'
   LocalLoroUpdateMessageSchema,
   LocalLoroLeaveMessageSchema,
   LocalLoroDetachMessageSchema,
+  LocalLoroSubscribeMessageSchema,
   LocalLoroMachineMonitorMessageSchema,
   LocalLoroPingMessageSchema,
 ]);
@@ -404,13 +417,169 @@ export function isEmptyFlockBundle(bundle: unknown): boolean {
   return true;
 }
 
-/**
- * Split a flock bundle into frame-budget-sized chunks. Every flock entry is a
- * self-contained LWW record, so each chunk is an independently importable
- * bundle — chunking replaces the terminal `payload_too_large` failure mode for
- * flock rooms entirely. Returns `null` only when a SINGLE entry exceeds the
- * budget (pathological; nothing smaller than one record can be framed).
- */
+export type FlockKeyPart =
+  | string
+  | number
+  | boolean
+  | null
+  | FlockKeyPart[]
+  | { [key: string]: FlockKeyPart };
+
+export type FlockClockLike = {
+  physicalTime: number;
+  logicalCounter: number;
+  peerId: string;
+};
+
+export type FlockEntryInfoLike = {
+  data?: unknown;
+  metadata?: Record<string, unknown>;
+  clock: FlockClockLike;
+};
+
+export type FlockSubscribeBatchLike = {
+  source?: string;
+  by?: string;
+  events?: ReadonlyArray<{ key?: FlockKeyPart[] }>;
+};
+
+export type FlockPointLookupLike = {
+  getEntry?: (key: FlockKeyPart[]) => FlockEntryInfoLike | undefined;
+};
+
+export function encodeFlockKey(key: ReadonlyArray<FlockKeyPart>): string {
+  return JSON.stringify(key);
+}
+
+export function formatFlockClock(clock: FlockClockLike): string {
+  return `${clock.physicalTime},${clock.logicalCounter},${clock.peerId}`;
+}
+
+function parseFlockClockString(clockStr: string): FlockClockLike | null {
+  const firstComma = clockStr.indexOf(',');
+  if (firstComma <= 0) {
+    return null;
+  }
+  const secondComma = clockStr.indexOf(',', firstComma + 1);
+  if (secondComma <= firstComma + 1 || secondComma >= clockStr.length - 1) {
+    return null;
+  }
+  const physicalTime = Number(clockStr.slice(0, firstComma));
+  const logicalCounter = Number(clockStr.slice(firstComma + 1, secondComma));
+  const peerId = clockStr.slice(secondComma + 1);
+  if (
+    !Number.isFinite(physicalTime) ||
+    !Number.isFinite(logicalCounter) ||
+    physicalTime < 0 ||
+    logicalCounter < 0
+  ) {
+    return null;
+  }
+  return { physicalTime, logicalCounter, peerId };
+}
+
+function parseFlockRecordClock(record: unknown): FlockClockLike | null {
+  if (typeof record !== 'object' || record === null) {
+    return null;
+  }
+  const clockStr = (record as { c?: unknown }).c;
+  if (typeof clockStr !== 'string') {
+    return null;
+  }
+  return parseFlockClockString(clockStr);
+}
+
+function compareFlockClocks(a: FlockClockLike, b: FlockClockLike): number {
+  if (a.physicalTime !== b.physicalTime) {
+    return a.physicalTime - b.physicalTime;
+  }
+  if (a.logicalCounter !== b.logicalCounter) {
+    return a.logicalCounter - b.logicalCounter;
+  }
+  return a.peerId < b.peerId ? -1 : a.peerId > b.peerId ? 1 : 0;
+}
+
+function hasOwnKeys(obj: Record<string, unknown>): boolean {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildFlockDirtyKeyBundle(
+  flock: FlockPointLookupLike,
+  dirtyKeys: ReadonlyMap<string, FlockKeyPart[]>
+): { version: number; entries: Record<string, Record<string, unknown>> } {
+  const entries: Record<string, Record<string, unknown>> = {};
+  if (typeof flock.getEntry !== 'function') {
+    return { version: 0, entries };
+  }
+  for (const [encodedKey, key] of dirtyKeys) {
+    const info = flock.getEntry(key);
+    if (!info || !info.clock) {
+      continue;
+    }
+    const record: Record<string, unknown> = { c: formatFlockClock(info.clock) };
+    if (Object.prototype.hasOwnProperty.call(info, 'data') && info.data !== undefined) {
+      record.d = info.data;
+    }
+    if (info.metadata && hasOwnKeys(info.metadata)) {
+      record.m = info.metadata;
+    }
+    entries[encodedKey] = record;
+  }
+  return { version: 0, entries };
+}
+
+export function extractFlockBundleEntryClocks(bundle: unknown): Map<string, string> | null {
+  if (typeof bundle !== 'object' || bundle === null) {
+    return null;
+  }
+  const entries = (bundle as FlockBundleLike).entries;
+  if (entries === undefined || entries === null || typeof entries !== 'object') {
+    return null;
+  }
+  const clocks = new Map<string, string>();
+  for (const [encodedKey, record] of Object.entries(entries)) {
+    if (typeof record !== 'object' || record === null) {
+      continue;
+    }
+    const clockStr = (record as { c?: unknown }).c;
+    if (typeof clockStr === 'string') {
+      clocks.set(encodedKey, clockStr);
+    }
+  }
+  return clocks;
+}
+
+export function extractFlockBundleVersion(bundle: unknown): FlockVersionVector | null {
+  if (typeof bundle !== 'object' || bundle === null) {
+    return null;
+  }
+  const entries = (bundle as FlockBundleLike).entries;
+  if (entries === undefined || entries === null || typeof entries !== 'object') {
+    return null;
+  }
+  const version: FlockVersionVector = {};
+  for (const record of Object.values(entries)) {
+    const parsed = parseFlockRecordClock(record);
+    if (!parsed) {
+      return null;
+    }
+    const nextClock: FlockVersionVectorEntry = {
+      physicalTime: parsed.physicalTime,
+      logicalCounter: parsed.logicalCounter,
+    };
+    const existing = version[parsed.peerId];
+    if (!existing || isNewerFlockClock(nextClock, existing)) {
+      version[parsed.peerId] = nextClock;
+    }
+  }
+  return version;
+}
+
 export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] | null {
   const json = JSON.stringify(bundle);
   if (json.length <= maxBytes) {
@@ -423,15 +592,26 @@ export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] |
   if (!entries) {
     return null;
   }
-  // Envelope cost of a chunk with no entries; per-entry cost approximated by
-  // the serialized key + record + `"":,` punctuation. Approximation errs high
-  // (extra commas), so a chunk can only come in UNDER the budget.
+  const orderedEntries = Object.entries(entries)
+    .map(([key, record]) => ({ key, record, clock: parseFlockRecordClock(record) }))
+    .sort((a, b) => {
+      if (a.clock && b.clock) {
+        return compareFlockClocks(a.clock, b.clock);
+      }
+      if (a.clock) {
+        return -1;
+      }
+      if (b.clock) {
+        return 1;
+      }
+      return 0;
+    });
   const baseBytes = JSON.stringify({ ...rest, entries: {} }).length;
   const chunks: unknown[] = [];
   let current: Record<string, unknown> = {};
   let currentBytes = baseBytes;
   let currentCount = 0;
-  for (const [key, record] of Object.entries(entries)) {
+  for (const { key, record } of orderedEntries) {
     const entryBytes = JSON.stringify(key).length + JSON.stringify(record).length + 2;
     if (baseBytes + entryBytes > maxBytes) {
       return null;

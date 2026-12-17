@@ -1352,6 +1352,7 @@ describe('SessionDispatchWatcher', () => {
       };
       journal.receive(request);
       expect(journal.claim(request).state).toBe('claimed');
+      const recovered: { turnId: string; endedAt: number; outcome: string }[] = [];
       try {
         for (let restart = 0; restart < 2; restart++) {
           journal = new RealtimeJournal(filename, () => 1000);
@@ -1377,6 +1378,16 @@ describe('SessionDispatchWatcher', () => {
             workspaceId: 'workspace-1',
             workspaceDocument,
             encryptedExecution: gate,
+            turnFinalization: {
+              onRecoveredTurnFinished: (
+                _id: unknown,
+                _doc: unknown,
+                _backend: unknown,
+                turnId: string,
+                endedAt: number,
+                outcome: string
+              ) => recovered.push({ turnId, endedAt, outcome }),
+            },
             sessionManager: { getSession: () => null, getPendingSession: () => null },
           } as unknown as ConstructorParameters<typeof SessionExecutionService>[0]);
           const watcher = createWatcher({
@@ -1403,6 +1414,23 @@ describe('SessionDispatchWatcher', () => {
           const history = await doc.sessionData.history.readAll();
           expect(history.find((entry) => entry.id === turnId)?.status).toBe(
             stage === 'completed-reply' ? 'handled' : stage === 'canceled' ? 'canceled' : 'failed'
+          );
+          const expectedRecovery = [
+            'handled-pointer',
+            'processing-pointer',
+            'existing-failure',
+            'newer-pointer',
+          ].includes(stage);
+          expect(recovered).toEqual(
+            expectedRecovery
+              ? [
+                  {
+                    turnId: 'partial-reply',
+                    endedAt: history.find((row) => row.id === 'partial-reply')?.endedAt,
+                    outcome: 'error',
+                  },
+                ]
+              : []
           );
           if (stage === 'canceled') {
             expect(history.filter((entry) => entry.role === 'system')).toEqual([]);
@@ -1775,6 +1803,79 @@ describe('SessionDispatchWatcher', () => {
     expect(continueSession).not.toHaveBeenCalled();
   });
 
+  it('delegates a finished Inbox input to continueInterruptedTurn before failing it', async () => {
+    const continueInterruptedTurn = vi.fn(async () => true);
+    const sessionId = 'session-continue-interrupted' as SessionId;
+    const sessionMeta = {
+      id: sessionId,
+      machineId: 'machine-1',
+      userId: 'user-1',
+      createdAt: new Date().toISOString(),
+      cliType: 'builtin',
+      agentType: 'codex',
+      status: { type: 'idle' as const },
+      latestUserMsgId: 'turn-interrupted',
+      processingUserMsgId: 'turn-interrupted',
+    };
+    let history: SessionHistoryInput[] = [
+      createPendingUserTurn('turn-interrupted', 'interrupted input'),
+    ];
+    const upsertDocMeta = vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
+      Object.assign(sessionMeta, patch);
+    });
+
+    const sessionDoc = withHistoryPort({
+      mirror: { subscribe: vi.fn(() => vi.fn()) },
+      getMetaState: vi.fn(async () => sessionMeta),
+      getHistory: vi.fn(() => history),
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        history = updater(history);
+      }),
+      setStatus: vi.fn(async () => {}),
+      waitForRemoteSync: vi.fn(async () => {}),
+    });
+
+    const workspaceDocument = {
+      repo: {
+        getDocMeta: vi.fn(async () => ({ meta: sessionMeta })),
+        upsertDocMeta,
+      },
+      getOrCreateSessionDoc: vi.fn(async () => withSessionData(sessionDoc)),
+    } as unknown as LoroDocumentManager;
+
+    const watcher = createWatcher({
+      logger: createSilentLogger(),
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      executionService: {
+        getExecutionSnapshot: vi.fn(() => ({
+          hasActiveTurn: false,
+          hasBlockingPendingCreate: false,
+          hasReusableSession: false,
+        })),
+        isInboxInputCanceled: () => false,
+        isInboxInputEnded: () => true,
+        continueInterruptedTurn,
+        continueSession: vi.fn(async () => {}),
+        startSession: vi.fn(async () => {}),
+        cancelSession: vi.fn(async () => ({ success: true })),
+      } as unknown as SessionExecutionService,
+      canUseMachine: createAllowMachineAccess(),
+    });
+
+    await runMaybeHandleSession(watcher, sessionId);
+    await flushMicrotasks();
+
+    expect(continueInterruptedTurn).toHaveBeenCalledWith(
+      sessionId,
+      expect.anything(),
+      'turn-interrupted'
+    );
+    expect(history[0]?.status).not.toBe('failed');
+    expect(upsertDocMeta).not.toHaveBeenCalled();
+  });
+
   it('marks a pending turn failed when backend machine access denies it', async () => {
     const continueSession = vi.fn(async () => {});
     const startSession = vi.fn(async () => {});
@@ -2132,6 +2233,32 @@ describe('SessionDispatchWatcher', () => {
       await vi.advanceTimersByTimeAsync(300_000);
       expect(attempts).toBe(before);
       expect(listeners.size).toBe(0);
+    } finally {
+      h.watcher.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks a refused Automation input at most thirty seconds apart', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const h = createAccessHarness({
+      canUseMachine: async () => ({ outcome: 'allowed' }),
+      dispatchPrepared: async (options) => {
+        attempts += 1;
+        await options.onExecutionDeferred?.('automation-admission');
+      },
+    });
+    try {
+      await runMaybeHandleSession(h.watcher, h.sessionId);
+      expect(attempts).toBe(1);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        const before = attempts;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(attempts).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(attempts).toBe(before + 1);
+      }
     } finally {
       h.watcher.stop();
       vi.useRealTimers();
@@ -2716,6 +2843,7 @@ describe('SessionDispatchWatcher', () => {
         $cid: 'mq-1',
         task: 'queued hello',
         userId: 'user-1',
+        userName: 'Alice Chen',
         timestamp: new Date().toISOString(),
         project: undefined,
         acpSessionConfig: {
@@ -2820,6 +2948,7 @@ describe('SessionDispatchWatcher', () => {
         role: 'user',
         status: 'pending',
         userId: 'user-1',
+        author: { v: 1, kind: 'human', userId: 'user-1', name: 'Alice Chen' },
         inputConfig: expect.objectContaining({
           agentRoleId: 'role-reviewer',
           agentRoleRevision: 7,
@@ -3228,7 +3357,7 @@ describe('SessionDispatchWatcher', () => {
       cliType: 'builtin',
       agentType: 'codex',
     };
-    const signedIntent = 'A'.repeat(131);
+    const signedIntent = 'A'.repeat(227);
     const id = 'queue-origin' as SessionId;
     let meta = {
       id,
@@ -5566,5 +5695,59 @@ describe('SessionDispatchWatcher', () => {
     expect(h.recordChatFailure).not.toHaveBeenCalled();
     expect(h.upsertDocMeta).not.toHaveBeenCalled();
     h.watcher.stop();
+  });
+
+  it('retries syncRoostHistory with backoff while waiting for a remote Roost user turn and cancels on arrival', async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      const sessionId = 'session-roost-404-catchup' as SessionId;
+      const history: SessionHistoryInput[] = [];
+      const syncCalls: number[] = [];
+      let abortedOnFinish = false;
+      const h = createSettleHarness(
+        sessionId,
+        { historyBackend: 'roost', latestUserMsgId: 'turn-roost-1' },
+        history
+      );
+      Object.assign(h.sessionDoc, {
+        sessionId,
+        historyBackend: 'roost',
+        historyBackendFactory: async (doc: SessionDocument) => {
+          const backend = await createSessionBackend({ ...doc } as SessionDocument, {
+            ...h.meta(),
+            historyBackend: 'loro',
+          });
+          return Object.assign(Object.create(backend), { kind: 'roost' as const });
+        },
+        syncRoostHistory: vi.fn(async (options?: { signal?: AbortSignal }) => {
+          options?.signal?.addEventListener('abort', () => {
+            abortedOnFinish = true;
+          });
+          syncCalls.push(Date.now());
+          if (syncCalls.length === 2) {
+            history.push(createPendingUserTurn('turn-roost-1', 'hello over roost'));
+          }
+          return true;
+        }),
+      });
+
+      const pendingDispatch = runMaybeHandleSession(h.watcher, sessionId);
+      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks(50);
+      expect(syncCalls).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushMicrotasks(50);
+      await pendingDispatch;
+      expect(syncCalls).toHaveLength(2);
+      expect(abortedOnFinish).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(syncCalls).toHaveLength(2);
+      h.watcher.stop();
+    } finally {
+      randomSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

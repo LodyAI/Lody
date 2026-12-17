@@ -1,3 +1,4 @@
+import { remoteRepoKey } from './git-host';
 import type { SessionId, WorkspaceId } from './ids';
 import { sha256Hex } from './incremental-sha256';
 import {
@@ -58,6 +59,8 @@ export function scheduleDefinitionFingerprint(
   if (definition.messageVersion === 1 && !document.message)
     throw new Error('Scheduled message payload is missing');
   if (document.message) {
+    if (definition.mcpServerIds !== undefined)
+      throw new Error('Scheduled messages store MCP selection in the message payload');
     ScheduledMessageSchema.parse(document.message);
     const text = scheduledMessagePrompt(document.message);
     if (text !== document.prompt)
@@ -99,7 +102,9 @@ export function buildScheduleRegistryRow(document: ScheduleDocument): ScheduleRe
     projectKey: d.project
       ? d.project.kind === 'local'
         ? d.project.localProjectId
-        : d.project.repoFullName
+        : d.project.kind === 'gitlab'
+          ? remoteRepoKey(d.project.remoteRepo)
+          : d.project.repoFullName
       : undefined,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,

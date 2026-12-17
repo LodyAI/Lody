@@ -1,0 +1,42 @@
+---
+title: '20261202-0.119.0'
+version: 0.119.0
+date: 2026-12-02
+description: Añade el catálogo oficial de MCP con inicio de sesión remoto, vistas previas remotas para equipos, identidad de commit Git por miembro, notas Today entre días con enlaces incrustados, actualización automática de CLI y mejoras de progreso y rendimiento móvil.
+---
+
+Versión 0.119.0
+
+### ✨ Funciones
+
+- **Catálogo oficial de MCP e inicio de sesión remoto**: Se añadió la pestaña Integraciones en Ajustes → MCP → Añadir servidor con 15 servicios MCP mantenidos por Lody (GitHub, Linear, Notion, Sentry, Supabase, Stripe, PostHog, Playwright, Chrome DevTools, Figma Desktop, Context7, DeepWiki, Microsoft Learn, Cloudflare Docs y Exa), con logotipos, descripciones localizadas, enlaces a guías oficiales, popover de herramientas y estado de disponibilidad por máquina. También se añadió inicio de sesión OAuth remoto mediante URL de retorno pegada y los comandos CLI `lody mcp catalog`, `lody mcp add --official` y `lody mcp auth` para entornos SSH y contenedores.
+- **Vistas previas remotas en equipo y caché en segundo plano**: Los miembros autorizados del equipo ahora pueden ver vistas previas remotas de las sesiones a las que tienen acceso, no solo quien inició la sesión. En escritorio, hasta cinco paneles de vista previa recientes permanecen activos en segundo plano durante 10 minutos al cambiar de conversación o pestaña para volver al instante.
+- **Identidad de commit Git por miembro**: Se desacopló la identidad de commit Git de la opción «Actuar como tú» de GitHub con preferencias sincronizadas por espacio de trabajo en escritorio y móvil (Automático, noreply anónimo de GitHub, nombre/correo personalizados, opción de anular la configuración en máquinas propias y vista previa en vivo), además de los comandos CLI `lody git-identity show|set|reset`.
+- **Mejoras en las notas diarias Today**:
+  - Lanzamiento de las notas diarias Today en Android nativo y traslado del acceso a Today a la barra de navegación inferior en iOS nativo.
+  - Arrastre de nodos entre días (conservando subárboles, plegados, tareas y menciones) y acción rápida «Mover a hoy» en escritorio y móvil, con deshacer/rehacer coordinado entre días y barra de acciones por lotes mejorada en móvil.
+  - Las direcciones web en Today se muestran como enlaces clicables, y las URL independientes de vídeos de YouTube y publicaciones de X muestran vistas incrustadas directamente bajo el nodo en escritorio.
+- **Selección de servidores MCP en Programaciones**: Ahora es posible elegir servidores MCP del espacio de trabajo por programación desde el editor (menú `+`) y la CLI (`--mcp-server-ids`), ya sea heredando los valores predeterminados, eligiendo servidores concretos o desactivándolos explícitamente.
+- **Autoactualización de la CLI**: Se añadió `lody upgrade` para detectar el método de instalación (npm, pnpm, Yarn, Bun, Volta o instalador independiente), actualizar in situ y reiniciar el demonio en ejecución conservando sus opciones de inicio originales.
+- **Progreso en vivo entre sesiones y mejoras de Lody MCP**: El envío de mensajes entre sesiones (`session_chat`) ahora muestra un panel de progreso en tiempo real dentro de la conversación. También se añadieron títulos en `lody_session_create`, lectura continua de salidas truncadas mediante `lody_session_history`, selectores de entidades legibles (`@slug`, nombres y prefijos de ID con sugerencias), ayuda compacta bajo demanda y esquemas de herramientas normalizados para mayor compatibilidad entre clientes.
+- **Novedades del espacio de trabajo y la interfaz**:
+  - Barra inferior de pestañas de hojas y menú desplegable «Todas las hojas» en la vista previa de archivos `.xlsx` con varias hojas.
+  - Búsqueda difusa en listas largas de modelos y opciones (6 o más) en los ajustes de Agent Roles y Lody Agent.
+  - Los encabezados de sección y subsección (carpeta de proyecto o repositorio) de la barra lateral permanecen fijados en la parte superior al desplazarse.
+  - Se restauró la consulta y visualización de la cuota de suscripción de Antigravity.
+- **Etapas de inicio remoto en móvil**: iOS y Android nativos muestran ahora en tiempo real las etapas de clonado, preparación de worktree, descarga del runtime, inicio del agente, negociación de capacidades y reanudación en lugar de un aviso genérico de conexión.
+
+### 🛠️ Mejoras
+
+- **Gestión de cifrado de extremo a extremo (E2EE)**: Se rediseñó la sección Bóveda de recuperación con flujos de cambio y adición en un solo paso, se redirigió «Añadir máquina» en espacios cifrados directamente al emparejamiento remoto E2EE, se eliminaron diferencias pendientes de interfaz/ajustes frente a espacios normales y se reforzaron los endpoints de emparejamiento remoto y `lody daemon start --paired-workspace`.
+- **Velocidad y pulido móvil**: Se redujo la latencia al crear sesiones nuevas y se aceleró la lectura local de sesiones Loro en iOS y Android; se añadió eliminación optimista instantánea de mensajes en cola; los mensajes delegados de Agent y Role muestran ahora avatar, enlace de regreso a la conversación origen y popover de detalles; y en iOS «Fotos» aparece antes que «Cámara» en el menú de adjuntos.
+- **Estados de cola y desvío más claros**: Los indicadores de mensajes distinguen claramente entre `Queued` (en cola) y `Steered` (redirigido) y evitan rechazos falsos por configuración al redirigir un turno activo.
+- **Rendimiento en espacios grandes y fiabilidad de sincronización**: Caché de metadatos de sesión por bloques y escaneo inicial de Flock no bloqueante para un arranque más fluido en espacios grandes; liberación de documentos Loro temporales durante sincronizaciones masivas y exportación/importación de paquetes para evitar agotamiento de memoria WASM; actualización de SDKs Loro Streams/Repo con comprobación de conexión activa al despertar (`verifyLive`); avance en historial paginado y sincronización multiescritor Roost 0.4.0; y retención de las 7 versiones más recientes en Sparkle para macOS con actualizaciones delta multisalto.
+- **Ajustes visuales**: Divisor de línea fina entre conversación y panel lateral, alineación centrada de los iconos de worktree al final de la fila en la barra lateral, ocultación de actividad en los encabezados Later y Settled, y prevención de solapamiento de burbujas de cita enviadas sobre el avatar en paneles estrechos.
+
+### 🐛 Correcciones de errores
+
+- **Worktrees locales y selección de carpetas**: Crear un nuevo worktree en un proyecto local ahora obtiene primero la rama seleccionada y parte de la más reciente entre la rama local y su remota, mostrando un aviso claro si hay divergencia o error de obtención. Añadir la carpeta de inicio ahora exige confirmación tras una advertencia, y el selector del asistente se abre junto a carpetas de proyecto existentes para evitar añadir la carpeta de inicio por error.
+- **Correcciones en Today móvil, desplazamiento e inicio de sesión**: Se corrigió el cierre inesperado al pulsar «Convertir en tarea» en Today móvil (ahora abre la hoja inferior móvil de nuevo chat); se corrigió la interrupción brusca de la inercia al deslizar hacia arriba en conversaciones largas de iOS cuando el historial superior se encoge al cargar; y se reforzaron los tiempos de espera de autenticación y el enlace de `Window.fetch` en móvil/WebKit para evitar bloqueos en frío o redirecciones inesperadas al inicio de sesión.
+- **Estabilidad de sincronización E2EE**: Se corrigieron el aislamiento del pool WebSocket RPC en espacios cifrados, la renovación de tokens y errores de arranque.
+- **Control de sesiones, automatizaciones y facturación**: Se corrigió que detener un turno iniciado por el sistema (bandeja de entrada/objetivo) cancelara un turno de usuario recién enviado; se limitó estrictamente la entrega automática de automatizaciones a la sesión y pestañas objetivo; los avisos de actualización de máquinas ahora comparan solo versiones más nuevas de su propio canal; y se corrigió la ausencia de opciones de actualización anual tras finalizar una suscripción de regalo.

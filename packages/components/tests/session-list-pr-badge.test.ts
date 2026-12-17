@@ -458,7 +458,8 @@ describe('SessionList PR badge', () => {
       );
     });
 
-    const row = () => container!.querySelector<HTMLElement>('[data-sidebar-session-id="session-merge"]');
+    const row = () =>
+      container!.querySelector<HTMLElement>('[data-sidebar-session-id="session-merge"]');
     expect(row()?.querySelector('[data-session-mergeable-pill]')).not.toBeNull();
 
     flushSync(() => {
@@ -468,7 +469,11 @@ describe('SessionList PR badge', () => {
     const mergingIndicator = row()?.querySelector<HTMLElement>('[data-session-row-indicator]');
     expect(mergingIndicator?.dataset.sessionPrMergePhase).toBe('merging');
     expect(mergingIndicator?.getAttribute('aria-label')).toBe('Merging PR #42…');
-    expect(mergingIndicator?.querySelector('[data-session-send-ring]')?.getAttribute('data-session-send-ring')).toBe('indeterminate');
+    expect(
+      mergingIndicator
+        ?.querySelector('[data-session-send-ring]')
+        ?.getAttribute('data-session-send-ring')
+    ).toBe('indeterminate');
 
     flushSync(() => {
       setSessionPrMergedOptimistic(store, 'session-merge', {
@@ -506,4 +511,65 @@ describe('SessionList PR badge', () => {
     vi.useRealTimers();
   });
 
+  it('shows failed-turn indicator only when idle, yielding to working and permission states', () => {
+    vi.useFakeTimers();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = (overrides: {
+      isWorking?: boolean;
+      isWaitingPermission?: boolean;
+      hasFailedTurn?: boolean;
+      hasUnreadMessages?: boolean;
+    }) => {
+      flushSync(() => {
+        root?.render(
+          React.createElement(SessionList, {
+            sessions: [
+              {
+                sessionId: 'session-failed',
+                title: 'Failed turn priority',
+                repoFullName: 'loro-dev/lody',
+                branchName: 'main',
+                latestMessageAt: '2026-04-22T00:00:00.000Z',
+                addedLines: 0,
+                deletedLines: 0,
+                isWorking: overrides.isWorking ?? false,
+                hasUnreadMessages: overrides.hasUnreadMessages ?? false,
+                isOffline: false,
+                isWaitingPermission: overrides.isWaitingPermission ?? false,
+                hasFailedTurn: overrides.hasFailedTurn ?? false,
+              },
+            ],
+            repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+          })
+        );
+      });
+    };
+
+    const indicator = () =>
+      container!.querySelector<HTMLElement>(
+        '[data-sidebar-session-id="session-failed"] [data-session-row-indicator]'
+      );
+
+    renderWith({ hasFailedTurn: true, hasUnreadMessages: true });
+    expect(indicator()?.hasAttribute('data-session-failed-turn')).toBe(true);
+    expect(indicator()?.querySelector('.lucide-circle-alert')).not.toBeNull();
+
+    renderWith({ isWorking: true, hasFailedTurn: true });
+    expect(indicator()?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(indicator()?.querySelector('.lucide-circle-alert')).toBeNull();
+
+    renderWith({ isWaitingPermission: true, hasFailedTurn: true });
+    expect(indicator()?.querySelector('.lucide-hand')).not.toBeNull();
+    expect(indicator()?.querySelector('.lucide-circle-alert')).toBeNull();
+
+    renderWith({ hasFailedTurn: false, hasUnreadMessages: false });
+    act(() => {
+      vi.advanceTimersByTime(WORKING_HAND_OVER_MS);
+    });
+    expect(indicator()).toBeNull();
+    vi.useRealTimers();
+  });
 });

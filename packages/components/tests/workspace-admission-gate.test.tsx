@@ -158,13 +158,19 @@ describe('WorkspaceAdmissionGate', () => {
     }
   );
 
-  it('explains terminal member removal and requires a new invitation', async () => {
+  it('explains terminal member removal and offers a way back to workspaces', async () => {
+    navigation.calls.length = 0;
     fail({ errorType: 'e2ee_member_removed' });
     await render();
     expect(text()).toContain('Workspace access removed');
     expect(text()).toContain('Rejoining requires a new invitation');
     expect(text()).not.toContain('workspace content');
-    expect(container.querySelector('button')).toBeNull();
+    const button = container.querySelector('button');
+    expect(button?.textContent).toBe('Back to workspaces');
+    await act(async () => button!.click());
+    expect(navigation.calls).toEqual([
+      { to: '/workspace/create', search: { allowExisting: true } },
+    ]);
   });
 
   it('explains a revoked device and offers to pair it again from the workspace control page', async () => {
@@ -178,8 +184,25 @@ describe('WorkspaceAdmissionGate', () => {
     expect(button?.textContent).toBe('Pair this device again');
     await act(async () => button!.click());
     expect(navigation.calls).toEqual([
-      { to: '/workspace/e2ee/$workspaceId', params: { workspaceId: 'workspace-1' } },
+      {
+        to: '/workspace/e2ee/$workspaceId',
+        params: { workspaceId: 'workspace-1' },
+        search: { blocked: true },
+      },
     ]);
+  });
+
+  it('explains an encrypted workspace this device cannot open offline instead of routing to control', async () => {
+    navigation.calls.length = 0;
+    fail({ errorType: 'PersonalHostError', awaitingLogin: true });
+    await render();
+    expect(text()).toContain("can't open offline on this device");
+    expect(text()).toContain('Connect to the internet');
+    expect(text()).not.toContain('workspace content');
+    expect(navigation.calls).toEqual([]);
+    const before = store.get(workspaceModeAdmissionRetryAtom);
+    await act(async () => container.querySelector('button')!.click());
+    expect(store.get(workspaceModeAdmissionRetryAtom)).toBe(before + 1);
   });
 
   it('renders an ordinary workspace under a provisional verdict without mentioning encryption', async () => {
@@ -350,5 +373,19 @@ describe('WorkspaceAdmissionGate', () => {
     ).rejects.toThrow();
     expect(storage.getItem(pin)).toBe('broken pin');
     dom.window.close();
+  });
+
+  it('fails closed with WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', async () => {
+    fail({
+      errorType: 'E2eeWebAssemblyUnavailableError',
+      workspaceId: 'encrypted',
+      modeAdmission: { knownEncrypted: true, workspaceId: 'encrypted' },
+    });
+    await render();
+    const gate = container.querySelector('[data-testid="workspace-wasm-unavailable"]');
+    expect(gate).not.toBeNull();
+    expect(gate!.textContent).toContain('WebAssembly is required for encrypted workspaces');
+    expect(gate!.textContent).toContain('Lockdown Mode');
+    expect(gate!.textContent).toContain('native iOS');
   });
 });

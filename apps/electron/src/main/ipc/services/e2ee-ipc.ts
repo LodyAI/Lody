@@ -1,3 +1,4 @@
+import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import { recoveryHistoryBatcher } from '../../services/e2ee-recovery-history.mjs'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import {
@@ -7,21 +8,25 @@ import {
   sharingChangeSchema
 } from '@lody/e2ee-machine-sharing/schemas'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
   E2eeDeviceRevokedError,
   E2eeMemberRemovedError
 } from '../../services/e2ee-cloud-errors.mjs'
-import { Effect, Exit } from 'effect'
+import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
-import type { RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
+import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { computeMemberJoinRequestMac } from '@lody/e2ee-client/member'
+import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
   validateDesktopE2eeCreationIntent,
@@ -29,6 +34,7 @@ import {
 } from '../../services/e2ee-bootstrap.mjs'
 import {
   releaseDesktopE2eeReader,
+  resetDesktopE2eeIrohOnWake,
   resetDesktopE2eeIdentity,
   recordDesktopE2eeCreated,
   prepareDesktopE2eeCreation,
@@ -36,12 +42,24 @@ import {
   runDesktopE2eeOperation,
   inspectDesktopE2eeCachedState,
   withDesktopE2eeAccount,
+  peekDesktopE2eeReader,
   cleanupRemovedDesktopWorkspace,
   publicAccessLoss,
   desktopAccountPairingDatabase,
   desktopE2eeHasWorkspaceIdentity,
-  desktopE2eeRecoveryJournalPath
+  desktopE2eeRecoveryJournalPath,
+  detachWorkspaceIfEmpty,
+  onDesktopE2eeReadersDropped,
+  openWithDrain
 } from '../../services/e2ee-account-runtime'
+import { subscribePowerLifecycle } from '../../power-state-broadcast'
+import {
+  E2EE_PAIRING_REFUSAL_CODES,
+  E2EE_PUBLIC_FAILURE_CODES,
+  decodeE2eeIpcError,
+  encodeE2eeIpcError
+} from '@lody/shared/e2ee-ipc-error'
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import {
   makeDesktopAccountPairingHost,
   type AccountPairingCloud,
@@ -69,7 +87,9 @@ import {
   recoveryVaultEnabled,
   recoveryVaultFailure,
   recoveryVaultLocator,
+  replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
+  scopedRecoveryOwner,
   saveAccountRecoveryFile,
   saveRecoveryFile,
   setRecoveryPassword,
@@ -77,7 +97,9 @@ import {
   setupWorkspacesRecovery,
   type RecoveryUnlock,
   type RecoveryVaultReplacement,
-  type RecoveryWorkspaceTarget
+  type RecoveryWorkspaceTarget,
+  type VaultReplacementCreate,
+  type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
@@ -86,9 +108,23 @@ import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
 import { assertProductWindowSender } from '../assert-sender'
 import { observeClientLossOperation } from '../../services/e2ee-client-loss-probe'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+import { nativeLocalIdentityCandidates, removeNativeWorkspace } from './native-workspace-meta-ipc'
+import {
+  beginNativeWorkspaceWipe,
+  detachNativeWorkspace,
+  emitNativeAccessLost,
+  emitNativeSenderWorkspaceClosed,
+  setNativeCatchUp
+} from '../../services/native-encrypted-workspaces'
+/** Same spacing as the JS content catch-up (RECEIVE_KEY_COOLDOWN_MS). */
+const NATIVE_CATCH_UP_SPACING_MS = 3_000
 import { PersonalPairingOfferSchema } from '../../services/e2ee-personal-pairing.mjs'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
-import type { E2eeJoinSession, E2eePersonalPairingOffer } from '@lody/cloud-api'
+import type {
+  E2eeAppendRecordRequest,
+  E2eeJoinSession,
+  E2eePersonalPairingOffer
+} from '@lody/cloud-api'
 import type {
   E2eeMemberOffer,
   E2eeWorkspaceHistoryPage,
@@ -96,6 +132,7 @@ import type {
 } from '@lody/cloud-api'
 import { MemberOfferSchema, decodeMemberKeyPackage } from '../../services/e2ee-member-join.mjs'
 import { logMemberKeys, makeDesktopKeyDelivery } from '../../services/e2ee-key-delivery.mjs'
+import { makeDesktopOpenKeyRound } from '../../services/e2ee-open-key-round.mjs'
 import { makeDesktopAgentPairing } from '../../services/e2ee-agent-pairing-service.mjs'
 
 const irohTargetSchema = z.object({
@@ -164,6 +201,50 @@ const observedSenders = new WeakSet<Electron.WebContents>()
 /** Windows that may hold readers; they get a re-read hint when main records a loss. */
 const readerWindows = new Map<number, Electron.WebContents>()
 const readerLifetimes = new WeakMap<Electron.WebContents, object>()
+/** Monotonic reload/crash epoch per WebContents so stale cleanup never drops a new page's reader. */
+const senderEpochs = new WeakMap<Electron.WebContents, number>()
+/** Readers dropped with their owner, keyed by sender and workspace, awaiting their account. */
+const droppedReaders = new Map<
+  string,
+  { accountId: string; workspaceId: string; senderId: number; epoch?: number }
+>()
+let observingDroppedReaders = false
+function hintDroppedReaders() {
+  const { userId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  for (const [key, dropped] of droppedReaders) {
+    const window = readerWindows.get(dropped.senderId)
+    if (
+      !window ||
+      window.isDestroyed() ||
+      (dropped.epoch !== undefined && (senderEpochs.get(window) ?? 1) !== dropped.epoch)
+    ) {
+      droppedReaders.delete(key)
+      continue
+    }
+    if (userId !== dropped.accountId) continue
+    droppedReaders.delete(key)
+    try {
+      window.send(IPC_PUSH_CHANNELS.e2eeAccessLost, {
+        workspaceId: dropped.workspaceId,
+        reason: 'reader-dropped'
+      })
+    } catch {
+      console.warn('[E2EE] Reader reopen hint failed')
+    }
+  }
+}
+if (typeof onDesktopE2eeReadersDropped === 'function')
+  onDesktopE2eeReadersDropped(({ accountId, readers }) => {
+    for (const reader of readers)
+      if (reader.senderId > 0)
+        droppedReaders.set(`${reader.senderId}\0${reader.workspaceId}`, { accountId, ...reader })
+    const auth = getIpcServiceDeps().authService
+    if (!observingDroppedReaders && typeof auth.subscribeCachedSessionIdentity === 'function') {
+      observingDroppedReaders = true
+      auth.subscribeCachedSessionIdentity(hintDroppedReaders)
+    }
+    hintDroppedReaders()
+  })
 function pairingSession(value: string) {
   if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value))
     throw new Error('e2ee_invalid-input')
@@ -184,7 +265,14 @@ function pairingHints(value: unknown): AccountPairingWorkspaceHint[] {
       !/^[0-9a-f]{64}$/.test(item.genesisHash)
     )
       throw new Error('e2ee_invalid-input')
-    return { workspaceId: item.workspaceId, name: item.name, genesisHash: item.genesisHash }
+    return {
+      workspaceId: item.workspaceId,
+      name: item.name,
+      genesisHash: item.genesisHash,
+      ...(typeof item.membershipId === 'string' && /^[0-9a-f]{32}$/.test(item.membershipId)
+        ? { membershipId: item.membershipId }
+        : {})
+    }
   })
 }
 /** The journal holds no secret, but stays private to this user like the rest of E2EE state. */
@@ -216,6 +304,25 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
           ? client.appendRecordsBatch(items)
           : Effect.fail(new Error('e2ee_batch_unsupported'))
       ),
+    joinSource: (workspaceId, genesis, access) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis, access).readRecords(fromIndex, limit)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          ),
+        readSnapshot: (stateDigest, budget) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis, access).readSnapshot(stateDigest, budget)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          )
+      }),
     keyServices: (access) =>
       Effect.map(current, (client) => ({
         mailbox: (signal: AbortSignal) => client.mailbox(access, signal),
@@ -232,17 +339,6 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
     pairingClaim: (request) => Effect.flatMap(current, (client) => client.pairingClaim(request))
   }
 }
-const PAIRING_REFUSALS = new Set([
-  'pairing-elsewhere',
-  'pairing-tampered',
-  'pairing-expired',
-  'pairing-used',
-  // Relay refusals the new device explains: switched off on this deployment, or
-  // too many new requests this hour.
-  'pairing-unavailable',
-  'pairing-rate-limited',
-  'invalid-input'
-])
 /** Resolves an iroh route under the account lock; no network wait happens here. */
 /** How long an iroh call may wait for the account lock before Streams takes it. */
 const IROH_ROUTE_BUDGET_MS = 250
@@ -272,11 +368,14 @@ function sender() {
   if (isLocalPlatform()) throw new Error('e2ee_unavailable')
   if (!observedSenders.has(event.sender)) {
     observedSenders.add(event.sender)
+    senderEpochs.set(event.sender, 1)
     const id = event.sender.id
     readerWindows.set(id, event.sender)
     const release = () => {
+      const epoch = senderEpochs.get(event.sender) ?? 1
+      senderEpochs.set(event.sender, epoch + 1)
       readerLifetimes.delete(event.sender)
-      releaseDesktopE2eeReader(id)
+      releaseDesktopE2eeReader(id, epoch)
     }
     event.sender.once('destroyed', () => {
       readerWindows.delete(id)
@@ -292,6 +391,10 @@ function sender() {
 }
 /** Main-owned reader for a joined member's first full round after its key is installed. */
 const MEMBER_SETTLE_READER = -1
+/** Management commands whose own ledger record publishes the next epoch. */
+const EPOCH_PUBLISHING_COMMANDS: ReadonlySet<string> = new Set<
+  import('../../services/e2ee-management.mjs').DesktopE2eeManagementCommand['type']
+>(['rotate', 'revokeAndRotate', 'revokeCloudMachine'])
 const REFRESH_KEY_MODES: ReadonlySet<unknown> = new Set<E2eeRefreshKeyMode>([
   'none',
   'receive',
@@ -309,7 +412,7 @@ const keyDeliveryCode = (cause: unknown) => {
 const keyDeliveryDevice = (keyPackageHex: string) => {
   try {
     return Buffer.from(
-      decodeMemberKeyPackage(keyPackageHex).request.signingPublicKey.toBytes()
+      deviceIdOf(decodeMemberKeyPackage(keyPackageHex).request.keyBundle)
     ).toString('hex')
   } catch {
     return ''
@@ -406,6 +509,30 @@ export class E2eeIpc extends ProductWindowIpcService {
     clear: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>)
   }
   private readonly pendingInlineHistory = new Map<string, E2eeWorkspaceHistoryPage>()
+  /**
+   * Appends the record every directly signed admission must follow (the position-1
+   * `[9, [1, 2]]` declaration or a due checkpoint) and reads it back. An uncertain
+   * append is reconciled by the verified refresh; the admission itself then fails
+   * closed if the prefix is still missing.
+   */
+  private async appendWriterPrefix(
+    workspaceId: string,
+    cloud: Awaited<ReturnType<typeof desktopE2eeCloudClient>>,
+    prepare: () => Promise<E2eeAppendRecordRequest | null>
+  ) {
+    for (let step = 0; step < 2; step++) {
+      const pending = await prepare()
+      if (!pending) return
+      try {
+        const appended = await Effect.runPromise(cloud.client.appendRecord(pending))
+        if (appended?.status === 'committed')
+          this.retainInlineHistory(workspaceId, appended.historyPage)
+      } catch (cause) {
+        this.pairingFailure = cause
+      }
+      await this.refresh(workspaceId, { keyMode: 'none' })
+    }
+  }
   private retainInlineHistory(workspaceId: string, page: E2eeWorkspaceHistoryPage | undefined) {
     if (page && page.workspaceId === workspaceId && page.recordsHex.length > 0)
       this.pendingInlineHistory.set(workspaceId, page)
@@ -422,6 +549,28 @@ export class E2eeIpc extends ProductWindowIpcService {
     cloud: desktopE2eeCloudClient,
     run: runDesktopE2eeOperation
   })
+  private readonly openKeyRound = makeDesktopOpenKeyRound({
+    identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
+    now: () => this.keyDeliveryNow(),
+    timers: () => this.keyDeliveryTimers,
+    scope: (workspaceId, identity) => this.memberScope(workspaceId, identity),
+    cloud: desktopE2eeCloudClient,
+    run: runDesktopE2eeOperation
+  })
+  /** Synchronization point for the owning tests; opens never await the round. */
+  protected openKeyRoundIdle(accountId: string, workspaceId: string) {
+    return this.openKeyRound.idle(accountId, workspaceId)
+  }
+  /** Wires E2EE wake recovery to the single power-lifecycle coalescer; caller owns disposal. */
+  bindPowerLifecycle(): () => void {
+    return (
+      subscribePowerLifecycle?.((event) => {
+        if (event.kind !== 'wake') return
+        this.keyDelivery.wake(event.sleptAt)
+        resetDesktopE2eeIrohOnWake?.()
+      }) ?? (() => {})
+    )
+  }
   private readonly agentPairing = makeDesktopAgentPairing({
     withAccount: withDesktopE2eeAccount,
     cloud: desktopE2eeCloudClient,
@@ -435,10 +584,11 @@ export class E2eeIpc extends ProductWindowIpcService {
     status: (workspaceId) => this.status(workspaceId),
     retainInlineHistory: (workspaceId, page) => this.retainInlineHistory(workspaceId, page),
     refresh: (workspaceId, options) => this.refresh(workspaceId, options),
-    remoteMachineEndpoints: () => ({
-      deploymentUrl: new URL(import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '').origin,
-      ingressUrl: new URL(import.meta.env.VITE_SERVER_URL ?? '').origin
-    })
+    remoteMachineEndpoints: () => {
+      const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL)
+      const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL)
+      return deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : null
+    }
   })
   private trackKeyDelivery(
     accountId: string,
@@ -486,6 +636,54 @@ export class E2eeIpc extends ProductWindowIpcService {
         loss = accessLoss(checked)
       }
     if (loss) await this.removeLocalWorkspace(access, loss)
+  }
+  /** Per workspace: the native engine catch-up in flight and when the last one ended. */
+  private readonly nativeCatchUps = new Map<string, { flight?: Promise<void>; last?: number }>()
+  /** Registered once per IPC service; main has exactly one. */
+  protected readonly nativeCatchUpRegistered = setNativeCatchUp((workspaceId) =>
+    this.nativeCatchUp(workspaceId)
+  )
+  /**
+   * The native engine holds a room it cannot open yet (a rotation or admission the
+   * Streams data reached first): main ingests the ledger and receives this device's
+   * key, spaced and single-flight like the JS content catch-up. The host's
+   * verified-change hook then reinstalls the engine keyring.
+   */
+  private nativeCatchUp(workspaceId: string) {
+    let slot = this.nativeCatchUps.get(workspaceId)
+    if (!slot) this.nativeCatchUps.set(workspaceId, (slot = {}))
+    if (slot.flight) return
+    const current = slot
+    const wait =
+      current.last === undefined
+        ? 0
+        : Math.min(
+            NATIVE_CATCH_UP_SPACING_MS,
+            current.last + NATIVE_CATCH_UP_SPACING_MS - Date.now()
+          )
+    current.flight = (async () => {
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      const cloud = await desktopE2eeCloudClient()
+      const scope = this.memberScope(workspaceId)
+      await this.keyDelivery.ingest(cloud.accountId, workspaceId, scope, cloud)
+      const work = await scope((owner) =>
+        owner.readers.get(workspaceId)?.size
+          ? Effect.map(owner.bootstrap.deviceCredential(workspaceId), (credential) =>
+              owner.host.receiveKeys(
+                workspaceId,
+                (signal) => cloud.client.mailbox({ workspaceId, credential }, signal),
+                (signal) => cloud.client.staging({ workspaceId, credential }, signal)
+              )
+            )
+          : Effect.fail(new Error('e2ee_not_open'))
+      )
+      await runDesktopE2eeOperation(cloud.accountId, work)
+    })()
+      .catch(() => {})
+      .finally(() => {
+        current.flight = undefined
+        current.last = Date.now()
+      })
   }
   private readonly settling = new Map<string, Promise<void>>()
   /** Synchronization point for the owning tests; claims never await settlement. */
@@ -699,18 +897,24 @@ export class E2eeIpc extends ProductWindowIpcService {
     sender()
     const scope = this.memberScope(workspaceId)
     return scope((owner) =>
-      Effect.map(owner.bootstrap.pendingMemberJoin(workspaceId), (pending) =>
-        pending
-          ? {
-              offer: pending.offer,
-              requestId: pending.keyPackageHex
-                ? Buffer.from(
-                    decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
-                  ).toString('hex')
-                : null
-            }
+      Effect.gen(function* () {
+        const upgradeHalted = yield* owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        const pending = yield* owner.bootstrap.pendingMemberJoin(workspaceId)
+        if (pending && !pending.legacy) {
+          return {
+            offer: pending.offer,
+            requestId: pending.keyPackageHex
+              ? Buffer.from(
+                  decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
+                ).toString('hex')
+              : null,
+            ...(upgradeHalted ? { upgradeRequired: true } : {})
+          }
+        }
+        return upgradeHalted
+          ? { offer: null as never, requestId: null, upgradeRequired: true }
           : null
-      )
+      })
     ).catch((error) => {
       if (error instanceof Error && error.message === 'e2ee_missing-binding') return null
       throw error
@@ -814,9 +1018,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     return false
   }
   @IpcMethod()
-  async prepareMemberJoin(source: E2eeMemberOffer) {
+  async prepareMemberJoin(source: E2eeMemberOffer, options?: { readonly linkSecret?: string }) {
     sender()
     const offer = MemberOfferSchema.parse(source)
+    const linkSecret =
+      options?.linkSecret === undefined
+        ? undefined
+        : z.string().min(1).max(64).parse(options.linkSecret)
     const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
     const scope = this.memberScope(offer.workspaceId, identity)
     const cloud = await desktopE2eeCloudClient()
@@ -853,8 +1061,22 @@ export class E2eeIpc extends ProductWindowIpcService {
         ? owner.bootstrap.prepareMemberJoin(offer)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
+    const requestMac =
+      linkSecret === undefined
+        ? undefined
+        : computeMemberJoinRequestMac({
+            linkSecret,
+            workspaceId: offer.workspaceId,
+            genesisHash: offer.genesisHash,
+            token: offer.token,
+            keyPackageHex: original.keyPackageHex
+          })
     const result = await Effect.runPromise(
-      cloud.client.memberSubmit({ token: offer.token, keyPackageHex: original.keyPackageHex })
+      cloud.client.memberSubmit({
+        token: offer.token,
+        keyPackageHex: original.keyPackageHex,
+        ...(requestMac === undefined ? {} : { requestMac })
+      })
     ).catch((error) => {
       if ((error as { code?: unknown })?.code === 'already_member')
         throw new Error('already_member')
@@ -909,6 +1131,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (material.workspaceId !== workspaceId || material.requestId !== requestId)
       throw new Error('e2ee_conflict')
+    await this.appendWriterPrefix(workspaceId, cloud, () =>
+      scope((owner) =>
+        owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.prepareWriterPrefix(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    )
     const pending = await scope((owner) =>
       owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
         ? owner.host.prepareMemberAdmission(workspaceId, material.keyPackageHex)
@@ -937,7 +1166,27 @@ export class E2eeIpc extends ProductWindowIpcService {
       cloud.client.memberRead({ ...access, requestId })
     )
     if (result.state !== 'committed') {
-      this.pairingFailure = primary
+      if (primary !== undefined) {
+        this.pairingFailure = primary
+        const decoded = decodeE2eeIpcError(primary)
+        if (decoded && E2EE_PUBLIC_FAILURE_CODES.has(decoded.code as never)) {
+          throw new Error(encodeE2eeIpcError(decoded))
+        }
+        const reason =
+          primary &&
+          typeof primary === 'object' &&
+          'reason' in primary &&
+          typeof primary.reason === 'string'
+            ? primary.reason
+            : undefined
+        throw new Error(
+          reason === 'conflict'
+            ? 'e2ee_conflict'
+            : reason === 'unauthorized'
+              ? 'e2ee_unauthorized'
+              : 'e2ee_member_approval_failed'
+        )
+      }
       return { admitted: false, keyPending: true }
     }
     // Delivery continues in main and cannot undo admission; its state is readable below.
@@ -985,13 +1234,34 @@ export class E2eeIpc extends ProductWindowIpcService {
     return this.memberResult(access, cloud.client.memberRevoke({ ...access, token }))
   }
   @IpcMethod()
-  async claimMemberJoin(workspaceId: string, requestId: string) {
+  async claimMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+  ) {
     const reader = sender()
     const scope = this.memberScope(workspaceId)
     await scope(() => Effect.void)
+    if (recoveryAnchor !== undefined) {
+      if (
+        !recoveryAnchor ||
+        typeof recoveryAnchor !== 'object' ||
+        !Number.isSafeInteger(recoveryAnchor.checkpointPosition) ||
+        recoveryAnchor.checkpointPosition < 0 ||
+        typeof recoveryAnchor.checkpointHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(recoveryAnchor.checkpointHash)
+      )
+        throw new Error('e2ee_invalid-input')
+    }
     const cloud = await desktopE2eeCloudClient()
     // Already committed and accepted here for this exact request: the verified history is
     // local, so a retry only needs this device's key (no relay claim, history or accept).
+    const upgradeHalted = await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    if (upgradeHalted) throw new Error('e2ee_upgrade-required')
     const accepted = await scope((owner) =>
       owner.accountId === cloud.accountId
         ? owner.bootstrap.acceptedMemberJoin(workspaceId)
@@ -1010,13 +1280,66 @@ export class E2eeIpc extends ProductWindowIpcService {
       logMemberKeys('member-claim', requestId, { phase: 'relay', state: result.state })
       return { ready: false, state: result.state }
     }
-    const pages = await this.permissionHistory(workspaceId, cloud)
-    await scope((owner) =>
+    const pending = await scope((owner) =>
       owner.accountId === cloud.accountId
-        ? owner.bootstrap.acceptMemberJoin(workspaceId, pages)
+        ? owner.bootstrap.pendingMemberJoin(workspaceId)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
-    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, pages, false)
+    if (!pending || pending.legacy) throw new Error('e2ee_missing-binding')
+    const genesis = Result.getOrThrow(
+      Bytes.genesisHash(Buffer.from(pending.offer.genesisHash, 'hex'))
+    )
+    const anchor: JoinAnchor = recoveryAnchor
+      ? {
+          kind: 'checkpoint',
+          genesis,
+          position: recoveryAnchor.checkpointPosition,
+          checkpointHash: Result.getOrThrow(
+            Bytes.recordHash(Buffer.from(recoveryAnchor.checkpointHash, 'hex'))
+          )
+        }
+      : pending.offer.mode === 'email'
+        ? { kind: 'first-use', genesis }
+        : {
+            kind: 'checkpoint',
+            genesis,
+            position: pending.offer.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(Buffer.from(pending.offer.checkpointHash, 'hex'))
+            )
+          }
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAnchor({ anchor }).pipe(
+        Effect.provide(
+          Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.tapError((error) =>
+          (error as { code?: unknown })?.code === 'upgrade-required'
+            ? Effect.tryPromise(() =>
+                scope((owner) =>
+                  owner.accountId === cloud.accountId
+                    ? owner.bootstrap.recordMemberJoinUpgradeHalt(workspaceId)
+                    : Effect.void
+                )
+              ).pipe(Effect.ignore)
+            : Effect.void
+        ),
+        Effect.mapError((error) => {
+          const code = (error as { code?: unknown })?.code
+          if (error instanceof PersonalHostError || typeof code === 'string')
+            return new Error(`e2ee_${String(code)}`)
+          return error
+        })
+      )
+    )
+    await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.acceptMemberJoinCheckpoint(workspaceId, joined, {
+            requireReplayedAdmission: recoveryAnchor !== undefined
+          })
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)
   }
   private async readyMemberJoin(
     workspaceId: string,
@@ -1500,7 +1823,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       const cloud = await desktopE2eeCloudClient()
       this.assertPersonalApproval(approval)
       const service = this
-      const access = await withDesktopE2eeAccount(
+      await withDesktopE2eeAccount(
         (owner) =>
           Effect.gen(function* () {
             if (
@@ -1509,11 +1832,24 @@ export class E2eeIpc extends ProductWindowIpcService {
               !service.personalApprovalLive(approval, owner)
             )
               return yield* Effect.fail(new Error('e2ee_not_open'))
-            return { credential: yield* owner.bootstrap.deviceCredential(workspaceId) }
+            yield* owner.bootstrap.deviceCredential(workspaceId)
           }),
         workspaceId,
         false
       )
+      await this.appendWriterPrefix(workspaceId, cloud, () =>
+        withDesktopE2eeAccount(
+          (owner) =>
+            owner.accountId === cloud.accountId &&
+            owner.readers.get(workspaceId)?.has(id) &&
+            this.personalApprovalLive(approval, owner)
+              ? owner.host.prepareWriterPrefix(workspaceId)
+              : Effect.fail(new Error('e2ee_account_mismatch')),
+          workspaceId,
+          false
+        )
+      )
+      this.assertPersonalApproval(approval)
       const pending = await withDesktopE2eeAccount(
         (owner) =>
           owner.accountId === cloud.accountId &&
@@ -1542,9 +1878,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         this.pairingFailure = error
       }
       this.assertPersonalApproval(approval)
-      let invitation
       try {
-        invitation = await withDesktopE2eeAccount(
+        await withDesktopE2eeAccount(
           (owner) =>
             owner.accountId === cloud.accountId &&
             owner.readers.get(workspaceId)?.has(id) &&
@@ -1572,41 +1907,17 @@ export class E2eeIpc extends ProductWindowIpcService {
           Effect.sync(() => {
             if (!this.personalApprovalLive(approval, owner))
               throw new Error('e2ee_account_mismatch')
-            this.trackKeyDelivery(
-              cloud.accountId,
-              workspaceId,
-              pending.requestId,
-              preview.signingPublicKey
-            )
+            this.trackKeyDelivery(cloud.accountId, workspaceId, pending.requestId, preview.deviceId)
           }),
         workspaceId,
         false
       )
       this.assertPersonalApproval(approval)
-      let invitationPublished = false
-      if (invitation !== null) {
-        try {
-          await Effect.runPromise(
-            cloud.client.joinPublish({
-              workspaceId,
-              pairingSessionId,
-              credential: access.credential,
-              ...invitation
-            })
-          )
-          invitationPublished = true
-        } catch (error) {
-          this.pairingFailure = error
-        }
-      }
-      this.assertPersonalApproval(approval)
-      return { admitted: true as const, invitationPublished }
+      return { admitted: true as const, invitationPublished: false }
     } finally {
       this.personalApprovals.delete(approval)
     }
   }
-  // ----- Account-wide personal device pairing (default off in the renderer) -----
-
   private accountPairings = new Map<
     string,
     {
@@ -1626,7 +1937,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       current = Object.assign(holder, {
         pairing: makeDesktopAccountPairingHost({
           accountId,
-          deviceName: hostname().slice(0, 128) || 'Lody desktop',
+          deviceName:
+            formatE2eeDeviceLabel({
+              name: hostname(),
+              os: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform as string],
+              osVersion: process.getSystemVersion?.()
+            }) ?? 'Lody desktop',
           db: openPairingDatabase(path),
           // Resolve the live client per call: a sign-out, switch or reset closes the
           // client this account had, and a cached one would fail every later call.
@@ -1635,6 +1951,15 @@ export class E2eeIpc extends ProductWindowIpcService {
             withDesktopE2eeAccount((owner) => work(owner), workspaceId, create),
           run: (effect) => runDesktopE2eeOperation(accountId, effect),
           workspaces: () => holder.hints,
+          localWorkspaceIds: () => {
+            try {
+              return readdirSync(join(dirname(path), 'identities'), { withFileTypes: true })
+                .filter((entry) => entry.isDirectory() && /^[A-Za-z0-9_-]{1,128}$/.test(entry.name))
+                .map((entry) => entry.name)
+            } catch {
+              return []
+            }
+          },
           // The same main-owned delivery as a member approval: distribute-only round,
           // per-device mailbox evidence, backoff retry and `memberKeyDeliveries` status.
           // The approval waits, bounded, on its first pass before publishing.
@@ -1655,6 +1980,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         if (previous && previous.genesisHash !== hint.genesisHash)
           throw new Error('e2ee_pairing-tampered')
         if (!previous) retained.set(hint.workspaceId, { ...hint })
+        else if (hint.membershipId && previous.membershipId !== hint.membershipId)
+          retained.set(hint.workspaceId, { ...previous, membershipId: hint.membershipId })
       }
       current.hints = [...retained.values()]
     }
@@ -1669,8 +1996,10 @@ export class E2eeIpc extends ProductWindowIpcService {
       const code =
         error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined
       // Raw causes stay in main; the IPC decorator logs rejected Errors.
-      // eslint-disable-next-line preserve-caught-error
-      if (code && PAIRING_REFUSALS.has(code)) throw new Error(`e2ee_${code}`)
+      if (code && E2EE_PAIRING_REFUSAL_CODES.has(code as never)) {
+        // eslint-disable-next-line preserve-caught-error
+        throw new Error(encodeE2eeIpcError({ kind: 'code', code }))
+      }
       // eslint-disable-next-line preserve-caught-error
       throw new Error('e2ee_host_operation_failed')
     }
@@ -1682,6 +2011,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       expiresAt?: number
       preserveExisting?: true
       workspaceId?: string
+      primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string }
     },
     workspaces: unknown
   ) {
@@ -1699,6 +2029,15 @@ export class E2eeIpc extends ProductWindowIpcService {
         !hints.some((hint) => hint.workspaceId === input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    if (
+      input?.primaryWorkspace !== undefined &&
+      (typeof input.primaryWorkspace !== 'object' ||
+        input.primaryWorkspace === null ||
+        typeof input.primaryWorkspace.workspaceId !== 'string' ||
+        typeof input.primaryWorkspace.name !== 'string' ||
+        typeof input.primaryWorkspace.genesisHash !== 'string')
+    )
+      throw new Error('e2ee_invalid-input')
     const pairing = await this.accountPairing(hints)
     return this.pairingCall(() =>
       Effect.runPromise(
@@ -1706,7 +2045,10 @@ export class E2eeIpc extends ProductWindowIpcService {
           ...(input?.pairingString === undefined ? {} : { pairingString: input.pairingString }),
           ...(input?.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
           ...(input?.preserveExisting ? { preserveExisting: true as const } : {}),
-          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId })
+          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+          ...(input?.primaryWorkspace === undefined
+            ? {}
+            : { primaryWorkspace: input.primaryWorkspace })
         })
       )
     )
@@ -1806,36 +2148,54 @@ export class E2eeIpc extends ProductWindowIpcService {
       })
       return { ready: false, status: 'conflict' }
     }
-    if (!result.invitationHex && result.status !== 'admitted')
+    if (result.status !== 'admitted' && result.status !== 'published')
       return { ready: false, status: result.status }
-    const history = result.invitationHex
-      ? undefined
-      : await this.permissionHistory(workspaceId, cloud)
+    const pending = await withDesktopE2eeAccount(
+      (owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.pendingPersonalJoin(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch')),
+      workspaceId,
+      false
+    )
+    if (!pending) throw new Error('e2ee_missing-binding')
+    const genesis = Result.getOrThrow(
+      Bytes.genesisHash(Buffer.from(pending.offer.genesisHash, 'hex'))
+    )
+    const anchor: JoinAnchor =
+      pending.offer.checkpointPosition !== undefined && pending.offer.checkpointHash !== undefined
+        ? {
+            kind: 'checkpoint',
+            genesis,
+            position: pending.offer.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(Buffer.from(pending.offer.checkpointHash, 'hex'))
+            )
+          }
+        : { kind: 'genesis', genesis }
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAnchor({ anchor }).pipe(
+        Effect.provide(
+          Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.mapError((error) => {
+          const code = (error as { code?: unknown })?.code
+          if (error instanceof PersonalHostError || typeof code === 'string')
+            return new Error(`e2ee_${String(code)}`)
+          return error
+        })
+      )
+    )
     await withDesktopE2eeAccount(
       (owner) =>
         owner.accountId === cloud.accountId
-          ? result.invitationHex
-            ? owner.bootstrap.acceptPersonalJoin(workspaceId, result.invitationHex)
-            : owner.bootstrap.acceptPersonalHistory(workspaceId, history!)
+          ? owner.bootstrap.acceptPersonalCheckpoint(workspaceId, joined)
           : Effect.fail(new Error('e2ee_account_mismatch')),
       workspaceId,
       false
     )
     await this.open(workspaceId)
     try {
-      if (history) {
-        for (const page of history) {
-          const ingest = await withDesktopE2eeAccount(
-            (owner) =>
-              owner.accountId === cloud.accountId
-                ? Effect.succeed(owner.host.ingestLedgerRecords(workspaceId, page))
-                : Effect.fail(new Error('e2ee_account_mismatch')),
-            workspaceId,
-            false
-          )
-          await runDesktopE2eeOperation(cloud.accountId, ingest)
-        }
-      }
       try {
         await this.refresh(workspaceId, { keyMode: 'receive' })
       } catch (error) {
@@ -1910,7 +2270,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
     let after = access.status.position ?? undefined
     let cursor: string | undefined
-    let checkpoint: import('@lody/cloud-api').E2eeLedgerCheckpoint | undefined
+    let checkpoint: import('@lody/cloud-api').E2eeLedgerTip | undefined
     let useInline =
       retainedInline !== undefined &&
       retainedInline.workspaceId === workspaceId &&
@@ -2034,6 +2394,11 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!signingPublicKey) throw new Error('e2ee_local_cleanup_pending')
     let cleanup: Effect.Effect<void, unknown> = Effect.void
     const hinted = new Set<number>()
+    const writer = `personal:${signingPublicKey}`
+    /** The other local identities this device's verified ledger judged, and those still current. */
+    const judged = new Set<string>()
+    const stillCurrent = new Set<string>()
+    let finishWipe: (() => void) | undefined
     try {
       await withDesktopE2eeAccount(
         (owner) =>
@@ -2058,22 +2423,46 @@ export class E2eeIpc extends ProductWindowIpcService {
               }))
             )
               return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+            if (reason === 'device_revoked')
+              for (const other of yield* Effect.promise(() =>
+                nativeLocalIdentityCandidates(workspaceId, writer)
+              )) {
+                judged.add(other.writer)
+                if (yield* owner.host.keyDeliveryTarget(workspaceId, other.signingPublicKey))
+                  stillCurrent.add(other.writer)
+              }
             for (const reader of owner.readers.get(workspaceId)?.keys() ?? [])
               if (reader > 0) hinted.add(reader)
             return undefined
           }).pipe(
-            Effect.onExit((exit) =>
-              Exit.isSuccess(exit) || !owner.readers.get(workspaceId)?.size
-                ? Effect.map(owner.host.beginCloseWorkspace(workspaceId), (drain) => {
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit)) {
+                finishWipe = beginNativeWorkspaceWipe(workspaceId)
+                emitNativeAccessLost(workspaceId)
+                return Effect.map(
+                  owner.host.beginCloseWorkspace(workspaceId, { detachNative: false }),
+                  (drain) => {
                     cleanup = drain
-                  })
-                : Effect.void
-            )
+                  }
+                )
+              }
+              if (!owner.readers.get(workspaceId)?.size) {
+                return Effect.map(owner.host.beginCloseWorkspace(workspaceId), (drain) => {
+                  cleanup = drain
+                })
+              }
+              return Effect.void
+            })
           ),
         workspaceId,
         false,
         retiring
       )
+      await removeNativeWorkspace(workspaceId, reason, {
+        writer,
+        stillCurrent: async (others) =>
+          others.some((other) => !judged.has(other) || stillCurrent.has(other))
+      }).catch(() => this.cleanupDiagnostic('e2ee_cleanup_pending'))
       // Receipt is durable. Notify now; terminal erase may be indefinitely slow.
       for (const reader of hinted) {
         const window = readerWindows.get(reader)
@@ -2086,6 +2475,15 @@ export class E2eeIpc extends ProductWindowIpcService {
         }
       }
     } finally {
+      if (finishWipe) {
+        const releaseWipe = finishWipe
+        finishWipe = undefined
+        try {
+          detachNativeWorkspace(workspaceId)
+        } finally {
+          releaseWipe()
+        }
+      }
       await Effect.runPromise(cleanup)
     }
     const deleted = await cleanupRemovedDesktopWorkspace({
@@ -2201,6 +2599,24 @@ export class E2eeIpc extends ProductWindowIpcService {
         (owner) =>
           owner.readers.get(workspaceId)?.has(id)
             ? owner.host.signScheduleDeclaration(workspaceId, document, manualRunKey)
+            : refuseUnopened(owner, workspaceId),
+        workspaceId,
+        false
+      )
+    )
+  }
+  /** Sign a permission response this window is writing; the host derives the digest. */
+  @IpcMethod()
+  async signPermissionResponse(
+    workspaceId: string,
+    input: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+  ) {
+    const id = sender()
+    return observeClientLossOperation('seal', workspaceId, id, () =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          owner.readers.get(workspaceId)?.has(id)
+            ? owner.host.signPermissionResponse(workspaceId, input)
             : refuseUnopened(owner, workspaceId),
         workspaceId,
         false
@@ -2324,6 +2740,28 @@ export class E2eeIpc extends ProductWindowIpcService {
       (owner) =>
         owner.readers.get(workspaceId)?.has(id)
           ? owner.host.acceptFeatureRpcResponse(workspaceId, input, frame)
+          : refuseUnopened(owner, workspaceId),
+      workspaceId,
+      false
+    )
+  }
+  @IpcMethod()
+  async signForkClaimResolution(
+    workspaceId: string,
+    input: {
+      readonly targetMachineDeviceIdHex: string
+      readonly conflictSignerDeviceIdHex: string
+      readonly conflictPosition: number
+      readonly localHeadHex: string
+      readonly claimedHeadHex: string
+      readonly requestIdHex?: string
+    }
+  ) {
+    const id = sender()
+    return withDesktopE2eeAccount(
+      (owner) =>
+        owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.signForkClaimResolution(workspaceId, input)
           : refuseUnopened(owner, workspaceId),
       workspaceId,
       false
@@ -2632,6 +3070,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       this.openFor(id, workspaceId, observed, expectedAccountId)
     )
     void this.prewarmMachineSharing(workspaceId, id)
+    this.openKeyRound.start(workspaceId, opened)
     return opened
   }
   /** Warm other members' machine-sharing grants after a reader opens, so its first
@@ -2672,77 +3111,74 @@ export class E2eeIpc extends ProductWindowIpcService {
         : getIpcServiceDeps().authService.getCachedSessionIdentity()
     if (expectedAccountId !== undefined && identity?.userId !== expectedAccountId)
       throw new Error('e2ee_account_mismatch')
+    const window = readerWindows.get(id)
+    const epoch = window ? (senderEpochs.get(window) ?? 1) : 1
     let accountId: string | undefined
     let proofIdentity: typeof identity
-    // Join at most one drain of a reader this account just released for this
-    // workspace (e.g. the workspace runtime closing as its control page opens).
-    let drained = false
-    const acquire = (proof?: readonly E2eeWorkspaceHistoryPage[]) =>
-      withDesktopE2eeAccount(
-        (owner) =>
-          Effect.gen(
-            function* (this: E2eeIpc) {
-              if (accountId !== undefined && owner.accountId !== accountId)
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              if (proofIdentity) {
-                const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const openLocal = (proof?: readonly E2eeWorkspaceHistoryPage[]) =>
+      openWithDrain((drained) =>
+        withDesktopE2eeAccount(
+          (owner) =>
+            Effect.gen(
+              function* (this: E2eeIpc) {
+                if (accountId !== undefined && owner.accountId !== accountId)
+                  return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                if (proofIdentity) {
+                  const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+                  if (
+                    current.userId !== proofIdentity.userId ||
+                    current.generation !== proofIdentity.generation
+                  )
+                    return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                }
+                accountId = owner.accountId
+                if (!drained) {
+                  const closing = yield* owner.host.pendingClose(workspaceId)
+                  if (closing) return { kind: 'closing', closing } as const
+                }
+                if (window && (window.isDestroyed() || (senderEpochs.get(window) ?? 1) !== epoch))
+                  return yield* Effect.fail(new Error('e2ee_closed'))
+                const status = yield* owner.host.open(workspaceId, observed, proof)
+                const latest =
+                  expectedAccountId === undefined && !proofIdentity
+                    ? undefined
+                    : getIpcServiceDeps().authService.getCachedSessionIdentity()
                 if (
-                  current.userId !== proofIdentity.userId ||
-                  current.generation !== proofIdentity.generation
+                  expectedAccountId !== undefined &&
+                  (latest?.userId !== expectedAccountId ||
+                    latest?.generation !== identity?.generation)
                 )
                   return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              }
-              accountId = owner.accountId
-              if (!drained) {
-                const closing = yield* owner.host.pendingClose(workspaceId)
-                if (closing) return { kind: 'closing', closing } as const
-              }
-              const status = yield* owner.host.open(workspaceId, observed, proof)
-              const latest =
-                expectedAccountId === undefined && !proofIdentity
-                  ? undefined
-                  : getIpcServiceDeps().authService.getCachedSessionIdentity()
-              if (
-                expectedAccountId !== undefined &&
-                (latest?.userId !== expectedAccountId ||
-                  latest?.generation !== identity?.generation)
-              )
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              if (
-                proofIdentity &&
-                (latest?.userId !== proofIdentity.userId ||
-                  latest?.generation !== proofIdentity.generation)
-              )
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              const readers = owner.readers.get(workspaceId) ?? new Map<number, number>()
-              readers.set(id, (readers.get(id) ?? 0) + 1)
-              owner.readers.set(workspaceId, readers)
-              return {
-                kind: 'opened',
-                opened:
-                  expectedAccountId === undefined
-                    ? status
-                    : { ...status, readerOwner: this.readerOwner(owner) }
-              } as const
-            }.bind(this)
-          ),
-        workspaceId,
-        false
-      )
-    // The drain runs outside the account lock, exactly like the releasing close.
-    const openLocal = async (proof?: readonly E2eeWorkspaceHistoryPage[]) => {
-      const first = await acquire(proof)
-      if (first.kind === 'opened') return first.opened
-      drained = true
-      await Effect.runPromise(first.closing).catch(() => {
-        throw new Error(
-          'e2ee_restart-required: Restart Lody to finish releasing encrypted resources.'
+                if (
+                  proofIdentity &&
+                  (latest?.userId !== proofIdentity.userId ||
+                    latest?.generation !== proofIdentity.generation)
+                )
+                  return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                if (window && (window.isDestroyed() || (senderEpochs.get(window) ?? 1) !== epoch)) {
+                  const drain = yield* detachWorkspaceIfEmpty(owner, workspaceId)
+                  return { kind: 'aborted', drain } as const
+                }
+                if (typeof owner.readers.acquire === 'function') {
+                  owner.readers.acquire(workspaceId, id, epoch)
+                } else {
+                  const readers = owner.readers.get(workspaceId) ?? new Map<number, number>()
+                  readers.set(id, (readers.get(id) ?? 0) + 1)
+                  owner.readers.set(workspaceId, readers)
+                }
+                return {
+                  kind: 'done',
+                  value:
+                    expectedAccountId === undefined
+                      ? status
+                      : { ...status, readerOwner: this.readerOwner(owner) }
+                } as const
+              }.bind(this)
+            ),
+          workspaceId,
+          false
         )
-      })
-      const second = await acquire(proof)
-      if (second.kind === 'opened') return second.opened
-      throw new Error('e2ee_closed')
-    }
+      )
     // Only a missing pre-snapshot proof requests history. A known conflict never retries.
     // Network work stays outside the native account lock and grants no reader on failure.
     return openLocal()
@@ -2804,6 +3240,16 @@ export class E2eeIpc extends ProductWindowIpcService {
             return Effect.void
           if (!ownsReader(owner)) return Effect.void
           const readers = owner.readers.get(workspaceId)
+          if (typeof owner.readers.release === 'function') {
+            const { removedSender, empty } = owner.readers.release(workspaceId, id)
+            if (removedSender && readers && window) readerTokens.get(readers)?.delete(window)
+            if (empty) {
+              detachNativeWorkspace(workspaceId)
+              return yield* owner.host.beginCloseWorkspace(workspaceId)
+            }
+            if (removedSender) emitNativeSenderWorkspaceClosed(id, workspaceId)
+            return Effect.void
+          }
           const count = readers?.get(id) ?? 0
           if (count > 1) readers!.set(id, count - 1)
           else {
@@ -2811,10 +3257,12 @@ export class E2eeIpc extends ProductWindowIpcService {
             if (readers && window) readerTokens.get(readers)?.delete(window)
           }
           if (readers?.size === 0) {
+            detachNativeWorkspace(workspaceId)
             const drain = yield* owner.host.beginCloseWorkspace(workspaceId)
             owner.readers.delete(workspaceId)
             return drain
           }
+          if (count === 1) emitNativeSenderWorkspaceClosed(id, workspaceId)
           return Effect.void
         }),
       workspaceId,
@@ -2833,29 +3281,43 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!input || typeof input.accountId !== 'string' || typeof input.workspaceId !== 'string')
       throw new Error('e2ee_invalid-input')
     const { accountId, workspaceId } = input
-    const captured = await withDesktopE2eeAccount(
-      (owner) =>
-        Effect.gen(function* () {
-          if (owner.accountId !== accountId)
-            return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-          const status = yield* owner.host.open(workspaceId)
-          // The account lock protects this temporary read. Existing window readers
-          // keep their host; otherwise detach here and drain outside that lock.
-          const cleanup = owner.readers.get(workspaceId)?.size
-            ? Effect.void
-            : yield* owner.host.beginCloseWorkspace(workspaceId)
-          return {
-            identity: { workspaceId: status.workspaceId, genesisHash: status.genesisHash },
-            cleanup
-          }
-        }),
-      workspaceId,
-      false
+    const captured = await this.readCold(accountId, workspaceId, (host) =>
+      Effect.map(host.open(workspaceId), (status) => ({
+        workspaceId: status.workspaceId,
+        genesisHash: status.genesisHash
+      }))
     )
     await Effect.runPromise(captured.cleanup).catch(() => {
       throw new Error('e2ee_cleanup_failed')
     })
-    return captured.identity
+    return captured.value
+  }
+  /** One local read of a workspace no window needs to have open. The caller drains `cleanup`. */
+  private readCold<A>(
+    accountId: string,
+    workspaceId: string,
+    read: (host: Owner['host']) => Effect.Effect<A, unknown>
+  ) {
+    return openWithDrain((drained) =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          Effect.gen(function* () {
+            if (owner.accountId !== accountId)
+              return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+            if (!drained) {
+              const closing = yield* owner.host.pendingClose(workspaceId)
+              if (closing) return { kind: 'closing' as const, closing }
+            }
+            const value = yield* read(owner.host)
+            // The account lock protects this temporary read. Existing window readers
+            // keep their host; otherwise detach here and drain outside that lock.
+            const cleanup = yield* detachWorkspaceIfEmpty(owner, workspaceId)
+            return { kind: 'done' as const, value: { value, cleanup } }
+          }),
+        workspaceId,
+        false
+      )
+    )
   }
   @IpcMethod()
   async managementState(workspaceId: string) {
@@ -2919,6 +3381,17 @@ export class E2eeIpc extends ProductWindowIpcService {
           ? 'e2ee_member_management_conflict'
           : 'e2ee_management_conflict'
       )
+    // Distribute newly published epochs (including finished pending rotations) best-effort; publication already committed.
+    const published =
+      EPOCH_PUBLISHING_COMMANDS.has(command.type) ||
+      (await peekDesktopE2eeReader(workspaceId, id, (owner) => owner.host.status(workspaceId)).then(
+        (after) => after.epoch > access.status.epoch,
+        () => false
+      ))
+    if (published)
+      await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
+        console.warn('[e2ee] post-rotation key distribution failed', error)
+      })
   }
   @IpcMethod()
   async updateKeys(workspaceId: string) {
@@ -2937,6 +3410,22 @@ export class E2eeIpc extends ProductWindowIpcService {
       target: signingPublicKey,
       confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true
     })
+  }
+  /** Revoke another device of this member and publish the next key in one signed
+   * record (tag 12); `signingPublicKey` names the device's transport key. */
+  @IpcMethod()
+  async revokeDeviceAndRotate(workspaceId: string, signingPublicKey: string) {
+    if (typeof signingPublicKey !== 'string' || !/^[0-9a-f]{64}$/.test(signingPublicKey))
+      throw new Error('e2ee_invalid-input')
+    await this.manage(workspaceId, { type: 'revokeAndRotate', target: signingPublicKey })
+  }
+  /** The workspace's durable `upgrade-required` halt position, or null. One local pin read
+   * for this window's open reader: no account turn, host queue, custody or state export. */
+  @IpcMethod()
+  async upgradeHalt(workspaceId: string): Promise<number | null> {
+    return peekDesktopE2eeReader(workspaceId, sender(), (owner) =>
+      owner.host.upgradeHalt(workspaceId)
+    )
   }
   @IpcMethod()
   async status(workspaceId: string) {
@@ -3221,17 +3710,37 @@ export class E2eeIpc extends ProductWindowIpcService {
   async recentAccountSecurityEvents() {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
-    const { client } = await desktopE2eeCloudClient()
-    return Effect.runPromise(recentAccountSecurityEvents(client.accountSecurityEvents())).catch(
-      (error) => {
-        throw recoveryVaultFailure(error)
-      }
-    )
+    try {
+      const { client } = await desktopE2eeCloudClient()
+      return await Effect.runPromise(recentAccountSecurityEvents(client.accountSecurityEvents()))
+    } catch (error) {
+      throw recoveryVaultFailure(error)
+    }
   }
-  /** What replacing the recovery vault would cover from this device, plus active methods. */
+  private pendingRecoveryPlan?: {
+    readonly generation: number
+    readonly queued: Promise<unknown>
+    readonly plan: ReturnType<E2eeIpc['readRecoveryPlan']>
+  }
+  /** What replacing the recovery vault would cover from this device, plus active methods. Callers
+   * share only an unfinished read of the same login with no recovery operation queued after it. */
   @IpcMethod()
   async recoveryReplacementPlan() {
     sender()
+    const { generation } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const shared = this.pendingRecoveryPlan
+    if (shared?.generation === generation && shared.queued === this.recoveryQueue)
+      return shared.plan
+    const plan = this.readRecoveryPlan()
+    const pending = { generation, queued: this.recoveryQueue, plan }
+    this.pendingRecoveryPlan = pending
+    try {
+      return await plan
+    } finally {
+      if (this.pendingRecoveryPlan === pending) this.pendingRecoveryPlan = undefined
+    }
+  }
+  private readRecoveryPlan() {
     return this.recoveryOperation(
       ({ accountId, store, journalPath, replacement, accountWorkspaces }) =>
         recoveryReplacementPlan({
@@ -3240,7 +3749,15 @@ export class E2eeIpc extends ProductWindowIpcService {
           replacement,
           accountWorkspaces,
           hasIdentity: (workspaceId) =>
-            Effect.tryPromise(() => desktopE2eeHasWorkspaceIdentity(accountId, workspaceId))
+            Effect.tryPromise(() => desktopE2eeHasWorkspaceIdentity(accountId, workspaceId)),
+          ledgerDevices: (workspaceId) =>
+            Effect.gen({ self: this }, function* () {
+              const { value, cleanup } = yield* Effect.tryPromise(() =>
+                this.readCold(accountId, workspaceId, (host) => host.managementState(workspaceId))
+              )
+              yield* Effect.ignore(cleanup)
+              return value.devices
+            })
         })
     )
   }
@@ -3340,20 +3857,36 @@ export class E2eeIpc extends ProductWindowIpcService {
   private async recoveryTargets(
     accountId: string,
     client: Awaited<ReturnType<typeof desktopE2eeCloudClient>>['client'],
-    workspaces: readonly { readonly id: string; readonly name: string }[]
+    workspaces: readonly { readonly id: string; readonly name: string }[],
+    skipAccessLoss = false,
+    skipUnreadable = false
   ) {
     const targets: RecoveryWorkspaceTarget[] = []
     for (const { id, name } of workspaces) {
-      if (!(await desktopE2eeHasWorkspaceIdentity(accountId, id))) continue
-      const { host, credential } = await withDesktopE2eeAccount(
-        (owner) =>
-          Effect.map(owner.bootstrap.deviceCredential(id), (credential) => ({
-            host: owner.host,
-            credential
-          })),
-        id,
-        false
-      )
+      let held: boolean
+      try {
+        held = await desktopE2eeHasWorkspaceIdentity(accountId, id)
+      } catch (error) {
+        if (skipUnreadable) continue
+        throw error
+      }
+      if (!held) continue
+      let opened: { host: Owner['host']; credential: string }
+      try {
+        opened = await withDesktopE2eeAccount(
+          (owner) =>
+            Effect.map(owner.bootstrap.deviceCredential(id), (credential) => ({
+              host: owner.host,
+              credential
+            })),
+          id,
+          false
+        )
+      } catch (error) {
+        if (skipAccessLoss && accessLoss(error) !== null) continue
+        throw error
+      }
+      const { host, credential } = opened
       targets.push({
         id,
         name,
@@ -3375,29 +3908,115 @@ export class E2eeIpc extends ProductWindowIpcService {
     }
     return targets
   }
-  /** From the new file, prove every workspace, revoke old Rs and retire the
-   * old vault. A suspected leak revokes first. The file never reaches the renderer. */
+  /** One-step whole-vault replacement with a new password, passkey or recovery file. */
   @IpcMethod()
-  async continueRecoveryReplacement(input: { compromised: boolean }) {
+  async replaceRecoveryVault(input: {
+    readonly method: RecoveryUnlockMethod
+    readonly compromised: boolean
+    readonly password?: string
+    readonly label?: string
+  }) {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
     const compromised = input?.compromised === true
+    const method = input?.method
     const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
-    const file = await this.chooseRecoveryFile()
-    if (!file) return { outcome: 'cancelled' as const }
+    let create: VaultReplacementCreate
+    if (method === 'password') {
+      if (typeof input?.password !== 'string') throw new Error('e2ee_recovery_invalid-input')
+      create = { method: 'password', password: input.password }
+    } else if (method === 'passkey') {
+      const label = passkeyLabel(
+        input?.label ??
+          defaultPasskeyLabel({
+            platform: process.platform,
+            systemVersion: process.getSystemVersion()
+          })
+      )
+      create = { method: 'passkey', port: this.passkeyPort(), label }
+    } else if (method === 'file') {
+      const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
+      const options = {
+        defaultPath: 'lody-recovery.lodyrecovery',
+        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      }
+      const target = owner
+        ? await dialog.showSaveDialog(owner, options)
+        : await dialog.showSaveDialog(options)
+      if (target.canceled || !target.filePath) return { outcome: 'cancelled' as const }
+      const path = target.filePath
+      create = {
+        method: 'file',
+        persist: (file) =>
+          Effect.tryPromise(async () => {
+            await saveRecoveryFile(path, file)
+            return new Uint8Array(await readFile(path))
+          })
+      }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    return this.recoveryOperation(
+      ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
+        Effect.flatMap(accountWorkspaces, (rows) =>
+          Effect.flatMap(
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
+            (workspaces) =>
+              replaceAccountRecoveryVault({
+                store,
+                journalPath,
+                replacement,
+                workspaces,
+                create,
+                locator,
+                compromised
+              })
+          )
+        )
+    )
+  }
+  /** From the new file, passkey or password, prove every workspace, revoke old Rs and retire
+   * the old vault. A suspected leak revokes first. Secrets never reach the renderer. */
+  @IpcMethod()
+  async continueRecoveryReplacement(input: {
+    readonly compromised: boolean
+    readonly method?: RecoveryUnlockMethod
+    readonly options?: RecoveryUnlockOptions
+  }) {
+    sender()
+    if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
+    const compromised = input?.compromised === true
+    const method: RecoveryUnlockMethod = input?.method ?? 'file'
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
+    let unlock: VaultReplacementUnlock
+    let fileToWipe: Uint8Array | undefined
+    if (method === 'passkey') {
+      unlock = { method: 'passkey', port: this.passkeyPort() }
+    } else if (method === 'password') {
+      if (typeof input?.options?.password !== 'string')
+        throw new Error('e2ee_recovery_invalid-input')
+      unlock = { method: 'password', password: input.options.password }
+    } else if (method === 'file') {
+      const file = await this.chooseRecoveryFile()
+      if (!file) return { outcome: 'cancelled' as const }
+      fileToWipe = file
+      unlock = { method: 'file', file }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
     try {
       return await this.recoveryOperation(
         ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
           Effect.flatMap(accountWorkspaces, (rows) =>
             Effect.flatMap(
-              Effect.promise(() => this.recoveryTargets(accountId, client, rows)),
+              Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
               (workspaces) =>
                 continueAccountVaultReplacement({
                   store,
                   journalPath,
                   replacement,
                   workspaces,
-                  file,
+                  unlock,
                   locator,
                   compromised
                 })
@@ -3405,7 +4024,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           )
       )
     } finally {
-      file.fill(0)
+      fileToWipe?.fill(0)
     }
   }
   /** Set up recovery for one workspace from the account's recovery vault. */
@@ -3669,8 +4288,16 @@ export class E2eeIpc extends ProductWindowIpcService {
                 journalPath,
                 onResult,
                 unlock: this.bindRecoveryUnlock(unlock, replacement),
-                workspaces: rows.map((row) =>
-                  recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
+                workspaces: rows.map((row) => {
+                  const withRecoveryOwner = scopedRecoveryOwner<Owner>({
+                    expectedAccountId: accountId,
+                    expectedGeneration: identity.generation,
+                    currentIdentity: () =>
+                      getIpcServiceDeps().authService.getCachedSessionIdentity(),
+                    withAccount: (use) =>
+                      Effect.tryPromise(() => withDesktopE2eeAccount(use, row.id))
+                  })
+                  return recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
                     ...row,
                     hasIdentity: () => row.has,
                     append: (request) => client.appendRecord(request),
@@ -3679,28 +4306,26 @@ export class E2eeIpc extends ProductWindowIpcService {
                     stagedGroup: (credential, key) =>
                       client.staging({ workspaceId: row.id, credential }).readGroup(key),
                     identity: (pin) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) => owner.bootstrap.recoveryIdentity(pin),
-                          row.id
-                        )
-                      ),
+                      withRecoveryOwner((owner) => owner.bootstrap.recoveryIdentity(pin)),
                     adopt: (join) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) =>
-                            adoptRecoveredWorkspace({
-                              workspaceId: row.id,
-                              genesisHash: row.genesisHash,
-                              join,
+                      adoptRecoveredWorkspace({
+                        workspaceId: row.id,
+                        genesisHash: row.genesisHash,
+                        expectedAccountId: accountId,
+                        expectedGeneration: identity.generation,
+                        join,
+                        withOwner: (use) =>
+                          withRecoveryOwner((owner) =>
+                            use({
+                              accountId: owner.accountId,
+                              generation: owner.generation,
                               bootstrap: owner.bootstrap,
                               host: owner.host
-                            }),
-                          row.id
-                        )
-                      )
+                            })
+                          )
+                      })
                   })
-                )
+                })
               })
           )
       )
@@ -3718,7 +4343,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
         Effect.flatMap(accountWorkspaces, (rows) =>
           Effect.flatMap(
-            Effect.promise(() => this.recoveryTargets(accountId, client, rows)),
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true, true)),
             (workspaces) =>
               abandonAccountVaultReplacement({ store, journalPath, replacement, workspaces })
           )
@@ -3751,5 +4376,18 @@ export class E2eeIpc extends ProductWindowIpcService {
     } finally {
       file.fill(0)
     }
+  }
+}
+
+let disposeE2eePowerLifecycle: (() => void) | undefined
+
+/** Registers E2EE wake recovery once at IPC service registration; replaces any prior binding. */
+export function installE2eePowerLifecycle(service: E2eeIpc): () => void {
+  disposeE2eePowerLifecycle?.()
+  const dispose = service.bindPowerLifecycle()
+  disposeE2eePowerLifecycle = dispose
+  return () => {
+    if (disposeE2eePowerLifecycle === dispose) disposeE2eePowerLifecycle = undefined
+    dispose()
   }
 }

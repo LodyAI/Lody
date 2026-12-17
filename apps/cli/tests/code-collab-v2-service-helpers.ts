@@ -141,7 +141,7 @@ async function gitCommitAll(workspaceRoot: string, message: string): Promise<voi
 
 const plainSnapshotText = (snapshot: { kind: string }): string | undefined => {
   if (snapshot.kind !== 'text') return undefined;
-  const payload = (snapshot as { text: { encoding: string; text?: string } }).text;
+  const payload = (snapshot as unknown as { text: { encoding: string; text?: string } }).text;
   return payload.encoding === 'plain' ? payload.text : undefined;
 };
 

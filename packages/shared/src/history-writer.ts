@@ -1,5 +1,6 @@
 import { inheritHistoryStreamText } from './history-stream-text';
 import { historyValuesEqual } from './history-values-equal';
+import { historyIdIndex } from './history-id-index';
 export { historyValuesEqual } from './history-values-equal';
 import { Immer } from 'immer';
 import { isContainer, LoroMap, type LoroDoc, type LoroList } from 'loro-crdt';
@@ -26,6 +27,7 @@ import { applyRespondPermission } from './session-data/planner';
 import { createAgentHistoryWindow, type AgentHistoryTargets } from './history-agent-window';
 import {
   getOperationProgressTurnId,
+  isOperationProgressKind,
   planOperationProgress,
 } from './session-data/operation-progress';
 import type { HistoryAction } from './session-data/history-actions';
@@ -353,7 +355,14 @@ export function prepareReplacement(previous: unknown, incoming: unknown): Record
 
 export interface HistoryWriter {
   forEachStored(visit: (entry: SessionHistoryInput) => void): void;
-  readQuery(options?: { transcriptVisibility?: boolean }): HistoryQueryRow[];
+  /** Query rows of `[from, to)`, the whole history by default. */
+  readQuery(options?: {
+    transcriptVisibility?: boolean;
+    from?: number;
+    to?: number;
+  }): HistoryQueryRow[];
+  /** Detached stored entries at the given positions. */
+  readAt(positions: readonly number[]): SessionHistoryInput[];
   readSelected(
     select: (rows: readonly HistoryQueryRow[]) => readonly number[],
     options?: { transcriptVisibility?: boolean }
@@ -431,7 +440,21 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
   // No subscription lifetime to manage. Unknown writes/imports/checkout invalidate
   // this metadata-only directory, including edits in an uncommitted transaction.
   let progressDirectory: { stamp: string; rows: Map<string, number[]> } | undefined;
+  const ids = historyIdIndex(doc);
   const progressPositions = (id: string) => {
+    const prefix = `${id}:duplicate:`;
+    const indexed = ids.entries();
+    if (indexed) {
+      const positions: number[] = [];
+      for (const [rowId, copies] of indexed) {
+        if (rowId !== id && !rowId.startsWith(prefix)) continue;
+        if (!rowId.startsWith('operation-progress:')) continue;
+        for (const index of copies)
+          if (storedScalar(storedField(list.get(index), 'role')) === 'system')
+            positions.push(index);
+      }
+      return positions.sort((a, b) => a - b);
+    }
     const stamp = JSON.stringify([doc.opCount(), doc.frontiers(), doc.getPendingTxnLength()]);
     if (progressDirectory?.stamp !== stamp) {
       const rows = new Map<string, number[]>();
@@ -446,7 +469,6 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
       }
       progressDirectory = { stamp, rows };
     }
-    const prefix = `${id}:duplicate:`;
     const positions = [...(progressDirectory.rows.get(id) ?? [])];
     for (const [rowId, copies] of progressDirectory.rows)
       if (rowId.startsWith(prefix)) positions.push(...copies);
@@ -460,7 +482,31 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
       return { map: undefined, inline: map as unknown as SessionHistoryInput, index };
     return undefined;
   };
+  /** Every stored row with `id`, ascending; the index unless it is stale or a transaction is open. */
+  const rowsWithId = (id: string) => {
+    const positions = ids.positionsOf(id);
+    if (positions) {
+      const rows = positions.map((index) => rowWithId(index, id));
+      if (rows.every((row) => row !== undefined)) return rows;
+      ids.invalidate();
+    }
+    const rows: NonNullable<ReturnType<typeof rowWithId>>[] = [];
+    for (let index = 0; index < list.length; index++) {
+      const found = rowWithId(index, id);
+      if (found) rows.push(found);
+    }
+    return rows;
+  };
+  /** The last stored row with `id`. */
   const locate = (id: string) => {
+    const positions = ids.positionsOf(id);
+    if (positions) {
+      const last = positions.at(-1);
+      if (last === undefined) return undefined;
+      const found = rowWithId(last, id);
+      if (found) return found;
+      ids.invalidate();
+    }
     for (let index = list.length - 1; index >= 0; index--) {
       const found = rowWithId(index, id);
       if (found) return found;
@@ -541,10 +587,16 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
   const prepare = (previous: readonly SessionHistory[], next: readonly SessionHistory[]) =>
     planWrite(previous, next);
 
-  const readQuery = (options?: { transcriptVisibility?: boolean }): HistoryQueryRow[] =>
-    Array.from({ length: list.length }, (_, index) =>
+  const readQuery = (options?: {
+    transcriptVisibility?: boolean;
+    from?: number;
+    to?: number;
+  }): HistoryQueryRow[] => {
+    const from = Math.max(0, options?.from ?? 0);
+    const to = Math.min(list.length, options?.to ?? list.length);
+    return Array.from({ length: Math.max(0, to - from) }, (_, offset) =>
       historyQueryRow(
-        list.get(index),
+        list.get(from + offset),
         {
           field: storedField,
           scalar: (value) => {
@@ -574,6 +626,7 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
         options?.transcriptVisibility
       )
     );
+  };
   const storedAt = (index: number): SessionHistoryInput => {
     const value = list.get(index);
     return structuredClone(isContainer(value) ? value.toJSON() : value) as SessionHistoryInput;
@@ -625,6 +678,13 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
       }
     },
     readQuery,
+    readAt(positions) {
+      return positions.map((index) => {
+        if (!Number.isSafeInteger(index) || index < 0 || index >= list.length)
+          throw new HistoryWriteError([{ path: ['history'], code: 'invalid_selection' }]);
+        return storedAt(index);
+      });
+    },
     readSelected(select, options) {
       const rows = readQuery(options);
       return select(rows).map((index) => {
@@ -814,8 +874,7 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
     },
     updateOperationProgress(action) {
       const { operation } = action;
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many')
-        return false;
+      if (!isOperationProgressKind(operation.kind)) return false;
       const id = getOperationProgressTurnId(operation.requesterSessionId, operation.operationId);
       const positions = progressPositions(id);
       const previous = positions.map((index) => {
@@ -895,11 +954,7 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
       );
     },
     updateCopies(id, updater) {
-      const targets: NonNullable<ReturnType<typeof rowWithId>>[] = [];
-      for (let index = 0; index < list.length; index++) {
-        const found = rowWithId(index, id);
-        if (found) targets.push(found);
-      }
+      const targets = rowsWithId(id);
       if (targets.length === 0) return false;
       const projected = readHistory?.();
       const previous = targets.map(({ map, inline, index }) => {

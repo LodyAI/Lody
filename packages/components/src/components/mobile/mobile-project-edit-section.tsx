@@ -70,7 +70,10 @@ export function MobileProjectEditSection({
             </span>
             <span {...stylex.props(styles.copy)}>
               <span {...stylex.props(styles.title)}>
-                {t('sidebar.localProjects.editProject', 'Edit project…')}
+                {t(
+                  'sidebar.localProjects.editProject',
+                  'Combine with other folders or repositories…'
+                )}
               </span>
               <span {...stylex.props(styles.hint)}>
                 {t(

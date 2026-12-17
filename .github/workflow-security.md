@@ -21,31 +21,31 @@ apply; read this file before changing a workflow.
 
 ## Darwin coverage
 
-`macos-product-tests.yml` preserves full Darwin product coverage on hosted ARM64 macOS
-for each main SHA. Keep read-only permissions, no production credentials, adapter
-preparation before tests, and non-canceling concurrency per SHA. Manual runs cannot
-replace main-push evidence. This workflow does not run on pull requests; Darwin-only
-failures are detected after merge by the full product suite, which includes CLI
-and Electron release/packaging tests. Main-push coverage remains non-canceling.
+`macos-product-tests.yml` preserves full Darwin product coverage on hosted ARM64 macOS,
+including the iroh native module, once a day on the latest main. Keep read-only
+permissions, no production credentials, adapter preparation before tests, and
+non-canceling concurrency. Neither pull requests nor main pushes start macOS jobs:
+per-push runs saturated the shared macOS pool and starved the release gate's iOS
+jobs. Darwin-only failures are detected within a day by the full product suite,
+which includes CLI and Electron release/packaging tests. The release workflows'
+macOS build and archive jobs remain the evidence for each published candidate. The
+[release gate stability note](../.agents/notes/implemented/process/2026-12-02-release-gate-stability.md)
+records the failure evidence and the alternatives considered.
 
 ## Merge admission
 
-Repository rules, rather than agent instructions, enforce merge admission. The
-recommended default-branch rules require `Static checks` and `Tests` from GitHub
-Actions, with the branch up to date before merging and no routine bypass. A new required check is
-activated only after its workflow has reported on a PR; otherwise existing PRs
-can wait forever for a check that their workflow never emits.
+Repository rules enforce merge admission. The `main-branch` ruleset requires
+`Static checks` and `Tests` from GitHub Actions and does not require authors to
+update their branches. The merge queue validates the combination of the latest
+base and queued changes with both required checks on the `merge_group` SHA.
+Enable the rule only after both checks' workflow handles `merge_group` on the
+default branch. Keep the check names and integration unchanged.
 
-Require a pull request and block force pushes/deletion. Do not use `Restrict
-updates` as a CI gate: without bypass actors it blocks all branch updates,
-including PR merges. Auto-merge can wait for required checks once enabled by an
-owner. A merge queue is a later option for busy branches; CI workflows must first
-handle `merge_group` events and validate the queued combination.
-
-These workflow files do not configure repository rules or enable auto-merge.
-Main-only native and macOS product coverage remain independent from the required
-`Tests` check. When removing a PR job, remove its required-check entry from
-repository settings so PRs do not wait for a check that no longer runs.
+Require pull requests, block force pushes and deletion, and do not grant routine
+bypass. Do not use `Restrict updates` as a CI gate: without bypass actors it also
+blocks PR merges. Enabling the queue is a repository settings change, not a side
+effect of this workflow. Native, advisory browser and daily macOS product
+coverage remain independent from the required `Tests` check.
 
 ## Private composition builds
 
@@ -84,6 +84,8 @@ explains why the build is not reproduced from public configuration.
 - Preserve non-canceling release locks, same-run immutable retry artifacts, reserved
   Nightly versions, immutable-object conflict checks and assets-before-feed ordering.
   Every client publisher waits for public SEA installation checks for its exact version.
+- `release-runner-retry.yml` checks out only the default branch, holds `actions: write`
+  and no release secret, and reruns only runs whose failed jobs never reached a runner.
 - Private and public publishers must never write the same channel concurrently.
   Cutover disables the private writer first; rollback disables the public writer first.
 

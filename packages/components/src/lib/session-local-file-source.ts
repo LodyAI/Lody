@@ -1,5 +1,5 @@
 import type { LocalProjectId, MachineId, SessionId, SessionMeta, WorkspaceId } from '@lody/shared';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared';
+import { deriveRepoIdFromGitLabRepo, deriveRepoIdFromLocalProjectPath } from '@lody/shared';
 import { resolveSessionRepoFullName } from './session-repo';
 
 export { resolveSessionRepoFullName } from './session-repo';
@@ -88,6 +88,18 @@ export function resolveSessionLocalFileSource(
 
   if (!options.localMachineId || session.machineId !== options.localMachineId) {
     return null;
+  }
+
+  if (session.project?.kind === 'gitlab') {
+    try {
+      return {
+        kind: 'session-worktree',
+        repoKey: deriveRepoIdFromGitLabRepo(session.project.remoteRepo),
+        sessionId: (session.parentSessionId ?? session.id) as SessionId,
+      };
+    } catch {
+      return null;
+    }
   }
 
   const repoFullName = resolveSessionRepoFullName(session);

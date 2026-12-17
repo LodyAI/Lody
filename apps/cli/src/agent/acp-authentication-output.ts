@@ -62,9 +62,11 @@ function isLikelyAuthorizationUrl(url: URL): boolean {
 
 function findAuthorizationUrl(
   isAuthorizationUrl: (url: URL) => boolean,
-  output: string
+  output: string,
+  requireUrlDelimiter: boolean
 ): URL | undefined {
   for (const match of output.matchAll(AUTHORIZATION_URL_PATTERN)) {
+    if (requireUrlDelimiter && match.index + match[0].length === output.length) continue;
     const candidate = match[0].replace(/[),.;]+$/u, '');
     try {
       const url = new URL(candidate);
@@ -87,13 +89,16 @@ function parseExpiresInSeconds(output: string): number | undefined {
 function parseAuthorization(
   isAuthorizationUrl: (url: URL) => boolean,
   acceptsAuthorizationCode: boolean,
-  output: string
+  output: string,
+  requireUrlDelimiter: boolean
 ): ParsedBuiltinAuthorization | undefined {
-  const authorizationUrl = findAuthorizationUrl(isAuthorizationUrl, output);
+  const authorizationUrl = findAuthorizationUrl(isAuthorizationUrl, output, requireUrlDelimiter);
   if (!authorizationUrl) return undefined;
 
-  const userCode =
-    authorizationUrl.searchParams.get('user_code') ?? DEVICE_USER_CODE_PATTERN.exec(output)?.[0];
+  const userCode = acceptsAuthorizationCode
+    ? undefined
+    : (authorizationUrl.searchParams.get('user_code') ??
+      DEVICE_USER_CODE_PATTERN.exec(output)?.[0]);
   const expiresInSeconds = parseExpiresInSeconds(output);
   return {
     authorizationUrl: authorizationUrl.toString(),
@@ -113,7 +118,8 @@ class AuthorizationOutputParser {
 
   constructor(
     private readonly isAuthorizationUrl: (url: URL) => boolean,
-    private readonly acceptsAuthorizationCode: boolean
+    private readonly acceptsAuthorizationCode: boolean,
+    private readonly requireUrlDelimiter = false
   ) {}
 
   push(chunk: string): ParsedBuiltinAuthorization | undefined {
@@ -123,7 +129,8 @@ class AuthorizationOutputParser {
     const authorization = parseAuthorization(
       this.isAuthorizationUrl,
       this.acceptsAuthorizationCode,
-      this.output
+      this.output,
+      this.requireUrlDelimiter
     );
     if (!authorization) return undefined;
     const fingerprint = JSON.stringify(authorization);
@@ -138,7 +145,9 @@ export class BuiltinAuthenticationOutputParser extends AuthorizationOutputParser
   constructor(agentType: BuiltinCliType) {
     super(
       (url) => isTrustedAuthorizationUrl(agentType, url),
-      agentType === 'claude' || agentType === 'antigravity'
+      agentType === 'claude' || agentType === 'antigravity',
+      // agy prints a delimited URL, and the renderer opens the first reported link.
+      agentType === 'antigravity'
     );
   }
 }

@@ -16,8 +16,8 @@ and `cli` suites. When every changed file in an affected pull-request scope is
 an existing module under a `src/`, `test/` or `tests/` directory, the
 `components`, `cli` and single-boot rest Vitest runs now use `vitest related`,
 so only test files whose import graph reaches a changed file run. Anything
-Vitest cannot trace keeps whole suites, and `main` pushes stay full, so a
-missed dependency surfaces after merge rather than going untested.
+Vitest cannot trace keeps whole suites. Merge groups stay full so a missed
+dependency can surface before merge.
 
 ## Decision
 
@@ -56,7 +56,7 @@ for leaf changes.
 ## Consequences
 
 - Effects outside static imports are missed on pull requests: computed dynamic
-  imports, files read from disk, and module-registry tricks. `main` and the
+  imports, files read from disk, and module-registry tricks. Merge groups and the
   `ci-full` label still run whole suites.
 - A changed setup or config file must not be renamed out of the setup/config
   patterns without revisiting the helper.

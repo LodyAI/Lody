@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "lib": ["ES2023"],
+    "typeRoots": ["../../../packages/shared/node_modules/@types"],
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@lody/plugin-sdk": ["../../../packages/plugin-sdk/src/index.ts"],
+      "@lody/plugin-sdk/machine": ["../../../packages/plugin-sdk/src/machine.ts"],
+      "@lody/plugin-sdk/manifest": ["../../../packages/plugin-sdk/src/manifest.ts"],
+      "zod": ["../../../packages/shared/node_modules/zod"]
+    }
+  },
+  "include": [
+    "../../../packages/plugin-sdk/src/index.ts",
+    "../../../packages/plugin-sdk/src/machine.ts",
+    "../../../packages/plugin-sdk/src/manifest.ts",
+    "./examples/**/shared.ts",
+    "./examples/**/machine.ts",
+    "./machine-contracts.ts"
+  ]
+}

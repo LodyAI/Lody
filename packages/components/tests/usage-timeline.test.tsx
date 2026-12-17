@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StatsSettingsView } from '../src/components/settings/stats-setting-pure';
 import { UsageCalendarVisualization } from '../src/components/settings/usage-calendar-visualization';
 import type { SettingsUsageTimelineData } from '../src/components/settings/settings-data-cache';
 import {
@@ -71,6 +72,29 @@ function render(data: SettingsUsageTimelineData): HTMLDivElement {
 describe('usage timeline presentation', () => {
   const localTime = createUsageTimelineFormatter('en');
 
+  it('distinguishes incomplete cost from an explicit zero or a legacy response', () => {
+    const summary = (costUSD: number, unpricedModels?: string[]) =>
+      renderToStaticMarkup(
+        withTestI18n(
+          <StatsSettingsView
+            range="day"
+            onRangeChange={() => {}}
+            ready
+            totals={{ tokens: 500, costUSD, unpricedModels }}
+            byModelBuckets={[]}
+            byMemberBuckets={[]}
+            workspaceId={null}
+            loading={false}
+          />,
+          testI18n
+        )
+      );
+    expect(summary(2, ['new-model'])).toContain('workspace.usage.partialCost');
+    expect(summary(0, ['new-model'])).toContain('workspace.usage.noEstimate');
+    expect(summary(0, [])).toContain('workspace.usage.cost');
+    expect(summary(0)).not.toContain('workspace.usage.noEstimate');
+  });
+
   it('renders the actual local window and bucket-aligned skyline axis', () => {
     const data = timeline('day');
     const container = render(data);
@@ -86,7 +110,9 @@ describe('usage timeline presentation', () => {
         const hour = String(date.getHours()).padStart(2, '0');
         return date.getMinutes() ? `${hour}:${String(date.getMinutes()).padStart(2, '0')}` : hour;
       });
-    expect([...axis.children].map((cell) => cell.textContent).filter(Boolean)).toEqual(expectedTicks);
+    expect([...axis.children].map((cell) => cell.textContent).filter(Boolean)).toEqual(
+      expectedTicks
+    );
     const peak = cells[23]!;
     const peakStartMs = data.buckets[23]!.bucketStartMs;
     expect(peak.querySelector('span')!.style.height).toBe('100%');
@@ -106,7 +132,9 @@ describe('usage timeline presentation', () => {
     );
     expect(peak).not.toBeNull();
     expect(peak?.getAttribute('aria-colindex')).toBe(String(peakDate.getHours() + 1));
-    const dates = new Set(data.buckets.map(({ bucketStartMs }) => new Date(bucketStartMs).toDateString()));
+    const dates = new Set(
+      data.buckets.map(({ bucketStartMs }) => new Date(bucketStartMs).toDateString())
+    );
     expect(container.querySelectorAll('[role="row"]')).toHaveLength(dates.size);
     expect(container.querySelectorAll('[role="gridcell"]')).toHaveLength(data.buckets.length);
   });
@@ -183,6 +211,7 @@ function SelectionHarness({ data }: { data: SettingsUsageTimelineData }) {
                 totals: {
                   tokens: 500,
                   costUSD: 1,
+                  unpricedModels: ['partial-day-model'],
                   inputTokens: 500,
                   outputTokens: 0,
                   cacheReadInputTokens: 0,
@@ -230,8 +259,7 @@ describe('usage day selection across ranges', () => {
   async function selectCell(index: number, range?: 'day' | 'week') {
     const cells = [...container.querySelectorAll<HTMLButtonElement>('[role="gridcell"]')];
     const cell = cells.filter(
-      (item) =>
-        !range || (item.title && item.title.includes(' – ') === (range === 'day'))
+      (item) => !range || (item.title && item.title.includes(' – ') === (range === 'day'))
     )[index]!;
     await act(async () => cell.click());
     return cell;
@@ -258,6 +286,30 @@ describe('usage day selection across ranges', () => {
   function expectClosed() {
     expect(container.querySelector('output')!.textContent).toBe('closed');
   }
+
+  it.each(['day', 'week'] as const)(
+    'does not report zero cost for unpriced %s usage in the chart or range summary',
+    async (range) => {
+      const data = timeline(range);
+      data.totals.unpricedModels = ['synthetic-model'];
+      await show(data);
+      const controls = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+      await act(async () => controls[1]!.click());
+      const chart = container.querySelector('[data-usage-view-frame]')!;
+      expect(chart.textContent).toContain('—workspace.usage.noEstimate');
+      expect(container.querySelector('dl')!.textContent).not.toContain('$0');
+      expect(
+        [...chart.querySelectorAll('[role="gridcell"]')].at(-1)?.getAttribute('aria-label')
+      ).toContain('—');
+      expect(controls[1]!.textContent).toBe('workspace.usage.cost');
+
+      await show({ ...data, totals: { ...data.totals, unpricedModels: [] } });
+      expect(chart.textContent).toContain('$0.00workspace.usage.cost');
+      expect(container.querySelector('dl')!.textContent).toContain('$0.00');
+      await show({ ...data, totals: { ...data.totals, costUSD: 2 } });
+      expect(chart.textContent).toContain('$2.00workspace.usage.partialCost');
+    }
+  );
 
   it.each([
     ['week', 'day'],
@@ -299,6 +351,13 @@ describe('usage day selection across ranges', () => {
     expect(
       container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"] p')?.textContent
     ).toBe('Wed, Sep 30, 2026 · UTC');
+  });
+
+  it('marks an incomplete day even when the displayed range has no missing-price signal', async () => {
+    await show(timeline('month'));
+    await selectRangeCell('month');
+    const detail = container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"]')!;
+    expect(detail.textContent).toContain('workspace.usage.partialCost');
   });
 
   it('retains a selected day across 30d ↔ All and rejects a callback for another day', async () => {

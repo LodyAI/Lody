@@ -5,13 +5,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 
-import {
-  ClientSideConnection,
-  PROTOCOL_VERSION,
-  ndJsonStream,
-  type Client,
-} from '@agentclientprotocol/sdk';
+import { PROTOCOL_VERSION, ndJsonStream } from '@agentclientprotocol/sdk/unstable';
 import { describe, expect, it } from 'vitest';
+
+import { connectV1WireDriver } from '../src/agent/drivers/v1/v1-driver';
 
 import {
   KIMI_CODE_MIN_NODE_VERSION,
@@ -57,12 +54,15 @@ describe('locked Kimi ACP package', () => {
       });
 
       try {
-        const connection = new ClientSideConnection(
-          () => ({}) as Client,
+        const connection = connectV1WireDriver(
           ndJsonStream(
             Writable.toWeb(child.stdin),
             Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>
-          )
+          ),
+          {
+            sessionUpdate: async () => {},
+            requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+          }
         );
         const initialized = await connection.initialize({
           protocolVersion: PROTOCOL_VERSION,

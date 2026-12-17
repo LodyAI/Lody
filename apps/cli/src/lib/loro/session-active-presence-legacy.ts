@@ -41,7 +41,8 @@ export class SessionActivePresenceControllerLegacy {
     } = {}
   ) {
     const host = SessionPresenceHost.of({
-      publish: (id, status) => workspaceDocument.publishSessionPresence(id, machineId, status),
+      publish: (id, status, lastOutputAt) =>
+        workspaceDocument.publishSessionPresence(id, machineId, status, lastOutputAt),
       clear: (id) => workspaceDocument.clearSessionPresence(id),
       report: (event) => this.report(event),
     });

@@ -1,12 +1,37 @@
 import {
+  getCurrentPullRequestsByRepository,
+  resolveSessionPullRequests,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import {
   autoDeliverOptionsSchema,
   type AutomationContinuation,
+  type AutomationReceipt,
   type AutomationRuleDraft,
   type AutomationSettings,
 } from '@lody/shared/automations';
 import type { Delivery } from '../storage/ledger';
 import { automationIdentity, type AutomationLedger } from '../storage/ledger';
+import { pullRequestCheckpointId } from '../sources/pull-requests';
 import { DELIVERY_EVENT_TYPE } from './delivery';
+
+export const isQuotaRecoveryReceipt = (receipt: AutomationReceipt): boolean =>
+  receipt.event.type === 'provider.quota.exhausted' &&
+  receipt.rule.handler.kind === 'policy' &&
+  receipt.rule.handler.policy === 'recover-capacity';
+
+/**
+ * Quota recovery without fresh availability waits either until the recorded reset
+ * estimate (to trigger a single refresh query) or at the `Number.MAX_SAFE_INTEGER`
+ * sentinel until an explicit capacity push bumps `capacityWakeRevision`.
+ */
+export const quotaRecoveryRetryAt = (receipt: AutomationReceipt, now: number): number => {
+  const estimatedReset = receipt.event.data.retryAt;
+  return typeof estimatedReset === 'number' && estimatedReset > now
+    ? estimatedReset
+    : Number.MAX_SAFE_INTEGER;
+};
 
 /** Product behavior lives here. User programs only report a condition result. */
 export function internalPolicy({ rule, event }: Delivery): AutomationContinuation[] {
@@ -44,8 +69,6 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
       ];
     case 'auto-deliver':
       if (event.type !== DELIVERY_EVENT_TYPE || typeof event.data.step !== 'string') return [];
-      // Each request waits until the Session group is idle, and is dropped once the
-      // pull request has moved past the state that prompted it.
       return [
         {
           key: event.id,
@@ -101,10 +124,38 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
   return [];
 }
 
+const ARCHIVE_ENABLED_WITH_MERGED_PR = 'session.archive.enabled_with_merged_pr';
+
+function admitCurrentMergedPrs(
+  ledger: AutomationLedger,
+  meta: SessionMeta,
+  revision: number,
+  now: number
+): void {
+  for (const pr of getCurrentPullRequestsByRepository(resolveSessionPullRequests(meta))) {
+    if (pr.status !== 'merged') continue;
+    const observation = ledger.checkpoint(pullRequestCheckpointId(meta.id, pr.url));
+    if (observation?.data.status !== 'merged') continue;
+    ledger.publish({
+      id: automationIdentity(ARCHIVE_ENABLED_WITH_MERGED_PR, meta.id, revision, pr.url),
+      source: 'lody/archive-after-merge',
+      type: ARCHIVE_ENABLED_WITH_MERGED_PR,
+      version: 1,
+      subject: pr.url,
+      observedAt: now,
+      scope: { workspaceId: ledger.workspaceId, sessionId: meta.id },
+      data: { prUrl: pr.url },
+      provenance: 'command',
+      completeness: 'observed',
+      depth: 0,
+    });
+  }
+}
+
 const policies = {
   archiveAfterMerge: {
     policy: 'archive-after-merge',
-    event: 'github.pr.merged',
+    event: ['github.pr.merged', ARCHIVE_ENABLED_WITH_MERGED_PR],
     action: 'session.archive',
   },
   recoverCapacity: {
@@ -124,12 +175,24 @@ const policies = {
   },
 } as const;
 
+/** PR linkage lives on the owner meta; the scope stays the configuring Session. */
+export function sessionPullRequestOwnerMeta(meta: SessionMeta, owner?: SessionMeta): SessionMeta {
+  if (!meta.parentSessionId || resolveSessionPullRequests(meta).length > 0) return meta;
+  if (!owner || owner.id !== meta.parentSessionId) return meta;
+  return {
+    ...meta,
+    pullRequests: owner.pullRequests,
+    pullRequestState: owner.pullRequestState,
+  };
+}
+
 export function configureSessionPolicies(
   ledger: AutomationLedger,
   sessionId: string,
   userId: string,
   settings: AutomationSettings,
-  now: number
+  now: number,
+  meta?: SessionMeta
 ): void {
   for (const key of Object.keys(policies) as (keyof typeof policies)[]) {
     const value = settings[key];
@@ -164,7 +227,10 @@ export function configureSessionPolicies(
         maxDepth: 8,
       },
     };
-    ledger.upsert(draft, userId, now, ledger.rule(id)?.revision ?? 0);
+    const previous = ledger.rule(id);
+    const rule = ledger.upsert(draft, userId, now, previous?.revision ?? 0);
+    if (key === 'archiveAfterMerge' && rule.enabled && !previous?.enabled && meta?.id === sessionId)
+      admitCurrentMergedPrs(ledger, meta, rule.revision, now);
   }
 }
 

@@ -47,6 +47,16 @@ export function getSyncRetryability(
   return undefined;
 }
 
+/** Deterministic ACP run-config mismatch against a present, confirmed capability snapshot. */
+export class SessionRunConfigValidationError extends Error {
+  readonly category: 'permission' | 'agent_config';
+  constructor(message: string, category: 'permission' | 'agent_config' = 'agent_config') {
+    super(message);
+    this.name = 'SessionRunConfigValidationError';
+    this.category = category;
+  }
+}
+
 /** Freshness failed and the local replica cannot establish whether a selection is valid. */
 export class MachineFlockReadUnavailableError extends Data.TaggedError(
   'MachineFlockReadUnavailableError'

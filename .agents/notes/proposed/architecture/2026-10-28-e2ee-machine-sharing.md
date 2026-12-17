@@ -10,7 +10,7 @@ Intent and guarantees: [machine sharing Spec](../../../../specs/e2ee/machine-sha
 
 ## Abstract
 
-Machine ownership identifies who controls a machine but cannot authorize another member to execute on it. The proposed MVP retains private defaults and machine/project switches through a complete encrypted policy signed by the machine owner's active personal device. A ledger-qualified binding generation isolates removal/readmission from atomic key replacement: removal starts a new resource at revision one, so deleted policy history cannot block recovery or resurrect an old grant. Server CAS orders versions within each generation; A1 supplies inert codecs, generation evidence, authorization and DTOs while storage, host execution and UI remain separate. Unknown revocation latency against a server withholding current heads is not bounded by a short local cache; on 2026-10-28, the owner confirmed acceptance of trusting the server not to continuously withhold newer heads.
+Machine ownership identifies who controls a machine but cannot authorize another member to execute on it. The proposed MVP retains private defaults and machine/project switches through a complete encrypted policy signed by the machine owner's active personal device. A ledger-qualified binding generation isolates removal/readmission from atomic key replacement: removal starts a new resource at revision one, so deleted policy history cannot block recovery or resurrect an old grant. Server CAS orders versions within each generation; A1 supplies inert codecs, generation evidence, authorization and DTOs while storage, host execution and UI remain separate. Unknown revocation latency against a server withholding current heads is not bounded by a short local cache; on 2026-10-28, the owner confirmed acceptance of trusting the server not to continuously withhold newer heads. A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would sign the complete policy with a composite ML-DSA-65 + ECDSA-P384 control signature and carry the signer's key bundle inside the sealed frame, so the policy stays verifiable after its signer is revoked.
 
 ## Decision and alternatives
 
@@ -254,4 +254,4 @@ session-filtered delivery; E2EE members still retain content keys. Personal gran
 use `{sessionId, audience: {userId}, level: 'read'}` alongside team audiences and
 inherit only the same contained root. Only the machine owner manages either list.
 
-Ordinary Roost history supports team and individual read sharing. Encrypted Roost uses the same exact-session read authorization and revocable permits. The client requires the owning machine to advertise `e2eeRoostHistory` version 1 or later.
+Ordinary and encrypted Roost history sync directly over Loro Streams (`lody` for plaintext and `lody-ec` with `LSCE v2` `roost-update` for encrypted workspaces); encrypted Roost history RPC (`e2eeRoostHistory`, `session/history-read`, `session/history-write`) has been removed.

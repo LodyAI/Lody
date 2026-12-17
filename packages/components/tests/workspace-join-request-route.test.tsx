@@ -77,14 +77,15 @@ describe('WorkspaceJoinRequestRoute', () => {
     async (first) => {
       await initI18n('en');
       const offer = {
-        version: 1,
+        version: 2,
         workspaceId: 'team-a',
         genesisHash: '11'.repeat(32),
-        genesisRecordHex: 'abcd',
         endorser: '22'.repeat(32),
         token: '33'.repeat(32),
         mode: 'link',
         expiresAt: 9000000000000,
+        checkpointPosition: 0,
+        checkpointHash: '11'.repeat(32),
       };
       const next = { ...offer, workspaceId: 'team-b', token: '44'.repeat(32) };
       const props = (value: typeof offer) => ({
@@ -229,14 +230,15 @@ describe('WorkspaceJoinRequestRoute', () => {
   it('does not offer email-verification sign-out for an encrypted invitation while the session is optimistic or retrying', async () => {
     await initI18n('en');
     const offer = {
-      version: 1,
+      version: 2,
       workspaceId: 'team-a',
       genesisHash: '11'.repeat(32),
-      genesisRecordHex: 'abcd',
       endorser: '22'.repeat(32),
       token: '33'.repeat(32),
       mode: 'email',
       expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
     };
     mocks.token = offer.token;
     window.location.hash = 'e2ee=' + encodeURIComponent(JSON.stringify(offer));

@@ -5,12 +5,28 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
+import {
+  SessionFileXlsxRenderer,
+  XlsxSheetBar,
+} from '../src/components/sessions/session-file-xlsx-renderer';
 import Papa from 'papaparse';
 import { readXlsxSelectionClipboard } from '../src/components/sessions/session-file-xlsx-clipboard';
 import { createSpreadsheetClipboard } from '../src/components/sessions/session-file-spreadsheet-clipboard';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
+
+const worksheet = vi.hoisted(() => vi.fn());
+vi.mock('@extend-ai/react-xlsx', () => ({
+  setWasmSource: () => {},
+  useXlsxViewerController: worksheet,
+  XlsxViewer: () => (
+    <div role="grid">
+      <div role="gridcell" tabIndex={0} />
+    </div>
+  ),
+}));
 
 describe('spreadsheet clipboard', () => {
   it('preserves rectangular values in text and HTML without interpreting cell markup', () => {
@@ -76,6 +92,67 @@ describe('worker-backed XLSX clipboard', () => {
     ],
   });
 
+  it('copies a detached grid selection as text and HTML on Ctrl+C', async ({ onTestFinished }) => {
+    const frame = document.createElement('iframe');
+    document.body.appendChild(frame);
+    onTestFinished(() => frame.remove());
+    const popup = frame.contentDocument!.defaultView!;
+    const formats = new Map<string, string>();
+    const written = Promise.withResolvers<void>();
+    class SheetItem {
+      constructor(readonly data: Record<string, Promise<Blob>>) {}
+    }
+    Object.defineProperty(popup, 'ClipboardItem', { value: SheetItem });
+    Object.defineProperty(popup.navigator, 'clipboard', {
+      value: {
+        write: async ([item]: SheetItem[]) => {
+          for (const [type, value] of Object.entries(item.data)) {
+            const reader = new popup.FileReader();
+            const text = new Promise<string>((resolve, reject) => {
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(reader.error);
+            });
+            reader.readAsText(await value);
+            formats.set(type, await text);
+          }
+          written.resolve();
+        },
+      },
+    });
+    worksheet.mockReturnValue({ ...controller(), tabs: [] });
+    const root = createRoot(popup.document.body);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    onTestFinished(() => {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+      worksheet.mockReset();
+    });
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <PopupWindowShell title="Workbook" target={{ host: 'browser', popup }}>
+            <SessionFileXlsxRenderer buffer={new ArrayBuffer(0)} path="report.xlsx" />
+          </PopupWindowShell>,
+          testI18n
+        )
+      )
+    );
+    const cell = popup.document.querySelector('[role="gridcell"]')!;
+    await act(async () => {
+      const key = new popup.KeyboardEvent('keydown', {
+        key: 'c',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      cell.dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(true);
+      await written.promise;
+    });
+    expect(formats.get('text/plain')).toContain('R&D\t\t125,000.00');
+    expect(formats.get('text/html')).toContain('R&amp;D</td>');
+  });
+
   it('copies formatted and cached formula values with rectangular blanks from a worker', async () => {
     const data = await readXlsxSelectionClipboard(controller());
     expect(Papa.parse(data.text, { delimiter: '\t' }).data).toEqual([
@@ -111,7 +188,74 @@ describe('worker-backed XLSX clipboard', () => {
   });
 });
 
-describe('video preview lifecycle', () => {
+describe('XLSX worksheet switcher', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('switches the active worksheet tab and hides the sheet menu for single-sheet workbooks', async () => {
+    const selected: number[] = [];
+    const tabs = [
+      { id: 'sheet-0', index: 0, kind: 'sheet' as const, name: 'Revenue', sheetIndex: 0 },
+      { id: 'sheet-1', index: 1, kind: 'sheet' as const, name: 'Expenses', sheetIndex: 1 },
+      { id: 'sheet-2', index: 2, kind: 'sheet' as const, name: 'Summary', sheetIndex: 2 },
+    ];
+    const renderBar = async (activeTabIndex: number, currentTabs = tabs) => {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(XlsxSheetBar, {
+              controller: {
+                tabs: currentTabs,
+                activeTabIndex,
+                setActiveTabIndex: (index: number) => {
+                  selected.push(index);
+                },
+              },
+            }),
+            testI18n
+          )
+        )
+      );
+    };
+
+    await renderBar(0, [tabs[0]!]);
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="All sheets"]')).toBeNull();
+
+    await renderBar(0);
+    expect(container.querySelector('button[aria-label="All sheets"]')).not.toBeNull();
+    const tabButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabButtons.map((tab) => tab.textContent)).toEqual(['Revenue', 'Expenses', 'Summary']);
+    expect(tabButtons[0]!.getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => tabButtons[2]!.click());
+    expect(selected).toEqual([2]);
+
+    await renderBar(2);
+    const updatedTabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(updatedTabs[0]!.getAttribute('aria-selected')).toBe('false');
+    expect(updatedTabs[2]!.getAttribute('aria-selected')).toBe('true');
+
+    await renderBar(0, []);
+    expect(container.querySelector('[data-xlsx-sheet-bar]')).toBeNull();
+  });
+});
+
+describe('media preview lifecycle', () => {
   let container: HTMLDivElement;
   let root: Root;
   const blobs = new Map<string, Blob>();
@@ -149,6 +293,36 @@ describe('video preview lifecycle', () => {
     expect(blobs.size).toBe(0);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('plays only the supplied audio range on demand and releases its source on hide', async () => {
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4).subarray(1, 4);
+    const render = async (active: boolean) => {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(SessionFileBinaryPreview, { path: 'track.M4A', bytes, active }),
+            testI18n
+          )
+        )
+      );
+    };
+    await render(true);
+    const audio = container.querySelector('audio')!;
+    expect(audio.controls).toBe(true);
+    expect(audio.autoplay).toBe(false);
+    expect(blobs.get(audio.src)).toMatchObject({ type: 'audio/mp4', size: 3 });
+    Object.defineProperty(audio, 'paused', { configurable: true, value: false });
+    await render(false);
+    expect(audio.paused).toBe(true);
+    expect(audio.hasAttribute('src')).toBe(false);
+    expect(blobs.size).toBe(0);
+    await render(true);
+    await act(async () => {
+      container.querySelector('audio')!.dispatchEvent(new Event('error'));
+    });
+    expect(container.querySelector('audio')).toBeNull();
+    expect(container.textContent).toContain('Binary file');
   });
 
   it('uses complete WebM bytes and disposes the player when hidden or replaced', async () => {

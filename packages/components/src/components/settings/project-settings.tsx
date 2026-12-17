@@ -1,13 +1,25 @@
-import { control, corner, duration, ease, radius, radius as sharedRadius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
+import { ProjectPluginSettings } from '../../plugins/shell-surfaces';
+import {
+  control,
+  corner,
+  duration,
+  ease,
+  radius,
+  radius as sharedRadius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { useGitLabProjects } from '@/hooks/use-gitlab-machine-repos';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import type { TFunction } from 'i18next';
 import { formatDistanceToNow, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import {
   AlertCircle,
   BrushCleaning,
@@ -19,6 +31,7 @@ import {
   FolderPlus,
   Folders,
   Github,
+  Gitlab,
   Info,
   LockKeyhole,
   Plus,
@@ -41,6 +54,7 @@ import {
   type LocalProjectHistorySyncSummary,
   type LocalProjectMeta,
   type MachineId,
+  type McpServerId,
   type WorktreeCleanupScriptConfig,
   type WorktreeSetupScriptConfig,
   type WorktreeSetupShell,
@@ -87,6 +101,7 @@ import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -96,6 +111,7 @@ import {
   AddLocalProjectDialogContainer,
   useAddLocalProjectMachines,
 } from '@/components/local-projects/add-local-project-dialog-container';
+import { canAddProjectsToPickerMachine } from '@/components/local-projects/use-remote-directory-picker';
 import { ProjectSkillsTab } from './project-skills-tab';
 import { ProjectDefaultMcpTab } from './project-default-mcp-tab';
 import type {
@@ -104,9 +120,37 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
+
+export type LocalProjectSharingState =
+  | { readonly kind: 'workspace_cloud_shared' }
+  | {
+      readonly kind: 'preparing';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+    }
+  | {
+      readonly kind: 'toggleable';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+      readonly isUpdating: boolean;
+    };
+
+export function isLocalProjectSharingEnabled(sharing: LocalProjectSharingState): boolean {
+  return sharing.kind === 'workspace_cloud_shared' ? true : sharing.sharedWithTeam;
+}
+
+export function CloudMachineSharedBadge() {
+  const { t } = useTranslation();
+  return (
+    <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
+      {t('workspace.projects.shareState.shared', 'Shared')}
+    </Badge>
+  );
+}
 
 export type ProjectSettingsRow = {
   key: string;
@@ -118,12 +162,8 @@ export type ProjectSettingsRow = {
      projects only edit this shell; the value drives which textarea we show. */
   shell: WorktreeSetupShell;
   project: LocalProjectMeta;
-  sharedWithTeam: boolean;
-  /** Sharing status of the machine that owns this project, if known. */
-  machineSharedWithTeam?: boolean;
+  sharing: LocalProjectSharingState;
   conversationCount: number;
-  isUpdating: boolean;
-  canUpdateSharing: boolean;
   worktreeSetup: WorktreeSetupScriptConfig;
   isWorktreeSetupLoading: boolean;
   isWorktreeSetupSaving: boolean;
@@ -234,9 +274,12 @@ export type ProjectSettingsViewProps = {
   /** Opens the folder picker; a machine id pre-selects that machine. */
   onAddLocalProject?: (machineId?: MachineId | null) => void;
   onAddGitHubProject?: () => void;
-  onOpenGitHubSettings?: () => void;
+  onAddGitLabProject?: (machineId?: MachineId, instanceId?: string) => void;
+  onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
   /** Opens Settings > MCP, where the workspace catalog a project draws on is managed. */
-  onOpenMcpSettings?: () => void;
+  onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
+  /** Opens Settings > Agents on the owning machine. */
+  onOpenAgentSettings?: (machineId: MachineId) => void;
   /** Opens Settings > Machines focused on the owning machine. */
   onOpenMachineSettings?: (machineId: MachineId) => void;
   canRemoveLocalProject?: (row: ProjectSettingsRow) => boolean;
@@ -963,7 +1006,7 @@ export function ProjectSettingsComponent({
   const addableMachines = useMemo<AddableProjectMachine[]>(
     () =>
       pickerMachines
-        .filter((machine) => machine.canAddProjects)
+        .filter((machine) => canAddProjectsToPickerMachine(machine))
         .map((machine) => ({
           machineId: machine.id,
           machineName: machine.name,
@@ -1006,7 +1049,7 @@ export function ProjectSettingsComponent({
       const [owner] = repo.repoFullName.split('/');
       const ownerName = owner?.trim() || 'GitHub';
       const row: GithubProjectSettingsRow = {
-        key: `github:${repo.repoFullName}`,
+        key: getGithubProjectKey(repo.repoFullName),
         owner: ownerName,
         repoFullName: repo.repoFullName,
         name: repo.name,
@@ -1050,16 +1093,37 @@ export function ProjectSettingsComponent({
     await saveGithubWorktreeCleanup(row.repoFullName, config);
   };
 
-  const handleOpenMcpSettings = useCallback(() => openSettings('mcp'), [openSettings]);
+  const handleOpenMcpSettings = useCallback(
+    (target?: { serverId?: McpServerId; machineId?: MachineId }) =>
+      openSettings('mcp', {
+        machineId: target?.machineId,
+        ...(target?.serverId
+          ? {
+              action: { kind: 'settings' as const, tab: 'mcp' as const, serverId: target.serverId },
+            }
+          : {}),
+      }),
+    [openSettings]
+  );
   const handleOpenMachineSettings = useCallback(
     (machineId: MachineId) => openSettings('machines', { machineId }),
     [openSettings]
   );
+  const handleOpenAgentSettings = useCallback(
+    (machineId: MachineId) => openSettings('agents', { machineId }),
+    [openSettings]
+  );
 
-  const handleAddGitHubProject = useCallback(() => {
-    if (!workspaceSlug) return;
-    openSettings('github');
-  }, [openSettings, workspaceSlug]);
+  const handleOpenGitHubSettings = useCallback(
+    (target?: { repoFullName?: string }) => {
+      if (!workspaceSlug) return;
+      openSettings(
+        'github',
+        target?.repoFullName ? { projectKey: getGithubProjectKey(target.repoFullName) } : undefined
+      );
+    },
+    [openSettings, workspaceSlug]
+  );
 
   const onlineMachineIds = useOnlineMachineIds();
   const visibleMachineIds = useMemo(() => sections.map((section) => section.machineId), [sections]);
@@ -1126,9 +1190,16 @@ export function ProjectSettingsComponent({
         onGithubWorktreeCleanupChange={onGithubWorktreeCleanupChange}
         addableMachines={addableMachines}
         onAddLocalProject={handleAddLocalProject}
-        onAddGitHubProject={workspaceSlug ? handleAddGitHubProject : undefined}
-        onOpenGitHubSettings={workspaceSlug ? handleAddGitHubProject : undefined}
+        onAddGitLabProject={
+          workspaceSlug
+            ? (machineId, instanceId) =>
+                openSettings('github', { machineId, projectKey: 'gitlab:' + (instanceId ?? '') })
+            : undefined
+        }
+        onAddGitHubProject={workspaceSlug ? () => handleOpenGitHubSettings() : undefined}
+        onOpenGitHubSettings={workspaceSlug ? handleOpenGitHubSettings : undefined}
         onOpenMcpSettings={handleOpenMcpSettings}
+        onOpenAgentSettings={handleOpenAgentSettings}
         onOpenMachineSettings={handleOpenMachineSettings}
         canRemoveLocalProject={canRemoveLocalProject}
         onRequestRemoveLocalProject={handleRequestRemoveLocalProject}
@@ -1172,8 +1243,10 @@ function ProjectSettingsDesktop({
   addableMachines,
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onOpenGitHubSettings,
   onOpenMcpSettings,
+  onOpenAgentSettings,
   onOpenMachineSettings,
   canRemoveLocalProject,
   onRequestRemoveLocalProject,
@@ -1190,6 +1263,7 @@ function ProjectSettingsDesktop({
   const onlineMachineIds = useOnlineMachineIds();
   const localMachineId = useAtomValue(localMachineIdAtom);
 
+  const { forMachine } = useGitLabProjects();
   const totalProjects = sections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = githubSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalCount = totalProjects + totalGithubProjects + multiRepoProjects.length;
@@ -1236,25 +1310,19 @@ function ProjectSettingsDesktop({
       setEditingProjectKey(initialProjectKey ?? null);
     }
   }, [initialProjectKey]);
-  const rawEditingProject =
+  const editingProject =
     allSelections.find((selection) => selection.key === editingProjectKey) ?? null;
-  const editingProject = useMemo<ProjectSettingsSelection | null>(() => {
-    if (!rawEditingProject || rawEditingProject.kind !== 'local') return rawEditingProject;
-    if (rawEditingProject.row.machineSharedWithTeam !== undefined) return rawEditingProject;
-    const section = sections.find((entry) => entry.machineId === rawEditingProject.row.machineId);
-    if (!section) return rawEditingProject;
-    return {
-      ...rawEditingProject,
-      row: { ...rawEditingProject.row, machineSharedWithTeam: section.sharedWithTeam },
-    };
-  }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
-    onAddLocalProject || onAddGitHubProject ? (
+    onAddLocalProject || onAddGitHubProject || onAddGitLabProject ? (
       <ProjectAddMenu
         onAddLocalProject={onAddLocalProject ? () => onAddLocalProject() : undefined}
         onAddGitHubProject={onAddGitHubProject}
+        onAddGitLabProject={
+          onAddGitLabProject ? () => onAddGitLabProject(initialMachineId ?? undefined) : undefined
+        }
         onCreateMultiRepoProject={onCreateMultiRepoProject}
         variant="secondary"
       />
@@ -1279,8 +1347,24 @@ function ProjectSettingsDesktop({
     onWorktreeCleanupChange,
     onGithubWorktreeSetupChange,
     onGithubWorktreeCleanupChange,
-    onOpenGitHubSettings,
-    onOpenMcpSettings,
+    onOpenGitHubSettings: onOpenGitHubSettings
+      ? (target?: { repoFullName?: string }) => {
+          setEditingProjectKey(null);
+          onOpenGitHubSettings(target);
+        }
+      : undefined,
+    onOpenMcpSettings: onOpenMcpSettings
+      ? (target?: { serverId?: McpServerId; machineId?: MachineId }) => {
+          setEditingProjectKey(null);
+          onOpenMcpSettings(target);
+        }
+      : undefined,
+    onOpenAgentSettings: onOpenAgentSettings
+      ? (machineId: MachineId) => {
+          setEditingProjectKey(null);
+          onOpenAgentSettings(machineId);
+        }
+      : undefined,
     onOpenMachineSettings: onOpenMachineSettings
       ? (machineId: MachineId) => {
           setEditingProjectKey(null);
@@ -1329,7 +1413,7 @@ function ProjectSettingsDesktop({
               <p {...stylex.props(styles.pageSubtitle)}>
                 {t(
                   'workspace.projects.settingsSubtitle',
-                  'Local folders and GitHub repositories available in this workspace.'
+                  'Local folders, GitHub repositories and GitLab projects in this workspace.'
                 )}
               </p>
             </div>
@@ -1354,6 +1438,7 @@ function ProjectSettingsDesktop({
             {machineEntries.map((machine) => {
               const rows =
                 sections.find((section) => section.machineId === machine.machineId)?.rows ?? [];
+              const gitlabProjects = onAddGitLabProject ? forMachine(machine.machineId) : [];
               const boundProjects = multiRepoProjects.filter(
                 (project) => project.boundMachineId === machine.machineId
               );
@@ -1377,8 +1462,24 @@ function ProjectSettingsDesktop({
                     else sectionRefs.current.delete(machine.machineId);
                   }}
                 >
-                  <CompactSection title={machine.machineName} description={status} boxed>
-                    {rows.length === 0 && boundProjects.length === 0 ? (
+                  <CompactSection
+                    title={machine.machineName}
+                    description={status}
+                    boxed
+                    headerRight={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="small"
+                        onClick={() => onOpenMachineSettings?.(machine.machineId)}
+                      >
+                        {t('workspace.projects.machineSettings', 'Machine settings')}
+                      </Button>
+                    }
+                  >
+                    {rows.length === 0 &&
+                    boundProjects.length === 0 &&
+                    gitlabProjects.length === 0 ? (
                       <p {...stylex.props(surface.cardNote)}>
                         {t(
                           'workspace.projects.machineEmpty',
@@ -1392,7 +1493,7 @@ function ProjectSettingsDesktop({
                           title={row.project.name}
                           icon={Folder}
                           caption={projectPathTail(row.project.rootPath)}
-                          shared={row.sharedWithTeam}
+                          shared={isLocalProjectSharingEnabled(row.sharing)}
                           conversationCount={row.conversationCount}
                           removalState={localProjectRemovalStateByKey?.get(row.key) ?? null}
                           canRemove={canRemoveLocalProject?.(row) === true}
@@ -1401,6 +1502,15 @@ function ProjectSettingsDesktop({
                         />
                       ))
                     )}
+                    {gitlabProjects.map(({ instanceId, remoteRepo }) => (
+                      <ProjectLine
+                        key={JSON.stringify([instanceId, remoteRepo.repoPath])}
+                        title={remoteRepo.repoPath}
+                        icon={Gitlab}
+                        caption={remoteRepo.baseUrl}
+                        onOpen={() => onAddGitLabProject?.(machine.machineId, instanceId)}
+                      />
+                    ))}
                     {boundProjects.map(multiRepoLine)}
                   </CompactSection>
                 </div>
@@ -1430,10 +1540,10 @@ function ProjectSettingsDesktop({
                       type="button"
                       variant="ghost"
                       size="small"
-                      onClick={onOpenGitHubSettings}
+                      onClick={() => onOpenGitHubSettings()}
                     >
                       <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                     </Button>
                   ) : null
                 }
@@ -1451,6 +1561,13 @@ function ProjectSettingsDesktop({
             ))}
           </div>
         )}
+        {/* Once GitHub repositories are listed, their section's own button leads
+            to the connection, so the row would only repeat it. */}
+        {githubSubpage.length > 0 && githubSections.length === 0 ? (
+          <CompactSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
+            <SettingsSubpageRow tabId="github" />
+          </CompactSection>
+        ) : null}
       </div>
       <Dialog.Root
         open={editingProject != null}
@@ -1469,7 +1586,7 @@ function ProjectSettingsDesktop({
           <Dialog.Description className={stylex.props(styles.srOnly).className}>
             {t(
               'workspace.projects.settingsSubtitle',
-              'Local folders and GitHub repositories available in this workspace.'
+              'Local folders, GitHub repositories and GitLab projects in this workspace.'
             )}
           </Dialog.Description>
           {editingProject ? (
@@ -1577,12 +1694,14 @@ function ProjectLine({
 function ProjectAddMenu({
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onCreateMultiRepoProject,
   size,
   variant,
 }: {
   readonly onAddLocalProject?: () => void;
   readonly onAddGitHubProject?: () => void;
+  readonly onAddGitLabProject?: () => void;
   readonly onCreateMultiRepoProject?: () => void;
   readonly size?: ButtonProps['size'];
   readonly variant?: ButtonProps['variant'];
@@ -1592,7 +1711,12 @@ function ProjectAddMenu({
   // Like every catalog's add action, it names what it adds. With one way in it
   // is that way; a menu of one item would be a second click for nothing. The
   // folder dialog asks which machine, so a source needs no add of its own.
-  if (onAddLocalProject && !onAddGitHubProject && !onCreateMultiRepoProject) {
+  if (
+    onAddLocalProject &&
+    !onAddGitHubProject &&
+    !onAddGitLabProject &&
+    !onCreateMultiRepoProject
+  ) {
     return (
       <Button
         type="button"
@@ -1637,6 +1761,11 @@ function ProjectAddMenu({
             </span>
           </Menu.Item>
         ) : null}
+        {onAddGitLabProject ? (
+          <Menu.Item icon={Gitlab} onClick={onAddGitLabProject}>
+            {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+          </Menu.Item>
+        ) : null}
         {onCreateMultiRepoProject ? (
           <Menu.Item icon={Folders} onClick={() => onCreateMultiRepoProject()}>
             <span {...stylex.props(styles.menuText)}>
@@ -1671,6 +1800,7 @@ function ProjectWindow({
   onGithubWorktreeCleanupChange,
   onOpenGitHubSettings,
   onOpenMcpSettings,
+  onOpenAgentSettings,
   onOpenMachineSettings,
   canRemoveLocalProject,
   onRequestRemoveLocalProject,
@@ -1689,8 +1819,9 @@ function ProjectWindow({
       row: GithubProjectSettingsRow,
       config: WorktreeCleanupScriptConfig
     ) => Promise<void>;
-    onOpenGitHubSettings?: () => void;
-    onOpenMcpSettings?: () => void;
+    onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
+    onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
+    onOpenAgentSettings?: (machineId: MachineId) => void;
     onOpenMachineSettings?: (machineId: MachineId) => void;
     canRemoveLocalProject?: (row: ProjectSettingsRow) => boolean;
     onRequestRemoveLocalProject?: (row: ProjectSettingsRow) => void;
@@ -1701,6 +1832,8 @@ function ProjectWindow({
   }) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const workspaceSecurity = useWorkspaceSecurityContext(workspaceId);
+  const legacyQueriesEnabled = workspaceSecurity.mode === 'plaintext';
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1772,15 +1905,31 @@ function ProjectWindow({
   const locationHead = locationCut > 0 ? trimmedLocation.slice(0, locationCut) : '';
   const locationTail = locationCut > 0 ? trimmedLocation.slice(locationCut) : trimmedLocation;
 
+  const openMachineSettingsButton =
+    localRow && onOpenMachineSettings ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size="mini"
+        onClick={() => onOpenMachineSettings(localRow.machineId)}
+      >
+        {t('workspace.projects.openMachineSettings', 'Open {{machine}} settings', {
+          machine: localRow.machineName,
+        })}
+      </Button>
+    ) : null;
   const offlineNote =
     localRow && !machineReachable ? (
-      <p {...stylex.props(win.note)}>
-        {t(
-          'workspace.projects.selectedMachineOffline',
-          '{{name}} is offline. Worktree setup and skills will load when it comes online.',
-          { name: localRow.machineName }
-        )}
-      </p>
+      <div {...stylex.props(win.note, win.noteWithAction)}>
+        <span>
+          {t(
+            'workspace.projects.selectedMachineOffline',
+            '{{name}} is offline. Worktree setup and skills will load when it comes online.',
+            { name: localRow.machineName }
+          )}
+        </span>
+        {openMachineSettingsButton}
+      </div>
     ) : null;
 
   // Only Conversations needs a lead: the other pages' tab names and their
@@ -1824,11 +1973,12 @@ function ProjectWindow({
             kind: 'local',
             currentUserId,
             machineOwnerUserId: localRow.machineOwnerUserId ?? null,
+            workspaceMode: workspaceSecurity.mode,
           }
         : // A GitHub project is listed here only while its repository is
           // connected to the workspace.
           { kind: 'github', currentUserId, repoInWorkspace: githubRow != null },
-    [currentUserId, githubRow, localRow]
+    [currentUserId, githubRow, localRow, workspaceSecurity.mode]
   );
 
   return (
@@ -1855,7 +2005,19 @@ function ProjectWindow({
                   {...stylex.props(win.statusDot, machineReachable && win.statusDotOnline)}
                 />
                 <span {...stylex.props(win.headMachine)}>
-                  {localRow.machineName} ·{' '}
+                  {onOpenMachineSettings ? (
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="mini"
+                      onClick={() => onOpenMachineSettings(localRow.machineId)}
+                    >
+                      {localRow.machineName}
+                    </Button>
+                  ) : (
+                    localRow.machineName
+                  )}{' '}
+                  ·{' '}
                   {machineReachable
                     ? t('workspace.machines.online', 'Online')
                     : t('workspace.machines.offline', 'Offline')}
@@ -1885,6 +2047,7 @@ function ProjectWindow({
           {page === 'conversations' && localRow ? (
             <ConversationsPage
               row={localRow}
+              onOpenAgentSettings={onOpenAgentSettings}
               onSyncHistory={onSyncHistory}
               onImportHistory={onImportHistory}
               onResolveHistoryConflict={onResolveHistoryConflict}
@@ -1892,6 +2055,13 @@ function ProjectWindow({
             />
           ) : (
             <div {...withClassName(stylex.props(win.pageBody), SCROLLBAR_CLASS)}>
+              {page === 'general' && workspaceId && localRow && (
+                <ProjectPluginSettings
+                  workspaceId={workspaceId}
+                  machineId={localRow.machineId}
+                  projectId={localRow.project.id}
+                />
+              )}
               {page === 'general' && localRow ? (
                 <>
                   {offlineNote}
@@ -1922,6 +2092,7 @@ function ProjectWindow({
                   </CompactSection>
                   <ProjectShareControl
                     row={localRow}
+                    ordinarySharing={legacyQueriesEnabled}
                     onSharedWithTeamChange={onSharedWithTeamChange}
                     onOpenMachineSettings={onOpenMachineSettings}
                   />
@@ -1971,12 +2142,11 @@ function ProjectWindow({
                         type="button"
                         variant="secondary"
                         size="small"
-                        onClick={onOpenGitHubSettings}
+                        onClick={() =>
+                          onOpenGitHubSettings({ repoFullName: githubRow.repoFullName })
+                        }
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>
@@ -2056,17 +2226,25 @@ function ProjectWindow({
               {page === 'skills' ? (
                 localRow && !machineReachable ? (
                   <CompactSection>
-                    <p {...stylex.props(surface.cardNote)}>
-                      {t(
-                        'workspace.projects.machineUnreachable',
-                        'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
-                      )}
-                    </p>
+                    <div {...stylex.props(surface.cardNote, win.noteWithAction)}>
+                      <span>
+                        {t(
+                          'workspace.projects.machineUnreachable',
+                          'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
+                        )}
+                      </span>
+                      {openMachineSettingsButton}
+                    </div>
                   </CompactSection>
                 ) : (
                   <CompactSection>
                     <div {...stylex.props(styles.cardLine)}>
-                      <ProjectSkillsTab source={skillsSource} />
+                      <ProjectSkillsTab
+                        source={skillsSource}
+                        machineId={localRow?.machineId}
+                        machineName={localRow?.machineName}
+                        onOpenMachineSettings={onOpenMachineSettings}
+                      />
                     </div>
                   </CompactSection>
                 )
@@ -2077,7 +2255,15 @@ function ProjectWindow({
                   key={`${defaultMcpTarget.workspaceId}:${localRow?.key ?? githubRow?.key ?? ''}`}
                   target={defaultMcpTarget}
                   access={defaultMcpAccess}
-                  onManageMcp={onOpenMcpSettings}
+                  onManageMcp={
+                    onOpenMcpSettings
+                      ? (target) =>
+                          onOpenMcpSettings({
+                            machineId: localRow?.machineId,
+                            serverId: target?.serverId,
+                          })
+                      : undefined
+                  }
                 />
               ) : null}
             </div>
@@ -2112,6 +2298,7 @@ const historyStatusOf = (session: LocalProjectHistoryCatalogItem): HistoryStatus
  */
 function ConversationsPage({
   row,
+  onOpenAgentSettings,
   onSyncHistory,
   onImportHistory,
   onResolveHistoryConflict,
@@ -2123,9 +2310,9 @@ function ConversationsPage({
   | 'onImportHistory'
   | 'onResolveHistoryConflict'
   | 'onHistorySelectionChange'
->) {
+> & { onOpenAgentSettings?: (machineId: MachineId) => void }) {
   const { t, i18n } = useTranslation();
-  const localeObj: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const localeObj: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
   const states = row.historyImports.filter((state) => state.canSync || state.catalog);
   const [providerKey, setProviderKey] = useState<string | null>(states[0]?.providerKey ?? null);
@@ -2162,6 +2349,16 @@ function ConversationsPage({
               'No agents detected on this machine yet. Conversation sync becomes available once an ACP agent has run here.'
             )}
           </p>
+          {onOpenAgentSettings ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => onOpenAgentSettings(row.machineId)}
+            >
+              {t('workspace.projects.configureAgents', 'Configure agents')}
+            </Button>
+          ) : null}
         </div>
       </div>
     );
@@ -2574,6 +2771,13 @@ const win = stylex.create({
     paddingBottom: space[6],
   },
   note: { margin: 0, fontSize: '12px', lineHeight: 1.45, color: colors.secondaryLabel },
+  noteWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   mono: { fontFamily: MONO, overflowWrap: 'anywhere' },
   value: { fontSize: '0.9em', color: colors.secondaryLabel },
   shareWarningHelper: {
@@ -2697,10 +2901,12 @@ function revealProjectPath(path: string, t: TFunction) {
 
 export function ProjectShareControl({
   row,
+  ordinarySharing = true,
   onSharedWithTeamChange,
   onOpenMachineSettings,
 }: {
   readonly row: ProjectSettingsRow;
+  readonly ordinarySharing?: boolean;
   readonly onSharedWithTeamChange?: (
     row: ProjectSettingsRow,
     sharedWithTeam: boolean
@@ -2709,23 +2915,41 @@ export function ProjectShareControl({
 }) {
   const { t } = useTranslation();
   // Sharing is a cloud team surface; hide the control entirely on the local
-  // (open-source) platform instead of rendering a permanently disabled switch.
+  // (open-source) platform or encrypted workspaces (which use E2EE machine sharing).
   const teamSharingAvailable = useAppCapability('teamSharing');
 
-  if (!teamSharingAvailable) {
+  if (!teamSharingAvailable || !ordinarySharing) {
     return null;
   }
 
   const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
+  if (row.sharing.kind === 'workspace_cloud_shared') {
+    return (
+      <CompactSection>
+        <CompactRow
+          label={toggleLabel}
+          helper={t(
+            'workspace.projects.shareCloudMachineAlwaysShared',
+            'Folders on a workspace cloud machine are open to all workspace members.'
+          )}
+        >
+          <CloudMachineSharedBadge />
+        </CompactRow>
+      </CompactSection>
+    );
+  }
+  const { sharing } = row;
+  const isToggleable = sharing.kind === 'toggleable';
+  const isUpdating = isToggleable && sharing.isUpdating;
   const machineName = row.machineName;
-  const machinePrivate = row.machineSharedWithTeam === false;
-  const blockedByPrivateMachine = row.canUpdateSharing && row.sharedWithTeam && machinePrivate;
+  const machinePrivate = !sharing.machineSharedWithTeam;
+  const blockedByPrivateMachine = isToggleable && sharing.sharedWithTeam && machinePrivate;
 
-  const statusBadge = !row.canUpdateSharing ? null : blockedByPrivateMachine ? (
+  const statusBadge = !isToggleable ? null : blockedByPrivateMachine ? (
     <Badge tone="warning" icon={<AlertCircle {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.machinePrivate', 'Machine private')}
     </Badge>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.shared', 'Shared')}
     </Badge>
@@ -2735,7 +2959,7 @@ export function ProjectShareControl({
     </Badge>
   );
 
-  const helper = !row.canUpdateSharing ? (
+  const helper = !isToggleable ? (
     t(
       'workspace.projects.sharePreparing',
       'Sharing will be available when this machine finishes connecting.'
@@ -2762,7 +2986,7 @@ export function ProjectShareControl({
         </Button>
       ) : null}
     </div>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     t(
       'workspace.projects.shareEnabledSummary',
       'Teammates can open and continue conversations in this project.'
@@ -2793,13 +3017,13 @@ export function ProjectShareControl({
         info={info}
         helper={helper}
         helperBlock={blockedByPrivateMachine}
-        disabled={!row.canUpdateSharing}
+        disabled={!isToggleable}
       >
-        {row.isUpdating ? <Spinner size="small" /> : null}
+        {isUpdating ? <Spinner size="small" /> : null}
         {statusBadge}
         <Switch
-          checked={row.sharedWithTeam}
-          disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+          checked={sharing.sharedWithTeam}
+          disabled={isUpdating || !isToggleable || !onSharedWithTeamChange}
           aria-label={toggleLabel}
           onCheckedChange={(checked) => {
             void onSharedWithTeamChange?.(row, checked);
@@ -2889,9 +3113,7 @@ function scriptSetsEphemeralEnv(shell: WorktreeSetupShell, script: string): bool
 }
 
 function getWorktreeScriptEnvDocsUrl(language: string | undefined): string {
-  const isChinese = language?.toLowerCase().startsWith('zh') ?? false;
-  const path = isChinese ? '/zh/docs/worktrees' : '/docs/worktrees';
-  return `https://lody.ai${path}#available-environment-variables`;
+  return `${getSiteLocalizedUrl('/docs/worktrees', language, 'https://lody.ai')}#available-environment-variables`;
 }
 
 export function WorktreeSetupEditor({
@@ -3111,7 +3333,7 @@ export function ProjectHistoryImportPanel({
   onHistorySelectionChange,
 }: ProjectHistoryImportPanelProps) {
   const { t, i18n } = useTranslation();
-  const localeObj: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const localeObj: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
   const providerLabel = state.providerLabel ?? getHistoryProviderLabel(state.provider);
   const catalogSessions = state.catalog?.sessions ?? [];

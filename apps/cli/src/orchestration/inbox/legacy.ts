@@ -21,12 +21,13 @@ export const operationInboxLegacy = (options: {
   launch(batch: InboxBatch): Promise<void>;
   report(cause: unknown): void;
   quiesce?(): void;
+  onDepthLimited?(): void;
   openRecoveryRepository?(): { sql: InboxSqlite; close(): void };
 }) => {
   const queries = makeInboxQueries(options.sql);
   const dependencies = Layer.merge(
     Layer.merge(
-      inboxRepositoryLayer(options.sql, options.ownsConnection !== false),
+      inboxRepositoryLayer(options.sql, options.ownsConnection !== false, options.onDepthLimited),
       executionMembersLayer(options.sql)
     ),
     Layer.succeed(InboxExecution, {
@@ -113,6 +114,8 @@ export const operationInboxLegacy = (options: {
           return owner.failure;
         },
         members: () => runtime.runPromise(owner.members),
+        sources: () => runtime.runPromise(owner.sources),
+        narrow: (drop: readonly number[]) => runtime.runPromise(owner.narrow(drop)),
         adopt: (next: InboxInput, update: () => void) =>
           runtime.runPromise(owner.adopt(next, update)),
         register: (resource: ExecutionResource) => runtime.runSync(owner.register(resource)),

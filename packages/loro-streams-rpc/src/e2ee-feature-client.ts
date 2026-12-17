@@ -1,12 +1,16 @@
+import { isPluginMachineRequest, pluginMethods } from '@lody/shared/plugins/machine-rpc';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
-import { IosSimulatorResponseSchema, AndroidEmulatorResponseSchema } from '@lody/shared';
-import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
+import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared/code-collab';
+import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
+import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
+import type { RpcBinding } from './e2ee-client';
 import {
   E2eeFeatureInputSchema,
   e2eeFeatureTarget,
+  isE2eeSharedPluginRequest,
   isE2eeFeatureMethod,
   isE2eeReadQuery,
   type E2eeFeatureInput,
@@ -43,12 +47,17 @@ type OpenedFeature = {
   frame: Uint8Array;
   requestId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   epoch: number;
   expiresAt: number;
 };
-type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
 const attempt = <A>(body: () => A) =>
   Effect.try({ try: body, catch: () => new Error('e2ee_feature_invalid') });
+const isEpochMismatch = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  'code' in error &&
+  (error as { code?: unknown }).code === 'epoch-mismatch';
 const frameSchema = z
   .string()
   .min(286)
@@ -60,7 +69,18 @@ const canonical = (input: unknown) =>
   E2eeFeatureInputSchema.parse(JSON.parse(JSON.stringify(input)));
 export { E2EE_FEATURE_MAX_RESULT_BYTES } from './e2ee-feature-parts';
 
+const rustOpenTextReply = z.strictObject({
+  ok: z.literal(true),
+  result: z.strictObject({
+    ok: z.literal(true),
+    result: z.union([CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema]),
+  }),
+});
 const parseFeatureOutcome = (input: E2eeFeatureInput, value: unknown): LocalMachineRpcResponse => {
+  if (input.request.method === 'code-collab/open-text') {
+    const nested = rustOpenTextReply.safeParse(value);
+    if (nested.success) return LocalMachineRpcResponseSchema.parse(nested.data.result);
+  }
   const outcome = LocalMachineRpcResponseSchema.parse(value);
   const request = input.request;
   if (
@@ -88,13 +108,14 @@ export function makeE2eeFeatureRpcClient(options: {
   /** Shared execution preflight (`session/fork`): `false` only for a verified withdrawal
    * on another member's machine. The receiving machine still decides. */
   authorizeSharedExecution?: (machineId: string) => Effect.Effect<boolean, unknown>;
-  binding: (resource: string) => Effect.Effect<Binding, unknown, Scope.Scope>;
+  binding: (resource: string) => Effect.Effect<RpcBinding, unknown, Scope.Scope>;
 }) {
   options = Object.freeze({
     ...options,
     originals: Object.freeze({
       read: options.originals.read.bind(options.originals),
       retain: options.originals.retain.bind(options.originals),
+      replaceSent: options.originals.replaceSent?.bind(options.originals),
       readResponse: options.originals.readResponse.bind(options.originals),
       retainResponse: options.originals.retainResponse.bind(options.originals),
       retainResponsePages: options.originals.retainResponsePages.bind(options.originals),
@@ -153,7 +174,12 @@ export function makeE2eeFeatureRpcClient(options: {
         );
         const index = view.getUint32(0),
           count = view.getUint32(4);
-        if (!count || count > 128 || index >= count)
+        if (
+          !count ||
+          count > 128 ||
+          index >= count ||
+          (pluginMethods.has(body.method) && count !== 1)
+        )
           return yield* Effect.fail(new Error('e2ee_feature_part'));
         const bytes = yield* Effect.acquireRelease(
           Effect.sync(() => Uint8Array.from(body.params.subarray(8))),
@@ -166,7 +192,8 @@ export function makeE2eeFeatureRpcClient(options: {
           method: body.method,
           bytes,
           requestId: hex(body.requestId),
-          requesterDevice: opened.signer,
+          requesterDevice: opened.transportKey,
+          requesterDeviceId: opened.signer,
           epoch: opened.epoch,
           expiresAt: body.expiresAt,
         };
@@ -193,6 +220,7 @@ export function makeE2eeFeatureRpcClient(options: {
         (part.requestId !== first.requestId ||
           part.method !== first.method ||
           part.requesterDevice !== first.requesterDevice ||
+          part.requesterDeviceId !== first.requesterDeviceId ||
           part.expiresAt !== first.expiresAt ||
           part.epoch !== first.epoch)
       )
@@ -228,6 +256,7 @@ export function makeE2eeFeatureRpcClient(options: {
         frame: packFrames(parts.map((part) => part.frame)),
         requestId: input.requestId,
         requesterDevice: first.requesterDevice,
+        requesterDeviceId: first.requesterDeviceId,
         epoch: first.epoch,
         expiresAt: first.expiresAt,
       };
@@ -295,8 +324,8 @@ export function makeE2eeFeatureRpcClient(options: {
     const machineId = args.request.machineId;
     // Only Session, project and history work may target another member's machine.
     const target = e2eeFeatureTarget(args.request).kind;
-    const sharedExecution = target === 'session' || target === 'project';
-    const signer = yield* options.targetSigner(machineId, target !== 'machine');
+    const sharedExecution = target === 'session' || target === 'project' || isE2eeSharedPluginRequest(args.request);
+    const signer = yield* options.targetSigner(machineId, target !== 'machine' || sharedExecution);
     if (
       sharedExecution &&
       !(yield* (options.authorizeSharedExecution?.(machineId) ?? Effect.succeed(true)).pipe(
@@ -304,16 +333,18 @@ export function makeE2eeFeatureRpcClient(options: {
       ))
     )
       return yield* Effect.fail(new Error('e2ee_machine_not_shared'));
-    let saved = yield* options.originals.read('sent', key(args));
-    if (!saved) {
-      yield* Effect.uninterruptible(
+    const sealOriginal = (replaceFrame?: Uint8Array) =>
+      Effect.uninterruptible(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           const bytes = yield* attempt(() => new TextEncoder().encode(JSON.stringify(args)));
           const frames: Uint8Array[] = [];
           yield* Effect.addFinalizer(() => Effect.sync(() => bytes.fill(0)));
           try {
-            if (bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES)
+            if (
+              bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES ||
+              (isPluginMachineRequest(args.request) && bytes.length > chunkBytes)
+            )
               return yield* Effect.fail(new Error('e2ee_feature_size'));
             const count = Math.ceil(bytes.length / chunkBytes);
             if (count > 128) return yield* Effect.fail(new Error('e2ee_feature_size'));
@@ -347,23 +378,33 @@ export function makeE2eeFeatureRpcClient(options: {
                 params.fill(0);
               }
             }
-            saved = yield* options.originals.retain('sent', key(args), {
-              target: machineId,
-              signer,
-              frame: packFrames(frames),
-            });
+            const record = { target: machineId, signer, frame: packFrames(frames) };
+            return replaceFrame && options.originals.replaceSent
+              ? yield* options.originals.replaceSent(key(args), replaceFrame, record)
+              : yield* options.originals.retain('sent', key(args), record);
           } finally {
             bytes.fill(0);
           }
-          return undefined;
         })
       );
-    }
+    let saved = yield* options.originals.read('sent', key(args));
+    if (!saved) saved = yield* sealOriginal();
 
     if (!saved) return yield* Effect.fail(new Error('e2ee_rpc_original_missing'));
     if (saved.target !== machineId || saved.signer !== signer)
       return yield* Effect.fail(new Error('e2ee_rpc_target_changed'));
-    const checked = yield* openFrames(machineId, unpackFrames(saved.frame));
+    const checked = yield* openFrames(machineId, unpackFrames(saved.frame)).pipe(
+      Effect.catch((error) => {
+        if (!isEpochMismatch(error) || !options.originals.replaceSent) return Effect.fail(error);
+        return Effect.gen(function* () {
+          yield* options.authorizeRequest(args);
+          saved = yield* sealOriginal(saved!.frame);
+          if (saved.target !== machineId || saved.signer !== signer)
+            return yield* Effect.fail(new Error('e2ee_rpc_target_changed'));
+          return yield* openFrames(machineId, unpackFrames(saved.frame));
+        });
+      })
+    );
     if (
       !checked ||
       checked.requesterDevice !== options.requesterDevice ||
@@ -375,6 +416,7 @@ export function makeE2eeFeatureRpcClient(options: {
       requestId: args.requestId,
       targetMachineId: machineId,
       requesterDevice: checked.requesterDevice,
+      requesterDeviceId: checked.requesterDeviceId,
       expiresAt: checked.expiresAt,
       frameHex: unpackFrames(saved.frame)[0] ?? '',
       frames: unpackFrames(saved.frame),
@@ -566,7 +608,7 @@ export function makeE2eeFeatureRpcClient(options: {
       saved.signer !==
         (yield* options.targetSigner(
           saved.target,
-          e2eeFeatureTarget(args.request).kind !== 'machine'
+          e2eeFeatureTarget(args.request).kind !== 'machine' || isE2eeSharedPluginRequest(args.request)
         ))
     )
       return yield* Effect.fail(new Error('e2ee_rpc_original_missing'));
@@ -581,6 +623,27 @@ export function makeE2eeFeatureRpcClient(options: {
     return complete?.outcome ?? null;
   });
   return {
+    openDeclaredWorkflowGrant: (machineId: string, signature: string) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const bytes = yield* attempt(() => {
+            if (!/^(?:[0-9a-f]{2})+$/.test(signature) || signature.length > 524288)
+              throw Error('Invalid signed grant');
+            return unhex(signature);
+          });
+          const verified = yield* openFrames(machineId, unpackFrames(bytes));
+          const control = verified.input.request;
+          if (
+            control.method === 'plugin/control' &&
+            control.params.action === 'manage-workflow-grant'
+          )
+            return {
+              request: { ...control, params: control.params },
+              signer: verified.requesterDevice,
+            };
+          throw Error('Not a declared workflow grant');
+        })
+      ),
     verifyFeatureRequest: (request: Opened) =>
       Effect.scoped(
         openFrames(request.input.request.machineId, unpackFrames(request.frame)).pipe(Effect.asVoid)

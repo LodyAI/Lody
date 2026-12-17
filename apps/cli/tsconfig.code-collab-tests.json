@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "src/lib/code-collab/**/*.test.ts",
+    "tests/code-collab-v2-service-helpers.ts",
+    "tests/local-project-control-service.test.ts"
+  ],
+  "exclude": ["node_modules"]
+}

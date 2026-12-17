@@ -80,6 +80,21 @@ function successFixtureBody() {
 type FixtureRepository = ReturnType<typeof successFixtureBody>['data']['repository'];
 
 describe('parsePrPollBatchResponse', () => {
+  it('observes an entry in the merge queue without prematurely reporting merged', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, { mergeQueueEntry: { id: 'queue-entry' } });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result).toMatchObject({
+      kind: 'success',
+      batch: {
+        pullRequests: [
+          { ok: true, pr: { status: 'open', queuedForMerge: true } },
+          { ok: true, pr: { status: 'draft' } },
+        ],
+      },
+    });
+  });
+
   it('a per-alias null (deleted/moved PR) is a CONFIRMED missing PR (ok: true)', () => {
     const body = successFixtureBody();
     (body.data.repository as Record<string, unknown>).p1 = null;

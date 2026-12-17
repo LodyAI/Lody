@@ -1,14 +1,16 @@
 import { useAtomValue, useSetAtom } from 'jotai';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/shared';
 
-import { cmdUpdateAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
+import { MachineAgentError } from '@/lib/machine-agent-control';
 
 import type { Autonomy } from './catalog';
-import { useDeviceCapabilities } from './device-capabilities';
+import { capabilityModels, useDeviceCapabilities } from './device-capabilities';
 import { useActiveDevice } from './machines';
-import { harness, useHarness, type Scope } from './store';
+import { getHarness, harness, useHarness, type Scope } from './store';
 
 /** The harness keys that map onto a real Sorbet session setting. */
 export type SessionDefaultKey = 'mainModel' | 'effort' | 'autonomy';
@@ -19,14 +21,27 @@ export const SORBET_MODEL_CONFIG_ID = 'model';
 export const SORBET_THOUGHT_LEVEL_CONFIG_ID = 'thought_level';
 export const SORBET_PERMISSION_MODE_CONFIG_ID = 'permission_mode';
 
-/** The three autonomy cards are Sorbet's three selectable permission modes. */
+/**
+ * The three autonomy cards are Sorbet's three selectable permission modes, as
+ * its ACP adapter advertises them: full access carries the warning-mode id
+ * `agent-full-access` (Sorbet #445), not the runtime's internal mode name.
+ */
 export const AUTONOMY_PERMISSION_MODE: Record<Autonomy, string> = {
   ask: 'ask',
   smart: 'auto',
-  auto: 'full-access',
+  auto: 'agent-full-access',
 };
+/** The internal name runtimes before that rename still advertise and store. */
+export const SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE = 'full-access';
 const PERMISSION_MODE_AUTONOMY = Object.fromEntries(
-  Object.entries(AUTONOMY_PERMISSION_MODE).map(([autonomy, mode]) => [mode, autonomy])
+  Object.entries(AUTONOMY_PERMISSION_MODE).flatMap(([autonomy, mode]) =>
+    autonomy === 'auto'
+      ? [
+          [mode, autonomy],
+          [SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE, autonomy],
+        ]
+      : [[mode, autonomy]]
+  )
 ) as Record<string, Autonomy>;
 
 const isSorbet = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>
@@ -127,6 +142,24 @@ export function writeSessionDefault(
   return next;
 }
 
+/** How a write failed on one device, in the Agent store's own vocabulary. */
+export type SessionDefaultsWriteFailureCode = 'conflict' | 'not-found' | 'invalid' | 'unavailable';
+
+export interface SessionDefaultsWriteFailure {
+  machineId: MachineId;
+  /** The device named the way the switcher names it, so the notice can point at it. */
+  device: string;
+  /** Undefined when the failure did not come from the machine's Agent store. */
+  code?: SessionDefaultsWriteFailureCode;
+}
+
+/** What the last write did not reach, so the surface can name the devices and why. */
+export interface SessionDefaultsWriteFailureReport {
+  /** False when no targeted device took the write, so the setting changed nowhere. */
+  savedAnywhere: boolean;
+  devices: SessionDefaultsWriteFailure[];
+}
+
 export interface SessionDefaults {
   /** What the scope shows for each key; `undefined` when nothing is known yet. */
   values: Partial<Record<SessionDefaultKey, string>>;
@@ -138,22 +171,31 @@ export interface SessionDefaults {
   autonomyOffered: Set<Autonomy> | null;
   set: (key: SessionDefaultKey, value: string) => Promise<void>;
   reset: (keys: SessionDefaultKey[]) => Promise<void>;
-  /** Machines a write is still landing on, and the last write's failure. */
+  /** Machines a write is still landing on, and what the last one did not reach. */
   saving: boolean;
-  error: string | null;
+  writeFailure: SessionDefaultsWriteFailureReport | null;
+  /** Re-attempts the last write on the devices it missed; nothing once one reaches them all. */
+  retry: () => void;
   /** False until the machine has a Lody Agent Provider to write to. */
   available: boolean;
 }
 
 export function useSessionDefaults(scope: Scope): SessionDefaults {
   const state = useHarness();
-  const { device } = useActiveDevice();
+  const { device, devices } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
+  const machines = useAtomValue(getMachineMetaMapAtom);
+  const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [writeFailure, setWriteFailure] = useState<SessionDefaultsWriteFailureReport | null>(null);
+  /** The write a failed device still owes, so "Try again" reaches only the devices that missed it. */
+  const missedWrite = useRef<{
+    targets: AgentConfigMeta[];
+    key: SessionDefaultKey;
+    value: string;
+  } | null>(null);
 
   const configs = useMemo(() => sorbetConfigsByMachine(allConfigs), [allConfigs]);
   const deviceConfig = device ? configs.get(device.id as MachineId) : undefined;
@@ -206,29 +248,45 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
     ])
   ) as Partial<Record<SessionDefaultKey, string>>;
 
+  /** The name the device switcher shows for a machine, before its id. */
+  const deviceLabel = useCallback(
+    (machineId: MachineId) =>
+      devices.find((entry) => entry.id === machineId)?.name ||
+      machines.get(machineId)?.name ||
+      machineId,
+    [devices, machines]
+  );
+
   const write = useCallback(
     async (targets: AgentConfigMeta[], key: SessionDefaultKey, value: string) => {
       setSaving((count) => count + 1);
-      setError(null);
+      setWriteFailure(null);
+      missedWrite.current = null;
       try {
-        const failed: string[] = [];
+        const failed: Array<{ config: AgentConfigMeta; code?: SessionDefaultsWriteFailureCode }> =
+          [];
         await Promise.all(
           targets.map(async (config) => {
             try {
               const fallbackModel =
                 config.machineId === device?.id ? currentDeviceModel : undefined;
-              await updateConfig({
-                ...config,
-                sessionDefaults: writeSessionDefault(
-                  config.sessionDefaults,
-                  key,
-                  value,
-                  ids,
-                  fallbackModel
-                ),
+              await patchConfig({
+                config,
+                patch: (current) => ({
+                  sessionDefaults: writeSessionDefault(
+                    current.sessionDefaults,
+                    key,
+                    value,
+                    ids,
+                    fallbackModel
+                  ),
+                }),
               });
-            } catch {
-              failed.push(config.machineId);
+            } catch (error) {
+              failed.push({
+                config,
+                code: error instanceof MachineAgentError ? error.code : undefined,
+              });
               return;
             }
             void refreshCapabilities({ machineId: config.machineId, configId: config.id }).catch(
@@ -236,29 +294,52 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
             );
           })
         );
-        if (failed.length)
-          setError(
-            failed.length === targets.length
-              ? 'Could not save this setting.'
-              : `Saved, except on ${failed.length} device${failed.length > 1 ? 's' : ''}.`
-          );
+        if (!failed.length) return;
+        // Name every device and the Agent store's own reason: a bare "1 device" leaves
+        // the reader unable to tell which machine to look at or what to fix there.
+        missedWrite.current = { targets: failed.map(({ config }) => config), key, value };
+        setWriteFailure({
+          savedAnywhere: failed.length < targets.length,
+          devices: failed.map(({ config, code }) => ({
+            machineId: config.machineId,
+            device: deviceLabel(config.machineId),
+            code,
+          })),
+        });
       } finally {
         setSaving((count) => count - 1);
       }
     },
-    [currentDeviceModel, device?.id, ids, refreshCapabilities, updateConfig]
+    [currentDeviceModel, device?.id, deviceLabel, ids, refreshCapabilities, patchConfig]
   );
+
+  const retry = useCallback(() => {
+    const missed = missedWrite.current;
+    if (missed) void write(missed.targets, missed.key, missed.value);
+  }, [write]);
 
   const set = useCallback(
     async (key: SessionDefaultKey, value: string) => {
       if (scope === 'profile') {
         harness.setProfileDefault(key, value);
-        await write([...configs.values()], key, value);
+        const providerPrefix =
+          key === 'mainModel' && value.includes('/') ? value.split('/')[0] : '';
+        const isLocalCustomModel = Boolean(
+          providerPrefix && getHarness().customs.some((custom) => custom.id === providerPrefix)
+        );
+        const targets = [...configs.values()].filter((config) => {
+          if (!isLocalCustomModel || config.machineId === device?.id) return true;
+          const peerEntry = machines.get(config.machineId)?.acpCapabilities?.[config.id];
+          if (!peerEntry) return true;
+          const peerModels = capabilityModels(peerEntry);
+          return peerModels.length === 0 || peerModels.some((model) => model.id === value);
+        });
+        await write(targets, key, value);
         return;
       }
       if (deviceConfig) await write([deviceConfig], key, value);
     },
-    [configs, deviceConfig, scope, write]
+    [configs, device?.id, deviceConfig, machines, scope, write]
   );
 
   const reset = useCallback(
@@ -288,7 +369,8 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
     set,
     reset,
     saving: saving > 0,
-    error,
+    writeFailure,
+    retry,
     available: scope === 'profile' ? configs.size > 0 : !!deviceConfig,
   };
 }

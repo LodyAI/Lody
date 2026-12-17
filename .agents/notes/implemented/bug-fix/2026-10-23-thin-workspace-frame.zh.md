@@ -11,7 +11,7 @@ Translation: current
 
 ## 几何与职责
 
-`WorkspaceCard` 负责窗口底面与页面画布之间的视觉分隔。包边使用 `space[1]`（4px），内圆角使用 `radius.large`（14px），近似对应 18px 窗口圆角扣除包边和发丝边框后的同心形状。`WORKSPACE_FRAME_CSS` 中可在文档阶段使用的 fallback 采用相同字面值，避免静态启动外框在 React 挂载前绘制旧几何。侧栏可见时页面左边仍直接锚定侧栏；侧栏收起时则在四周露出薄包边。
+`WorkspaceCard` 负责窗口底面与页面画布之间的视觉分隔。包边使用 `space[1]`（4px），内圆角使用 `radius.large`（14px），近似对应 18px 窗口圆角扣除包边和发丝边框后的同心形状。`WORKSPACE_FRAME_CSS` 中可在文档阶段使用的 fallback 采用相同字面值，避免静态启动外框在 React 挂载前绘制旧几何。侧栏可见时页面左边仍直接锚定侧栏；侧栏收起时则在四周露出薄包边。此处记录的发丝边框后来被移除：页面内容铺到框架边缘，分隔改由紧贴的投影和覆盖卡片最外层像素的受光边提供——通过 `::after` 覆盖层实现，因为卡片自身的内阴影会被铺满的内容盖住。见[启动框架与交接](../../../docs/components-package.md#startup-frame-and-handoff)。
 
 Electron 保留 `trafficLightPosition: { x: 16, y: 16 }`，因此原生按钮中心仍为 y=23。位于 4px 外框内、没有底边的 44px 行使用 6px 底部 padding：`4 + (44 - 6) / 2 = 23`。带 1px 底边的行使用 5px：`4 + (43 - 5) / 2 = 23`。侧栏行从窗口原点开始，保留既有顶部 padding。Landing 展开按钮使用 5px 局部 top offset，使 28px 控件同样得到 `4 + 5 + 14 = 23` 的中心。调整后，28px 控件与可见画布边缘之间保留 5px；文字拥有更大的安全距离。
 

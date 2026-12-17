@@ -3,8 +3,15 @@ import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 
 const shutdownMarkerPath = process.argv[2];
+let recordedTermination = false;
+const recordTermination = () => {
+  if (recordedTermination || !shutdownMarkerPath) return;
+  recordedTermination = true;
+  writeFileSync(shutdownMarkerPath, 'terminated', 'utf8');
+};
+process.on('exit', recordTermination);
 process.on('SIGTERM', () => {
-  if (shutdownMarkerPath) writeFileSync(shutdownMarkerPath, 'terminated', 'utf8');
+  recordTermination();
   process.exit(0);
 });
 

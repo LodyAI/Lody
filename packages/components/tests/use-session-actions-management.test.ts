@@ -643,25 +643,32 @@ describe('useSessionActions', () => {
   });
 
   it.each([undefined, 0, 1, 2])(
-    'negotiates encrypted Roost creation with owner capability %s',
-    async (version) => {
+    'gates encrypted Roost creation on e2eeRoostStreams capability %s (falling back to loro for pre-Streams daemons)',
+    async (e2eeRoostStreamsVersion) => {
       const store = createStore();
       store.set(developerModeEnabledAtom, true);
       store.set(roostHistoryExperimentEnabledAtom, true);
       const metaRepo = createSessionMetaRepo([]);
       const payload = createSessionPayload('encrypted-roost' as SessionId);
       metaRepo.setMeta(getMachineRoomId(payload.machineId), {
-        protocolCapabilities: version === undefined ? {} : { e2eeRoostHistory: version },
+        protocolCapabilities: {
+          sessionHistory: 5,
+          ...(e2eeRoostStreamsVersion === undefined
+            ? {}
+            : { e2eeRoostStreams: e2eeRoostStreamsVersion }),
+        },
       });
       const runtime = Object.assign(createRuntime({ repo: metaRepo.repo }), {
         contentMode: 'e2ee' as const,
       });
       const actions = await renderActions(runtime, { store });
-      const creating = actions.createSession(payload);
-      if (version) expect((await creating).sessionMeta.historyBackend).toBe('roost');
-      else {
-        await expect(creating).rejects.toThrow(/Update Lody/);
-        expect(metaRepo.getSession('encrypted-roost' as SessionId)).toBeUndefined();
+      const created = await actions.createSession(payload);
+      const supported = e2eeRoostStreamsVersion !== undefined && e2eeRoostStreamsVersion >= 1;
+      expect(created.sessionMeta.historyBackend).toBe(supported ? 'roost' : 'loro');
+      if (!supported) {
+        await expect(
+          actions.createSession({ ...payload, historyBackend: 'roost' })
+        ).rejects.toThrow();
       }
     }
   );
@@ -1748,6 +1755,191 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(root.id)?.lastReadAt).toBeGreaterThanOrEqual(wokeAt);
   });
 
+  it('plugin create signs and activates exactly the reserved initial turn and fails closed without its device signer', async () => {
+    const { bindClientSessionCreate } = await import('../src/plugins/client-session-create');
+    const { encryptedDispatchSigner } = await import('./helpers/encrypted-dispatch-signer');
+    const id = crypto.randomUUID() as SessionId;
+    const meta = existingSession(id);
+    const metadata = createSessionMetaRepo([meta]);
+    const runtime = createRuntime({ repo: metadata.repo });
+    const signer = encryptedDispatchSigner();
+    Object.assign(runtime, { contentMode: 'e2ee' });
+    const create = bindClientSessionCreate(
+      runtime,
+      meta.userId,
+      runtime.workspaceId,
+      meta.machineId,
+      new AbortController().signal,
+      async () => ({
+        type: 'plugin/session-create',
+        sessionId: id,
+        userId: meta.userId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: meta.createdAt,
+        archived: false,
+        role: {
+          snapshot: { id: 'reviewer', revision: 2, name: 'Reviewer', emoji: 'R' },
+          prefix: 'Review carefully',
+          modeId: 'plan',
+        },
+      })
+    );
+    const target = {
+      workspaceId: runtime.workspaceId,
+      machineId: meta.machineId,
+    } as import('@lody/plugin-sdk').MachineRef;
+    const request = { requestId: 'request', prompt: 'hello', skillIds: ['review'] };
+    await expect(create(target, request)).rejects.toThrow();
+    expect(await readHistory(runtime, id)).toEqual([]);
+    Object.assign(runtime, { prepareEncryptedDispatch: signer.prepareEncryptedDispatch });
+    expect(await Promise.all([create(target, request), create(target, request)])).toEqual([
+      expect.objectContaining({ sessionId: id }),
+      expect.objectContaining({ sessionId: id }),
+    ]);
+    await create(target, request);
+    expect(await readHistory(runtime, id)).toEqual([
+      expect.objectContaining({ id: signer.signed[0]?.userTurnId, e2eeIntent: expect.any(String) }),
+    ]);
+    expect(signer.signed[0]?.inputConfig).toMatchObject({
+      prompt: 'Review carefully\n\nhello $review',
+      agentRoleId: 'reviewer',
+      modeId: 'plan',
+    });
+    expect(metadata.getSession(id)?.latestUserMsgId).toBe(signer.signed[0]?.userTurnId);
+  });
+
+  it('plugin queued input stores the signed member input, and refuses an unsigned retry', async () => {
+    const tree = createOpenedSubTree('plugin-send');
+    const meta = { ...tree.rootSession, cliType: 'builtin', agentType: 'codex' } as SessionMeta;
+    tree.metaRepo.setMeta(getSessionRoomId(meta.id), meta);
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const { encryptedDispatchSigner } = await import('./helpers/encrypted-dispatch-signer');
+    const signer = encryptedDispatchSigner();
+    Object.assign(runtime, {
+      contentMode: 'e2ee',
+      prepareEncryptedDispatch: signer.prepareEncryptedDispatch,
+    });
+    const { executeSessionLifecycle } = await import('../src/commands/session-lifecycle');
+    const actions = await renderActions(runtime);
+    const rows: Record<string, unknown>[] = [];
+    runtime.writer.enqueueSessionMessage = async (_id, row) => {
+      rows.push(row);
+    };
+    const send = () =>
+      executeSessionLifecycle(
+        'sessionSend',
+        { prompt: 'hello' },
+        meta,
+        runtime,
+        'synthetic-member',
+        actions,
+        new AbortController().signal
+      );
+    const { registerComposerTransform } = await import('../src/plugins/composer-before-send');
+    const owner = new AbortController();
+    registerComposerTransform(runtime.workspaceId, owner.signal, ({ text }) => `${text}: signed`);
+    const approval = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await expect(send()).rejects.toThrow('cancelled');
+      expect(rows).toEqual([]);
+      expect(signer.signed).toEqual([]);
+      approval.mockReturnValue(true);
+      const receipt = await send();
+      expect(approval).toHaveBeenLastCalledWith(
+        'Send this plugin-modified message?\n\nhello: signed'
+      );
+      expect(signer.signed[0]?.inputConfig).toMatchObject({ prompt: 'hello: signed' });
+      expect(rows[0]?.acpSessionConfig).toMatchObject({ prompt: 'hello: signed' });
+      expect(receipt).toMatchObject({ disposition: 'queued' });
+      expect(rows).toEqual([
+        expect.objectContaining({
+          userId: 'synthetic-member',
+          userTurnId: signer.signed[0]?.userTurnId,
+          e2eeIntent: expect.any(String),
+        }),
+      ]);
+      Object.assign(runtime, { prepareEncryptedDispatch: undefined });
+      await expect(send()).rejects.toThrow();
+      expect(rows).toHaveLength(1);
+    } finally {
+      approval.mockRestore();
+      owner.abort();
+    }
+  });
+
+  it('protected plugin interaction refuses the unsigned permission writer', async () => {
+    const tree = createOpenedSubTree('plugin-approval');
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    Object.assign(runtime, { contentMode: 'e2ee' });
+    const actions = await renderActions(runtime);
+    const { executeSessionLifecycle } = await import('../src/commands/session-lifecycle');
+    await expect(
+      executeSessionLifecycle(
+        'sessionRespondInteraction',
+        {
+          requestId: 'test-request',
+          outcome: { outcome: 'cancelled' },
+        },
+        tree.rootSession,
+        runtime,
+        'synthetic-member',
+        actions,
+        new AbortController().signal
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('persists a 4 KiB annotation under the invoking plugin id for offline readers', async () => {
+    const tree = createOpenedSubTree('plugin-annotation');
+    const meta = {
+      ...tree.rootSession,
+      userId: 'user-1',
+      annotations: { other: { untouched: true } },
+    };
+    tree.metaRepo.setMeta(getSessionRoomId(meta.id), meta);
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const set = (value: string) =>
+      actions.executePluginSessionCommand(
+        runtime.workspaceId,
+        meta.machineId,
+        meta.id,
+        'sessionSetAnnotation',
+        { value },
+        new AbortController().signal,
+        'reviewer'
+      );
+    const exact = 'é'.repeat(2047);
+    await set(exact);
+    await expect(set(exact + 'x')).rejects.toThrow('4 KiB');
+    const { sessionSummaryFacts } = await import('@lody/shared/plugins/history');
+    const persisted = tree.metaRepo.getSession(meta.id)!;
+    expect(sessionSummaryFacts(persisted, 'user-1', false, undefined).annotations).toEqual({
+      other: { untouched: true },
+      reviewer: exact,
+    });
+  });
+
+  it('plugin pinning uses the session writer only for the installed machine', async () => {
+    const tree = createOpenedSubTree('plugin-pin');
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const pin = (machine: string) =>
+      actions.executePluginSessionCommand(
+        runtime.workspaceId,
+        machine,
+        tree.rootSession.id,
+        'sessionSetPinned',
+        { pinned: true },
+        new AbortController().signal
+      );
+    await expect(pin('wrong-machine')).rejects.toMatchObject({ code: 'forbidden' });
+    expect(tree.metaRepo.getSession(tree.rootSession.id)?.isPinned).not.toBe(true);
+    await pin(tree.rootSession.machineId!);
+    expect(tree.metaRepo.getSession(tree.rootSession.id)?.isPinned).toBe(true);
+  });
+
   it('status actions on an opened tree leave archived sub-conversations alone', async () => {
     const tree = createOpenedSubTree('tree-archived');
     const until = Date.now() + 60 * 60_000;
@@ -2125,6 +2317,91 @@ describe('useSessionActions', () => {
         [openedSession.id]: true,
         [openedFromTabSession.id]: true,
       },
+    });
+  });
+
+  it('setSessionParentConversation enforces management guard, catches stale-cache cycles from fresh Repo reads, and persists attach/reparent/detach', async () => {
+    const parentA = existingSession('parent-a' as SessionId);
+    const parentB = existingSession('parent-b' as SessionId);
+    const standalone = existingSession('standalone-1' as SessionId);
+    const unauthorizedSession: SessionMeta = {
+      ...existingSession('foreign-session' as SessionId),
+      machineId: 'machine-foreign' as MachineId,
+      userId: 'other-user',
+    };
+    const all = [parentA, parentB, standalone, unauthorizedSession];
+    const metaRepo = createSessionMetaRepo(all);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    visibilityIndexOverride.current = {
+      machines: new Map(),
+      accessByMachineId: new Map([
+        [
+          'machine-1' as MachineId,
+          {
+            machineId: 'machine-1' as MachineId,
+            ownerUserId: 'synthetic-session-account',
+            sharedWithTeam: false,
+            updatedAt: 1,
+          },
+        ],
+      ]),
+      isLoading: false,
+    };
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: Object.fromEntries(
+        [parentA, parentB, standalone].map((s) => [getSessionRoomId(s.id), s])
+      ),
+    });
+
+    // Unauthorized machine/session is rejected before any Repo write (both as target and as parent).
+    await expect(
+      actions.setSessionParentConversation(unauthorizedSession.id, parentA.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(unauthorizedSession.id)?.parentConversationId).toBeUndefined();
+    await expect(
+      actions.setSessionParentConversation(standalone.id, unauthorizedSession.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeUndefined();
+
+    // Attach standalone under parentA.
+    await actions.setSessionParentConversation(standalone.id, parentA.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentA.id);
+
+    // Even though sessionMetaCacheAtom still has the stale pre-attach snapshot
+    // (where standalone had no parent), fresh Repo ancestor loading catches the cycle.
+    await expect(actions.setSessionParentConversation(parentA.id, standalone.id)).rejects.toThrow(
+      /sub-conversations/i
+    );
+    expect(metaRepo.getSession(parentA.id)?.parentConversationId).toBeUndefined();
+
+    // Reparent to parentB, then detach as standalone (explicit null).
+    await actions.setSessionParentConversation(standalone.id, parentB.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentB.id);
+
+    await actions.setSessionParentConversation(standalone.id, null);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeNull();
+  });
+
+  it('markSessionUnread lifts unreadMessageAt on quiet Agent-consumed sessions without moving lastMessageAt', async () => {
+    const quietSubtask: SessionMeta = {
+      ...existingSession('quiet-subtask' as SessionId),
+      lastMessageAt: 5_000,
+      unreadMessageAt: null,
+      lastReadAt: 5_000,
+    };
+    const metaRepo = createSessionMetaRepo([quietSubtask]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: { [getSessionRoomId(quietSubtask.id)]: quietSubtask },
+    });
+
+    await actions.markSessionUnread(quietSubtask.id);
+    expect(metaRepo.getSession(quietSubtask.id)).toMatchObject({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 5_000,
+      lastReadAt: 4_999,
     });
   });
 });

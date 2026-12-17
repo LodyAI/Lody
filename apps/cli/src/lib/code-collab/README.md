@@ -66,7 +66,32 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
 - `workspace-watch-coordinator.ts` / `workspace-watch-worker.ts` /
   `workspace-watch-worker-core.ts` — Fleet-level best-effort invalidation: the
   coordinator shares one child and one recursive watcher per canonical root, and
-  the child core owns the native `fs.watch` handles.
+  the child core owns the native `fs.watch` handles. The coordinator tracks
+  `activeWatchedRoots` so adding a sibling root emits `'coverage'` dirt only for
+  newly covered roots, while clearing `activeWatchedRoots` on worker crash/exit so
+  the restarted worker re-emits `'coverage'` for every root. Inside the child core,
+  `plannedTargetKeys` records only roots whose `watchFactory` succeeded; `'change'`
+  events skip redundant rebuilds when targets are unchanged, whereas `'rename'`
+  events always force a watcher rebuild so unlinked/recreated inodes never go deaf.
+- `git-batch-reader.ts` — batched Git base-blob reads (`git ls-tree -r -l -z` + bounded
+  `git cat-file --batch` via `@lody/shared/node/process` with timeout) used by
+  `openDiffManifest` and `openAllChangesDiff` to avoid per-file Git process spawns.
+  Each extracted blob is copied out of the stdout slab (`Buffer.from(subarray)`) so
+  long-lived caches never pin multi-MB process output buffers; batch failures degrade
+  to `null` so callers fall back to per-file isolation rather than failing the page.
+- `workspace-file-query.ts` — capability-gated pure-read on-demand query helpers
+  (`WorkspaceFileSearchCache`, `listWorkspaceDirectoryOnDemand`,
+  `checkWorkspacePathsOnDemand`) backing `code-collab/search-files`,
+  `code-collab/list-dir`, and `code-collab/check-paths`. All three resolve a
+  canonical workspace root (`CanonicalWorkspaceRoot`), verify symlink containment
+  against that root, and exclude `.git` (including symlinks pointing into `.git`).
+  `git ls-files` distinguishes non-Git repos (`code === 128`/`ENOENT`, which fall
+  back to bounded directory walking) from transient timeouts/errors (which surface
+  `transient_io` rather than triggering an untimed full-tree walk). Keep
+  `WorkspaceFileSearchCache` and `getPublishedDiffGeneration` shared between the
+  read-only and read-write `CodeCollabV2Service` instances in `message-handler.ts`
+  so saves/watches invalidate cached search lists and read-only manifests tag the
+  live published generation.
 - `code-collab-v2-service.test.ts` — path validation, digest conflicts, refresh
   behavior, compression limits, shared state publishing, current diff opening, and
   unsupported LSP responses.

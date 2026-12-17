@@ -512,6 +512,12 @@ export const localProjectsSurface = stylex.create({
     fontSize: '0.8rem',
     color: themeColors.destructive,
   },
+  footerWarning: {
+    marginBottom: themeSpace[2],
+    textAlign: 'left',
+    fontSize: '0.8rem',
+    color: themeColors.statusWarning,
+  },
 
   /**
    * The loading rows: the skeleton of a list that has not arrived yet.

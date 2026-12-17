@@ -5,11 +5,11 @@ import {
   LocalE2eePairingFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePrepareRequest,
-  type LocalE2eeActivateRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePrepareRequestV2,
+  type LocalE2eeActivateRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '../e2ee-local-pairing';
 import {
@@ -24,6 +24,12 @@ import {
   type WorkspaceBundleControlRequest,
   type WorkspaceBundleControlResponse,
 } from '../workspace-bundle-control';
+import {
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverResponseSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
+} from '../session-inbox-deliver';
 import crypto from 'node:crypto';
 import {
   AUTOMATION_CONTROL_PATH,
@@ -42,7 +48,9 @@ import type { CliRuntimeState } from '../electron-ipc';
 import { CliRuntimeStateSchema } from '../electron-ipc';
 import {
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
+  type LocalMachineRpcProxyRequest,
   type LocalMachineRpcRequest,
   type LocalMachineRpcResponse,
 } from '../local-machine-rpc';
@@ -140,6 +148,7 @@ const LocalDaemonRunFileSchema = z.object({
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
   dataPlaneSocketPath: z.string().min(1).optional(),
+  terminalSocketPath: z.string().min(1).optional(),
 });
 
 export type LocalDaemonRunFile = z.infer<typeof LocalDaemonRunFileSchema>;
@@ -211,16 +220,20 @@ export type LocalControlClientService = {
     message: AutomationControlRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<AutomationControlResponse, IpcError>;
+  sessionInboxDeliver: (
+    message: SessionInboxDeliverRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<SessionInboxDeliverResponse, IpcError>;
   e2eeReset: (
     message: LocalE2eeResetRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeResetResponse, IpcError>;
   e2eePrepare: (
-    message: LocalE2eePrepareRequest,
+    message: LocalE2eePrepareRequestV2,
     options?: LocalIpcRequestOptions
-  ) => Effect.Effect<LocalE2eePrepareReply, IpcError>;
+  ) => Effect.Effect<LocalE2eePrepareReplyV2, IpcError>;
   e2eeActivate: (
-    message: LocalE2eeActivateRequest,
+    message: LocalE2eeActivateRequestV2,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeActivateResponse, IpcError>;
   scheduleControl: (
@@ -241,6 +254,10 @@ export type LocalControlClientService = {
   ) => Effect.Effect<LocalProjectControlResponse, IpcError>;
   machineRpc: (
     message: LocalMachineRpcRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
+  machineRpcProxy: (
+    message: LocalMachineRpcProxyRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
 };
@@ -1075,7 +1092,7 @@ function makeControlClient(
           options?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
         ),
         ({ response, payload }) =>
-          parseJsonBody<LocalE2eePrepareReply>(LocalE2eePrepareReplySchema, () => {
+          parseJsonBody<LocalE2eePrepareReplyV2>(LocalE2eePrepareReplyV2Schema, () => {
             const safe = LocalE2eePairingFailureSchema.safeParse(payload);
             return safe.success ? safe.data.error : 'e2ee_pairing_unavailable';
           })(response, payload)
@@ -1143,6 +1160,19 @@ function makeControlClient(
             (status) => `Invalid Automation response (HTTP ${status})`
           )(response, payload)
       ),
+    sessionInboxDeliver: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_SESSION_INBOX_DELIVER_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) =>
+          parseJsonBody<SessionInboxDeliverResponse>(
+            SessionInboxDeliverResponseSchema,
+            (status) => `Invalid session inbox deliver response (HTTP ${status})`
+          )(response, payload)
+      ),
     projectControl: (message, requestOptions) =>
       Effect.flatMap(
         post(
@@ -1161,6 +1191,26 @@ function makeControlClient(
         ),
         ({ response, payload }) => parseMachineRpcResponse(response, payload)
       ),
+    machineRpcProxy: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_MACHINE_RPC_PROXY_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) => {
+          if (response.status === 404 || response.status === 501) {
+            return Effect.fail(
+              new IpcProtocolError({
+                message: `Local daemon machine RPC proxy unavailable (HTTP ${response.status})`,
+                status: response.status,
+                responseBody: payload,
+              })
+            );
+          }
+          return parseMachineRpcResponse(response, payload);
+        }
+      ),
   };
 }
 
@@ -1172,11 +1222,13 @@ function runFileToConnectError(error: unknown): IpcConnectError {
   ) {
     return new IpcConnectError({
       message: `Local daemon run-file unavailable: ${error.path}`,
+      beforeConnect: true,
       cause: error,
     });
   }
   return new IpcConnectError({
     message: formatUnknownError(error),
+    beforeConnect: true,
     cause: error,
   });
 }
@@ -1343,4 +1395,16 @@ export function makeLocalControlClientAuto(
   options: LocalControlClientAutoOptions = {}
 ): LocalControlClientService {
   return makeLocalControlClientSocket(options);
+}
+
+export function requestLocalPluginControl(
+  body: unknown,
+  options: LocalControlClientSocketOptions = {}
+) {
+  return makeEndpointRunner(
+    options,
+    'controlSocketPath'
+  )(({ socketPath, token }) =>
+    postJsonOverSocket(socketPath, '/plugin/control', body, 60_000, token)
+  );
 }

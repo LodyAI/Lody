@@ -27,7 +27,9 @@ export type ScheduleEnginePorts<Prepared> = {
   disabled: () => boolean;
   ready: () => boolean;
   encrypted?: boolean;
+  managedCloudMachine?: boolean;
   authorize?: (request: ScheduleAuthorizationRequest) => Promise<boolean>;
+  authorizeMember?: (request: { ownerId: string; localProjectId?: string }) => Promise<boolean>;
   list: () => Promise<ScheduleRegistryRow[]>;
   /** True for an activation a workspace import carried in; it never runs automatically here. */
   importFenced?: (row: ScheduleRegistryRow) => Promise<boolean>;
@@ -87,7 +89,11 @@ export class ScheduleEngine<Prepared> {
     }
   }
   private owned(row: ScheduleRegistryRow): boolean {
-    return row.ownerId === this.ports.userId && row.machineId === this.ports.machineId;
+    if (row.machineId !== this.ports.machineId) return false;
+    if (this.ports.managedCloudMachine && !this.ports.encrypted) {
+      return row.ownerId.length > 0;
+    }
+    return row.ownerId === this.ports.userId;
   }
   private async pass(): Promise<void> {
     const p = this.ports;
@@ -345,16 +351,33 @@ export class ScheduleEngine<Prepared> {
   }
 
   private async authorize(run: ScheduleRun<Prepared>): Promise<void> {
-    if (!this.ports.encrypted) return;
-    if (
-      !this.ports.authorize ||
-      !(await this.ports.authorize({
-        scheduleId: run.scheduleId,
-        definitionFingerprint: run.definitionFingerprint,
-        ...(run.manual ? { manualRunKey: run.runKey } : {}),
-      }))
-    )
-      throw new ScheduleConfigurationError('E2EE_SCHEDULE_NOT_AUTHORIZED');
+    if (this.ports.encrypted) {
+      if (
+        !this.ports.authorize ||
+        !(await this.ports.authorize({
+          scheduleId: run.scheduleId,
+          definitionFingerprint: run.definitionFingerprint,
+          ...(run.manual ? { manualRunKey: run.runKey } : {}),
+        }))
+      )
+        throw new ScheduleConfigurationError('E2EE_SCHEDULE_NOT_AUTHORIZED');
+      return;
+    }
+    if (this.ports.managedCloudMachine) {
+      if (!this.ports.authorizeMember) {
+        throw new ScheduleConfigurationError('OWNER_OR_AGENT_UNAVAILABLE');
+      }
+      const allowed = await this.ports.authorizeMember({
+        ownerId: run.definition.ownerId,
+        localProjectId:
+          run.definition.project?.kind === 'local'
+            ? run.definition.project.localProjectId
+            : undefined,
+      });
+      if (!allowed) {
+        throw new ScheduleConfigurationError('OWNER_OR_AGENT_UNAVAILABLE');
+      }
+    }
   }
 
   private skip(run: ScheduleRun<Prepared>, code: string): void {

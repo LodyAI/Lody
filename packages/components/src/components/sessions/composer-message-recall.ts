@@ -3,6 +3,7 @@ import type { SessionHistory, SessionId } from '@lody/shared';
 import { getTextContentFromMessageItems } from '@/components/ai-gui/message-copy';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { loadedStart } from '@/lib/conversation-view';
 import type { ConversationView } from '@/lib/conversation-view/types';
 
 /** Turns acquired together when recall reaches a body the view has not hydrated. */
@@ -30,7 +31,8 @@ function findRecallableMessage(
   start: number,
   direction: -1 | 1
 ): RecallSearch {
-  for (let i = start; i >= 0 && i < view.turnCount; i += direction) {
+  const floor = loadedStart(view);
+  for (let i = start; i >= floor && i < view.turnCount; i += direction) {
     if (view.index(i)?.role !== 'user') continue;
     if (!view.isHydrated(i)) return { kind: 'unhydrated', position: i };
     const turn = view.turn(i);
@@ -113,7 +115,7 @@ export function useComposerMessageRecall({
         // A range that settled without hydrating its turn would otherwise retry forever.
         if (found.position === loadedPosition) return;
         const range = recallView.acquireRange(
-          Math.max(0, found.position - RECALL_LOAD_BATCH + 1),
+          Math.max(loadedStart(recallView), found.position - RECALL_LOAD_BATCH + 1),
           found.position + 1
         );
         void range.ready

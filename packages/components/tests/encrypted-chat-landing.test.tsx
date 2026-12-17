@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
-import { act, type ReactNode } from 'react';
+import { act, Profiler, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider } from 'jotai';
 import {
@@ -11,7 +11,12 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { createStaticStore, type CloudApi, type PlatformProvider } from '@lody/platform';
+import {
+  createStaticStore,
+  type CloudApi,
+  type E2eeWorkspaceRuntime,
+  type PlatformProvider,
+} from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -23,18 +28,32 @@ import {
   TOUR_WORKSPACE_SLUG,
   buildTourStableSession,
   TOUR_AGENT_CONFIG_ID,
+  TOUR_LOCAL_PROJECT_ID,
   TOUR_MACHINE_ID,
   buildTourMachine,
+  buildTourAgentConfig,
 } from '../src/components/onboarding/tour/tour-fixtures';
 import { runtimeAtom } from '../src/atoms/runtime';
+import { runtimeInitializingAtom } from '../src/atoms/control-connection';
+import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import {
+  agentConfigMetaCacheAtom,
+  docMetaCacheReadyAtom,
   docMetaCacheScopeAtom,
   machineMetaCacheAtom,
   sessionMetaCacheAtom,
 } from '../src/atoms/doc-meta';
 import { LoroRepo } from 'loro-repo';
 import {
+  getLodyDesktopForegroundPresenceKey,
+  getLodyMachinePresenceKey,
+  getLodySessionPresenceKey,
   getMachineRoomId,
+  getAgentConfigRoomId,
+  getServerNow,
+  type LodyPresenceInstanceId,
+  type LodyPresenceStateMap,
+  type AgentConfigId,
   getSessionRoomId,
   readSessionOperationTargets,
   isLoroRepoDocDeleted,
@@ -50,6 +69,7 @@ import { StableSessionContext } from '../src/hooks/useStableSession';
 import { initI18n } from '../src/i18n';
 import {
   buildChatLandingDraftKey,
+  firstChatIntentAtom,
   buildChatLandingSurfaceDraftKey,
   chatLandingDraftSessionIdAtomFamily,
   chatLandingPendingFilesAtomFamily,
@@ -57,21 +77,70 @@ import {
 } from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
-import { writeChatLandingDefaults } from '../src/lib/chat-landing-defaults';
+import {
+  readChatLandingDefaults,
+  writeChatLandingDefaults,
+} from '../src/lib/chat-landing-defaults';
 import type { WorkspaceWriter } from '../src/providers/workspace-writer';
 
 vi.hoisted(() => {
   document.queryCommandSupported = () => false;
 });
-vi.mock('../src/hooks/useOrganization', () => ({
-  useOrganization: () => ({
-    activeOrganization: { id: 'onboarding-tour-workspace', slug: 'your-workspace', members: [] },
-    organizations: [
-      { id: 'onboarding-tour-workspace', slug: 'your-workspace', name: 'Synthetic workspace' },
-    ],
-    switchOrganization: async () => {},
-  }),
+// Like the real hook, the organization keeps its identity between renders.
+const organization = vi.hoisted(() => ({
+  activeOrganization: { id: 'onboarding-tour-workspace', slug: 'your-workspace', members: [] },
+  organizations: [
+    { id: 'onboarding-tour-workspace', slug: 'your-workspace', name: 'Synthetic workspace' },
+  ],
+  switchOrganization: async () => {},
 }));
+vi.mock('../src/hooks/useOrganization', () => ({ useOrganization: () => organization }));
+/**
+ * Sidebar row renders observed through React's devtools hook: a row rendered in a
+ * commit when its fiber was reworked (not carried over) and its function ran.
+ * Vite 6 can suffix a memoized function with a number to distinguish the outer binding.
+ */
+const sidebarRowRenders = vi.hoisted(() => {
+  const rowName = /^(?:UpdatedItemRow|SessionGroupRow)\d*$/;
+  type Fiber = {
+    type: unknown;
+    flags: number;
+    memoizedProps: Record<string, any>;
+    child: Fiber | null;
+    sibling: Fiber | null;
+  };
+  let previous = new Set<Fiber>();
+  const ids: string[] = [];
+  const PERFORMED_WORK = 1;
+  (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    isDisabled: false,
+    renderers: new Map(),
+    inject: () => 1,
+    checkDCE: () => {},
+    onScheduleFiberRoot: () => {},
+    onCommitFiberUnmount: () => {},
+    onPostCommitFiberRoot: () => {},
+    onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+      const seen = new Set<Fiber>();
+      const stack: Fiber[] = [root.current];
+      while (stack.length > 0) {
+        const fiber = stack.pop()!;
+        if (typeof fiber.type === 'function' && rowName.test(fiber.type.name)) {
+          seen.add(fiber);
+          if (!previous.has(fiber) && fiber.flags & PERFORMED_WORK)
+            ids.push(fiber.memoizedProps.item?.id ?? fiber.memoizedProps.node?.item?.sessionId);
+        }
+        if (fiber.child) stack.push(fiber.child);
+        if (fiber.sibling) stack.push(fiber.sibling);
+      }
+      previous = seen;
+    },
+  };
+  return {
+    take: () => ids.splice(0).sort(),
+  };
+});
 vi.mock('../src/providers/convex-provider', async (original) => ({
   ...(await original<object>()),
   useAuthClient: () => ({ useActiveOrganization: () => ({ data: null }) }),
@@ -80,8 +149,10 @@ vi.mock('../src/providers/convex-provider', async (original) => ({
 vi.mock('../src/components/chat/chat-landing-view', () => ({
   ChatLandingView: (props: ChatLandingViewProps) => (
     <div data-layout={props.layout ?? 'page'}>
+      {props.topSelector}
       <textarea
         aria-label="New chat"
+        placeholder={props.compactPlaceholderName ?? undefined}
         id={props.promptId}
         value={props.submissionPending ? '' : props.promptValue}
         onChange={(event) => props.onPromptChange(event.target.value)}
@@ -128,14 +199,36 @@ vi.mock('../src/components/mobile/mobile-home-screen', () => ({
         Delete history
       </button>
       <button onClick={() => props.onChatTogglePin?.('private-history', true)}>Pin history</button>
+      {props.onOnboardingConnectMachine ? (
+        <button
+          type="button"
+          data-testid="mobile-onboarding-connect"
+          onClick={props.onOnboardingConnectMachine}
+        >
+          Connect E2EE machine
+        </button>
+      ) : null}
     </>
   ),
 }));
 import { ChatLanding } from '../src/components/chat/chat-landing';
+import { MachinePairingHost } from '../src/components/chat/use-machine-pairing-flow';
+import * as cliApiKey from '../src/lib/cli-api-key';
 import { TodayConvertDialog } from '../src/components/today/today-convert-dialog';
+import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
-import { chatScopeAtom, archiveScopeAtom } from '../src/atoms/sidebar-state';
+import { FocusScope } from '../src/ui/focus-scope';
+import {
+  archiveScopeAtom,
+  chatScopeAtom,
+  sidebarOrganizeModeAtom,
+} from '../src/atoms/sidebar-state';
+import {
+  sessionLiveStatusesAtom,
+  setLodyPresenceNowMsAtom,
+  setLodyPresenceStatesAtom,
+} from '../src/atoms/presence';
 
 const previousScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
 let root: Root;
@@ -156,15 +249,25 @@ afterEach(async () => {
   else Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo');
 });
 
+let sidebarCommits = 0;
 function SidebarReadAccessProbe() {
   const access = useVisibleSessionMetas();
   return <output data-read-only-ids>{JSON.stringify([...access.historyOnlySessionIds])}</output>;
 }
 
+/** Chat landing plus the workspace-level host that owns the Connect machine dialog. */
+const landingWithPairingHost = () => (
+  <>
+    <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />
+    <MachinePairingHost />
+  </>
+);
+
 async function renderLanding(
   configure?: (store: ReturnType<typeof createTourStore>) => void,
   surface: 'chat' | 'archive' | 'sidebar' = 'chat',
-  landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />
+  landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />,
+  e2eeRuntime?: E2eeWorkspaceRuntime
 ) {
   const store = createTourStore(DEFAULT_TOUR_IDENTITY);
   store.set(runtimeAtom, {
@@ -213,6 +316,14 @@ async function renderLanding(
   };
   const platform: PlatformProvider = {
     ...TEST_CLOUD_PLATFORM,
+    ...(e2eeRuntime
+      ? {
+          e2eeWorkspaces: {
+            ...TEST_CLOUD_PLATFORM.e2eeWorkspaces,
+            runtime: e2eeRuntime,
+          } as PlatformProvider['e2eeWorkspaces'],
+        }
+      : {}),
     identity: {
       ...TEST_CLOUD_PLATFORM.identity,
       session: createStaticStore({ status: 'authenticated', user: { id: TOUR_USER_ID } }),
@@ -256,7 +367,14 @@ async function renderLanding(
           surface === 'sidebar' ? (
             <>
               <SidebarReadAccessProbe />
-              <LoroAppSidebar />
+              <Profiler id="sidebar" onRender={() => sidebarCommits++}>
+                <LoroAppSidebar />
+              </Profiler>
+              <FocusScope id="workspace-content">
+                <button type="button" data-content-focus-target>
+                  Content
+                </button>
+              </FocusScope>
             </>
           ) : surface === 'archive' ? (
             <ArchiveView />
@@ -468,7 +586,462 @@ it('desktop sidebar read-only pin and unread actions reach the checked preferenc
   }
 });
 
+it('desktop sidebar renders an expanded local-project section without initialization errors', async () => {
+  await renderLanding((store) => {
+    store.set(chatScopeAtom, 'team');
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(TOUR_MACHINE_ID)]: {
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        ownerUserId: TOUR_USER_ID,
+      },
+    });
+  }, 'sidebar');
+  expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
+
+it('desktop sidebar Mark all as read enables and clears unread local-project, woken-snooze, and open child-tab rows in Status view while preserving out-of-scope rows', async () => {
+  const repo = await LoroRepo.create({});
+  const nowMs = getServerNow();
+  const localUnread: SessionMeta = {
+    id: 'local-unread' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Local project unread',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 2_000,
+    lastReadAt: nowMs - 8_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const parentReadWithChildUnread: SessionMeta = {
+    id: 'local-parent-read' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Parent read with unread tab',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 3_000,
+    lastReadAt: nowMs - 3_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const openUnreadChildTab: SessionMeta = {
+    id: 'local-open-child-tab' as SessionId,
+    parentSessionId: parentReadWithChildUnread.id,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Unread child tab',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 3_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const wokenSnooze: SessionMeta = {
+    id: 'local-woken-snooze' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Woken snooze row',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 9_000,
+    lastReadAt: nowMs - 9_000,
+    snoozedUntil: nowMs - 1_000,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const teammateUnread: SessionMeta = {
+    id: 'teammate-local-unread' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: 'other-member',
+    title: 'Teammate unread',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: nowMs - 1_500,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: '2026-10-01T00:00:00Z',
+  };
+  const allMetas = [
+    localUnread,
+    parentReadWithChildUnread,
+    openUnreadChildTab,
+    wokenSnooze,
+    teammateUnread,
+  ];
+  for (const meta of allMetas) {
+    await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+  }
+  const writer = createDirectWorkspaceWriter({ repo } as never);
+  const flushFrames = () =>
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+
+  try {
+    const { store } = await renderLanding((targetStore) => {
+      targetStore.set(chatScopeAtom, 'my');
+      targetStore.set(sidebarOrganizeModeAtom, 'status');
+      targetStore.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      targetStore.set(
+        sessionMetaCacheAtom,
+        Object.fromEntries(allMetas.map((meta) => [getSessionRoomId(meta.id), meta]))
+      );
+      targetStore.set(runtimeAtom, {
+        ...targetStore.get(runtimeAtom)!,
+        repo,
+        writer,
+        releaseSessionStore: async () => {},
+        readSessionOperationTargets: (target, kind) =>
+          readSessionOperationTargets(repo, target, kind),
+      });
+    }, 'sidebar');
+
+    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+      const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
+      expect(row).not.toBeNull();
+      expect(row?.querySelector('[data-session-row-indicator]')).not.toBeNull();
+    }
+
+    const trigger = container.querySelector<HTMLElement>('button[aria-label="Filter sidebar"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrames();
+    });
+
+    const markAllReadItem = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-mark-all-read]'
+    );
+    expect(markAllReadItem).not.toBeNull();
+    expect(markAllReadItem?.hasAttribute('data-disabled')).toBe(false);
+
+    await act(async () => {
+      markAllReadItem?.click();
+      await flushFrames();
+    });
+
+    await vi.waitFor(async () => {
+      expect((await repo.getDocMeta(getSessionRoomId(localUnread.id)))?.meta).toMatchObject({
+        lastReadAt: localUnread.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(openUnreadChildTab.id)))?.meta).toMatchObject({
+        lastReadAt: openUnreadChildTab.lastMessageAt,
+      });
+      expect((await repo.getDocMeta(getSessionRoomId(wokenSnooze.id)))?.meta).toMatchObject({
+        lastReadAt: wokenSnooze.snoozedUntil,
+      });
+    });
+    expect(
+      (await repo.getDocMeta(getSessionRoomId(teammateUnread.id)))?.meta.lastReadAt
+    ).toBeUndefined();
+
+    const updatedCache = Object.fromEntries(
+      await Promise.all(
+        allMetas.map(async (meta) => {
+          const roomId = getSessionRoomId(meta.id);
+          const entry = await repo.getDocMeta(roomId);
+          return [roomId, (entry?.meta as SessionMeta) ?? meta] as const;
+        })
+      )
+    );
+    await act(async () => {
+      store.set(sessionMetaCacheAtom, updatedCache);
+    });
+
+    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+      const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
+      expect(row?.querySelector('[data-session-row-indicator]')).toBeNull();
+    }
+
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      await flushFrames();
+    });
+    const disabledItem = document.body.querySelector<HTMLElement>(
+      '[data-sidebar-filter-mark-all-read]'
+    );
+    expect(disabledItem?.hasAttribute('data-disabled')).toBe(true);
+  } finally {
+    await repo.destroy();
+  }
+});
+
+it('desktop sidebar does not re-render for presence heartbeats, only for a session status change', async () => {
+  const { store } = await renderLanding((store) => {
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(TOUR_MACHINE_ID)]: {
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        ownerUserId: TOUR_USER_ID,
+      },
+    });
+  }, 'sidebar');
+  const instanceId = 'sidebar-presence-instance' as LodyPresenceInstanceId;
+  const sessionId = 'sidebar-presence-session' as SessionId;
+  const snapshot = (
+    updatedAt: number,
+    status: { type: 'running' } | { type: 'requestPermission' }
+  ): LodyPresenceStateMap => ({
+    [getLodyMachinePresenceKey(TOUR_MACHINE_ID, instanceId)]: {
+      kind: 'machine',
+      machineId: TOUR_MACHINE_ID,
+      instanceId,
+      updatedAt,
+    },
+    [getLodySessionPresenceKey(sessionId, instanceId)]: {
+      kind: 'session',
+      sessionId,
+      machineId: TOUR_MACHINE_ID,
+      instanceId,
+      status,
+      updatedAt,
+    },
+    [getLodyDesktopForegroundPresenceKey(TOUR_USER_ID, instanceId)]: {
+      kind: 'desktop-foreground',
+      userId: TOUR_USER_ID,
+      instanceId,
+      updatedAt,
+    },
+  });
+  const now = getServerNow();
+  await act(async () => store.set(setLodyPresenceStatesAtom, snapshot(now, { type: 'running' })));
+  sidebarCommits = 0;
+
+  await act(async () =>
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 1_000, { type: 'running' }))
+  );
+  await act(async () => store.set(setLodyPresenceNowMsAtom, now + 2_000));
+  expect(sidebarCommits).toBe(0);
+
+  await act(async () =>
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 3_000, { type: 'requestPermission' }))
+  );
+  expect(store.get(sessionLiveStatusesAtom).get(sessionId)).toEqual({
+    type: 'requestPermission',
+  });
+  expect(sidebarCommits).toBeGreaterThan(0);
+});
+
+it.each(['workspace', 'updated', 'status'] as const)(
+  'desktop sidebar in %s mode leaves rows alone on focus moves and re-renders only the changed row',
+  async (mode) => {
+    const nowMs = getServerNow();
+    const sessions: Record<string, SessionMeta> = {};
+    for (let i = 0; i < 24; i++) {
+      const id = `render-row-${i}` as SessionId;
+      sessions[getSessionRoomId(id)] = {
+        id,
+        machineId: TOUR_MACHINE_ID,
+        userId: TOUR_USER_ID,
+        title: `Synthetic session ${i}`,
+        lastMessageAt: nowMs - i * 60_000,
+        lastReadAt: nowMs - i * 60_000,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2026-10-01T00:00:00Z',
+        ...(i === 2 ? { openedBySessionId: 'render-row-1' } : {}),
+      } as SessionMeta;
+    }
+    const { store } = await renderLanding((store) => {
+      store.set(sidebarOrganizeModeAtom, mode);
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      store.set(sessionMetaCacheAtom, sessions);
+    }, 'sidebar');
+    await act(async () => {});
+    expect(sidebarRowRenders.take().length).toBeGreaterThan(1);
+    const pointerDown = (target: Element) =>
+      target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    const content = container.querySelector('[data-content-focus-target]')!;
+    const row = container.querySelector(
+      '[data-focus-scope="workspace-sidebar"] [data-scope-item]'
+    )!;
+    sidebarCommits = 0;
+
+    // Each press moves the active focus scope between the sidebar and the content.
+    await act(async () => pointerDown(content));
+    await act(async () => pointerDown(row));
+    await act(async () => pointerDown(content));
+    expect(sidebarCommits).toBe(0);
+    expect(sidebarRowRenders.take()).toEqual([]);
+
+    const rename = async (id: string, title: string) => {
+      const key = getSessionRoomId(id as SessionId);
+      const current = store.get(sessionMetaCacheAtom);
+      await act(async () =>
+        store.set(sessionMetaCacheAtom, {
+          ...current,
+          [key]: { ...current[key]!, title } as SessionMeta,
+        })
+      );
+    };
+    await rename('render-row-0', 'Renamed top-level session');
+    expect(sidebarRowRenders.take()).toEqual(['render-row-0']);
+    expect(container.textContent).toContain('Renamed top-level session');
+    await rename('render-row-2', 'Renamed opened session');
+    expect(sidebarRowRenders.take()).toEqual(['render-row-2']);
+    expect(container.textContent).toContain('Renamed opened session');
+  }
+);
+
 const PAGE_DRAFT_KEY = buildChatLandingDraftKey(TOUR_USER_ID, TOUR_WORKSPACE_SLUG);
+function RemountableComposer() {
+  const [key, setKey] = useState(0);
+  return (
+    <>
+      <button data-remount onClick={() => setKey((k) => k + 1)}>
+        Reopen composer
+      </button>
+      <ChatLanding key={key} workspaceSlug={TOUR_WORKSPACE_SLUG} />
+    </>
+  );
+}
+it.each(['', 'Existing question'])(
+  'opens setup target without replacing workspace defaults or draft %j',
+  async (prompt) => {
+    const agentId = 'configured-sorbet' as AgentConfigId;
+    const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+    const { store } = await renderLanding(
+      (store) => {
+        store.set(localProbeResultAtom, {
+          ok: true,
+          machineId,
+          workspaceId: TOUR_WORKSPACE_ID,
+        });
+        const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+        store.set(agentConfigMetaCacheAtom, {
+          ...store.get(agentConfigMetaCacheAtom),
+          [getAgentConfigRoomId(agentId)]: {
+            ...original,
+            machineId,
+            id: agentId,
+            name: 'Configured Lody Agent',
+            agentType: 'sorbet',
+          },
+        });
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(machineId)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            id: machineId,
+            ownerUserId: TOUR_USER_ID,
+          },
+          [getMachineRoomId(TOUR_MACHINE_ID)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            ownerUserId: TOUR_USER_ID,
+          },
+        });
+        writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+          contextType: 'chat',
+          machineId: TOUR_MACHINE_ID,
+          agentId: TOUR_AGENT_CONFIG_ID,
+        });
+        store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+          prompt,
+          pastedTextDrafts: [],
+          mentionRanges: [],
+        });
+      },
+      'chat',
+      <RemountableComposer />
+    );
+    await act(async () =>
+      store.set(firstChatIntentAtom, {
+        workspaceId: TOUR_WORKSPACE_ID,
+        machineId,
+        agentId,
+      })
+    );
+    expect(store.get(firstChatIntentAtom)).toBeNull();
+    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)?.agentId).toBe(TOUR_AGENT_CONFIG_ID);
+    expect(container.querySelector('textarea')?.placeholder).toBe(
+      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
+    );
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-remount]')!.click());
+    expect(container.querySelector('textarea')?.placeholder).toBe(
+      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
+    );
+    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+      agentId: TOUR_AGENT_CONFIG_ID,
+      machineId: TOUR_MACHINE_ID,
+    });
+    expect(container.querySelector('textarea')?.value).toBe(prompt);
+  }
+);
+
+it('a setup-target draft in the local context selects a project on the configured machine', async () => {
+  const agentId = 'configured-sorbet' as AgentConfigId;
+  const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+  const { store } = await renderLanding((store) => {
+    store.set(localProbeResultAtom, {
+      ok: true,
+      machineId,
+      workspaceId: TOUR_WORKSPACE_ID,
+    });
+    const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+    store.set(agentConfigMetaCacheAtom, {
+      ...store.get(agentConfigMetaCacheAtom),
+      [getAgentConfigRoomId(agentId)]: {
+        ...original,
+        machineId,
+        id: agentId,
+        name: 'Configured Lody Agent',
+        agentType: 'sorbet',
+      },
+    });
+    const withoutProjects = (id: string) => ({
+      ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+      id,
+      ownerUserId: TOUR_USER_ID,
+      localProjects: {},
+    });
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: withoutProjects(machineId),
+      [getMachineRoomId(TOUR_MACHINE_ID)]: withoutProjects(TOUR_MACHINE_ID),
+    });
+    writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+      contextType: 'local',
+      machineId: TOUR_MACHINE_ID,
+      agentId: TOUR_AGENT_CONFIG_ID,
+    });
+    store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+      prompt: '',
+      pastedTextDrafts: [],
+      mentionRanges: [],
+    });
+  }, 'chat');
+  await act(async () =>
+    store.set(firstChatIntentAtom, {
+      workspaceId: TOUR_WORKSPACE_ID,
+      machineId,
+      agentId,
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(store.get(firstChatIntentAtom)).toBeNull();
+  const machine = buildTourMachine(DEFAULT_TOUR_IDENTITY);
+  await act(async () =>
+    store.set(machineMetaCacheAtom, {
+      ...store.get(machineMetaCacheAtom),
+      [getMachineRoomId(machineId)]: {
+        ...machine,
+        id: machineId,
+        ownerUserId: TOUR_USER_ID,
+      },
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  const row = container.querySelector('[data-unified-project-row]');
+  expect(row?.textContent ?? '').toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
 const SURFACE_DRAFT_KEY = buildChatLandingSurfaceDraftKey(
   TOUR_USER_ID,
   'today-convert',
@@ -767,4 +1340,225 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
   } finally {
     await landing.repo.destroy();
   }
+});
+
+it('on a phone, Convert to task opens the new-chat page as a sheet and takes over the open keyboard', async () => {
+  mobile.enabled = true;
+  const row = document.createElement('div');
+  row.setAttribute('contenteditable', 'true');
+  row.tabIndex = 0;
+  document.body.append(row);
+  row.focus();
+  const focused: string[] = [];
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  focus.mockImplementation(function (this: HTMLElement) {
+    focused.push(this.id || this.tagName);
+  });
+  const presented: string[][] = [];
+  const openChanges: boolean[] = [];
+  const landing = await renderEmbeddedLanding(
+    async () => {},
+    undefined,
+    (accepted) => (
+      <TodayMobileContext.Provider value>
+        <TodayConvertDialog
+          open
+          prompt={'Write the guide'}
+          promptWithAncestors={'- Launch\n  - Write the guide'}
+          onAccepted={(sessionId) => accepted.push(sessionId)}
+          onOpenChange={(open) => openChanges.push(open)}
+          onPresented={() => presented.push([...focused])}
+        />
+      </TodayMobileContext.Provider>
+    )
+  );
+  try {
+    const sheet = document.querySelector('[data-testid="today-convert-dialog"]')!;
+    expect(sheet.querySelector('[data-layout]')).toBeNull();
+    expect(sheet.querySelector('[aria-label="Machine"]')).not.toBeNull();
+    expect(sheet.textContent).toContain('Convert to task');
+    expect(sheet.querySelector('[data-testid="today-convert-ancestors"]')).not.toBeNull();
+    const prompt = sheet.querySelector<HTMLElement>('#today-convert-prompt')!;
+    expect(prompt).not.toBeNull();
+    expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe(
+      '- Launch\n  - Write the guide'
+    );
+    expect(prompt.textContent).toContain('Write the guide');
+    expect(presented).toEqual([['today-convert-prompt']]);
+
+    await act(async () => sheet.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+    expect(openChanges).toEqual([false]);
+    openChanges.length = 0;
+
+    await landing.send();
+    expect(landing.accepted).toEqual([RESERVED_ID]);
+    expect(openChanges).toEqual([false]);
+    expect(landing.router.state.location.pathname).toBe('/chat');
+    landing.expectPageDraftUntouched();
+  } finally {
+    focus.mockRestore();
+    row.remove();
+    await landing.repo.destroy();
+  }
+});
+
+it('routes Add machine in an E2EE workspace to E2EE remote machine pairing and preserves in-progress state across close/reopen', async () => {
+  const createMachinePairingSpy = vi.spyOn(cliApiKey, 'createMachinePairing');
+  const beginCalls: string[] = [];
+  const e2eeRuntime = {
+    beginRemoteMachinePairing: async (workspaceId: string) => {
+      beginCalls.push(workspaceId);
+      return {
+        pairingSessionId: 'pair-1',
+        command: 'lody machine pair --offer synthetic-e2ee-token',
+        payload: 'synthetic-e2ee-token',
+      };
+    },
+    inspectRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-1',
+      status: 'pending' as const,
+    }),
+    approveRemoteMachinePairing: async () => {},
+    cancelRemoteMachinePairing: async () => {},
+  } as unknown as E2eeWorkspaceRuntime;
+
+  try {
+    await renderLanding(
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(localProbeAttemptedAtom, true);
+        store.set(docMetaCacheScopeAtom, {
+          runtime: store.get(runtimeAtom)!,
+          workspaceId: TOUR_WORKSPACE_ID,
+          workspaceSlug: TOUR_WORKSPACE_SLUG,
+          ready: true,
+        });
+      },
+      'chat',
+      landingWithPairingHost(),
+      e2eeRuntime
+    );
+    const openAddMachine = async () => {
+      const trigger = container.querySelector<HTMLButtonElement>(
+        '[data-testid="chat-machine-trigger"]'
+      )!;
+      expect(trigger.disabled).toBe(false);
+      await act(async () => trigger.click());
+      const addItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent?.includes('Add machine')
+      );
+      expect(addItem).toBeDefined();
+      await act(async () => addItem!.click());
+    };
+
+    await openAddMachine();
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+
+    const dialog = () =>
+      document.querySelector<HTMLElement>('[data-testid="e2ee-remote-machine-pairing-dialog"]');
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain('Remote machine pairing');
+
+    const createButton = [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === 'Create connection command'
+    );
+    expect(createButton).toBeDefined();
+    await act(async () => createButton!.click());
+
+    expect(beginCalls).toEqual([TOUR_WORKSPACE_ID]);
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+    expect(
+      dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent
+    ).toContain("--e2ee-offer 'synthetic-e2ee-token'");
+
+    const closeButton = dialog()!.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+    expect(closeButton).not.toBeNull();
+    await act(async () => closeButton!.click());
+    expect(dialog()).toBeNull();
+
+    await openAddMachine();
+    expect(dialog()).not.toBeNull();
+    expect(
+      dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent
+    ).toContain("--e2ee-offer 'synthetic-e2ee-token'");
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+  } finally {
+    createMachinePairingSpy.mockRestore();
+  }
+});
+
+it('omits Add machine in an E2EE workspace when the platform runtime lacks remote machine pairing', async () => {
+  const createMachinePairingSpy = vi.spyOn(cliApiKey, 'createMachinePairing');
+  const partialRuntime = {
+    beginRemoteMachinePairing: async () => ({
+      pairingSessionId: 'unused',
+      command: 'unused',
+    }),
+  } as unknown as E2eeWorkspaceRuntime;
+  try {
+    await renderLanding(
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(docMetaCacheReadyAtom, true);
+        store.set(localProbeAttemptedAtom, true);
+        store.set(localProbeResultAtom, {
+          ok: true,
+          machineId: TOUR_MACHINE_ID,
+          workspaceId: TOUR_WORKSPACE_ID,
+        });
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(TOUR_MACHINE_ID)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            ownerUserId: TOUR_USER_ID,
+          },
+        });
+      },
+      'chat',
+      undefined,
+      partialRuntime
+    );
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-machine-trigger"]'
+    )!;
+    expect(trigger.disabled).toBe(false);
+    await act(async () => trigger.click());
+
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.some((item) => item.textContent?.includes('Add machine'))).toBe(false);
+    expect(createMachinePairingSpy).not.toHaveBeenCalled();
+  } finally {
+    createMachinePairingSpy.mockRestore();
+  }
+});
+
+it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboarding opens it', async () => {
+  mobile.enabled = true;
+  const e2eeRuntime = {
+    beginRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      command: 'lody join --mobile-e2ee',
+    }),
+    inspectRemoteMachinePairing: async () => ({
+      pairingSessionId: 'pair-mobile',
+      status: 'pending' as const,
+    }),
+    approveRemoteMachinePairing: async () => {},
+    cancelRemoteMachinePairing: async () => {},
+  } as unknown as E2eeWorkspaceRuntime;
+
+  await renderLanding(undefined, 'chat', landingWithPairingHost(), e2eeRuntime);
+  const connectButton = container.querySelector<HTMLButtonElement>(
+    '[data-testid="mobile-onboarding-connect"]'
+  );
+  expect(connectButton).not.toBeNull();
+  await act(async () => connectButton!.click());
+
+  const dialog = document.querySelector<HTMLElement>(
+    '[data-testid="e2ee-remote-machine-pairing-dialog"]'
+  );
+  expect(dialog).not.toBeNull();
+  expect(dialog!.textContent).toContain('Remote machine pairing');
 });

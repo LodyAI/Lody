@@ -47,9 +47,17 @@ import type { LoroDocumentManager } from '../loro/doc';
 import type { WorkspaceSummary } from '../workspace';
 import {
   buildScheduleRunTarget,
+  mapSchedulePrepareError,
   resolveScheduleAgentRunConfig,
+  resolveScheduleRunMcpServerIds,
   buildScheduleSessionCreateOptions,
 } from './schedule-run-preparation';
+import {
+  MachineFlockReadUnavailableError,
+  SessionRunConfigValidationError,
+} from '@/commands/session-catalog-read';
+import { ScheduleConfigurationError } from './schedule-engine';
+import { WorkspaceSyncUnavailableError } from '../command-runtime';
 
 /**
  * The PRODUCTION `prepareSessionInput`, not a stand-in for it.
@@ -251,6 +259,303 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
       select_flag: 'false',
       ...expected,
     });
+  });
+
+  it('blocks deterministic run-config mismatches without consuming attempts, while transient failures retry with backoff', async () => {
+    const piConfig: AgentConfigMeta = {
+      ...agentConfig,
+      id: 'pi-agent' as never,
+      cliType: 'builtin',
+      agentType: 'pi',
+    };
+    const piCapability: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'pi',
+      modes: [{ id: 'safe', name: 'Safe' }],
+      models: [
+        { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+        { modelId: 'openai/o3-mini', name: 'o3-mini' },
+      ],
+      fetchedAt: 0,
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'anthropic/claude-opus-4-6',
+          options: [
+            { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+            { value: 'openai/o3-mini', name: 'o3-mini' },
+          ],
+        },
+        {
+          id: 'thinking',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+            { value: 'max', name: 'Max' },
+          ],
+        },
+      ],
+      declaredModelControls: {
+        'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+        'openai/o3-mini': { effortValues: ['off', 'high'] },
+      },
+    };
+    const piManager = {
+      syncMetaOrThrow: async () => {},
+      repo: {
+        getDocMeta: async () => undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({
+          flock: {
+            scan: () => [{ key: ['acpCapability', 'pi-agent'], value: piCapability }],
+          },
+        }),
+      },
+    } as unknown as LoroDocumentManager;
+
+    const runPrepare = async (
+      stored: ScheduleDefinition['agent'],
+      mgr: LoroDocumentManager = piManager
+    ) => {
+      try {
+        const resolved = await resolveScheduleAgentRunConfig(
+          mgr,
+          'workspace' as WorkspaceId,
+          targetMachine.id,
+          stored
+        );
+        return await prepareSessionInput(
+          auth,
+          workspace,
+          mgr,
+          'Synthetic scheduled prompt',
+          buildScheduleSessionCreateOptions({
+            sessionId: 'session-1' as SessionId,
+            userTurnId: 'turn-1',
+            agentConfigId: 'pi-agent',
+            title: 'Schedule',
+          }),
+          { ...resolveTurnDispatchConfig({}), ...resolved, inheritSessionDefaults: false },
+          buildScheduleRunTarget({ targetMachine, agentConfig: piConfig })
+        );
+      } catch (error) {
+        throw mapSchedulePrepareError(error);
+      }
+    };
+
+    // Deterministic model-effort mismatch -> OWNER_OR_AGENT_UNAVAILABLE.
+    await expect(
+      runPrepare({
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ScheduleConfigurationError && err.code === 'OWNER_OR_AGENT_UNAVAILABLE'
+    );
+
+    // Deterministic permission mode mismatch -> PERMISSION_UNAVAILABLE.
+    await expect(
+      runPrepare({
+        agentConfigId: 'pi-agent',
+        modeId: 'retired-mode',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'high' },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ScheduleConfigurationError && err.code === 'PERMISSION_UNAVAILABLE'
+    );
+
+    // Transient unconfirmed cache / missing capability -> remains retryable (not ScheduleConfigurationError).
+    const transientFlockError = new MachineFlockReadUnavailableError({
+      message: 'Unconfirmed flock read',
+      cause: new Error('timeout'),
+    });
+    expect(mapSchedulePrepareError(transientFlockError)).toBe(transientFlockError);
+    expect(
+      mapSchedulePrepareError(new SessionRunConfigValidationError('bad option', 'agent_config'))
+    ).toBeInstanceOf(ScheduleConfigurationError);
+
+    const missingCapManager = {
+      syncMetaOrThrow: async () => {},
+      repo: {
+        getDocMeta: async () => undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({ flock: { scan: () => [] } }),
+      },
+    } as unknown as LoroDocumentManager;
+    await expect(
+      runPrepare(
+        {
+          agentConfigId: 'pi-agent',
+          modelId: 'openai/o3-mini',
+          configOptionValues: { thinking: 'max' },
+        },
+        missingCapManager
+      )
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && !(err instanceof ScheduleConfigurationError)
+    );
+
+    // Verify ScheduleEngine retry semantics end-to-end:
+    // 1) Permanent configuration error blocks immediately with attempts === 0 and recovers once saved clean.
+    // 2) Transient failure consumes retry attempts and enters retrying -> terminal failed.
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'lody-schedule-prepare-classify-'));
+    const store = new ScheduleStore<PreparedSessionInput>(path.join(directory, 'schedules.sqlite'));
+    try {
+      const makeDoc = (
+        scheduleId: string,
+        activationId: string,
+        agent: ScheduleDefinition['agent']
+      ): ScheduleDocument => ({
+        definition: ScheduleDefinitionSchema.parse({
+          scheduleId,
+          title: scheduleId,
+          ownerId: 'owner',
+          machineId: 'machine',
+          enabled: true,
+          activationId,
+          activeFrom: 0,
+          trigger: { kind: 'once', at: '1970-01-01T00:01:00Z' },
+          misfirePolicy: { kind: 'run_once' },
+          overlapPolicy: 'queue_one',
+          agent,
+          retryPolicy: { dispatchMaxAttempts: 2, dispatchMaxAgeMs: 86_400_000 },
+          createdAt: 0,
+          updatedAt: 0,
+          createdBy: 'owner',
+        }),
+        prompt: 'Synthetic scheduled prompt',
+        timeline: [],
+      });
+
+      let now = 60_000;
+      let permanentDoc = makeDoc('permanent', 'act-1', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      });
+      const publishedPermanent: Array<{ queueState?: string; blockedCode?: string }> = [];
+      const permanentEngine = new ScheduleEngine<PreparedSessionInput>({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        userId: 'owner',
+        store,
+        now: () => now,
+        ready: () => true,
+        disabled: () => false,
+        list: async () => [buildScheduleRegistryRow(permanentDoc)],
+        read: async () => permanentDoc,
+        validateTarget: async () => {},
+        prepare: async (run) => runPrepare(run.definition.agent),
+        materialize: async () => {},
+        isDispatched: async () => false,
+        dispatch: async () => {},
+        isFinished: async () => false,
+        publish: async (runtime) => {
+          publishedPermanent.push({
+            queueState: runtime.queueState,
+            blockedCode: runtime.blockedCode,
+          });
+        },
+        onError: () => {},
+      });
+
+      await permanentEngine.evaluate();
+      now += 30_000;
+      await permanentEngine.evaluate();
+      expect(store.history('workspace', 'permanent')[0]).toMatchObject({
+        state: 'retry_wait',
+        attempts: 0,
+        errorCode: 'OWNER_OR_AGENT_UNAVAILABLE',
+      });
+      expect(publishedPermanent.at(-1)).toEqual({
+        queueState: 'blocked',
+        blockedCode: 'OWNER_OR_AGENT_UNAVAILABLE',
+      });
+
+      // Re-saving with reconciled thinking: 'high' rotates activation and dispatches cleanly.
+      permanentDoc = makeDoc('permanent', 'act-2', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'high' },
+      });
+      await permanentEngine.evaluate();
+      expect(store.history('workspace', 'permanent')[0]).toMatchObject({
+        activationId: 'act-2',
+        state: 'dispatched',
+        attempts: 1,
+      });
+      await permanentEngine.stop();
+
+      // Transient failure consumes retry attempts and transitions retrying -> failed.
+      const transientDoc = makeDoc('transient', 'act-t1', {
+        agentConfigId: 'pi-agent',
+        modelId: 'openai/o3-mini',
+        configOptionValues: { thinking: 'max' },
+      });
+      const publishedTransient: Array<{ queueState?: string; blockedCode?: string }> = [];
+      const transientEngine = new ScheduleEngine<PreparedSessionInput>({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        userId: 'owner',
+        store,
+        now: () => now,
+        ready: () => true,
+        disabled: () => false,
+        list: async () => [buildScheduleRegistryRow(transientDoc)],
+        read: async () => transientDoc,
+        validateTarget: async () => {},
+        prepare: async (run) => runPrepare(run.definition.agent, missingCapManager),
+        materialize: async () => {},
+        isDispatched: async () => false,
+        dispatch: async () => {},
+        isFinished: async () => false,
+        publish: async (runtime) => {
+          publishedTransient.push({
+            queueState: runtime.queueState,
+            blockedCode: runtime.blockedCode,
+          });
+        },
+        onError: () => {},
+      });
+
+      await transientEngine.evaluate();
+      expect(store.history('workspace', 'transient')[0]).toMatchObject({
+        state: 'retry_wait',
+        attempts: 1,
+        errorCode: 'DISPATCH_UNAVAILABLE',
+      });
+      expect(publishedTransient.at(-1)).toEqual({
+        queueState: 'retrying',
+        blockedCode: 'DISPATCH_UNAVAILABLE',
+      });
+
+      now += 30_000;
+      await transientEngine.evaluate();
+      expect(store.history('workspace', 'transient')[0]).toMatchObject({
+        state: 'failed',
+        attempts: 2,
+        errorCode: 'DISPATCH_UNAVAILABLE',
+      });
+      expect(publishedTransient.at(-1)).toEqual({
+        queueState: 'blocked',
+        blockedCode: 'DISPATCH_UNAVAILABLE',
+      });
+      await transientEngine.stop();
+    } finally {
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
@@ -691,5 +996,219 @@ describe('createScheduleSyncGate', () => {
     finish();
     await Promise.resolve();
     expect(gate.isReady()).toBe(false);
+  });
+});
+
+describe('Schedule MCP resolution at run preparation', () => {
+  const workspaceMcpRows = [
+    {
+      key: ['mcpServer', 'mcp-default'],
+      value: {
+        id: 'mcp-default',
+        name: 'Default Server',
+        transport: 'stdio',
+        enabledByDefault: true,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    },
+    {
+      key: ['mcpServer', 'mcp-custom'],
+      value: {
+        id: 'mcp-custom',
+        name: 'Custom Server',
+        transport: 'stdio',
+        enabledByDefault: false,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    },
+    {
+      key: ['projectMcpDefault', JSON.stringify(['v1', 'github', 'loro-dev/lody'])],
+      value: { ids: ['mcp-custom'] },
+    },
+  ];
+
+  const makeManager = (
+    options: {
+      sessionHistory?: SessionHistoryInput[];
+      sessionExists?: boolean;
+      catalogBaselineReady?: boolean;
+      hasPersistedWorkspaceCatalog?: boolean;
+    } = {}
+  ) => {
+    const {
+      sessionHistory = [],
+      sessionExists = false,
+      catalogBaselineReady = true,
+      hasPersistedWorkspaceCatalog = false,
+    } = options;
+    return {
+      hasWorkspaceCatalogReader: () => true,
+      catalogBaselineReady: async () => catalogBaselineReady,
+      hasPersistedWorkspaceCatalog: () => hasPersistedWorkspaceCatalog,
+      syncFlockDocOrThrow: async () => {
+        if (!catalogBaselineReady) {
+          throw new WorkspaceSyncUnavailableError({ message: 'still syncing' });
+        }
+      },
+      repo: {
+        getDocMeta: async (roomId: string) =>
+          sessionExists && roomId.startsWith('session-')
+            ? {
+                meta: {
+                  id: roomId.slice('session-'.length),
+                  userId: 'owner',
+                  machineId: 'machine',
+                  agentConfigId: 'agent',
+                } as SessionMeta,
+              }
+            : undefined,
+        getWorkspaceMeta: async () => undefined,
+        openFlockDoc: async () => ({
+          flock: { scan: () => workspaceMcpRows },
+        }),
+      },
+      getOrCreateSessionDoc: async () =>
+        withHistoryPort({
+          getHistory: () => sessionHistory,
+          getMessageQueue: () => [],
+          updateHistory: async () => {},
+        }),
+    } as unknown as LoroDocumentManager;
+  };
+
+  it('honors explicit [] and explicit ids over workspace and project defaults without requiring catalog sync', async () => {
+    const coldManager = makeManager({ catalogBaselineReady: false });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+          mcpServerIds: [],
+        },
+        localOnly: false,
+      })
+    ).resolves.toEqual([]);
+
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          mcpServerIds: ['mcp-custom' as never],
+        },
+        localOnly: false,
+      })
+    ).resolves.toEqual(['mcp-custom']);
+  });
+
+  it('resolves project defaults for new_session and inherits chat history selection for existing chats when mcpServerIds is omitted', async () => {
+    const managerWithCatalog = makeManager();
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: managerWithCatalog,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual(['mcp-custom']);
+
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: managerWithCatalog,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual(['mcp-default']);
+
+    // Existing chat explicitly had [] in its latest turn; inherited default must preserve [] instead of re-enabling workspace defaults.
+    const existingChatManager = makeManager({
+      sessionExists: true,
+      sessionHistory: [
+        {
+          id: 'prev-turn',
+          role: 'user',
+          timestamp: '2026-01-01T00:00:00Z',
+          items: [{ type: 'text', text: 'prior' }],
+          inputConfig: { mcpServerIds: [] },
+          fileDiff: [],
+          finished: true,
+        },
+      ],
+    });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: existingChatManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'existing_session', sessionId: 'chat-1' },
+        },
+        localOnly: true,
+      })
+    ).resolves.toEqual([]);
+  });
+
+  it('blocks recoverably with MCP_CATALOG_UNAVAILABLE instead of silently defaulting to empty when cloud catalog is cold', async () => {
+    const coldManager = makeManager({
+      catalogBaselineReady: false,
+      hasPersistedWorkspaceCatalog: false,
+    });
+    await expect(
+      resolveScheduleRunMcpServerIds({
+        manager: coldManager,
+        workspaceId: 'workspace' as WorkspaceId,
+        machineId: 'machine' as never,
+        definition: {
+          scheduleId: 's1',
+          destination: { kind: 'new_session' },
+        },
+        localOnly: false,
+      })
+    ).rejects.toMatchObject({
+      name: ScheduleConfigurationError.name,
+      code: 'MCP_CATALOG_UNAVAILABLE',
+    });
+  });
+
+  it('freezes explicit schedule mcpServerIds into preparedSessionInput without re-applying defaults', async () => {
+    const prepared = await prepareSessionInput(
+      auth,
+      workspace,
+      makeManager(),
+      'Run with explicit MCP',
+      buildScheduleSessionCreateOptions({
+        sessionId: 'session-mcp' as SessionId,
+        userTurnId: 'turn-mcp',
+        agentConfigId: 'agent',
+        title: 'MCP task',
+      }),
+      {
+        ...resolveTurnDispatchConfig({}),
+        inheritSessionDefaults: false,
+        mcpServerIds: ['mcp-custom'],
+      },
+      buildScheduleRunTarget({ targetMachine, agentConfig })
+    );
+    expect(prepared.userTurn.inputConfig?.mcpServerIds).toEqual(['mcp-custom']);
   });
 });

@@ -1,7 +1,15 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, type ComponentProps, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Result } from 'effect';
+import {
+  Bytes,
+  exportVerifiedState,
+  hashRecordBytes,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { appendVectorRecord, ledgerVector, vectorSigner } from './e2ee-ledger-vector';
 import { Provider, createStore } from 'jotai';
 import { PlatformContext } from '@lody/platform/react';
 import {
@@ -19,7 +27,18 @@ import { RecoveryVaultSection } from '../src/components/settings/e2ee/recovery-v
 import { RecoveryAccountPage } from '../src/components/settings/e2ee/recovery-host';
 import { StableSessionContext, type StableSessionValue } from '../src/hooks/useStableSession';
 import { E2eeRecoveryHostContext } from '../src/components/settings/e2ee/recovery-host';
-import type { RecoveryPlan, RecoveryPort } from '../src/components/settings/e2ee/recovery-port';
+import {
+  RecoverySectionPlacementContext,
+  type RecoveryPlan,
+  type RecoveryPort,
+  type RecoverySectionPlacement,
+} from '../src/components/settings/e2ee/recovery-port';
+import {
+  currentWorkspaceSlugAtom,
+  settingsActiveTabAtom,
+  settingsDialogOpenAtom,
+  settingsEncryptionSectionAtom,
+} from '../src/atoms';
 import { developerModeEnabledAtom, e2eeRecoveryVaultEnabledAtom } from '../src/atoms/settings';
 import { MachineDetailPane } from '../src/components/settings/machine-detail-pane';
 import { collectE2eeDeviceProfile } from '../src/lib/e2ee-device-profile';
@@ -42,17 +61,17 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../src/components/settings/account-setting', () => ({
   AccountSettingsComponent: (props: {
-    encryptedTeamManagement?: boolean;
-    onOpenEncryptionConsole?: () => void;
-    workspaceSecuritySlot?: import('react').ReactNode;
+    onOpenMembers?: () => void;
+    encryptedMembers?: (context: { accountList: ReactNode }) => ReactNode;
+    workspaceSecuritySlot?: ReactNode;
   }) => (
     <>
       {props.workspaceSecuritySlot}
+      {props.encryptedMembers?.({ accountList: <p>account list</p> })}
       <p>
         ordinary settings
-        {props.encryptedTeamManagement === false ? ' without team management' : ''}
-        {props.onOpenEncryptionConsole && (
-          <button type="button" onClick={props.onOpenEncryptionConsole}>
+        {props.onOpenMembers && (
+          <button type="button" onClick={props.onOpenMembers}>
             danger zone transfer
           </button>
         )}
@@ -97,7 +116,7 @@ describe('recovery vault settings', () => {
         );
       });
       for (let tick = 0; tick < 20; tick++) await act(async () => {});
-      expect(container.textContent).toContain('e2ee.recovery.replace');
+      expect(container.querySelector('[data-testid="e2ee-recovery-more-file"]')).not.toBeNull();
       expect(calls.get('e2ee.recoveryReplacementPlan')).toBe(1);
     } finally {
       act(() => root.unmount());
@@ -131,7 +150,9 @@ describe('recovery vault settings', () => {
         );
       });
       for (let tick = 0; tick < 10; tick++) await act(async () => {});
-      expect(container.textContent).toContain('e2ee.recovery.createWithPassword');
+      expect(
+        container.querySelector('button[aria-label="e2ee.recovery.createWithPassword"]')
+      ).not.toBeNull();
     } finally {
       act(() => root.unmount());
       container.remove();
@@ -178,6 +199,7 @@ describe('desktop account recovery page', () => {
     return {
       calls,
       text: container.textContent ?? '',
+      hasButton: (name: string) => container.querySelector(`button[aria-label="${name}"]`) !== null,
       dispose: () => {
         act(() => root.unmount());
         container.remove();
@@ -189,7 +211,7 @@ describe('desktop account recovery page', () => {
   it('manages recovery from Settings > Account without opening an encrypted workspace', async () => {
     const page = await renderPage(TEST_CLOUD_PLATFORM, true);
     try {
-      expect(page.text).toContain('e2ee.recovery.createWithPassword');
+      expect(page.hasButton('e2ee.recovery.createWithPassword')).toBe(true);
       expect(page.calls).toContain('e2ee.recoveryReplacementPlan');
     } finally {
       page.dispose();
@@ -242,7 +264,8 @@ describe('recovery vault settings actions', () => {
   const mount = async (
     plan: unknown,
     handlers: Record<string, (...args: unknown[]) => unknown> = {},
-    port?: RecoveryPort
+    port?: RecoveryPort,
+    placement: RecoverySectionPlacement = {}
   ) => {
     const answers: Record<string, unknown> = {
       'e2ee.recentAccountSecurityEvents': [],
@@ -270,7 +293,9 @@ describe('recovery vault settings actions', () => {
       root.render(
         <Provider store={store}>
           <E2eeRecoveryHostContext.Provider value={port ? { port } : null}>
-            <RecoveryVaultSection />
+            <RecoverySectionPlacementContext value={placement}>
+              <RecoveryVaultSection />
+            </RecoverySectionPlacementContext>
           </E2eeRecoveryHostContext.Provider>
         </Provider>
       );
@@ -279,23 +304,73 @@ describe('recovery vault settings actions', () => {
       for (let tick = 0; tick < 20; tick++) await act(async () => {});
     };
     await settle();
-    const buttons = () => [...container.querySelectorAll('button')];
+    // The other workspaces' summary is a disclosure, not an action.
+    const buttons = () =>
+      [...container.querySelectorAll('button')].filter(
+        (button) => button.dataset.testid !== 'e2ee-recovery-others'
+      );
+    const name = (button: HTMLButtonElement) =>
+      button.textContent ? (button.getAttribute('aria-label') ?? button.textContent) : '';
     return {
       get labels() {
-        return buttons().map((button) => button.textContent);
+        return buttons().map(name).filter(Boolean);
+      },
+      get visibleLabels() {
+        return buttons()
+          .map((button) => button.textContent)
+          .filter(Boolean);
       },
       get primary() {
         return buttons()
           .filter((button) => button.dataset.variant === 'primary')
-          .map((b) => b.textContent);
+          .map(name);
       },
       get text() {
         return container.textContent ?? '';
       },
+      /** The status of the open workspace (`here`) and of every other listed one. */
+      get statuses() {
+        return Object.fromEntries(
+          [...container.querySelectorAll('[data-recovery-status]')].map((node) => [
+            node.closest('[data-recovery-workspace]')?.getAttribute('data-recovery-workspace') ??
+              'here',
+            node.getAttribute('data-recovery-status'),
+          ])
+        );
+      },
+      clickId: async (testId: string) => {
+        await act(async () =>
+          container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click()
+        );
+        await settle();
+      },
       click: async (label: string) => {
-        const button = buttons().find((b) => b.textContent === label);
+        const button = buttons().find((b) => name(b) === label);
         if (!button) throw new Error(`no ${label} button`);
         await act(async () => button.click());
+        await settle();
+      },
+      openMore: async (method: 'file' | 'passkey' | 'password') => {
+        const trigger = container.querySelector<HTMLButtonElement>(
+          `[data-testid="e2ee-recovery-more-${method}"]`
+        );
+        if (!trigger) throw new Error(`no overflow trigger for ${method}`);
+        await act(async () => trigger.click());
+        await settle();
+        return [...document.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent);
+      },
+      clickMenuItem: async (method: 'file' | 'passkey' | 'password', label: string) => {
+        const trigger = container.querySelector<HTMLButtonElement>(
+          `[data-testid="e2ee-recovery-more-${method}"]`
+        );
+        if (!trigger) throw new Error(`no overflow trigger for ${method}`);
+        await act(async () => trigger.click());
+        await settle();
+        const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+          (el) => el.textContent === label
+        );
+        if (!item) throw new Error(`no ${label} menuitem`);
+        await act(async () => item.click());
         await settle();
       },
       done: () => {
@@ -306,6 +381,17 @@ describe('recovery vault settings actions', () => {
     };
   };
   const workspace = (id: string, status: unknown) => ({ id, name: `Workspace ${id}`, status });
+  const typeInput = async (testId: string, value: string) => {
+    const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const dialogButton = (label: string) =>
+    [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent === label && b.closest('[role="alertdialog"]')
+    );
 
   it('recommends passkey creation when available and falls back to password otherwise', async () => {
     const withPasskey = await mount({
@@ -322,6 +408,10 @@ describe('recovery vault settings actions', () => {
         'e2ee.recovery.create',
       ]);
       expect(withPasskey.primary).toEqual(['e2ee.recovery.createWithPasskey']);
+      expect(withPasskey.visibleLabels).toEqual(
+        expect.arrayContaining(['e2ee.recovery.setUpShort', 'e2ee.recovery.createShort'])
+      );
+      expect(withPasskey.visibleLabels).not.toContain('e2ee.recovery.createWithPasskey');
     } finally {
       withPasskey.done();
     }
@@ -348,20 +438,6 @@ describe('recovery vault settings actions', () => {
   });
 
   it('creates with password, saves an offline recovery file later, and nudges removing password after passkey setup', async () => {
-    const typeInput = async (testId: string, value: string) => {
-      const input = document.body.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          value
-        );
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    };
-    const dialogButton = (label: string) =>
-      [...document.body.querySelectorAll('button')].find(
-        (b) => b.textContent === label && b.closest('[role="alertdialog"]')
-      );
     let state = {
       hasVault: false,
       replaceable: false,
@@ -417,12 +493,12 @@ describe('recovery vault settings actions', () => {
         'create',
         { method: 'password', password: 'correct-horse-battery-staple' },
       ]);
-      // No recovery file saved yet: Save file leads instead of Check file.
-      expect(view.labels).toContain('e2ee.recovery.saveFile');
       expect(view.labels).not.toContain('e2ee.recovery.check');
-      expect(view.primary).toEqual(['e2ee.recovery.saveFile']);
-
+      expect(view.labels).toContain('e2ee.recovery.saveFile');
+      expect(view.primary).toEqual([]);
       await view.click('e2ee.recovery.saveFile');
+      await act(async () => dialogButton('e2ee.recovery.switchAddSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
       await typeInput('e2ee-recovery-unlock-password', 'correct-horse-battery-staple');
       await act(async () => dialogButton('e2ee.lostAll.continue')!.click());
       for (let tick = 0; tick < 10; tick++) await act(async () => {});
@@ -449,8 +525,34 @@ describe('recovery vault settings actions', () => {
     }
   });
 
-  it('shows each workspace status and one primary action when a vault exists', async () => {
-    const view = await mount({
+  it('says why the last way to open the backup cannot be removed', async () => {
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: true, hasPasskey: false },
+        covered: [],
+        uncovered: [],
+      },
+      {
+        'e2ee.removeRecoveryPassword': () => {
+          throw new Error('e2ee_recovery_last-method');
+        },
+      }
+    );
+    try {
+      await view.clickMenuItem('password', 'e2ee.recovery.passwordRemove');
+      await act(async () => dialogButton('e2ee.recovery.passwordRemove')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(view.text).toContain('e2ee.recovery.lastMethod');
+    } finally {
+      view.done();
+    }
+  });
+
+  it('leads with the open workspace and calls only a verified backup backed up', async () => {
+    const plan = {
       hasVault: true,
       replaceable: true,
       replacing: false,
@@ -458,27 +560,168 @@ describe('recovery vault settings actions', () => {
         workspace('a', { kind: 'notSet' }),
         workspace('b', { kind: 'saved' }),
         workspace('c', { kind: 'verified', update: 3 }),
+        workspace('e', { kind: 'unknown' }),
       ],
       uncovered: [workspace('d', { kind: 'notSet' })],
+    };
+    const opened: string[] = [];
+    const view = await mount(plan, {}, undefined, {
+      workspaceId: 'a',
+      onOpenOtherWorkspace: (id) => opened.push(id),
     });
     try {
+      expect(view.statuses).toEqual({ here: 'missing' });
+      expect(view.primary).toEqual(['e2ee.recovery.backup']);
       expect(view.labels).not.toContain('e2ee.recovery.create');
-      for (const label of [
+      expect(await view.openMore('file')).toEqual([
         'e2ee.recovery.check',
         'e2ee.recovery.replace',
         'e2ee.recovery.restore',
-        'e2ee.recovery.passkeyAdd',
-      ])
-        expect(view.labels).toContain(label);
-      expect(view.primary).toHaveLength(1);
-      for (const status of [
-        'e2ee.recovery.workspace.notSet',
-        'e2ee.recovery.workspace.saved',
-        'e2ee.recovery.workspace.verified',
-      ])
-        expect(view.text).toContain(status);
+      ]);
+      // The others are one summary line until asked for.
+      for (const state of ['done', 'missing', 'unconfirmed'])
+        expect(view.text.includes(`e2ee.recovery.others.${state}`)).toBe(state !== 'missing');
+      await view.clickId('e2ee-recovery-others');
+      expect(view.statuses).toEqual({
+        here: 'missing',
+        b: 'unconfirmed',
+        c: 'done',
+        e: 'unconfirmed',
+        d: 'unconfirmed',
+      });
+      // What this device cannot back up is fixed from that workspace.
+      await view.click('e2ee.recovery.others.openNamed');
+      expect(opened).toEqual(['e']);
     } finally {
       view.done();
+    }
+
+    for (const [kind, state] of [
+      ['saved', 'unconfirmed'],
+      ['unknown', 'unconfirmed'],
+      ['verified', 'done'],
+      ['revoked', 'missing'],
+    ] as const) {
+      const open = await mount(
+        { ...plan, covered: [workspace('a', { kind, update: 1 })], uncovered: [] },
+        {},
+        undefined,
+        { workspaceId: 'a' }
+      );
+      try {
+        expect(open.statuses).toEqual({ here: state });
+        expect(open.primary).toEqual(
+          kind === 'saved'
+            ? ['e2ee.recovery.backup']
+            : kind === 'revoked'
+              ? ['e2ee.recovery.replace']
+              : []
+        );
+        expect(open.text.includes('e2ee.recovery.here.revoked')).toBe(kind === 'revoked');
+      } finally {
+        open.done();
+      }
+    }
+  });
+
+  it('backs up the open workspace alone and reports it only once verified', async () => {
+    let recoverable = false;
+    const requests: unknown[] = [];
+    const view = await mount(
+      undefined,
+      {},
+      fakeRecoveryPort(
+        {
+          hasVault: true,
+          replacing: false,
+          covered: [workspace('a', { kind: 'notSet' }), workspace('b', { kind: 'notSet' })],
+          uncovered: [],
+        } as RecoveryPlan,
+        {
+          setupWorkspace: async (id) => {
+            requests.push(id);
+            return { outcome: 'Committed', recoverable };
+          },
+        }
+      ),
+      { workspaceId: 'a' }
+    );
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      expect(view.text).not.toContain('e2ee.recovery.setupDone');
+      recoverable = true;
+      await view.clickId('e2ee-recovery-backup-here');
+      expect(view.text).toContain('e2ee.recovery.setupDone');
+      expect(requests).toEqual(['a', 'a']);
+    } finally {
+      view.done();
+    }
+  });
+
+  it('offers only a way back in to someone who cannot open the workspace', async () => {
+    const plan = {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: true },
+      covered: [workspace('a', { kind: 'notSet' })],
+      uncovered: [workspace('locked', { kind: 'notSet' })],
+    };
+    const view = await mount(plan, {}, undefined, { restoreOnly: true });
+    try {
+      expect(view.labels.toSorted()).toEqual([
+        'e2ee.recovery.restore',
+        'e2ee.recovery.restorePasskey',
+      ]);
+      expect(view.statuses).toEqual({});
+    } finally {
+      view.done();
+    }
+    const none = await mount({ ...plan, hasVault: false, methods: undefined }, {}, undefined, {
+      restoreOnly: true,
+    });
+    try {
+      expect(none.text).toContain('e2ee.recovery.noneTitle');
+      expect(none.labels).toEqual([]);
+    } finally {
+      none.done();
+    }
+    for (const shown of [
+      async () => {
+        throw new Error('e2ee_recovery_storage');
+      },
+      { ...plan, replacing: true },
+    ]) {
+      const other = await mount(shown, {}, undefined, { restoreOnly: true });
+      try {
+        expect(
+          other.labels.filter(
+            (label) => label !== 'common.retry' && !label.startsWith('e2ee.recovery.restore')
+          )
+        ).toEqual([]);
+        expect(other.primary).toEqual(['e2ee.recovery.restore']);
+      } finally {
+        other.done();
+      }
+    }
+    const passkeyOnly = await mount(
+      { ...plan, methods: { hasFile: false, hasPassword: false, hasPasskey: true } },
+      { 'e2ee.recoveryPasskeyAvailable': () => false },
+      undefined,
+      { restoreOnly: true }
+    );
+    try {
+      expect(passkeyOnly.labels).toEqual([]);
+      expect(passkeyOnly.text).toContain('e2ee.recovery.passkeyOnlyElsewhere');
+    } finally {
+      passkeyOnly.done();
+    }
+    const nothing = await mount({ ...plan, uncovered: [] }, {}, undefined, { restoreOnly: true });
+    try {
+      expect(nothing.text).toContain('e2ee.lostAll.result.none');
+      expect(nothing.labels).toEqual([]);
+    } finally {
+      nothing.done();
     }
   });
 
@@ -524,21 +767,6 @@ describe('recovery vault settings actions', () => {
     }
   });
 
-  it('shows the workspace status this device cannot read as unknown', async () => {
-    const view = await mount({
-      hasVault: true,
-      replaceable: true,
-      replacing: false,
-      covered: [workspace('a', { kind: 'unknown' })],
-      uncovered: [],
-    });
-    try {
-      expect(view.text).toContain('e2ee.recovery.workspace.unknown');
-    } finally {
-      view.done();
-    }
-  });
-
   it('sets up every unfinished workspace with one unlock and counts only verified setups as done', async () => {
     const requests: unknown[][] = [];
     const view = await mount(
@@ -570,14 +798,43 @@ describe('recovery vault settings actions', () => {
       }
     );
     try {
-      expect(view.text).toContain('e2ee.recovery.uncoveredTitle');
-      expect(view.primary).toEqual(['e2ee.recovery.setupAll']);
-      // The saved workspace keeps its own way to continue.
-      expect(view.labels).toContain('e2ee.recovery.setupContinue');
-      await view.click('e2ee.recovery.setupAll');
+      expect(view.primary).toEqual(['e2ee.recovery.backupAll']);
+      // Each unfinished workspace, the saved one included, also has its own action.
+      expect(view.labels.filter((label) => label === 'e2ee.recovery.backup')).toHaveLength(3);
+      await view.click('e2ee.recovery.backupAll');
       expect(requests).toEqual([[['a', 'b', 'c'], 'file']]);
       expect(view.text).toContain('e2ee.recovery.setupAllPartial');
       expect(view.text).not.toContain('e2ee.recovery.setupAllDone');
+    } finally {
+      view.done();
+    }
+  });
+
+  it('shows progress copy on the setup button while workspace recovery setup is running', async () => {
+    let settle!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      settle = resolve;
+    });
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        'e2ee.setupWorkspaceRecovery': () => pending,
+      }
+    );
+    try {
+      const clickPromise = view.click('e2ee.recovery.backup');
+      await Promise.resolve();
+      expect(view.labels).toContain('e2ee.recovery.backingUp');
+      settle({ outcome: 'Committed', recoverable: true });
+      await clickPromise;
+      expect(view.labels).not.toContain('e2ee.recovery.backingUp');
+      expect(view.text).toContain('e2ee.recovery.setupDone');
     } finally {
       view.done();
     }
@@ -601,10 +858,10 @@ describe('recovery vault settings actions', () => {
       }
     );
     try {
-      expect(view.text).toContain('e2ee.recovery.fileSaved');
-      expect(view.text).not.toContain('e2ee.recovery.fileSavedChecked');
-      await view.click('e2ee.recovery.check');
-      expect(view.text).toContain('e2ee.recovery.fileSavedChecked');
+      expect(view.text).toContain('e2ee.recovery.methodSaved');
+      expect(view.text).not.toContain('e2ee.recovery.methodVerified');
+      await view.clickMenuItem('file', 'e2ee.recovery.check');
+      expect(view.text).toContain('e2ee.recovery.methodVerified');
     } finally {
       view.done();
     }
@@ -624,22 +881,18 @@ describe('recovery vault settings actions', () => {
     });
     try {
       expect(view.text).toContain('e2ee.recovery.planFailed');
-      for (const label of [
-        'common.retry',
-        'e2ee.recovery.check',
-        'e2ee.recovery.restore',
-        'e2ee.recovery.restorePasskey',
-        'e2ee.recovery.create',
-      ])
+      for (const label of ['common.retry', 'e2ee.recovery.check', 'e2ee.recovery.restorePasskey'])
         expect(view.labels).toContain(label);
+      const fileOverflow = await view.openMore('file');
+      expect(fileOverflow).toEqual(['e2ee.recovery.create', 'e2ee.recovery.restore']);
       expect(view.primary).toEqual(['common.retry']);
       fail = false;
       await view.click('common.retry');
       expect(view.text).not.toContain('e2ee.recovery.planFailed');
       expect(view.labels).not.toContain('common.retry');
       // The saved workspace is not verified yet, so finishing its setup leads.
-      expect(view.primary).toEqual(['e2ee.recovery.setupAll']);
-      expect(view.text).toContain('e2ee.recovery.workspace.saved');
+      expect(view.labels).toContain('e2ee.recovery.backup');
+      expect(view.statuses).toEqual({ a: 'unconfirmed' });
     } finally {
       view.done();
     }
@@ -698,12 +951,9 @@ describe('recovery vault settings actions', () => {
         securityEvents: async () => [
           { id: 'event', kind: 'personal_device_recovered', occurredAt: 1 },
         ],
-        setupWorkspaces: async (...args) => {
+        setupWorkspace: async (...args) => {
           requests.push(args);
-          return {
-            outcome: 'settled',
-            results: [{ workspaceId: 'a', outcome: 'Committed', recoverable: true }],
-          };
+          return { outcome: 'Committed', recoverable: true };
         },
       }
     );
@@ -716,10 +966,9 @@ describe('recovery vault settings actions', () => {
         'e2ee.recovery.eventNotMe',
       ])
         expect(view.labels).not.toContain(label);
-      expect(view.primary).toEqual(['e2ee.recovery.setupAll']);
-      await view.click('e2ee.recovery.setupAll');
-      expect(requests).toEqual([[['a'], 'file']]);
-      expect(view.text).toContain('e2ee.recovery.setupAllDone');
+      await view.click('e2ee.recovery.backup');
+      expect(requests).toEqual([['a', 'file']]);
+      expect(view.text).toContain('e2ee.recovery.setupDone');
     } finally {
       view.done();
     }
@@ -765,15 +1014,20 @@ describe('recovery vault settings actions', () => {
       expect(view.text).toContain('e2ee.recovery.replacingOtherDevice');
       // Read-only until the starting device finishes: no setup, passkey changes or
       // replacement actions, only restoring.
-      expect(view.labels).toEqual(['e2ee.recovery.restore', 'e2ee.recovery.restorePasskey']);
+      expect(view.labels.toSorted()).toEqual([
+        'e2ee.recovery.restore',
+        'e2ee.recovery.restorePasskey',
+      ]);
       // Restoring is this host's only next step, so the file restore leads.
       expect(view.primary).toEqual(['e2ee.recovery.restore']);
       await view.click('e2ee.recovery.restore');
       // A wait that timed out is still waiting, and an uncovered workspace is not a failure.
-      expect(view.text).toContain('e2ee.recovery.restoreWaiting');
-      expect(view.text).toContain('e2ee.recovery.restorePartial');
-      expect(view.text).toContain('e2ee.recovery.restoreNotBackedUp');
-      expect(view.text).not.toContain('e2ee.recovery.restoreFailed');
+      expect(view.text).toContain('e2ee.recovery.restoreProgressTitle');
+      expect(view.text).toContain('e2ee.recovery.restoreStatus.waiting');
+      expect(view.text).toContain('e2ee.recovery.restoreStatus.partial');
+      expect(view.text).toContain('e2ee.recovery.restoreStatus.partialHelp');
+      expect(view.text).toContain('e2ee.recovery.restoreStatus.notBackedUp');
+      expect(view.text).not.toContain('e2ee.recovery.restoreStatus.failed');
     } finally {
       view.done();
     }
@@ -816,7 +1070,7 @@ describe('recovery vault settings actions', () => {
     );
     const view = await mount(undefined, {}, port);
     try {
-      await view.click('e2ee.recovery.passkeyManage');
+      await view.clickMenuItem('passkey', 'e2ee.recovery.passkeyManage');
       expect(view.text).toContain('Kept passkey');
       await view.click('e2ee.recovery.passkeyRemoveRetry');
       expect(view.text).toContain('e2ee.recovery.passkeyRemoved');
@@ -824,9 +1078,195 @@ describe('recovery vault settings actions', () => {
       // The old lists may no longer be true; they are dropped until read anew.
       expect(view.text).not.toContain('Kept passkey');
       expect(view.labels).not.toContain('e2ee.recovery.passkeyRemoveRetry');
-      expect(view.labels).toContain('e2ee.recovery.passkeyManage');
+      expect(await view.openMore('passkey')).toContain('e2ee.recovery.passkeyManage');
     } finally {
       view.done();
+    }
+  });
+
+  it('keeps rare actions of a method in use in its menu and offers the missing ones', async () => {
+    const view = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [],
+    });
+    try {
+      expect(view.labels.toSorted()).toEqual([
+        'e2ee.recovery.passkeyAdd',
+        'e2ee.recovery.passwordSet',
+      ]);
+      expect(view.primary).toEqual([]);
+      expect(await view.openMore('file')).toEqual(['e2ee.recovery.check', 'e2ee.recovery.replace']);
+    } finally {
+      view.done();
+    }
+  });
+
+  it('defaults file-only switch/add to one-step replace and shows file notice when switching to add', async () => {
+    const replaceCalls: unknown[] = [];
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      },
+      {
+        'e2ee.replaceRecoveryVault': (input) => {
+          replaceCalls.push(input);
+          return { outcome: 'Committed' };
+        },
+      }
+    );
+    try {
+      await view.click('e2ee.recovery.passwordSet');
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
+      ).toBeNull();
+      expect(dialogButton('e2ee.recovery.switchReplaceSubmit')).toBeDefined();
+
+      const addRadio = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-choice-add"]'
+      )!;
+      await act(async () => addRadio.click());
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
+      ).not.toBeNull();
+      expect(dialogButton('e2ee.recovery.switchAddContinueFile')).toBeDefined();
+
+      const replaceRadio = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-choice-replace"]'
+      )!;
+      await act(async () => replaceRadio.click());
+      await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+      await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+      await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+
+      expect(replaceCalls).toEqual([
+        {
+          method: 'password',
+          compromised: false,
+          password: 'correct-horse-battery-staple',
+        },
+      ]);
+    } finally {
+      view.done();
+    }
+  });
+
+  it('warns about uncovered workspaces and defaults switch/add to add when uncovered is non-empty', async () => {
+    const view = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [workspace('b', { kind: 'notSet' })],
+    });
+    try {
+      await view.click('e2ee.recovery.passwordSet');
+      const warning = document.body.querySelector(
+        '[data-testid="e2ee-recovery-replace-uncovered-warning"]'
+      );
+      expect(warning).not.toBeNull();
+      expect(warning?.textContent).toContain('Workspace b');
+      expect(dialogButton('e2ee.recovery.switchAddContinueFile')).toBeDefined();
+    } finally {
+      view.done();
+    }
+  });
+
+  it('prompts for password when continuing a password replacement and shows abandon-only for a shell vault', async () => {
+    const continueCalls: unknown[] = [];
+    const passwordReplacing = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: true,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        replacingMethods: { hasFile: false, hasPassword: true, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      },
+      {
+        'e2ee.continueRecoveryReplacement': (input) => {
+          continueCalls.push(input);
+          return { outcome: 'Committed' };
+        },
+      }
+    );
+    try {
+      await passwordReplacing.click('e2ee.recovery.replaceContinue');
+      await act(async () => dialogButton('e2ee.recovery.replaceFinish')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      await typeInput('e2ee-recovery-unlock-password', 'replacement-passphrase-123');
+      await act(async () => dialogButton('e2ee.lostAll.continue')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(continueCalls).toEqual([
+        {
+          compromised: false,
+          method: 'password',
+          options: { password: 'replacement-passphrase-123' },
+        },
+      ]);
+    } finally {
+      passwordReplacing.done();
+    }
+
+    const shellReplacing = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: true,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      replacingMethods: { hasFile: false, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', { kind: 'verified', update: 1 })],
+      uncovered: [],
+    });
+    try {
+      expect(shellReplacing.text).toContain('e2ee.recovery.replacingShell');
+      expect(shellReplacing.labels).toEqual(['e2ee.recovery.replaceAbandon']);
+    } finally {
+      shellReplacing.done();
+    }
+  });
+
+  it('keeps passkey restore directly visible on a fresh device with unknown passkey summary and hides it on non-PRF hosts', async () => {
+    const freshPasskey = await mount({
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: null },
+      covered: [],
+      uncovered: [workspace('u1', { kind: 'notSet' })],
+    });
+    try {
+      expect(freshPasskey.labels).toContain('e2ee.recovery.restorePasskey');
+      expect(freshPasskey.primary).toEqual(['e2ee.recovery.restorePasskey']);
+    } finally {
+      freshPasskey.done();
+    }
+
+    const nonPrf = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+        covered: [],
+        uncovered: [workspace('u1', { kind: 'notSet' })],
+      },
+      { 'e2ee.recoveryPasskeyAvailable': () => false }
+    );
+    try {
+      expect(nonPrf.labels).not.toContain('e2ee.recovery.restorePasskey');
+    } finally {
+      nonPrf.done();
     }
   });
 });
@@ -838,35 +1278,44 @@ describe('encrypted workspace settings entry failures', () => {
     const root = createRoot(container);
     const opened: unknown[] = [];
     const retried: unknown[] = [];
-    const render = (error: string) =>
+    const render = (error: unknown) =>
       act(async () =>
         root.render(
           <E2eeSecurityPanel
             error={error}
             onUpdate={() => {}}
             onRetry={() => retried.push(error)}
-            onOpenConsole={(tab) => opened.push(tab)}
+            onOpen={(target) => opened.push(target)}
           />
         )
       );
     const button = (label: string) =>
       [...container.querySelectorAll('button')].find((b) => b.textContent === label);
     try {
-      // A lost identity is repaired from the console, with another authorized device.
+      // A lost identity is repaired from the encryption settings.
       await render('e2ee_missing-binding');
       expect(container.textContent).toContain('e2ee.security.error.identity.title');
-      const consoleButtons = [...container.querySelectorAll('button')].filter(
-        (b) => b.textContent === 'e2ee.security.openConsole'
+      const settingsButtons = [...container.querySelectorAll('button')].filter(
+        (b) => b.textContent === 'e2ee.security.openSettings'
       );
-      // One way into the console, in the card; the status row does not repeat it.
-      expect(consoleButtons).toHaveLength(1);
+      // One way there, in the card; the status row does not repeat it.
+      expect(settingsButtons).toHaveLength(1);
       expect(container.textContent).not.toContain('e2ee.security.identityMissing');
-      await act(async () => consoleButtons[0]!.click());
-      expect(opened).toEqual([undefined]);
+      await act(async () => settingsButtons[0]!.click());
+      expect(opened).toEqual(['encryption']);
       // A conflict only needs another look.
       await render('e2ee_management_conflict');
       await act(async () => button('e2ee.failure.action.refresh')!.click());
       expect(retried).toEqual(['e2ee_management_conflict']);
+      await render({ _tag: 'PersonalHostError', code: 'unauthorized' });
+      expect(container.textContent).toContain('e2ee.security.error.manager.title');
+      expect(button('e2ee.failure.action.refresh')).toBeUndefined();
+      await render(new Error('e2ee_device_revoked'));
+      expect(container.textContent).toContain('e2ee.security.error.revoked.title');
+      expect(button('e2ee.failure.action.refresh')).toBeUndefined();
+      await render({ _tag: 'PersonalHostError', code: 'network' });
+      expect(container.textContent).toContain('e2ee.security.error.network.title');
+      expect(button('e2ee.failure.action.refresh')).toBeDefined();
       // Restarting is the person's step; the card offers no button that cannot do it.
       await render('e2ee_restart-required');
       expect(container.textContent).toContain('e2ee.security.error.restart.title');
@@ -892,6 +1341,7 @@ describe('encrypted workspace settings', () => {
     store = createStore();
     fail = signed = false;
     navigation.target = null;
+    store.set(currentWorkspaceSlugAtom, 'workspace');
     state = {
       epoch: 0,
       rotationRequired: true,
@@ -953,31 +1403,33 @@ describe('encrypted workspace settings', () => {
     await act(async () => root.unmount());
     container.remove();
   });
-  const render = () =>
+  const render = (
+    surface: 'workspace' | 'members' | 'encryption' = 'workspace',
+    host: ComponentProps<typeof E2eeRecoveryHostContext.Provider>['value'] = null
+  ) =>
     act(async () =>
       root.render(
         <Provider store={store}>
           <PlatformContext.Provider value={platform}>
-            <E2eeSettingsIcon />
-            <WorkspaceSettings />
+            <E2eeRecoveryHostContext.Provider value={host}>
+              <E2eeSettingsIcon />
+              <WorkspaceSettings surface={surface} />
+            </E2eeRecoveryHostContext.Provider>
           </PlatformContext.Provider>
         </Provider>
       )
     );
+  const settingsTarget = () => ({
+    open: store.get(settingsDialogOpenAtom),
+    tab: store.get(settingsActiveTabAtom),
+    section: store.get(settingsEncryptionSectionAtom),
+  });
   const click = async (key: string) => {
     const button = [...document.body.querySelectorAll('button')].find(
       (node) => node.textContent === key
     );
     if (!button) throw new Error(`missing ${key}`);
     await act(async () => button.click());
-  };
-  // Devices and recovery live in the encryption console the General card opens.
-  const openConsole = async (tab: 'devices' | 'recovery' | 'members') => {
-    await click('e2ee.security.openConsole');
-    for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    const target = document.body.querySelector(`[data-console-tab="${tab}"]`);
-    if (!(target instanceof HTMLButtonElement)) throw new Error(`missing console tab ${tab}`);
-    await act(async () => target.click());
   };
   const page = () => document.body.textContent ?? '';
   it.each(['plan', 'failure'] as const)(
@@ -992,7 +1444,7 @@ describe('encrypted workspace settings', () => {
             hasVault: true,
             replaceable: true,
             replacing: false,
-            covered: [{ id: 'workspace', name: 'Account A workspace', status: { kind: 'notSet' } }],
+            covered: [{ id: 'workspace', name: 'Open', status: { kind: 'notSet' } }],
             uncovered: [],
           };
         },
@@ -1007,10 +1459,10 @@ describe('encrypted workspace settings', () => {
       store.set(developerModeEnabledAtom, true);
       store.set(e2eeRecoveryVaultEnabledAtom, true);
       try {
-        await render();
-        await openConsole('recovery');
+        await render('encryption');
         for (let tick = 0; tick < 5; tick++) await act(async () => {});
-        const previous = shown === 'plan' ? 'Account A workspace' : 'e2ee.recovery.planFailed';
+        const previous =
+          shown === 'plan' ? 'e2ee.recovery.state.missing' : 'e2ee.recovery.planFailed';
         expect(page()).toContain(previous);
 
         account = 'account-b';
@@ -1026,7 +1478,7 @@ describe('encrypted workspace settings', () => {
         } as PlatformProvider;
         const mode = store.get(workspaceContentModeAtom)!;
         store.set(workspaceContentModeAtom, { ...mode, accountId: 'account-b' });
-        await render();
+        await render('encryption');
         for (let tick = 0; tick < 5; tick++) await act(async () => {});
         expect(page()).not.toContain(previous);
       } finally {
@@ -1035,17 +1487,37 @@ describe('encrypted workspace settings', () => {
     }
   );
 
-  it('tells a host without recovery controls where to set recovery up instead of an empty tab', async () => {
+  it('opens pairing, not the device list, when this device needs authorization', async () => {
+    store.set(settingsDialogOpenAtom, true);
+    const revoked = async () => {
+      throw new Error('e2ee_device_revoked');
+    };
+    Object.assign(platform.e2eeWorkspaces!, { describe: revoked, history: revoked });
+    Object.assign(platform.e2eeWorkspaces!.runtime!, { open: revoked, close: async () => {} });
+    await render('encryption');
+    for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    const authorize = document.querySelector<HTMLButtonElement>(
+      '[data-failure-kind="approval-required"] [data-failure-action="devices"]'
+    );
+    await act(async () => authorize!.click());
+    expect(navigation.target).toEqual({
+      to: '/workspace/e2ee/$workspaceId',
+      params: { workspaceId: 'workspace' },
+      search: { blocked: true },
+    });
+    expect(store.get(settingsDialogOpenAtom)).toBe(false);
+  });
+
+  it('tells a host without recovery controls where to set recovery up instead of an empty section', async () => {
     store.set(developerModeEnabledAtom, true);
     store.set(e2eeRecoveryVaultEnabledAtom, true);
-    await render();
-    await openConsole('recovery');
+    await render('encryption');
     expect(page()).toContain('e2ee.console.recoveryUnavailable');
   });
 
-  it('explains instead of showing an empty tab when desktop recovery is switched off', async () => {
+  it('explains instead of showing an empty section when desktop recovery is switched off', async () => {
     // Desktop IPC exists, but the renderer switch is off: no vault call may happen and the
-    // tab still explains itself, with no shortcut that promises a setup.
+    // section still explains itself, with no shortcut that promises a setup.
     store.set(developerModeEnabledAtom, true);
     store.set(e2eeRecoveryVaultEnabledAtom, false);
     const channels: string[] = [];
@@ -1057,8 +1529,7 @@ describe('encrypted workspace settings', () => {
       on: () => () => {},
     });
     try {
-      await render();
-      await openConsole('recovery');
+      await render('encryption');
       for (let tick = 0; tick < 5; tick++) await act(async () => {});
       expect(page()).toContain('e2ee.console.recoveryUnavailable');
       expect(channels.filter((channel) => channel.startsWith('e2ee.recovery'))).toEqual([]);
@@ -1073,55 +1544,42 @@ describe('encrypted workspace settings', () => {
         <p>host recovery for {accountId}</p>
       ),
     };
-    await act(async () =>
-      root.render(
-        <Provider store={store}>
-          <PlatformContext.Provider value={platform}>
-            <E2eeRecoveryHostContext.Provider value={host}>
-              <WorkspaceSettings />
-            </E2eeRecoveryHostContext.Provider>
-          </PlatformContext.Provider>
-        </Provider>
-      )
-    );
-    await openConsole('recovery');
+    await render('encryption', host);
     expect(page()).toContain('host recovery for account');
     expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
   });
 
-  it("renders the shared recovery section over a browser-shaped host's port", async () => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(e2eeRecoveryVaultEnabledAtom, true);
-    const port = fakeRecoveryPort({
-      hasVault: true,
-      replacing: false,
-      covered: [{ id: 'workspace', name: 'Host workspace', status: { kind: 'notSet' } }],
-      uncovered: [],
-    });
-    await act(async () =>
-      root.render(
-        <Provider store={store}>
-          <PlatformContext.Provider value={platform}>
-            <E2eeRecoveryHostContext.Provider value={{ port }}>
-              <WorkspaceSettings />
-            </E2eeRecoveryHostContext.Provider>
-          </PlatformContext.Provider>
-        </Provider>
-      )
-    );
-    await openConsole('recovery');
-    for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    expect(page()).toContain('Host workspace');
-    expect(page()).toContain('e2ee.recovery.setupAll');
-    expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
-  });
+  // The hosted Web app asks for consent first, so it wraps the shared section in its own.
+  it.each(['port', 'wrapped section'] as const)(
+    "leads with this workspace's backup over a browser-shaped host's %s",
+    async (shape) => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(e2eeRecoveryVaultEnabledAtom, true);
+      const port = fakeRecoveryPort({
+        hasVault: true,
+        replacing: false,
+        covered: [{ id: 'workspace', name: 'Host workspace', status: { kind: 'notSet' } }],
+        uncovered: [],
+      });
+      const Section = ({ accountId }: { accountId?: string | null }) => (
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <RecoveryVaultSection accountId={accountId} />
+        </E2eeRecoveryHostContext.Provider>
+      );
+      await render('encryption', shape === 'port' ? { port } : { Section });
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+      expect(page()).toContain('e2ee.recovery.state.missing');
+      expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).not.toBeNull();
+      expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
+    }
+  );
 
-  it('renders the recovery section on the standalone console page instead of recoveryUnavailable', async () => {
+  it('offers recovery on the full-screen page of a workspace that cannot be opened', async () => {
     const port = fakeRecoveryPort({
       hasVault: true,
       replacing: false,
-      covered: [{ id: 'workspace', name: 'Standalone workspace', status: { kind: 'notSet' } }],
-      uncovered: [],
+      covered: [],
+      uncovered: [{ id: 'workspace', name: 'Locked workspace' }],
     });
     const standalonePlatform = {
       ...platform,
@@ -1170,6 +1628,7 @@ describe('encrypted workspace settings', () => {
               <E2eeWorkspaceConsole
                 workspaceId="workspace"
                 presentation="page"
+                blocked
                 initialTab="recovery"
               />
             </E2eeRecoveryHostContext.Provider>
@@ -1178,8 +1637,202 @@ describe('encrypted workspace settings', () => {
       )
     );
     for (let tick = 0; tick < 15; tick++) await act(async () => {});
-    expect(page()).toContain('Standalone workspace');
-    expect(page()).not.toContain('e2ee.console.recoveryUnavailable');
+    expect(page()).toContain('e2ee.recovery.restore');
+    expect(navigation.target).toBeNull();
+  });
+
+  // A host whose management state does not report a running command, as on Web and mobile.
+  it('keeps a running key replacement busy on every settings page after leaving and returning', async () => {
+    const attempts: PromiseWithResolvers<void>[] = [];
+    platform.e2eeWorkspaces!.runtime!.updateKeys = () => {
+      attempts.push(Promise.withResolvers<void>());
+      return attempts.at(-1)!.promise;
+    };
+    state = { ...state, rotationRequired: true };
+    const settle = async () => {
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+    };
+    const reopen = async (surface: 'workspace' | 'encryption') => {
+      await act(async () => root.render(null));
+      await render(surface);
+      await settle();
+    };
+    const button = (key: string) =>
+      [...document.body.querySelectorAll('button')].find((node) => node.textContent === key);
+    await reopen('encryption');
+    await click('e2ee.security.complete');
+    for (const surface of ['encryption', 'workspace'] as const) {
+      await reopen(surface);
+      expect(button('e2ee.security.updating')?.disabled).toBe(true);
+      expect(button('e2ee.security.complete')).toBeUndefined();
+    }
+    // It fails while no page shows it: the next visit says why and can start again.
+    await act(async () => root.render(null));
+    await act(async () => attempts[0]!.reject(new Error('e2ee_management_unauthorized')));
+    await reopen('encryption');
+    expect(document.querySelector('[data-security-error]')).not.toBeNull();
+    await click('e2ee.security.complete');
+    expect(attempts).toHaveLength(2);
+    // Another device replaced the key meanwhile: the old failure says nothing any more.
+    await act(async () => root.render(null));
+    await act(async () => attempts[1]!.reject(new Error('e2ee_management_unauthorized')));
+    state = { ...state, rotationRequired: false };
+    await reopen('encryption');
+    expect(document.querySelector('[data-security-error]')).toBeNull();
+  });
+
+  describe('Members page over the verified ledger', () => {
+    const guest = 'b3'.repeat(16);
+    let removed: typeof ledgerVector.records;
+    beforeAll(async () => {
+      removed = [
+        ...ledgerVector.records,
+        await appendVectorRecord(ledgerVector.records, await vectorSigner('owner'), {
+          _tag: 'RemoveMember',
+          membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0xb3))),
+        }),
+      ];
+      // Verifying signatures is slow; do it once per ledger, outside the timed cases.
+      for (const records of [ledgerVector.records, removed])
+        verified.set(records, verifyRecords(records));
+    });
+    const verifyRecords = (records: typeof ledgerVector.records) => {
+      const decode = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+      const last = records.at(-1)!;
+      const view = Result.getOrThrow(
+        verifyLedger({
+          anchor: Result.getOrThrow(Bytes.genesisHash(decode(ledgerVector.anchor))),
+          records: records.map((record) => decode(record.hex)),
+          checkpoint: { head: hashRecordBytes(decode(last.hex)), length: records.length },
+        })
+      );
+      const saved = Result.getOrThrow(exportVerifiedState(view));
+      return { saved, epoch: view.inspectState().epoch };
+    };
+    const verified = new Map<typeof ledgerVector.records, ReturnType<typeof verifyRecords>>();
+    const ledgerOf = (workspaceId: string, records: typeof ledgerVector.records) => {
+      const last = records.at(-1)!;
+      const { saved, epoch } = verified.get(records)!;
+      return {
+        recordsHex: records.map((record) => record.hex),
+        stateHex: Buffer.from(saved.bytes).toString('hex'),
+        status: {
+          workspaceId,
+          genesisHash: ledgerVector.anchor,
+          headHash: last.hash,
+          length: records.length,
+          stateDigest: Buffer.from(saved.stateDigest.toBytes()).toString('hex'),
+          position: `p1:${workspaceId}:${records.length}:source:0`,
+          epoch: epoch.number,
+          rotationRequired: epoch.rotationRequired,
+          deviceKind: 'personal' as const,
+          hasDeviceCredential: true,
+          hasCurrentKey: true,
+          continuityPending: false,
+          memberRole: 'owner' as const,
+        },
+      };
+    };
+    const mountMembers = (initial: typeof ledgerVector.records) => {
+      localStorage.clear();
+      const ledgers = new Map<string, ReturnType<typeof ledgerOf>>();
+      const ledger = (id: string) => ledgers.get(id) ?? ledgerOf(id, initial);
+      const replacements: ({ workspaceId: string } & PromiseWithResolvers<void>)[] = [];
+      const reads: { gate?: Promise<void> } = {};
+      const members = {
+        ...platform,
+        e2eeWorkspaces: {
+          describe: async ({ workspaceId }: { workspaceId: string }) => ({
+            workspaceId,
+            contentMode: 'e2ee',
+            contentModeVersion: 1,
+            genesisHash: ledgerVector.anchor,
+            cryptoOrgId: ledgerVector.anchor,
+            activation: 'control-only',
+          }),
+          history: async ({ workspaceId }: { workspaceId: string }) => {
+            const { genesisHash, length, headHash, position } = ledger(workspaceId).status;
+            return {
+              workspaceId,
+              genesisHash,
+              checkpoint: { length, headHash },
+              startIndex: length,
+              recordsHex: [],
+              nextCursor: null,
+              position,
+            };
+          },
+          runtime: {
+            recordCreated: async () => {},
+            open: async (id: string) => ledger(id).status,
+            close: async () => {},
+            status: async (id: string) => ledger(id).status,
+            ingestLedgerRecords: async (id: string) => ledger(id).status,
+            ledgerView: async (id: string) => {
+              await reads.gate;
+              return ledger(id);
+            },
+            setMemberRole: async () => {},
+            removeMember: async (id: string) => {
+              ledgers.set(id, ledgerOf(id, removed));
+            },
+            updateKeys: (workspaceId: string) => {
+              const attempt = Promise.withResolvers<void>();
+              replacements.push({ workspaceId, ...attempt });
+              return attempt.promise;
+            },
+          },
+        },
+      } as unknown as PlatformProvider;
+      const show = async (workspaceId: string) => {
+        await act(async () =>
+          root.render(
+            <Provider store={store}>
+              <PlatformContext.Provider value={members}>
+                <E2eeWorkspaceConsole workspaceId={workspaceId} presentation="members" />
+              </PlatformContext.Provider>
+            </Provider>
+          )
+        );
+        for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      };
+      return { show, replacements, reads };
+    };
+    const byId = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+
+    it('still shows a key replacement running after switching to another workspace and back', async () => {
+      const { show, replacements } = mountMembers(removed);
+      await show('a');
+      await act(async () => byId('e2ee-rotation-required-rotate')!.click());
+      await show('b');
+      expect(byId('e2ee-rotation-required-rotate')).not.toBeNull();
+      await show('a');
+      expect(page()).toContain('e2ee.members.rotateRetrying');
+      expect(byId('e2ee-rotation-required-rotate')).toBeNull();
+      expect(byId('e2ee-member-rotate-retry')!.disabled).toBe(true);
+      expect(replacements.map((attempt) => attempt.workspaceId)).toEqual(['a']);
+    });
+
+    it('replaces the key chosen with a removal even when the ledger takes time to reload', async () => {
+      const { show, replacements, reads } = mountMembers(ledgerVector.records);
+      await show('a');
+      await act(async () =>
+        document
+          .querySelector<HTMLButtonElement>(
+            `[data-testid="e2ee-member-manage"][data-membership-id="${guest}"]`
+          )!
+          .click()
+      );
+      await act(async () => byId('e2ee-member-remove')!.click());
+      const reload = Promise.withResolvers<void>();
+      reads.gate = reload.promise;
+      await act(async () => byId('e2ee-member-remove-confirm')!.click());
+      await act(async () => reload.resolve());
+      for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      expect(document.querySelector(`[data-membership-id="${guest}"]`)).toBeNull();
+      expect(replacements).toHaveLength(1);
+      expect(page()).toContain('e2ee.members.rotateRetrying');
+    });
   });
 
   const renderSharing = () =>
@@ -1351,6 +2004,24 @@ describe('encrypted workspace settings', () => {
     await renderSharing();
     expect(container.textContent).toBe('');
   });
+  it('shows custody guidance on refresh failure while keeping verified management state visible', async () => {
+    let available = false;
+    const runtime = platform.e2eeWorkspaces!.runtime!;
+    platform.e2eeWorkspaces!.runtime = {
+      ...runtime,
+      refresh: async (...args) => {
+        if (!available) throw Object.assign(new Error('Device storage'), { code: 'storage' });
+        return runtime.refresh(...args);
+      },
+    };
+    await render();
+    expect(container.textContent).toContain('e2ee.security.error.storage.title');
+    expect(container.textContent).toContain('e2ee.security.complete');
+    available = true;
+    await click('e2ee.failure.action.refresh');
+    expect(container.textContent).not.toContain('e2ee.security.error.storage.title');
+  });
+
   it('waits for an explicit click, keeps retry and device rows after failure, then completes and clears the badge', async () => {
     let managementStateReads = 0;
     let refreshReads = 0;
@@ -1376,7 +2047,7 @@ describe('encrypted workspace settings', () => {
     expect(managementStateReads).toBe(4);
     expect(refreshReads).toBe(2);
     expect(container.textContent).toContain('e2ee.security.error.retry.title');
-    await openConsole('devices');
+    await render('encryption');
     await act(async () =>
       (document.querySelector('[data-testid="e2ee-device-details"]') as HTMLButtonElement).click()
     );
@@ -1398,7 +2069,7 @@ describe('encrypted workspace settings', () => {
     await render();
     expect(container.textContent).toContain('e2ee.security.useManager');
     expect(container.querySelector('[role=status]')).toBeNull();
-    await openConsole('devices');
+    await render('encryption');
     await click('e2ee.security.revoke');
     expect(page()).not.toContain('synthetic-machine');
     expect(signed).toBe(false);
@@ -1418,74 +2089,45 @@ describe('encrypted workspace settings', () => {
       (button) => button.textContent === 'e2ee.security.updating'
     );
     expect(update?.disabled).toBe(true);
-    await openConsole('devices');
+    await render('encryption');
     const revoke = [...document.body.querySelectorAll('button')].find(
       (button) => button.textContent === 'e2ee.security.revoke'
     );
     expect(revoke?.disabled).toBe(true);
   });
-  it('adds a device from the General card and keeps one way to add it on the Devices tab', async () => {
-    const personalPairing = () =>
-      document.body.querySelector('[data-testid="e2ee-personal-pairing-state"]');
-    Object.assign(platform.e2eeWorkspaces!.runtime!, {
-      preparePersonalJoin: async () => ({}),
-      claimPersonalJoin: async () => ({}),
-      cancelPersonalJoin: async () => {},
-    });
-    await render();
-    await click('e2ee.security.addDevice');
-    for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    expect(
-      document.body.querySelector('[data-console-tab="devices"]')?.getAttribute('aria-current')
-    ).toBe('page');
-    // A host without account pairing keeps the per-workspace exchange.
-    expect(personalPairing()).not.toBeNull();
-    await act(async () => root.unmount());
-    root = createRoot(container);
+  it('sends each General entry to the settings page that owns it', async () => {
+    state = { ...state, rotationRequired: false };
     platform.e2eeWorkspaces!.runtime!.inspectAccountPairing = async () => null;
+    platform.e2eeWorkspaces!.runtime!.memberJoinRequests = async () =>
+      ({ items: [{ source: 'link', state: 'pending' }] }) as never;
     await render();
-    await click('e2ee.security.addDevice');
     for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    // The device list is still there, alone with the one way to add a device.
+    expect(container.textContent).toContain('ordinary settings');
+    expect(container.textContent).toContain('e2ee.security.joinRequests');
+    for (const [label, tab, section] of [
+      ['e2ee.security.addDevice', 'encryption', 'devices'],
+      ['e2ee.security.openSettings', 'encryption', null],
+      ['e2ee.security.review', 'people', null],
+      ['danger zone transfer', 'people', null],
+    ] as const) {
+      store.set(settingsDialogOpenAtom, false);
+      await click(label);
+      expect(settingsTarget()).toEqual({ open: true, tab, section });
+    }
+    expect(navigation.target).toBeNull();
+  });
+  it('lists the devices on the encryption page', async () => {
+    await render('encryption');
     expect(
       document.body.querySelector(
         `[data-testid="e2ee-device-details"][data-device-key="${'ab'.repeat(32)}"]`
       )
     ).not.toBeNull();
-    expect(personalPairing()).toBeNull();
   });
-  it('keeps the ordinary General page and leaves encrypted team management to the console', async () => {
-    state = { ...state, rotationRequired: false };
-    await render();
-    expect(container.textContent).toContain('ordinary settings without team management');
-    expect(container.textContent).toContain('e2ee.security.current');
-    expect(container.textContent).not.toContain('e2ee.security.attention');
-    await click('e2ee.security.openConsole');
-    // The console opens over Settings instead of leaving the workspace.
-    expect(navigation.target).toBeNull();
-    expect(document.body.querySelector('[data-testid="e2ee-workspace-console"]')).not.toBeNull();
-  });
-  it('sends encrypted ownership transfer from the danger zone to the console members page', async () => {
-    state = { ...state, rotationRequired: false };
-    await render();
-    await click('danger zone transfer');
-    expect(navigation.target).toBeNull();
-    expect(
-      document.body.querySelector('[data-console-tab="members"]')?.getAttribute('aria-current')
-    ).toBe('page');
-  });
-  it('turns a waiting link request into a review item that opens the console', async () => {
-    state = { ...state, rotationRequired: false };
-    platform.e2eeWorkspaces!.runtime!.memberJoinRequests = async () =>
-      ({ items: [{ source: 'link', state: 'pending' }] }) as never;
-    await render();
-    for (let tick = 0; tick < 5; tick++) await act(async () => {});
-    expect(container.textContent).toContain('e2ee.security.joinRequests');
-    await click('e2ee.security.review');
-    expect(navigation.target).toBeNull();
-    expect(
-      document.body.querySelector('[data-console-tab="members"]')?.getAttribute('aria-current')
-    ).toBe('page');
+  it('falls back to the account list while the verified members cannot be read', async () => {
+    await render('members');
+    expect(page()).toContain('account list');
+    expect(document.querySelector('[data-testid="e2ee-member"]')).toBeNull();
   });
   it('reuses the settings badge for a pending link request and clears it after approval', async () => {
     vi.useFakeTimers();
@@ -1616,7 +2258,6 @@ it.each([true, false])(
                 },
               ],
             }}
-            onUpdate={() => {}}
             onRetry={() => {}}
             onRevoke={(key, confirmation) => {
               revoked.push({ key, confirmed: confirmation?.confirmedRecoveryOnly === true });
@@ -1656,24 +2297,32 @@ it.each([true, false])(
 );
 
 describe('authorized device identities', () => {
-  it('binds owner and model to their verified device and still revokes the original key', async () => {
+  it('names devices from workspace notes, never server labels, and revokes the chosen one', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);
     const revoked: string[] = [];
     const device = {
       key: 'aa'.repeat(32),
+      deviceId: '1a'.repeat(32),
       cryptoUserId: 'owner-a',
       kind: 'personal' as const,
       machineId: null,
       self: true,
       mayRevoke: true,
     };
+    const unnamed = {
+      ...device,
+      key: 'bb'.repeat(32),
+      deviceId: '2b'.repeat(32),
+      self: false,
+      cryptoUserId: 'owner-b',
+    };
     const state = {
       epoch: 1,
       rotationRequired: false,
       updatePending: false,
       mayRotate: true,
-      devices: [device, { ...device, key: 'bb'.repeat(32), self: false, cryptoUserId: 'owner-b' }],
+      devices: [device, unnamed],
     };
     try {
       await act(async () =>
@@ -1682,33 +2331,33 @@ describe('authorized device identities', () => {
             state={state}
             directory={{
               workspaceId: 'w',
-              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice', image: null }],
+              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice\u2069\u202e', image: null }],
               devices: [
-                {
-                  signingPublicKey: device.key,
-                  profile: {
-                    client: 'mobile',
-                    model: 'Synthetic phone',
-                    os: 'iOS',
-                    osVersion: '26.0',
-                    appVersion: '1.2.3',
-                  },
-                },
-                { signingPublicKey: 'unadmitted', profile: { client: 'desktop', name: 'Spoof' } },
+                { signingPublicKey: device.key, profile: { client: 'mobile', model: 'Spoof' } },
+                { signingPublicKey: unnamed.key, profile: { client: 'desktop', name: 'Spoof' } },
               ],
             }}
+            notes={
+              new Map([
+                [
+                  device.deviceId,
+                  { label: 'Synthetic phone · iOS 26.0', approvedAt: 1765366020000 },
+                ],
+              ])
+            }
             onRevoke={(key) => revoked.push(key)}
             onRetry={() => {}}
-            onUpdate={() => {}}
           />
         )
       );
       expect(container.textContent).toContain('Alice · Synthetic phone');
+      expect(container.textContent).not.toMatch(/\p{Cf}/u);
       const avatars = container.querySelectorAll('[data-testid="e2ee-device-owner-avatar"]');
       expect(avatars[0]?.textContent).toBe('A');
       expect(avatars[1]?.querySelector('svg')).not.toBeNull();
       expect(avatars[1]?.textContent).not.toContain('A');
-      expect(container.textContent).toContain('iOS 26.0 · Lody 1.2.3');
+      expect(container.textContent).toContain('iOS 26.0');
+      expect(container.textContent?.match(/e2ee\.deviceIdentity\.approvedAt/g)).toHaveLength(1);
       expect(container.textContent).toContain('e2ee.security.thisDevice');
       expect(container.textContent).toContain(
         'e2ee.deviceIdentity.ownerUnknown · e2ee.deviceIdentity.personal'
@@ -1719,16 +2368,124 @@ describe('authorized device identities', () => {
       await act(async () =>
         (container.querySelector('[data-testid="e2ee-device-revoke"]') as HTMLButtonElement).click()
       );
+      expect(revoked).toEqual([]);
+      expect(document.querySelector('[data-testid="e2ee-revoke-self-warning"]')).not.toBeNull();
+      const confirmed = document.querySelector('[data-testid="e2ee-device-note-identity"]');
+      expect(confirmed?.textContent).toContain('Synthetic phone · iOS 26.0');
+      expect(confirmed?.textContent).toContain('1a1a1a1a');
+      await act(async () =>
+        (
+          document.querySelector(
+            '[data-testid="e2ee-device-revoke-confirm-action"]'
+          ) as HTMLButtonElement
+        ).click()
+      );
       expect(revoked).toEqual([device.key]);
       const detail = container.querySelector(
         '[data-testid="e2ee-device-details"]'
       ) as HTMLButtonElement;
-      expect(detail.textContent).toBe(
-        `e2ee.deviceIdentity.identifier · ${device.key.slice(0, 12)}`
-      );
+      expect(detail.textContent).toBe('e2ee.deviceIdentity.identifier · 1a1a1a1a');
       expect(detail.querySelector('span > span')).toBeNull();
       await act(async () => detail.click());
-      expect(container.textContent).toContain(device.key);
+      expect(container.textContent).toContain(device.deviceId);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('offers revoke-and-rotate only for a native tag 12 target and sends that device key', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const plain: string[] = [];
+    const rotated: string[] = [];
+    const base = { cryptoUserId: 'owner-a', kind: 'personal' as const, machineId: null };
+    const state = {
+      epoch: 1,
+      rotationRequired: false,
+      updatePending: false,
+      mayRotate: true,
+      devices: [
+        { ...base, key: 'aa'.repeat(32), self: true, mayRevoke: true },
+        { ...base, key: 'bb'.repeat(32), self: false, mayRevoke: true, mayRevokeAndRotate: true },
+        { ...base, key: 'cc'.repeat(32), self: false, mayRevoke: true },
+      ],
+    };
+    const open = async (key: string) => {
+      await act(async () =>
+        (
+          container.querySelector(
+            `[data-testid="e2ee-device-revoke"][data-device-key="${key}"]`
+          ) as HTMLButtonElement
+        ).click()
+      );
+      return document.querySelector('[data-testid="e2ee-device-revoke-rotate-action"]');
+    };
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            state={state}
+            onRevoke={(key) => void plain.push(key)}
+            onRevokeAndRotate={(key) => void rotated.push(key)}
+            onRetry={() => {}}
+          />
+        )
+      );
+      expect(await open('cc'.repeat(32))).toBeNull();
+      await act(async () =>
+        (
+          document.querySelector(
+            '[data-testid="e2ee-device-revoke-confirm-action"]'
+          ) as HTMLButtonElement
+        ).click()
+      );
+      expect(plain).toEqual(['cc'.repeat(32)]);
+      const action = (await open('bb'.repeat(32))) as HTMLButtonElement;
+      expect(action.textContent).toBe('e2ee.security.revokeAndRotate');
+      expect(document.querySelector('[data-testid="e2ee-revoke-rotate-hint"]')?.textContent).toBe(
+        'e2ee.security.revokeAndRotateHint'
+      );
+      await act(async () => action.click());
+      expect(rotated).toEqual(['bb'.repeat(32)]);
+      expect(plain).toEqual(['cc'.repeat(32)]);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('marks a name read from a workspace note as unverified and never marks local facts', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const base = { cryptoUserId: 'owner-a', mayRevoke: true, kind: 'personal' as const };
+    const noted = { ...base, key: 'bb'.repeat(32), deviceId: 'bb'.repeat(16), self: false };
+    const own = { ...base, key: 'aa'.repeat(32), deviceId: 'aa'.repeat(16), self: true };
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            state={{
+              epoch: 1,
+              rotationRequired: false,
+              updatePending: false,
+              mayRotate: true,
+              devices: [own, noted],
+            }}
+            notes={new Map([[noted.deviceId, { label: 'Forged name' }]])}
+            localLabel="Synthetic laptop"
+            onRevoke={() => {}}
+            onRetry={() => {}}
+          />
+        )
+      );
+      const rows = Array.from(container.querySelectorAll('p')).filter((row) =>
+        /Forged name|Synthetic laptop/.test(row.textContent ?? '')
+      );
+      expect(rows.map((row) => row.textContent)).toEqual([
+        expect.stringContaining('Synthetic laptop'),
+        expect.stringContaining('Forged name'),
+      ]);
+      expect(rows[0]?.querySelector('[data-testid="e2ee-note-marker"]')).toBeNull();
+      expect(rows[1]?.querySelector('[data-testid="e2ee-note-marker"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
@@ -1776,26 +2533,15 @@ describe('authorized device identities', () => {
               workspaceId: 'w',
               profiles: [{ cryptoUserId: 'owner-a', name: 'Alice', image: null }],
             }}
-            localProfile={{
-              client: 'desktop',
-              name: 'Synthetic laptop',
-              os: 'macOS',
-              osVersion: '26.1',
-              appVersion: '1.2.3',
-            }}
+            localLabel="Synthetic laptop · macOS 26.1"
             machines={new Map([['m-1', { name: 'Build box', os: 'linux', cliVersion: '0.104.0' }]])}
             onRevoke={() => {}}
             onRetry={() => {}}
-            onUpdate={() => {}}
           />
         )
       );
       expect(container.textContent).toContain('Alice · Synthetic laptop');
-      expect(container.textContent).toContain(
-        'e2ee.deviceIdentity.desktop · macOS 26.1 · Lody 1.2.3'
-      );
-      expect(container.textContent).toContain('Alice · Build box');
-      expect(container.textContent).toContain('e2ee.deviceIdentity.daemon · Linux · Lody 0.104.0');
+      expect(container.textContent).toContain('Alice · Build box · Linux');
       // Neither local nor machine facts are borrowed by rows they do not describe.
       expect(container.textContent).toContain('Alice · e2ee.deviceIdentity.personal');
       expect(container.textContent).toContain('Alice · e2ee.deviceIdentity.machine');
@@ -1807,29 +2553,6 @@ describe('authorized device identities', () => {
       ) as HTMLButtonElement;
       await act(async () => otherDetails.click());
       expect(container.textContent).toContain('e2ee.deviceIdentity.detailsUnavailable');
-      // A browser has no device name: the title carries the client kind once.
-      await act(async () =>
-        root.render(
-          <E2eeDevicesPanel
-            state={{
-              epoch: 1,
-              rotationRequired: false,
-              updatePending: false,
-              mayRotate: true,
-              devices: [self],
-            }}
-            localProfile={{ client: 'web', os: 'macOS', appVersion: '1.2.3' }}
-            onRevoke={() => {}}
-            onRetry={() => {}}
-            onUpdate={() => {}}
-          />
-        )
-      );
-      expect(container.textContent).toContain(
-        'e2ee.deviceIdentity.ownerUnknown · e2ee.deviceIdentity.web'
-      );
-      expect(container.textContent).toContain('macOS · Lody 1.2.3');
-      expect(container.textContent?.match(/e2ee\.deviceIdentity\.web/g)).toHaveLength(1);
     } finally {
       await act(async () => root.unmount());
     }

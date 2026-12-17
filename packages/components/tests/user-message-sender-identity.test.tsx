@@ -25,7 +25,11 @@ import { useWorkspaceMembers } from '../src/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '../src/hooks/use-workspace-sender-profile';
 import { initI18n } from '../src/i18n';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
-import { markPersistentWorkspaceSenderCloudApi } from '../src/lib/workspace-sender-identity';
+import {
+  buildWorkspaceSenderScopeKey,
+  markPersistentWorkspaceSenderCloudApi,
+  writeRetainedWorkspaceMembers,
+} from '../src/lib/workspace-sender-identity';
 import { LocalPlatformConvexProvider } from '../src/providers/convex-provider';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -155,6 +159,54 @@ describe('user message sender identity', () => {
     expect(document.body.textContent).toContain('Model: model-a');
     expect(document.body.textContent).not.toContain('maya.chen@example.com');
     expect(document.body.textContent).not.toContain('Model: model-b');
+  });
+
+  it('labels an external Ryugi author without the human profile and exposes artifact details', async () => {
+    const ryugiMessage = {
+      ...message,
+      id: 'message-from-ryugi',
+      author: {
+        v: 1 as const,
+        kind: 'external' as const,
+        source: 'ryugi',
+        label: 'Ryugi',
+        artifact: 'document/design',
+        eventType: 'ryugi-comments',
+      },
+      items: [{ type: 'text', text: 'Ryugi feedback on document/design.' }],
+    } as unknown as SessionHistoryParsed;
+
+    await act(async () =>
+      root?.render(
+        createElement(
+          JotaiProvider,
+          null,
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: ryugiMessage,
+              sessionId,
+              user,
+              showSenderIdentity: true,
+            })
+          )
+        )
+      )
+    );
+
+    expect(
+      container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
+    ).toContain('From Ryugi');
+    expect(container?.querySelector('button[aria-label="View profile for Maya Chen"]')).toBeNull();
+    const trigger = container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="View external source: Ryugi"]'
+    );
+    expect(trigger).toBeTruthy();
+    await click(trigger!);
+    expect(document.body.textContent).toContain('From Ryugi');
+    expect(document.body.textContent).toContain('Artifact: document/design');
+    expect(document.body.textContent).not.toContain('maya.chen@example.com');
   });
 
   it('shows human-readable model names for new snapshots and safely formats legacy, custom, and gateway model IDs', async () => {
@@ -573,5 +625,67 @@ describe('user message sender identity', () => {
     expect(
       container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
     ).not.toContain('Maya Chen');
+  });
+
+  it('resolves E2EE sender profiles from the workspace directory without calling legacy auth:getUserById', async () => {
+    const workspaceId = 'ws-e2ee-sender' as WorkspaceId;
+    const store = createStore();
+    store.set(userAtom, { id: 'user-self', name: 'Self', email: 'self@example.com', image: null });
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-self',
+      workspaceId,
+      workspaceSlug: 'e2ee-ws',
+      descriptor: {
+        workspaceId,
+        contentMode: 'e2ee',
+        activation: 'control-only',
+        contentModeVersion: 1,
+        genesisHash: 'cd'.repeat(32),
+        cryptoOrgId: 'cd'.repeat(32),
+      },
+    });
+    const legacyCalls: string[] = [];
+    const platform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        useQuery: (op, args) => {
+          if (args !== 'skip' && op.name === 'auth:getUserById') {
+            legacyCalls.push(op.name);
+            return null as never;
+          }
+          return undefined as never;
+        },
+        useMutation: () => async () => {
+          throw new Error('unused');
+        },
+        useAction: () => async () => {
+          throw new Error('unused');
+        },
+      },
+    };
+    const scopeKey = buildWorkspaceSenderScopeKey('user-self', workspaceId)!;
+    writeRetainedWorkspaceMembers(platform.cloudApi, scopeKey, [
+      { userId: 'user-teammate', name: 'E2EE Teammate', image: null, role: 'member' },
+    ]);
+
+    function Probe() {
+      const profile = useWorkspaceSenderProfile({ userId: 'user-teammate', workspaceId });
+      return <output data-testid="e2ee-sender-name">{profile?.name ?? 'missing'}</output>;
+    }
+
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={platform}>
+          <JotaiProvider store={store}>
+            <Probe />
+          </JotaiProvider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(legacyCalls).toEqual([]);
+    expect(container?.querySelector('[data-testid="e2ee-sender-name"]')?.textContent).toBe(
+      'E2EE Teammate'
+    );
   });
 });

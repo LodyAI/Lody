@@ -11,7 +11,7 @@ import {
   type PersonalHostPorts,
 } from '@lody/e2ee-client';
 import { InstalledEpochHistory } from '@lody/e2ee-core';
-import { decodeRecord } from '@lody/e2ee-core/protocol';
+import { decodeRecord, isEpochPublication } from '@lody/e2ee-core/protocol';
 import { makeLazyMachineSharingHost } from '@lody/e2ee-machine-sharing';
 import { openIndexedDbMachineSharingStore } from '@lody/e2ee-machine-sharing/indexeddb';
 import {
@@ -22,6 +22,7 @@ import {
   LedgerPinStore,
   SubmissionJournal,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerLog,
   LedgerViewSource,
   DeviceIdentity,
@@ -74,6 +75,8 @@ export interface PersonalCloudHostOptions extends PersonalCloudConnection {
   /** Direct desktop transfer or retained exact original. A directory/describe label is not this pin. */
   readonly offer: PersonalPairingOffer;
   readonly mode: 'create-or-open' | 'open-existing';
+  /** Admits local stores only, never a network call. Defaults to `currentAccount`. */
+  readonly localAccount?: () => Effect.Effect<string | null, unknown>;
   /** App-level owner must drain every other reader of this exact old binding. No no-op default. */
   readonly drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;
 }
@@ -97,7 +100,8 @@ export function personalCloudHostPorts(
         workspaceId: options.offer.workspaceId,
         genesis: view.genesis,
       });
-      if (!scope.accountId || (yield* options.currentAccount()) !== scope.accountId)
+      const localAccount = options.localAccount ?? options.currentAccount;
+      if (!scope.accountId || (yield* localAccount()) !== scope.accountId)
         return yield* new ClientCustodyError({ reason: 'unavailable' });
       const names = yield* Effect.try({
         try: () => personalCloudDatabases(scope, options.platformNamespace),
@@ -124,6 +128,7 @@ export function personalCloudHostPorts(
         genesisRecordHex: options.offer.genesisRecordHex,
         client: options.client,
         currentAccount: options.currentAccount,
+        ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         replacement: (request) =>
           Effect.gen(function* () {
             // Select proof shape from the retained installation, never an authorization verdict.
@@ -166,7 +171,7 @@ export function personalCloudHostPorts(
               );
               const remote = network.ledger(hex(credential));
               return yield* Layer.build(
-                personalLedgerControl({ approval }).pipe(
+                personalLedgerControl({ approval, preferFeedSuffix: true }).pipe(
                   Layer.provide(
                     Layer.mergeAll(
                       ws,
@@ -174,6 +179,7 @@ export function personalCloudHostPorts(
                       Layer.succeed(LedgerPinStore, pins),
                       Layer.succeed(SubmissionJournal, Context.get(business, SubmissionJournal)),
                       Layer.succeed(LedgerFeedSource, remote.source),
+                      Layer.succeed(LedgerJoinSource, remote.join),
                       Layer.succeed(LedgerLog, remote.log)
                     )
                   )
@@ -221,8 +227,7 @@ export function personalCloudHostPorts(
                           );
                           if (
                             parsed.body.type === 'ordinary' &&
-                            (parsed.body.operation.type === 'publishEpoch' ||
-                              parsed.body.operation.type === 'removeMemberAndPublishEpoch') &&
+                            isEpochPublication(parsed.body.operation) &&
                             parsed.body.operation.epoch === epoch
                           )
                             return new Uint8Array(stored.records[i]);
@@ -296,7 +301,7 @@ export function personalCloudHostPorts(
                 store: openIndexedDbMachineSharingStore(names.machineSharing(binding)),
                 workspaceId: scope.workspaceId,
                 genesisHash: hex(scope.genesis.toBytes()),
-                signer: device.signer,
+                signer: device.ledgerSigner,
                 ledger: () => ledger.current(),
                 // Local originals only; core authenticates every position against the
                 // verified view. A missing admission refuses sharing, never execution.

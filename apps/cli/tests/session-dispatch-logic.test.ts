@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { MachineId, SessionHistoryInput, SessionMeta } from '@lody/shared';
+import {
+  getSessionCancelRequestMarker,
+  type MachineId,
+  type SessionHistoryInput,
+  type SessionMeta,
+} from '@lody/shared';
 import {
   findNextDispatchableUserTurn,
   isActivationAwaitingHistory,
@@ -242,7 +247,7 @@ describe('resolveSessionCancelAction', () => {
       undefined,
       MACHINE
     );
-    expect(action).toEqual({ type: 'cancel', turnId: 'turn-x' });
+    expect(action).toEqual({ type: 'cancel', turnId: 'turn-x', policy: 'stop' });
   });
 
   it('returns cancel when lastCanceledTurn differs from lastSeenCancelTurn', () => {
@@ -251,7 +256,36 @@ describe('resolveSessionCancelAction', () => {
       'turn-x',
       MACHINE
     );
-    expect(action).toEqual({ type: 'cancel', turnId: 'turn-y' });
+    expect(action).toEqual({ type: 'cancel', turnId: 'turn-y', policy: 'stop' });
+  });
+
+  it('maps control-request pauseInbox=false to interrupt policy and absent to stop', () => {
+    expect(
+      resolveSessionCancelAction(
+        { ...baseMeta, lastCanceledTurn: getSessionCancelRequestMarker('cancel-1') } as SessionMeta,
+        undefined,
+        MACHINE,
+        { id: 'cancel-1', turnId: 'turn-x', pauseInbox: false }
+      )
+    ).toEqual({
+      type: 'cancel',
+      turnId: 'turn-x',
+      cancelId: 'cancel-1',
+      policy: 'interrupt',
+    });
+    expect(
+      resolveSessionCancelAction(
+        { ...baseMeta, lastCanceledTurn: getSessionCancelRequestMarker('cancel-2') } as SessionMeta,
+        undefined,
+        MACHINE,
+        { id: 'cancel-2', turnId: 'turn-x' }
+      )
+    ).toEqual({
+      type: 'cancel',
+      turnId: 'turn-x',
+      cancelId: 'cancel-2',
+      policy: 'stop',
+    });
   });
 });
 

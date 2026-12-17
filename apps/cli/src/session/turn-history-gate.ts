@@ -45,6 +45,8 @@ export type TurnHistoryGateArgs = {
   readHistory?: () => Promise<SessionHistoryInput[]>;
   /** Subscribe to local doc changes (remote imports included); returns unsubscribe. */
   subscribeHistory: (listener: () => void) => (() => void) | undefined;
+  /** Optional remote catch-up trigger run with bounded exponential backoff while waiting. */
+  triggerCatchUp?: (signal: AbortSignal) => Promise<void>;
   /**
    * Runs exactly once, right before waiters are released (skipped on dispose).
    * Used to create the turn's assistant entry so every gated writer resumes
@@ -55,6 +57,9 @@ export type TurnHistoryGateArgs = {
    */
   onBeforeOpen?: (reason: TurnHistoryGateOpenReason, signal: AbortSignal) => Promise<void>;
   timeoutMs?: number;
+  catchUpBaseDelayMs?: number;
+  catchUpMaxDelayMs?: number;
+  random?: () => number;
 };
 
 /**
@@ -65,14 +70,20 @@ export type TurnHistoryGateArgs = {
  * Roost sessions are unaffected: the owner appends the user turn itself.
  */
 export const DEFAULT_TURN_HISTORY_GATE_TIMEOUT_MS = 60_000;
+const DEFAULT_CATCHUP_BASE_DELAY_MS = 100;
+const DEFAULT_CATCHUP_MAX_DELAY_MS = 2_000;
 
 export class TurnHistoryGate {
   private readonly beforeOpenAbort = new AbortController();
+  private readonly catchUpAbort = new AbortController();
   private phase: 'waiting' | 'opening' | 'open' = 'waiting';
   private readonly opened: Promise<void>;
   private releaseWaiters: () => void = () => {};
   private unsubscribe: (() => void) | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private catchUpTimer: ReturnType<typeof setTimeout> | null = null;
+  private catchUpStarted = false;
+  private catchUpAttempt = 0;
   private checking = false;
   private recheckRequested = false;
   private readonly createdAtMs = Date.now();
@@ -164,8 +175,48 @@ export class TurnHistoryGate {
         this.log('debug', `Turn history gate check failed: ${formatErrorMessage(error)}`);
       } finally {
         this.checking = false;
+        if (args.triggerCatchUp && !this.catchUpStarted && this.phase === 'waiting') {
+          this.catchUpStarted = true;
+          this.scheduleCatchUp(0);
+        }
       }
     })();
+  }
+
+  private scheduleCatchUp(delayMs: number): void {
+    const trigger = this.args?.triggerCatchUp;
+    if (!trigger || this.phase !== 'waiting' || this.catchUpAbort.signal.aborted) return;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = setTimeout(() => {
+      this.catchUpTimer = null;
+      if (this.phase !== 'waiting' || this.catchUpAbort.signal.aborted) return;
+      void trigger(this.catchUpAbort.signal)
+        .catch((error) => {
+          if (!this.catchUpAbort.signal.aborted) {
+            this.log('debug', `Turn history catch-up failed: ${formatErrorMessage(error)}`);
+          }
+        })
+        .finally(() => {
+          if (this.phase !== 'waiting' || this.catchUpAbort.signal.aborted) return;
+          this.scheduleCheck();
+          const base = this.args?.catchUpBaseDelayMs ?? DEFAULT_CATCHUP_BASE_DELAY_MS;
+          const max = this.args?.catchUpMaxDelayMs ?? DEFAULT_CATCHUP_MAX_DELAY_MS;
+          const random = this.args?.random ?? Math.random;
+          const raw = Math.min(max, base * 2 ** Math.min(this.catchUpAttempt, 8));
+          this.catchUpAttempt += 1;
+          const jittered = Math.max(10, Math.round(raw * (0.85 + random() * 0.3)));
+          this.scheduleCatchUp(jittered);
+        });
+    }, delayMs);
+    this.catchUpTimer.unref?.();
+  }
+
+  private stopCatchUp(): void {
+    this.catchUpAbort.abort();
+    if (this.catchUpTimer) {
+      clearTimeout(this.catchUpTimer);
+      this.catchUpTimer = null;
+    }
   }
 
   /** Diagnostics are best effort; a broken sink cannot hold a conversation. */
@@ -192,6 +243,7 @@ export class TurnHistoryGate {
     this.phase = 'open';
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.stopCatchUp();
     this.detachHistory();
     this.releaseWaiters();
   }
@@ -213,6 +265,7 @@ export class TurnHistoryGate {
       return;
     }
     this.phase = 'opening';
+    this.stopCatchUp();
     this.detachHistory();
     try {
       this.log('debug', `Turn history gate opening (${reason})`);

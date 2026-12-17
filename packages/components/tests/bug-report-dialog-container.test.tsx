@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createStore, Provider } from 'jotai';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bugReportDialogOpenAtom, userAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { BugReportDialogContainer } from '../src/components/bug-report/bug-report-dialog-container';
@@ -45,6 +45,12 @@ vi.mock('@/lib/electron', () => ({
   isWindowsElectronRenderer: () => false,
   useElectronFullscreen: () => false,
 }));
+const ipc = vi.hoisted(() => ({
+  native: undefined as undefined | ((workspaceId: string) => Promise<unknown>),
+}));
+vi.mock('@/lib/electron-ipc-client', () => ({
+  getIpcServices: () => (ipc.native ? { app: { collectNativeDiagnostics: ipc.native } } : null),
+}));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (_key: string, fallback: string) => fallback }),
 }));
@@ -56,7 +62,33 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   machineIndex.machines.clear();
   machineIndex.online.clear();
+  ipc.native = undefined;
 });
+
+/** What the desktop's main process reports for an encrypted workspace. */
+const NATIVE = {
+  version: 1,
+  switch: { workspaceMeta: true, encrypted: true, source: 'setting' },
+  connection: 'connected',
+  events: { hostLaunch: { count: 2, minutesAgo: [40, 3] } },
+  workspace: {
+    attached: true,
+    liveTransport: 'sse',
+    remotes: [
+      {
+        health: 'protection_blocked',
+        pendingOutbox: 4,
+        unsealedOutbox: 1,
+        sealedOutbox: 3,
+        blockedRooms: 1,
+        blockedOpen: 1,
+        blockedSeal: 0,
+        openFailures: 2,
+      },
+    ],
+  },
+  hostLog: [{ minutesAgo: 40, event: 'start', closedDescriptors: 3 }],
+};
 
 function button(label: string) {
   const result = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -80,7 +112,8 @@ async function setup(mode: 'ordinary' | 'e2ee' | 'unknown' = 'ordinary') {
       created += 1;
       return Promise.resolve(Response.json({ bugReportId: `report-${created}` }));
     }
-    if (!url.endsWith('/client-diagnostics')) throw new Error(`Unexpected URL: ${url}`);
+    if (!url.endsWith('/client-diagnostics') && !url.endsWith('/native-diagnostics'))
+      throw new Error(`Unexpected URL: ${url}`);
     // Deliberately ignore abort: a late adapter/server response must stay retired.
     return new Promise<Response>((respond) => {
       requests.push({ body: JSON.parse(String(init.body)), signal: init.signal, respond });
@@ -203,4 +236,70 @@ it.each(['account loss', 'unmount'])('cancels and retires diagnostics on %s', as
   expect(requests[0]?.signal?.aborted).toBe(true);
   await act(async () => requests[0]?.respond(Response.json({ attached: true })));
   expect(document.body.textContent).not.toContain('report-1');
+});
+
+describe('encrypted workspace native diagnostics', () => {
+  const preview = async () => {
+    await step(() => {});
+    return document.querySelector('[data-native-diagnostics-preview]')?.textContent ?? null;
+  };
+
+  it('sends exactly the previewed diagnostics and never machine logs or client diagnostics', async () => {
+    machineIndex.machines.set('machine-1', { name: 'online laptop' });
+    machineIndex.online.add('machine-1');
+    const asked: string[] = [];
+    ipc.native = async (workspaceId) => {
+      asked.push(workspaceId);
+      return NATIVE;
+    };
+    const { urls, requests, submit } = await setup('e2ee');
+    const shown = await preview();
+    expect(asked).toEqual(['workspace']);
+    expect(JSON.parse(shown!)).toEqual(NATIVE);
+    expect(document.querySelector('#bug-report-machine')).toBeNull();
+    await submit();
+    expect(urls).toEqual([
+      'https://auth.test/api/bug-reports/create',
+      'https://auth.test/api/bug-reports/native-diagnostics',
+    ]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.body).toEqual({
+      workspaceId: 'workspace',
+      bugReportId: 'report-1',
+      diagnostics: shown,
+    });
+    requests[0]!.respond(Response.json({ attached: true }));
+    await step(() => {});
+    expect(document.body.textContent).toContain('Native engine diagnostics were uploaded.');
+  });
+
+  it('sends nothing but the description once the user unticks it', async () => {
+    ipc.native = async () => NATIVE;
+    const { urls, submit } = await setup('e2ee');
+    expect(await preview()).not.toBeNull();
+    await click(one('[role="checkbox"]'));
+    await submit();
+    expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+    expect(document.body.textContent).toContain('report-1');
+  });
+
+  it('offers nothing for a workspace this desktop does not run on the engine', async () => {
+    ipc.native = async () => ({
+      ...NATIVE,
+      switch: { workspaceMeta: false, encrypted: false, source: 'default' },
+      workspace: { attached: false, remotes: [] },
+    });
+    const { urls, submit } = await setup('e2ee');
+    expect(await preview()).toBeNull();
+    await submit();
+    expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+  });
+
+  it('offers nothing when the diagnostics fall outside the protocol', async () => {
+    ipc.native = async () => ({ ...NATIVE, workspaceId: 'ws-leaked-id' });
+    const { urls, submit } = await setup('e2ee');
+    expect(await preview()).toBeNull();
+    await submit();
+    expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+  });
 });

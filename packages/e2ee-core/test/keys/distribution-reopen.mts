@@ -19,14 +19,17 @@ const result = await Effect.runPromise(
         genesis: f.context.genesis,
         ledger: f.ledger,
       });
-      const remote = Result.getOrThrow(host.bind(f.owner.publicKey));
+      const remote = Result.getOrThrow(host.bind(f.owner.deviceId));
       const client = yield* makeSqliteKeyDistribution({
         path: file('receive'),
         mode: 'open',
         genesis: f.context.genesis,
-        signer: {
-          publicKey: f.owner.publicKey,
-          sign: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
+        signer: { publicKey: f.owner.publicKey },
+        ledgerSigner: {
+          deviceId: f.owner.ledgerSigner.deviceId,
+          keyBundle: f.owner.ledgerSigner.keyBundle,
+          signControl: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
+          signDevice: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
         },
         pair,
         ledger: f.ledger,
@@ -43,7 +46,7 @@ const result = await Effect.runPromise(
       const publication = yield* remote.status({
         genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
         epoch: 0,
-        recipient: Buffer.from(f.owner.raw).toString('hex'),
+        recipient: Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
       });
       return { ...resumed, outcome: results.items[0]?.outcome, publication: publication.status };
     })

@@ -9,11 +9,18 @@ import { PlatformContext } from '@lody/platform/react';
 import {
   type AgentConfigId,
   type AgentConfigMeta,
+  type LodyPresenceInstanceId,
+  type MachineAcpBinaryProgressMessage,
   type MachineId,
+  type WorkspaceId,
   getAgentConfigRoomId,
+  getLodyMachinePresenceKey,
 } from '@lody/shared';
 
 import { agentConfigMetaCacheAtom } from '@/atoms/doc-meta';
+import { setLodyPresenceStatesAtom } from '@/atoms/presence';
+import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import {
   DesktopMachineMenu,
   DesktopPermissionModeButton,
@@ -313,10 +320,16 @@ function StoryShell({
   isEmptyConversation,
   machineSelected = true,
   configuredSelectors = selectors,
+  withPermissionDefault = false,
+  offerAgentRefresh = false,
 }: {
   isEmptyConversation: boolean;
   machineSelected?: boolean;
   configuredSelectors?: AcpConfigOptionSelector[];
+  /** Offers "Use for new conversations" in the permission menu. */
+  withPermissionDefault?: boolean;
+  /** New-chat "Refresh <Provider>" against an online machine that keeps reading. */
+  offerAgentRefresh?: boolean;
 }) {
   const store = useMemo(() => {
     const s = createStore();
@@ -324,14 +337,54 @@ function StoryShell({
       agentConfigMetaCacheAtom,
       Object.fromEntries(agents.map((a) => [getAgentConfigRoomId(a.id), a]))
     );
+    if (offerAgentRefresh) {
+      const instanceId = 'storybook-daemon' as LodyPresenceInstanceId;
+      s.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+      s.set(currentWorkspaceIdAtom, 'workspace-storybook' as WorkspaceId);
+      // Reads model 1..40 and never finishes, so the busy row stays on screen.
+      s.set(runtimeAtom, {
+        workspaceId: 'workspace-storybook' as WorkspaceId,
+        requestMachineAcpCapabilitiesRefresh: (
+          message: { configId: AgentConfigId },
+          options?: { onProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+        ) =>
+          new Promise(() => {
+            let index = 0;
+            const tick = () => {
+              index = Math.min(40, index + 1);
+              options?.onProgress?.({
+                type: 'machine/acp-binary-progress',
+                machineId,
+                agentType: 'codex',
+                status: 'reading-model-options',
+                configId: message.configId,
+                modelId: `model-${index}`,
+                modelName: `GPT-5.${index}`,
+                modelIndex: index,
+                modelCount: 40,
+              });
+              if (index < 40) setTimeout(tick, 700);
+            };
+            setTimeout(tick, 300);
+          }),
+      } as unknown as WorkspaceRuntime);
+    }
     return s;
-  }, []);
+  }, [offerAgentRefresh]);
 
   const [model, setModel] = useState<string | null>(modelOptions[0]?.value ?? null);
   const [mode, setMode] = useState<string | null>(modeOptions[0]?.value ?? null);
   const [values, setValues] = useState<Record<string, AcpConfigOptionValue>>(() =>
     Object.fromEntries(configuredSelectors.map((sel) => [sel.configId, sel.currentValue]))
   );
+  const [permissionDefault, setPermissionDefault] = useState<string | null>(null);
 
   return (
     <Provider store={store}>
@@ -343,7 +396,8 @@ function StoryShell({
             allowedMachineIds={machineSelected ? [machineId] : []}
             availableAgentConfigs={agents}
             disabledReason={machineSelected ? undefined : 'Select a machine first'}
-            agentLocked={!isEmptyConversation}
+            agentLockMode={isEmptyConversation ? 'unlocked' : 'locked'}
+            offerAgentRefresh={offerAgentRefresh}
             onAgentConfigChange={fn()}
             modelOptions={modelOptions}
             selectedModelId={model}
@@ -359,6 +413,11 @@ function StoryShell({
             configOptionSelectors={configuredSelectors}
             configOptionValues={values}
             onConfigOptionChange={(id, v) => setValues((p) => ({ ...p, [id]: v }))}
+            permissionDefault={
+              withPermissionDefault
+                ? { value: () => permissionDefault, onChange: (_, v) => setPermissionDefault(v) }
+                : undefined
+            }
           />
         </div>
       </div>
@@ -371,13 +430,77 @@ function MachineScopeShell() {
   const [selectedMachineId, setSelectedMachineId] = useState(machineId);
 
   return (
-    <div {...stylex.props(storyLayout.row3)}>
+    <div {...stylex.props(storyLayout.row)}>
       <div {...stylex.props(storyLayout.row4)}>
         <DesktopMachineMenu
           value={selectedMachineId}
           options={[
             { value: machineId, label: 'zx-macbook' },
             { value: secondMachineId, label: 'build-machine' },
+          ]}
+          onChange={setSelectedMachineId}
+          onAddMachine={fn()}
+        />
+        <div {...stylex.props(storyLayoutStyles.row)}>lody</div>
+      </div>
+    </div>
+  );
+}
+
+function MachineScopeResourcesShell() {
+  const buildMachineId = 'machine-build' as MachineId;
+  const gpuMachineId = 'machine-gpu' as MachineId;
+  const legacyMachineId = 'machine-legacy' as MachineId;
+  const [selectedMachineId, setSelectedMachineId] = useState(machineId);
+
+  return (
+    <div {...stylex.props(storyLayout.row)}>
+      <div {...stylex.props(storyLayout.row4)}>
+        <DesktopMachineMenu
+          value={selectedMachineId}
+          visibleLocalMachineId={machineId}
+          options={[
+            {
+              value: machineId,
+              label: 'zx-macbook',
+              resources: {
+                cp: 340,
+                cc: 14,
+                mu: 184,
+                mt: 360,
+                df: 4120,
+                dt: 10240,
+              },
+            },
+            {
+              value: buildMachineId,
+              label: 'build-runner-shanghai',
+              resources: {
+                cp: 2816,
+                cc: 32,
+                mu: 560,
+                mt: 640,
+                df: 2400,
+                dt: 20480,
+              },
+            },
+            {
+              value: gpuMachineId,
+              label: 'ubuntu-gpu-workstation-02',
+              isPrivate: true,
+              resources: {
+                cp: 6200,
+                cc: 64,
+                mu: 2480,
+                mt: 2560,
+                df: 42,
+                dt: 5120,
+              },
+            },
+            {
+              value: legacyMachineId,
+              label: 'raspi-edge-node',
+            },
           ]}
           onChange={setSelectedMachineId}
           onAddMachine={fn()}
@@ -430,7 +553,7 @@ function GrokConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: grokId, machineId }}
             allowedMachineIds={[machineId]}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[]}
             selectedModelId={null}
             configOptionSelectors={grokSelectors}
@@ -468,7 +591,7 @@ function DeepSeekConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: deepseekId, machineId }}
             availableAgentConfigs={agents}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[
               {
                 value: 'deepseek-v4-flash',
@@ -533,7 +656,7 @@ function LongModelNameShell() {
                 agentSelection={{ agentId: codexId, machineId }}
                 allowedMachineIds={[machineId]}
                 availableAgentConfigs={agents}
-                agentLocked
+                agentLockMode="locked"
                 modelOptions={longModelOptions}
                 selectedModelId={longModelOptions[0]!.value}
                 configOptionSelectors={selectors}
@@ -597,7 +720,7 @@ function SpeedTierShell() {
               allowedMachineIds={[machineId]}
               availableAgentConfigs={agents}
               showAgentNameInTrigger
-              agentLocked
+              agentLockMode="locked"
               modelOptions={modelOptions}
               selectedModelId={modelOptions[0]!.value}
               configOptionSelectors={speedTierSelectors}
@@ -637,7 +760,15 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const LockedAgent: Story = { args: { isEmptyConversation: false } };
+/** New chat: the Agent list ends with "Refresh <Provider>" for the selected one. */
+export const NewChatAgentRefresh: Story = {
+  args: { isEmptyConversation: true, offerAgentRefresh: true },
+};
 export const EmptyConversationAgentPickable: Story = { args: { isEmptyConversation: true } };
+/** The permission menu's last row makes the current permission the default. */
+export const PermissionDefault: Story = {
+  args: { isEmptyConversation: true, withPermissionDefault: true },
+};
 export const MachineRequired: Story = {
   args: { isEmptyConversation: true, machineSelected: false },
 };
@@ -652,6 +783,22 @@ export const DeepSeekModels: Story = {
 export const MachineScope: Story = {
   args: { isEmptyConversation: true },
   render: () => <MachineScopeShell />,
+};
+export const MachineScopeWithResources: Story = {
+  args: { isEmptyConversation: true },
+  globals: { theme: 'dark' },
+  render: () => <MachineScopeResourcesShell />,
+  play: async ({ canvasElement }) => {
+    const trigger = canvasElement.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-machine-trigger"]'
+    );
+    if (!trigger) throw new Error('Machine trigger is missing');
+    await userEvent.click(trigger);
+  },
+};
+export const MachineScopeWithResourcesLight: Story = {
+  ...MachineScopeWithResources,
+  globals: { theme: 'light' },
 };
 export const MachineScopeOffline: Story = {
   args: { isEmptyConversation: true },
@@ -703,11 +850,30 @@ export const GenericSelect: Story = {
 export const SpeedTiers: Story = {
   args: { isEmptyConversation: false },
   render: () => <SpeedTierShell />,
-
 };
 
 const themeStyles = stylex.create({
-  column: { display: 'flex', minHeight: '100dvh', flexDirection: 'column', alignItems: 'flex-start', justifyContent: 'flex-end', gap: 'calc(var(--spacing) * 4)', backgroundColor: uiColors.background, padding: 'calc(var(--spacing) * 8)' },
+  column: {
+    display: 'flex',
+    minHeight: '100dvh',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    justifyContent: 'flex-end',
+    gap: 'calc(var(--spacing) * 4)',
+    backgroundColor: uiColors.background,
+    padding: 'calc(var(--spacing) * 8)',
+  },
 });
 
-const runConfigSceneStyles = stylex.create({ composer: { containerType: 'inline-size', containerName: 'composer-face', display: 'flex', alignItems: 'center', borderRadius: '14px', backgroundColor: uiColors.elevatedBackground, paddingInline: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' } });
+const runConfigSceneStyles = stylex.create({
+  composer: {
+    containerType: 'inline-size',
+    containerName: 'composer-face',
+    display: 'flex',
+    alignItems: 'center',
+    borderRadius: '14px',
+    backgroundColor: uiColors.elevatedBackground,
+    paddingInline: 'calc(var(--spacing) * 2)',
+    paddingBlock: 'calc(var(--spacing) * 1.5)',
+  },
+});

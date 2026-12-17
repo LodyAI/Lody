@@ -4,10 +4,19 @@ Lody’s new native mobile clients for iOS and Android, developed here alongside
 Lody’s desktop app and CLI. Follow agent conversations, create and send tasks,
 respond to permission requests, and inspect projects and code changes from your phone.
 
+On machines with `sessionAgentSwitch` v1, the composer’s Agent row lets you
+choose another provider on that computer for the next message. Tap the yellow
+exclamation mark to see the context warning or undo the selection before sending.
+
 Conversation rows summarize activity in their internal Tabs, so running work,
 permission requests, failures, and unread replies remain visible from the list.
 Tabs stay inside their conversation; independently opened child conversations
 retain their own status.
+
+In Archived, choose Select in the Chats view menu or long-press a row and choose
+Select to start with that conversation checked. iOS also supports two-finger
+selection. Select All skips collapsed rows. Deleting the selection includes each
+conversation’s direct Tabs and requires confirmation.
 
 In Chats’ project grouping, scrolling reveals a project icon index over the
 full-width list. Tap or slide through its icons to jump between visible groups;
@@ -52,6 +61,12 @@ repository now pins as the `ios/` submodule. Original licenses and copyright
 notices are preserved; [ChatKit](https://github.com/Innei/ChatKit) is a pinned
 submodule inside lody-ios.
 
+Android's glass material, glass menus and tab-bar lens follow the model and
+measured parameters of the Android liquid glass in
+[afk-surf/comma](https://github.com/afk-surf/comma), which fitted them against the
+iOS system glass; the Compose implementation is lody-android's own. See the
+[lody-android README](https://github.com/LodyAI/lody-android#appearance).
+
 ## Repository layout
 
 | Directory                     | Purpose                                                                          |
@@ -92,6 +107,12 @@ git submodule update --init --recursive apps/mobile/ios
 
 Mobile has independent dependency locks and toolchains. The root `pnpm install`,
 `pnpm check`, and desktop build do not install or validate the native clients.
+Send-time reference catalog readiness across newly created sessions and incremental
+stream catch-up is documented in the [mention catch-up readiness decision](../../.agents/notes/implemented/bug-fix/2026-11-26-mobile-mention-catchup-readiness.md),
+and composer Agent Role display caching and readiness recovery are documented in the
+[Role selector recovery decision](../../.agents/notes/implemented/bug-fix/2026-11-28-mobile-role-selector-recovery.md).
+Bounded automatic Outbox and queued-message send reconciliation across transient interruptions and app restarts is documented in the
+[Outbox auto-reconciliation decision](../../.agents/notes/implemented/bug-fix/2026-11-29-mobile-outbox-auto-reconciliation.md).
 
 ### Backend configuration
 
@@ -111,6 +132,13 @@ Process environment variables take precedence over the file. Configure all three
 for a fully local stack: Convex RPC, Convex HTTP Actions/auth, and CF Worker are
 separate interfaces. Do not copy server-internal HTTP addresses or secrets into
 this file. Files are parsed as data, not sourced as shell scripts.
+
+`LODY_LORO_STREAMS_WS_ENABLED=1` (or `true`, the same rule as desktop and CLI)
+builds both runtimes with the Streams WebSocket: caught-up catalog and Loro session
+reads, Machine RPC replies, presence and appends use one pooled socket per
+workspace, falling back to HTTP when it is unavailable. It is off by default and
+does not change the storage namespace. On Android every socket frame must be
+permitted exactly as its HTTP request would be.
 
 Use your local stack's public TLS endpoints and configure device trust for its
 CA; certificate verification is not bypassed. The host must be reachable from
@@ -154,6 +182,11 @@ cd ..
 
 See the [Android README](android/README.md) for device setup and runtime ownership.
 
+Android Nightly includes [Firebase Crashlytics](android/README.md#nightly-crash-reporting).
+It sends full reports on restart only after checking the same account's usage-sharing
+preference. The [report ownership decision](../../.agents/notes/implemented/architecture/2026-12-13-android-crash-reports.md)
+explains the limits of the device-wide queue and why local Diagnostics remains separate.
+
 ## Conversation images
 
 Agents can send images into a conversation (`image` / `image_group` items, for
@@ -186,6 +219,10 @@ with the verified account bearer, no redirects and a bounded body;
 Share hand a cache copy out through the `${applicationId}.images` FileProvider;
 Save writes to MediaStore `Pictures/Lody` without a storage permission and is
 offered on Android 10 and later.
+
+Selected conversation turns can also be exported or copied as a styled card PNG
+from the session More menu in verified plaintext workspaces (`conversationShareMessages`);
+see the [native share-image decision](../../.agents/notes/implemented/feature/2026-11-26-native-mobile-chat-share-image.md).
 
 ## Push notifications
 

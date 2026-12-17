@@ -1077,3 +1077,11 @@ board being edited. A new token or primitive state lands with its board entry;
 
 Run `pnpm --filter @lody/ui typecheck` and `pnpm --filter @lody/ui test` after
 changing a primitive or token.
+
+## Spinner language
+
+Hosts provide translated loading text through `SpinnerLabelContext` from
+`@lody/ui/spinner`. Its value updates mounted spinners without changing their
+imports. An explicit `label` overrides the context; `label={null}` keeps a
+decorative spinner silent. Outside a provider the default remains `Loading`.
+Lody supplies `common.loading` through its product `LanguageProvider`.

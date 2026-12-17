@@ -6,8 +6,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 
 ## Build composition
 
-- The default desktop composition is local-only and ignores deployment values and telemetry.
-  Explicit `VITE_LODY_PLATFORM=cloud` requires caller cloud endpoints; it never discovers env files.
+- Default desktop composition is local-only, ignoring deployment values and telemetry.
+  Cloud builds require explicit endpoints and never discover env files. Only `build:e2e` supplies loopback defaults.
+  Only unpackaged cloud main may select self-host origins and CA trust. See [E2E](README.md#self-hosted-cloud-e2e).
 - Resolve Streams WebSocket once in the Cloud build. Main must pass the resolved
   value to the bundled daemon even when disabled, overriding the login shell.
 - The build-time `mainPlatformKind` is the source of truth for data directories,
@@ -19,9 +20,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 - Run desktop development from the repository root with `pnpm start:local`. It must
   rebuild the embedded CLI and local renderer before launching the bundled CLI; do
   not reuse production/cloud artifacts.
-- Cloud desktop development must likewise build and sync the CLI before
-  `electron-vite dev`; the direct `apps/cli/dist` lookup is only a missing-staging
-  fallback and must not let an older `resources/cli` shadow a fresh build.
+- Cloud desktop dev must likewise build and sync the CLI before
+  `electron-vite dev`; direct `apps/cli/dist` lookup is only a missing-staging
+  fallback and must not let stale `resources/cli` shadow fresh builds.
 - Turning off **Run local agent** is an explicit cloud control-only mode: do not
   probe an embedded or externally started CLI, and keep the local Loro data-plane
   relay disconnected until the setting is enabled again.
@@ -43,9 +44,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   directory before auth stores open. `desktop-channel` changes desktop identity,
   never the shared CLI namespace, data root, or Host endpoint.
 
-- electron-vite must list a build target for the pinned Electron major: an unknown
-  major silently compiles main/preload for Node 16 and the renderer for Chrome 108.
-  Upgrade both together and check the target table in electron-vite's `dist`.
+- electron-vite must list the pinned Electron major: an unknown major silently
+  targets Node 16 (main/preload) and Chrome 108 (renderer). Upgrade together and
+  verify electron-vite's `dist` target table.
 - Electron 42+ does not download its binary during install. `scripts/postinstall.mjs`
   runs the package's idempotent `install.js`; dev, preview and E2E need its `path.txt`.
 - Electron's Chromium supports native top-level await. Keep renderer and module
@@ -61,14 +62,13 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 ## Embedded CLI and native dependencies
 
 - Main-process E2EE also uses `better-sqlite3`. Declare it in this app's runtime
-  dependencies, externalize it in every main composition, and unpack the installed
-  package including its target prebuild. Never rely on the embedded CLI's separate
-  dependency tree.
-- Both desktop compositions build `src/main/native-storage-smoke.mts` in the same
-  main graph as `application.ts`. The afterPack hook runs that ASAR entry through
-  the packaged Electron runtime on matching hosts, checking E2EE SQLite close/reopen
-  and encrypted Node custody with synthetic temporary state. Keep this separate
-  from the CLI binding probe; it proves no real OS-keychain acceptance.
+  dependencies, externalize it in every main composition, and unpack its JS and
+  only the packaging target's prebuild. Keep build sources out of the app and
+  never rely on the embedded CLI's separate dependency tree.
+- Both desktop compositions build `src/main/native-storage-smoke.mts` alongside
+  `application.ts`. afterPack runs it through packaged Electron on matching hosts,
+  checking E2EE SQLite reopen and synthetic encrypted Node custody. Keep separate
+  from CLI binding probes; it does not prove OS-keychain acceptance.
 
 - The embedded CLI runs built JavaScript, never source-loader/Jiti. Development
   and packaged builds share the output layout.
@@ -77,6 +77,13 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   `scripts/cli-native-deps.mjs`.
   Roost's client, Worker, and binding retain relative paths; stage only the target prebuild,
   from the main package or its exact-version optional platform package.
+- `@sorbetai/acp` is bundled via esbuild in `scripts/cli-native-deps.mjs` (optional Pi
+  extension peers `typescript`, `@earendil-works/pi-coding-agent`, and
+  `@earendil-works/pi-tui` excluded) with CJS dynamic-import ESM interop, single-instance
+  `pi-ai`/`openai`/`undici` guards, only minified `effect` (`dist/` without `http-api/`),
+  `@anthropic-ai/sandbox-runtime` (bundled JS plus target-only `vendor/`),
+  `@silvia-odwyer/photon-node`, and target `@sorbetai/acp-<platform>-<arch>` kept external,
+  and `installSorbetTargetBinaries` swaps target binaries across `--arm64 --x64` passes.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit
@@ -103,10 +110,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 
 ## Release packaging and auto-update
 
-- Always package through `scripts/package-electron.mjs` (`pnpm run package -- <args>`),
-  never `electron-builder` directly. It injects the released version via
-  `extraMetadata` so `package.json` is a fallback rather than the release source of
-  truth, and it forces `--publish never` unless a caller opts in.
+- Always package via `scripts/package-electron.mjs` (`pnpm run package -- <args>`),
+  never `electron-builder` directly. It injects release version via `extraMetadata`
+  (`package.json` is only fallback) and forces `--publish never` unless opted in.
 - Windows/Linux electron-updater still uses the `publish` block: Vite strips every
   `VITE_*` value, so `AppUpdaterService` falls back to packaged `app-update.yml` and
   `latest*.yml`. Tag contract is `v${version}`.

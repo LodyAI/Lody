@@ -2,7 +2,9 @@ import { encode } from '@ipld/dag-cbor';
 import { Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import vector from './pairing-vector.json';
+import vectorV2 from './pairing-v2-vector.json';
 import {
+  PAIRING_MAX_EVIDENCE_BYTES,
   PAIRING_MAX_WORKSPACES,
   PAIRING_REQUEST_MAX_LIFETIME_MS,
   checkPairingRequestLifetime,
@@ -23,6 +25,9 @@ import {
   verifyPairingRequestTag,
   type PairingApproval,
   type PairingRequest,
+  decodeRecord,
+  hashRecordBytes,
+  possessionDigestOf,
 } from '../src/protocol';
 
 // Synthetic fixed vector produced by test/generate-pairing-vector.py, an
@@ -45,26 +50,22 @@ const request = (lookupId: Uint8Array): PairingRequest => ({
   rows: [
     {
       genesis: fill(0x11),
-      signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13),
-      possessionProof: fill(0x14, 64),
+      possessionEvidence: fill(0x14, 7200),
       credentialHash: fill(0x15),
     },
     {
       genesis: fill(0x22),
-      signingPublicKey: fill(0x23),
-      encryptionPublicKey: fill(0x24),
-      possessionProof: fill(0x25, 64),
+      possessionEvidence: fill(0x25, 7200),
       credentialHash: fill(0x26),
     },
   ],
 });
 const approval = (requestDigest: Uint8Array): PairingApproval => ({
   requestDigest,
-  approverSigningPublicKey: fill(0x33),
+  approverDeviceId: fill(0x33),
   rows: [
-    { genesis: fill(0x22), admissionRecordHash: fill(0x27), invitationDigest: fill(0x28) },
-    { genesis: fill(0x11), admissionRecordHash: fill(0x16), invitationDigest: fill(0x17) },
+    { genesis: fill(0x22), admissionRecordHash: fill(0x27) },
+    { genesis: fill(0x11), admissionRecordHash: fill(0x16) },
   ],
 });
 
@@ -145,14 +146,15 @@ describe('pairing keys and tags', () => {
     expect(Result.isSuccess(verifyPairingRequestTag(keys, original, tag))).toBe(true);
   });
 
-  it('rejects any change to keys, rows, name, expiry, direction or account as tampering', () => {
+  it('rejects any change to evidence, rows, name, expiry, direction or account as tampering', () => {
     const keys = ok(derivePairingKeys(secret));
     const original = request(keys.lookupId);
     const tag = ok(pairingRequestTag(keys, original));
     const [first, second] = original.rows;
     for (const changed of [
-      { ...original, rows: [{ ...first!, signingPublicKey: fill(0x99) }, second!] },
-      { ...original, rows: [first!, { ...second!, encryptionPublicKey: fill(0x99) }] },
+      // The evidence carries the device's keys: swapping it substitutes keys.
+      { ...original, rows: [{ ...first!, possessionEvidence: fill(0x99, 7200) }, second!] },
+      { ...original, rows: [first!, { ...second!, credentialHash: fill(0x99) }] },
       { ...original, rows: [first!] },
       { ...original, deviceName: 'Attacker laptop' },
       { ...original, expiresAt: original.expiresAt + 1 },
@@ -177,9 +179,8 @@ describe('pairing keys and tags', () => {
       genesis: new Uint8Array(32)
         .fill(0)
         .map((_, at) => (at === 0 ? index >> 8 : at === 1 ? index & 255 : 7)),
-      signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13),
-      possessionProof: fill(0x14, 64),
+      // A maximum-size evidence on every row: 64 rows still fit the 2 MiB bound.
+      possessionEvidence: fill(0x14, PAIRING_MAX_EVIDENCE_BYTES),
       credentialHash: fill(0x15),
     });
     const rows = (count: number) => Array.from({ length: count }, (_, index) => row(index));
@@ -192,7 +193,6 @@ describe('pairing keys and tags', () => {
       rows(count).map((item) => ({
         genesis: item.genesis,
         admissionRecordHash: fill(0x16),
-        invitationDigest: fill(0x17),
       }));
     const base = approval(fill(0x01));
     expect(
@@ -231,7 +231,7 @@ describe('pairing keys and tags', () => {
     expect(hex(tag)).toBe(vector.approvalTag);
     expect(Result.isSuccess(verifyPairingApprovalTag(keys, original, tag))).toBe(true);
     for (const changed of [
-      { ...original, approverSigningPublicKey: fill(0x34) },
+      { ...original, approverDeviceId: fill(0x34) },
       { ...original, requestDigest: fill(0x35) },
       { ...original, rows: original.rows.slice(0, 1) },
     ])
@@ -287,7 +287,7 @@ describe('pairing decoding', () => {
   it('refuses non-canonical, foreign, oversized and malformed bytes', () => {
     const decoded = ok(decodePairingRequest(bytes(vector.requestBytes)));
     const tuple = (rows: unknown[]) => [
-      'lody-e2ee/pair-request/v1',
+      'lody-e2ee/pair-request/v2',
       decoded.account,
       decoded.lookupId,
       decoded.direction,
@@ -297,9 +297,7 @@ describe('pairing decoding', () => {
     ];
     const asRows = decoded.rows.map((row) => [
       row.genesis,
-      row.signingPublicKey,
-      row.encryptionPublicKey,
-      row.possessionProof,
+      row.possessionEvidence,
       row.credentialHash,
     ]);
     for (const malformed of [
@@ -308,10 +306,10 @@ describe('pairing decoding', () => {
       // Rows out of order are not the canonical encoding.
       encode(tuple([...asRows].reverse())),
       encode(tuple([asRows[0], asRows[0]])),
-      encode(['lody-e2ee/pair-approval/v1', ...tuple(asRows).slice(1)]),
+      encode(['lody-e2ee/pair-approval/v2', ...tuple(asRows).slice(1)]),
       encode(tuple(asRows).slice(0, 6)),
       encode({ request: tuple(asRows) }),
-      new Uint8Array(256 * 1024 + 1),
+      new Uint8Array(2 * 1024 * 1024 + 1),
     ])
       expect(failure(decodePairingRequest(malformed))).toMatchObject({ code: 'invalid-input' });
     // An approval is never accepted as a request, nor the reverse.
@@ -321,5 +319,95 @@ describe('pairing decoding', () => {
     expect(failure(decodePairingApproval(bytes(vector.requestBytes)))).toMatchObject({
       code: 'invalid-input',
     });
+  });
+});
+
+describe('account pairing v2 vector (formats-v1 §17)', () => {
+  const v2 = vectorV2;
+  const keys = () => ok(derivePairingKeys(bytes(v2.secret)));
+  const sorted = [...v2.workspaces].sort((a, b) => (a.genesis < b.genesis ? -1 : 1));
+  const approvalOfVector = (): PairingApproval => ({
+    requestDigest: bytes(v2.request.requestDigest),
+    approverDeviceId: bytes(v2.approval.selectedApproverDeviceId),
+    rows: v2.workspaces.map((workspace) => ({
+      genesis: bytes(workspace.genesis),
+      admissionRecordHash: bytes(workspace.admissionRecordHash),
+    })),
+  });
+  it('derives the same string and keys', () => {
+    expect(ok(encodePairingSecret(bytes(v2.secret)))).toBe(v2.pairingString);
+    const derived = keys();
+    expect(hex(derived.lookupId)).toBe(v2.lookupId);
+    expect(hex(derived.requestKey)).toBe(v2.requestKey);
+    expect(hex(derived.approvalKey)).toBe(v2.approvalKey);
+  });
+  it('round-trips the request with real possess/v3 evidence and verifies its tag', () => {
+    const decoded = ok(decodePairingRequest(bytes(v2.request.requestBytes)));
+    expect(decoded).toMatchObject({
+      account: v2.request.account,
+      direction: v2.request.direction,
+      deviceName: v2.request.deviceName,
+      expiresAt: v2.request.expiresAt,
+    });
+    expect(decoded.rows.map((row) => hex(row.genesis))).toEqual(sorted.map((w) => w.genesis));
+    decoded.rows.forEach((row, index) => {
+      expect(hex(possessionDigestOf(row.possessionEvidence).toBytes())).toBe(
+        sorted[index]!.possessionDigest
+      );
+      expect(hex(row.credentialHash)).toBe(sorted[index]!.credentialHash);
+    });
+    expect(hex(ok(encodePairingRequest(decoded)))).toBe(v2.request.requestBytes);
+    expect(hex(ok(pairingRequestDigest(decoded)))).toBe(v2.request.requestDigest);
+    expect(hex(ok(pairingRequestTag(keys(), decoded)))).toBe(v2.request.requestTag);
+  });
+  it('encodes 2-element approval rows and names the approver of the first workspace by genesis', () => {
+    expect(new Set(v2.workspaces.map((w) => w.approverDeviceId)).size).toBe(2);
+    expect(v2.approval.selectedApproverDeviceId).toBe(sorted[0]!.approverDeviceId);
+    for (const workspace of v2.workspaces)
+      expect(hex(hashRecordBytes(bytes(workspace.admissionRecordHex)).toBytes())).toBe(
+        workspace.admissionRecordHash
+      );
+    const approval = approvalOfVector();
+    expect(hex(ok(encodePairingApproval(approval)))).toBe(v2.approval.approvalBytes);
+    expect(hex(ok(pairingApprovalTag(keys(), approval)))).toBe(v2.approval.approvalTag);
+    const decoded = ok(decodePairingApproval(bytes(v2.approval.approvalBytes)));
+    expect(decoded.rows.every((row) => Object.keys(row).length === 2)).toBe(true);
+    expect(hex(decoded.approverDeviceId)).toBe(v2.approval.selectedApproverDeviceId);
+  });
+  it('refuses every malformed or unauthenticated case; the wrong approver fails only the signer check', () => {
+    for (const item of v2.invalidCases) {
+      if ('approvalBytes' in item) {
+        const decoded = decodePairingApproval(bytes(item.approvalBytes!));
+        const authenticated =
+          Result.isSuccess(decoded) &&
+          Result.isSuccess(
+            verifyPairingApprovalTag(keys(), decoded.success, bytes(item.approvalTag!))
+          );
+        if (item.name !== 'approval-wrong-approver-second-row') {
+          expect(authenticated, item.name).toBe(false);
+          continue;
+        }
+        expect(authenticated, item.name).toBe(true);
+        const approval = ok(decoded);
+        const first = v2.workspaces.find(
+          (workspace) => workspace.genesis === hex(approval.rows[0]!.genesis)
+        )!;
+        expect(hex(approval.rows[0]!.admissionRecordHash)).toBe(
+          hex(hashRecordBytes(bytes(first.admissionRecordHex)).toBytes())
+        );
+        const admission = ok(decodeRecord(bytes(first.admissionRecordHex))).body;
+        expect(admission.type).toBe('ordinary');
+        if (admission.type !== 'ordinary') continue;
+        expect(hex(approval.approverDeviceId)).not.toBe(hex(admission.signer.toBytes()));
+      } else {
+        const decoded = decodePairingRequest(bytes(item.requestBytes!));
+        const accepted =
+          Result.isSuccess(decoded) &&
+          Result.isSuccess(
+            verifyPairingRequestTag(keys(), decoded.success, bytes(item.requestTag!))
+          );
+        expect(accepted, item.name).toBe(false);
+      }
+    }
   });
 });

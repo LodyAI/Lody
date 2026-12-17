@@ -26,7 +26,11 @@ The execution-machine control sits before the canonical cluster and never
 takes the stage. `session-machine-info.tsx` shows a monitor icon and machine name
 on desktop, or a compact icon-only button on mobile (`compactMachineInfo`).
 Its tap/click popover (also hover on desktop) exposes ownership from machine
-metadata, device identity when known, and connection status. Unknown presence
+metadata, device identity when known, connection status, and—when the target is
+online (or awake for a Cloud Machine) and fresh presence resource telemetry
+exists—live CPU, memory, and available disk usage via `MachineResourceSummary`,
+subscribed lazily only while the popover is open (or supplied via
+`machine.resources`). Unknown presence
 stays neutral, while confirmed offline presence tints the control. Unknown local
 identity omits the device row.
 Below a 360px bar the desktop control also drops its name (icon only), and the
@@ -36,7 +40,8 @@ repository action label, and the ±diff chip clips last inside itself.
 Mobile controls remain in the same 32px row. With only machine information the bar
 is a transparent row; existing items and actions retain the raised bar surface. The
 [draft Spec](../../specs/composer-machine-owner.md) owns the presentation intent.
-The parent passes already-resolved metadata and presence without new subscriptions.
+The parent passes already-resolved metadata and presence without new subscriptions;
+live resource meters subscribe per machine inside the open popover only.
 The workspace diff entry uses the complete changed-path count (`diffStats.allChange.files`)
 when supplied, including binary, empty-file and permission changes. Positive text
 additions/deletions remain the visible summary for text-only and mixed comparisons;
@@ -247,14 +252,16 @@ plain action, never staged: one click toggles `PopoverActionChip`'s popover,
 which anchors to the pill (the `@lody/ui` Popover `anchor` resolving the enclosing
 `[data-info-bar-surface]`) and takes its width.
 
-The popover shows the complete tree: every ancestor from the topmost live
-opener down, and every descendant. Edges connect rows (root Sessions); a Tab
-opener resolves to its root like the sidebar tree, without the sidebar's depth
-cap. A row is its root Session plus its top Tabs as equal pills; closed Tabs
-are hidden unless current. Each pill is agent icon, live title, and the sidebar's
-`SessionRowStatusIndicator` (waiting > working > unread); the current Session is
-highlighted. Tab pills navigate with root + exact tab ids. The page reads only
-a boolean (`useHasSessionRelations`); the chip builds the tree in the leaf.
+The popover shows the complete logical tree (following `parentConversationId`, falling back
+to `openedBySessionId` when `undefined`): every ancestor from the topmost live parent down,
+and every descendant. Edges connect rows (root Sessions); a Tab opener resolves to its root
+like the sidebar tree, without the sidebar's depth cap. A row is its root Session plus its
+top Tabs as equal pills; closed Tabs are hidden unless current. Each pill is agent icon,
+live title, and the sidebar's `SessionRowStatusIndicator` (`waiting > working > failed > unread`);
+the current Session is highlighted. Tab pills navigate with root + exact tab ids. In writable
+views (`!readOnly` on active root sessions), the tree header also exposes **Parent…** to open
+the workspace-singleton `ParentConversationPickerHost`. The page reads only a boolean
+(`useHasSessionRelations`); the chip builds the tree in the leaf.
 Decision: [relations note](../notes/implemented/feature/2026-09-24-session-relations-chip.md).
 
 The tree header provides **Stop all conversation collaboration**, with a nested

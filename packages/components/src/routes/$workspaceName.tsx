@@ -2,6 +2,9 @@ import { createFileRoute, notFound, Outlet, redirect } from '@tanstack/react-rou
 import { BootNavigate } from '@/components/boot-navigate';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useAtomValue } from 'jotai';
+import { workspaceContentModeAtom } from '../atoms/workspace-content-mode';
+import { runtimeAtom } from '../atoms/runtime';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useCloudQuery } from '@lody/platform/react';
@@ -19,6 +22,7 @@ import {
   recordWorkspaceAccessDenied,
   resolveOptimisticWorkspaceRouteGuard,
   resolveWorkspaceAccessDeniedFallback,
+  isAdmittedEncryptedWorkspace,
 } from '@/lib/workspace-route-guard';
 import { RouteMessage } from '@/components/route-message';
 import { BlockingWaitPlaceholder } from '@/components/blocking-wait-placeholder';
@@ -39,8 +43,11 @@ import {
 // reload so the middleware can serve the correct content.
 // Keep in sync with LANDING_PATH_PREFIXES / LANDING_EXACT_PATHS in
 // functions/_middleware.ts.
-const LANDING_PATH_PREFIXES: readonly string[] = WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES;
-const LANDING_EXACT_NAMES = new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXACT_PATHS);
+let landingExactNames: ReadonlySet<string> | undefined;
+const getLandingExactNames = (): ReadonlySet<string> => {
+  landingExactNames ??= new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXACT_PATHS);
+  return landingExactNames;
+};
 
 /**
  * Determine whether the current pathname should be served by the CF Pages
@@ -56,10 +63,10 @@ const LANDING_EXACT_NAMES = new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXAC
  * creating an infinite reload loop if we redirect with `reloadDocument`.
  */
 function shouldRedirectToLanding(workspaceName: string, pathname: string): boolean {
-  if (LANDING_PATH_PREFIXES.includes(workspaceName)) {
+  if ((WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES as readonly string[]).includes(workspaceName)) {
     return true;
   }
-  if (LANDING_EXACT_NAMES.has(workspaceName)) {
+  if (getLandingExactNames().has(workspaceName)) {
     const stripped = pathname.endsWith('/') && pathname !== '/' ? pathname.slice(0, -1) : pathname;
     return stripped === `/${workspaceName}`;
   }
@@ -67,8 +74,8 @@ function shouldRedirectToLanding(workspaceName: string, pathname: string): boole
 }
 
 function isLandingWorkspaceName(name: string): boolean {
-  if (LANDING_EXACT_NAMES.has(name)) return true;
-  if (LANDING_PATH_PREFIXES.includes(name)) return true;
+  if (getLandingExactNames().has(name)) return true;
+  if ((WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES as readonly string[]).includes(name)) return true;
   return false;
 }
 
@@ -159,6 +166,7 @@ function CloudWorkspaceGuardRoute() {
   const {
     data: session,
     confirmedUnauthenticated,
+    loginReplaced,
     hasLocalToken,
     isPending,
     isRetrying,
@@ -247,7 +255,7 @@ function CloudWorkspaceGuardRoute() {
   // The critical distinction: we only skip loading states when access is
   // UNKNOWN. Once server confirms denial, we block rendering to prevent
   // unauthorized access to workspace UI.
-  if (confirmedUnauthenticated) {
+  if (confirmedUnauthenticated || loginReplaced) {
     // The root sign-out path redirects from here; if it never does, this wait
     // still has to offer a way out.
     return (
@@ -379,6 +387,10 @@ function PlaintextWorkspaceAuthedRoute({
 }) {
   const { t } = useTranslation();
   const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const runtime = useAtomValue(runtimeAtom);
+  const accessConfirmed =
+    serverAccessConfirmed || isAdmittedEncryptedWorkspace(workspaceName, mode, runtime);
 
   useEffect(() => {
     if (!organizationsLoading) setOrgSettled(true);
@@ -392,7 +404,7 @@ function PlaintextWorkspaceAuthedRoute({
       organizations,
       activeOrganization,
       error: organizationsError,
-      serverAccessConfirmed,
+      serverAccessConfirmed: accessConfirmed,
     });
 
     if (optimisticGuard === 'redirect') {
@@ -472,7 +484,7 @@ function PlaintextWorkspaceAuthedRoute({
     organizations,
     activeOrganization,
     error: organizationsError,
-    serverAccessConfirmed,
+    serverAccessConfirmed: accessConfirmed,
   });
 
   if (workspaceGuard === 'redirect') {

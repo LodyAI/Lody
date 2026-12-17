@@ -11,11 +11,14 @@ import type { ElectronUpdaterPhase } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { BetaFeaturesSection } from './beta-features-setting';
+import { ExperimentalFeatureRows } from './experimental-features-setting';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from './open-source-attributions-dialog';
 import { JoinCommunityDialog } from './join-community-dialog';
+import { UsageSharingRow } from './usage-sharing-row';
+import { SyncDiagnosticsRow } from './sync-diagnostics-row';
 import { openExternalUrl } from '@/lib/native-browser';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getNightlyDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
@@ -380,7 +383,6 @@ export function AboutSettingsComponent() {
   const { t, i18n } = useTranslation();
   const updaterState = useElectronUpdaterState();
   const [isInstalling, setIsInstalling] = useState(false);
-  const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const [developerModeRevealed, setDeveloperModeRevealed] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(false);
   const isMobile = useIsMobile();
@@ -414,7 +416,6 @@ export function AboutSettingsComponent() {
   const isDownloaded = phase === 'downloaded';
   const showStatus =
     phase === 'up_to_date' || phase === 'error' || phase === 'downloading' || phase === 'disabled';
-  const showDeveloperModeSwitch = developerModeEnabled || developerModeRevealed;
   // Electron reports its running version through the updater; on the web there
   // is no updater, so fall back to the build-time linked client version.
   const displayVersion = updaterState?.currentVersion ?? APP_VERSION;
@@ -556,32 +557,60 @@ export function AboutSettingsComponent() {
           }
           onTriggerDoubleClick={() => setDeveloperModeRevealed(true)}
         />
-        {showDeveloperModeSwitch && (
-          <CompactRow
-            label={t('settings.about.developerMode', 'Developer mode')}
-            info={t(
-              'settings.about.developerModeHelper',
-              'Shows local diagnostic controls in settings.'
-            )}
-          >
-            <Switch
-              checked={developerModeEnabled}
-              onCheckedChange={(checked) => {
-                setDeveloperModeEnabled(checked);
-                if (!checked) {
-                  setDeveloperModeRevealed(false);
-                  void getIpcServices()?.app.setDevbarControl({ enabled: false });
-                  void getIpcServices()?.app.setWindowWarmup(false);
-                }
-              }}
-              aria-label={t('settings.about.developerMode', 'Developer mode')}
-            />
-          </CompactRow>
-        )}
-        {developerModeEnabled && <DevbarSettingsControls />}
+        <UsageSharingRow />
+        <SyncDiagnosticsRow />
       </CompactSection>
+      <EarlyAccessSection
+        developerModeRevealed={developerModeRevealed}
+        onDeveloperModeOff={() => setDeveloperModeRevealed(false)}
+      />
       <BetaFeaturesSection />
       <JoinCommunityDialog open={communityOpen} onOpenChange={setCommunityOpen} />
     </div>
+  );
+}
+
+/**
+ * Early access: the experimental features switch everyone can see, then
+ * developer mode once revealed (double-click Open Source Licenses) or on, with
+ * its local controls.
+ */
+export function EarlyAccessSection({
+  developerModeRevealed = false,
+  onDeveloperModeOff,
+}: {
+  developerModeRevealed?: boolean;
+  onDeveloperModeOff?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
+  const showDeveloperModeSwitch = developerModeEnabled || developerModeRevealed;
+  return (
+    <CompactSection title={t('settings.about.earlyAccess', 'Early access')}>
+      <ExperimentalFeatureRows />
+      {showDeveloperModeSwitch && (
+        <CompactRow
+          label={t('settings.about.developerMode', 'Developer mode')}
+          info={t(
+            'settings.about.developerModeHelper',
+            'Shows local diagnostic controls in settings.'
+          )}
+        >
+          <Switch
+            checked={developerModeEnabled}
+            onCheckedChange={(checked) => {
+              setDeveloperModeEnabled(checked);
+              if (!checked) {
+                onDeveloperModeOff?.();
+                void getIpcServices()?.app.setDevbarControl({ enabled: false });
+                void getIpcServices()?.app.setWindowWarmup(false);
+              }
+            }}
+            aria-label={t('settings.about.developerMode', 'Developer mode')}
+          />
+        </CompactRow>
+      )}
+      {developerModeEnabled && <DevbarSettingsControls />}
+    </CompactSection>
   );
 }

@@ -1,35 +1,20 @@
-/**
- * Lightweight CLI PostHog poster (spec §8b, Foundation C).
- *
- * No PostHog SDK dependency on purpose: the CLI ships as a small bundle and the
- * official `posthog-node` pulls in a heavier transitive tree. We POST directly
- * to the `/batch/` ingestion endpoint with the global `fetch` (Node 18+).
- * Rejected alternatives:
- *   - posthog-node: adds an npm dependency the bundle does not need.
- *   - per-event POST to /capture/: one network round-trip per event would
- *     dominate short one-shot commands; we buffer and batch instead.
- *
- * distinct_id defaults to the resolved `machine_id` (non-PII surrogate for the
- * machine, never the user's email) and falls back to a stable anonymous id.
- * The module never throws into product code: every public function swallows
- * its own errors.
- */
-
+import { usageSharingRevision } from '@lody/shared/node/usage-sharing';
 import {
   getServerNow,
-  pickSampleRate,
+  POSTHOG_PROPERTY_DENYLIST,
   shouldSampleEvent,
   type AnalyticsSamplingTier,
 } from '@lody/shared';
 import { resolvePlatformKind } from '@lody/shared/platform-kind';
-import { readExistingMachineId } from '@/lib/machine-identity';
-import { getRuntimeEnv } from '@/utils/runtime-env';
+import { randomUUID } from 'node:crypto';
 import pkg from '@/pkg';
 
 const DEFAULT_HOST = 'https://us.i.posthog.com';
 const FLUSH_INTERVAL_MS = 30_000;
 const MAX_BUFFER = 100;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2000;
+const VALID_ACCOUNT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const DENIED_PROPERTIES = new Set(POSTHOG_PROPERTY_DENYLIST);
 
 interface CliAnalyticsEvent {
   event: string;
@@ -42,13 +27,25 @@ interface CliAnalyticsState {
   apiKey: string;
   host: string;
   defaultDistinctId: string;
-  release: string;
-  env: string;
+  accountUserId: string | null;
+  revision: string | null;
   buffer: CliAnalyticsEvent[];
   timer: ReturnType<typeof setInterval> | null;
 }
 
 let state: CliAnalyticsState | null = null;
+let configuredAccountUserId: string | null = null;
+
+function normalizeAccountUserId(userId: string | null | undefined): string | null {
+  return typeof userId === 'string' && VALID_ACCOUNT_ID.test(userId) ? userId : null;
+}
+
+function coarseOsName(platform: NodeJS.Platform): string | undefined {
+  if (platform === 'darwin') return 'macOS';
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'linux') return 'Linux';
+  return undefined;
+}
 
 function resolveApiKey(): string | undefined {
   if (resolvePlatformKind(process.env.LODY_PLATFORM) === 'local') return undefined;
@@ -60,27 +57,35 @@ function resolveApiKey(): string | undefined {
 }
 
 function resolveHost(): string {
-  const host = process.env.POSTHOG_HOST;
+  const host = process.env.POSTHOG_HOST || process.env.VITE_PUBLIC_POSTHOG_HOST;
   return host && host.trim() ? host.trim().replace(/\/+$/, '') : DEFAULT_HOST;
 }
 
 /**
- * Resolve a stable distinct_id for the machine. Prefers the existing machine id
- * (same value used elsewhere as `machine_id`); falls back to a per-process
- * anonymous id so events are never dropped just because the machine id could
- * not be read. The anon id is intentionally not persisted: an unresolved
- * machine id is rare and a transient anon bucket is preferable to writing new
- * state from the analytics layer.
+ * Bind an authenticated opaque account ID so CLI product events deduplicate
+ * with Web, Desktop and Mobile in PostHog. Passing null clears identity on logout.
  */
-function resolveDistinctId(explicit?: string): string {
-  if (explicit && explicit.trim()) return explicit.trim();
-  try {
-    const machineId = readExistingMachineId();
-    if (machineId) return machineId;
-  } catch {
-    // fall through to anon id
+export function setCliAnalyticsUserId(userId: string | null | undefined): void {
+  const next = normalizeAccountUserId(userId);
+  const changed = configuredAccountUserId !== next;
+  configuredAccountUserId = next;
+  if (!state) return;
+  if (changed || state.accountUserId !== next) {
+    state.buffer = [];
+    state.accountUserId = next;
+    state.defaultDistinctId = randomUUID();
   }
-  return `anon-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Drop any buffered CLI analytics events immediately (e.g. when account-level
+ * usage sharing flips to disabled).
+ */
+export function clearCliAnalyticsBuffer(): void {
+  if (!state) return;
+  state.buffer = [];
+  state.revision = usageSharingRevision();
+  state.defaultDistinctId = randomUUID();
 }
 
 /**
@@ -88,14 +93,11 @@ function resolveDistinctId(explicit?: string): string {
  * successful init wins and later calls are no-ops. No-op (disabled) when no
  * PostHog key is present in the environment.
  */
-export function initCliAnalytics(opts?: { distinctId?: string; release?: string }): void {
+export function initCliAnalytics(): void {
   try {
     if (state) return;
     const apiKey = resolveApiKey();
     if (!apiKey) return;
-
-    const distinctId = resolveDistinctId(opts?.distinctId);
-    const release = opts?.release || `${pkg.name}@${pkg.version}`;
 
     const timer = setInterval(() => {
       void flushCliAnalytics();
@@ -106,9 +108,9 @@ export function initCliAnalytics(opts?: { distinctId?: string; release?: string 
     state = {
       apiKey,
       host: resolveHost(),
-      defaultDistinctId: distinctId,
-      release,
-      env: getRuntimeEnv(),
+      defaultDistinctId: randomUUID(),
+      accountUserId: configuredAccountUserId,
+      revision: usageSharingRevision(),
       buffer: [],
       timer,
     };
@@ -119,14 +121,13 @@ export function initCliAnalytics(opts?: { distinctId?: string; release?: string 
 }
 
 export function isCliAnalyticsEnabled(): boolean {
-  return state !== null;
+  return state !== null && usageSharingRevision() !== null;
 }
 
 /**
- * Capture a CLI analytics event. Applies tier sampling: tier-C (and any tier
- * with rate < 1) events are dropped probabilistically and carry `sample_rate`
- * so consumers can reweight. Buffers the event and flushes when the buffer is
- * full; otherwise the interval timer / explicit flush drains it. Never throws.
+ * Sample before buffering. Events upload with their own properties except the
+ * shared property denylist; SDK attribution fields are set here and cannot be
+ * overridden by callers.
  */
 export function captureCli(
   eventName: string,
@@ -135,30 +136,36 @@ export function captureCli(
 ): void {
   try {
     if (!state) return;
+    const revision = usageSharingRevision();
+    if (state.revision !== revision) {
+      state.buffer = [];
+      state.revision = revision;
+      state.defaultDistinctId = randomUUID();
+    }
+    if (!revision) return;
     const tier = opts?.tier ?? 'B';
     if (!shouldSampleEvent(tier, opts?.sampleRate)) return;
 
-    const sampleRate = pickSampleRate(tier, opts?.sampleRate);
-    const distinctId =
-      opts?.distinctId && opts.distinctId.trim() ? opts.distinctId.trim() : state.defaultDistinctId;
-
-    // server-calibrated timestamp for cross-client comparability (spec §0)
     const serverNow = getServerNow();
-    const props: Record<string, unknown> = {
-      ...properties,
-      sample_rate: sampleRate,
-      platform: 'cli',
-      machine_id: state.defaultDistinctId,
-      app_version: pkg.version,
-      env: state.env,
-      server_ts_ms: serverNow,
+    const osName = coarseOsName(process.platform);
+    const props: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(properties ?? {})) {
+      if (value !== undefined && !key.startsWith('$') && !DENIED_PROPERTIES.has(key)) {
+        props[key] = value;
+      }
+    }
+    Object.assign(props, {
       $lib: 'lody-cli',
       $lib_version: pkg.version,
-    };
+      ...(osName ? { $os: osName } : {}),
+      $process_person_profile: false,
+      platform: 'cli',
+      ...(state.accountUserId ? { user_id: state.accountUserId } : {}),
+    });
 
     state.buffer.push({
       event: eventName,
-      distinctId,
+      distinctId: state.accountUserId ?? state.defaultDistinctId,
       properties: props,
       timestamp: new Date(serverNow).toISOString(),
     });
@@ -181,6 +188,7 @@ export async function flushCliAnalytics(timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS): P
   const current = state;
   const batch = current.buffer;
   current.buffer = [];
+  if (!current.revision || current.revision !== usageSharingRevision()) return;
 
   const payload = {
     api_key: current.apiKey,

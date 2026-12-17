@@ -11,11 +11,13 @@ import {
   getServerNow,
   normalizeSessionTurnInputConfig,
   getSessionRoomId,
+  isAgentIdentityDifferent,
   isSessionCancelRequestMarker,
   type ChatFailedReason,
   isLoroRepoDocDeleted,
   isSessionDocRoomId,
   type AcpConfigOptionValue,
+  type AgentConfigId,
   type MachineId,
   SESSION_DOC_PREFIX,
   SessionCreateRequestValidated,
@@ -31,9 +33,11 @@ import {
   normalizeMcpServerIdSelection,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  readMessageAuthor,
   resolveSessionHistoryStatus,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import { formatErrorMessage } from '@/utils/format-error';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
@@ -149,6 +153,7 @@ type SessionDispatchWatcherDeps = {
   // keeps failing with an auth-looking error (likely an invalid/revoked token),
   // so a sustained problem is surfaced rather than silently retried forever.
   onFatalAuthFailure?: (error: Error) => void;
+  tonboHold?: TonboHoldHandle;
 };
 
 /** A running per-turn admission retry: access or missing execution evidence. */
@@ -171,6 +176,7 @@ const sessionDocVersion = (sessionDoc: SessionDocumentHandle): string | undefine
  * (owner decision 2026-11-10). Evidence events are the primary trigger. */
 const EVIDENCE_RETRY_FIRST_MS = 1_000;
 const EVIDENCE_RETRY_MAX_MS = 5 * 60_000;
+const AUTOMATION_ADMISSION_RETRY_MAX_MS = 30_000;
 
 type WatchedSession = {
   unsubscribe: () => void;
@@ -760,6 +766,7 @@ export class SessionDispatchWatcher {
    */
   async offerRpcTurn(offer: SessionRpcTurnOffer): Promise<SessionRpcTurnOfferDisposition> {
     const { sessionId, userTurnId } = offer;
+    this.deps.tonboHold?.markActivity('rpc-user-turn');
     const span = startTraceSpan(this.deps.logger, 'dispatch.offer_rpc_turn', {
       sessionId,
       userTurnId,
@@ -1607,7 +1614,11 @@ export class SessionDispatchWatcher {
           this.deps.logger,
           'dispatch.resolve_launch_config',
           { sessionId, userTurnId: turn.nextUserTurn.id },
-          async () => await this.resolveSessionLaunchConfig(turn.freshMeta)
+          async () =>
+            await this.resolveSessionLaunchConfig(
+              turn.freshMeta,
+              turn.nextUserTurn.inputConfig?.agentConfigId
+            )
         )
       );
       void launchConfigPromise.catch(() => undefined);
@@ -1743,6 +1754,7 @@ export class SessionDispatchWatcher {
       }
 
       const dispatchSource = this.peekTurnSourceHint(sessionId, nextUserTurn.id);
+      this.deps.tonboHold?.markActivity('user-turn');
       outcome = `dispatch-prepared-${dispatchAction.mode}-${dispatchSource}`;
       ensureActive();
       await traceAsync(
@@ -1766,12 +1778,15 @@ export class SessionDispatchWatcher {
             dispatchSource,
             accessPromise: executionAccessPromise,
             requestPromise,
-            onExecutionDeferred: () => {
+            onExecutionDeferred: (wait) => {
               if (isActive())
                 this.forkExecutionEvidenceRetry(
                   sessionId,
                   nextUserTurn.id,
-                  sessionDocVersion(sessionDoc)
+                  sessionDocVersion(sessionDoc),
+                  wait === 'automation-admission'
+                    ? AUTOMATION_ADMISSION_RETRY_MAX_MS
+                    : EVIDENCE_RETRY_MAX_MS
                 );
             },
             onAccessAllowed: async () => {
@@ -1900,7 +1915,12 @@ export class SessionDispatchWatcher {
     });
   }
 
-  private forkExecutionEvidenceRetry(sessionId: SessionId, turnId: string, version?: string): void {
+  private forkExecutionEvidenceRetry(
+    sessionId: SessionId,
+    turnId: string,
+    version?: string,
+    maxDelayMs = EVIDENCE_RETRY_MAX_MS
+  ): void {
     this.interruptAccessRetry(sessionId);
     const previous = this.evidenceRetryAttempts.get(sessionId);
     const attempts = previous?.turnId === turnId ? Math.min(previous.attempts + 1, 16) : 0;
@@ -1909,7 +1929,7 @@ export class SessionDispatchWatcher {
       this.detachExecutionEvidence = this.deps.subscribeExecutionEvidence((roomId) =>
         this.wakeExecutionEvidence(roomId)
       );
-    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, EVIDENCE_RETRY_MAX_MS);
+    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, maxDelayMs);
     const program = Effect.sleep(delay).pipe(
       Effect.andThen(
         Effect.sync(() => {
@@ -2175,6 +2195,7 @@ export class SessionDispatchWatcher {
         workspaceId: this.deps.workspaceId,
         turnId: action.turnId,
         cancelId: action.cancelId,
+        ...(action.policy === 'interrupt' ? { pauseInbox: false } : {}),
       },
       { pendingInput: 'preserve', prePromptSession: 'discard' }
     );
@@ -2246,6 +2267,49 @@ export class SessionDispatchWatcher {
     return args.userResolution.getSettled() ?? this.fallbackUserProfile(args.requesterUserId);
   }
 
+  private buildDispatchAcpSessionConfig(
+    meta: SessionMeta,
+    entry: SessionHistoryInput,
+    launchConfig: SessionLaunchConfig | undefined,
+    options: { readonly allowMetaResumeFallback: boolean }
+  ): SessionChatRequestValidated['acpSessionConfig'] {
+    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
+    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
+    const switchingAgent = isAgentIdentityDifferent({
+      base: meta,
+      candidate: entry.inputConfig,
+    });
+    const resume = switchingAgent
+      ? undefined
+      : this.deps.encryptedWorkspace
+        ? options.allowMetaResumeFallback
+          ? resolveDispatchAcpSessionId(meta)
+          : undefined
+        : options.allowMetaResumeFallback
+          ? (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta))
+          : entry.inputConfig?.resume;
+    return {
+      prompt,
+      inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
+      ...(agentConfigId ? { agentConfigId } : {}),
+      cliType: entry.inputConfig?.cliType ?? meta.cliType,
+      agentType: entry.inputConfig?.agentType ?? meta.agentType,
+      customAcp: launchConfig?.customAcp,
+      runtimeOverrides: launchConfig?.runtimeOverrides,
+      magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
+      modeId: entry.inputConfig?.modeId,
+      modelId: entry.inputConfig?.modelId,
+      configOptionValues: entry.inputConfig?.configOptionValues,
+      memory: entry.inputConfig?.memory,
+      mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
+      agentRoleId: entry.inputConfig?.agentRoleId,
+      agentRoleRevision: entry.inputConfig?.agentRoleRevision,
+      agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
+      issuePRMentions: entry.inputConfig?.issuePRMentions,
+      resume,
+    };
+  }
+
   private async buildChatRequestFromHistoryEntry(
     meta: SessionMeta,
     entry: SessionHistoryInput,
@@ -2253,38 +2317,15 @@ export class SessionDispatchWatcher {
     user: SessionUserProfile,
     requesterUserId?: string
   ): Promise<SessionChatRequestValidated> {
-    const project: ProjectRef | undefined = meta.project;
-    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
-
     return {
       type: 'session/chat',
       sessionId: meta.id,
       machineId: this.deps.machineId,
       workspaceId: this.deps.workspaceId,
-      project,
-      acpSessionConfig: {
-        prompt,
-        inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
-        cliType: entry.inputConfig?.cliType ?? meta.cliType,
-        agentType: entry.inputConfig?.agentType ?? meta.agentType,
-        customAcp: launchConfig?.customAcp,
-        runtimeOverrides: launchConfig?.runtimeOverrides,
-        magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
-        modeId: entry.inputConfig?.modeId,
-        modelId: entry.inputConfig?.modelId,
-        configOptionValues: entry.inputConfig?.configOptionValues,
-        memory: entry.inputConfig?.memory,
-        mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
-        agentRoleId: entry.inputConfig?.agentRoleId,
-        agentRoleRevision: entry.inputConfig?.agentRoleRevision,
-        agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
-        issuePRMentions: entry.inputConfig?.issuePRMentions,
-        // Encrypted inputs never choose their resume target: the signature leaves out the
-        // `resume` that promotion supplies, so it comes from this Session's metadata.
-        resume: this.deps.encryptedWorkspace
-          ? resolveDispatchAcpSessionId(meta)
-          : (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta)),
-      },
+      project: meta.project,
+      acpSessionConfig: this.buildDispatchAcpSessionConfig(meta, entry, launchConfig, {
+        allowMetaResumeFallback: true,
+      }),
       userTurnId: entry.id,
       userId: requesterUserId ?? entry.userId ?? meta.userId,
       userName: user.name,
@@ -2299,40 +2340,20 @@ export class SessionDispatchWatcher {
     user: SessionUserProfile,
     requesterUserId?: string
   ): Promise<SessionCreateRequestValidated> {
-    const project: ProjectRef | undefined = meta.project;
-    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
-
     return {
       type: 'session/create',
       sessionId: meta.id,
       machineId: this.deps.machineId,
       workspaceId: this.deps.workspaceId,
-      project,
+      project: meta.project,
       meta: meta.fromFeedbackPostId
         ? {
             fromFeedbackPostId: meta.fromFeedbackPostId,
           }
         : undefined,
-      acpSessionConfig: {
-        prompt,
-        inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
-        cliType: entry.inputConfig?.cliType ?? meta.cliType,
-        agentType: entry.inputConfig?.agentType ?? meta.agentType,
-        customAcp: launchConfig?.customAcp,
-        runtimeOverrides: launchConfig?.runtimeOverrides,
-        magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
-        modeId: entry.inputConfig?.modeId,
-        modelId: entry.inputConfig?.modelId,
-        configOptionValues: entry.inputConfig?.configOptionValues,
-        memory: entry.inputConfig?.memory,
-        mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
-        agentRoleId: entry.inputConfig?.agentRoleId,
-        agentRoleRevision: entry.inputConfig?.agentRoleRevision,
-        agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
-        issuePRMentions: entry.inputConfig?.issuePRMentions,
-        // As above: an encrypted row's unsigned `resume` is never a requested target.
-        resume: this.deps.encryptedWorkspace ? undefined : entry.inputConfig?.resume,
-      },
+      acpSessionConfig: this.buildDispatchAcpSessionConfig(meta, entry, launchConfig, {
+        allowMetaResumeFallback: false,
+      }),
       worktreeSetup: launchConfig?.worktreeSetup,
       worktreeCleanup: launchConfig?.worktreeCleanup,
       env: launchConfig?.env,
@@ -2345,15 +2366,16 @@ export class SessionDispatchWatcher {
   }
 
   private async resolveSessionLaunchConfig(
-    meta: SessionMeta
+    meta: SessionMeta,
+    agentConfigIdOverride?: AgentConfigId
   ): Promise<SessionLaunchConfig | undefined> {
     return (
       await resolveSessionLaunchConfig({
         workspaceDocument: this.deps.workspaceDocument,
-        workspaceId: this.deps.workspaceId,
         machineId: this.deps.machineId,
         sessionId: meta.id,
         sessionMeta: meta,
+        agentConfigIdOverride,
         logger: this.deps.logger,
       })
     ).config;
@@ -2376,10 +2398,17 @@ export class SessionDispatchWatcher {
       queuedItem.acpSessionConfig?.inputBlocks,
       queuedItem.acpSessionConfig?.prompt ?? queuedItem.task
     );
+    const switchingAgent = isAgentIdentityDifferent({
+      base: meta,
+      candidate: queuedItem.acpSessionConfig,
+    });
     const inputConfig = buildSessionTurnInputConfig({
       inputBlocks,
       prompt:
         queuedItem.acpSessionConfig?.prompt ?? extractPromptPreviewFromInputBlocks(inputBlocks),
+      ...(queuedItem.acpSessionConfig?.agentConfigId
+        ? { agentConfigId: queuedItem.acpSessionConfig.agentConfigId }
+        : {}),
       cliType: queuedItem.acpSessionConfig?.cliType ?? meta.cliType,
       agentType: queuedItem.acpSessionConfig?.agentType ?? meta.agentType,
       modeId: queuedItem.acpSessionConfig?.modeId,
@@ -2397,13 +2426,16 @@ export class SessionDispatchWatcher {
       agentRoleSnapshot: normalizeSessionTurnInputConfig(queuedItem.acpSessionConfig)
         ?.agentRoleSnapshot,
       issuePRMentions: queuedItem.acpSessionConfig?.issuePRMentions,
-      resume: resolveResumableAcpSessionId(meta),
+      resume: switchingAgent ? undefined : resolveResumableAcpSessionId(meta),
     });
     const automation = normalizeSessionTurnInputConfig(
       queuedItem.acpSessionConfig
     )?._lodyAutomation;
+    /** Preserve queued external author on promotion; automation turns stay system-authored. */
+    const queuedAuthor = readMessageAuthor(queuedItem.author);
     const pendingEntry = buildPendingUserHistoryEntry({
       userId: queuedItem.userId ?? meta.userId,
+      userName: queuedItem.userId ? queuedItem.userName : undefined,
       inputBlocks,
       timestamp,
       inputConfig: { ...inputConfig, ...(automation ? { _lodyAutomation: automation } : {}) },
@@ -2412,11 +2444,25 @@ export class SessionDispatchWatcher {
       ? {
           ...pendingEntry,
           id: queuedTurnId,
-          ...(automation ? { author: { v: 1 as const, kind: 'system' as const } } : {}),
+          ...(automation
+            ? { author: { v: 1 as const, kind: 'system' as const } }
+            : queuedAuthor
+              ? { author: queuedAuthor }
+              : {}),
           ...(this.deps.encryptedWorkspace ? { queuedInput: true as const } : {}),
           // The author's signed intent covers this content without the `resume` added above.
           ...(this.deps.encryptedWorkspace && queuedItem.e2eeIntent
-            ? { e2eeIntent: queuedItem.e2eeIntent }
+            ? {
+                e2eeIntent: queuedItem.e2eeIntent,
+                ...(queuedItem.derivedFrom
+                  ? {
+                      derivedFrom: {
+                        sessionId: queuedItem.derivedFrom.sessionId,
+                        userTurnId: queuedItem.derivedFrom.userTurnId,
+                      },
+                    }
+                  : {}),
+              }
             : {}),
         }
       : null;
@@ -2928,6 +2974,8 @@ export class SessionDispatchWatcher {
       let unsubscribeLifecycle: (() => void) | undefined;
       let progressTimer: ReturnType<typeof setInterval> | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let roostCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
+      const roostCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
       const finish = (turn: SessionHistoryInput | null) => {
@@ -2935,6 +2983,11 @@ export class SessionDispatchWatcher {
           return;
         }
         settled = true;
+        roostCatchUpAbort.abort();
+        if (roostCatchUpTimer) {
+          clearTimeout(roostCatchUpTimer);
+          roostCatchUpTimer = null;
+        }
         if (timer) {
           clearTimeout(timer);
         }
@@ -3126,6 +3179,37 @@ export class SessionDispatchWatcher {
       // Close the check-to-subscribe race, then let CRDT readiness feed the
       // same coordinator. The recovery timeout covers this entire preflight;
       // neither join retries nor waitUntilSynced extend it.
+      let roostCatchUpAttempt = 0;
+      const scheduleRoostCatchUp = (delayMs: number) => {
+        if (
+          settled ||
+          !isActive() ||
+          roostCatchUpAbort.signal.aborted ||
+          sessionDoc.historyBackend !== 'roost' ||
+          !sessionDoc.syncRoostHistory
+        ) {
+          return;
+        }
+        if (roostCatchUpTimer) clearTimeout(roostCatchUpTimer);
+        roostCatchUpTimer = SessionDispatchWatcher.setUnrefTimeout(() => {
+          roostCatchUpTimer = null;
+          if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+          void sessionDoc
+            .syncRoostHistory?.({ timeoutMs: 2_000, signal: roostCatchUpAbort.signal })
+            .catch(() => false)
+            .finally(() => {
+              if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+              requestTurnCheck();
+              const rawDelay = Math.min(2_000, 100 * 2 ** Math.min(roostCatchUpAttempt, 8));
+              roostCatchUpAttempt += 1;
+              scheduleRoostCatchUp(rawDelay + Math.floor(Math.random() * Math.min(250, rawDelay)));
+            });
+        }, delayMs);
+      };
+      if (sessionDoc.historyBackend === 'roost') {
+        sessionDoc.wakeRoostHistory?.();
+        scheduleRoostCatchUp(0);
+      }
       requestTurnCheck();
       void (async () => {
         try {
@@ -3394,21 +3478,35 @@ export class SessionDispatchWatcher {
           awaitingStart &&
           this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
         ) {
-          /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
-          await backend.applyHistoryAction({
-            kind: 'user-status',
-            turnId: entry.id,
-            status: 'failed',
-          });
-          entry.status = 'failed';
-          canceledInput = true;
-          if (meta.processingUserMsgId === entry.id) {
-            await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
-              lastHandledUserMsgId: entry.id,
-              lastFailedUserMsgId: entry.id,
-              processingUserMsgId: undefined,
+          const continued =
+            (await this.deps.executionService.continueInterruptedTurn?.(
+              meta.id,
+              sessionDoc,
+              entry.id
+            )) ?? false;
+          if (continued) {
+            entry.status = 'canceled';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              meta.processingUserMsgId = undefined;
+            }
+          } else {
+            /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: entry.id,
+              status: 'failed',
             });
-            meta.processingUserMsgId = undefined;
+            entry.status = 'failed';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
+                lastHandledUserMsgId: entry.id,
+                lastFailedUserMsgId: entry.id,
+                processingUserMsgId: undefined,
+              });
+              meta.processingUserMsgId = undefined;
+            }
           }
         }
       }

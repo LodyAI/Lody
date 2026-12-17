@@ -1,0 +1,1119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+
+read_installed_cli_version() {
+  local raw
+  if ! raw="$(lody --version 9>&- 2>/dev/null)"; then
+    return 0
+  fi
+  printf '%s' "${raw}" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?' | head -n 1 || true
+}
+
+strip_ansi() {
+  printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[[:alpha:]]//g'
+}
+
+extract_status_field() {
+  local clean_output="$1"
+  local field_name="$2"
+  printf '%s\n' "${clean_output}" \
+    | sed -nE "s/^[[:space:]]*${field_name}:[[:space:]]*([^[:space:]]+).*$/\\1/p" \
+    | head -n 1
+}
+
+has_unhealthy_workspace_backend() {
+  local clean_output="$1"
+  printf '%s\n' "${clean_output}" \
+    | grep -Eq '^[[:space:]]*Backend:[[:space:]]*(disconnected|reconnecting)([[:space:]]|$)'
+}
+
+get_target_workspace_backend() {
+  local clean_output="$1"
+  local target_workspace_id="$2"
+  printf '%s\n' "${clean_output}" | awk -v target="${target_workspace_id}" '
+    BEGIN {
+      in_ws = 0
+      ws_indent = 0
+      in_target = 0
+      found = 0
+      backend = ""
+    }
+    /^[ \t]*Workspaces:[ \t]*/ {
+      match($0, /^[ \t]*/)
+      ws_indent = RLENGTH
+      in_ws = 1
+      in_target = 0
+      next
+    }
+    in_ws {
+      if (/^[ \t]*$/) {
+        next
+      }
+      match($0, /^[ \t]*/)
+      indent = RLENGTH
+      if (indent <= ws_indent) {
+        in_ws = 0
+        in_target = 0
+        next
+      }
+      if (/^[ \t]+-[ \t]+/) {
+        in_target = 0
+        next
+      }
+      if (/^[ \t]+ID:[ \t]*/) {
+        line = $0
+        sub(/^[ \t]+ID:[ \t]*/, "", line)
+        sub(/[ \t\r]+$/, "", line)
+        if (line == target) {
+          found = 1
+          in_target = 1
+        } else {
+          in_target = 0
+        }
+        next
+      }
+      if (in_target && /^[ \t]+Backend:[ \t]*/) {
+        line = $0
+        sub(/^[ \t]+Backend:[ \t]*/, "", line)
+        sub(/[ \t\r].*$/, "", line)
+        backend = line
+        next
+      }
+    }
+    END {
+      if (!found) {
+        print "missing"
+      } else if (backend == "") {
+        print "unknown"
+      } else {
+        print backend
+      }
+    }
+  '
+}
+
+extract_pid_from_file() {
+  local file_path="$1"
+  [ -f "${file_path}" ] || return 0
+  grep -Eo '"pid"[[:space:]]*:[[:space:]]*[0-9]+|^[[:space:]]*[0-9]+[[:space:]]*$' "${file_path}" 2>/dev/null \
+    | grep -Eo '[0-9]+' | head -n 1 || true
+}
+
+collect_recorded_daemon_pids() {
+  local status_output="${1:-}"
+  local pids=()
+  local candidate pid_file
+  if [ -n "${status_output}" ]; then
+    while IFS= read -r candidate; do
+      [ -n "${candidate}" ] && pids+=("${candidate}")
+    done < <(
+      printf '%s\n' "${status_output}" | sed -nE \
+        -e 's/^[[:space:]]*(Runtime )?PID:[[:space:]]*([0-9]+).*$/\2/p' \
+        -e 's/^[[:space:]]*Local agent Host:[[:space:]]*[^[:space:]]+[[:space:]]+process[[:space:]]+([0-9]+).*$/\1/p'
+    )
+  fi
+  for pid_file in "${LODY_DATA_DIR}/daemon.pid" "${LODY_DATA_DIR}/run/daemon-host.pid"; do
+    candidate="$(extract_pid_from_file "${pid_file}")"
+    [ -n "${candidate}" ] && pids+=("${candidate}")
+  done
+  if [ "${#pids[@]}" -gt 0 ]; then
+    printf '%s\n' "${pids[@]}" | awk '!seen[$0]++'
+  fi
+}
+
+read_proc_cmdline() {
+  local pid="$1"
+  [ -n "${pid}" ] || return 1
+  if [ -r "/proc/${pid}/cmdline" ]; then
+    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null
+    return 0
+  fi
+  ps -ww -o args= -p "${pid}" 2>/dev/null || ps -o args= -p "${pid}" 2>/dev/null || return 1
+}
+
+is_lody_daemon_cmdline() {
+  local cmdline="$1"
+  [ -n "${cmdline}" ] || return 1
+  local has_lody_bin=0
+  local has_daemon_role=0
+  if printf '%s' "${cmdline}" | grep -Eiq '(^|[[:space:]])([^[:space:]]*/)?(lody|lody-cloud|lody-oss)([[:space:]]|$)|node_modules/(@lody/[^[:space:]/]+|lody)/|/(lody|lody-cloud|lody-oss)/dist/|/managed/lody-(cloud|oss)/service([[:space:]]|$)'; then
+    has_lody_bin=1
+  fi
+  if printf '%s' "${cmdline}" | grep -Eiq '(^|[[:space:]])(daemon-runner|daemon|start)([[:space:]]|$)'; then
+    has_daemon_role=1
+  fi
+  [ "${has_lody_bin}" -eq 1 ] && [ "${has_daemon_role}" -eq 1 ]
+}
+
+any_lody_pid_alive() {
+  local pid cmdline
+  for pid in "$@"; do
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      cmdline="$(read_proc_cmdline "${pid}" || true)"
+      if is_lody_daemon_cmdline "${cmdline}"; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+first_live_lody_pid() {
+  local pid cmdline
+  for pid in "$@"; do
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      cmdline="$(read_proc_cmdline "${pid}" || true)"
+      if is_lody_daemon_cmdline "${cmdline}"; then
+        printf '%s' "${pid}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+read_daemon_pid_from_status() {
+  local status_output="${1:-}"
+  local pid
+  while IFS= read -r pid; do
+    if [ -n "${pid}" ]; then
+      printf '%s' "${pid}"
+      return 0
+    fi
+  done < <(collect_recorded_daemon_pids "${status_output}")
+}
+
+is_daemon_ready() {
+  local raw_output
+  if [ "$#" -gt 0 ]; then
+    raw_output="$1"
+  else
+    if ! raw_output="$(lody daemon status 9>&- 2>/dev/null)"; then
+      return 1
+    fi
+  fi
+
+  local clean_output phase stage connectivity backend_auth backend_link workspaces_value ws_backend
+  clean_output="$(strip_ansi "${raw_output}")"
+  phase="$(extract_status_field "${clean_output}" "Phase")"
+  if [ "${phase}" != "running" ]; then
+    return 1
+  fi
+
+  stage="$(extract_status_field "${clean_output}" "Stage")"
+  if [ -n "${stage}" ] && [ "${stage}" != "ready" ]; then
+    return 1
+  fi
+
+  connectivity="$(extract_status_field "${clean_output}" "Connectivity")"
+  if [ -n "${connectivity}" ] && [ "${connectivity}" != "online" ]; then
+    return 1
+  fi
+
+  backend_auth="$(extract_status_field "${clean_output}" "Backend Auth")"
+  if [ -n "${backend_auth}" ] && [ "${backend_auth}" != "authorized" ]; then
+    return 1
+  fi
+
+  backend_link="$(extract_status_field "${clean_output}" "Backend Link")"
+  if [ -n "${backend_link}" ] && [ "${backend_link}" != "connected" ]; then
+    return 1
+  fi
+
+  if has_unhealthy_workspace_backend "${clean_output}"; then
+    return 1
+  fi
+
+  workspaces_value="$(extract_status_field "${clean_output}" "Workspaces")"
+  if [ -n "${TARGET_WORKSPACE_ID:-}" ] && [ -n "${workspaces_value}" ]; then
+    if [[ ! "${workspaces_value}" =~ ^[1-9][0-9]*$ ]]; then
+      return 1
+    fi
+    ws_backend="$(get_target_workspace_backend "${clean_output}" "${TARGET_WORKSPACE_ID}")"
+    if [ "${ws_backend}" != "connected" ]; then
+      return 1
+    fi
+  fi
+
+  return 0
+}
+
+is_status_output_terminal_failure() {
+  local clean_output phase backend_auth
+  clean_output="$(strip_ansi "${1:-}")"
+  phase="$(extract_status_field "${clean_output}" "Phase")"
+  backend_auth="$(extract_status_field "${clean_output}" "Backend Auth")"
+  [ "${phase}" = "fatal" ] || [ "${backend_auth}" = "rejected" ]
+}
+
+classify_unready_daemon_state() {
+  local clean_output phase backend_auth backend_link workspaces_value ws_backend
+  clean_output="$(strip_ansi "${1:-}")"
+  phase="$(extract_status_field "${clean_output}" "Phase")"
+  backend_auth="$(extract_status_field "${clean_output}" "Backend Auth")"
+  backend_link="$(extract_status_field "${clean_output}" "Backend Link")"
+  workspaces_value="$(extract_status_field "${clean_output}" "Workspaces")"
+
+  if [ "${phase}" = "fatal" ] || [ "${backend_auth}" = "rejected" ]; then
+    printf 'fatal'
+  elif [ -n "${phase}" ] && [ "${phase}" != "running" ]; then
+    printf '%s' "${phase}"
+  elif [ "${backend_link}" = "disconnected" ]; then
+    printf 'offline'
+  elif has_unhealthy_workspace_backend "${clean_output}"; then
+    printf 'degraded'
+  elif [ -n "${TARGET_WORKSPACE_ID:-}" ] && [ -n "${workspaces_value}" ]; then
+    if [[ ! "${workspaces_value}" =~ ^[1-9][0-9]*$ ]]; then
+      printf 'starting'
+    else
+      ws_backend="$(get_target_workspace_backend "${clean_output}" "${TARGET_WORKSPACE_ID}")"
+      case "${ws_backend}" in
+        disconnected)
+          printf 'offline'
+          ;;
+        reconnecting)
+          printf 'degraded'
+          ;;
+        *)
+          printf 'starting'
+          ;;
+      esac
+    fi
+  else
+    printf 'starting'
+  fi
+}
+
+describe_unready_status() {
+  local clean_output phase stage connectivity backend_auth backend_link workspaces_value ws_backend
+  clean_output="$(strip_ansi "${1:-}")"
+  phase="$(extract_status_field "${clean_output}" "Phase")"
+  stage="$(extract_status_field "${clean_output}" "Stage")"
+  connectivity="$(extract_status_field "${clean_output}" "Connectivity")"
+  backend_auth="$(extract_status_field "${clean_output}" "Backend Auth")"
+  backend_link="$(extract_status_field "${clean_output}" "Backend Link")"
+  workspaces_value="$(extract_status_field "${clean_output}" "Workspaces")"
+
+  local detail="phase: ${phase:-unknown}"
+  if [ -n "${stage}" ] && [ "${stage}" != "ready" ]; then
+    detail="${detail}, stage: ${stage}"
+  fi
+  if [ -n "${connectivity}" ] && [ "${connectivity}" != "online" ]; then
+    detail="${detail}, connectivity: ${connectivity}"
+  fi
+  if [ -n "${backend_auth}" ] && [ "${backend_auth}" != "authorized" ]; then
+    detail="${detail}, backendAuth: ${backend_auth}"
+  fi
+  if [ -n "${backend_link}" ] && [ "${backend_link}" != "connected" ]; then
+    detail="${detail}, backendLink: ${backend_link}"
+  fi
+  if has_unhealthy_workspace_backend "${clean_output}"; then
+    detail="${detail}, workspaceBackend: unhealthy"
+  fi
+  if [ -n "${TARGET_WORKSPACE_ID:-}" ] && [ -n "${workspaces_value}" ]; then
+    if [[ ! "${workspaces_value}" =~ ^[1-9][0-9]*$ ]]; then
+      detail="${detail}, workspaces: ${workspaces_value}, workspace ${TARGET_WORKSPACE_ID}: not connected"
+    else
+      ws_backend="$(get_target_workspace_backend "${clean_output}" "${TARGET_WORKSPACE_ID}")"
+      if [ "${ws_backend}" != "connected" ]; then
+        detail="${detail}, workspace ${TARGET_WORKSPACE_ID}: not connected (${ws_backend})"
+      fi
+    fi
+  fi
+  printf '%s' "${detail}"
+}
+
+emit_summary_json() {
+  local ok_flag="$1"
+  local daemon_state="$2"
+  local machine_id="$3"
+  local cli_version="$4"
+  local upgraded_flag="$5"
+  local error_msg="${6:-}"
+
+  if [ -n "${cli_version}" ]; then
+    if [ -n "${error_msg}" ]; then
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --arg cliVersion "${cli_version}" \
+        --argjson upgraded "${upgraded_flag}" \
+        --arg error "${error_msg}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: $cliVersion, upgraded: $upgraded, error: $error}'
+    else
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --arg cliVersion "${cli_version}" \
+        --argjson upgraded "${upgraded_flag}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: $cliVersion, upgraded: $upgraded}'
+    fi
+  else
+    if [ -n "${error_msg}" ]; then
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --argjson upgraded "${upgraded_flag}" \
+        --arg error "${error_msg}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: null, upgraded: $upgraded, error: $error}'
+    else
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --argjson upgraded "${upgraded_flag}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: null, upgraded: $upgraded}'
+    fi
+  fi
+}
+
+SYNC_ONLY=0
+TARGET_CLI_VERSION=""
+TARGET_CLI_VERSION_SET=0
+if [ "${LODY_TARGET_CLI_VERSION+x}" = "x" ]; then
+  TARGET_CLI_VERSION="${LODY_TARGET_CLI_VERSION}"
+  TARGET_CLI_VERSION_SET=1
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sync-only)
+      SYNC_ONLY=1
+      shift
+      ;;
+    --target-cli-version)
+      if [ "$#" -lt 2 ]; then
+        if [ "${SYNC_ONLY}" -eq 0 ]; then
+          CLI_VERSION="$(read_installed_cli_version)"
+          emit_summary_json false "unknown" "" "${CLI_VERSION}" false "missing value for --target-cli-version"
+        else
+          echo "Missing value for --target-cli-version" >&2
+        fi
+        exit 1
+      fi
+      TARGET_CLI_VERSION="$2"
+      TARGET_CLI_VERSION_SET=1
+      shift 2
+      ;;
+    --target-cli-version=*)
+      TARGET_CLI_VERSION="${1#--target-cli-version=}"
+      TARGET_CLI_VERSION_SET=1
+      shift
+      ;;
+    *)
+      if [ "${SYNC_ONLY}" -eq 0 ]; then
+        CLI_VERSION="$(read_installed_cli_version)"
+        emit_summary_json false "unknown" "" "${CLI_VERSION}" false "unknown option: $1"
+      else
+        echo "Unknown option: $1" >&2
+      fi
+      exit 1
+      ;;
+  esac
+done
+
+SEMVER_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ]; then
+  if [[ ! "${TARGET_CLI_VERSION}" =~ $SEMVER_PATTERN ]]; then
+    CLI_VERSION="$(read_installed_cli_version)"
+    if [ "${SYNC_ONLY}" -eq 0 ]; then
+      emit_summary_json false "unknown" "" "${CLI_VERSION}" false "invalid target CLI version"
+    else
+      echo "Invalid target CLI version" >&2
+    fi
+    exit 1
+  fi
+fi
+
+export LODY_DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
+SECRETS_DIR="${TONBO_SECRETS_DIR:-/run/tonbo/secrets}"
+export LODY_SECRET_TOKEN_FILE="${SECRETS_DIR}/LODY_CLI_TOKEN"
+HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+SYNC_LOCK_FILE="${LODY_DATA_DIR}/cloud-sync.lock"
+SYNC_LOCK_WAIT_SECONDS="${LODY_SYNC_LOCK_WAIT_SECONDS:-30}"
+RESTART_REQUIRED_FILE="${LODY_DATA_DIR}/restart-required"
+LIFECYCLE_LOCK_FILE="${LODY_DATA_DIR}/cloud-lifecycle.lock"
+LIFECYCLE_LOCK_WAIT_SECONDS="${LODY_LIFECYCLE_LOCK_WAIT_SECONDS:-60}"
+READY_TIMEOUT_SECONDS="${LODY_READY_TIMEOUT_SECONDS:-30}"
+READY_POLL_INTERVAL_SECONDS="${LODY_READY_POLL_INTERVAL_SECONDS:-0.5}"
+READY_MAX_ATTEMPTS="${LODY_READY_MAX_ATTEMPTS:-}"
+STOP_POLL_INTERVAL_SECONDS="${LODY_STOP_POLL_INTERVAL_SECONDS:-0.5}"
+TARGET_WORKSPACE_ID="$(printf '%s' "${LODY_WORKSPACE_ID:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+
+mkdir -p "${LODY_DATA_DIR}"
+chmod 0700 "${LODY_DATA_DIR}"
+
+exec 8>"${SYNC_LOCK_FILE}"
+if ! flock -w "${SYNC_LOCK_WAIT_SECONDS}" 8; then
+  exec 8>&-
+  CLI_VERSION="$(read_installed_cli_version)"
+  if [ "${SYNC_ONLY}" -eq 0 ]; then
+    emit_summary_json false "unknown" "" "${CLI_VERSION}" false "timed out waiting for cloud sync lock"
+  else
+    echo "Timed out waiting for cloud sync lock" >&2
+  fi
+  exit 1
+fi
+
+# Sync machine-id and credentials.json in Node so token bytes never appear on
+# process command lines or in logs.
+sync_rc=0
+SYNC_OUTPUT=""
+SYNC_OUTPUT="$(node --input-type=module -e '
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const dataDir = process.env.LODY_DATA_DIR;
+const secretTokenFile = process.env.LODY_SECRET_TOKEN_FILE;
+const machineIdPath = path.join(dataDir, "machine-id");
+const credentialsPath = path.join(dataDir, "credentials.json");
+const restartRequiredPath = path.join(dataDir, "restart-required");
+const MACHINE_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+function parseMachineId(raw) {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.length > 128 || !MACHINE_ID_PATTERN.test(trimmed)) {
+    throw new Error(`Invalid LODY_MACHINE_ID "${raw}".`);
+  }
+  return trimmed;
+}
+
+function readOptional(filePath) {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomicPrivate(filePath, contents) {
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, contents, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+function parseJsonObject(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function deriveSiteUrl(authUrl) {
+  if (!authUrl) return null;
+  const trimmed = authUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.hostname.endsWith(".convex.cloud")) {
+      url.hostname = `${url.hostname.slice(0, -".convex.cloud".length)}.convex.site`;
+    }
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function resolveUserFromAuth(token) {
+  const siteUrl =
+    process.env.LODY_AUTH_SITE_URL?.trim().replace(/\/+$/, "") ||
+    deriveSiteUrl(process.env.LODY_AUTH_URL);
+  if (!siteUrl) return null;
+  try {
+    const response = await fetch(`${siteUrl}/api/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "deviceAuth:validateCliToken", args: { token } }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!data?.valid || !data?.user?.id) return null;
+    return {
+      id: String(data.user.id),
+      email: typeof data.user.email === "string" ? data.user.email : "",
+      name: typeof data.user.name === "string" || data.user.name === null ? data.user.name : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const existingCreds = parseJsonObject(readOptional(credentialsPath));
+const envMachineIdRaw = process.env.LODY_MACHINE_ID?.trim();
+const envMachineId = envMachineIdRaw ? parseMachineId(envMachineIdRaw) : null;
+const persistedMachineIdRaw = readOptional(machineIdPath)?.trim();
+const existingCredMachineId =
+  typeof existingCreds?.machine?.machineId === "string" && existingCreds.machine.machineId.trim()
+    ? existingCreds.machine.machineId.trim()
+    : null;
+
+let stateChanged = false;
+const machineId = envMachineId || persistedMachineIdRaw || existingCredMachineId || crypto.randomUUID();
+if (persistedMachineIdRaw !== machineId) {
+  writeAtomicPrivate(machineIdPath, machineId);
+  if (persistedMachineIdRaw) {
+    stateChanged = true;
+  }
+}
+
+const rawSecret = readOptional(secretTokenFile)?.trim();
+if (rawSecret) {
+  let token = rawSecret;
+  let secretJson = null;
+  if (rawSecret.startsWith("{")) {
+    secretJson = parseJsonObject(rawSecret);
+    if (typeof secretJson?.token === "string" && secretJson.token.trim()) {
+      token = secretJson.token.trim();
+    }
+  }
+
+  if (token) {
+    const envUserId = process.env.LODY_USER_ID?.trim();
+    const envUserEmail = process.env.LODY_USER_EMAIL;
+    const envUserName = process.env.LODY_USER_NAME;
+    const existingUser =
+      existingCreds?.token === token &&
+      existingCreds?.user &&
+      typeof existingCreds.user === "object"
+        ? existingCreds.user
+        : null;
+    const existingUserId =
+      typeof existingUser?.id === "string" ? existingUser.id.trim() : "";
+    const secretUserId =
+      typeof secretJson?.user?.id === "string" ? secretJson.user.id.trim() : "";
+
+    let user = null;
+    if (envUserId && envUserId !== "cloud") {
+      user = {
+        ...(existingUser ?? {}),
+        id: envUserId,
+        email: typeof envUserEmail === "string" ? envUserEmail : (typeof existingUser?.email === "string" ? existingUser.email : ""),
+        name: envUserName !== undefined ? envUserName : (existingUser?.name ?? null),
+      };
+    } else if (secretUserId && secretUserId !== "cloud") {
+      user = {
+        ...(existingUser ?? {}),
+        ...secretJson.user,
+        id: secretUserId,
+        email: typeof secretJson.user.email === "string" ? secretJson.user.email : "",
+      };
+    } else if (existingUserId && existingUserId !== "cloud") {
+      user = {
+        ...existingUser,
+        id: existingUserId,
+        email: typeof existingUser.email === "string" ? existingUser.email : "",
+      };
+    } else {
+      const validatedUser = await resolveUserFromAuth(token);
+      const validatedUserId =
+        typeof validatedUser?.id === "string" ? validatedUser.id.trim() : "";
+      if (!validatedUser || !validatedUserId || validatedUserId === "cloud") {
+        process.stderr.write("Failed to resolve authenticated user for LODY_CLI_TOKEN\n");
+        process.stdout.write(`${machineId}\n0\n`);
+        process.exit(2);
+      }
+      user = {
+        ...validatedUser,
+        id: validatedUserId,
+      };
+    }
+
+    const machineName =
+      process.env.LODY_MACHINE_NAME?.trim() ||
+      (typeof secretJson?.machine?.machineName === "string" && secretJson.machine.machineName.trim()) ||
+      (typeof existingCreds?.machine?.machineName === "string" && existingCreds.machine.machineName.trim()) ||
+      os.hostname();
+
+    const nextCreds = {
+      ...(existingCreds ?? {}),
+      version: 3,
+      token,
+      user,
+      machine: {
+        ...(existingCreds?.machine && typeof existingCreds.machine === "object" ? existingCreds.machine : {}),
+        machineName,
+        machineId,
+      },
+      createdAt:
+        typeof existingCreds?.createdAt === "string" && existingCreds.createdAt
+          ? existingCreds.createdAt
+          : new Date().toISOString(),
+    };
+
+    const changed =
+      !existingCreds ||
+      existingCreds.version !== 3 ||
+      existingCreds.token !== nextCreds.token ||
+      existingCreds.user?.id !== nextCreds.user.id ||
+      existingCreds.user?.email !== nextCreds.user.email ||
+      existingCreds.user?.name !== nextCreds.user.name ||
+      existingCreds.machine?.machineId !== nextCreds.machine.machineId ||
+      existingCreds.machine?.machineName !== nextCreds.machine.machineName;
+
+    if (changed) {
+      writeAtomicPrivate(credentialsPath, JSON.stringify(nextCreds, null, 2));
+      if (existingCreds) {
+        stateChanged = true;
+      }
+    }
+  }
+}
+
+if (stateChanged) {
+  const markerValue = `${Date.now()}-${crypto.randomBytes(8).toString("hex")}\n`;
+  writeAtomicPrivate(restartRequiredPath, markerValue);
+}
+
+process.stdout.write(`${machineId}\n${stateChanged ? "1" : "0"}\n`);
+' 8>&-)" || sync_rc=$?
+exec 8>&-
+
+MACHINE_ID="$(printf '%s\n' "${SYNC_OUTPUT}" | sed -n '1p')"
+CREDS_CHANGED="$(printf '%s\n' "${SYNC_OUTPUT}" | sed -n '2p')"
+[ "${CREDS_CHANGED}" = "1" ] || CREDS_CHANGED=0
+
+if [ "${sync_rc}" -eq 2 ]; then
+  if [ "${SYNC_ONLY}" -eq 1 ]; then
+    exit 1
+  fi
+  CLI_VERSION="$(read_installed_cli_version)"
+  emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to resolve authenticated user for LODY_CLI_TOKEN"
+  exit 1
+elif [ "${sync_rc}" -ne 0 ]; then
+  if [ "${SYNC_ONLY}" -eq 1 ]; then
+    exit 1
+  fi
+  CLI_VERSION="$(read_installed_cli_version)"
+  emit_summary_json false "unknown" "" "${CLI_VERSION}" false "failed to sync machine state"
+  exit 1
+fi
+
+if [ "${SYNC_ONLY}" -eq 1 ]; then
+  exit 0
+fi
+
+if [ -S "${HOLD_SOCKET}" ]; then
+  curl --unix-socket "${HOLD_SOCKET}" -sf -m 5 -X PUT \
+    -H "Host: tonbo" \
+    -H "Content-Type: application/json" \
+    -d '{"seconds":300}' \
+    "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
+fi
+
+emit_ready_and_exit() {
+  local daemon_result="$1"
+  local status_output="$2"
+  CLI_VERSION="$(read_installed_cli_version)"
+  if [ "${UPGRADED}" = "true" ]; then
+    if [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "upgraded CLI version '${CLI_VERSION}' does not match requested '${TARGET_CLI_VERSION}'"
+      exit 1
+    fi
+    if [ -n "${OLD_DAEMON_PID}" ]; then
+      NEW_DAEMON_PID="$(read_daemon_pid_from_status "${status_output}")"
+      if [ -z "${NEW_DAEMON_PID}" ] || [ "${NEW_DAEMON_PID}" = "${OLD_DAEMON_PID}" ]; then
+        emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "replacement daemon PID (${NEW_DAEMON_PID:-unknown}) did not replace old PID ${OLD_DAEMON_PID}"
+        exit 1
+      fi
+    fi
+  fi
+  emit_summary_json true "${daemon_result}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
+  exit 0
+}
+
+acquire_lifecycle_lock() {
+  exec 9>"${LIFECYCLE_LOCK_FILE}"
+  if ! flock -w "${LIFECYCLE_LOCK_WAIT_SECONDS}" 9; then
+    exec 9>&-
+    CLI_VERSION="$(read_installed_cli_version)"
+    emit_summary_json false "unknown" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "timed out waiting for cloud lifecycle lock"
+    exit 1
+  fi
+}
+
+start_daemon_under_lock() {
+  local daemon_args=(daemon start --skip-auth-check)
+  if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+    daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+  fi
+
+  start_output=""
+  start_rc=0
+  start_output="$(lody "${daemon_args[@]}" 9>&- 2>&1)" || start_rc=$?
+  if [ -n "${start_output}" ]; then
+    printf '%s\n' "${start_output}" >&2
+  fi
+
+  if [ "${start_rc}" -ne 0 ] && ! lody daemon status 9>&- >/dev/null 2>&1; then
+    local start_detail err_msg
+    start_detail="$(printf '%s' "${start_output}" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-200)"
+    err_msg="lody daemon start failed (exit ${start_rc})"
+    if [ -n "${start_detail}" ]; then
+      err_msg="${err_msg}: ${start_detail}"
+    fi
+    exec 9>&-
+    emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${err_msg}"
+    exit 1
+  fi
+}
+
+stop_existing_daemon_under_lock() {
+  local pre_status_out="$1"
+  local pre_status_rc="$2"
+  local failure_daemon_state="$3"
+  local failure_message="$4"
+
+  local daemon_was_running=0
+  local status_reported_pid=""
+  local recorded_old_pids=()
+  local recorded_pid=""
+  while IFS= read -r recorded_pid; do
+    [ -n "${recorded_pid}" ] && recorded_old_pids+=("${recorded_pid}")
+  done < <(collect_recorded_daemon_pids "${pre_status_out}")
+
+  if [ "${pre_status_rc}" -eq 0 ]; then
+    daemon_was_running=1
+    status_reported_pid="$(printf '%s\n' "$(strip_ansi "${pre_status_out}")" | sed -nE 's/^[[:space:]]*PID:[[:space:]]*([0-9]+).*$/\1/p' | head -n 1)"
+    OLD_DAEMON_PID="${status_reported_pid:-${recorded_old_pids[0]:-}}"
+  elif [ "${#recorded_old_pids[@]}" -gt 0 ] && OLD_DAEMON_PID="$(first_live_lody_pid "${recorded_old_pids[@]}")"; then
+    daemon_was_running=1
+  elif printf '%s' "${pre_status_out}" | grep -Eqi 'not running|not installed'; then
+    daemon_was_running=0
+    OLD_DAEMON_PID=""
+  else
+    exec 9>&-
+    emit_summary_json false "${failure_daemon_state}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${failure_message}"
+    exit 1
+  fi
+
+  if [ "${daemon_was_running}" -eq 1 ]; then
+    if ! lody daemon stop 9>&- >&2; then
+      exec 9>&-
+      CLI_VERSION="$(read_installed_cli_version)"
+      emit_summary_json false "${failure_daemon_state}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${failure_message}"
+      exit 1
+    fi
+
+    local stopped=0
+    local post_status_out post_status_rc post_pid pid_alive
+    local check_pids=()
+    for _ in $(seq 1 20); do
+      post_status_out=""
+      post_status_rc=0
+      post_status_out="$(lody daemon status 9>&- 2>&1)" || post_status_rc=$?
+
+      check_pids=()
+      if [ "${#recorded_old_pids[@]}" -gt 0 ]; then
+        check_pids=("${recorded_old_pids[@]}")
+      fi
+      while IFS= read -r post_pid; do
+        [ -n "${post_pid}" ] && check_pids+=("${post_pid}")
+      done < <(collect_recorded_daemon_pids "${post_status_out}")
+
+      pid_alive=0
+      if [ -n "${status_reported_pid}" ] && kill -0 "${status_reported_pid}" 2>/dev/null; then
+        pid_alive=1
+      elif [ "${#check_pids[@]}" -gt 0 ] && any_lody_pid_alive "${check_pids[@]}"; then
+        pid_alive=1
+      fi
+
+      if [ "${pid_alive}" -eq 0 ] && [ "${post_status_rc}" -ne 0 ] && printf '%s' "${post_status_out}" | grep -Eqi 'not running|not installed'; then
+        stopped=1
+        break
+      fi
+      if [ "${STOP_POLL_INTERVAL_SECONDS}" != "0" ]; then
+        sleep "${STOP_POLL_INTERVAL_SECONDS}"
+      fi
+    done
+    if [ "${stopped}" -ne 1 ]; then
+      exec 9>&-
+      CLI_VERSION="$(read_installed_cli_version)"
+      emit_summary_json false "${failure_daemon_state}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${failure_message}"
+      exit 1
+    fi
+  fi
+}
+
+read_restart_required_marker() {
+  if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+    cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true
+  fi
+}
+
+clear_restart_required_if_unchanged() {
+  local expected_marker="$1"
+  [ -n "${expected_marker}" ] || return 0
+  [ -f "${RESTART_REQUIRED_FILE}" ] || return 0
+  (
+    if flock -w "${SYNC_LOCK_WAIT_SECONDS}" 8; then
+      local current_marker=""
+      if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+        current_marker="$(cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true)"
+      fi
+      if [ "${current_marker}" = "${expected_marker}" ]; then
+        rm -f "${RESTART_REQUIRED_FILE}"
+      fi
+    fi
+  ) 8>"${SYNC_LOCK_FILE}" || true
+}
+
+UPGRADED=false
+OLD_DAEMON_PID=""
+CLI_VERSION="$(read_installed_cli_version)"
+DAEMON_ACTION=""
+INITIAL_STATUS_OUT=""
+START_ATTEMPTED=0
+start_rc=0
+
+acquire_lifecycle_lock
+
+CLI_VERSION="$(read_installed_cli_version)"
+if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+  pre_status_out=""
+  pre_status_rc=0
+  pre_status_out="$(lody daemon status 9>&- 2>&1)" || pre_status_rc=$?
+  stop_existing_daemon_under_lock "${pre_status_out}" "${pre_status_rc}" "running" "failed to confirm existing daemon stopped before upgrade"
+
+  NPM_PREFIX="$(npm prefix -g 9>&- 2>/dev/null || true)"
+  INSTALL_CMD=(npm install -g "lody@${TARGET_CLI_VERSION}")
+  if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
+    INSTALL_CMD=(sudo -n npm install -g "lody@${TARGET_CLI_VERSION}")
+  fi
+
+  if ! "${INSTALL_CMD[@]}" 9>&- >&2; then
+    exec 9>&-
+    CLI_VERSION="$(read_installed_cli_version)"
+    emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to upgrade lody CLI to ${TARGET_CLI_VERSION}"
+    exit 1
+  fi
+
+  CLI_VERSION="$(read_installed_cli_version)"
+  if [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+    exec 9>&-
+    emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "upgraded CLI version '${CLI_VERSION}' does not match requested '${TARGET_CLI_VERSION}'"
+    exit 1
+  fi
+
+  UPGRADED=true
+fi
+
+probe_status_out=""
+probe_status_rc=0
+probe_status_out="$(lody daemon status 9>&- 2>/dev/null)" || probe_status_rc=$?
+restart_marker_snapshot="$(read_restart_required_marker)"
+
+if [ "${probe_status_rc}" -eq 0 ]; then
+  if [ "${CREDS_CHANGED}" -eq 1 ] || [ -n "${restart_marker_snapshot}" ] || is_status_output_terminal_failure "${probe_status_out}"; then
+    stop_fail_state="running"
+    if is_status_output_terminal_failure "${probe_status_out}"; then
+      stop_fail_state="fatal"
+    fi
+    stop_existing_daemon_under_lock "${probe_status_out}" "${probe_status_rc}" "${stop_fail_state}" "failed to stop existing daemon before restart"
+    clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+    start_daemon_under_lock
+    DAEMON_ACTION="started"
+    START_ATTEMPTED=1
+    exec 9>&-
+  elif is_daemon_ready "${probe_status_out}"; then
+    exec 9>&-
+    emit_ready_and_exit "running" "${probe_status_out}"
+  else
+    DAEMON_ACTION="running"
+    INITIAL_STATUS_OUT="${probe_status_out}"
+    exec 9>&-
+  fi
+else
+  clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+  start_daemon_under_lock
+  DAEMON_ACTION="started"
+  START_ATTEMPTED=1
+  exec 9>&-
+fi
+
+# Poll for daemon readiness outside the lifecycle lock so concurrent callers
+# (boot hook, entrypoint, wake/provision exec) can observe readiness in parallel
+# without blocking one another.
+poll_attempt=0
+poll_start_seconds="${SECONDS}"
+last_status_out="${INITIAL_STATUS_OUT}"
+last_status_rc=1
+seen_running_process=0
+consecutive_stopped=0
+
+has_initial_status=0
+
+if [ "${DAEMON_ACTION}" = "running" ]; then
+  last_status_rc=0
+  seen_running_process=1
+  poll_attempt=1
+  has_initial_status=1
+fi
+
+while true; do
+  if [ "${has_initial_status}" -eq 1 ]; then
+    has_initial_status=0
+    if is_status_output_terminal_failure "${INITIAL_STATUS_OUT}"; then
+      break
+    fi
+    if [ -n "${READY_MAX_ATTEMPTS}" ]; then
+      if [ "${poll_attempt}" -ge "${READY_MAX_ATTEMPTS}" ]; then
+        break
+      fi
+    elif [ $(( SECONDS - poll_start_seconds )) -ge "${READY_TIMEOUT_SECONDS}" ]; then
+      break
+    fi
+    if [ "${READY_POLL_INTERVAL_SECONDS}" != "0" ]; then
+      sleep "${READY_POLL_INTERVAL_SECONDS}"
+    fi
+  fi
+
+  poll_attempt=$((poll_attempt + 1))
+  status_out=""
+  status_rc=0
+  status_out="$(lody daemon status 2>/dev/null)" || status_rc=$?
+
+  if [ "${status_rc}" -eq 0 ]; then
+    seen_running_process=1
+    consecutive_stopped=0
+    last_status_out="${status_out}"
+    last_status_rc=0
+    if is_daemon_ready "${status_out}"; then
+      emit_ready_and_exit "${DAEMON_ACTION}" "${status_out}"
+    fi
+    if is_status_output_terminal_failure "${status_out}"; then
+      if [ "${START_ATTEMPTED}" -eq 0 ]; then
+        acquire_lifecycle_lock
+        recheck_out=""
+        recheck_rc=0
+        recheck_out="$(lody daemon status 9>&- 2>&1)" || recheck_rc=$?
+        restart_marker_snapshot="$(read_restart_required_marker)"
+        if [ "${recheck_rc}" -eq 0 ] && [ -z "${restart_marker_snapshot}" ] && is_daemon_ready "${recheck_out}"; then
+          exec 9>&-
+          emit_ready_and_exit "running" "${recheck_out}"
+        fi
+        if [ "${recheck_rc}" -eq 0 ] && { [ -n "${restart_marker_snapshot}" ] || is_status_output_terminal_failure "${recheck_out}"; }; then
+          stop_fail_state="fatal"
+          if ! is_status_output_terminal_failure "${recheck_out}"; then
+            stop_fail_state="running"
+          fi
+          stop_existing_daemon_under_lock "${recheck_out}" "${recheck_rc}" "${stop_fail_state}" "failed to stop existing daemon before restart"
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+          start_daemon_under_lock
+          DAEMON_ACTION="started"
+          START_ATTEMPTED=1
+          exec 9>&-
+          poll_attempt=0
+          poll_start_seconds="${SECONDS}"
+          seen_running_process=0
+          consecutive_stopped=0
+          continue
+        fi
+        if [ "${recheck_rc}" -ne 0 ]; then
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+          start_daemon_under_lock
+          DAEMON_ACTION="started"
+          START_ATTEMPTED=1
+          exec 9>&-
+          poll_attempt=0
+          poll_start_seconds="${SECONDS}"
+          seen_running_process=0
+          consecutive_stopped=0
+          continue
+        fi
+        exec 9>&-
+        last_status_out="${recheck_out}"
+        last_status_rc=0
+      else
+        break
+      fi
+    fi
+  else
+    last_status_out=""
+    last_status_rc="${status_rc}"
+    if [ "${START_ATTEMPTED}" -eq 0 ]; then
+      acquire_lifecycle_lock
+      recheck_out=""
+      recheck_rc=0
+      recheck_out="$(lody daemon status 9>&- 2>/dev/null)" || recheck_rc=$?
+      if [ "${recheck_rc}" -eq 0 ]; then
+        exec 9>&-
+        seen_running_process=1
+        consecutive_stopped=0
+        last_status_out="${recheck_out}"
+        last_status_rc=0
+        if is_daemon_ready "${recheck_out}"; then
+          emit_ready_and_exit "running" "${recheck_out}"
+        fi
+        if is_status_output_terminal_failure "${recheck_out}"; then
+          break
+        fi
+      else
+        restart_marker_snapshot="$(read_restart_required_marker)"
+        clear_restart_required_if_unchanged "${restart_marker_snapshot}"
+        start_daemon_under_lock
+        DAEMON_ACTION="started"
+        START_ATTEMPTED=1
+        exec 9>&-
+        poll_attempt=0
+        poll_start_seconds="${SECONDS}"
+        seen_running_process=0
+        consecutive_stopped=0
+        continue
+      fi
+    else
+      consecutive_stopped=$((consecutive_stopped + 1))
+      if [ "${seen_running_process}" -eq 1 ] || [ "${consecutive_stopped}" -ge 3 ]; then
+        break
+      fi
+    fi
+  fi
+
+  if [ -n "${READY_MAX_ATTEMPTS}" ]; then
+    if [ "${poll_attempt}" -ge "${READY_MAX_ATTEMPTS}" ]; then
+      break
+    fi
+  elif [ $(( SECONDS - poll_start_seconds )) -ge "${READY_TIMEOUT_SECONDS}" ]; then
+    break
+  fi
+
+  if [ "${READY_POLL_INTERVAL_SECONDS}" != "0" ]; then
+    sleep "${READY_POLL_INTERVAL_SECONDS}"
+  fi
+done
+
+if [ "${last_status_rc}" -eq 0 ]; then
+  daemon_state="$(classify_unready_daemon_state "${last_status_out}")"
+  status_detail="$(describe_unready_status "${last_status_out}")"
+  if [ "${DAEMON_ACTION}" = "running" ]; then
+    err_msg="lody daemon is not ready (${status_detail})"
+  else
+    err_msg="lody daemon failed to become ready (${status_detail})"
+  fi
+else
+  daemon_state="stopped"
+  err_msg="lody daemon failed to become ready"
+  if [ "${start_rc}" -ne 0 ]; then
+    err_msg="${err_msg} (start exit ${start_rc})"
+  fi
+fi
+emit_summary_json false "${daemon_state}" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "${err_msg}"
+exit 1

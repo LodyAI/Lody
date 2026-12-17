@@ -10,7 +10,15 @@ import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { conversationTextFontSizeStyle } from './conversation-font-size-classes';
 import { CombinedMentionTextarea } from '@/components/mentions/combined-mention-textarea';
+import {
+  buildAttachmentMentionChip,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import { getComposerMentionChip } from '@/components/mentions/mention-chips';
+import { useAtomValue } from 'jotai';
+import { currentWorkspaceIdAtom } from '@/atoms';
+import { useComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
@@ -108,6 +116,8 @@ export type UserMessageEditorProps = {
   skillAgent?: SkillMentionAgent;
   /** Excludes the session being edited from `@session` candidates. */
   currentSessionId?: string;
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
+  persistedMentions?: readonly PersistedMentionRange[];
 };
 
 /**
@@ -131,8 +141,12 @@ function UserMessageEditorContent({
   currentSessionId,
   quoteDrafts = [],
   onQuoteDraftsChange,
+  attachmentItems,
+  persistedMentions,
 }: UserMessageEditorProps) {
   const { t } = useTranslation();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(workspaceId);
   const shortcutsEnabled = useWorkspaceFeature('shortcuts');
   const textareaRef = useRef<ComposerInputElement | null>(null);
   // Live ranges the before-send rewrite needs; they only leave the component
@@ -180,6 +194,7 @@ function UserMessageEditorContent({
       text: value,
       mentions: mentionRangesRef.current,
       pastedTextDrafts: quoteDrafts,
+      attachmentItems: inlineAttachmentsPolicy ? attachmentItems : undefined,
     });
     const text = expanded.text.trim();
     onSave({
@@ -187,7 +202,15 @@ function UserMessageEditorContent({
       mentions: mentionRangesRef.current,
       spans: reanchorMessageTextSpansForTrim(expanded.text, text, expanded.spans),
     });
-  }, [canSave, expandMentions, onSave, quoteDrafts, value]);
+  }, [
+    attachmentItems,
+    canSave,
+    expandMentions,
+    inlineAttachmentsPolicy,
+    onSave,
+    quoteDrafts,
+    value,
+  ]);
 
   return (
     <div {...stylex.props(styles.card)} aria-busy={isSaving || undefined}>
@@ -216,12 +239,23 @@ function UserMessageEditorContent({
         onMentionRangesChange={(ranges) => {
           mentionRangesRef.current = ranges;
         }}
-        getMentionChip={(range, text) =>
-          getComposerMentionChip(
+        persistedMentions={persistedMentions}
+        attachmentMentionItems={inlineAttachmentsPolicy ? attachmentItems : undefined}
+        pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
+        getMentionChip={(range, text) => {
+          if (range.kind === 'attachment' && inlineAttachmentsPolicy && attachmentItems) {
+            return buildAttachmentMentionChip(
+              attachmentItems.find((item) => item.id === range.value),
+              attachmentItems,
+              text,
+              inlineAttachmentsPolicy.chipDetail
+            );
+          }
+          return getComposerMentionChip(
             archive.current.has(range.value) ? { ...range, kind: 'message_quote' } : range,
             text
-          )
-        }
+          );
+        }}
         externalMentions={quoteDrafts.map((draft) => ({
           start: draft.start,
           end: draft.end,

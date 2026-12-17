@@ -1,11 +1,12 @@
 import { useAtomValue } from 'jotai';
-import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { sessionReadRootsAtom, type SessionReadRootMeta } from '@/atoms/session-meta-cache';
 import { resolveSessionReadRoot, isSessionReadShared } from '@/lib/session-visibility';
-import { useCallback, useRef, useMemo } from 'react';
+import { useCallback, useRef } from 'react';
 import type { SessionMeta, WorkspaceId } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
 import { useVisibleMachineMetas } from './use-visible-machine-metas';
+import { useVisibleMachineIdSet } from './use-visible-session-metas';
 import {
   getSessionSharingProjectKey,
   resolveSessionSharingState,
@@ -29,16 +30,13 @@ type UseSessionSharingOptions = {
 /** Team read grants use the same owner-only port in ordinary and encrypted workspaces. */
 export function useSessionSharing(options: UseSessionSharingOptions = {}) {
   const { openSettings } = useOpenSettings();
-  const sessionMetaCache = useAtomValue(sessionMetaCacheAtom);
-  const sessionsById = useMemo(
-    () => new Map(Object.values(sessionMetaCache).map((meta) => [meta.id, meta])),
-    [sessionMetaCache]
-  );
+  const sessionsById = useAtomValue(sessionReadRootsAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const scope = useResolvedWorkspaceScope(options);
   const teamSharingAvailable = useAppCapability('teamSharing');
   const access = useSessionAccess(scope);
   const machineIndex = useVisibleMachineMetas({ includeMachineFlock: false, ...scope });
+  const { openLocalProjectMachineIds } = useVisibleMachineIdSet(scope);
   const projectIndex = useVisibleLocalProjects({
     includeMemberOnly: true,
     includeMachineFlock: options.includeLocalProjectDetails ?? false,
@@ -109,12 +107,13 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
         currentUserId,
         machineAccessByMachineId: accessByMachineId,
         localProjectAccessByKey: accessByProjectKey,
+        openLocalProjectMachineIds,
         machineName: machine?.name,
         projectName: project?.name,
         isLoading,
       });
       const grant = access.views.get(session.machineId);
-      const root = resolveSessionReadRoot(session, sessionsById);
+      const root = resolveSessionReadRoot<SessionReadRootMeta>(session, sessionsById);
       const rootId = root.id;
       const readShared = isSessionReadShared(session, access.views, sessionsById, currentUserId);
       const assignedRead = !!currentUserId && session.userId === currentUserId && !base.canManage;
@@ -157,6 +156,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
       currentUserId,
       accessByMachineId,
       accessByProjectKey,
+      openLocalProjectMachineIds,
       isLoading,
       access.views,
       sessionsById,

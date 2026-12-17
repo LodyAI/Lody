@@ -128,6 +128,30 @@ describe('getAllowedSkillMentionDirs', () => {
 });
 
 describe('selectSkillMentionCandidates', () => {
+  it('finds a translated skill by title, description or slug and still invokes its original name', () => {
+    const catalog = buildSkillMentionItems([
+      {
+        dir: '.agents/skills',
+        scope: 'project',
+        skills: [
+          skill({
+            name: 'code-review',
+            displayName: '代码审查',
+            description: '发现逻辑错误',
+            relativePath: '.agents/skills/review/SKILL.md',
+          }),
+        ],
+      },
+    ]);
+    for (const term of ['审查', '逻辑', 'REVIEW']) {
+      const match = selectSkillMentionCandidates(catalog, term, null);
+      expect(match.map((row) => row.token)).toEqual(['code-review']);
+      expect(expandInText('$code-review', match, null)).toBe(
+        'use /code-review [Skill Path](.agents/skills/review/SKILL.md)'
+      );
+    }
+  });
+
   const items = buildSkillMentionItems(GROUPS);
 
   it('filters to the selected provider directories', () => {
@@ -142,7 +166,7 @@ describe('selectSkillMentionCandidates', () => {
     expect(tokens).not.toContain('qwen-only');
   });
 
-  it('offers Antigravity its config, workspace and built-in skills but not other providers', () => {
+  it('offers Antigravity its config, shared ~/.agents, workspace and built-in skills but not other providers', () => {
     const groups: ProjectSkillGroup[] = [
       ...GROUPS,
       {
@@ -162,6 +186,17 @@ describe('selectSkillMentionCandidates', () => {
         ],
       },
       {
+        scope: 'global',
+        dir: '~/.agents/skills',
+        truncated: false,
+        skills: [
+          skill({
+            name: 'shared-agent-skill',
+            relativePath: '~/.agents/skills/shared-agent-skill/SKILL.md',
+          }),
+        ],
+      },
+      {
         scope: 'system',
         dir: '~/.gemini/antigravity-cli/builtin/skills',
         truncated: false,
@@ -178,7 +213,14 @@ describe('selectSkillMentionCandidates', () => {
       (item) => item.token
     );
     expect(tokens.sort()).toEqual(
-      ['browser', 'code-review', 'deep-research', 'pr-writer', 'workspace-agy'].sort()
+      [
+        'browser',
+        'code-review',
+        'deep-research',
+        'pr-writer',
+        'shared-agent-skill',
+        'workspace-agy',
+      ].sort()
     );
   });
 

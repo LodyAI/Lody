@@ -1,4 +1,5 @@
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
+import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLoroStreamsTokenProviderLegacy,
@@ -10,6 +11,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { resyncMachineFlockRows } from '../src/hooks/use-machine-flock-rows';
 
 const mocks = vi.hoisted(() => {
   const setTransportAdapter = vi.fn(async () => {});
@@ -161,28 +163,28 @@ const enableElectronLocalDataPlane = (): void => {
 
 vi.mock('loro-repo', async (importOriginal) => {
   const actual = await importOriginal<typeof import('loro-repo')>();
+  const makeMockRepo = async () =>
+    mocks.repoOverride ?? {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    };
   return {
     ...actual,
     LoroRepo: {
-      create: vi.fn(
-        async () =>
-          mocks.repoOverride ?? {
-            setTransportAdapter: mocks.setTransportAdapter,
-            addTransport: mocks.addTransport,
-            removeTransport: mocks.removeTransport,
-            refreshTransportRoutes: mocks.refreshTransportRoutes,
-            transportRooms: mocks.transportRooms,
-            joinMetaRoom: mocks.joinMetaRoom,
-            flush: mocks.flush,
-            destroy: mocks.destroy,
-            reconnect: mocks.reconnect,
-            listDoc: mocks.listDoc,
-            getDocMeta: mocks.getDocMeta,
-            watch: mocks.watch,
-            getMeta: () => mocks.metaFlock,
-            getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
-          }
-      ),
+      create: vi.fn(makeMockRepo),
+      createWithExternalMetadata: vi.fn(makeMockRepo),
     },
   };
 });
@@ -403,6 +405,7 @@ vi.mock('../src/providers/encrypted-dispatch-legacy', async (importOriginal) => 
       return {
         requestFeature: (request: unknown, requestOptions: unknown) =>
           mocks.encryptedAcpTransport.handler!(request, requestOptions),
+        warm: async () => {},
         close: async () => {
           await mocks.encryptedAcpTransport.closeHandler?.();
         },
@@ -1288,13 +1291,16 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     }
   });
 
-  it('routes remote authentication and probing through protected interaction with translated IDs', async () => {
+  it.each(['sorbet', 'antigravity'])('runs protected %s sign-in', async (agentType) => {
+    const submitCode = agentType === 'antigravity';
+    const action = submitCode ? 'submit-code' : 'submit-input';
+    const authorizationCode = 'https://antigravity.google/oauth-callback?code=synthetic';
     vi.useRealTimers();
     const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
     const repo = await RealRepo.create({});
     mocks.repoOverride = repo;
     await repo.upsertDocMeta('machine-remote-machine', {
-      protocolCapabilities: { e2eeAcpInteraction: 1 },
+      protocolCapabilities: { e2eeAcpInteraction: 2 },
     });
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
     const { e2eeAcpInteractionResponseContext, e2eeAcpInteractionInputContext } =
@@ -1345,7 +1351,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       type: 'machine/acp-authenticate_response',
                       machineId: 'remote-machine',
                       requestId: interactionId,
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                       disposition: 'authenticated',
                     }
@@ -1354,7 +1360,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       machineId: 'remote-machine',
                       configId: 'config',
                       cliType: 'builtin',
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                     },
             },
@@ -1365,8 +1371,14 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                 type: 'machine/acp-authentication-progress',
                 machineId: 'remote-machine',
                 requestId: interactionId,
-                agentType: 'sorbet',
-                status: 'starting',
+                agentType,
+                ...(submitCode
+                  ? {
+                      status: 'authorization',
+                      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+                      acceptsAuthorizationCode: true,
+                    }
+                  : { status: 'starting' }),
               },
               progressCursor: 1,
             }
@@ -1445,18 +1457,22 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       } as never);
       const first = await Promise.race([progress.promise, result]);
       if ('error' in first) throw new Error(String(first.error));
-      expect(first).toMatchObject({ requestId, status: 'starting' });
+      expect(first).toMatchObject({
+        requestId,
+        status: submitCode ? 'authorization' : 'starting',
+        ...(submitCode ? { acceptsAuthorizationCode: true } : {}),
+      });
       const submitId = '11234567-89ab-4cde-8fab-0123456789ab';
       const receipt = runtime.waitForMachineAcpAuthenticateResponse(machine, submitId);
       runtime.sendControl({
         type: 'machine/acp-authenticate',
-        action: 'submit-input',
         workspaceId: 'workspace-1',
         machineId: machine,
         requestId: submitId,
         authenticationRequestId: requestId,
-        interactionId: 'form',
-        authenticationInput: 'synthetic-input',
+        ...(submitCode
+          ? { action, authorizationCode }
+          : { action, interactionId: 'form', authenticationInput: 'synthetic-input' }),
       } as never);
       expect(await receipt).toMatchObject({ success: true, disposition: 'input-accepted' });
       expect(await result).toMatchObject({
@@ -1464,7 +1480,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId,
         disposition: 'authenticated',
       });
-      expect(inputs).toEqual([{ action: 'submit-input', authenticationInput: 'synthetic-input' }]);
+      expect(inputs).toEqual([
+        submitCode
+          ? { action, authorizationCode }
+          : { action, authenticationInput: 'synthetic-input' },
+      ]);
+      if (submitCode) expect(JSON.stringify(calls)).not.toContain(authorizationCode);
       expect(calls[0].options.requestId).toBe(requestId.replaceAll('-', ''));
       expect(calls.slice(0, 2).map((call) => call.request.params.action)).toEqual([
         'start',
@@ -1502,7 +1523,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       const repo = await RealRepo.create({});
       mocks.repoOverride = repo;
       await repo.upsertDocMeta('machine-remote-machine', {
-        protocolCapabilities: { e2eeAcpInteraction: 1 },
+        protocolCapabilities: { e2eeAcpInteraction: 2 },
       });
       const device = '22'.repeat(32);
       const activated = Promise.withResolvers<void>();
@@ -1704,6 +1725,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId: '11'.repeat(16),
         targetMachineId: 'remote-machine',
         requesterDevice: '22'.repeat(32),
+        requesterDeviceId: '45'.repeat(32),
         expiresAt: 123456,
         frameHex: 'synthetic-original-ciphertext',
       };
@@ -1887,6 +1909,1160 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         bucketId: 'synthetic-encrypted-content',
       });
       expect(mocks.machineRpcConstructors.mock.calls).toEqual([]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('waits for cold E2EE token fetch before reading bucketId in getWorkspaceStreamsGrant and shares one WS auth callback across transports', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const { createLoroStreamsTokenProviderLegacy: createRealTokenProvider } =
+      await vi.importActual<typeof import('@lody/shared')>('@lody/shared');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    let bucketId: string | null = null;
+    let fetchCount = 0;
+    const rejectedTokens: Array<string | undefined> = [];
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => bucketId,
+        createTokenProvider: (signal) =>
+          createRealTokenProvider({
+            endpoint: 'https://encrypted.example.test/token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            fetchImpl: async (_url, init) => {
+              signal.throwIfAborted();
+              const body = JSON.parse(String(init?.body)) as { rejectedToken?: string };
+              rejectedTokens.push(body.rejectedToken);
+              fetchCount += 1;
+              bucketId = 'lody-ec';
+              return new Response(
+                JSON.stringify({
+                  token: `e2ee-jwt-${fetchCount}`,
+                  expiresIn: 480,
+                  gatewayBaseUrl: 'https://streams.example.test',
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            },
+          }),
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      await expect(runtime.getWorkspaceStreamsGrant?.()).resolves.toMatchObject({
+        token: 'e2ee-jwt-1',
+        bucketId: 'lody-ec',
+      });
+      await expect(
+        runtime.getWorkspaceStreamsGrant?.({ forceRefresh: true, previousToken: 'e2ee-jwt-1' })
+      ).resolves.toMatchObject({
+        token: 'e2ee-jwt-2',
+        bucketId: 'lody-ec',
+      });
+      expect(rejectedTokens).toEqual([undefined, 'e2ee-jwt-1']);
+
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      const adapterOpts = mocks.streamsTransportConstructors.mock.calls.at(-1)?.[0] as {
+        webSocket?: { auth?: unknown };
+      };
+      const presenceOpts = mocks.presenceStart.mock.calls.at(-1)?.[0] as {
+        webSocketAuth?: unknown;
+      };
+      expect(runtime.streamsWebSocketAuth).toBeTypeOf('function');
+      expect(adapterOpts.webSocket?.auth).toBe(runtime.streamsWebSocketAuth);
+      expect(presenceOpts.webSocketAuth).toBe(runtime.streamsWebSocketAuth);
+
+      const connected = await runtime.streamsWebSocketAuth!({ reason: 'connect' });
+      expect(connected).toBe('e2ee-jwt-3');
+      const refreshed = await runtime.streamsWebSocketAuth!({ reason: 'reauth' });
+      expect(refreshed).toBe('e2ee-jwt-4');
+      expect(rejectedTokens).toEqual([undefined, 'e2ee-jwt-1', undefined, 'e2ee-jwt-3']);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('closes encryptedDispatch and its RPC token provider when setAuthToken(null) tears down transports', async () => {
+    const closeEvents: string[] = [];
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    let rpcTokenStarted!: () => void;
+    const rpcTokenStartedPromise = new Promise<void>((resolve) => {
+      rpcTokenStarted = resolve;
+    });
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () =>
+          createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          }),
+        createRpcTokenProvider: (signal) => {
+          const readToken = () => {
+            rpcTokenStarted();
+            return new Promise<string>((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            });
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              closeEvents.push('rpc-token-close');
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async () => ({
+          requestId: 'req-1',
+          targetMachineId: 'machine-1',
+          requesterDevice: 'dev-1',
+          requesterDeviceId: '45'.repeat(32),
+          frameHex: '00',
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId: 'req-1' }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId: 'req-1',
+          targetMachineId: 'machine-1',
+          requesterDevice: 'dev-1',
+          requesterDeviceId: '45'.repeat(32),
+          frameHex: '00',
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+      const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      const sendPromise = prepared.send().catch(() => null);
+      await rpcTokenStartedPromise;
+      await runtime.setAuthToken(null);
+      await sendPromise;
+      expect(closeEvents).toEqual(['rpc-token-close']);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('keeps a new encrypted dispatch and its RPC token provider alive when created during a paused teardown, and still closes the content token provider if old RPC close fails', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const requestId1 = 'aa'.repeat(16);
+    const requestId2 = 'bb'.repeat(16);
+    const frameHex = 'cd'.repeat(150);
+    const requesterDevice = '11'.repeat(32);
+
+    const closedRpcTokens: number[] = [];
+    const contentTokenClosed: number[] = [];
+    let rpcProviderSeq = 0;
+    let contentProviderSeq = 0;
+    let rpc1Started!: () => void;
+    const rpc1StartedPromise = new Promise<void>((resolve) => {
+      rpc1Started = resolve;
+    });
+    let rpc2Started!: () => void;
+    const rpc2StartedPromise = new Promise<void>((resolve) => {
+      rpc2Started = resolve;
+    });
+    let releaseRpc2!: () => void;
+    const rpc2Gate = new Promise<void>((resolve) => {
+      releaseRpc2 = resolve;
+    });
+    let failRpc1Close = false;
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () => {
+          const id = ++contentProviderSeq;
+          const base = createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          });
+          return {
+            ...base,
+            close: async () => {
+              contentTokenClosed.push(id);
+              await base.close();
+            },
+          };
+        },
+        createRpcTokenProvider: (signal) => {
+          const id = ++rpcProviderSeq;
+          let closed = false;
+          const readToken = async () => {
+            if (closed) throw new Error(`rpc-token-${id}-closed`);
+            if (id === 1) {
+              rpc1Started();
+              return await new Promise<string>((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(new Error('aborted')), {
+                  once: true,
+                });
+              });
+            }
+            if (id === 2) {
+              rpc2Started();
+              await rpc2Gate;
+              if (closed) throw new Error('rpc-token-2-closed');
+              return 'rpc-jwt-2';
+            }
+            return `rpc-jwt-${id}`;
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              closed = true;
+              closedRpcTokens.push(id);
+              if (id === 1 && failRpc1Close) throw new Error('rpc-1-close-failed');
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async (_machineId, input) => ({
+          requestId: input.userTurnId === 'turn-1' ? requestId1 : requestId2,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId: '45'.repeat(32),
+          frameHex,
+        }),
+        acceptDispatchResponse: async (_machineId, input) =>
+          ({
+            type: 'accepted',
+            requestId: input.userTurnId === 'turn-1' ? requestId1 : requestId2,
+          }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId: requestId2,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId: '45'.repeat(32),
+          frameHex,
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    const mockCreateJsonClient = vi.mocked(createLoroStreamsJsonStreamClient);
+    mockCreateJsonClient.mockImplementationOnce(((options: {
+      auth?: () => Promise<string | undefined>;
+    }) => {
+      let deliverBatch: ((batch: { messages: unknown[] }) => void) | undefined;
+      let listenerReady!: () => void;
+      const listenerReadyPromise = new Promise<void>((resolve) => {
+        listenerReady = resolve;
+      });
+      return {
+        webSocketEnabled: false,
+        ensureJsonStream: async () => {},
+        headJsonStream: async () => ({ nextOffset: '0' }),
+        appendJson: async (_streamId: string, payload: unknown) => {
+          const token = await options.auth?.();
+          expect(token).toBe('rpc-jwt-2');
+          await listenerReadyPromise;
+          deliverBatch?.({ messages: [payload] });
+        },
+        readJsonLive: async (
+          _streamId: string,
+          _state: unknown,
+          onBatch: (batch: { messages: unknown[] }) => void,
+          readOptions?: { signal?: AbortSignal }
+        ) => {
+          deliverBatch = onBatch;
+          listenerReady();
+          await new Promise<void>((resolve) => {
+            if (readOptions?.signal?.aborted) {
+              resolve();
+              return;
+            }
+            readOptions?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        },
+      };
+    }) as never);
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      const prepared1 = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      const send1Promise = prepared1.send().catch(() => null);
+      await rpc1StartedPromise;
+
+      let presenceStopEntered!: () => void;
+      const presenceStopEnteredPromise = new Promise<void>((resolve) => {
+        presenceStopEntered = resolve;
+      });
+      let releasePresenceStop!: () => void;
+      const presenceStopGate = new Promise<void>((resolve) => {
+        releasePresenceStop = resolve;
+      });
+      mocks.presenceStop.mockImplementationOnce(async () => {
+        presenceStopEntered();
+        await presenceStopGate;
+      });
+
+      failRpc1Close = true;
+      const teardownPromise = runtime.setAuthToken(null);
+      await presenceStopEnteredPromise;
+
+      const prepared2 = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-2',
+        sessionId: 'session-1',
+      } as never);
+      const send2Promise = prepared2.send();
+      await rpc2StartedPromise;
+
+      releasePresenceStop();
+      await expect(teardownPromise).rejects.toThrow('rpc-1-close-failed');
+      await send1Promise;
+
+      expect(closedRpcTokens).toEqual([1]);
+      expect(contentTokenClosed).toEqual([1]);
+
+      releaseRpc2();
+      await expect(send2Promise).resolves.toEqual({
+        type: 'accepted',
+        requestId: requestId2,
+      });
+      expect(closedRpcTokens).toEqual([1]);
+    } finally {
+      await runtime.dispose();
+    }
+    expect(closedRpcTokens).toEqual([1, 2]);
+  });
+
+  it('marks Machine Flocks as engine-owned on encrypted workspaces when native engine is active', async () => {
+    Object.assign(window, {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        nativeWorkspaceMeta: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.available') return true;
+          if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return false;
+          if (channel === 'loro.isConnected') return false;
+          return undefined;
+        }),
+        on: vi.fn(() => () => {}),
+        send: vi.fn(),
+      },
+    });
+    const fakeRepo = {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    };
+    mocks.repoOverride = fakeRepo as unknown as LoroRepo;
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused until protected transport attaches');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'synthetic-encrypted-content',
+        createTokenProvider: vi.fn(() => ({
+          get: async () => ({ token: 'streams-token', bucketId: 'synthetic-encrypted-content' }),
+          invalidate: mocks.tokenProviderInvalidate,
+          dispose: vi.fn(),
+        })),
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'dual',
+    });
+    try {
+      expect(runtime.engineOwnsMachineFlocks).toBe(true);
+      await expect(
+        resyncMachineFlockRows(runtime, 'machine-1' as MachineId, { requireRemoteSync: true })
+      ).resolves.toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('refreshes active encrypted Roost replicas only on promotion to write, never on demotion, access loss, or teardown', async () => {
+    vi.useRealTimers();
+    const { PersonalHostError } = await import('@lody/e2ee-client');
+    const { IDBFactory, IDBKeyRange } = await import('fake-indexeddb');
+    const { E2EE_ROOST_STREAMS_PROTOCOL_VERSION, MACHINE_PROTOCOL_CAPABILITIES, getMachineRoomId } =
+      await import('@lody/shared');
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    mocks.realTokenProvider = true;
+    let mode: 'ok' | 'revoked' = 'ok';
+    let fetchCalls = 0;
+    let onNextFetch: (() => void) | undefined;
+    const waitNextFetch = () =>
+      new Promise<void>((resolve) => {
+        onNextFetch = resolve;
+      });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetchCalls += 1;
+      const notify = onNextFetch;
+      onNextFetch = undefined;
+      notify?.();
+      return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 });
+    });
+    const access = createE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => {
+          if (mode === 'revoked') {
+            throw new PersonalHostError({ code: 'revoked' });
+          }
+          return {
+            token: 'e2ee-tok-1',
+            bucketId: 'lody-ec',
+            gatewayBaseUrl: 'https://streams.example.test',
+            expiresIn: 600,
+            expiresAt: 1_900_000_000_000,
+          };
+        },
+        seal: async () => ({ header: Uint8Array.of(3), sealed: Uint8Array.of(1) }),
+        openContent: async () => new Uint8Array(),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-roost-role-guard',
+      genesisHash: '55'.repeat(32),
+      epoch: 0,
+      authToken: () => 'synthetic-account-token',
+    });
+    access.updateStatus({
+      epoch: 0,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'member',
+    });
+
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['cloud'] }),
+    });
+    const addTransport = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      addTransport(
+        id,
+        {
+          connect: async () => {},
+          close: async () => {},
+          isConnected: () => true,
+          getStatus: () => 'connected',
+          onStatusChange: () => () => {},
+          reconnect: async () => {},
+          syncMeta: async () => ({ ok: true }),
+          syncDoc: async () => ({ ok: true }),
+          joinMetaRoom: () => ({
+            status: 'joined',
+            firstSyncedWithRemote: Promise.resolve(),
+            onStatusChange: () => () => {},
+            unsubscribe: () => {},
+            waitUntilSynced: async () => {},
+            rejoin: async () => {},
+          }),
+        } as TransportAdapter,
+        options
+      )
+    );
+    const machineId = 'remote-machine' as MachineId;
+    await repo.upsertDocMeta(getMachineRoomId(machineId), {
+      id: machineId,
+      protocolCapabilities: {
+        [MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams]: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
+      },
+    });
+    const sessionId = 'sess-roost-role-guard' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    await repo.upsertDocMeta(roomId, {
+      id: sessionId,
+      historyBackend: 'roost',
+      machineId,
+    });
+    mocks.repoOverride = repo;
+
+    const runtime = await createWorkspaceRuntime({
+      content: access.content,
+      e2ee: access.e2ee,
+      e2eeLocalIdentity: {
+        accountId: 'acct-roost-role',
+        workspaceId: 'ws-roost-role-guard',
+        genesisHash: '55'.repeat(32),
+        signingPublicKey: '66'.repeat(32),
+      },
+      accountId: 'acct-roost-role',
+      workspaceSlug: 'ws-roost-role-guard',
+      workspaceId: 'ws-roost-role-guard' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+    try {
+      await runtime.setAuthToken('synthetic-account-token');
+      const firstFetch = waitNextFetch();
+      const store = await runtime.acquireSessionStore(sessionId);
+      const obs = store.sessionData.history.observe(() => {});
+      const initialSettled = obs.initial.catch(() => undefined);
+      await firstFetch;
+      await initialSettled;
+      const settledAfterOpen = fetchCalls;
+
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'guest',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterOpen);
+
+      const promoteFetch = waitNextFetch();
+      access.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'member',
+      });
+      await promoteFetch;
+      await vi.waitFor(() => expect(store.getHistorySync?.()?.phase).toBe('retrying'));
+      const settledAfterPromote = fetchCalls;
+
+      mode = 'revoked';
+      await expect(access.e2ee.attachmentToken()).rejects.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchCalls).toBe(settledAfterPromote);
+
+      obs.unsubscribe();
+      runtime.releaseSessionStoreRef(sessionId);
+    } finally {
+      await runtime.dispose();
+      await access.close();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('pre-warms encrypted dispatch with an isolated rpc-ws pool when streamsWebSocketEnabled is true, reuses it on send, and detaches abort signal on /ds/ws probes', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const { createLoroStreamsTokenProviderLegacy: createRealTokenProvider } =
+      await vi.importActual<typeof import('@lody/shared')>('@lody/shared');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const requesterDevice = '22'.repeat(32);
+    const requesterDeviceId = '45'.repeat(32);
+    const requestId = 'aa'.repeat(16);
+    const frameHex = 'cd'.repeat(150);
+    const rpcTokenCalls: Array<{ rejectedToken?: string }> = [];
+    let rpcTokenCount = 0;
+    let rpcTokenClosed = 0;
+    let liveReadSignal: AbortSignal | undefined;
+    let deliverBatch:
+      | ((batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void)
+      | undefined;
+    const liveCalls: Array<{ streamId: string; autoCreate?: unknown }> = [];
+    const appendedCalls: Array<{ streamId: string; payload: unknown }> = [];
+    const rpcTokenSignals: AbortSignal[] = [];
+
+    const mockCreateJsonClient = vi.mocked(createLoroStreamsJsonStreamClient);
+    mockCreateJsonClient.mockClear();
+    mockCreateJsonClient.mockImplementationOnce(((clientOptions: {
+      fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+    }) => ({
+      webSocketEnabled: true,
+      ensureJsonStream: async () => {},
+      appendJson: async (streamId: string, payload: unknown) => {
+        appendedCalls.push({ streamId, payload });
+        deliverBatch?.({ messages: [payload], nextOffset: '1', upToDate: true });
+        return '1';
+      },
+      readJsonLive: async (
+        streamId: string,
+        _state: unknown,
+        onBatch: (batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void,
+        readOptions?: { signal?: AbortSignal; autoCreate?: unknown }
+      ) => {
+        liveCalls.push({ streamId, autoCreate: readOptions?.autoCreate });
+        liveReadSignal = readOptions?.signal;
+        deliverBatch = onBatch;
+        await new Promise<void>((resolve) => {
+          if (readOptions?.signal?.aborted) {
+            resolve();
+            return;
+          }
+          readOptions?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+      __fetchImpl: clientOptions.fetchImpl,
+    })) as never);
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: (signal) =>
+          createRealTokenProvider({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            fetchImpl: async () => {
+              signal.throwIfAborted();
+              return new Response(
+                JSON.stringify({
+                  token: 'content-jwt-1',
+                  expiresIn: 480,
+                  gatewayBaseUrl: 'https://streams.example.test',
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            },
+          }),
+        createRpcTokenProvider: (signal) => {
+          rpcTokenSignals.push(signal);
+          const base = createRealTokenProvider({
+            endpoint: 'https://encrypted.example.test/rpc-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            fetchImpl: async (_url, init) => {
+              signal.throwIfAborted();
+              const body = JSON.parse(String(init?.body)) as { rejectedToken?: string };
+              rpcTokenCalls.push({ rejectedToken: body.rejectedToken });
+              rpcTokenCount += 1;
+              return new Response(
+                JSON.stringify({
+                  token: `rpc-jwt-${rpcTokenCount}`,
+                  expiresIn: 480,
+                  gatewayBaseUrl: 'https://streams.example.test',
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            },
+          });
+          return {
+            ...base,
+            getShardHostSuffix: () => 'streams.example.test',
+            close: async () => {
+              rpcTokenClosed += 1;
+              await base.close();
+            },
+          };
+        },
+        prepareDispatch: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: requesterDevice,
+      },
+      e2eeDeviceId: requesterDeviceId,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    const originalFetch = globalThis.fetch;
+    const fetchSignals: Array<{ url: string; hasSignal: boolean; aborted?: boolean }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((async (
+      url: string | URL | Request,
+      init?: RequestInit
+    ) => {
+      fetchSignals.push({
+        url: String(url),
+        hasSignal: init?.signal !== undefined,
+        aborted: init?.signal?.aborted,
+      });
+      return new Response(null, { status: 426 });
+    }) as typeof fetch);
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      await vi.waitFor(() => expect(liveCalls).toHaveLength(1));
+      expect(liveCalls[0]).toEqual({
+        streamId: `workspace-1:e2ee-rpc:res:${requesterDeviceId}`,
+        autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
+      });
+      expect(mocks.machineRpcConstructors.mock.calls).toEqual([]);
+      expect(mockCreateJsonClient).toHaveBeenCalledTimes(1);
+
+      const clientOpts = mockCreateJsonClient.mock.calls[0]?.[0] as {
+        bucketId: string;
+        webSocket?: {
+          enabled: true;
+          url: string;
+          authPoolKey: string;
+          auth: (ctx: {
+            reason: 'connect' | 'initial' | 'reauth' | 'renew';
+            previousToken?: string;
+          }) => Promise<string>;
+        };
+        shardUrls?: unknown;
+        fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+      };
+      expect(clientOpts.bucketId).toBe('lody-ec');
+      expect(clientOpts.shardUrls).toBeDefined();
+      expect(clientOpts.webSocket).toMatchObject({
+        enabled: true,
+        url: 'https://streams.example.test',
+        authPoolKey: `workspace-1:synthetic-account:e2ee-rpc:${requesterDevice}`,
+      });
+
+      const contentAdapterOpts = mocks.streamsTransportConstructors.mock.calls.at(-1)?.[0] as {
+        webSocket?: { authPoolKey?: string };
+      };
+      expect(contentAdapterOpts.webSocket?.authPoolKey).toBe('workspace-1:synthetic-account');
+      expect(clientOpts.webSocket!.authPoolKey).not.toBe(contentAdapterOpts.webSocket?.authPoolKey);
+
+      await expect(
+        clientOpts.webSocket!.auth({ reason: 'reauth', previousToken: 'rpc-jwt-1' })
+      ).resolves.toBe('rpc-jwt-2');
+      await expect(
+        clientOpts.webSocket!.auth({ reason: 'renew', previousToken: 'rpc-jwt-2' })
+      ).resolves.toBe('rpc-jwt-3');
+      expect(rpcTokenCalls).toEqual([
+        { rejectedToken: undefined },
+        { rejectedToken: 'rpc-jwt-1' },
+        { rejectedToken: 'rpc-jwt-2' },
+      ]);
+
+      const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      await expect(prepared.send()).resolves.toEqual({ type: 'accepted', requestId });
+      expect(appendedCalls).toHaveLength(1);
+      expect(mockCreateJsonClient).toHaveBeenCalledTimes(1);
+      expect(rpcTokenSignals).toHaveLength(1);
+
+      await runtime.setAuthToken(null);
+      expect(liveReadSignal?.aborted).toBe(true);
+      expect(rpcTokenClosed).toBe(1);
+
+      fetchSignals.length = 0;
+      await clientOpts.fetchImpl!('https://streams.example.test/ds/ws', undefined);
+      await clientOpts.fetchImpl!(
+        'https://streams.example.test/ds/lody-ec/workspace-1%3Ae2ee-rpc%3Ares',
+        undefined
+      );
+      expect(fetchSignals).toEqual([
+        { url: 'https://streams.example.test/ds/ws', hasSignal: false, aborted: undefined },
+        {
+          url: 'https://streams.example.test/ds/lody-ec/workspace-1%3Ae2ee-rpc%3Ares',
+          hasSignal: true,
+          aborted: true,
+        },
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+      expect(globalThis.fetch).toBe(originalFetch);
+      await runtime.dispose();
+    }
+  });
+
+  it('recovers encrypted pre-warm on online event after initial startup warm failure', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const requesterDevice = '33'.repeat(32);
+    const requesterDeviceId = '55'.repeat(32);
+    const requestId = 'bb'.repeat(16);
+    const frameHex = 'cd'.repeat(150);
+    let rpcTokenAttempts = 0;
+    let failRpcToken = true;
+    let rpcTokenClosed = 0;
+    let deliverBatch:
+      | ((batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void)
+      | undefined;
+    const liveCalls: string[] = [];
+
+    const mockCreateJsonClient = vi.mocked(createLoroStreamsJsonStreamClient);
+    mockCreateJsonClient.mockClear();
+    mockCreateJsonClient.mockImplementation((() => ({
+      webSocketEnabled: true,
+      ensureJsonStream: async () => {},
+      appendJson: async (_streamId: string, payload: unknown) => {
+        deliverBatch?.({ messages: [payload], nextOffset: '1', upToDate: true });
+        return '1';
+      },
+      readJsonLive: async (
+        streamId: string,
+        _state: unknown,
+        onBatch: (batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void,
+        readOptions?: { signal?: AbortSignal }
+      ) => {
+        liveCalls.push(streamId);
+        deliverBatch = onBatch;
+        await new Promise<void>((resolve) => {
+          if (readOptions?.signal?.aborted) {
+            resolve();
+            return;
+          }
+          readOptions?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    })) as never);
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () =>
+          createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          }),
+        createRpcTokenProvider: () => {
+          const readToken = async () => {
+            rpcTokenAttempts += 1;
+            if (failRpcToken) throw new Error('offline');
+            return `rpc-jwt-${rpcTokenAttempts}`;
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              rpcTokenClosed += 1;
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: requesterDevice,
+      },
+      e2eeDeviceId: requesterDeviceId,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      await vi.waitFor(() => expect(rpcTokenAttempts).toBe(1));
+      await flushPromises();
+      expect(liveCalls).toEqual([]);
+
+      failRpcToken = false;
+      dispatchWindowEvent('online');
+      await vi.waitFor(() =>
+        expect(liveCalls).toEqual([`workspace-1:e2ee-rpc:res:${requesterDeviceId}`])
+      );
+      expect(rpcTokenAttempts).toBe(2);
+
+      const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      await expect(prepared.send()).resolves.toEqual({ type: 'accepted', requestId });
+      await runtime.setAuthToken(null);
+      expect(rpcTokenClosed).toBe(1);
+    } finally {
+      mockCreateJsonClient.mockImplementation(() => mocks.streamClient as never);
+      warnSpy.mockRestore();
+      await runtime.dispose();
+    }
+  });
+
+  it('closes pre-warmed encrypted dispatch and its rpcOnly token provider when teardown races mid-warm', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const requesterDevice = '44'.repeat(32);
+    const requesterDeviceId = '66'.repeat(32);
+    const requestId = 'cc'.repeat(16);
+    const frameHex = 'cd'.repeat(150);
+    let rpcTokenStarted!: () => void;
+    const rpcTokenStartedPromise = new Promise<void>((resolve) => {
+      rpcTokenStarted = resolve;
+    });
+    let tokenSignalAborted = false;
+    let rpcTokenClosed = 0;
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () =>
+          createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          }),
+        createRpcTokenProvider: (signal) => {
+          const readToken = () => {
+            rpcTokenStarted();
+            return new Promise<string>((_resolve, reject) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  tokenSignalAborted = true;
+                  reject(new Error('aborted'));
+                },
+                { once: true }
+              );
+            });
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              rpcTokenClosed += 1;
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex,
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: requesterDevice,
+      },
+      e2eeDeviceId: requesterDeviceId,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+      await rpcTokenStartedPromise;
+      await runtime.setAuthToken(null);
+      expect(tokenSignalAborted).toBe(true);
+      expect(rpcTokenClosed).toBe(1);
     } finally {
       await runtime.dispose();
     }

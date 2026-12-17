@@ -1,5 +1,8 @@
 import * as loro from 'loro-crdt';
-import { LORO_WASM_HARD_LIMIT_BYTES } from '@lody/shared/loro-wasm-budget';
+import {
+  LORO_WASM_MAX_HEAP_BYTES,
+  LORO_WASM_MAX_LINEAR_BYTES,
+} from '@lody/shared/loro-wasm-budget';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -107,38 +110,60 @@ export function installWasmFaultMonitor(
   };
 }
 
-declare const __LODY_BUNDLED_LORO_WASM__: boolean;
+const LORO_MEMORY_LIMIT_ERROR_NAME = 'MemoryLimitExceededError';
+/** Rendered by loro-crdt when a wrapper only keeps the message of a global-budget rejection. */
+const LORO_GLOBAL_BUDGET_MARKER = 'MemoryLimitExceeded:kind=global_budget';
 
 /**
- * Loro's WebAssembly memory. The CJS `nodejs` entry (dev builds and tests)
- * exposes its instance as `__wasm`. The production bundle uses the `bundler`
- * entry, which does not, so the build flag imports the shared wasm module itself:
- * vite-plugin-wasm instantiates it once, so this is the same memory.
+ * Whether `error` (or its cause chain) is loro-crdt's rejection against the
+ * WASM-instance-wide budget. Unlike a trap it leaves every document intact: the
+ * operation was refused before it allocated, so reclaiming memory can recover.
+ * Per-document kinds (`DocBudget`, `ImportBlob`, `PendingPool`) are not global
+ * pressure and do not match.
  */
-let resolvedMemory: WebAssembly.Memory | null = null;
-
-export async function resolveLoroWasmMemory(): Promise<WebAssembly.Memory | null> {
-  if (resolvedMemory) return resolvedMemory;
-  const direct = (loro as unknown as { __wasm?: { memory?: unknown } }).__wasm?.memory;
-  if (direct instanceof WebAssembly.Memory) {
-    resolvedMemory = direct;
-  } else if (typeof __LODY_BUNDLED_LORO_WASM__ !== 'undefined' && __LODY_BUNDLED_LORO_WASM__) {
-    const { memory } = await import('loro-crdt/bundler/loro_wasm_bg.wasm');
-    if (memory instanceof WebAssembly.Memory) resolvedMemory = memory;
+export function isLoroGlobalMemoryLimitError(error: unknown, depth = 0): boolean {
+  if (typeof error === 'string') return error.includes(LORO_GLOBAL_BUDGET_MARKER);
+  if (!(error instanceof Error) || depth >= MAX_CAUSE_DEPTH) return false;
+  const kind = (error as { kind?: unknown }).kind;
+  if (error.name === LORO_MEMORY_LIMIT_ERROR_NAME && kind === 'GlobalBudget') return true;
+  if (error.message.includes(LORO_GLOBAL_BUDGET_MARKER)) return true;
+  if (
+    error instanceof AggregateError &&
+    error.errors.some((e) => isLoroGlobalMemoryLimitError(e, depth + 1))
+  ) {
+    return true;
   }
-  return resolvedMemory;
+  return isLoroGlobalMemoryLimitError(error.cause, depth + 1);
+}
+
+export interface LoroWasmMemoryStats {
+  /** Live allocations; compared with `LORO_WASM_MAX_HEAP_BYTES`. Shrinks when documents unload. */
+  liveHeapBytes: number;
+  /** Committed linear memory; compared with `LORO_WASM_MAX_LINEAR_BYTES`. Never shrinks. */
+  linearBytes: number;
+  /** Linear memory has grown past its ceiling; only a new process gets the pages back. */
+  linearExceeded: boolean;
 }
 
 /**
- * Current size of Loro's WebAssembly memory, or `null` until
- * {@link resolveLoroWasmMemory} has found it. WebAssembly memory never shrinks,
- * so this is the high-water mark of everything Loro has held at once.
+ * Loro's WebAssembly memory as reported by the instance itself. Returns `null`
+ * when the read fails; a trapped instance is also recorded as a fault.
  */
-export function readLoroWasmHeapBytes(): number | null {
-  return resolvedMemory?.buffer.byteLength ?? null;
+export function readLoroWasmMemoryStats(): LoroWasmMemoryStats | null {
+  try {
+    const stats = loro.globalMemoryStats();
+    return {
+      liveHeapBytes: stats.allocatedHeapBytes,
+      linearBytes: stats.wasmLinearMemoryBytes,
+      linearExceeded: stats.wasmLinearMemoryExceeded,
+    };
+  } catch (error) {
+    reportIfWasmFault(error);
+    return null;
+  }
 }
 
-/** Fractions of the configured Loro limit that each leave one warning per process. */
+/** Fractions of each configured Loro limit that leave one warning per process. */
 const HEAP_WARNING_THRESHOLDS = [0.75, 0.9] as const;
 export const WASM_HEAP_LOG_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -153,33 +178,68 @@ const defaultHeapMonitorDeps: WasmHeapMonitorDeps = {
 };
 
 const toMiB = (bytes: number): number => Math.round(bytes / 1024 / 1024);
+const percentOf = (bytes: number, limit: number): number => Math.round((bytes / limit) * 100);
+
+export function describeLoroWasmMemory(stats: LoroWasmMemoryStats): string {
+  return (
+    `live heap ${toMiB(stats.liveHeapBytes)}MiB of ${toMiB(LORO_WASM_MAX_HEAP_BYTES)}MiB ` +
+    `(${percentOf(stats.liveHeapBytes, LORO_WASM_MAX_HEAP_BYTES)}%), ` +
+    `linear ${toMiB(stats.linearBytes)}MiB of ${toMiB(LORO_WASM_MAX_LINEAR_BYTES)}MiB ` +
+    `(${percentOf(stats.linearBytes, LORO_WASM_MAX_LINEAR_BYTES)}%)`
+  );
+}
+
+function thresholdWarner(
+  logger: Logger,
+  metric: string,
+  limitBytes: number,
+  detail: string
+): (bytes: number) => void {
+  let warned = 0;
+  return (bytes) => {
+    const fraction = bytes / limitBytes;
+    const crossed = HEAP_WARNING_THRESHOLDS.filter((threshold) => fraction >= threshold).length;
+    if (crossed > warned) {
+      warned = crossed;
+      logger.warn(
+        `[wasm-heap] Loro WebAssembly ${metric} reached ${toMiB(bytes)}MiB, ` +
+          `${Math.round(fraction * 100)}% of its ${toMiB(limitBytes)}MiB limit (${detail})`
+      );
+    }
+  };
+}
 
 /**
- * Log Loro's WebAssembly heap size periodically, and warn once per threshold as
- * it nears the configured budget. The heap never shrinks, so its size is the high-water
- * mark of live document data.
+ * Log Loro's live heap and linear memory periodically, and warn once per
+ * threshold as each nears its own limit. `onSample` receives every successful
+ * read so the caller can react to a crossed ceiling between GC sweeps.
  */
 export function startWasmHeapMonitor(
   logger: Logger,
-  readHeapBytes: () => number | null = readLoroWasmHeapBytes,
+  readStats: () => LoroWasmMemoryStats | null = readLoroWasmMemoryStats,
   deps: WasmHeapMonitorDeps = defaultHeapMonitorDeps,
-  intervalMs = WASM_HEAP_LOG_INTERVAL_MS
+  intervalMs = WASM_HEAP_LOG_INTERVAL_MS,
+  onSample?: (stats: LoroWasmMemoryStats) => void
 ): { sample: () => void; stop: () => void } {
-  let warned = 0;
+  const warnHeap = thresholdWarner(
+    logger,
+    'live heap',
+    LORO_WASM_MAX_HEAP_BYTES,
+    'operations are rejected past it'
+  );
+  const warnLinear = thresholdWarner(
+    logger,
+    'linear memory',
+    LORO_WASM_MAX_LINEAR_BYTES,
+    'never shrinks; the daemon restarts past it'
+  );
   const sample = () => {
-    const bytes = readHeapBytes();
-    if (bytes === null) return;
-    const fraction = bytes / LORO_WASM_HARD_LIMIT_BYTES;
-    logger.debug(
-      `[wasm-heap] loro=${toMiB(bytes)}MiB of ${toMiB(LORO_WASM_HARD_LIMIT_BYTES)}MiB (${Math.round(fraction * 100)}%)`
-    );
-    for (const threshold of HEAP_WARNING_THRESHOLDS.slice(warned)) {
-      if (fraction < threshold) break;
-      warned += 1;
-      logger.warn(
-        `[wasm-heap] Loro WebAssembly heap reached ${toMiB(bytes)}MiB, ${Math.round(fraction * 100)}% of its ${toMiB(LORO_WASM_HARD_LIMIT_BYTES)}MiB budget`
-      );
-    }
+    const stats = readStats();
+    if (stats === null) return;
+    logger.debug(`[wasm-heap] loro ${describeLoroWasmMemory(stats)}`);
+    warnHeap(stats.liveHeapBytes);
+    warnLinear(stats.linearBytes);
+    onSample?.(stats);
   };
   const timer = deps.setInterval(sample, intervalMs);
   timer.unref?.();
@@ -191,5 +251,4 @@ export function startWasmHeapMonitor(
 export function resetWasmRuntimeHealthForTests(): void {
   firstFault = null;
   listener = null;
-  resolvedMemory = null;
 }

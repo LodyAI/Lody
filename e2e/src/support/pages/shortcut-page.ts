@@ -53,7 +53,8 @@ export class ShortcutPage {
     await this.page.keyboard.press(`${PRIMARY_MODIFIER}+,`);
     const settings = this.settingsDialog(this.page);
     await expect(settings).toBeVisible();
-    await settings.locator('[data-settings-tab-id="keyboard-shortcuts"]').click();
+    await settings.locator('[data-settings-tab-id="preferences"]').click();
+    await settings.locator('[data-settings-subpage="keyboard-shortcuts"]').click();
 
     const label = settings.getByText(/^(Toggle Sidebar|切换侧边栏)$/u, { exact: true });
     // Find the containing command row by its recorder, independent of label wrappers.

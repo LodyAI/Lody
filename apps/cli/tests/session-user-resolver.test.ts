@@ -41,17 +41,27 @@ describe('SessionUserResolver', () => {
         preferMachineIdentity: true,
         machine: machineSource({ name: 'Local Owner', email: 'local@example.com' }),
       })
-    ).toEqual({ name: 'Local Owner', email: 'local@example.com', inject: false });
+    ).toEqual({
+      name: 'Local Owner',
+      email: 'local@example.com',
+      inject: false,
+      source: 'host_config',
+    });
     expect(
       resolveSessionGitIdentity(owner, {
         preferMachineIdentity: true,
         machine: machineSource({}),
       })
-    ).toEqual({ name: 'LodyAI', email: 'agent@lody.ai', inject: true });
+    ).toEqual({
+      name: 'LodyAI',
+      email: 'agent@lody.ai',
+      inject: true,
+      source: 'neutral_fallback',
+    });
     expect(query).not.toHaveBeenCalled();
   });
 
-  it('resolves an approved non-owner profile and never attributes it to the machine owner', async () => {
+  it('resolves a non-owner profile and never attributes it to the machine owner', async () => {
     const resolver = new SessionUserResolver(
       testLogger(),
       WORKSPACE_ID,
@@ -62,10 +72,14 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(guest, {
         preferMachineIdentity: false,
-        personalIdentityEnabled: true,
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
-    ).toEqual({ name: 'Guest', email: 'guest@example.com', inject: true });
+    ).toEqual({
+      name: 'Guest',
+      email: 'guest@example.com',
+      inject: true,
+      source: 'lody_account',
+    });
   });
 
   it('bounds a hung query to one minute, retries, and ignores late results', async () => {
@@ -89,10 +103,14 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(fallback, {
         preferMachineIdentity: false,
-        personalIdentityEnabled: true,
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
-    ).toEqual({ name: 'LodyAI', email: 'agent@lody.ai', inject: true });
+    ).toEqual({
+      name: 'LodyAI',
+      email: 'agent@lody.ai',
+      inject: true,
+      source: 'neutral_fallback',
+    });
     expect(vi.getTimerCount()).toBe(0);
     await expect(resolver.resolve('guest')).resolves.toEqual(fresh);
     finishOld({ id: 'guest', name: 'Old', email: 'old@example.com' });
@@ -218,5 +236,70 @@ describe('SessionUserResolver', () => {
     await expect(resolver.resolve('user_a')).resolves.toMatchObject({ name: 'Original' });
     resolver.clear();
     await expect(resolver.resolve('user_a')).resolves.toMatchObject({ name: 'Updated' });
+  });
+
+  it('uses short backoff after a failed TTL refresh so recovery happens promptly once healthy', async () => {
+    let now = 1_000;
+    let attempt = 0;
+    const query = vi.fn<ProfileQuery>(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { id: 'user_a', name: 'Initial', email: 'initial@example.com' };
+      }
+      if (attempt === 2) {
+        throw new Error('transient network blip');
+      }
+      return { id: 'user_a', name: 'Recovered', email: 'recovered@example.com' };
+    });
+    const resolver = new SessionUserResolver(
+      testLogger(),
+      WORKSPACE_ID,
+      query,
+      undefined,
+      () => now
+    );
+
+    await expect(resolver.resolve('user_a')).resolves.toMatchObject({
+      name: 'Initial',
+      email: 'initial@example.com',
+    });
+
+    now += 5 * 60_000;
+    await expect(resolver.resolve('user_a')).resolves.toMatchObject({
+      name: 'Initial',
+      email: 'initial@example.com',
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+
+    now += 10_000;
+    await expect(resolver.resolve('user_a')).resolves.toMatchObject({
+      name: 'Initial',
+      email: 'initial@example.com',
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+
+    now += 5_000;
+    await expect(resolver.resolve('user_a')).resolves.toMatchObject({
+      name: 'Recovered',
+      email: 'recovered@example.com',
+    });
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not cache null placeholder responses across retries', async () => {
+    const query = vi
+      .fn<ProfileQuery>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'user_a', name: 'Ada', email: 'ada@example.com' });
+    const resolver = createResolver(query);
+
+    await expect(resolver.resolve('user_a')).resolves.toMatchObject({
+      email: buildMissingEmail('lody', 'user_a'),
+    });
+    await expect(resolver.resolve('user_a')).resolves.toEqual({
+      id: 'user_a',
+      name: 'Ada',
+      email: 'ada@example.com',
+    });
   });
 });

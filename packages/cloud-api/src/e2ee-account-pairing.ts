@@ -57,12 +57,12 @@ export type E2eeAccountPairingRequestRecord = E2eeAccountPairingSummary & {
   })[];
 };
 
-/** One workspace's signed snapshot invitation from the approver. The device
+/** One approved workspace in an approver's publication (formats-v1 §17.2). The device
  * access proves the approver is an active device there; the admission itself is
- * appended through the ordinary ledger path. */
+ * appended through the ordinary ledger path and the new device joins from verified
+ * history. No snapshot invitation is carried; the entry is a delivery hint only. */
 export type E2eeAccountPairingInvitation = E2eeDeviceAccess & {
   genesisHash: string;
-  invitationHex: string;
   admissionRecordHex?: string;
   delivery?: { id: string; frameHex: string };
 };
@@ -76,7 +76,6 @@ export type E2eeAccountPairingApproval = {
   invitations: {
     workspaceId: string;
     genesisHash: string;
-    invitationHex: string;
     admissionRecordHex?: string;
     mailboxPreview?: E2eeAccountPairingMailboxPreview;
   }[];

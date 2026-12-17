@@ -133,6 +133,27 @@ describe('reading a one-off time on the target machine clock', () => {
       Date.parse('2026-11-01T08:30:00Z')
     );
   });
+
+  it('never returns an already-elapsed DST fallback fold instant before lower', () => {
+    const after = Date.parse('2026-11-01T06:00:00Z');
+    const dailyAt0130 = {
+      kind: 'cron',
+      expression: '30 1 * * *',
+      timeZone: 'America/New_York',
+    } as const;
+    const nextDaily = nextScheduleSlot(dailyAt0130, 0, after);
+    expect(nextDaily).toBe(Date.parse('2026-11-02T06:30:00Z'));
+    expect(nextDaily).toBeGreaterThan(after);
+
+    const quarterHour = {
+      kind: 'cron',
+      expression: '*/15 1 * * *',
+      timeZone: 'America/New_York',
+    } as const;
+    const nextQuarter = nextScheduleSlot(quarterHour, 0, after);
+    expect(nextQuarter).toBe(Date.parse('2026-11-02T06:00:00Z'));
+    expect(nextQuarter).toBeGreaterThan(after);
+  });
 });
 
 describe('moving a rule onto the machine clock', () => {

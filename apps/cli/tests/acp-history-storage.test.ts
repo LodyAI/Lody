@@ -262,14 +262,12 @@ describe('session history storage (integration)', () => {
         {
           path: diffA.path,
           changeType: 'update',
-          contentOldText: diffA.oldText,
-          contentNewText: diffA.newText,
+          contentDiff: { oldText: diffA.oldText, newText: diffA.newText },
         },
         {
           path: diffB.path,
           changeType: 'update',
-          contentOldText: diffB.oldText,
-          contentNewText: diffB.newText,
+          contentDiff: { oldText: diffB.oldText, newText: diffB.newText },
         },
       ]);
       expect(ownedEdits).toEqual([
@@ -303,7 +301,10 @@ describe('session history storage (integration)', () => {
     });
     Object.assign(client, {
       acpSessionId: 'root-acp',
-      lodyExtensionCapabilities: { subagentEvents: { version: 1 } },
+      transport: {
+        kind: 'v1',
+        lodyCapabilities: { subagentEvents: { version: 1 } },
+      },
     });
     const snapshot: LodySubagentSnapshot = {
       state: 'running',
@@ -405,7 +406,12 @@ describe('session history storage (integration)', () => {
           }),
         }),
       ]);
-      Object.assign(client, { lodyExtensionCapabilities: {} });
+      Object.assign(client, {
+        transport: {
+          kind: 'v1',
+          lodyCapabilities: {},
+        },
+      });
       await send({ ...base, runId: 'unnegotiated', type: 'snapshot', snapshot });
       expect(queued).toEqual([]);
     } finally {
@@ -820,8 +826,7 @@ describe('session history storage (integration)', () => {
         {
           path: '/tmp/acp-history-storage.txt',
           changeType: 'update',
-          contentOldText: oldText,
-          contentNewText: newText,
+          contentDiff: { oldText, newText },
         },
       ]);
 
@@ -852,10 +857,8 @@ describe('session history storage (integration)', () => {
         undefined
       );
 
-      // A created-file diff block (oldText: null) proves the full new text.
-      expect(newFileEditsSeen).toEqual([
-        { path: '/tmp/new-file.txt', changeType: 'add', fullNewText: 'created\n' },
-      ]);
+      // A created-file diff block (oldText: null) reports an add edit; new text is read from disk.
+      expect(newFileEditsSeen).toEqual([{ path: '/tmp/new-file.txt', changeType: 'add' }]);
 
       history = await doc.sessionData.history.readAll();
       const editTool = findToolCall(history, editId);

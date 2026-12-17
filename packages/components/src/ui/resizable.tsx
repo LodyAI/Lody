@@ -89,17 +89,19 @@ const ResizablePanel = React.forwardRef<
 
 function ResizableHandle({
   withHandle,
+  xstyle,
   className,
   children,
   ...props
 }: React.ComponentProps<typeof ResizablePrimitive.PanelResizeHandle> & {
   /** Registry grip. Ignored when `children` supplies the handle's own visual. */
   withHandle?: boolean;
+  xstyle?: stylex.StyleXStyles;
 }) {
   return (
     <ResizablePrimitive.PanelResizeHandle
       data-slot="resizable-handle"
-      {...withClassName(stylex.props(stylex.defaultMarker(), styles.handle), className)}
+      {...withClassName(stylex.props(stylex.defaultMarker(), styles.handle, xstyle), className)}
       {...props}
     >
       {children ??

@@ -7,6 +7,8 @@ export * from './history-write-schema';
 export type * from './session-mirror';
 export type * from './session-control-plane';
 export * from './session-cancel-request';
+export * from './roost-cloud-history';
+export * from './roost-stream-format';
 
 export type {
   AbsolutePath,
@@ -23,6 +25,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export * from './git-ref';
 export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
 export * from './pi-provider-migration';
@@ -61,7 +64,7 @@ export * from './project';
 export * from './time-sync';
 export * from './time-sync-maintenance';
 export * from './session-status-machine';
-export * from './session-archive-targets';
+export * from './session-relations';
 export * from './session-operation-targets';
 export * from './session-orchestration';
 export * from './session-failure';
@@ -84,7 +87,20 @@ export * from './acp/ask-user-question';
 export * from './acp/lody-rate-limit-migration';
 export * from './acp/skills';
 export * from './replay-prompt-builder';
+export {
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
+  areConcreteAgentIdentitiesEqual,
+  buildAgentSwitchedHistoryEntry,
+  findAgentSwitchedNoticeMeta,
+  formatAgentSwitchedTurnId,
+  isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
+  resolvePendingAgentSwitchHandover,
+  type PartialSessionAgentIdentity,
+  type SessionAgentIdentity,
+} from './session-agent-switch';
 export * from './conversation-markdown';
+export * from './token-estimate';
 export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
@@ -108,6 +124,7 @@ export type * from './preview-comment-schema';
 export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
+export * from './today-outline-ops';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';
@@ -131,6 +148,8 @@ export * from './file-download';
 export * from './machine-flock';
 export * from './workspace-mcp';
 export * from './mcp-authentication';
+export * from './mcp-readiness';
+export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
 export * from './workspace-flock';
@@ -150,8 +169,9 @@ export * from './terminal-protocol';
 export type { WebSocketMessage } from './message';
 export * from './loro-streams-routing';
 import type { WorkspaceId } from './ids';
+import type { SupportedLanguage } from './language';
 
-export type SupportedLanguage = 'en' | 'zh_CN';
+export * from './language';
 
 export type FileTreeItem = {
   path: string;
@@ -198,8 +218,10 @@ export interface Attachment {
 }
 
 export * from './schedule-control';
+export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
+export * from './agent-account-profile';
 export * from './ios-simulator';
 export * from './session-acp-identity';
 
@@ -209,12 +231,16 @@ export * from './message-author';
 export * from './magpie-import';
 
 export * from './workspace-project';
+export * from './git-commit-identity';
 
 export * from './project-path';
 
 export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
+export * from './git-host';
+export * from './agent-config-control';
+export * from './magpie-machine-import';
 
 export type * from './prompt-suggestions';
 
@@ -234,3 +260,4 @@ export {
   getWorkspaceShortcutBodyStreamId,
   getWorkspaceShortcutIndexStreamId,
 } from './prompt-shortcuts/access';
+export * from './plugins/project-config';

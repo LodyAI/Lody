@@ -1,8 +1,10 @@
 import { useAtomValue } from 'jotai';
-import type { MachineId } from '@lody/shared';
+import type { LodyMachinePresenceResources, MachineId } from '@lody/shared';
 import {
   machineOnlineStatusAtomFamily,
+  machinePresenceResourcesAtomFamily,
   onlineMachineIdsAtom,
+  realOnlineMachineIdsAtom,
   type MachineOnlineStatus,
 } from '@/atoms/presence';
 
@@ -17,7 +19,19 @@ export function useMachineOnlineStatus(
   return useAtomValue(machineOnlineStatusAtomFamily(machineId ?? undefined));
 }
 
-/** Machine ids with a fresh presence heartbeat. Stable reference between recomputes. */
+/** Effective online machine ids for UI display (includes ready cloud machines). */
 export function useOnlineMachineIds(): ReadonlySet<MachineId> {
   return useAtomValue(onlineMachineIdsAtom);
+}
+
+/** Machine ids with a fresh ephemeral Loro presence heartbeat (daemon actually reachable). */
+export function useRealOnlineMachineIds(): ReadonlySet<MachineId> {
+  return useAtomValue(realOnlineMachineIdsAtom);
+}
+
+/** Live presence resource telemetry for a single machine, when recently reported. */
+export function useMachinePresenceResources(
+  machineId: MachineId | null | undefined
+): LodyMachinePresenceResources | undefined {
+  return useAtomValue(machinePresenceResourcesAtomFamily(machineId ?? undefined));
 }

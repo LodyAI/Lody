@@ -8,11 +8,12 @@ import {
   readFileMachineId,
   type LocalFilePreviewRequest
 } from '../../services/local-file-preview'
-import type { WebContents } from 'electron'
 import {
+  getResourceOwner,
+  isCurrentResourceOwner,
   localFileResources,
   localHtmlPreviewSites
-} from '../../services/local-file-resource-protocol'
+} from '../../services/document-resource-owner'
 import {
   LocalHtmlPreviewRequestSchema,
   openLocalHtmlPreview,
@@ -46,10 +47,9 @@ export class MachineRpcIpc extends ProductWindowIpcService {
     const machineId = await readFileMachineId(
       join(getLodyDataDir(mainPlatformKind), 'credentials.json')
     )
-    if (owner.isDestroyed() || resourceOwners.get(owner.id) !== generation)
-      throw new Error('Preview window closed.')
+    if (!isCurrentResourceOwner(owner, generation)) throw new Error('Preview window closed.')
     const response = await previewLocalFile(localFileResources, generation, parsed, machineId)
-    if (owner.isDestroyed() || resourceOwners.get(owner.id) !== generation) {
+    if (!isCurrentResourceOwner(owner, generation)) {
       localFileResources.releaseOwner(generation)
       throw new Error('Preview window closed.')
     }
@@ -67,8 +67,7 @@ export class MachineRpcIpc extends ProductWindowIpcService {
     const machineId = await readFileMachineId(
       join(getLodyDataDir(mainPlatformKind), 'credentials.json')
     )
-    if (owner.isDestroyed() || resourceOwners.get(owner.id) !== generation)
-      throw new Error('Preview window closed.')
+    if (!isCurrentResourceOwner(owner, generation)) throw new Error('Preview window closed.')
     return openLocalHtmlPreview(localHtmlPreviewSites, generation, parsed, machineId)
   }
 
@@ -76,32 +75,4 @@ export class MachineRpcIpc extends ProductWindowIpcService {
   async send(message: LocalMachineRpcRequest) {
     return await getIpcServiceDeps().cliService.sendLocalMachineRpc(message)
   }
-}
-
-// Each document gets a distinct owner, including reloads to the same URL. A late
-// response from the old document must never revoke a new document's resources.
-const resourceOwners = new Map<number, number>()
-let nextResourceOwner = 0
-function getResourceOwner(owner: WebContents): number {
-  const current = resourceOwners.get(owner.id)
-  if (current !== undefined) return current
-  const generation = ++nextResourceOwner
-  resourceOwners.set(owner.id, generation)
-  owner.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (!isMainFrame || isInPlace) return
-    const previous = resourceOwners.get(owner.id)
-    if (previous !== undefined) releaseResources(previous)
-    resourceOwners.set(owner.id, ++nextResourceOwner)
-  })
-  owner.once('destroyed', () => {
-    const previous = resourceOwners.get(owner.id)
-    if (previous !== undefined) releaseResources(previous)
-    resourceOwners.delete(owner.id)
-  })
-  return generation
-}
-
-function releaseResources(generation: number) {
-  localFileResources.releaseOwner(generation)
-  localHtmlPreviewSites.releaseOwner(generation)
 }

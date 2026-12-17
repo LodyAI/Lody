@@ -15,7 +15,7 @@ Mode 仍使用共用的运行配置 Sheet。首次发送成功后保留新建页
 
 ## 决定与范围
 
-本决定取代[先前 compose sheet 决定](2026-10-27-mobile-new-chat-compose-sheet.zh.md)
+本决定取代先前 compose sheet 决定
 中的布局和机器锁定方案。先前工作改编自
 [@natsustan](https://github.com/natsustan) 的
 [#491](https://github.com/LodyAI/Lody/pull/491)，其贡献归属继续保留。

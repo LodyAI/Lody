@@ -25,8 +25,8 @@ function promptText(prompt) {
 
 const agent = acp
   .agent({ name: 'lody-agent-provider-lifecycle-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {},
     agentInfo: { name: `Lody ${variant} Agent Provider Lifecycle E2E Agent`, version: '1' },
   }))

@@ -1,4 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { Provider, createStore, useStore } from 'jotai';
 import { LoroDoc } from 'loro-crdt';
 import { useEffect, useMemo, useState } from 'react';
@@ -129,6 +131,8 @@ const PAGE: TodayFragment[] = [
   line('Back on ', { m: 'demo-later' }, ' after lunch'),
   line('Done: ', { m: 'demo-settled' }, ', ', { m: 'demo-archived' }),
   line({ m: 'demo-idle' }),
+  // CJK without spaces: a mention keeps its own gap before text, none before punctuation.
+  line('跟进', { m: 'demo-running' }, '的进度，再看', { m: 'demo-unread' }, '。'),
   {
     text: `Pair with ${TODAY_MENTION_CHAR} on the sync review`,
     mentions: [{ start: 10, kind: 'member', id: 'member-ava' }],
@@ -226,12 +230,26 @@ const DemoConvertDialog: TodayConvertDialogComponent = ({
   );
 };
 
+const storyPlatform = createLocalPlatformProvider({
+  session: createStaticStore({
+    status: 'authenticated',
+    user: { id: USER, name: 'Lin Chen', email: 'lin@lody.local' },
+  }),
+  workspaces: createStaticStore({
+    status: 'ready',
+    workspaces: [{ id: 'demo-workspace', slug: 'local', name: 'Local', role: 'owner' }],
+    activeWorkspaceId: 'demo-workspace',
+  }),
+});
+
 function TodayWithConversations() {
   const store = useMemo(seedStore, []);
   return (
-    <Provider store={store}>
-      <Surface />
-    </Provider>
+    <PlatformContext.Provider value={storyPlatform}>
+      <Provider store={store}>
+        <Surface />
+      </Provider>
+    </PlatformContext.Provider>
   );
 }
 

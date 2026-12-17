@@ -152,6 +152,8 @@ const VOLATILE_ITEM_KEYS_V2: ReadonlySet<string> = new Set([
   'isLatest',
   'startedAt',
   'endedAt',
+  'startedAtMs',
+  'endedAtMs',
   'startedAtEpochSeconds',
   'endedAtEpochSeconds',
 ]);

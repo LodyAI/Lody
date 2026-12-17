@@ -14,6 +14,7 @@ import { BOOT_SHELL_MARK_DATA_URL } from '@/lib/boot-shell-mark';
 import { DocumentStyle } from './document-style';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
+  getNavigationSidebarDefaultWidth,
   getNavigationSidebarMinWidth,
   resolveBootShellLayout,
   type BootShellLayout,
@@ -133,7 +134,7 @@ function BootShellFrame({
     typeof sidebarWidth === 'number'
       ? sidebarWidth > 0 && Number.isFinite(sidebarWidth)
         ? Math.min(widths.max, Math.max(getNavigationSidebarMinWidth(), sidebarWidth))
-        : widths.default
+        : getNavigationSidebarDefaultWidth(widths.default)
       : undefined;
   return (
     <>

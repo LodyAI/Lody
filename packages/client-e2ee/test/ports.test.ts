@@ -1,4 +1,7 @@
-import { expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { ledgerSignerFor } from './ledger-signer';
+import { memoryLocks } from './memory-locks';
 import { Effect, Layer, Result } from 'effect';
 import { Bytes, signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -10,6 +13,15 @@ import {
   type PersonalCloudHostOptions,
 } from '../src';
 
+beforeEach(() => {
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+  vi.stubGlobal('navigator', { locks: memoryLocks() });
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 async function options(): Promise<PersonalCloudHostOptions> {
   const offer = await Effect.runPromise(
     Effect.scoped(
@@ -19,8 +31,7 @@ async function options(): Promise<PersonalCloudHostOptions> {
           encryptionPrivate: new Uint8Array(32).fill(9),
         });
         const signed = yield* signGenesisRecord({
-          signer: desktop,
-          encryptionPublicKey: desktop.enc,
+          signer: yield* ledgerSignerFor(desktop),
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),
@@ -84,3 +95,33 @@ it('refuses an invalid namespace before storage or custody can initialize a fres
   const result = await Effect.runPromise(Effect.result(Effect.scoped(Layer.build(layer))));
   expect(Result.isFailure(result) && result.failure).toMatchObject({ reason: 'corrupt' });
 });
+
+it.each([
+  ['account-A', 'ready'],
+  ['account-B', 'unavailable'],
+  [null, 'unavailable'],
+] as const)(
+  'builds local stores for retained account %s without waiting for the live login: %s',
+  async (local, expected) => {
+    const result = await Effect.runPromise(
+      Effect.result(
+        Effect.scoped(
+          Layer.build(
+            personalCloudHostPorts(
+              {
+                ...(await options()),
+                mode: 'create-or-open',
+                currentAccount: () => Effect.never,
+                localAccount: () => Effect.succeed(local),
+              },
+              custody
+            )
+          )
+        )
+      )
+    );
+    expect(Result.isSuccess(result) ? 'ready' : (result.failure as { reason: string }).reason).toBe(
+      expected
+    );
+  }
+);

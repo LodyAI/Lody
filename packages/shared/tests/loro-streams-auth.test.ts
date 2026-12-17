@@ -17,6 +17,7 @@ import {
   type LoroStreamsTokenProviderOptions,
   type LoroStreamsTokenProviderEvent,
 } from '../src/loro-streams-auth';
+import { createLoroStreamsWebSocketAuth } from '../src/loro-streams-websocket';
 
 type LocalStorageMock = {
   getItem(key: string): string | null;
@@ -1058,4 +1059,40 @@ describe('native shared Streams token ownership', () => {
       yield* provider.close;
     })
   );
+});
+
+describe('createLoroStreamsWebSocketAuth', () => {
+  it('forces a fresh token on proactive renew when the provider cache still holds the previous token', async () => {
+    let issued = 0;
+    let now = 1_700_000_000_000;
+    const provider = createLoroStreamsTokenProviderLegacy({
+      endpoint: 'https://convex.example.com/api/loro-streams/token',
+      workspaceId: 'workspace-ws-renew',
+      authToken: 'raw-token',
+      now: () => now,
+      storage: createLocalStorageMock(),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ token: `jwt-${++issued}`, expiresIn: 61 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+
+    try {
+      const wsAuth = createLoroStreamsWebSocketAuth(provider.createAuthCallback());
+      const initial = await wsAuth({ reason: 'connect' });
+      expect(initial).toBe('jwt-1');
+
+      now += 1_000;
+      expect(await wsAuth({ reason: 'renew', previousToken: initial })).toBe('jwt-2');
+      expect(await wsAuth({ reason: 'reauth' })).toBe('jwt-3');
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it('rejects empty tokens instead of falling back to anonymous requests', async () => {
+    const wsAuth = createLoroStreamsWebSocketAuth(async () => '   ', 'custom_empty_token');
+    await expect(wsAuth({ reason: 'connect' })).rejects.toThrow('custom_empty_token');
+  });
 });

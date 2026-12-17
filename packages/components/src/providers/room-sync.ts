@@ -13,8 +13,8 @@ type WaitForRoomSyncOptions<T extends SyncRoomSubscription> = {
   maxJoinRetries?: number;
   retryBaseDelayMs?: number;
   /**
-   * `0` intentionally yields to the next task so callers can finish immediate
-   * local writes before the first remote bootstrap starts.
+   * Optional delay before the first join attempt. `0` starts immediately
+   * without yielding a timer tick; positive values delay by that many ms.
    */
   initialDelayMs?: number;
   signal?: AbortSignal;
@@ -100,7 +100,7 @@ export async function waitForRoomToSync<T extends SyncRoomSubscription>(
 
   const cancelled = () => Boolean(signal?.aborted) || (isCancelled?.() ?? false);
 
-  if (initialDelayMs !== undefined) {
+  if (initialDelayMs !== undefined && initialDelayMs > 0) {
     const delayed = await raceAbortSignal(sleep(initialDelayMs), signal);
     if (delayed.aborted || cancelled()) {
       return null;

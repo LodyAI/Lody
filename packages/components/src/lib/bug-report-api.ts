@@ -116,22 +116,31 @@ export async function submitWebBugReport({
 
 export const CLIENT_DIAGNOSTICS_UPLOAD_TIMEOUT_MS = 15_000;
 
-/** Session-authenticated, bounded attachment; independent of the selected daemon's version. */
-export async function attachClientDiagnostics({
-  workspaceId,
-  bugReportId,
-  diagnostics,
-  sessionToken,
-  authBaseUrl,
-  signal,
-}: {
+type AttachmentArgs = {
   workspaceId: string;
   bugReportId: string;
   diagnostics: string;
   sessionToken: string;
   authBaseUrl?: string;
   signal?: AbortSignal;
-}): Promise<{ ok: true } | { ok: false; error: string }> {
+};
+
+/** Session-authenticated, bounded attachment; independent of the selected daemon's version. */
+export const attachClientDiagnostics = (args: AttachmentArgs) =>
+  attachToBugReport('client-diagnostics', args);
+
+/**
+ * The native engine diagnostics an encrypted workspace's report may carry: the
+ * exact previewed text, which the server validates against
+ * `@lody/cloud-api/native-engine-diagnostics` before storing.
+ */
+export const attachNativeDiagnostics = (args: AttachmentArgs) =>
+  attachToBugReport('native-diagnostics', args);
+
+async function attachToBugReport(
+  path: 'client-diagnostics' | 'native-diagnostics',
+  { workspaceId, bugReportId, diagnostics, sessionToken, authBaseUrl, signal }: AttachmentArgs
+): Promise<{ ok: true } | { ok: false; error: string }> {
   authBaseUrl = requireCloudAuthBaseUrl('bugReport', authBaseUrl);
   if (!sessionToken.trim()) return { ok: false, error: 'not_authenticated' };
   if (signal?.aborted) return { ok: false, error: 'Client diagnostics upload cancelled.' };
@@ -154,18 +163,15 @@ export async function attachClientDiagnostics({
     return await Promise.race([
       interrupted,
       (async () => {
-        const response = await fetch(
-          `${authBaseUrl.replace(/\/+$/, '')}/api/bug-reports/client-diagnostics`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken.trim()}`,
-            },
-            body: JSON.stringify({ workspaceId, bugReportId, diagnostics }),
-            signal: controller.signal,
-          }
-        );
+        const response = await fetch(`${authBaseUrl.replace(/\/+$/, '')}/api/bug-reports/${path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken.trim()}`,
+          },
+          body: JSON.stringify({ workspaceId, bugReportId, diagnostics }),
+          signal: controller.signal,
+        });
         if (!response.ok)
           return {
             ok: false as const,

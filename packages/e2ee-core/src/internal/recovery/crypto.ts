@@ -3,28 +3,35 @@ import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
-import { Data, Effect, Result, Schema } from 'effect';
+import { Effect, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
+import {
+  MAX_VAULT_BYTES,
+  RecoveryVaultError,
+  canonical,
+  ciphertextDigest,
+  digest,
+  fromHex,
+  hex,
+  ownCiphertext,
+  sameCiphertext,
+  vaultError,
+  type VaultCiphertext,
+} from './ciphertext';
 
-/** A recovery vault operation failed; `code` names the reason, never secret material. */
-export class RecoveryVaultError extends Data.TaggedError('RecoveryVaultError')<{
-  readonly code:
-    | 'invalid-input'
-    | 'random-unavailable'
-    | 'authentication'
-    | 'rollback'
-    | 'conflict'
-    | 'storage'
-    | 'missing'
-    | 'closed'
-    | 'unauthorized'
-    | 'pending'
-    | 'prf-unavailable'
-    /** The recovery file names a different service than the signed-in client's locator. */
-    | 'locator-mismatch';
-}> {}
-export const vaultError = (code: RecoveryVaultError['code']) => new RecoveryVaultError({ code });
-export const MAX_VAULT_BYTES = 256 * 1024;
+export {
+  MAX_VAULT_BYTES,
+  RecoveryVaultError,
+  canonical,
+  ciphertextDigest,
+  digest,
+  fromHex,
+  hex,
+  ownCiphertext,
+  sameCiphertext,
+  vaultError,
+  type VaultCiphertext,
+};
 /** Minimum length (in Unicode code points, after NFC normalization) for a recovery password. */
 export const MIN_RECOVERY_PASSWORD_LENGTH = 12;
 /** Maximum UTF-8 byte length accepted for a recovery password. */
@@ -56,19 +63,6 @@ export const MAX_PASSWORD_KDF: PasswordKdfParams = Object.freeze({
   t: 10,
   p: 4,
 });
-export const hex = (bytes: Uint8Array) =>
-  Array.from(bytes, (v) => v.toString(16).padStart(2, '0')).join('');
-export const digest = (bytes: Uint8Array) => hex(sha256(bytes));
-export const fromHex = (value: string, size = 32) => {
-  if (typeof value !== 'string' || value.length !== size * 2 || !/^[0-9a-f]+$/.test(value))
-    throw vaultError('invalid-input');
-  return Uint8Array.from(value.match(/../g)!, (v) => parseInt(v, 16));
-};
-export const canonical = (value: unknown): Uint8Array => {
-  const bytes = encode(value);
-  if (bytes.length > MAX_VAULT_BYTES) throw vaultError('invalid-input');
-  return bytes;
-};
 export const parseCanonical = (input: Uint8Array): unknown => {
   if (!(input instanceof Uint8Array) || input.length === 0 || input.length > MAX_VAULT_BYTES)
     throw vaultError('invalid-input');
@@ -115,37 +109,6 @@ export const attempt = <A>(work: () => A) =>
     catch: (error) => (error instanceof RecoveryVaultError ? error : vaultError('invalid-input')),
   });
 export type VaultPurpose = 'file-wrap' | 'prf-wrap' | 'password-wrap' | 'workspace-entry' | 'index';
-/** The service sees only these opaque fields. Purpose and predecessor stay inside
- * an independently authenticated encrypted header, never SQL/DTO columns. */
-export interface VaultCiphertext {
-  readonly entryId: string;
-  readonly revision: number;
-  readonly body: Uint8Array;
-}
-const CiphertextSchema = Schema.Struct({
-  entryId: Schema.String,
-  revision: Schema.Number,
-  body: Schema.Uint8Array,
-});
-/** Validate and copy a vault ciphertext. */
-export function ownCiphertext(input: VaultCiphertext): VaultCiphertext {
-  const value = Result.getOrThrow(Schema.decodeUnknownResult(CiphertextSchema)(input));
-  fromHex(value.entryId);
-  if (
-    !Number.isSafeInteger(value.revision) ||
-    value.revision < 0 ||
-    value.body.length < 80 ||
-    value.body.length > MAX_VAULT_BYTES
-  )
-    throw vaultError('invalid-input');
-  return Object.freeze({ ...value, body: new Uint8Array(value.body) });
-}
-/** Byte-for-byte equality of two vault ciphertexts. */
-export const sameCiphertext = (a: VaultCiphertext, b: VaultCiphertext) =>
-  a.entryId === b.entryId && a.revision === b.revision && bytesEqual(a.body, b.body);
-/** Digest naming a vault ciphertext. */
-export const ciphertextDigest = (value: VaultCiphertext) =>
-  digest(canonical([value.entryId, value.revision, value.body]));
 const derive = (secret: Uint8Array, vaultId: string, purpose: string) =>
   hkdf(
     sha256,
@@ -333,6 +296,87 @@ export const encryptPasswordWrap = (
             revision: 0,
             body: canonical(['password-wrap-v1', 1, salt, kdf.m, kdf.t, kdf.p, inner.body]),
           });
+        }),
+      (wrapSecret) => Effect.sync(() => wrapSecret.fill(0))
+    );
+  });
+export const encryptPasswordWrapAndVerify = <E, R>(
+  passwordBytes: Uint8Array,
+  vaultId: string,
+  entryId: string,
+  plaintext: Uint8Array,
+  kdf: PasswordKdfParams,
+  persistAndReadBack: (entry: VaultCiphertext) => Effect.Effect<VaultCiphertext | null, E, R>
+): Effect.Effect<void, RecoveryVaultError | E, R> =>
+  Effect.gen(function* () {
+    yield* attempt(() => {
+      fromHex(vaultId);
+      fromHex(entryId);
+      if (!validPasswordKdf(kdf)) throw vaultError('invalid-input');
+    });
+    const salt = yield* attempt(() => random(32));
+    const secret = yield* Effect.tryPromise({
+      try: () => derivePasswordSecret(passwordBytes, vaultId, entryId, salt, kdf),
+      catch: () => vaultError('invalid-input'),
+    });
+    yield* Effect.acquireUseRelease(
+      Effect.succeed(secret),
+      (wrapSecret) =>
+        Effect.gen(function* () {
+          const entry = yield* attempt(() => {
+            const inner = encryptVault(
+              wrapSecret,
+              vaultId,
+              { entryId, revision: 0, previous: null, purpose: 'password-wrap' },
+              plaintext
+            );
+            return ownCiphertext({
+              entryId,
+              revision: 0,
+              body: canonical(['password-wrap-v1', 1, salt, kdf.m, kdf.t, kdf.p, inner.body]),
+            });
+          });
+          const stored = yield* persistAndReadBack(entry);
+          if (
+            !stored ||
+            stored.entryId !== entry.entryId ||
+            stored.revision !== entry.revision ||
+            !bytesEqual(stored.body, entry.body)
+          )
+            return yield* vaultError('storage');
+          const parsed = yield* Effect.try({
+            try: () => {
+              const outer = ownCiphertext(stored);
+              const [, , readSalt, m, t, p, innerBody] = Result.getOrThrow(
+                Schema.decodeUnknownResult(PasswordEnvelopeSchema)(parseCanonical(outer.body))
+              );
+              if (
+                !bytesEqual(readSalt, salt) ||
+                m !== kdf.m ||
+                t !== kdf.t ||
+                p !== kdf.p ||
+                !validPasswordKdf({ m, t, p })
+              )
+                throw vaultError('authentication');
+              return ownCiphertext({
+                entryId: outer.entryId,
+                revision: outer.revision,
+                body: innerBody,
+              });
+            },
+            catch: () => vaultError('authentication'),
+          });
+          yield* Effect.acquireUseRelease(
+            Effect.try({
+              try: () => decryptVault(wrapSecret, vaultId, parsed, 'password-wrap'),
+              catch: () => vaultError('authentication'),
+            }),
+            (opened) =>
+              bytesEqual(opened, plaintext)
+                ? Effect.void
+                : Effect.fail(vaultError('authentication')),
+            (opened) => Effect.sync(() => opened.fill(0))
+          );
         }),
       (wrapSecret) => Effect.sync(() => wrapSecret.fill(0))
     );

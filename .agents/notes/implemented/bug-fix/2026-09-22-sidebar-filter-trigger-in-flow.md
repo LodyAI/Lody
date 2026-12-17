@@ -8,7 +8,7 @@ Translation: current
 ## Abstract
 
 The desktop sidebar filter trigger was a single absolutely-positioned
-`SidebarFilterPopover` overlaid on whichever section header rendered first,
+`SidebarFilterMenu` overlaid on whichever section header rendered first,
 with invisible placeholder spans reserving space. Its alignment depended on
 three unstated constants (the `h-7` header row, the `pt-1` wrapper offset, and
 the placeholder box) staying in sync, and they had silently drifted: the glyph
@@ -21,7 +21,7 @@ this replaces the overlay's original reason to exist.
 
 ## Decision
 
-`loro-app-sidebar` creates one `SidebarFilterPopover` element with controlled
+`loro-app-sidebar` creates one `SidebarFilterMenu` element with controlled
 `open`/`onOpenChange` and renders it in the first local-project section
 header (or the GitHub Worktrees / Chats headers when those are first). When a
 filter removes every Workspace section, `topContent` stays absent so the empty
@@ -38,7 +38,7 @@ for the slots LoroSidebar owns — the Pinned and Updated list headers. Gating
 stays mutually exclusive, so exactly one mount point exists per render.
 `LoroSidebar` keeps a local uncontrolled fallback for direct consumers that do
 not pass the prop (stories). The overlay wrapper and both placeholder sizes are
-deleted. `SidebarFilterPopover` accepts optional controlled `open` props and
+deleted. `SidebarFilterMenu` accepts optional controlled `open` props and
 otherwise keeps its internal state, so the mobile footer instance is unchanged.
 
 Every header action render site insets the action `mr-2`/`pr-2` — the

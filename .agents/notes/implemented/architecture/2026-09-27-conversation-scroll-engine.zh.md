@@ -19,7 +19,7 @@ Virtua fork 和 `use-sticky-scroll` 两个状态机都会写 `scrollTop`，彼�
 确认了旧路径的停滞（缓存阅读偏移叠加视口上方超出 overscan 的展开）；在真实 Chromium 中，引擎在打开、滚轮滚动和切换
 3,000 turn 对话时每一帧都有覆盖。上线时尚未验证：桌面应用、iOS 真机和长对话性能剖析。
 最初接受的 iOS 代价是布局补偿会结束惯性滚动。现在，对支持原生 `scrollend` 的 iOS 宿主，
-触摸滚动期间的内容增长通过仅正方向的原点位移避免写入；收缩及旧宿主仍立即补偿，见文末当前行为。
+触摸滚动和回弹期间的内容增长和收缩都通过带符号的原点位移避免写入；只有靠近顶部的收缩仍立即补偿，见文末当前行为。
 开源桌面端运行在 Chromium 上，不受影响。评审：2026-09-27，Codex（GPT-6 Astra）五轮，Claude 会话 `dfd4a856` 三轮。
 
 ## 问题
@@ -63,7 +63,7 @@ spacer 可见时若上方内容变高，Chromium 可能自行调整 `scrollTop`�
 
 相关修复：#674、#695、#856、#888、#896、#940、#945。
 
-- **风险被点名过，但只针对揭示之后。**[keyed fork 笔记](../../implemented/architecture/2026-09-24-virtua-keyed-fork.zh.md)
+- **风险被点名过，但只针对揭示之后。**keyed fork 笔记
   否决了持续的第二写入方，因为它"会撤销一个 scroll 事件尚未到达的程序化跳变"。揭示前的重放
   （#896，被带入 #940）正是这种写入方，#945 没有重新审视它；#940 与 #945 同日合并。
 - **没有测试把相互作用的部分放在一起。**hook 测试的 mock handle 把 `scrollOffset` 映射到 DOM，
@@ -759,10 +759,8 @@ PR: [#1342](https://github.com/LodyAI/Lody/pull/1342).
 变化时缓存已经位移的 DOM 矩形。增长改变逻辑坐标，即使物理位置未变也会重新报告范围；
 归并前后逻辑坐标保持不变。原生输入判断仍使用物理坐标。
 
-在 `scrollend`、触摸取消、导航或物理位置到顶时，引擎恢复原点，按阅读锚点补偿。
-到顶时必须立即归并位移，让更早的历史仍可到达。内容收缩仍立即写入；反向位移会
-产生此前否决的顶部空洞。点击在实际对话移动前不会启用位移。不支持 `scrollend` 的旧版
-宿主仍立即补偿，不用空闲计时器猜测惯性结束。新的单指触摸接住惯性时保留已有位移；实际移动依据只用于开始位移，不用于决定是否保留。
+手势在正常范围内结束、触摸取消或导航时，引擎恢复原点，按阅读锚点补偿。内容收缩同样延期；
+手势结束和到顶的处理见[双向触摸位移](#双向触摸位移2026-12-01)。点击在实际对话移动前不会启用位移。新的单指触摸接住惯性时保留已有位移；实际移动依据只用于开始位移，不用于决定是否保留。
 未移动的抬手或取消在松手后归并。桌面宿主保留现有补偿路径。
 
 模型和 React 适配器回归覆盖重复增长不写滚动位置、阅读锚点、滚动结束归并、到顶、跳转、
@@ -778,3 +776,78 @@ PR: [#1342](https://github.com/LodyAI/Lody/pull/1342).
 松手后插入 536px 历史前缀会触发一次补偿，此后原生惯性继续移动 0px；最终控制器启用
 该能力后，惯性阶段没有补偿写入，增长后继续移动 632px。同一 XCTest 断言关闭能力为
 RED、开启为 GREEN。这验证滚动引擎的原生惯性，不代表完整移动产品或实体设备验收。
+
+## 双向触摸位移（2026-12-01）
+
+在 iOS 上向上快速滑动长对话时，惯性会突然停住，而不是逐渐减速。未水合的消息先以占位行渲染，
+其估算高度（`estimatePlaceholderHeight`）高于许多水合后的实际高度；例如长用户提示词按最多
+十二行估算，实际折叠在 "Show more" 后只显示七行。因此滑动中水合的上方消息会变矮。收缩仍通过
+`scrollBy` 写入，而 WebKit 适配器为写入提交的 `overflow-y: hidden` 会在每次写入时结束惯性。
+
+**决定。** 原点位移改为带符号。已确认的触摸阅读中，上方收缩时把行容器下移收缩量（正的顶部
+margin），不写滚动位置，并与同一次位移中的增长相抵。`scrollend`、取消、导航和隐藏照旧归并。
+负位移会在内容原点和位移后的第一行之间留出空隙；引擎保证该空隙始终位于视口上方至少一个
+overscan（`ENGINE_OVERSCAN_PX`）之外。若收缩会让空隙更近，则立即写入并连同已有位移一起归并；
+滚动事件让阅读位置进入该距离时也会归并位移（`origin-boundary`）。因此剩余的惯性中断只发生在
+已加载顶部的一个 overscan 之内。视口永远看不到空隙，覆盖引理在位移坐标中成立。
+
+**备选方案。** 调研的三个库都在 iOS 滚动期间延期两个方向的修正，并在滚动结束时写回：
+Virtua 0.56（`store.ts` 的 `pendingJump`）、react-virtuoso 4.18（作为列表 `marginTop` 的
+`deviation`）和 TanStack Virtual 3.19（`_holdOffset`）。Virtua 和 react-virtuoso 接受顶部空隙，
+TanStack 在元素到顶时写回。此前否决无条件延期，依据是视口内没有已挂载行的反例；overscan 约束
+排除了该反例，因为空隙永远不会进入已挂载窗口的范围。只修正占位估算未被采纳为修复：字体、图片
+或视口宽度带来的任何估算误差仍会结束惯性，更好的估算只能减少需要位移的次数。
+
+**验证。** 模型测试（`tests/conversation-scroll-engine.test.ts`）覆盖收缩延期与滚动结束归并、
+增长与收缩相抵、穿过高估历史的向上惯性（接近顶部前不写入且从不露出空隙）、空隙进入 overscan
+前的归并，以及靠近顶部的收缩立即写入。React 适配器回归
+（`tests/engine-conversation-scroller.test.tsx`）固定正 margin、未位移的 handle 与 `onScroll`
+坐标以及滚动结束后的恢复。浏览器回归（`tests/e2e/conversation-scroll-engine.spec.ts`）在
+Chromium 和 WebKit 的真实 CSS 布局中覆盖两个方向；其收缩用例在旧控制器上两个引擎都失败。
+在 iOS 26.5 的 iPhone 17 Pro 模拟器上，运行旧版生产控制器和补偿 helper 的 WKWebView
+测试壳由 XCUITest 原生甩动驱动：阅读位置上方一行从 300px 缩到 200px 时，触发一次 −100px
+写入，此后到 `scrollend` 原生惯性移动 0px；同样的甩动不缩小时继续移动 189px。本控制器下同样的收缩在惯性期间没有写入：
+向上甩继续移动 182px（对照 189px），翻向更早历史继续移动 219px（对照 222px），位移在
+`scrollend` 时以一次写入归并。实体设备的惯性验收仍未完成。
+
+**移植的 TanStack Virtual 用例。** TanStack Virtual 的 virtual-core 测试（`ios-deferral`、
+`ios-gesture`、`prepend-hold`，提交 `d4a079b`）覆盖了第一版遗漏的情况。这些场景现在针对本引擎
+运行，引擎按它们处理：
+
+- 元素回弹越界时不写入。WebKit 会丢弃这类写入，回弹可能卡住；回弹期间的变化同样改为原点位移，
+  在越界处结束的手势由第一个回到正常范围的滚动事件归并。
+- 手势期间到达物理顶部不再归并位移；在顶部回弹时插入的历史先保持，手势结束时一次写入。增长位移
+  上方更早的历史在这次写入后可到达。
+- 跟随意图在手势期间保留已有位移，不中途归并。
+- 归并收缩位移时先写入再去掉空隙，因为先去掉空隙会缩小滚动范围，写入前位置就被截断。
+- 对话有移动后的 `touchcancel` 与 `touchend` 一样结束拖动，因为 iOS 可能只发 `touchcancel`。
+  触摸监听在捕获阶段运行，行阻止冒泡也不会隐藏手势。
+- 不支持原生 `scrollend` 的宿主现在也启用位移。这取代了此前"不用空闲计时器猜测惯性结束"的规则，
+  因为这些宿主原本在第一次补偿时就结束每次惯性。适配器的触摸尾段在最后一个滚动事件后 150ms、
+  且元素也停止移动时结束手势；拖动的第一帧惯性若在尾段关闭后 1 秒内到达，会重新打开尾段，点击
+  不会打开这个窗口。尾段只结束输入，从不重试布局。
+
+TanStack 对惯性中命令的处理（iOS 27、Android）、WebKit 滚轮保持和桌面回弹保持没有移植：它们依赖
+延后若干帧的写入，或依赖不做原点位移的桌面宿主。模型用例在 `tests/conversation-scroll-engine.test.ts`，
+适配器用例在 `tests/engine-conversation-scroller.test.tsx`。
+
+PR：[#3630](https://github.com/LodyAI/Lody/pull/3630)。
+
+## 显式触摸与位移状态机（2026-12-05）
+
+**故障。** 在移动端 Safari / WKWebView 上，向上滚动并水合增长中的长对话时，对话可能卡在中间某个位置且后续所有向上滑动都无法继续上滚。阅读位置上方的内容增长会累积正原点位移（`contentShift > 0`、`marginTop = -contentShift`），使 `[0, contentShift)` 的逻辑历史位于物理 `scrollTop = 0` 之上而无法直接滚动到达。在声明支持 `onscrollend` 的宿主上，当拖动或惯性到达物理 `scrollTop = 0` 后，松手时若 `touchScrolled = true`，引擎进入 `momentum = true` 且未启动超时看门狗；由于在 `scrollTop = 0` 处（或位移小于浏览器 touch slop、或零速停住后松手）不会发生实际滚动，浏览器按规范不会触发 `scrollend`，后续每次向上滑动都会在 `scrollTop = 0` 重新进入 `touchActive → momentum`，导致正位移永久无法归并。快速连续上滑（间隔小于 150ms）也会在不支持 `scrollend` 的宿主上反复取消尾段计时器而锁死。
+
+同一套隐式状态机还存在四个关联缺陷：
+
+- `isSettled()` 仅在位移后坐标系检查 `targetScrollTop()`，忽略了待归并的原点位移。
+- `writePhase` 写入后若触发 `requestCoverageCommit(tx)`，未刷新 `tx.sampled` 与 `tx.logicalSampled`，补充提交可能对同一次相对补偿重复执行 `scrollBy`。
+- 不支持原生 `scrollend` 的宿主在 `origin-settle` 写入前打开 `lateFlingUntil`，使自身程序化归并产生的 `scroll` 事件被误判为迟到惯性而重新置位 `momentum = true`；外部输入与命令也没有取消尾段与迟到窗口。
+- `decideOriginShift` 仅按 `logicalSampled` 而非 `min(logicalSampled, target)` 检查负位移空隙，导致 `follow` 模式下上方收缩写入可能将视口带入前部空隙。
+
+**决定。** 将分散在 `controller.ts` 与 `engine-conversation-scroller.tsx` 的 13 个松散输入/尾段状态字段替换为 `packages/components/src/lib/conversation-scroll/input-state.ts` 中的显式可辨别联合状态机与纯状态转移函数：
+
+- `InputState`（`idle | pointer | settling | discrete | touch-dragging | touch-momentum`）取代 `pointerHeld`、`touchActive`、`momentum`、`readerInput`、`readerInputFrame`、`gesture`、`momentumStats`、`compensationPendingCheck` 和 `scrolledSinceCompensation`。
+- `TouchAdapterState`（`idle | dragging | momentum-tail | late-fling-window`）与全函数 `stepTouchAdapter` 取代 `touchOrigin`、`touchScrolled`、`tail` 和 `lateFlingUntil`。有界看门狗在**所有**宿主上启用（等待抬手后首个滚动事件或无原生 `scrollend` 时为 150ms；原生 `scrollend` 宿主收到滚动事件后为 300ms 兜底），忽略自身写入回声（`controller.isExpectedScrollEvent()`），在存在待归并位移时不开启 `late-fling-window`，并由外部输入、滚轮、键盘、指针和句柄命令统一取消。
+- `decideOriginShift` 与 `shouldAbsorbPendingShift` 统一裁决位移归并与延期：在正常范围内于物理 `0` 处开始新触摸或持续 `touch-dragging` 触及物理 `0` 时立即归并正位移（同时保留惯性顶部回弹期间 `prepend-hold` 零写入语义）；负位移空隙约束同时检查 `min(logicalSampled, target)`；存在待归并位移时 `isSettled()` 返回 `false`。
+
+**验证。** `tests/conversation-scroll-engine.test.ts` 新增基于生产代码 `stepTouchAdapter`、`decideOriginShift` 与 `shouldAbsorbPendingShift` 的穷举显式状态模型检验器，分别覆盖 `nativeScrollEnd = true` 与 `false` 两种宿主。对全部可达状态证明：（P1）适配器与控制器耦合不变式；（P2）正常范围内永不出现前部空隙（验证期间据此发现并修复了 `follow` 模式收缩进入空隙的缺陷）；（P3）可保留的相对更新在越界回弹期间零程序化写入；（P4）物理坐标始终合法；（P5）自身写入回声永不重激活惯性；（P6）即使浏览器永不触发 `scrollend`，所有非拖动状态也在有限步内收敛至 `(idle, shift = 0)` 且无静默环；（P7）对任意 `logicalPos > 0` 的正常范围可达状态，单次向上触摸拖动（含物理 `0` 处 0ms 连续快滑）必然严格减小 `logicalPos`。模型与 React 适配器回归测试同时覆盖上述全部具体故障路径。真机 iOS 手感验收仍不在自动化测试范围内。

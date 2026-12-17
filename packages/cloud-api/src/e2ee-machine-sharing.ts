@@ -56,7 +56,7 @@ export type E2eeMachineSharingRequests = {
       previousDigest: string | null;
       /** Lowercase hex16, persisted with the exact original before the first attempt. */
       requestId: string;
-      /** Content-v0 doc-update, fixed machine-sharing AAD domain, at most 262287 decoded bytes. */
+      /** Content-v1 doc-update, fixed machine-sharing AAD domain, at most 262319 decoded bytes. */
       frameHex: string;
     };
 };

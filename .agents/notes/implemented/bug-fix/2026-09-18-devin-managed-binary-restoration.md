@@ -16,7 +16,7 @@ targets; using a user-managed Devin version remains available through Custom ACP
 ## Decision
 
 This decision partially replaces the launch choice in
-[Devin runs the user's local CLI](../simplification/2026-09-16-devin-local-runtime.md). Removing
+Devin runs the user's local CLI. Removing
 Devin from `LOCAL_REGISTRY_AGENTS` stops the generator from discarding its upstream distribution.
 The generated catalog therefore classifies Devin as `binary`, which already has the required
 behavior across the product:

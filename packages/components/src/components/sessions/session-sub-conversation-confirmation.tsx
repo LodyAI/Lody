@@ -8,6 +8,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
@@ -106,6 +107,9 @@ function useConfirmedSessionAction<Args extends unknown[]>(
 ): (sessionId: SessionId, confirm: boolean, ...args: Args) => Promise<boolean> {
   const store = useStore();
   const requestConfirmation = useConfirmationRequest(action);
+  // Callers pass an inline `run`; keeping the returned action stable lets every
+  // memoized sidebar row that receives it skip re-rendering with its owner.
+  const runRef = useLatestRef(run);
   return useCallback(
     async (sessionId: SessionId, confirm: boolean, ...args: Args) => {
       const runtime = store.get(activeWorkspaceRuntimeAtom);
@@ -118,15 +122,15 @@ function useConfirmedSessionAction<Args extends unknown[]>(
               isSessionWorking(store.get(lodyPresenceStatesAtom), store.get(lodyPresenceNowMsAtom))
             );
       if (summary.count === 0 && !confirm) {
-        await run(sessionId, false, ...args);
+        await runRef.current(sessionId, false, ...args);
         return true;
       }
       const choice = await requestConfirmation(summary);
       if (choice === null) return false;
-      await run(sessionId, choice === 'tree', ...args);
+      await runRef.current(sessionId, choice === 'tree', ...args);
       return true;
     },
-    [run, requestConfirmation, store]
+    [requestConfirmation, runRef, store]
   );
 }
 
@@ -246,6 +250,21 @@ export function SessionSubConversationConfirmationView({
   onAnswer: (choice: SubConversationChoice) => void;
 }) {
   const { t } = useTranslation();
+  const returnTarget = useRef<{ row: HTMLElement; scope: HTMLElement; index: number } | null>(null);
+  const wasOpen = useRef(false);
+  if (pending && !wasOpen.current) {
+    const row = document.activeElement?.closest<HTMLElement>('[data-scope-item]');
+    const scope = row?.closest<HTMLElement>('[data-focus-scope]');
+    returnTarget.current =
+      row && scope
+        ? {
+            row,
+            scope,
+            index: Array.from(scope.querySelectorAll('[data-scope-item]')).indexOf(row),
+          }
+        : null;
+  }
+  wasOpen.current = pending !== null;
   // Keep the last counts while the dialog animates out.
   const shown = useRef(pending);
   if (pending) shown.current = pending;
@@ -284,7 +303,20 @@ export function SessionSubConversationConfirmationView({
       }}
     >
       {/* The plain question focuses Archive so Enter confirms; Esc cancels. */}
-      <AlertDialog.Content initialFocus={count === 0 ? () => plainConfirmRef.current : undefined}>
+      <AlertDialog.Content
+        initialFocus={count === 0 ? () => plainConfirmRef.current : undefined}
+        finalFocus={() => {
+          const target = returnTarget.current;
+          if (!target || target.row.isConnected || !target.scope.isConnected) return true;
+          const rows = Array.from(
+            target.scope.querySelectorAll<HTMLElement>('[data-scope-item]')
+          ).filter(
+            (row) =>
+              row.closest('[data-focus-scope]') === target.scope && !row.hasAttribute('disabled')
+          );
+          return rows[Math.min(target.index, rows.length - 1)] ?? target.scope;
+        }}
+      >
         <AlertDialog.Header>
           {count === 0 ? (
             <>

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
+import { isShortIntervalForCloudRecurrence } from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
   SCHEDULE_CUSTOM_HOURS_MAX,
   SCHEDULE_CUSTOM_MINUTES_MAX,
@@ -99,6 +100,14 @@ const styles = stylex.create({
     '@media (hover: hover)': { ':hover': { textDecorationLine: 'underline' } },
     ':disabled': { opacity: control.disabledOpacity },
   },
+  shortIntervalNote: {
+    margin: 0,
+    paddingInline: themeSpace[3.5],
+    paddingBottom: themeSpace[2],
+    fontSize: '0.82em',
+    lineHeight: 1.4,
+    color: themeColors.statusWarning,
+  },
   // In Chromium the indicator also opens the picker; hiding it leaves only
   // the editable segments for both time and date-time fields.
   manualTimeInput: {
@@ -191,6 +200,7 @@ export function ScheduleRecurrenceEditor({
   now,
   timeZone,
   disabled,
+  targetIsCloudMachine = false,
 }: {
   value: ScheduleRecurrence;
   onChange: (next: ScheduleRecurrence) => void;
@@ -201,6 +211,7 @@ export function ScheduleRecurrenceEditor({
    */
   timeZone: string;
   disabled?: boolean;
+  targetIsCloudMachine?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const kindLabels: Record<Exclude<ScheduleRecurrenceKind, 'unsupported'>, string> = {
@@ -382,6 +393,14 @@ export function ScheduleRecurrenceEditor({
                 </Select.Root>
               </div>
             </PropertyRow>
+            {targetIsCloudMachine && isShortIntervalForCloudRecurrence(value) ? (
+              <p role="note" {...stylex.props(styles.shortIntervalNote)}>
+                {t(
+                  'schedules.cloudMachineShortIntervalHint',
+                  'Cloud machines sleep automatically after 5 minutes of idle time. Intervals under 10 minutes will keep this cloud machine running continuously.'
+                )}
+              </p>
+            ) : null}
           </Reveal>
         ) : null}
 

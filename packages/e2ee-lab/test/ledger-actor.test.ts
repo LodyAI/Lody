@@ -1,10 +1,10 @@
 import { runOwnedChild } from './native-child';
 import { writeFileSync } from 'node:fs';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
+import { xwingPk } from './ledger-fixture';
 import { prepareDeviceAdmission } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import type { LedgerSubmissionStream } from '@lody/e2ee-core/adapters/loro-streams';
@@ -19,34 +19,17 @@ import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeLabHttpHost } from '../src/platform/host';
 import { openLabExistingWorkspace } from '../src/platform/workspace-session';
 import { makeLabLedgerActor } from '../src/platform/ledger-actor';
-import { fixture, options } from './ledger-fixture';
+import { appendedRecord, fixture, options, recordOnly } from './ledger-fixture';
 import { generateDevice, exportDevice } from '../src/platform/device';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 async function admission(f: Awaited<ReturnType<typeof fixture>>) {
-  const key = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, 61),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = ok(
-    Bytes.signingPublicKey(
-      new Uint8Array(createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32))
-    )
-  );
   return Effect.runPromise(
     prepareDeviceAdmission({
       genesis: f.anchor,
       membershipId: f.membership,
-      encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(62))),
       kind: 'personal',
-      signer: {
-        publicKey,
-        sign: (message) =>
-          Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-      },
+      signer: testDevice(61).ledgerSigner,
     })
   );
 }
@@ -57,14 +40,13 @@ it('uses public proposal/signing and unchanged P09; an unacknowledged result for
   const f = await fixture();
   try {
     const command = await admission(f);
-    const originals = [...f.records];
+    const originals: Uint8Array[] = [...f.records];
     let signs = 0;
     const stream = {
       read: f.sdk.read.bind(f.sdk),
       appendCas: async (input: Parameters<LedgerSubmissionStream['appendCas']>[0]) => {
-        const output = await f.sdk.appendCas(input);
-        if (output.ok && output.result.kind === 'ok')
-          originals.push(new Uint8Array(input.part.body.subarray(4)));
+        const output = await f.sdk.appendCas(recordOnly(input));
+        if (output.ok && output.result.kind === 'ok') originals.push(appendedRecord(input));
         return output;
       },
     };
@@ -76,19 +58,20 @@ it('uses public proposal/signing and unchanged P09; an unacknowledged result for
             stream,
             journalPath: join(f.dir, 'pending.sqlite'),
             checkpoint: () => Effect.sync(() => checkpoint(originals)),
-            signer: {
-              publicKey: f.owner.publicKey,
-              sign: (message) => {
+            signer: f.owner,
+            ledgerSigner: {
+              ...f.owner.ledgerSigner,
+              signControl: (ctx, message) => {
                 signs++;
-                return f.owner.sign(message);
+                return f.owner.ledgerSigner.signControl(ctx, message);
               },
             },
           });
-          const result = yield* actor.execute(command);
+          const result = yield* actor.execute(command.command, command.evidence);
           expect(result.outcome).toBe('Committed');
           expect(signs).toBe(1);
-          expect((yield* actor.current()).view.length).toBe(3);
-          const blocked = yield* Effect.result(actor.execute(command));
+          expect((yield* actor.current()).view.length).toBe(4);
+          const blocked = yield* Effect.result(actor.execute(command.command, command.evidence));
           expect(Result.isFailure(blocked)).toBe(true);
           expect(signs).toBe(1);
           yield* actor.acknowledge(result);
@@ -99,7 +82,7 @@ it('uses public proposal/signing and unchanged P09; an unacknowledged result for
     expect(
       ok(verifyLedger({ anchor: f.anchor, records: originals, checkpoint: checkpoint(originals) }))
         .length
-    ).toBe(3);
+    ).toBe(4);
   } finally {
     await f.close();
   }
@@ -108,15 +91,15 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
   const f = await fixture();
   try {
     const command = await admission(f);
-    const originals = [...f.records];
+    const originals: Uint8Array[] = [...f.records];
     let signs = 0;
     let failFeed: () => void = () => {};
     const stream = {
       read: f.sdk.read.bind(f.sdk),
       appendCas: async (input: Parameters<LedgerSubmissionStream['appendCas']>[0]) => {
-        const output = await f.sdk.appendCas(input);
+        const output = await f.sdk.appendCas(recordOnly(input));
         if (output.ok && output.result.kind === 'ok') {
-          originals.push(new Uint8Array(input.part.body.subarray(4)));
+          originals.push(appendedRecord(input));
           failFeed();
         }
         return output;
@@ -130,11 +113,12 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
             stream,
             journalPath: join(f.dir, 'pending.sqlite'),
             checkpoint: () => Effect.sync(() => checkpoint(originals)),
-            signer: {
-              publicKey: f.owner.publicKey,
-              sign: (message) => {
+            signer: f.owner,
+            ledgerSigner: {
+              ...f.owner.ledgerSigner,
+              signControl: (ctx, message) => {
                 signs++;
-                return f.owner.sign(message);
+                return f.owner.ledgerSigner.signControl(ctx, message);
               },
             },
           });
@@ -146,11 +130,15 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
                 'CREATE TRIGGER deny_feed BEFORE UPDATE ON feed_meta BEGIN SELECT RAISE(IGNORE); END'
               );
             };
-            expect(Result.isFailure(yield* Effect.result(actor.execute(command)))).toBe(true);
+            expect(
+              Result.isFailure(
+                yield* Effect.result(actor.execute(command.command, command.evidence))
+              )
+            ).toBe(true);
             // The unchanged P09 terminal row remains present while feed/cursor stays older.
-            const result = { outcome: 'Committed' as const, record: originals[2]! };
+            const result = { outcome: 'Committed' as const, record: originals[3]! };
             expect(Result.isFailure(yield* Effect.result(actor.acknowledge(result)))).toBe(true);
-            expect((yield* actor.current()).view.length).toBe(2);
+            expect((yield* actor.current()).view.length).toBe(3);
             db.exec('DROP TRIGGER deny_feed');
             expect(signs).toBe(1);
           } finally {
@@ -181,8 +169,8 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
     );
     expect(JSON.parse(stdout)).toEqual({
       outcome: 'Committed',
-      record: Buffer.from(originals[2]!).toString('hex'),
-      length: 3,
+      record: Buffer.from(originals[3]!).toString('hex'),
+      length: 4,
       empty: true,
     });
   } finally {
@@ -192,7 +180,7 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
 
 it('opens an admitted workspace through actual HTTP/public SDK, cleans failed acquisition before retry and reopens durable state in another process', async () => {
   const f = await fixture();
-  const originals = f.records.map((r) => new Uint8Array(r));
+  const originals: Uint8Array[] = f.records.map((r) => new Uint8Array(r));
   const currentView = () =>
     ok(verifyLedger({ anchor: f.anchor, records: originals, checkpoint: checkpoint(originals) }));
   try {
@@ -219,8 +207,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
         genesis: f.anchor,
         membershipId: f.membership,
         kind: 'personal',
-        encryptionPublicKey: tablet.enc,
-        signer: tablet,
+        signer: tablet.ledgerSigner,
       })
     );
     await Effect.runPromise(
@@ -255,6 +242,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
           });
           const gateway = yield* makeLabControlGateway({
             quotaPath: join(f.dir, 'ledger-quota.sqlite'),
+            snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
             genesis: f.anchor,
             now: () => 0,
             checkpoint: () => Effect.sync(() => checkpoint(originals)),
@@ -263,8 +251,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               read: remote.read.bind(remote),
               appendCas: async (input) => {
                 const out = await remote.appendCas(input);
-                if (out.ok && out.result.kind === 'ok')
-                  originals.push(new Uint8Array(input.part.body.subarray(4)));
+                if (out.ok && out.result.kind === 'ok') originals.push(appendedRecord(input));
                 return out;
               },
             },
@@ -344,14 +331,14 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             mode: 'open',
             expected: { head: hashRecordBytes(f.genesis), length: 1 },
           });
-          expect((yield* session.control.current()).view.length).toBe(2);
+          expect((yield* session.control.current()).view.length).toBe(3);
           const exposed = session.genesisRecord();
           exposed.fill(0);
           expect(session.genesisRecord()).toEqual(f.genesis);
-          const result = yield* session.control.execute(command);
+          const result = yield* session.control.execute(command.command, command.evidence);
           expect(result.outcome).toBe('Committed');
           const saved = yield* session.control.current();
-          expect(saved.view.length).toBe(3);
+          expect(saved.view.length).toBe(4);
           expect(saved.view.head.equals(checkpoint(originals).head)).toBe(true);
           yield* session.control.acknowledge(result);
           const healthyPath = join(f.dir, 'healthy-feed.sqlite');
@@ -435,7 +422,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             // Another simultaneously live owner uses its own database and real route.
             const other = yield* healthy.control.refresh();
             expect(other.view.head.equals(saved.view.head)).toBe(true);
-            expect(other.view.length).toBe(3);
+            expect(other.view.length).toBe(4);
             expect(persisted(healthyPath)).toEqual(healthyBefore);
             const faultManifest = join(f.dir, `${scenario}-child.json`);
             const head = Buffer.from(saved.view.head.toBytes()).toString('hex');
@@ -459,7 +446,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               faultManifest,
             ]);
             expect(JSON.parse(reopened)).toEqual({
-              length: 3,
+              length: 4,
               head,
               offset: saved.offset,
               pending: false,
@@ -481,7 +468,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               journalPath: join(f.dir, 'healthy-journal.sqlite'),
               anchor: org,
               head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
-              length: 3,
+              length: 4,
               offset: (yield* session.control.current()).offset,
               device: tabletFixture,
             }),
@@ -495,7 +482,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
           ]);
           expect(JSON.parse(tabletOutput)).toEqual({
             device: Buffer.from(tablet.publicKey.toBytes()).toString('hex'),
-            length: 3,
+            length: 4,
             head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
             offset: saved.offset,
             pending: false,
@@ -513,7 +500,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               journalPath,
               anchor: org,
               head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
-              length: 3,
+              length: 4,
               offset: saved.offset,
             })
           );
@@ -524,7 +511,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             manifest,
           ]);
           expect(JSON.parse(output)).toEqual({
-            length: 3,
+            length: 4,
             head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
             offset: saved.offset,
             pending: false,

@@ -1,10 +1,20 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { SessionMeta } from '@lody/shared';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useAtomValue } from 'jotai';
+import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useSessionFileActions } from '@/hooks/use-session-file-actions';
 import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
-import { useCodeCollabSessionFileProvider } from '@/hooks/use-code-collab-session-file-provider';
+import {
+  useCodeCollabSessionFileProvider,
+  useMachineOnDemandQueriesSupported,
+} from '@/hooks/use-code-collab-session-file-provider';
 import { createAgentFileLinkIndex, type AgentFileLinkIndex } from '@/lib/agent-file-link-index';
 import type { SessionFileProviderEntry } from '@/lib/session-file-provider';
+import { buildSessionFileRootMounts } from '@/lib/session-file-root-mounts';
+import {
+  checkMultiRootSessionPaths,
+  createFileLinkPathCheckController,
+} from '@/lib/code-collab-on-demand';
 import { describeCodeCollabError, warnCodeCollab } from '@/lib/code-collab-debug';
 import { AgentFileLinkContextMenuItemsContext } from '../ai-gui/markdown-renderer';
 import { AgentFileLinkIndexContext } from '../ai-gui/agent-file-link-context';
@@ -73,6 +83,16 @@ export function SessionAgentFileLinkMenuProvider({
   readonly children: ReactNode;
 }) {
   const { buildMarkdownLinkMenuItems } = useSessionFileActions({ session });
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const machineId = session.machineId as MachineId | undefined;
+  const machineOnDemandSupported = useMachineOnDemandQueriesSupported(machineId);
+  const canCheckPathsOnDemand = Boolean(
+    isVisible && machineId && machineOnDemandSupported && runtime?.requestCodeCollabCheckPaths
+  );
+  const mounts = useMemo(
+    () => buildSessionFileRootMounts(session.projectRun),
+    [session.projectRun]
+  );
   const scope = JSON.stringify([
     workspaceId,
     session.id,
@@ -80,13 +100,81 @@ export function SessionAgentFileLinkMenuProvider({
     session.parentSessionId,
   ]);
   const [requestedScope, setRequestedScope] = useState<string>();
-  const index = useMemo(() => createAgentFileLinkIndex(() => setRequestedScope(scope)), [scope]);
+  const canCheckOnDemandRef = useRef(canCheckPathsOnDemand);
+  canCheckOnDemandRef.current = canCheckPathsOnDemand;
+  const checkDepsRef = useRef({
+    runtime,
+    machineId,
+    sessionId: session.id as SessionId,
+    ownerSessionId: (session.parentSessionId ?? session.id) as SessionId,
+    mounts,
+  });
+  checkDepsRef.current = {
+    runtime,
+    machineId,
+    sessionId: session.id as SessionId,
+    ownerSessionId: (session.parentSessionId ?? session.id) as SessionId,
+    mounts,
+  };
+
+  const { index, controller } = useMemo(() => {
+    let nextIndex!: AgentFileLinkIndex;
+    const nextController = createFileLinkPathCheckController({
+      canCheckOnDemand: () => canCheckOnDemandRef.current,
+      checkPaths: async (batch) => {
+        const {
+          runtime: activeRuntime,
+          machineId: activeMachineId,
+          sessionId,
+          ownerSessionId,
+          mounts: activeMounts,
+        } = checkDepsRef.current;
+        const checkFn = activeRuntime?.requestCodeCollabCheckPaths;
+        if (!activeMachineId || !checkFn) return { existing: [], checkedMissing: [] };
+        return await checkMultiRootSessionPaths({
+          paths: batch,
+          mounts: activeMounts,
+          checkRoot: (rootId, requestPaths) =>
+            checkFn(
+              activeMachineId,
+              {
+                sessionId,
+                ...(rootId === undefined ? {} : { rootId }),
+                paths: [...requestPaths],
+              },
+              { ownerSessionId }
+            ),
+          onRootError: (_rootId, error) => {
+            warnCodeCollab('conversation file-link check-paths failed', {
+              sessionId,
+              error: describeCodeCollabError(error),
+            });
+          },
+        });
+      },
+      onConfirmed: (verified) => nextIndex.addExistingPaths(verified),
+      onRequireLegacyFallback: () => setRequestedScope(scope),
+    });
+    nextIndex = createAgentFileLinkIndex((relativePath) => nextController.observe(relativePath));
+    return { index: nextIndex, controller: nextController };
+  }, [scope]);
+
+  useEffect(() => () => controller.dispose(), [controller]);
+
+  useEffect(() => {
+    if (canCheckPathsOnDemand) {
+      controller.scheduleUnchecked();
+    }
+  }, [canCheckPathsOnDemand, controller]);
+
+  const shouldMountLegacyFlockSource =
+    isVisible && requestedScope === scope && !canCheckPathsOnDemand;
 
   return (
     <AgentFileLinkContextMenuItemsContext.Provider value={buildMarkdownLinkMenuItems}>
       <AgentFileLinkIndexContext.Provider value={index}>
         {children}
-        {isVisible && requestedScope === scope ? (
+        {shouldMountLegacyFlockSource ? (
           <FileLinkIndexSource session={session} workspaceId={workspaceId} index={index} />
         ) : null}
       </AgentFileLinkIndexContext.Provider>

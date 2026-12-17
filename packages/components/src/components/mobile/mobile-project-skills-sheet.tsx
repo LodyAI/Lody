@@ -3,8 +3,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion } from 'framer-motion';
 import { formatDistanceToNow, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import {
   AlertCircle,
   Boxes,
@@ -434,7 +433,7 @@ export function MobileProjectSkillsSheet({
             <DrawerTitle
               {...stylex.props(sheetSurface.title, sheetSurface.titleCentered, styles.title)}
             >
-              {detail ? detail.skill.name : title}
+              {detail ? (detail.skill.displayName ?? detail.skill.name) : title}
             </DrawerTitle>
             <DrawerClose asChild>
               <button
@@ -447,7 +446,7 @@ export function MobileProjectSkillsSheet({
             </DrawerClose>
           </header>
           <DrawerDescription {...stylex.props(sheetSurface.srOnly)}>
-            {detail ? detail.skill.name : title}
+            {detail ? (detail.skill.displayName ?? detail.skill.name) : title}
           </DrawerDescription>
 
           <div {...stylex.props(styles.pane)}>
@@ -539,7 +538,7 @@ export function MobileProjectSkillsBody({
   onViewDetail,
 }: MobileProjectSkillsBodyProps) {
   const { t, i18n } = useTranslation();
-  const locale: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const totalSkills = useMemo(
     () => groups.reduce((sum, group) => sum + group.skills.length, 0),
     [groups]
@@ -701,7 +700,7 @@ function MobileSkillGroup({
 function SkillLabel({ skill }: { skill: ProjectSkill }) {
   return (
     <div {...stylex.props(styles.skillLabel)}>
-      <span {...stylex.props(styles.skillName)}>{skill.name}</span>
+      <span {...stylex.props(styles.skillName)}>{skill.displayName ?? skill.name}</span>
       {skill.version ? <SkillVersionBadge version={skill.version} size="sm" /> : null}
       {skill.isSymlink ? <SkillSymlinkBadge symlinkTarget={skill.symlinkTarget} size="sm" /> : null}
     </div>
