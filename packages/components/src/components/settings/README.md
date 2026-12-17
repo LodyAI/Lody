@@ -244,11 +244,19 @@ Sorbet configures per conversation.
 
 ## MCP server rows
 
-Every MCP row, official or custom, shows the same three things: which of the
-viewer's machines loaded the server (`MachineStack`), this machine's next step
-(`LocalAction`, hidden when viewing another machine's default tab) and the quick
-actions. When a workspace has multiple machines, Settings → MCP offers a machine
-selector (defaulting to the local machine) whose default switches write that
+Settings → MCP reads one machine at a time. The machine selector (local
+machine first, marked "this machine") defaults to the local machine, and
+`openSettings('mcp', { machineId })` from a conversation's "+" menu opens it on
+the machine that conversation runs on. A strip under the selector names that
+machine, says its presence is only machine presence, and states that "Use by
+default" applies to new sessions on that machine. Each row shows only that
+machine's state (`McpHereStatus`; a tool count only when that machine listed
+the tools), this machine's next step (`LocalAction`, only when the local
+machine is selected) and the quick actions. The editor of an existing entry
+(`McpMachineDetail`) leads with the selected machine's result, reason and
+action; other machines, including this machine's sign-in panel when another
+machine is selected, fold into "Other machines", and the shared definition
+folds into "Shared configuration". The default switches write the selected
 machine's Machine Flock `mcpDefault` row (`project > machine > workspace`);
 non-owners view shared machines read-only. `useMachineMcpDefault` gates reads on
 local Machine Flock readiness (never treating an unopened document as "inherits
@@ -262,6 +270,30 @@ entry made from each template is the one shown as that service.
   window saw from its own daemon (a sign-in in progress, a tool listing, a
   status reply) wins over the machine's published `mcpReadiness` row, which
   can predate a sign-in made since. Its unit test pins that order.
+- `deriveMcpAvailability` turns those inputs into one availability: a fresh
+  local probe first, then offline, then machines the viewer does not own
+  (`identity_unverified`), then the published row. "Available" needs a tool
+  listing observed within 24 hours (`stale` after that); a sign-in alone reads
+  "signed in", and a machine that publishes no observations (no
+  `mcpToolDiscovery`, which includes today's Rust daemon) reads "can't confirm
+  yet" with its registered version. No capability proves a daemon cannot
+  mount MCP, so no state claims it.
+  Only "needs sign-in", "expired" and "connection failed" count as blocking.
+- `useMcpTargetAvailability` evaluates the same rule for a composer's or
+  Schedule's execution machine. The "+" menu names that machine once and counts
+  the selection as available, needs attention and unknown
+  (`summarizeMcpSelection`), never folding unknown into a failure; each row
+  carries one short state, with details on hover. Sending or saving with a blocking selection
+  opens `McpSendAttentionDialog`, which keeps the draft and offers settings,
+  continuing without those servers, or continuing anyway. Unknown states never
+  prompt.
+- Sign-in runs only on the local machine through local RPC. Another machine shows
+  `lody mcp auth login|token <entry> --workspace <id>` only when it advertises
+  `mcpLocalAuthentication` v2 (the Node CLI release that added the command), the
+  entry is HTTP, and both ids are plain `[A-Za-z0-9._-]`; otherwise the row says
+  that machine has to sign in on itself and that a sign-in here does not reach it.
+  Why there is no remote sign-in yet is in
+  the [remote authorization proposal](../../../../../.agents/notes/proposed/architecture/2026-12-17-mcp-remote-machine-authorization.md).
 - `use-local-mcp-probes.ts` owns those daemon replies. They are keyed by entry
   and connection fingerprint, so editing a connection starts from nothing, and
   a change of runtime, machine or user drops them and fences replies in flight.
