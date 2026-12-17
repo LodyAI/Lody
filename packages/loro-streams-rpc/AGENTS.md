@@ -52,7 +52,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   CLI request reads keep static `'sse'` plus the watchdog.
 - Only the response dispatcher owns [response retries](README.md#request-deadlines).
   Retain backoff across transport changes. Bound early reads on wake or while
-  awaiting receipts after append. Share deadline probes across pending calls.
+  awaiting receipts after append. Share deadline probes across pending calls
+  and preserve the regular retry schedule when a probe fails.
   Exclude idle subscriptions and honor server retry hints. Advance only after
   handling replies and suppress replayed notifications within a partial page.
 - The CLI owns/listens to the request stream via `src/machine-rpc-server.ts`

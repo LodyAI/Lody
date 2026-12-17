@@ -33,8 +33,10 @@ Server delays still start at failure. A failed probe retains the backoff.
 A ten-second goal request could expire before that next read. Reserve up to two
 seconds (at most a third of the inactivity timeout) for delivery. If needed,
 allow one additional read per ten seconds across the whole stream, at least
-one second after the preceding read started. Recheck pending deadlines before
-reading. A reply, timeout or cancellation removes demand for these reads. Idle
+one second after the preceding read started. Preserve the existing probe and
+background retry times across this extra attempt. Restarting either interval
+could make a concurrent request miss its reply. A new server delay still takes
+precedence. Recheck pending deadlines before reading. A reply, timeout or cancellation removes demand for these reads. Idle
 history watches cannot accelerate retries. Server limits, a prolonged outage or
 concurrent short deadlines can still outlast the shared budget.
 

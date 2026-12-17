@@ -3917,6 +3917,63 @@ describe('machine RPC response live transport fallback', () => {
     }
   );
 
+  it.each(['recover', 'limited', 'cancel'])(
+    'preserves the preview read across a failed goal deadline probe (%s)',
+    async (scenario) => {
+      let failure: Error | undefined = new LoroStreamsGatewayError('unavailable', 503);
+      const h = inputRecoveryHarness(undefined, false, false, () => failure);
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        const goal = h.client.requestSessionGoal({
+          sessionId: 'session-1',
+          action: 'pause',
+          userId: 'user-1',
+        });
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(2_000);
+        const preview = h.client.requestPreviewControl();
+        await h.waitForAppends(2);
+        const limited = scenario === 'limited';
+        if (limited) failure = new LoroStreamsGatewayError('unavailable', 503, undefined, 5_000);
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42', '42']);
+        await vi.advanceTimersByTimeAsync(1_000);
+        failure = undefined;
+        if (scenario === 'cancel') {
+          h.client.stop();
+          await expect(Promise.all([goal, preview])).resolves.toEqual([null, null]);
+          await vi.advanceTimersByTimeAsync(50_999);
+          expect(h.reads).toHaveLength(9);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(h.reads[9]?.offset).toBe('42');
+          return;
+        }
+        await vi.advanceTimersByTimeAsync(limited ? 3_999 : 999);
+        expect(h.reads).toHaveLength(9);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(goal).resolves.toBeNull();
+        expect(h.reads[9]?.offset).toBe('42');
+        const result = {
+          type: 'machine/preview-control_response',
+          machineId: 'machine-1',
+          success: true,
+          runtimeNonce: '00000000-0000-4000-8000-000000000099',
+        };
+        await h.reads[9]!.reply([
+          { jsonrpc: '2.0', ...h.requests[1], rpcVersion: '1', machineId: 'machine-1', result },
+        ]);
+        await expect(preview).resolves.toEqual(result);
+        expect(h.requests.map((r) => r.method)).toEqual([
+          'session/goal',
+          'machine/preview-control',
+        ]);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
   it('shares one deadline probe across short calls and keeps the regular probe budget', async () => {
     const h = inputRecoveryHarness(undefined, false, false, () => new Error('offline'));
     try {

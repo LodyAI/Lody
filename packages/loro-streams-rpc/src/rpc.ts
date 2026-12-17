@@ -2821,6 +2821,7 @@ export class LoroStreamsRpcResponseDispatcher {
   private requestProbe?: (source: 'wake' | 'append' | 'recovery') => void;
   private nextProbeAtMs = 0;
   private nextDeadlineProbeAtMs = 0;
+  private interruptedRetry?: { retryAt: number; probeAt: number; woken: boolean };
   private lastReportedTransport: LoroStreamsLiveTransport | undefined;
   private startedPromise: Promise<void> | null = null;
   private stopped = false;
@@ -3094,11 +3095,16 @@ export class LoroStreamsRpcResponseDispatcher {
       if (stop.aborted) return resolve();
       const failedAt = Date.now();
       const serverAt = failedAt + retryAfterMs;
-      const retryAt = Math.max(failedAt + retryMs, serverAt);
+      const resume = this.interruptedRetry;
+      this.interruptedRetry = undefined;
+      const retryAt = Math.max(resume?.retryAt ?? failedAt + retryMs, serverAt);
       const earliestProbe = Math.max(serverAt, this.nextProbeAtMs);
       const deadlineFloor = Math.max(serverAt, readStartedAt + 1_000, this.nextDeadlineProbeAtMs);
-      let probeAt = Math.max(earliestProbe, readStartedAt + RESPONSE_PROBE_INTERVAL_MS);
-      let woken = false;
+      let probeAt = Math.max(
+        earliestProbe,
+        resume?.probeAt ?? readStartedAt + RESPONSE_PROBE_INTERVAL_MS
+      );
+      let woken = resume?.woken ?? false;
       let timer: ReturnType<typeof setTimeout>;
       const finish = () => {
         clearTimeout(timer);
@@ -3132,6 +3138,7 @@ export class LoroStreamsRpcResponseDispatcher {
           return;
         }
         if (deadlineProbe < next) {
+          this.interruptedRetry = { retryAt, probeAt, woken };
           this.nextDeadlineProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
         } else {
           this.nextProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
@@ -3262,6 +3269,7 @@ export class LoroStreamsRpcResponseDispatcher {
               retryMs = 1_000;
               this.nextProbeAtMs = 0;
               this.nextDeadlineProbeAtMs = 0;
+              this.interruptedRetry = undefined;
               resetAttempted = false;
             }
           },
@@ -3323,7 +3331,7 @@ export class LoroStreamsRpcResponseDispatcher {
         this.reportLiveModeChange();
       }
       await this.waitForResponseRetry(readStartedAt, retryMs, retryAfterMs);
-      retryMs = Math.min(60_000, retryMs * 2);
+      if (!this.interruptedRetry) retryMs = Math.min(60_000, retryMs * 2);
     }
   }
 

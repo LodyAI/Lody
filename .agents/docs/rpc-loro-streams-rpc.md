@@ -209,8 +209,9 @@ and the last processed position. While calls await receipts after append, they
 share early reads with wake and foreground recovery. Without progress, allow
 one early read per ten seconds and one extra per ten seconds if the next read
 would leave too little time for delivery. Measure intervals from read start and
-server delays from failure. Before an early read for pending calls, recheck that
-at least one still needs a reply. Idle history watches keep the regular backoff.
+server delays from failure. A deadline probe retains the ordinary read and
+background retry times, subject to new server delays. Before an early read for
+pending calls, recheck that at least one still needs a reply. Idle history watches keep the regular backoff.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
