@@ -24,8 +24,9 @@ use lody_app_protocol::{
 use lody_client::BlindE2eeBackendFactory;
 use lody_client::today::{TodayCommand, TodayManager};
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientEvent, ClientHostBridge, ClientReply, ClientStartConfig,
-    ExternalDocBridgePort, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+    AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientEvent, ClientHostBridge, ClientReply,
+    ClientStartConfig, ExternalDocBridgePort, LodyClientPort, LodyClientRuntime,
+    LoroE2eeRuntimeEngine,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
@@ -33,6 +34,7 @@ use lody_core::{
     WellKnownDiscoveryDoc,
 };
 use lody_engine::LoroEngineHub;
+use lody_engine::hub::{AtRestKey, AtRestKeyProvider};
 use lody_env::HostEnv;
 use lody_ports::{
     BackendPort, BackendProfile, ClockPort, CloudMachineWakeDecision, CloudMachineWakeRequest,
@@ -1276,14 +1278,29 @@ pub fn disconnected_repo_client_for_tests() -> Arc<RepoClient> {
 pub struct AssembledLodyClientPort {
     runtime: Arc<LodyClientRuntime>,
     today: Arc<TodayManager>,
+    repo_client: Option<Arc<RepoClient>>,
 }
 
 impl AssembledLodyClientPort {
-    /// Wraps `runtime` with a fresh [`TodayManager`] backed by `clock`.
+    /// Wraps `runtime` with a fresh in-memory [`TodayManager`] backed by `clock`.
     pub fn new(runtime: Arc<LodyClientRuntime>, clock: Arc<dyn ClockPort>) -> Self {
         Self {
             runtime,
             today: Arc::new(TodayManager::new(clock)),
+            repo_client: None,
+        }
+    }
+
+    /// Like [`Self::new`], but each `start` binds Today pages to `repo_client` so they persist
+    /// in the workspace namespace (sealed by the E2EE gate) and sync to the profile's Streams.
+    pub fn with_repo_client(
+        runtime: Arc<LodyClientRuntime>,
+        repo_client: Arc<RepoClient>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        Self {
+            repo_client: Some(repo_client),
+            ..Self::new(runtime, clock)
         }
     }
 
@@ -1331,7 +1348,7 @@ fn resolve_today_workspace_id(runtime: &LodyClientRuntime, payload: &Value) -> P
 
 async fn execute_today_command(
     runtime: &LodyClientRuntime,
-    today: &TodayManager,
+    today: &Arc<TodayManager>,
     action: &str,
     payload: Value,
 ) -> PortResult<ClientReply> {
@@ -1362,7 +1379,21 @@ async fn execute_today_command(
         "open_page" => {
             let date = json_str_arg(&payload, "date")?;
             let cached = payload.get("cachedSnapshotBase64").and_then(Value::as_str);
-            serde_json::to_value(today.open_page(&workspace_id, user_id, date, cached)?)
+            let page = if today.has_repo_client() {
+                // A cached snapshot seeds the page before the persisted baseline merges in.
+                if let Some(b64) = cached {
+                    drop(today.open_page(&workspace_id, user_id, date, Some(b64))?);
+                }
+                let synced = today.open_page_synced(&workspace_id, user_id, date).await?;
+                if cached.is_some() {
+                    today.sync_page(&workspace_id, user_id, date).await?
+                } else {
+                    synced
+                }
+            } else {
+                today.open_page(&workspace_id, user_id, date, cached)?
+            };
+            serde_json::to_value(page)
         }
         "close_page" => {
             let date = json_str_arg(&payload, "date")?;
@@ -1386,7 +1417,18 @@ async fn execute_today_command(
                     format!("invalid TodayCommand: {e}"),
                 )
             })?;
-            serde_json::to_value(today.run_command(&workspace_id, user_id, date, cmd)?)
+            let result = today.run_command(&workspace_id, user_id, date, cmd)?;
+            if result.changed && today.has_repo_client() {
+                today
+                    .flush_page_updates(&workspace_id, user_id, date)
+                    .await?;
+                if let Some(other) = &result.other_page {
+                    today
+                        .flush_page_updates(&workspace_id, user_id, &other.date)
+                        .await?;
+                }
+            }
+            serde_json::to_value(result)
         }
         "extract" => {
             let date = json_str_arg(&payload, "date")?;
@@ -1416,13 +1458,21 @@ async fn execute_today_command(
             let date = json_str_arg(&payload, "date")?;
             let session_id = json_str_arg(&payload, "sessionId")?;
             let cached = payload.get("cachedSnapshotBase64").and_then(Value::as_str);
-            serde_json::to_value(today.append_session(
-                &workspace_id,
-                user_id,
-                date,
-                session_id,
-                cached,
-            )?)
+            if today.has_repo_client() {
+                serde_json::to_value(
+                    today
+                        .append_session_synced(&workspace_id, user_id, date, session_id, cached)
+                        .await?,
+                )
+            } else {
+                serde_json::to_value(today.append_session(
+                    &workspace_id,
+                    user_id,
+                    date,
+                    session_id,
+                    cached,
+                )?)
+            }
         }
         other => {
             return Err(PortError::new(
@@ -1442,7 +1492,20 @@ async fn execute_today_command(
 #[async_trait]
 impl LodyClientPort for AssembledLodyClientPort {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
-        self.runtime.start(config).await
+        let remote_id = config
+            .connectivity_mode()?
+            .streams_sync_url()
+            .map(|_| lody_client::runtime::DEFAULT_REMOTE_ID.to_string());
+        self.runtime.start(config).await?;
+        if let Some(repo_client) = &self.repo_client {
+            self.today.attach_runtime(&self.runtime);
+            self.today.attach_repo_client(
+                Arc::clone(repo_client),
+                Some(Arc::clone(self.runtime.e2ee_engine())),
+                remote_id,
+            );
+        }
+        Ok(())
     }
 
     async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
@@ -1547,7 +1610,41 @@ pub fn build_client_runtime_with_e2ee(
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<LodyClientRuntime> {
-    if e2ee_blind_backend.is_none() && e2ee_verifier.is_none() {
+    build_local_client_runtime(LocalClientRuntimeConfig {
+        repo_client,
+        control_backend,
+        host_bridge,
+        e2ee_store,
+        e2ee_blind_backend,
+        e2ee_verifier,
+        at_rest_keys: None,
+        clock,
+    })
+}
+
+struct LocalClientRuntimeConfig {
+    repo_client: Arc<RepoClient>,
+    control_backend: Arc<dyn LodyControlBackend>,
+    host_bridge: Arc<dyn ClientHostBridge>,
+    e2ee_store: Arc<dyn E2eeStore>,
+    e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
+    e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
+    at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    clock: Arc<dyn ClockPort>,
+}
+
+fn build_local_client_runtime(cfg: LocalClientRuntimeConfig) -> Arc<LodyClientRuntime> {
+    let LocalClientRuntimeConfig {
+        repo_client,
+        control_backend,
+        host_bridge,
+        e2ee_store,
+        e2ee_blind_backend,
+        e2ee_verifier,
+        at_rest_keys,
+        clock,
+    } = cfg;
+    if e2ee_blind_backend.is_none() && e2ee_verifier.is_none() && at_rest_keys.is_none() {
         return Arc::new(LodyClientRuntime::with_e2ee_runtime(
             repo_client,
             control_backend,
@@ -1570,6 +1667,9 @@ pub fn build_client_runtime_with_e2ee(
     if let Some(verifier) = e2ee_verifier {
         engine = engine.with_verifier(verifier);
     }
+    if let Some(ring) = at_rest_keys {
+        engine = engine.with_at_rest_key_ring(ring);
+    }
     Arc::new(LodyClientRuntime::new(
         repo_client,
         control_backend,
@@ -1577,6 +1677,11 @@ pub fn build_client_runtime_with_e2ee(
         Arc::new(engine),
         clock,
     ))
+}
+
+/// Exposes `ring` to `RepoEngine` as its R19 `AtRestKeyProvider`.
+fn at_rest_provider(ring: Arc<AtRestKeyRing>) -> Arc<dyn AtRestKeyProvider> {
+    Arc::new(move |namespace: &str| Ok(ring.key_for(namespace).map(AtRestKey::from_zeroizing)))
 }
 
 #[cfg(feature = "connected")]
@@ -1624,6 +1729,7 @@ struct ConnectedClientRuntimeConfig {
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_store: Arc<dyn E2eeStore>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
+    at_rest_keys: Option<Arc<AtRestKeyRing>>,
     profile: ServerProfile,
     bearer_token: Option<String>,
     clock: Arc<dyn ClockPort>,
@@ -1639,10 +1745,23 @@ fn build_connected_client_runtime_with_engine(
         host_bridge,
         e2ee_store,
         e2ee_verifier,
+        at_rest_keys,
         profile,
         bearer_token,
         clock,
     } = cfg;
+    let cloud_rpc = crate::connected_rpc::ProfileE2eeCloudRpc::new(
+        &profile,
+        bearer_token.clone(),
+        Arc::clone(&clock),
+    )
+    .map_err(|err| {
+        lody_telemetry::tracing::warn!(
+            error = %err,
+            "E2EE cloud RPC unavailable for this server profile"
+        );
+    })
+    .ok();
     let engine: Arc<LoroE2eeRuntimeEngine> = Arc::new_cyclic(|weak_engine| {
         let resolver: Arc<dyn lody_backend::DeviceCredentialResolver> =
             Arc::new(RuntimeDeviceCredentialResolver {
@@ -1680,6 +1799,12 @@ fn build_connected_client_runtime_with_engine(
         .with_blind_backend_factory(factory);
         if let Some(ref verifier) = e2ee_verifier {
             engine = engine.with_verifier(Arc::clone(verifier));
+        }
+        if let Some(ref ring) = at_rest_keys {
+            engine = engine.with_at_rest_key_ring(Arc::clone(ring));
+        }
+        if let Some(rpc) = cloud_rpc {
+            engine = engine.with_cloud_rpc(Arc::new(rpc));
         }
         engine
     });
@@ -1777,6 +1902,9 @@ pub async fn build_assembled_server_state(
 
     let host_bridge: Arc<dyn ClientHostBridge> =
         Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
+    // R19: the E2EE engine installs an encrypted workspace's key here on unlock, before the
+    // owned hub first opens its namespace; plaintext and locked workspaces never get one.
+    let at_rest_keys = AtRestKeyRing::new();
     let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
         Some(client) => (client, None, None),
         None => {
@@ -1793,7 +1921,11 @@ pub async fn build_assembled_server_state(
                     })
                     .with_clock(Arc::clone(&config.clock));
                     let machine_id = identity_store.get_or_create_machine_id()?;
-                    let hub = LoroEngineHub::open_dir(&config.data_dir, machine_id)?;
+                    let hub = LoroEngineHub::open_dir_with_at_rest_provider(
+                        &config.data_dir,
+                        machine_id,
+                        at_rest_provider(Arc::clone(&at_rest_keys)),
+                    )?;
                     daemon_config.in_memory_hub = Some(Arc::clone(&hub));
                     (Arc::clone(&hub), Some(hub))
                 }
@@ -1860,6 +1992,9 @@ pub async fn build_assembled_server_state(
         }
     };
 
+    let today_repo_client = Arc::clone(&repo_client);
+    // Only a hub opened here reads the ring; injected clients and hubs keep their own keys.
+    let at_rest_keys = owned_engine_hub.as_ref().map(|_| at_rest_keys);
     #[cfg(feature = "connected")]
     let client_runtime = if let Some(cloud_profile) = connected_e2ee_profile {
         build_connected_client_runtime(ConnectedClientRuntimeConfig {
@@ -1868,33 +2003,37 @@ pub async fn build_assembled_server_state(
             host_bridge,
             e2ee_store,
             e2ee_verifier: config.e2ee_verifier,
+            at_rest_keys,
             profile: cloud_profile,
             bearer_token: resolved_bearer_token,
             clock: Arc::clone(&config.clock),
         })
     } else {
-        build_client_runtime_with_e2ee(
+        build_local_client_runtime(LocalClientRuntimeConfig {
             repo_client,
-            Arc::clone(&control_backend),
+            control_backend: Arc::clone(&control_backend),
             host_bridge,
             e2ee_store,
-            config.e2ee_blind_backend,
-            config.e2ee_verifier,
-            Arc::clone(&config.clock),
-        )
+            e2ee_blind_backend: config.e2ee_blind_backend,
+            e2ee_verifier: config.e2ee_verifier,
+            at_rest_keys,
+            clock: Arc::clone(&config.clock),
+        })
     };
     #[cfg(not(feature = "connected"))]
-    let client_runtime = build_client_runtime_with_e2ee(
+    let client_runtime = build_local_client_runtime(LocalClientRuntimeConfig {
         repo_client,
-        Arc::clone(&control_backend),
+        control_backend: Arc::clone(&control_backend),
         host_bridge,
         e2ee_store,
-        config.e2ee_blind_backend,
-        config.e2ee_verifier,
-        Arc::clone(&config.clock),
-    );
-    let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::new(
+        e2ee_blind_backend: config.e2ee_blind_backend,
+        e2ee_verifier: config.e2ee_verifier,
+        at_rest_keys,
+        clock: Arc::clone(&config.clock),
+    });
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::with_repo_client(
         client_runtime,
+        today_repo_client,
         Arc::clone(&config.clock),
     ));
     let host_control = Arc::new(DefaultHostControlPort::new(
