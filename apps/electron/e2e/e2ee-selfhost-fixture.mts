@@ -22,7 +22,11 @@ export function buildDesktop() {
   })
 }
 
-export async function createDesktop() {
+export async function createDesktop(appServer?: {
+  binary: string
+  modules: 'step2' | 'step3'
+  attach?: () => Promise<{ endpoint: string; uiToken: string }>
+}) {
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const {
@@ -123,8 +127,18 @@ export async function createDesktop() {
       )
     )
   async function launch() {
+    const attachment = await appServer?.attach?.()
     env = box.env({
       ...(await allocateE2eeHostEndpoint()),
+      ...(appServer && {
+        LODY_DESKTOP_APP_SERVER: '1',
+        LODY_DESKTOP_APP_SERVER_MODULES: appServer.modules,
+        LODY_APP_SERVER_BIN: appServer.binary
+      }),
+      ...(attachment && {
+        LODY_APP_SERVER_ENDPOINT: attachment.endpoint,
+        LODY_APP_SERVER_UI_TOKEN: attachment.uiToken
+      }),
       LODY_E2E_SELFHOST_URL: url,
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_RUST_CLI_BIN: binary,
@@ -177,7 +191,8 @@ export async function createDesktop() {
     const host = await engine().catch(() => null)
     // A quit event can precede a hung Chromium shutdown. Bound cleanup and
     // fail the journey on any forced exit, including during a cold restart.
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 20000)
+    const quitTimeoutMs = process.env.LODY_E2E_SLOW_QUIT === '1' ? 45000 : 20000
+    const deadline = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
     try {
       await app.close()
     } finally {
@@ -388,20 +403,32 @@ export async function createDesktop() {
         })
       )
     })
-    await page.evaluate(
-      ({ command, log }) => {
-        const bridge = Reflect.get(window, '__LODY_E2E_BRIDGE__')
-        return bridge.seedCustomAgent({
-          name: 'Desktop Scripted ACP',
-          command,
-          args: ['--event-log', log]
-        })
-      },
-      { command: scripted, log: server.acpEventLogPath }
-    )
-    await expect
-      .poll(async () => (await state()).localProjects.length, { timeout: 15000 })
-      .toBeGreaterThan(0)
+    const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
+    const dp = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token)
+    const room = { scope: 'flock-doc' as const, flockDocId: workspaceId + ':mf:' + machineId }
+    const id = 'cfg-scripted'
+    const peer = 'desktop-setup'
+    await dp.connect()
+    try {
+      await dp.join(workspaceId, peer, room)
+      const flock = new Flock(peer)
+      flock.set(['agentConfig', id], {
+        id,
+        machineId,
+        cliType: 'custom',
+        agentType: 'scripted-acp',
+        name: 'Desktop Scripted ACP',
+        env: {},
+        customAcp: { command: scripted, args: ['--event-log', server.acpEventLogPath] }
+      })
+      dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() })
+      await expect.poll(state, { timeout: 15000 }).toMatchObject({
+        agentConfigs: expect.arrayContaining([expect.objectContaining({ id, machineId })]),
+        localProjects: expect.arrayContaining([expect.objectContaining({ machineId })])
+      })
+    } finally {
+      await dp.close()
+    }
     const name = (await state()).localProjects[0].name
     if (await page.getByRole('button', { name: 'Select a project' }).isVisible()) {
       await page.getByRole('button', { name: 'Select a project' }).click()
@@ -446,6 +473,7 @@ export async function createDesktop() {
   }
   return {
     transfers,
+    launch,
     setup,
     configure,
     restart,
