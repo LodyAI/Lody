@@ -138,6 +138,15 @@ impl Drop for RoomSyncGenerationGuard {
     }
 }
 
+type WorkingPresenceHeartbeatCallback = Arc<dyn Fn() + Send + Sync>;
+
+fn is_working_session_presence_status(status: &Value) -> bool {
+    matches!(
+        status.get("type").and_then(Value::as_str),
+        Some("running" | "initializing")
+    )
+}
+
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
     session: CloudSessionRuntime,
@@ -162,6 +171,7 @@ struct CloudCoordinator {
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
+    on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     registration: registration::CloudRegistrationTracker,
     registration_wakeup_tx: tokio::sync::watch::Sender<u64>,
@@ -180,6 +190,13 @@ impl WorkspaceTokenRefresher for CloudCoordinator {
 }
 
 impl CloudCoordinator {
+    fn notify_working_presence_heartbeat(&self) {
+        let cb = self.on_working_presence_heartbeat.read().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub(super) fn start_remote_room_sync_generation(
         &self,
         link: &Arc<WorkspaceCloudLink>,
@@ -2203,6 +2220,12 @@ impl CloudCoordinator {
                 .map(|((_, sid), st)| (sid.clone(), st.clone()))
                 .collect()
         };
+        if active_sessions
+            .iter()
+            .any(|(_, status)| is_working_session_presence_status(status))
+        {
+            self.notify_working_presence_heartbeat();
+        }
         for (sid, status) in active_sessions {
             if let Ok(Some(b64)) = self.ctx.sync_port.encode_session_presence(
                 &self.ctx.machine_id,
@@ -2718,6 +2741,12 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
+        if status
+            .as_ref()
+            .is_some_and(is_working_session_presence_status)
+        {
+            self.coordinator.notify_working_presence_heartbeat();
+        }
         if self.coordinator.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted {
             return;
         }

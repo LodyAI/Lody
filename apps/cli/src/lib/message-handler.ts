@@ -4052,10 +4052,15 @@ export class MessageHandler {
       this.userId,
       (id) => this.logger.warn(`[${id}] Plugin turn event unavailable`)
     );
+    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.sessionActivePresence = new SessionActivePresenceControllerLegacy(
       this.workspaceDocument,
       this.machineId,
-      this.logger
+      this.logger,
+      {
+        tonboHold: this.tonboHold,
+        workspaceId: this.workspaceId,
+      }
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
@@ -4088,7 +4093,6 @@ export class MessageHandler {
       `[machine-lifecycle] launchMode=${this.machineLifecycleCapability.launchMode} canRestart=${this.machineLifecycleCapability.canRemoteRestart} canUpgrade=${this.machineLifecycleCapability.canRemoteUpgrade}`
     );
     this.cloudPort = config.cloudPort;
-    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
     this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
       buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),

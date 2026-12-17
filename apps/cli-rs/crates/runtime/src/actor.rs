@@ -1681,17 +1681,22 @@ impl SessionActor {
                 .pending_permissions
                 .is_empty()
                 .then(|| format!("turn:{sid}:{}", running.invocation.turn_id)),
-            SessionPhase::Idle { .. } | SessionPhase::Archived => None,
+            SessionPhase::Idle { .. } => self
+                .state
+                .has_live_out_of_turn_work(self.state.last_observed_clock_ms)
+                .then(|| format!("out-of-turn:{sid}")),
+            SessionPhase::Archived => None,
         };
         if self.active_work_hold_id == desired {
             return;
         }
-        if let Some(prev) = self.active_work_hold_id.take() {
-            self.tonbo_hold.end_work(&prev);
-        }
+        let prev = self.active_work_hold_id.take();
         if let Some(next) = desired {
             self.tonbo_hold.begin_work(next.clone());
             self.active_work_hold_id = Some(next);
+        }
+        if let Some(prev) = prev {
+            self.tonbo_hold.end_work(&prev);
         }
     }
 

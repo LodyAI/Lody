@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, vi } from 'vitest';
 import { it } from '@effect/vitest';
 import { Effect, Exit, Scope } from 'effect';
@@ -7,9 +11,11 @@ import {
   type MachineId,
   type SessionId,
   type SessionStatus,
+  type WorkspaceId,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { captureMessage, isErrorReportingEnabled } from '@/instrument';
+import { TonboHoldManager } from '../tonbo-hold';
 import {
   makeSessionActivePresence,
   SessionPresenceHost,
@@ -430,6 +436,141 @@ describe('Legacy entry ownership', () => {
       expect(entries.size).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps Tonbo cloud hold alive across post-turn native work and late updates, but releases during permission waits', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-presence-tonbo-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const requests: Array<{ method: string; url: string; body: string }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        requests.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    vi.useFakeTimers();
+    const hold = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath },
+      timers: {
+        now: () => Date.now(),
+        setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+        clearTimeout: (handle) => globalThis.clearTimeout(handle),
+        setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+        clearInterval: (handle) => globalThis.clearInterval(handle),
+      },
+    });
+    const entries = new Map<SessionId, SessionStatus>();
+    const controller = new SessionActivePresenceControllerLegacy(
+      {
+        publishSessionPresence: (id, _machine, status) => {
+          entries.set(id, status);
+        },
+        clearSessionPresence: (id) => {
+          entries.delete(id);
+        },
+      },
+      machineId,
+      logger,
+      {
+        intervalMs: 30_000,
+        lateStreamActivityTtlMs: 30_000,
+        now: () => Date.now(),
+        tonboHold: hold,
+        workspaceId: 'ws-presence-hold' as WorkspaceId,
+      }
+    );
+
+    try {
+      // 1. Active turn starts -> acquires 10-minute (600s) hold.
+      const lease = Effect.runSync(Scope.make());
+      await Effect.runPromise(Scope.provide(controller.native.hold(sessionId, 'thinking'), lease));
+      await hold.flush();
+      expect(requests).toEqual([
+        { method: 'PUT', url: '/holds/lody-active', body: '{"seconds":600}' },
+      ]);
+
+      // 2. Permission wait does NOT keep active hold; after 10 minutes idle window expires -> DELETE.
+      controller.setPhase(sessionId, 'requestPermission');
+      await hold.flush();
+      await vi.advanceTimersByTimeAsync(600_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // 3. Resuming thinking immediately re-acquires hold with PUT.
+      const countAfterPermSleep = requests.length;
+      controller.setPhase(sessionId, 'thinking');
+      await hold.flush();
+      expect(requests.length).toBe(countAfterPermSleep + 1);
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      // 4. Turn ends while subagent / native work is still running -> hold MUST stay active past 10 minutes!
+      controller.native.setNativeWork(sessionId, 'running');
+      await Effect.runPromise(close(lease));
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+
+      const countBeforeSubagentWait = requests.length;
+      await vi.advanceTimersByTimeAsync(720_000); // 12 minutes (> 10 minute idle window)
+      await hold.flush();
+      expect(requests.slice(countBeforeSubagentWait).every((r) => r.method === 'PUT')).toBe(true);
+      expect(requests.length).toBeGreaterThan(countBeforeSubagentWait);
+
+      // 5. Native work finishes -> clears working presence, then expires after 10 minutes -> DELETE.
+      controller.native.setNativeWork(sessionId, null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.has(sessionId)).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // 6. Late ACP update after turn finished re-activates working presence and re-acquires hold!
+      const countBeforeLate = requests.length;
+      controller.native.noteLateActivity(sessionId, Date.now());
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+      expect(requests.slice(countBeforeLate).map((r) => r.method)).toEqual(['PUT']);
+
+      // Late activity expires after 30s -> clears presence -> holds for another 10 minutes, then DELETE.
+      await vi.advanceTimersByTimeAsync(30_000);
+      await hold.flush();
+      expect(entries.has(sessionId)).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      await controller.close();
+    } finally {
+      vi.useRealTimers();
+      await hold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

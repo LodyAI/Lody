@@ -1,6 +1,6 @@
 ---
 title: Lody Cloud Machine
-description: "Un environnement Linux cloud géré intégré à votre espace de travail Lody : mise en veille à chaud automatique après 5 minutes d'inactivité en conservant mémoire et disque, accès direct à vos dépôts GitHub autorisés, et future facturation à l'usage réel du CPU et de la mémoire."
+description: "Un environnement Linux cloud géré intégré à votre espace de travail Lody : mise en veille à chaud automatique après 10 minutes d'inactivité en conservant mémoire et disque, accès direct à vos dépôts GitHub autorisés, et future facturation à l'usage réel du CPU et de la mémoire."
 ---
 
 # Lody Cloud Machine
@@ -32,7 +32,7 @@ Chaque Cloud Machine dispose d'un stockage persistant et inclut Node.js, pnpm, G
 Lody Cloud Machine gère automatiquement la veille et le réveil en fonction de l'activité réelle sur la machine :
 
 - **Jamais de mise en veille en plein travail** : tant qu'un tour d'agent est actif — qu'il exécute un build ou une suite de tests longue, ou qu'il attende la réponse du modèle — ou qu'une opération distante est en cours (fichiers, Git, synchronisation de session), Lody maintient la machine éveillée et **ne démarre pas** le compteur d'inactivité.
-- **Comment sont jugées les « 5 minutes d'inactivité »** : le compte à rebours de 5 minutes ne commence qu'une fois toutes les tâches en cours terminées (ou lorsque l'agent attend votre validation) et qu'aucun nouveau message, approbation ou interaction n'arrive. Toute nouvelle activité réinitialise immédiatement le compteur ; ce n'est qu'après 5 minutes consécutives sans activité que la machine passe en veille à chaud.
+- **Comment sont jugées les « 10 minutes d'inactivité »** : le compte à rebours de 10 minutes ne commence qu'une fois toutes les tâches en cours terminées (ou lorsque l'agent attend votre validation) et qu'aucun nouveau message, approbation ou interaction n'arrive. Toute nouvelle activité réinitialise immédiatement le compteur ; ce n'est qu'après 10 minutes consécutives sans activité que la machine passe en veille à chaud.
 - **La veille à chaud conserve la mémoire et le disque** : outre les fichiers sur disque (dépôts clonés, [worktrees](/fr/docs/worktrees), dépendances, caches), **l'état en mémoire et les processus en cours sont également préservés**. Au réveil, la machine reprend là où elle s'était arrêtée au lieu de redémarrer à froid.
 - **Réveil automatique sans friction** : inutile de démarrer une VM manuellement. Sélectionner la machine dans Lody, ouvrir une session existante, envoyer un message ou approuver une action la réveille automatiquement.
 - **Réveil automatique pour les tâches planifiées** : lorsqu'une [tâche planifiée](/fr/docs/scheduled-tasks) (cron, intervalle ou exécution unique) cible une Cloud Machine, Lody la pré-réveille avant l'échéance et la laisse se rendormir une fois l'exécution terminée.
@@ -58,7 +58,7 @@ Le développement assisté par agents génère une charge **intermittente par pi
 
 La future facturation de Lody Cloud Machine sera entièrement **à l'usage**, indexée uniquement sur votre **consommation réelle de CPU et de mémoire** :
 
-- **Aucune consommation de calcul en veille** : grâce à la veille à chaud après 5 minutes d'inactivité, les nuits, les attentes de revue et les intervalles entre tâches planifiées ne génèrent aucune consommation de calcul.
+- **Aucune consommation de calcul en veille** : grâce à la veille à chaud après 10 minutes d'inactivité, les nuits, les attentes de revue et les intervalles entre tâches planifiées ne génèrent aucune consommation de calcul.
 - **Paiement au réel pendant l'éveil** : inutile de sous-dimensionner une machine qui peine sur les tests pour réduire la facture, ni de payer la capacité maximale pendant que l'agent attend le modèle.
 
 ## Statut actuel et limites
@@ -70,7 +70,7 @@ La future facturation de Lody Cloud Machine sera entièrement **à l'usage**, in
 
 ### La machine risque-t-elle de se mettre en veille pendant un build ou des tests longs ?
 
-Non. Tant qu'un tour d'agent est actif — y compris pendant un long build, une suite de tests ou l'attente d'une réponse du modèle — Lody maintient la machine éveillée et ne lance pas le compteur de 5 minutes. Le compte à rebours ne démarre qu'après la fin de toutes les tâches actives (ou la mise en pause en attente d'approbation), pendant 5 minutes consécutives sans nouvelle activité.
+Non. Tant qu'un tour d'agent est actif — y compris pendant un long build, une suite de tests ou l'attente d'une réponse du modèle — Lody maintient la machine éveillée et ne lance pas le compteur de 10 minutes. Le compte à rebours ne démarre qu'après la fin de toutes les tâches actives (ou la mise en pause en attente d'approbation), pendant 10 minutes consécutives sans nouvelle activité.
 
 ### Mes outils installés, dépôts ou processus en cours sont-ils perdus lors de la mise en veille ?
 

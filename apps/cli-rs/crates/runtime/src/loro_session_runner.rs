@@ -1732,7 +1732,9 @@ impl LoroSessionRunner {
                                             adapter_id: w.fingerprint.clone(),
                                             mcp_selection_digest: w.mcp_selection_digest.clone(),
                                             owner_user_id: owner_uid,
-                                            advertises_session_activity: true,
+                                            advertises_session_activity: w
+                                                .port
+                                                .advertises_session_activity(),
                                         },
                                         Arc::clone(&w.events_rx),
                                     )
@@ -2723,8 +2725,53 @@ impl LoroSessionRunner {
             let sink = runner.history_sink_for(&workspace_id, &session_id, is_roost);
             let mut rx = events_rx.lock().await;
             loop {
+                let late_deadline = {
+                    let guard = slot_for_task.lock();
+                    match &guard.state.phase {
+                        SessionPhase::Idle {
+                            retained_turn: Some(retained),
+                            ..
+                        } => retained.late_activity_until_ms,
+                        _ => None,
+                    }
+                };
+                if let Some(until) = late_deadline {
+                    let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
+                    if now_ms >= until {
+                        let actions = runner.step_slot(
+                            &slot_for_task,
+                            &session_id,
+                            KernelEvent::AdvanceClock { now_ms },
+                            "idle_late_activity_expired",
+                        );
+                        for action in &actions {
+                            runner
+                                .execute_background_or_config_action(&slot_for_task, &sink, action)
+                                .await;
+                        }
+                        continue;
+                    }
+                }
+                let late_sleep_ms = late_deadline.map(|until| {
+                    let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
+                    until.saturating_sub(now_ms).min(250)
+                });
                 tokio::select! {
                     _ = stop_wait.notified() => break,
+                    () = tokio::time::sleep(Duration::from_millis(late_sleep_ms.unwrap_or(250))), if late_sleep_ms.is_some() => {
+                        let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
+                        let actions = runner.step_slot(
+                            &slot_for_task,
+                            &session_id,
+                            KernelEvent::AdvanceClock { now_ms },
+                            "idle_late_activity_tick",
+                        );
+                        for action in &actions {
+                            runner
+                                .execute_background_or_config_action(&slot_for_task, &sink, action)
+                                .await;
+                        }
+                    }
                     maybe_ev = rx.recv() => {
                         let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                             let actions = runner.step_slot(

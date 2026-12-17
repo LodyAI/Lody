@@ -1,4 +1,6 @@
-use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
+use super::{
+    CloudCoordinator, CloudSessionRuntime, CloudSyncHandle, WorkingPresenceHeartbeatCallback,
+};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
 use crate::cloud_monitor::CloudMachineMonitor;
@@ -29,6 +31,7 @@ pub struct CloudSyncBridge {
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
+    on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
 }
 
 impl CloudSyncBridge {
@@ -61,6 +64,7 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
         }))
     }
 
@@ -93,6 +97,7 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
         })))
     }
 
@@ -120,6 +125,15 @@ impl CloudSyncBridge {
     ) -> Arc<Self> {
         self.set_e2ee_provider(Some(provider));
         self
+    }
+
+    /// Registers a callback invoked whenever this machine publishes or heartbeats
+    /// a working (`running` / `initializing`) session presence update.
+    pub fn set_on_working_presence_heartbeat(
+        &self,
+        callback: Option<WorkingPresenceHeartbeatCallback>,
+    ) {
+        *self.on_working_presence_heartbeat.write() = callback;
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
@@ -351,6 +365,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            on_working_presence_heartbeat: Arc::clone(&self.on_working_presence_heartbeat),
             presence_states: Mutex::new(BTreeMap::new()),
             registration: super::registration::CloudRegistrationTracker::default(),
             registration_wakeup_tx,

@@ -1,9 +1,16 @@
 import { Cause, Clock, Effect, Exit, Scope } from 'effect';
-import { hashAnalyticsId, type MachineId, type SessionId } from '@lody/shared';
+import {
+  hashAnalyticsId,
+  type MachineId,
+  type SessionId,
+  type SessionStatus,
+  type WorkspaceId,
+} from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { captureMessage, isErrorReportingEnabled } from '@/instrument';
 import { formatErrorMessage } from '@/utils/format-error';
 import { captureCli } from '../analytics/posthog';
+import type { TonboHoldHandle } from '../tonbo-hold';
 import type { LoroDocumentManager } from './doc';
 import {
   makeSessionActivePresence,
@@ -22,12 +29,19 @@ export class SessionPresenceLegacyFailure extends Error {
   }
 }
 
+function isWorkingSessionPresenceStatus(status: SessionStatus): boolean {
+  return status.type === 'running' || status.type === 'initializing';
+}
+
 /** @deprecated MessageHandler execution/observability entry. Remove when its owner is native.
  * Visible Turns compose `hold` directly; synchronous callbacks only update that lease.
  */
 export class SessionActivePresenceControllerLegacy {
   private readonly scope = Effect.runSync(Scope.make());
   private readonly legacyScopes = new Map<SessionId, Scope.Closeable>();
+  private readonly heldWorkingSessions = new Set<SessionId>();
+  private readonly tonboHold?: TonboHoldHandle;
+  private readonly holdScope: string;
   private readonly monitoring = new Set<Promise<void>>();
   private closing?: Promise<void>;
   readonly native: SessionActivePresenceService;
@@ -38,12 +52,21 @@ export class SessionActivePresenceControllerLegacy {
     private readonly logger: Logger,
     options: SessionActivePresenceOptions & {
       now?: () => number;
+      tonboHold?: TonboHoldHandle;
+      workspaceId?: WorkspaceId;
     } = {}
   ) {
+    this.tonboHold = options.tonboHold;
+    this.holdScope = options.workspaceId ?? machineId;
     const host = SessionPresenceHost.of({
-      publish: (id, status, lastOutputAt) =>
-        workspaceDocument.publishSessionPresence(id, machineId, status, lastOutputAt),
-      clear: (id) => workspaceDocument.clearSessionPresence(id),
+      publish: (id, status, lastOutputAt) => {
+        workspaceDocument.publishSessionPresence(id, machineId, status, lastOutputAt);
+        this.syncWorkingPresenceHold(id, isWorkingSessionPresenceStatus(status));
+      },
+      clear: (id) => {
+        workspaceDocument.clearSessionPresence(id);
+        this.syncWorkingPresenceHold(id, false);
+      },
       report: (event) => this.report(event),
     });
     const program = Scope.provide(makeSessionActivePresence(options), this.scope).pipe(
@@ -119,6 +142,7 @@ export class SessionActivePresenceControllerLegacy {
     if (this.closing) return this.closing;
     this.native.retire();
     this.clearAllUnleased();
+    this.releaseAllWorkingPresenceHolds();
     const program = Effect.gen({ self: this }, function* () {
       yield* this.native.awaitIdle(5_000);
       yield* Effect.promise(() => Promise.all(this.monitoring)).pipe(
@@ -130,12 +154,36 @@ export class SessionActivePresenceControllerLegacy {
       yield* Scope.close(this.scope, Exit.void);
     });
     this.closing = Effect.runPromiseExit(program).then((exit) => {
+      this.releaseAllWorkingPresenceHolds();
       if (Exit.isFailure(exit)) {
         this.closing = undefined;
         throw new SessionPresenceLegacyFailure(exit.cause);
       }
     });
     return this.closing;
+  }
+
+  private workingPresenceHoldId(sessionId: SessionId): string {
+    return `session-presence:${this.holdScope}:${sessionId}`;
+  }
+
+  private syncWorkingPresenceHold(sessionId: SessionId, working: boolean): void {
+    if (!this.tonboHold) return;
+    const holdId = this.workingPresenceHoldId(sessionId);
+    if (working) {
+      this.heldWorkingSessions.add(sessionId);
+      this.tonboHold.beginWork(holdId);
+    } else if (this.heldWorkingSessions.delete(sessionId)) {
+      this.tonboHold.endWork(holdId);
+    }
+  }
+
+  private releaseAllWorkingPresenceHolds(): void {
+    if (!this.tonboHold || this.heldWorkingSessions.size === 0) return;
+    for (const sessionId of [...this.heldWorkingSessions]) {
+      this.heldWorkingSessions.delete(sessionId);
+      this.tonboHold.endWork(this.workingPresenceHoldId(sessionId));
+    }
   }
 
   private report(event: SessionPresenceDiagnostic): void {

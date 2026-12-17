@@ -1837,6 +1837,7 @@ export class LodyFleet {
               workspace,
               logger: workspaceLogger,
               verifyRemoteControl: this.remoteAutomationVerifier(workspace),
+              tonboHold: this.tonboHold,
               auth: {
                 token: this.cliToken,
                 userId: this.userId,
@@ -2054,6 +2055,7 @@ export class LodyFleet {
       workspace: state.workspace,
       logger: this.logger,
       verifyRemoteControl: this.remoteAutomationVerifier(state.workspace),
+      tonboHold: this.tonboHold,
       auth: {
         token: this.cliToken,
         userId: this.userId,
