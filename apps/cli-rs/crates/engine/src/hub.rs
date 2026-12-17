@@ -9,7 +9,7 @@ use lody_ports::{
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
 use loro_repo_engine::{
-    AtRestKey, ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
+    ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
     LodyKeyringProtector, OpenDirOptions, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind,
     RpcResult, SuspendOptions,
 };
@@ -245,9 +245,45 @@ fn read_catalog_workspace_hints(loro_dir: &Path) -> (Option<String>, Vec<String>
     (active_ws, active_rows)
 }
 
+/// R19 key types accepted by [`LoroEngineHub::open_dir_with_at_rest_provider`].
+pub use loro_repo_engine::{AtRestKey, AtRestKeyProvider};
+
+/// Answers from the hub's own registry first, then from the composition root's provider (for
+/// example the E2EE engine's unlocked-workspace key ring), so both install paths seal namespaces.
+struct ChainedAtRestKeys {
+    registry: Arc<AtRestKeyRegistry>,
+    external: Arc<dyn AtRestKeyProvider>,
+}
+
+impl AtRestKeyProvider for ChainedAtRestKeys {
+    fn at_rest_key(&self, namespace: &str) -> Result<Option<AtRestKey>, RepoError> {
+        match self.registry.at_rest_key(namespace)? {
+            Some(key) => Ok(Some(key)),
+            None => self.external.at_rest_key(namespace),
+        }
+    }
+}
+
 impl LoroEngineHub {
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
-        let data_dir = data_dir.as_ref();
+        Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
+    }
+
+    /// Opens like [`Self::open_dir`], additionally asking `provider` for the R19 at-rest key of
+    /// any namespace without a key installed through [`Self::install_workspace_at_rest_key`].
+    pub fn open_dir_with_at_rest_provider(
+        data_dir: impl AsRef<Path>,
+        machine_id: MachineId,
+        provider: Arc<dyn AtRestKeyProvider>,
+    ) -> PortResult<Arc<Self>> {
+        Self::open_dir_inner(data_dir.as_ref(), machine_id, Some(provider))
+    }
+
+    fn open_dir_inner(
+        data_dir: &Path,
+        machine_id: MachineId,
+        external_at_rest: Option<Arc<dyn AtRestKeyProvider>>,
+    ) -> PortResult<Arc<Self>> {
         let root = data_dir.join("loro");
         let legacy_dir = data_dir.join("loro-repo");
         if !root.exists() && legacy_dir.exists() {
@@ -261,6 +297,13 @@ impl LoroEngineHub {
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
+        let provider: Arc<dyn AtRestKeyProvider> = match external_at_rest {
+            Some(external) => Arc::new(ChainedAtRestKeys {
+                registry: Arc::clone(&at_rest_keys),
+                external,
+            }),
+            None => Arc::clone(&at_rest_keys) as Arc<dyn AtRestKeyProvider>,
+        };
         let engine = RepoEngine::open_dir_with_at_rest_keys(
             &root,
             OpenDirOptions {
@@ -268,7 +311,7 @@ impl LoroEngineHub {
                 protector: Some(protector),
                 default_streams_url: None,
             },
-            Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
+            provider,
         )
         .map_err(map_v2_err)?;
         let session_peer_id = derive_session_peer_id(&machine_id);

@@ -586,3 +586,74 @@ fn r19_encrypted_workspace_namespace_files_hold_no_plaintext_and_fail_closed_wit
         Some(json!(canary))
     );
 }
+
+/// R19 through the composition root: a hub opened with an external key provider (the E2EE
+/// engine's unlocked-workspace key ring in `lody-app-server` and mobile) seals the encrypted
+/// workspace's namespace, leaves workspaces without a key plaintext, and fails closed once
+/// the provider forgets the key (workspace locked) on the next open.
+#[test]
+fn r19_external_provider_seals_unlocked_workspaces_and_fails_closed_once_forgotten() {
+    use lody_engine::hub::{AtRestKey, AtRestKeyProvider};
+    use parking_lot::RwLock;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ns_dir = dir.path().join("loro").join("namespaces");
+    let enc_ws = WorkspaceId("ws-r19-ring".to_string());
+    let plain_ws = WorkspaceId("ws-r19-ring-plain".to_string());
+    let notes = RoomKey::flock("notes");
+    let canary = "lodyr19ringcanarysecret";
+    let plain_canary = "lodyr19ringcanaryplain";
+    let enc_prefix = format!("ns_{}.", hex::encode(enc_ws.0.as_bytes()));
+    let plain_prefix = format!("ns_{}.", hex::encode(plain_ws.0.as_bytes()));
+
+    let ring: Arc<RwLock<BTreeMap<String, [u8; 32]>>> = Arc::default();
+    let open = || {
+        let ring = Arc::clone(&ring);
+        let provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+            Ok(ring
+                .read()
+                .get(namespace)
+                .copied()
+                .map(AtRestKey::from_bytes))
+        });
+        LoroEngineHub::open_dir_with_at_rest_provider(
+            dir.path(),
+            MachineId("m-r19-ring".to_string()),
+            provider,
+        )
+        .expect("open hub")
+    };
+
+    ring.write().insert(enc_ws.0.clone(), [0x6Bu8; 32]);
+    let hub = open();
+    hub.flock_put(&enc_ws, &notes, &["k"], &json!(canary))
+        .expect("write unlocked encrypted workspace");
+    hub.flock_put(&plain_ws, &notes, &["k"], &json!(plain_canary))
+        .expect("write plaintext workspace");
+    assert_eq!(
+        files_containing(&ns_dir, &enc_prefix, canary.as_bytes()),
+        Vec::<String>::new()
+    );
+    assert!(
+        !files_containing(&ns_dir, &plain_prefix, plain_canary.as_bytes()).is_empty(),
+        "control: a workspace without a key stays plaintext"
+    );
+    drop(hub);
+
+    ring.write().remove(&enc_ws.0);
+    let hub = open();
+    let err = hub
+        .flock_get_optional(&enc_ws, &notes, &["k"])
+        .expect_err("a forgotten key must not reopen the sealed namespace");
+    assert_eq!(err.kind, PortErrorKind::Unavailable, "{err:?}");
+    drop(hub);
+
+    ring.write().insert(enc_ws.0.clone(), [0x6Bu8; 32]);
+    assert_eq!(
+        open()
+            .flock_get_optional(&enc_ws, &notes, &["k"])
+            .expect("read after unlock"),
+        Some(json!(canary))
+    );
+}

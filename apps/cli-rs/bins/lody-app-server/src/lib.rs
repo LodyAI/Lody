@@ -8,6 +8,8 @@ pub mod assembly;
 pub mod auth;
 pub mod cas;
 pub mod cli;
+#[cfg(feature = "connected")]
+mod connected_rpc;
 pub mod diagnostics;
 pub mod lock;
 pub mod ports;
