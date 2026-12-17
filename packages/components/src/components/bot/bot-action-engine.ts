@@ -119,7 +119,9 @@ export function formatBotBubbleKey(turnId: string, bubbleId: string): string {
 }
 
 export function extractBubbleLinkedSessionIds(
-  entry: Extract<MessageContent, { type: 'bot_message' }>
+  entry: Pick<Extract<MessageContent, { type: 'bot_message' }>, 'card' | 'linkedSessionIds'> & {
+    readonly body?: string;
+  }
 ): SessionId[] {
   const out: SessionId[] = [];
   const seen = new Set<string>();
@@ -129,7 +131,9 @@ export function extractBubbleLinkedSessionIds(
     out.push(id);
   };
   for (const id of entry.linkedSessionIds ?? []) push(id);
-  for (const id of extractLinkedSessionIdsFromText(entry.body)) push(id);
+  if (entry.body) {
+    for (const id of extractLinkedSessionIdsFromText(entry.body)) push(id);
+  }
   if (entry.card?.summary) {
     for (const id of extractLinkedSessionIdsFromText(entry.card.summary)) push(id);
   }
@@ -294,7 +298,10 @@ function resolveSingleActionLiveStatus(args: {
  * fallback buttons onto plain chat bubbles.
  */
 export function resolveBotProactiveCard(args: {
-  entry: Extract<MessageContent, { type: 'bot_message' }>;
+  entry: Pick<
+    Extract<MessageContent, { type: 'bot_message' }>,
+    'card' | 'actionResolutions' | 'linkedSessionIds'
+  > & { readonly body?: string };
   tasksById: ReadonlyMap<string, BotTaskBoardRow>;
   supportedCommands?: ReadonlySet<string>;
   translate: BotTranslateFn;

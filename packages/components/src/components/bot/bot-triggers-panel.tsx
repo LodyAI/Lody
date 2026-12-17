@@ -27,6 +27,7 @@ import {
   type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
   type BotTriggerPolicyMode,
+  type BotTriggerPrimaryChatDelivery,
   type BotTriggerUpsertPayload,
   type GitHubTriggerEventKind,
   type MachineId,
@@ -597,11 +598,15 @@ function DeliveryTargetsField({
   knownGroups,
   selectedTargets,
   onChange,
+  primaryChatDelivery,
+  onChangePrimaryChatDelivery,
 }: {
   connections: readonly BotConnectionDoc[];
   knownGroups: readonly BotConnectionGroupSummary[];
   selectedTargets: readonly BotTriggerDeliveryTarget[];
   onChange: (next: BotTriggerDeliveryTarget[]) => void;
+  primaryChatDelivery: BotTriggerPrimaryChatDelivery;
+  onChangePrimaryChatDelivery: (next: BotTriggerPrimaryChatDelivery) => void;
 }) {
   const { t } = useTranslation();
   const [manualChatId, setManualChatId] = useState('');
@@ -653,12 +658,12 @@ function DeliveryTargetsField({
   return (
     <div {...stylex.props(connectorStyles.fieldBlock)}>
       <span {...stylex.props(connectorStyles.fieldLabel)}>
-        {t('bot.triggers.delivery.label', 'Also Send Summary To (Optional)')}
+        {t('bot.triggers.delivery.label', 'Send Summary To (Optional)')}
       </span>
       <span {...stylex.props(connectorStyles.fieldHint)}>
         {t(
           'bot.triggers.delivery.hint',
-          'Forward the trigger summary directly to connected IM groups or your DM without interrupting your main chat.'
+          'Deliver the trigger summary directly to connected IM groups or your DM. When selected, Lody skips the main chat unless delivery fails (configurable below).'
         )}
       </span>
       <div {...stylex.props(connectorStyles.chipRow)}>
@@ -751,6 +756,48 @@ function DeliveryTargetsField({
             <Plus size={13} />
             {t('bot.triggers.delivery.add', 'Add')}
           </Button>
+        </div>
+      ) : null}
+      {selectedTargets.length > 0 ? (
+        <div {...stylex.props(connectorStyles.fieldBlock)}>
+          <span {...stylex.props(connectorStyles.fieldLabel)}>
+            {t('bot.triggers.delivery.primaryChatLabel', 'Bot main chat')}
+          </span>
+          <div {...stylex.props(connectorStyles.chipRow)}>
+            {(
+              [
+                {
+                  value: 'fallback_on_failure',
+                  label: t('bot.triggers.delivery.primaryChat.fallback', 'Only if delivery fails'),
+                },
+                {
+                  value: 'always',
+                  label: t('bot.triggers.delivery.primaryChat.always', 'Also post here'),
+                },
+                {
+                  value: 'never',
+                  label: t('bot.triggers.delivery.primaryChat.never', 'Never'),
+                },
+              ] as const
+            ).map((option) => {
+              const active = primaryChatDelivery === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChangePrimaryChatDelivery(option.value)}
+                  {...stylex.props(
+                    connectorStyles.selectChip,
+                    active && connectorStyles.selectChipActive
+                  )}
+                >
+                  {active ? <Check size={12} /> : null}
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : null}
     </div>
@@ -878,6 +925,9 @@ function ConnectorTriggerFormShell({
   const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
     editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
   );
+  const [primaryChatDelivery, setPrimaryChatDelivery] = useState<BotTriggerPrimaryChatDelivery>(
+    () => editDoc?.primaryChatDelivery ?? 'fallback_on_failure'
+  );
 
   const handleSave = async () => {
     const cleanInstruction = instruction.trim();
@@ -903,7 +953,7 @@ function ConnectorTriggerFormShell({
               ? { allowedRoleIds: allowedRoles }
               : {}),
             maxChildrenPerRun: 2,
-            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
+            ...(deliveryTargets.length > 0 ? { deliveryTargets, primaryChatDelivery } : {}),
           },
         },
       });
@@ -978,6 +1028,8 @@ function ConnectorTriggerFormShell({
             knownGroups={knownGroups}
             selectedTargets={deliveryTargets}
             onChange={setDeliveryTargets}
+            primaryChatDelivery={primaryChatDelivery}
+            onChangePrimaryChatDelivery={setPrimaryChatDelivery}
           />
         </div>
       </div>
@@ -1815,7 +1867,12 @@ export function BotConnectorsPanel({
             : {}),
           maxChildrenPerRun: 2,
           ...(item.kind === 'connector' && item.doc.deliveryTargets?.length
-            ? { deliveryTargets: item.doc.deliveryTargets }
+            ? {
+                deliveryTargets: item.doc.deliveryTargets,
+                ...(item.doc.primaryChatDelivery
+                  ? { primaryChatDelivery: item.doc.primaryChatDelivery }
+                  : {}),
+              }
             : {}),
         },
       })
@@ -2341,9 +2398,15 @@ export function BotConnectorsPanel({
                         );
                       });
                       metaParts.push(
-                        t('bot.triggers.delivery.cardMeta', 'Forwards to {{targets}}', {
-                          targets: targetLabels.join(', '),
-                        })
+                        item.doc.primaryChatDelivery === 'always'
+                          ? t(
+                              'bot.triggers.delivery.cardMetaWithMainChat',
+                              'Sends to {{targets}} · Main chat',
+                              { targets: targetLabels.join(', ') }
+                            )
+                          : t('bot.triggers.delivery.cardMeta', 'Sends to {{targets}}', {
+                              targets: targetLabels.join(', '),
+                            })
                       );
                     }
                   }

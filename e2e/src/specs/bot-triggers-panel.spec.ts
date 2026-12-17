@@ -158,6 +158,14 @@ test(
     await expect(
       decisionReceipt.getByRole('button', { name: DECISION_ACTION_LABEL, exact: true })
     ).toBeVisible();
+    await decisionReceipt.locator('[data-coordinator-card-dismiss]').click();
+    await expect(decisionReceipt).toHaveAttribute('data-bot-trigger-receipt-dismissed', '', {
+      timeout: 10_000,
+    });
+    await expect(decisionReceipt.locator('button').first()).toHaveAttribute(
+      'aria-expanded',
+      'false'
+    );
 
     await mountedCard.locator('button[title="Delete"]').click();
     await expect(mountedCard).toHaveCount(0, { timeout: 15_000 });

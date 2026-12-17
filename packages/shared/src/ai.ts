@@ -1772,7 +1772,9 @@ export type BotTriggerReceiptMeta = {
   readonly summary: string;
   readonly detailMarkdown?: string;
   readonly card?: import('./bot-actions').BotProactiveCardSpec;
+  readonly actionResolutions?: Record<string, BotActionResolution>;
   readonly externalRefs?: import('./bot-work-items').BotExternalRef[];
+  readonly deliveryError?: string;
   readonly createdAt: number;
 };
 

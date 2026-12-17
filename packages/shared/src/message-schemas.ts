@@ -4462,7 +4462,12 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         summary: SharedStringSchema,
         detailMarkdown: SharedOptionalStringSchema,
         card: BotProactiveCardSpecSchema.optional(),
+        actionResolutions: z
+          .record(z.string(), z.unknown())
+          .transform((entries) => normalizeBotActionResolutions(entries))
+          .optional(),
         externalRefs: z.array(BotExternalRefSchema).optional(),
+        deliveryError: SharedOptionalStringSchema,
         createdAt: z.number(),
       })
       .strict()

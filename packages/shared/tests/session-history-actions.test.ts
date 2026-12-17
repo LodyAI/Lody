@@ -1156,6 +1156,72 @@ it('syncs bot bubble replies, originThreadId progress, threadRoots, and action r
     },
   });
 
+  await data.commands.applyHistoryAction({
+    kind: 'upsert-turn',
+    turn: {
+      id: 'trigger-receipt:rcpt_1',
+      role: 'system',
+      timestamp: '2026-06-01T00:01:00.000Z',
+      fileDiff: [],
+      items: [
+        {
+          type: 'system_notice',
+          name: 'bot_trigger_receipt',
+          meta: {
+            receiptId: 'rcpt_1',
+            triggerId: 'trg_gh',
+            pluginId: 'github',
+            triggerTitle: 'GitHub · acme/app',
+            workItemId: 'trg_gh_1',
+            contextSessionId: 'ctx-1' as SessionId,
+            outcome: 'needs_decision',
+            eventCount: 1,
+            summary: 'Issue #42 opened',
+            deliveryError: 'oc_eng: token expired',
+            createdAt: 3000,
+          },
+        },
+      ],
+    },
+  });
+  const receiptDismiss = await data.commands.applyHistoryAction({
+    kind: 'bot-action-resolved',
+    turnId: 'trigger-receipt:rcpt_1',
+    bubbleId: 'rcpt_1',
+    actionId: '__dismiss__',
+    resolution: { status: 'dismissed', resolvedAt: 3100 },
+  });
+  expect(receiptDismiss.matched).toBe(true);
+  const receiptDismissDup = await data.commands.applyHistoryAction({
+    kind: 'bot-action-resolved',
+    turnId: 'trigger-receipt:rcpt_1',
+    bubbleId: 'rcpt_1',
+    actionId: '__dismiss__',
+    resolution: { status: 'dismissed', resolvedAt: 3200 },
+  });
+  expect(receiptDismissDup.matched).toBe(true);
+  const receiptCopy = openSessionData(cloneSnapshot(doc));
+  const updatedReceipt = await receiptCopy.history.readTurn('trigger-receipt:rcpt_1');
+  expect(updatedReceipt).toMatchObject({
+    state: 'ready',
+    turn: {
+      role: 'system',
+      items: [
+        {
+          type: 'system_notice',
+          name: 'bot_trigger_receipt',
+          meta: {
+            receiptId: 'rcpt_1',
+            deliveryError: 'oc_eng: token expired',
+            actionResolutions: {
+              __dismiss__: { status: 'dismissed', resolvedAt: 3100 },
+            },
+          },
+        },
+      ],
+    },
+  });
+
   expect(
     computeBotActionDedupKey({
       id: 'a1',

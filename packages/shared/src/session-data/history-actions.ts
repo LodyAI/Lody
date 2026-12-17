@@ -477,7 +477,9 @@ export function applyHistoryAction(
       return { turns: history, matched: true };
     }
     case 'bot-action-resolved': {
-      const entry = history.find((t) => t.id === action.turnId && t.role === 'assistant');
+      const entry = history.find(
+        (t) => t.id === action.turnId && (t.role === 'assistant' || t.role === 'system')
+      );
       if (!entry) return { turns: history, matched: false };
       let matched = false;
       for (const item of entry.items ?? []) {
@@ -493,6 +495,30 @@ export function applyHistoryAction(
           item.actionResolutions = {
             ...(item.actionResolutions ?? {}),
             [action.actionId]: action.resolution,
+          };
+          matched = true;
+          break;
+        }
+        if (
+          item.type === 'system_notice' &&
+          item.name === 'bot_trigger_receipt' &&
+          item.meta &&
+          item.meta.receiptId === action.bubbleId
+        ) {
+          const current = item.meta.actionResolutions?.[action.actionId];
+          if (
+            current &&
+            current.status === action.resolution.status &&
+            current.summary === action.resolution.summary
+          ) {
+            return { turns: history, matched: true };
+          }
+          item.meta = {
+            ...item.meta,
+            actionResolutions: {
+              ...(item.meta.actionResolutions ?? {}),
+              [action.actionId]: action.resolution,
+            },
           };
           matched = true;
           break;

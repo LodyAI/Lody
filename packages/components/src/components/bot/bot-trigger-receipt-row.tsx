@@ -1,12 +1,22 @@
 import * as stylex from '@stylexjs/stylex';
 import type { BotActionSpec, BotTriggerReceiptMeta, SessionId } from '@lody/shared';
-import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
-import { AlertCircle, ChevronDown, ChevronRight, ExternalLink, Sparkles } from 'lucide-react';
-import { useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  Sparkles,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { MarkdownBlock } from '@/components/ai-gui/view';
 import { openExternalUrl } from '@/lib/native-browser';
+import { BotProactiveCard } from './bot-action-bar';
+import { resolveBotProactiveCard } from './bot-action-engine';
 import { useBotConversation } from './bot-conversation';
 import { isSafeExternalUrl } from './bot-task-board-model';
 import { ConnectorBrandLogo } from './connector-brand-logo';
@@ -109,6 +119,10 @@ const styles = stylex.create({
     backgroundColor: DANGER_SOFT,
     color: colors.destructive,
   },
+  badgeMuted: {
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+  },
   actionsRight: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -143,13 +157,30 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
   },
-  detailText: {
-    margin: 0,
+  detailMarkdown: {
+    minWidth: 0,
     fontSize: textScale.footnoteSize,
-    lineHeight: 1.55,
-    color: colors.secondaryLabel,
-    whiteSpace: 'pre-wrap',
+    color: colors.label,
+  },
+  deliveryErrorBanner: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space['1.5'],
+    paddingBlock: space['1.5'],
+    paddingInline: space[2],
+    borderRadius: radius.small,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: DANGER_BORDER,
+    backgroundColor: DANGER_SOFT,
+    color: colors.destructive,
+    fontSize: textScale.captionSize,
+    lineHeight: 1.45,
     wordBreak: 'break-word',
+  },
+  deliveryErrorIcon: {
+    flexShrink: 0,
+    marginTop: 2,
   },
   refsRow: {
     display: 'flex',
@@ -179,17 +210,16 @@ const styles = stylex.create({
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
   },
-  cardBox: {
+  cardSection: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
-    paddingBlock: space[2],
-    paddingInline: 10,
-    borderRadius: radius.small,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
+    gap: space['1.5'],
+    paddingTop: space[1],
+  },
+  cardHeader: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
   },
   cardTitle: {
     fontSize: textScale.footnoteSize,
@@ -199,11 +229,6 @@ const styles = stylex.create({
   cardSummary: {
     fontSize: textScale.footnoteSize,
     color: colors.secondaryLabel,
-  },
-  cardActions: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: space['1.5'],
   },
 });
 
@@ -220,14 +245,36 @@ export function BotTriggerReceiptRow({
 }) {
   const { t } = useTranslation();
   const botConversation = useBotConversation();
-  const isNeedsDecision = meta.outcome === 'needs_decision';
-  const isFailed = meta.outcome === 'failed';
-  const hasExpandable = Boolean(
-    meta.detailMarkdown?.trim() || meta.externalRefs?.length || meta.card
+  const resolvedCard = useMemo(
+    () =>
+      meta.card
+        ? resolveBotProactiveCard({
+            entry: { card: meta.card, actionResolutions: meta.actionResolutions },
+            tasksById: botConversation?.tasks ?? new Map(),
+            supportedCommands: botConversation?.supportedActionCommands,
+            translate: (key, fallback, options) =>
+              String(t(key as never, { defaultValue: fallback, ...options } as never)),
+          })
+        : null,
+    [
+      botConversation?.supportedActionCommands,
+      botConversation?.tasks,
+      meta.actionResolutions,
+      meta.card,
+      t,
+    ]
   );
-  const [expanded, setExpanded] = useState(isNeedsDecision || isFailed);
-  const [busyActionId, setBusyActionId] = useState<string | null>(null);
-  const [chosenActionId, setChosenActionId] = useState<string | null>(null);
+  const [optimisticDismissed, setOptimisticDismissed] = useState(false);
+  const isDismissed = Boolean(resolvedCard?.isDismissed || optimisticDismissed);
+  const isChosen = Boolean(resolvedCard?.chosenAction || resolvedCard?.customFeedbackSummary);
+  const isCardResolved = isDismissed || isChosen;
+  const isNeedsDecision = meta.outcome === 'needs_decision' && !isCardResolved;
+  const isFailed = meta.outcome === 'failed';
+  const hasDeliveryError = Boolean(meta.deliveryError?.trim());
+  const hasExpandable = Boolean(
+    meta.detailMarkdown?.trim() || meta.externalRefs?.length || resolvedCard || hasDeliveryError
+  );
+  const [expanded, setExpanded] = useState(() => isNeedsDecision || isFailed || hasDeliveryError);
 
   const handleInspect = () => {
     if (onOpenTask) {
@@ -238,18 +285,28 @@ export function BotTriggerReceiptRow({
   };
 
   const handleRunAction = async (action: BotActionSpec) => {
-    if (!botConversation?.onExecuteBubbleAction || busyActionId) return;
-    setBusyActionId(action.id);
+    if (!botConversation?.onExecuteBubbleAction) return;
+    await botConversation.onExecuteBubbleAction({
+      turnId,
+      bubbleId: meta.receiptId,
+      action,
+      bubbleBody: meta.detailMarkdown ?? meta.summary,
+    });
+  };
+
+  const handleDismiss = async () => {
+    if (!botConversation?.onDismissBubbleCard) return;
+    setOptimisticDismissed(true);
+    setExpanded(false);
     try {
-      await botConversation.onExecuteBubbleAction({
+      await botConversation.onDismissBubbleCard({
         turnId,
         bubbleId: meta.receiptId,
-        action,
-        bubbleBody: meta.detailMarkdown ?? meta.summary,
       });
-      setChosenActionId(action.id);
-    } finally {
-      setBusyActionId(null);
+    } catch (error) {
+      setOptimisticDismissed(false);
+      setExpanded(true);
+      throw error;
     }
   };
 
@@ -257,10 +314,11 @@ export function BotTriggerReceiptRow({
     <div
       data-testid={`bot-trigger-receipt-${meta.receiptId}`}
       data-bot-trigger-receipt-outcome={meta.outcome}
+      data-bot-trigger-receipt-dismissed={isDismissed ? '' : undefined}
       {...stylex.props(
         styles.card,
         isNeedsDecision && styles.cardNeedsDecision,
-        isFailed && styles.cardFailed
+        (isFailed || hasDeliveryError) && styles.cardFailed
       )}
     >
       <div {...stylex.props(styles.headerRow)}>
@@ -280,15 +338,30 @@ export function BotTriggerReceiptRow({
             ·
           </span>
           <span {...stylex.props(styles.summaryText)}>{meta.summary}</span>
-          {isNeedsDecision ? (
+          {isFailed ? (
+            <span {...stylex.props(styles.badge, styles.badgeFailed)}>
+              <AlertCircle size={10} aria-hidden="true" />
+              {t('bot.triggers.status.error', 'Error')}
+            </span>
+          ) : hasDeliveryError ? (
+            <span {...stylex.props(styles.badge, styles.badgeFailed)}>
+              <AlertCircle size={10} aria-hidden="true" />
+              {t('bot.triggers.receipt.deliveryFailed', 'Delivery failed')}
+            </span>
+          ) : isNeedsDecision ? (
             <span {...stylex.props(styles.badge, styles.badgeNeedsDecision)}>
               <Sparkles size={10} aria-hidden="true" />
               {t('bot.triggers.receipt.needsDecision', 'Needs you')}
             </span>
-          ) : isFailed ? (
-            <span {...stylex.props(styles.badge, styles.badgeFailed)}>
-              <AlertCircle size={10} aria-hidden="true" />
-              {t('bot.triggers.status.error', 'Error')}
+          ) : isDismissed ? (
+            <span {...stylex.props(styles.badge, styles.badgeMuted)}>
+              <Clock size={10} aria-hidden="true" />
+              {t('bot.card.statusSkipped', 'Skipped')}
+            </span>
+          ) : isChosen ? (
+            <span {...stylex.props(styles.badge, styles.badgeMuted)}>
+              <Check size={10} aria-hidden="true" />
+              {t('bot.card.statusSelected', 'Selected')}
             </span>
           ) : null}
           {hasExpandable ? (
@@ -315,8 +388,27 @@ export function BotTriggerReceiptRow({
 
       {expanded && hasExpandable ? (
         <div {...stylex.props(styles.expandedBody)}>
-          {meta.detailMarkdown ? (
-            <p {...stylex.props(styles.detailText)}>{meta.detailMarkdown}</p>
+          {hasDeliveryError ? (
+            <div {...stylex.props(styles.deliveryErrorBanner)}>
+              <AlertCircle
+                size={13}
+                aria-hidden="true"
+                {...stylex.props(styles.deliveryErrorIcon)}
+              />
+              <span>
+                {t(
+                  'bot.triggers.receipt.deliveryFallback',
+                  'External delivery failed — shown here instead: {{error}}',
+                  { error: meta.deliveryError }
+                )}
+              </span>
+            </div>
+          ) : null}
+
+          {meta.detailMarkdown?.trim() ? (
+            <div {...stylex.props(styles.detailMarkdown)}>
+              <MarkdownBlock text={meta.detailMarkdown} isStreaming={false} />
+            </div>
           ) : null}
 
           {meta.externalRefs && meta.externalRefs.length > 0 ? (
@@ -341,36 +433,26 @@ export function BotTriggerReceiptRow({
             </div>
           ) : null}
 
-          {meta.card ? (
-            <div {...stylex.props(styles.cardBox)}>
-              {meta.card.title ? (
-                <span {...stylex.props(styles.cardTitle)}>{meta.card.title}</span>
-              ) : null}
-              {meta.card.summary ? (
-                <span {...stylex.props(styles.cardSummary)}>{meta.card.summary}</span>
-              ) : null}
-              {meta.card.actions.length > 0 ? (
-                <div {...stylex.props(styles.cardActions)}>
-                  {meta.card.actions.map((action) => {
-                    const isChosen = chosenActionId === action.id;
-                    return (
-                      <Button
-                        key={action.id}
-                        size="mini"
-                        variant={action.tone === 'primary' ? 'primary' : 'secondary'}
-                        disabled={Boolean(busyActionId) || Boolean(chosenActionId)}
-                        onClick={() => void handleRunAction(action)}
-                      >
-                        {isChosen
-                          ? t('bot.card.statusSelected', 'Selected')
-                          : busyActionId === action.id
-                            ? t('bot.card.statusSending', 'Sending…')
-                            : action.label}
-                      </Button>
-                    );
-                  })}
+          {resolvedCard ? (
+            <div {...stylex.props(styles.cardSection)}>
+              {!isCardResolved && (resolvedCard.title || resolvedCard.summary) ? (
+                <div {...stylex.props(styles.cardHeader)}>
+                  {resolvedCard.title ? (
+                    <span {...stylex.props(styles.cardTitle)}>{resolvedCard.title}</span>
+                  ) : null}
+                  {resolvedCard.summary ? (
+                    <span {...stylex.props(styles.cardSummary)}>{resolvedCard.summary}</span>
+                  ) : null}
                 </div>
               ) : null}
+              <BotProactiveCard
+                card={resolvedCard}
+                hasBubbleBody
+                onExecuteAction={
+                  botConversation?.onExecuteBubbleAction ? handleRunAction : undefined
+                }
+                onDismiss={botConversation?.onDismissBubbleCard ? handleDismiss : undefined}
+              />
             </div>
           ) : null}
         </div>

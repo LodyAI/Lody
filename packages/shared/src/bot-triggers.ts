@@ -216,15 +216,39 @@ const BotTriggerDeliveryTargetSchema = z.discriminatedUnion('kind', [
 ]);
 export type BotTriggerDeliveryTarget = z.infer<typeof BotTriggerDeliveryTargetSchema>;
 
+export const BotTriggerPrimaryChatDeliverySchema = z.enum([
+  'always',
+  'fallback_on_failure',
+  'never',
+]);
+export type BotTriggerPrimaryChatDelivery = z.infer<typeof BotTriggerPrimaryChatDeliverySchema>;
+
 export const BotTriggerPolicySchema = z
   .object({
     mode: BotTriggerPolicyModeSchema.default('summarize_and_notify'),
     allowedRoleIds: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
     maxChildrenPerRun: z.number().int().min(1).max(10).default(2),
     deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
+    primaryChatDelivery: BotTriggerPrimaryChatDeliverySchema.optional(),
   })
   .strict();
 export type BotTriggerPolicy = z.infer<typeof BotTriggerPolicySchema>;
+
+/**
+ * Resolves how a settled trigger posts to the Bot's primary chat.
+ * Without external `deliveryTargets`, receipts always land in primary chat so
+ * runs are never silently dropped; with external targets, defaults to
+ * `'fallback_on_failure'` to avoid duplicate cards.
+ */
+export function resolveEffectivePrimaryChatDelivery(policy: {
+  readonly deliveryTargets?: readonly unknown[];
+  readonly primaryChatDelivery?: BotTriggerPrimaryChatDelivery;
+}): BotTriggerPrimaryChatDelivery {
+  if (!policy.deliveryTargets || policy.deliveryTargets.length === 0) {
+    return 'always';
+  }
+  return policy.primaryChatDelivery ?? 'fallback_on_failure';
+}
 
 export interface BotTriggerDoc {
   id: string;
@@ -239,6 +263,7 @@ export interface BotTriggerDoc {
   allowedRoleIds?: string[];
   maxChildrenPerRun?: number;
   deliveryTargets?: BotTriggerDeliveryTarget[];
+  primaryChatDelivery?: BotTriggerPrimaryChatDelivery;
   lastCheckAt?: number;
   lastTriggeredAt?: number;
   lastError?: string;
@@ -297,6 +322,9 @@ export function normalizeBotTriggerDoc(
   const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
   if (!id || !pluginParsed.success) return undefined;
   const policyParsed = BotTriggerPolicyModeSchema.safeParse(raw.policyMode);
+  const primaryChatDeliveryParsed = BotTriggerPrimaryChatDeliverySchema.safeParse(
+    raw.primaryChatDelivery
+  );
   const deliveryTargets: BotTriggerDeliveryTarget[] = [];
   if (Array.isArray(raw.deliveryTargets)) {
     for (const candidate of raw.deliveryTargets) {
@@ -333,6 +361,9 @@ export function normalizeBotTriggerDoc(
       ? { maxChildrenPerRun: raw.maxChildrenPerRun }
       : {}),
     ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
+    ...(deliveryTargets.length > 0 && primaryChatDeliveryParsed.success
+      ? { primaryChatDelivery: primaryChatDeliveryParsed.data }
+      : {}),
     ...(lastCheckAt !== undefined ? { lastCheckAt } : {}),
     ...(lastTriggeredAt !== undefined ? { lastTriggeredAt } : {}),
     ...(typeof raw.lastError === 'string' && raw.lastError ? { lastError: raw.lastError } : {}),

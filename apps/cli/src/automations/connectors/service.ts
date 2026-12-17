@@ -11,6 +11,7 @@ import {
   isBotSession,
   normalizeBotExternalRefs,
   patchSessionBotMarker,
+  resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
   verifyWorkspaceBotOwnership,
   type BotConnectorStatusSummary,
@@ -287,6 +288,9 @@ function toTriggerDoc(
       ? { maxChildrenPerRun: policy.maxChildrenPerRun }
       : {}),
     ...(policy.deliveryTargets?.length ? { deliveryTargets: policy.deliveryTargets } : {}),
+    ...(policy.deliveryTargets?.length && policy.primaryChatDelivery
+      ? { primaryChatDelivery: policy.primaryChatDelivery }
+      : {}),
     ...(includeLastCheckAt && row.last_check_at !== null ? { lastCheckAt: row.last_check_at } : {}),
     ...(row.last_triggered_at !== null ? { lastTriggeredAt: row.last_triggered_at } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
@@ -848,6 +852,28 @@ export class BotTriggerService {
                 throw new Error('Trigger belongs to another Bot');
               }
               if (existing) {
+                const existingPolicy = parsePolicy(existing.policy_json);
+                const {
+                  deliveryTargets: nextTargets,
+                  primaryChatDelivery: nextPrimary,
+                  ...policyRest
+                } = action.policy;
+                const resolvedTargets =
+                  nextTargets !== undefined
+                    ? nextTargets.length > 0
+                      ? nextTargets
+                      : undefined
+                    : existingPolicy.deliveryTargets?.length
+                      ? existingPolicy.deliveryTargets
+                      : undefined;
+                const resolvedPrimary = resolvedTargets
+                  ? (nextPrimary ?? existingPolicy.primaryChatDelivery)
+                  : undefined;
+                const mergedPolicy: BotTriggerPolicy = {
+                  ...policyRest,
+                  ...(resolvedTargets ? { deliveryTargets: resolvedTargets } : {}),
+                  ...(resolvedPrimary ? { primaryChatDelivery: resolvedPrimary } : {}),
+                };
                 this.connection.withImmediate(() => {
                   this.connection.raw
                     .prepare(
@@ -855,7 +881,7 @@ export class BotTriggerService {
                    SET bot_id = COALESCE(?, bot_id), bot_session_id = ?, policy_json = ?, updated_at = ?
                    WHERE id = ?`
                     )
-                    .run(botId, botSessionId, JSON.stringify(action.policy), now, id);
+                    .run(botId, botSessionId, JSON.stringify(mergedPolicy), now, id);
                 });
               } else if (action.scheduleId) {
                 const schedRow: StoredTriggerRow = {
@@ -1842,34 +1868,10 @@ export class BotTriggerService {
             await this.pruneSettledTriggerWorkItems(botId);
           }
 
-          const receiptMeta: BotTriggerReceiptMeta = {
-            receiptId: `rcpt_${turnRow.user_turn_id}`,
-            triggerId: turnRow.trigger_id,
-            pluginId,
-            triggerTitle,
-            workItemId,
-            contextSessionId,
-            ...(input.assistantTurnId ? { contextTurnId: input.assistantTurnId } : {}),
-            outcome,
-            eventCount: turnRow.event_count,
-            summary,
-            ...(detailMarkdown ? { detailMarkdown: detailMarkdown.slice(0, 8192) } : {}),
-            ...(extracted.card ? { card: extracted.card } : {}),
-            ...(externalRefs.length > 0 ? { externalRefs } : {}),
-            createdAt: now,
-          };
-
-          await this.postPrimaryChatReceipt({
-            primarySessionId,
-            botId,
-            receiptMeta,
-            escalateNeedsYou: outcome === 'needs_decision' || outcome === 'failed',
-            now,
-          });
-
           const liveTriggerRow = this.getRow(turnRow.trigger_id);
           const effectivePolicy = parsePolicy(liveTriggerRow?.policy_json ?? turnRow.policy_json);
           const deliveryTargets = effectivePolicy.deliveryTargets ?? [];
+          const deliveryFailures: string[] = [];
           if (!isFailure && deliveryTargets.length > 0) {
             const deliveryText = formatTriggerChannelDeliveryText({
               triggerTitle,
@@ -1887,24 +1889,72 @@ export class BotTriggerService {
               card: extracted.card,
               externalRefs,
             });
-            if (deliveryText) {
+            if (!deliveryText) {
+              deliveryFailures.push('Empty trigger summary');
+            } else {
               for (const target of deliveryTargets) {
                 const targetKey =
                   target.kind === 'connection_chat'
                     ? `${target.connectionId}:chat:${target.chatId}`
                     : `${target.connectionId}:owner_dm`;
-                await this.connectionRuntime
-                  .deliverProactiveMessage({
+                const targetLabel =
+                  target.kind === 'connection_chat'
+                    ? target.label?.trim() || target.chatId
+                    : `${target.connectionId} DM`;
+                try {
+                  const result = await this.connectionRuntime.deliverProactiveMessage({
                     botSessionId: primarySessionId,
                     botId,
                     target,
                     text: deliveryText,
                     ...(deliveryCard ? { card: deliveryCard } : {}),
                     idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
-                  })
-                  .catch(() => {});
+                  });
+                  if (!result.ok) {
+                    deliveryFailures.push(`${targetLabel}: ${result.error || 'delivery failed'}`);
+                  }
+                } catch (error) {
+                  deliveryFailures.push(`${targetLabel}: ${formatErrorMessage(error)}`);
+                }
               }
             }
+          }
+
+          const deliveryError =
+            deliveryFailures.length > 0 ? deliveryFailures.join('; ').slice(0, 500) : undefined;
+          const primaryChatMode = resolveEffectivePrimaryChatDelivery(effectivePolicy);
+          const shouldPostPrimaryChat =
+            primaryChatMode === 'always' ||
+            (primaryChatMode === 'fallback_on_failure' &&
+              (isFailure || deliveryFailures.length > 0));
+
+          if (shouldPostPrimaryChat) {
+            const receiptMeta: BotTriggerReceiptMeta = {
+              receiptId: `rcpt_${turnRow.user_turn_id}`,
+              triggerId: turnRow.trigger_id,
+              pluginId,
+              triggerTitle,
+              workItemId,
+              contextSessionId,
+              ...(input.assistantTurnId ? { contextTurnId: input.assistantTurnId } : {}),
+              outcome,
+              eventCount: turnRow.event_count,
+              summary,
+              ...(detailMarkdown ? { detailMarkdown: detailMarkdown.slice(0, 8192) } : {}),
+              ...(extracted.card ? { card: extracted.card } : {}),
+              ...(externalRefs.length > 0 ? { externalRefs } : {}),
+              ...(deliveryError ? { deliveryError } : {}),
+              createdAt: now,
+            };
+
+            await this.postPrimaryChatReceipt({
+              primarySessionId,
+              botId,
+              receiptMeta,
+              escalateNeedsYou:
+                outcome === 'needs_decision' || outcome === 'failed' || Boolean(deliveryError),
+              now,
+            });
           }
 
           if (turnRow.ephemeral_context === 1) {

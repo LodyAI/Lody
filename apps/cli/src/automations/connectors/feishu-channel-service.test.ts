@@ -799,6 +799,117 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(dupRes.ok).toBe(true);
     expect(feishu.sent.filter((m) => m.kind === 'send')).toHaveLength(2);
+
+    const readReceipts = async () =>
+      (await h.getHistory(h.coordinatorId)).flatMap((entry) =>
+        (entry.items ?? []).flatMap((item) =>
+          item.type === 'system_notice' && item.name === 'bot_trigger_receipt' && item.meta
+            ? [item.meta]
+            : []
+        )
+      );
+    expect(await readReceipts()).toHaveLength(0);
+
+    const setPolicyRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'set_policy',
+      triggerId: 'trg_gh_issues',
+      policy: { mode: 'auto_delegate', maxChildrenPerRun: 2 },
+    });
+    expect(setPolicyRes.ok).toBe(true);
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'set_policy',
+      triggerId: 'trg_gh_issues',
+      policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2, primaryChatDelivery: 'always' },
+    });
+    h.githubFeed!.enqueue({
+      dedupKey: 'gh:issue:43',
+      subjectKey: 'issue:acme/app#43',
+      eventKind: 'issue.opened',
+      title: 'Always mirror check',
+      cleanBody: 'Mirror to both.',
+      url: 'https://github.com/acme/app/issues/43',
+      externalRefLabel: 'acme/app#43',
+      occurredAt: h.now() + 10_000,
+    });
+    await h.service.handleAction(h.coordinatorId, { kind: 'run_now', triggerId: 'trg_gh_issues' });
+    const mirrorSessionId = h.enqueuedSessions[h.enqueuedSessions.length - 1]!;
+    await h.settleTurn({
+      sessionId: mirrorSessionId,
+      turnId: (await h.getQueue(mirrorSessionId))[0]!.userTurnId!,
+      messageId: 'bm_gh_43',
+      body: 'Issue #43 同步双发检查。',
+      timestampMs: h.now() + 11_000,
+    });
+    expect(feishu.sent.filter((m) => m.kind === 'send')).toHaveLength(4);
+    expect(await readReceipts()).toHaveLength(1);
+    expect((await readReceipts())[0]?.deliveryError).toBeUndefined();
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'set_policy',
+      triggerId: 'trg_gh_issues',
+      policy: {
+        mode: 'summarize_and_notify',
+        maxChildrenPerRun: 2,
+        deliveryTargets: [
+          {
+            kind: 'connection_chat',
+            connectionId: 'conn_missing',
+            chatId: 'oc_gone',
+            label: '已断开群',
+          },
+        ],
+        primaryChatDelivery: 'fallback_on_failure',
+      },
+    });
+    h.githubFeed!.enqueue({
+      dedupKey: 'gh:issue:44',
+      subjectKey: 'issue:acme/app#44',
+      eventKind: 'issue.opened',
+      title: 'Fallback on failure check',
+      cleanBody: 'Should fall back.',
+      url: 'https://github.com/acme/app/issues/44',
+      externalRefLabel: 'acme/app#44',
+      occurredAt: h.now() + 15_000,
+    });
+    await h.service.handleAction(h.coordinatorId, { kind: 'run_now', triggerId: 'trg_gh_issues' });
+    const fallbackSessionId = h.enqueuedSessions[h.enqueuedSessions.length - 1]!;
+    await h.settleTurn({
+      sessionId: fallbackSessionId,
+      turnId: (await h.getQueue(fallbackSessionId))[0]!.userTurnId!,
+      messageId: 'bm_gh_44',
+      body: 'Issue #44 兜底检查。',
+      timestampMs: h.now() + 16_000,
+    });
+    const receiptsAfterFallback = await readReceipts();
+    expect(receiptsAfterFallback).toHaveLength(2);
+    expect(receiptsAfterFallback[1]?.deliveryError).toContain('已断开群');
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'set_policy',
+      triggerId: 'trg_gh_issues',
+      policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2, primaryChatDelivery: 'never' },
+    });
+    h.githubFeed!.enqueue({
+      dedupKey: 'gh:issue:45',
+      subjectKey: 'issue:acme/app#45',
+      eventKind: 'issue.opened',
+      title: 'Never post check',
+      cleanBody: 'Suppress primary chat.',
+      url: 'https://github.com/acme/app/issues/45',
+      externalRefLabel: 'acme/app#45',
+      occurredAt: h.now() + 20_000,
+    });
+    await h.service.handleAction(h.coordinatorId, { kind: 'run_now', triggerId: 'trg_gh_issues' });
+    const neverSessionId = h.enqueuedSessions[h.enqueuedSessions.length - 1]!;
+    await h.settleTurn({
+      sessionId: neverSessionId,
+      turnId: (await h.getQueue(neverSessionId))[0]!.userTurnId!,
+      messageId: 'bm_gh_45',
+      body: 'Issue #45 静默检查。',
+      timestampMs: h.now() + 21_000,
+    });
+    expect(await readReceipts()).toHaveLength(2);
   });
 
   it('renders interactive card buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
