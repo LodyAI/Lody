@@ -882,9 +882,11 @@ export async function stageCliRuntimePackages() {
  * package, so this is a plain copy out of the workspace install: no node-gyp, no
  * GitHub download, and no Electron-ABI variant to fetch. Must still run once per
  * packaging target — `--arm64 --x64` mac builds share one resources/ dir, so each
- * beforePack swaps the binary.
+ * beforePack swaps the binary. `sourcePath` replaces the upstream prebuild with a
+ * binding built elsewhere: the managed daemon passes its glibc 2.28 Linux rebuild
+ * (apps/cli/scripts/sea/linux-sqlite-binding.mjs).
  */
-export function installEmbeddedSqliteBinding({ platform, arch }) {
+export function installEmbeddedSqliteBinding({ platform, arch }, { sourcePath: override } = {}) {
   if (!fs.existsSync(path.join(stagedSqliteDir, 'package.json'))) {
     throw new Error(
       `Staged better-sqlite3 not found at ${stagedSqliteDir}. Run \`pnpm run sync:cli\` first.`
@@ -893,7 +895,10 @@ export function installEmbeddedSqliteBinding({ platform, arch }) {
 
   const workspaceSqliteDir = resolvePackageDir('better-sqlite3', cliAppRoot)
   const fileName = sqlitePrebuildFileName({ platform, arch })
-  const sourcePath = path.join(workspaceSqliteDir, 'prebuilds', fileName)
+  const sourcePath = override ?? path.join(workspaceSqliteDir, 'prebuilds', fileName)
+  if (override !== undefined && !fs.existsSync(override)) {
+    throw new Error(`better-sqlite3 replacement binding not found at ${override}`)
+  }
   if (!fs.existsSync(sourcePath)) {
     const available = fs.existsSync(path.join(workspaceSqliteDir, 'prebuilds'))
       ? fs.readdirSync(path.join(workspaceSqliteDir, 'prebuilds')).join(', ')

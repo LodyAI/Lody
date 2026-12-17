@@ -37,6 +37,24 @@ if (phase === 'stage') {
     channel,
     platform: `${process.platform}-${process.arch}`,
   };
+  if (process.platform === 'linux') {
+    // Upstream Linux prebuilds need GLIBC_2.34; ship a glibc 2.28 rebuild instead.
+    const { buildLinuxSqliteBinding } = await import(
+      path.join(scripts, 'linux-sqlite-binding.mjs')
+    );
+    const { createRequire } = await import('node:module');
+    const sqlitePackage = path.dirname(
+      createRequire(path.join(config.cliRoot, 'package.json')).resolve(
+        'better-sqlite3/package.json'
+      )
+    );
+    config.sqliteBinding = buildLinuxSqliteBinding({
+      packageDir: sqlitePackage,
+      output: path.join(output, `better-sqlite3-linux-${process.arch}.node`),
+      nodeVersion: process.versions.node,
+      arch: process.arch,
+    });
+  }
   fs.writeFileSync(configuration, JSON.stringify(config));
   run(process.execPath, [path.join(scripts, 'stage.mjs'), configuration]);
 } else if (phase === 'package') {

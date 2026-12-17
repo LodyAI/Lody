@@ -26,7 +26,10 @@ const native = await import(
 await native.stageCliRuntimePackages();
 const target = { platform: process.platform, arch: process.arch };
 native.installSorbetTargetBinaries(target);
-native.installEmbeddedSqliteBinding(target);
+native.installEmbeddedSqliteBinding(
+  target,
+  config.sqliteBinding ? { sourcePath: path.resolve(config.sqliteBinding) } : {}
+);
 native.installEmbeddedRoostBinding(target);
 native.installEmbeddedKeyringBinding(target);
 native.installEmbeddedEsbuildBinary(target);

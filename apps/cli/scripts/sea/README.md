@@ -47,6 +47,16 @@ directory in both SEA and ordinary Node. macOS requires the platform's Node floo
 (13.5 for this pin); Linux requires kernel 4.18, glibc 2.28 and GLIBCXX_3.4.25 or
 newer, plus any stricter addon requirement. musl is excluded.
 
+The upstream better-sqlite3 Linux prebuilds require GLIBC_2.34, so on older
+distributions the workspace runtime cannot open its store. On Linux, the `stage`
+phase of `sea-release.mjs` therefore rebuilds better-sqlite3 from its published
+source inside a digest-pinned `manylinux_2_28` container (`linux-sqlite-binding.mjs`,
+which needs Docker). The container downloads the pinned Node and checks it against
+nodejs.org's SHA256 list. It also rejects a binding that needs more than glibc 2.28
+or GLIBCXX_3.4.25, and opens a database before the binding replaces the upstream
+prebuild. Two addons still exceed the floor: the Roost binding needs GLIBC_2.34 and
+the Sorbet connector needs GLIBC_2.30.
+
 `daemon install` also writes a marked `lody` shim (`lib/command-shim.ts`) beside the
 user's local binaries and never replaces or shadows a foreign `lody`. Non-daemon
 commands started through the fixed entry forward to the release in `selected.json`
