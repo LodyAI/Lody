@@ -26,6 +26,10 @@ use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+use super::settings::{
+    ScheduleDocument, ScheduleSave, canonical_schedule, read_schedule_document, registry_get,
+    save_schedule, schedule_machine, schedule_project_ref, schedule_trigger_of, text_of,
+};
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
     encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
@@ -34,10 +38,13 @@ use super::{
     upsert_meta_fields_cas, validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::error::map_client_err;
+use crate::rooms::schedule_registry_flock_id;
 use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::util::random_uuid_v4;
+use loro_repo_client::ReadMode;
 
 pub(super) async fn handle_set_collaboration_stopped(
     runtime: &LodyClientRuntime,
@@ -987,7 +994,983 @@ pub(super) async fn handle_session_live_status(
         .await?;
     let pull_once = !runtime.read_only_offline();
     drop(cat_coord.ensure_snapshot(pull_once).await);
-    let sess_coord = resolve_session_coord(runtime, ws).await?;
-    let result = sess_coord.inspect_live_status(&parsed);
+    let sess_coord = resolve_session_coord(runtime, ws.clone()).await?;
+    let mut result = sess_coord.inspect_live_status(&parsed);
+    // An online machine is asked directly; without an answer the presence reading stands.
+    let machine_id = parsed.machine_id.clone().or_else(|| {
+        cat_coord
+            .session_meta_fields(&parsed.session_id)
+            .and_then(|m| {
+                m.get("machineId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+    });
+    if result.state == lody_mobile_projection::SessionLiveState::Idle
+        && let (Some(ws), Some(machine_id)) = (ws, machine_id)
+    {
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_millis(SESSION_LIVE_STATUS_TIMEOUT_MS),
+            best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &machine_id,
+                "session/live-status",
+                json!({ "sessionId": parsed.session_id }),
+            ),
+        )
+        .await;
+        if let Ok(Ok(reply)) = asked
+            && reply["success"] != false
+        {
+            use lody_mobile_projection::{SessionLiveDetail, SessionLiveSource, SessionLiveState};
+            let busy = match reply["state"].as_str() {
+                Some("running") => Some(Some(SessionLiveDetail::Running)),
+                Some("initializing") => Some(Some(SessionLiveDetail::Initializing)),
+                Some("waiting") => Some(Some(SessionLiveDetail::Waiting)),
+                Some("idle" | "unknown") => Some(None),
+                _ => None,
+            };
+            if let Some(detail) = busy {
+                result.state = if detail.is_some() {
+                    SessionLiveState::Busy
+                } else {
+                    SessionLiveState::Idle
+                };
+                result.detail = detail;
+                result.source = Some(SessionLiveSource::Rpc);
+                result.reason = None;
+            }
+        }
+    }
     encode_result("sessionLiveStatus", result)
+}
+
+/// Upper bound for asking the owning machine about one session.
+const SESSION_LIVE_STATUS_TIMEOUT_MS: u64 = 5_000;
+
+// ---------------------------------------------------------------------------
+// Proposals (`runtime/handlers/proposals.ts` + `protocol/proposals.ts`): Agent
+// Role and schedule proposals the daemon's Lody MCP publishes as notices.
+// ---------------------------------------------------------------------------
+
+/// Codes a proposal action reports; anything else on a write is unknown.
+const PROPOSAL_KNOWN_CODES: [&str; 18] = [
+    "session_not_ready",
+    "metadata_not_ready",
+    "proposal_unavailable",
+    "proposal_not_requester",
+    "role_duplicate",
+    "role_read_only",
+    "role_forbidden",
+    "role_target_unavailable",
+    "role_invalid",
+    "schedule_target_unavailable",
+    "schedule_not_owner",
+    "schedule_machine_unsupported",
+    "schedule_trigger_invalid",
+    "schedule_title_invalid",
+    "schedule_conflict",
+    "schedule_edit_stale",
+    "workspace_read_only",
+    "unauthenticated",
+];
+/// Web `PROMPT_DIFF` budget for one envelope: a longer diff falls back to the proposed text.
+const PROMPT_DIFF_LINES: usize = 400;
+const PROMPT_DIFF_MAX_CELLS: usize = 4_000_000;
+/// Web `BUILTIN_DEFAULT_MODE_IDS`: a schedule never gets an elevated mode nobody chose.
+const BUILTIN_DEFAULT_MODES: [(&str, &str); 5] = [
+    ("kimi", "auto"),
+    ("grok", "default"),
+    ("claude", "auto"),
+    ("codex", "agent-auto-review"),
+    ("deepseek", "workspace-write"),
+];
+
+fn proposal_error(code: &str) -> PortError {
+    let kind = match code {
+        "proposal_not_requester"
+        | "role_read_only"
+        | "schedule_not_owner"
+        | "workspace_read_only" => PortErrorKind::Forbidden,
+        "schedule_conflict" | "schedule_edit_stale" | "role_duplicate" => PortErrorKind::Conflict,
+        "proposal_unavailable" | "session_not_ready" | "schedule_target_unavailable" => {
+            PortErrorKind::NotFound
+        }
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, code)
+}
+
+/// Keeps known codes; a failed write may have landed, so the card offers a retry.
+fn proposal_write_error(err: PortError) -> PortError {
+    let code = err
+        .message
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if PROPOSAL_KNOWN_CODES.contains(&code.as_str()) {
+        return err;
+    }
+    let unknown = if code.starts_with("schedule_") {
+        "schedule_write_unknown"
+    } else if code.starts_with("role_") {
+        "role_write_unknown"
+    } else {
+        "proposal_write_unknown"
+    };
+    PortError::new(PortErrorKind::Unavailable, unknown)
+}
+
+fn proposal_id_ok(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 128)
+}
+
+fn bounded_text(value: &Value, max: usize) -> Option<&str> {
+    value.as_str().filter(|s| s.encode_utf16().count() <= max)
+}
+
+fn rule_integer(value: &Value, min: i64, max: i64) -> Option<i64> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0)
+        .map(|n| n as i64)
+        .filter(|n| (min..=max).contains(n))
+}
+
+/// `proposalRule`: web `ScheduleProposalRuleSchema` as the editor's named rule.
+fn proposal_rule(value: &Value) -> Option<Value> {
+    if !value.is_object() {
+        return None;
+    }
+    let zone = match &value["timeZone"] {
+        Value::Null => None,
+        z => Some(bounded_text(z, 100).filter(|z| !z.is_empty())?),
+    };
+    let clock = || {
+        let hour = rule_integer(&value["hour"], 0, 23)?;
+        let minute = rule_integer(&value["minute"], 0, 59)?;
+        let mut out = json!({ "hour": hour, "minute": minute });
+        if let Some(zone) = zone {
+            out["timeZone"] = json!(zone);
+        }
+        Some(out)
+    };
+    let set = |key: &str, min: i64, max: i64, limit: usize| -> Option<Vec<i64>> {
+        let items = value[key].as_array()?;
+        if items.is_empty() || items.len() > limit {
+            return None;
+        }
+        let mut out = items
+            .iter()
+            .map(|d| rule_integer(d, min, max))
+            .collect::<Option<Vec<_>>>()?;
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    };
+    let kind = value["kind"].as_str()?;
+    let mut rule = match kind {
+        "manual" => return Some(json!({ "kind": "manual" })),
+        "minutes" | "hours" => {
+            return Some(json!({ "kind": kind,
+                "every": rule_integer(&value["every"], 1, 2_147_483_647)? }));
+        }
+        "once" => {
+            let at = chrono::DateTime::parse_from_rfc3339(value["at"].as_str()?).ok()?;
+            return Some(json!({ "kind": "once", "at": at.timestamp_millis() }));
+        }
+        "daily" | "weekdays" => clock()?,
+        "weekly" => {
+            let mut rule = clock()?;
+            rule["weekdays"] = json!(set("weekdays", 0, 6, 7)?);
+            rule
+        }
+        "monthly" => {
+            let mut rule = clock()?;
+            rule["days"] = json!(set("days", 1, 31, 31)?);
+            rule
+        }
+        _ => return None,
+    };
+    rule["kind"] = json!(kind);
+    Some(rule)
+}
+
+/// `diffPromptLines`: a line diff keeping `context` unchanged lines beside each change.
+fn diff_prompt_lines(before: &str, after: &str) -> Option<Vec<Value>> {
+    const CONTEXT: usize = 2;
+    let a: Vec<&str> = before.split('\n').collect();
+    let b: Vec<&str> = after.split('\n').collect();
+    let width = b.len() + 1;
+    if before == after || (a.len() + 1) * width > PROMPT_DIFF_MAX_CELLS {
+        return None;
+    }
+    let mut lcs = vec![0u32; (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i * width + j] = if a[i] == b[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let at = |i: usize, j: usize| lcs[i * width + j];
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            lines.push(("same", a[i]));
+            i += 1;
+            j += 1;
+        } else if j >= b.len() || (i < a.len() && at(i + 1, j) >= at(i, j + 1)) {
+            lines.push(("del", a[i]));
+            i += 1;
+        } else {
+            lines.push(("add", b[j]));
+            j += 1;
+        }
+    }
+    let keep: Vec<bool> = (0..lines.len())
+        .map(|index| {
+            lines[index.saturating_sub(CONTEXT)..(index + CONTEXT + 1).min(lines.len())]
+                .iter()
+                .any(|(kind, _)| *kind != "same")
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (index, (kind, text)) in lines.iter().enumerate() {
+        if keep[index] {
+            out.push(json!({ "kind": kind, "text": text }));
+        } else if index == 0 || keep[index - 1] {
+            out.push(json!({ "kind": "gap", "text": "" }));
+        }
+    }
+    Some(out)
+}
+
+/// `scheduleEditProposalActivityId`: RFC 9562 UUIDv8 over a domain-separated SHA-256.
+fn schedule_edit_activity_id(session_id: &str, proposal_id: &str) -> String {
+    use sha2::Digest;
+    let canonical = canonical_schedule(&json!([
+        "lody.schedule.v1",
+        "edit-proposal",
+        session_id,
+        proposal_id
+    ]));
+    let mut hex: Vec<u8> = hex::encode(sha2::Sha256::digest(canonical.as_bytes()))
+        .into_bytes()
+        .into_iter()
+        .take(32)
+        .collect();
+    hex[12] = b'8';
+    let nibble = char::from(hex[16]).to_digit(16).unwrap_or(0);
+    hex[16] = b"0123456789abcdef"[((nibble & 3) | 8) as usize];
+    let v = String::from_utf8_lossy(&hex).to_string();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &v[0..8],
+        &v[8..12],
+        &v[12..16],
+        &v[16..20],
+        &v[20..32]
+    )
+}
+
+/// `scheduleContentRevision`: pause, resume and manual runs keep it.
+fn schedule_content_revision(timeline: &[Value]) -> String {
+    timeline
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "created" || e["kind"] == "edited")
+        .and_then(|e| e["id"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `ruleOf`: a stored trigger as the editor's rule.
+fn schedule_rule_of(trigger: &Value) -> Value {
+    match trigger["kind"].as_str() {
+        Some("manual") => return json!({ "kind": "manual" }),
+        Some("once") => {
+            if let Some(at) = trigger["at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            {
+                return json!({ "kind": "once", "at": at.timestamp_millis() });
+            }
+        }
+        Some("interval") => {
+            let every = trigger["everyMs"].as_i64().unwrap_or(0);
+            if every > 0 && every % 3_600_000 == 0 {
+                return json!({ "kind": "hours", "every": every / 3_600_000 });
+            }
+            if every > 0 && every % 60_000 == 0 {
+                return json!({ "kind": "minutes", "every": every / 60_000 });
+            }
+        }
+        Some("cron") => {
+            let zone = trigger["timeZone"].clone();
+            let fields: Vec<&str> = text_of(&trigger["expression"]).split_whitespace().collect();
+            if let [minute, hour, day, "*", weekday] = fields.as_slice() {
+                let step = |f: &str| f.strip_prefix("*/").and_then(|n| n.parse::<i64>().ok());
+                if let Some(every) =
+                    step(minute).filter(|_| *hour == "*" && *day == "*" && *weekday == "*")
+                {
+                    return json!({ "kind": "minutes", "every": every, "timeZone": zone });
+                }
+                if let Some(every) =
+                    step(hour).filter(|_| *minute == "0" && *day == "*" && *weekday == "*")
+                {
+                    return json!({ "kind": "hours", "every": every, "timeZone": zone });
+                }
+                if let (Ok(m), Ok(h)) = (minute.parse::<i64>(), hour.parse::<i64>()) {
+                    let base = json!({ "hour": h, "minute": m, "timeZone": zone });
+                    let nums = |f: &str| {
+                        f.split(',')
+                            .map(str::parse::<i64>)
+                            .collect::<Result<Vec<_>, _>>()
+                            .ok()
+                    };
+                    let mut rule = base;
+                    match (*day, *weekday) {
+                        ("*", "*") => rule["kind"] = json!("daily"),
+                        ("*", "1-5") => rule["kind"] = json!("weekdays"),
+                        ("*", w) if nums(w).is_some() => {
+                            rule["kind"] = json!("weekly");
+                            rule["weekdays"] = json!(nums(w));
+                        }
+                        (d, "*") if nums(d).is_some() => {
+                            rule["kind"] = json!("monthly");
+                            rule["days"] = json!(nums(d));
+                        }
+                        _ => {
+                            return json!({ "kind": "unsupported", "summary": trigger["expression"] });
+                        }
+                    }
+                    return rule;
+                }
+            }
+        }
+        _ => {}
+    }
+    json!({ "kind": "unsupported", "summary": "" })
+}
+
+/// A proposal notice located in a session's history.
+struct ProposalNotice {
+    name: String,
+    meta: Value,
+    /// The whole history entry: Web rewrites it as one value with the new meta.
+    entry: Value,
+    entry_index: usize,
+    item_index: usize,
+}
+
+async fn proposal_notice(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    params: &Value,
+) -> PortResult<(loro_repo_client::DocHandle, ProposalNotice)> {
+    let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
+    let entry_id = text_of(&params["entryId"]);
+    let item_id = text_of(&params["itemId"]);
+    let ns = runtime.open_namespace(ws).await?;
+    let doc = crate::rooms::session_doc(&ns, &sid);
+    let (_, root) = super::read_session_doc_root(&doc, ReadMode::PullOnce)
+        .await
+        .map_err(|_| proposal_error("session_not_ready"))?;
+    let history = root["history"].as_array().cloned().unwrap_or_default();
+    let found = history.iter().enumerate().find_map(|(i, entry)| {
+        if entry["id"] != entry_id && format!("idx:{i}") != entry_id {
+            return None;
+        }
+        let items = entry["items"].as_array()?;
+        items.iter().enumerate().find_map(|(j, item)| {
+            let matches = item["itemId"] == item_id
+                || item["id"] == item_id
+                || [
+                    format!("idx:{entry_id}:{j}"),
+                    format!("idx:{i}:{j}"),
+                    format!("idx:{j}"),
+                ]
+                .iter()
+                .any(|candidate| candidate == item_id);
+            (matches && item["type"] == "system_notice").then(|| ProposalNotice {
+                name: text_of(&item["name"]).to_string(),
+                meta: item["meta"].clone(),
+                entry: entry.clone(),
+                entry_index: i,
+                item_index: j,
+            })
+        })
+    });
+    found
+        .map(|notice| (doc, notice))
+        .ok_or_else(|| proposal_error("proposal_unavailable"))
+}
+
+/// `writeNoticeMeta`: records the decision in the notice's meta.
+async fn write_notice_meta(
+    doc: &loro_repo_client::DocHandle,
+    notice: &ProposalNotice,
+    patch: Value,
+) -> PortResult<()> {
+    let mut meta = notice.meta.clone();
+    for (key, value) in patch.as_object().into_iter().flatten() {
+        meta[key] = value.clone();
+    }
+    let mut entry = notice.entry.clone();
+    entry["items"][notice.item_index]["meta"] = meta;
+    let ops = json!([{ "op": "set", "path": ["history", notice.entry_index], "value": entry }]);
+    let patch = crate::rooms::wire_patch_from_ops(ops)?;
+    doc.apply_patch(patch.0, None)
+        .await
+        .map_err(map_client_err)?;
+    Ok(())
+}
+
+/// Web `ScheduleEditProposalNotice`: the live schedule and whether the edit applies.
+struct EditTarget {
+    state: &'static str,
+    activity_id: String,
+    document: Option<ScheduleDocument>,
+    landed: bool,
+    is_owner: bool,
+    time_zone: String,
+}
+
+async fn schedule_edit_target(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    session_id: &str,
+    meta: &Value,
+    user_id: &str,
+) -> PortResult<EditTarget> {
+    let schedule_id = text_of(&meta["scheduleId"]);
+    let activity_id = schedule_edit_activity_id(session_id, text_of(&meta["proposalId"]));
+    let ns = runtime.open_namespace(ws).await?;
+    let registry = ns.flock(schedule_registry_flock_id(ws));
+    let row = registry_get(&registry, &["schedule", schedule_id]).await?;
+    let document = match &row {
+        Some(_) => read_schedule_document(&ns, schedule_id)
+            .await?
+            .filter(|d| !d.message),
+        None => None,
+    };
+    let (Some(row), Some(document)) = (row, document) else {
+        return Ok(EditTarget {
+            state: "unavailable",
+            activity_id,
+            document: None,
+            landed: false,
+            is_owner: false,
+            time_zone: "UTC".to_string(),
+        });
+    };
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
+    let meta_rows = map_to_flock_rows(&scan.rows);
+    let machine_id = text_of(&document.definition["machineId"]);
+    let (host_owner, zone) = schedule_machine(&meta_rows, machine_id);
+    let is_owner = document.definition["ownerId"] == user_id && row["ownerId"] == user_id;
+    let landed = document
+        .timeline
+        .iter()
+        .any(|e| e["id"] == activity_id.as_str());
+    let agent_present = super::read_machine_rows(runtime, ws, machine_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| {
+            r.key.len() == 2
+                && r.key[0] == "agentConfig"
+                && r.key[1] == document.definition["agent"]["agentConfigId"]
+        });
+    let state = if !landed
+        && schedule_content_revision(&document.timeline) != text_of(&meta["baseActivityId"])
+    {
+        "stale"
+    } else if !is_owner || host_owner != user_id {
+        "not_owner"
+    } else if !agent_present {
+        "target_unavailable"
+    } else {
+        "ready"
+    };
+    Ok(EditTarget {
+        state,
+        activity_id,
+        document: Some(document),
+        landed,
+        is_owner,
+        time_zone: zone.unwrap_or_else(|| "UTC".to_string()),
+    })
+}
+
+fn edit_patch(meta: &Value) -> PortResult<(Option<String>, Option<String>, Option<Value>)> {
+    let patch = &meta["patch"];
+    let unavailable = || proposal_error("proposal_unavailable");
+    if !patch.is_object()
+        || patch
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(k, _)| !["title", "prompt", "rule"].contains(&k.as_str()))
+    {
+        return Err(unavailable());
+    }
+    let title = match &patch["title"] {
+        Value::Null => None,
+        v => Some(
+            bounded_text(v, 200)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(unavailable)?
+                .to_string(),
+        ),
+    };
+    let prompt = match &patch["prompt"] {
+        Value::Null => None,
+        v => Some(
+            bounded_text(v, 32768)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(unavailable)?
+                .to_string(),
+        ),
+    };
+    let rule = match &patch["rule"] {
+        Value::Null => None,
+        v => Some(proposal_rule(v).ok_or_else(unavailable)?),
+    };
+    if title.is_none() && prompt.is_none() && rule.is_none() {
+        return Err(unavailable());
+    }
+    Ok((title, prompt, rule))
+}
+
+pub(super) async fn handle_inspect_proposal(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let ws = effective_workspace.ok_or_else(|| {
+        PortError::new(PortErrorKind::InvalidInput, "invalid_params: workspaceId")
+    })?;
+    let run = async {
+        let user_id = super::require_user_id(runtime, None).await?;
+        let (_, notice) = proposal_notice(runtime, &ws, &params).await?;
+        if notice.name != "schedule_edit_proposal"
+            || !proposal_id_ok(&notice.meta["proposalId"])
+            || !proposal_id_ok(&notice.meta["scheduleId"])
+        {
+            return Err(proposal_error("proposal_unavailable"));
+        }
+        let (_, prompt, _) = edit_patch(&notice.meta)?;
+        let target = schedule_edit_target(
+            runtime,
+            &ws,
+            text_of(&params["sessionId"]),
+            &notice.meta,
+            &user_id,
+        )
+        .await?;
+        let Some(document) = target.document else {
+            return Ok(json!({ "state": "unavailable", "isOwner": false, "timeZone": "UTC" }));
+        };
+        let mut result = json!({
+            "state": target.state, "isOwner": target.is_owner,
+            "currentTitle": document.definition["title"],
+            "currentRule": schedule_rule_of(&document.definition["trigger"]),
+            "timeZone": target.time_zone,
+        });
+        if let Some(diff) = prompt
+            .and_then(|p| diff_prompt_lines(&document.prompt, &p))
+            .filter(|d| d.len() <= PROMPT_DIFF_LINES)
+        {
+            result["promptDiff"] = json!(diff);
+        }
+        Ok(result)
+    };
+    run.await.map_err(|err: PortError| {
+        let code = err
+            .message
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if PROPOSAL_KNOWN_CODES.contains(&code.as_str()) {
+            err
+        } else {
+            proposal_error("proposal_unavailable")
+        }
+    })
+}
+
+/// Web `resolveScheduleProposalTarget` + `ScheduleProposalNotice.create`.
+async fn create_proposed_schedule(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    session_id: &str,
+    meta: &Value,
+    user_id: &str,
+) -> PortResult<String> {
+    let proposal_id = text_of(&meta["proposalId"]).to_string();
+    let title = bounded_text(&meta["title"], 200)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let prompt = bounded_text(&meta["prompt"], 32768).filter(|p| !p.is_empty());
+    let rule = proposal_rule(&meta["rule"]);
+    let (Some(title), Some(prompt), Some(rule)) = (title, prompt, rule) else {
+        return Err(proposal_error("proposal_unavailable"));
+    };
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
+    let meta_rows = map_to_flock_rows(&scan.rows);
+    let session = doc_fields_from_meta(&meta_rows, &format!("session-{session_id}"));
+    if session.is_empty() {
+        return Err(proposal_error("proposal_unavailable"));
+    }
+    let session_text = |k: &str| {
+        session
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let named = &meta["target"];
+    let session_machine = session_text("machineId");
+    let session_agent = session_text("agentConfigId");
+    let agent_config_id = named["agentConfigId"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| session_agent.clone());
+    if named["agentRoleId"].is_string() {
+        // Role-targeted proposals resolve through the Role's machines.
+        return Err(proposal_error("schedule_target_unavailable"));
+    }
+    let machine_id = named["machineId"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| session_machine.clone());
+    let rows = super::read_machine_rows(runtime, ws, &machine_id)
+        .await
+        .unwrap_or_default();
+    let agent = rows
+        .iter()
+        .find(|r| {
+            r.key.len() == 2 && r.key[0] == "agentConfig" && r.key[1] == agent_config_id.as_str()
+        })
+        .and_then(|r| r.value.clone())
+        .filter(|v| v["machineId"] == machine_id.as_str())
+        .ok_or_else(|| proposal_error("schedule_target_unavailable"))?;
+    let (host_owner, zone) = schedule_machine(&meta_rows, &machine_id);
+    if host_owner != user_id {
+        return Err(proposal_error("schedule_not_owner"));
+    }
+    let mut agent_json = json!({ "agentConfigId": agent_config_id });
+    if session_agent == agent_config_id {
+        let ns = runtime.open_namespace(ws).await?;
+        let doc = crate::rooms::session_doc(&ns, &SessionId(session_id.to_string()));
+        let root = super::read_session_doc_root(&doc, ReadMode::PullOnce)
+            .await
+            .map(|(_, r)| r)
+            .unwrap_or(Value::Null);
+        let latest = root["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|e| e["role"] == "user")
+            .map(|e| e["inputConfig"].clone())
+            .unwrap_or(Value::Null);
+        for key in ["modeId", "modelId"] {
+            if let Some(v) = latest[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                agent_json[key] = json!(v);
+            }
+        }
+        let options: serde_json::Map<String, Value> = latest["configOptionValues"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, v)| !v.is_null() && !lody_mobile_projection::sensitive_role_option_key(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !options.is_empty() {
+            agent_json["configOptionValues"] = Value::Object(options);
+        }
+    } else if agent["cliType"] == "builtin"
+        && let Some((_, mode)) = BUILTIN_DEFAULT_MODES
+            .iter()
+            .find(|(t, _)| agent["agentType"] == *t)
+    {
+        agent_json["modeId"] = json!(mode);
+    }
+    let destination = match meta["destination"]["kind"].as_str() {
+        Some("own_session") => json!({ "kind": "own_session", "epoch": 0 }),
+        Some("existing_session") => json!({ "kind": "existing_session",
+            "sessionId": meta["destination"]["sessionId"] }),
+        _ => json!({ "kind": "new_session" }),
+    };
+    let project = if destination["kind"] == "new_session" {
+        let repo = session_text("repoFullName");
+        let branch = session_text("baseBranch");
+        [
+            meta["target"]["project"].clone(),
+            session.get("project").cloned().unwrap_or(Value::Null),
+            json!({ "kind": "github", "repoFullName": repo,
+                "branch": if branch.is_empty() { "main".to_string() } else { branch } }),
+        ]
+        .iter()
+        .find_map(|p| schedule_project_ref(p).ok().filter(|v| !v.is_null()))
+        .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let now = now_epoch_ms(runtime);
+    let trigger = schedule_trigger_of(&rule, zone.as_deref().unwrap_or("UTC"), now, None)?;
+    let ns = runtime.open_namespace(ws).await?;
+    let activity_id = format!("proposal-{proposal_id}");
+    save_schedule(
+        &ns,
+        ws,
+        ScheduleSave {
+            schedule_id: &proposal_id,
+            input: json!({ "title": title, "prompt": prompt, "machineId": machine_id,
+                "agent": agent_json, "project": project, "destination": destination,
+                "trigger": trigger }),
+            actor: user_id,
+            now,
+            activity_id: &activity_id,
+            create: true,
+        },
+    )
+    .await?;
+    Ok(proposal_id)
+}
+
+async fn apply_schedule_edit(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    session_id: &str,
+    meta: &Value,
+    user_id: &str,
+) -> PortResult<()> {
+    let target = schedule_edit_target(runtime, ws, session_id, meta, user_id).await?;
+    match target.state {
+        "unavailable" => return Err(proposal_error("proposal_unavailable")),
+        "stale" => return Err(proposal_error("schedule_edit_stale")),
+        "not_owner" => return Err(proposal_error("schedule_not_owner")),
+        "target_unavailable" => return Err(proposal_error("schedule_target_unavailable")),
+        _ => {}
+    }
+    let Some(document) = target.document else {
+        return Err(proposal_error("proposal_unavailable"));
+    };
+    let (title, prompt, rule) = if target.landed {
+        (None, None, None)
+    } else {
+        edit_patch(meta)?
+    };
+    let current = &document.definition;
+    let now = now_epoch_ms(runtime);
+    let trigger = match rule {
+        Some(rule) => {
+            schedule_trigger_of(&rule, &target.time_zone, now, Some(&current["trigger"]))?
+        }
+        None => current["trigger"].clone(),
+    };
+    let ns = runtime.open_namespace(ws).await?;
+    save_schedule(
+        &ns,
+        ws,
+        ScheduleSave {
+            schedule_id: text_of(&meta["scheduleId"]),
+            input: json!({
+                "title": title.unwrap_or_else(|| text_of(&current["title"]).to_string()),
+                "prompt": prompt.unwrap_or_else(|| document.prompt.clone()),
+                "machineId": current["machineId"], "agent": current["agent"],
+                "project": current["project"], "destination": current["destination"],
+                "trigger": trigger,
+            }),
+            actor: user_id,
+            now,
+            activity_id: &target.activity_id,
+            create: false,
+        },
+    )
+    .await
+}
+
+/// `saveRole`: a create retry never replaces a Role that has since been edited.
+async fn save_proposed_role(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    meta: &Value,
+    user_id: &str,
+) -> PortResult<()> {
+    let command = &meta["command"];
+    let role_id = text_of(&meta["roleId"]);
+    let listed = super::catalog::handle_agent_roles(
+        runtime,
+        Some(ws.clone()),
+        json!({ "action": "list", "workspaceId": ws.0, "userId": user_id }),
+    )
+    .await?;
+    let current = listed["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["id"] == role_id)
+        .cloned();
+    let save = if command["action"] == "create" {
+        if current.is_some() {
+            return Ok(());
+        }
+        json!({
+            "action": "save", "workspaceId": ws.0, "userId": user_id, "id": role_id, "base": null,
+            "fields": {
+                "name": text_of(&command["name"]),
+                "description": text_of(&command["description"]),
+                "promptPrefix": text_of(&command["promptPrefix"]).trim(),
+                "visibility": "private",
+            },
+            "targets": [{ "machineId": command["machineId"], "agentConfigId": command["agentConfigId"] }],
+        })
+    } else {
+        let current = current.ok_or_else(|| proposal_error("proposal_unavailable"))?;
+        if current["ownerUserId"] != user_id {
+            return Err(proposal_error("role_read_only"));
+        }
+        let patch = &command["patch"];
+        let pick = |k: &str| {
+            patch[k]
+                .as_str()
+                .map_or_else(|| current[k].clone(), |v| json!(v))
+        };
+        json!({
+            "action": "save", "workspaceId": ws.0, "userId": user_id, "id": current["id"],
+            "base": current,
+            "fields": {
+                "name": pick("name"), "description": pick("description"),
+                "promptPrefix": text_of(&pick("promptPrefix")).trim(),
+                "visibility": current["visibility"],
+            },
+        })
+    };
+    super::catalog::handle_agent_roles(runtime, Some(ws.clone()), save).await?;
+    Ok(())
+}
+
+pub(super) async fn handle_decide_proposal(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let ws = effective_workspace.ok_or_else(|| {
+        PortError::new(PortErrorKind::InvalidInput, "invalid_params: workspaceId")
+    })?;
+    let accept = match params["decision"].as_str() {
+        Some("accept") => true,
+        Some("dismiss") => false,
+        _ => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: decision",
+            ));
+        }
+    };
+    let session_id = text_of(&params["sessionId"]).trim().to_string();
+    let run = async {
+        super::require_writable(runtime)?;
+        let user_id = super::require_user_id(runtime, None).await?;
+        let (doc, notice) = proposal_notice(runtime, &ws, &params).await?;
+        let meta = &notice.meta;
+        match notice.name.as_str() {
+            "agent_role_proposal" => {
+                if !proposal_id_ok(&meta["roleId"])
+                    || !proposal_id_ok(&meta["requesterUserId"])
+                    || !meta["command"].is_object()
+                {
+                    return Err(proposal_error("proposal_unavailable"));
+                }
+                if meta["requesterUserId"] != user_id.as_str() {
+                    return Err(proposal_error("proposal_not_requester"));
+                }
+                if let Some(outcome) = meta["outcome"].as_str() {
+                    return Ok(json!({ "outcome": outcome }));
+                }
+                if accept {
+                    save_proposed_role(runtime, &ws, meta, &user_id).await?;
+                }
+                let outcome = if accept { "saved" } else { "dismissed" };
+                write_notice_meta(&doc, &notice, json!({ "outcome": outcome })).await?;
+                Ok(json!({ "outcome": outcome }))
+            }
+            "schedule_proposal" => {
+                if !proposal_id_ok(&meta["proposalId"]) {
+                    return Err(proposal_error("proposal_unavailable"));
+                }
+                if let Some(outcome) = meta["outcome"].as_str() {
+                    let mut result = json!({ "outcome": outcome });
+                    if outcome == "created" && proposal_id_ok(&meta["scheduleId"]) {
+                        result["scheduleId"] = meta["scheduleId"].clone();
+                    }
+                    return Ok(result);
+                }
+                if !accept {
+                    write_notice_meta(&doc, &notice, json!({ "outcome": "dismissed" })).await?;
+                    return Ok(json!({ "outcome": "dismissed" }));
+                }
+                let schedule_id =
+                    create_proposed_schedule(runtime, &ws, &session_id, meta, &user_id).await?;
+                write_notice_meta(
+                    &doc,
+                    &notice,
+                    json!({ "outcome": "created", "scheduleId": schedule_id }),
+                )
+                .await?;
+                Ok(json!({ "outcome": "created", "scheduleId": schedule_id }))
+            }
+            "schedule_edit_proposal" => {
+                if !proposal_id_ok(&meta["proposalId"]) || !proposal_id_ok(&meta["scheduleId"]) {
+                    return Err(proposal_error("proposal_unavailable"));
+                }
+                if let Some(outcome) = meta["outcome"].as_str() {
+                    let mut result = json!({ "outcome": outcome });
+                    if outcome == "applied" {
+                        result["scheduleId"] = meta["scheduleId"].clone();
+                    }
+                    return Ok(result);
+                }
+                if accept {
+                    apply_schedule_edit(runtime, &ws, &session_id, meta, &user_id).await?;
+                } else {
+                    let live =
+                        schedule_edit_target(runtime, &ws, &session_id, meta, &user_id).await?;
+                    if live.state != "unavailable" && !live.is_owner {
+                        return Err(proposal_error("schedule_not_owner"));
+                    }
+                }
+                let outcome = if accept { "applied" } else { "dismissed" };
+                write_notice_meta(&doc, &notice, json!({ "outcome": outcome })).await?;
+                let mut result = json!({ "outcome": outcome });
+                if accept {
+                    result["scheduleId"] = meta["scheduleId"].clone();
+                }
+                Ok(result)
+            }
+            _ => Err(proposal_error("proposal_unavailable")),
+        }
+    };
+    run.await.map_err(proposal_write_error)
 }

@@ -1129,8 +1129,12 @@ impl E2eeRemoteRpcGateway {
             ));
         }
 
-        // Fail-closed: reject all 10 E2eeLocalOnlyMethods and any unlisted method before touching stores.
-        if is_e2ee_local_only_method(&request.method) {
+        let is_journaled_dispatch =
+            request.method == "session/dispatch-turn" && admission == RpcAdmission::JournaledDirect;
+
+        // Fail-closed: reject all 10 E2eeLocalOnlyMethods and any unlisted method before touching
+        // stores, except `session/dispatch-turn` on the journaled direct channel (`expiresAt = 0`).
+        if !is_journaled_dispatch && is_e2ee_local_only_method(&request.method) {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 format!(
@@ -1139,7 +1143,7 @@ impl E2eeRemoteRpcGateway {
                 ),
             ));
         }
-        if e2ee_rpc_policy(&request.method).is_none() {
+        if !is_journaled_dispatch && e2ee_rpc_policy(&request.method).is_none() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 format!(
@@ -1192,7 +1196,16 @@ impl E2eeRemoteRpcGateway {
         let caller_is_owner =
             device.is_owner && device.membership_id == trust_state.owner_membership_id;
         let remote_control = self.e2ee_remote_control_enabled.load(Ordering::SeqCst);
-        let policy = authorize_remote_e2ee_rpc(&request.method, caller_is_owner, remote_control)?;
+        let policy = if is_journaled_dispatch {
+            E2eeRpcPolicy {
+                lane: E2eeRpcLane::Write,
+                scope: E2eeRpcScope::Session,
+                remote_control: false,
+                owner_only: false,
+            }
+        } else {
+            authorize_remote_e2ee_rpc(&request.method, caller_is_owner, remote_control)?
+        };
 
         // Decision 1A Step 1 for `sorbet/*`: validate config_id & machine ownership in Machine Flock.
         let sorbet_config_id = if request.method.starts_with("sorbet/") {
@@ -1218,7 +1231,37 @@ impl E2eeRemoteRpcGateway {
             None
         };
 
-        let target = e2ee_feature_target(&request.method, &request.params);
+        let dispatch_turn_id = if is_journaled_dispatch {
+            let sid = request.params["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_rpc_invalid"))?;
+            let turn_id = request.params["userTurnId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_rpc_invalid"))?;
+            if !crate::turn_execution_content::is_member_signable_input(
+                &request.params["inputConfig"],
+            ) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "e2ee_rpc_invalid",
+                ));
+            }
+            Some((sid.to_string(), turn_id.to_string()))
+        } else {
+            None
+        };
+
+        let target = if let Some((ref session_id, _)) = dispatch_turn_id {
+            E2eeFeatureTarget::Session {
+                session_id: session_id.clone(),
+            }
+        } else {
+            e2ee_feature_target(&request.method, &request.params)
+        };
 
         // Feature writes still claim the realtime journal. Sorbet administration and
         // direct writes retain the additional signed execution-intent requirement.
@@ -1263,7 +1306,9 @@ impl E2eeRemoteRpcGateway {
                 ));
             }
             if intent.kind != IntentKind::MemberMessage
-                && (feature || intent.kind != IntentKind::PermissionResponse)
+                && (feature
+                    || is_journaled_dispatch
+                    || intent.kind != IntentKind::PermissionResponse)
             {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -1287,23 +1332,37 @@ impl E2eeRemoteRpcGateway {
                 E2eeFeatureTarget::Project { local_project_id } => local_project_id.clone(),
                 E2eeFeatureTarget::Machine => self.machine_id.0.clone(),
             };
-            let mut intent_params = request.params.clone();
-            if let Some(params) = intent_params.as_object_mut() {
-                params.remove("e2eeIntent");
-                params.remove("e2ee_intent");
-            }
-            let content_digest = canonical_intent_digest(&json!({
-                "v": 1,
-                "method": &request.method,
-                "params": intent_params,
-            }))?;
+            let (message_id, content_digest) = if let Some((_, ref turn_id)) = dispatch_turn_id {
+                let canon_str = crate::turn_execution_content::turn_execution_content(
+                    &request.params["inputConfig"],
+                )?;
+                let canon_val: Value = serde_json::from_str(&canon_str).map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid canonical dispatch input: {err}"),
+                    )
+                })?;
+                (turn_id.clone(), canonical_intent_digest(&canon_val)?)
+            } else {
+                let mut intent_params = request.params.clone();
+                if let Some(params) = intent_params.as_object_mut() {
+                    params.remove("e2eeIntent");
+                    params.remove("e2ee_intent");
+                }
+                let digest = canonical_intent_digest(&json!({
+                    "v": 1,
+                    "method": &request.method,
+                    "params": intent_params,
+                }))?;
+                (request.request_id.clone(), digest)
+            };
             let subject = ExecutionIntentSubject {
                 kind: intent.kind,
                 genesis: trust_state.genesis,
                 workspace_id: request.workspace_id.0.clone(),
                 target_machine_id: self.machine_id.0.clone(),
                 scope,
-                message_id: request.request_id.clone(),
+                message_id,
                 content_digest,
                 ledger_position: intent.ledger_position,
                 ledger_head: intent.ledger_head,
@@ -1405,6 +1464,11 @@ impl E2eeRemoteRpcGateway {
         let authorized = self
             .authorize_request_with_replay_async(&request, admission)
             .await?;
+        if request.method == "session/dispatch-turn" && journal_request.expires_at_ms != 0 {
+            // `E2EE_DISPATCH_NO_DEADLINE`: a dispatch original has no deadline (owner decision
+            // 2026-11-10) so offline machines start it once; non-zero deadlines are rejected.
+            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_rpc_expiry"));
+        }
         if admission == RpcAdmission::JournaledFeature {
             // Match openFeature's signed TTL plus sender and receiver skew budgets.
             // Zero is reserved for durable inputs and bypasses the journal clock.
@@ -2123,5 +2187,129 @@ mod tests {
             )
             .expect_err("recent entry must still reject replay");
         assert_eq!(dup.kind, PortErrorKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn session_dispatch_turn_requires_zero_deadline_on_journaled_direct_and_rejects_feature_and_direct()
+     {
+        let ctx = setup_gateway();
+        let profile = ProtocolProfile::lody_v1();
+        let scope = MachineSharingScope {
+            workspace_id: ctx.ws.clone(),
+            genesis_hash: hex::encode(ctx.genesis),
+            machine_id: ctx.machine.clone(),
+            owner_membership_id: ctx.owner_mem.clone(),
+            generation: ctx.generation.clone(),
+        };
+        publish_active_v4(&ctx, &scope, false, true);
+        let journal = RealtimeJournal::new(Arc::new(InMemoryRealtimeJournalStore::new()));
+        let input_config = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "prompt": "Run task",
+            "inputBlocks": [{ "type": "text", "text": "Run task" }],
+        });
+        let turn_id = "turn-dispatch-g3-1";
+        let sid = "sess-dispatch-g3-1";
+        let canon_str =
+            crate::turn_execution_content::turn_execution_content(&input_config).unwrap();
+        let canon_val: Value = serde_json::from_str(&canon_str).unwrap();
+        let content_digest = canonical_intent_digest(&canon_val).unwrap();
+        let intent = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis: ctx.genesis,
+            workspace_id: ctx.ws.0.clone(),
+            target_machine_id: ctx.machine.0.clone(),
+            scope: sid.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest,
+            ledger_position: 1,
+            ledger_head: ctx.ledger_head,
+        }
+        .sign_record_with_device_seed(&ctx.owner.seed, ctx.owner.device_id, &profile)
+        .unwrap()
+        .encode_base64url()
+        .unwrap();
+
+        let make_env = |req_id: &str, e2ee_intent: Option<String>| RemoteE2eeRpcEnvelope {
+            workspace_id: ctx.ws.clone(),
+            machine_id: ctx.machine.clone(),
+            request_id: req_id.to_string(),
+            method: "session/dispatch-turn".to_string(),
+            params: json!({
+                "sessionId": sid,
+                "userTurnId": turn_id,
+                "userId": "user-1",
+                "timestamp": "2026-12-17T00:00:00.000Z",
+                "inputConfig": input_config,
+            }),
+            requester_device_id_hex: hex::encode(ctx.owner.device_id),
+            e2ee_intent,
+        };
+        let make_jreq = |req_id: &str, expires_at_ms: u64| RealtimeJournalRequest {
+            key: RealtimeRequestKey {
+                genesis: ctx.genesis,
+                workspace_id: ctx.ws.clone(),
+                target_machine_id: ctx.machine.0.clone(),
+                request_id: req_id.to_string(),
+            },
+            requester_device_id: ctx.owner.device_id,
+            expires_at_ms,
+            encrypted_frame: vec![1, 2, 3],
+        };
+
+        // Direct (non-journaled) stays Forbidden.
+        let direct_err = ctx
+            .gateway
+            .authorize_request_async(&make_env("req-dt-direct", Some(intent.clone())))
+            .await
+            .expect_err("direct non-journaled must forbid session/dispatch-turn");
+        assert_eq!(direct_err.kind, PortErrorKind::Forbidden);
+
+        // JournaledFeature stays Forbidden.
+        let feat_err = ctx
+            .gateway
+            .authorize_and_execute_idempotent_async(
+                JournaledRpc::Feature(make_env("req-dt-feat", Some(intent.clone()))),
+                &journal,
+                make_jreq("req-dt-feat", 1_760_060_000_000),
+                1_760_000_000_000,
+                None,
+                |_, _| async { Ok(vec![9]) },
+            )
+            .await
+            .expect_err("feature lane must forbid session/dispatch-turn");
+        assert_eq!(feat_err.kind, PortErrorKind::Forbidden);
+
+        // JournaledDirect with non-zero expiresAt is rejected with Conflict (e2ee_rpc_expiry).
+        let exp_err = ctx
+            .gateway
+            .authorize_and_execute_idempotent_async(
+                JournaledRpc::Direct(make_env("req-dt-exp", Some(intent.clone()))),
+                &journal,
+                make_jreq("req-dt-exp", 1_760_060_000_000),
+                1_760_000_000_000,
+                None,
+                |_, _| async { Ok(vec![9]) },
+            )
+            .await
+            .expect_err("non-zero deadline must be rejected");
+        assert_eq!(exp_err.kind, PortErrorKind::Conflict);
+        assert_eq!(exp_err.message, "e2ee_rpc_expiry");
+
+        // JournaledDirect with expiresAt == 0 succeeds.
+        let ok = ctx
+            .gateway
+            .authorize_and_execute_idempotent_async(
+                JournaledRpc::Direct(make_env("req-dt-ok", Some(intent))),
+                &journal,
+                make_jreq("req-dt-ok", 0),
+                1_760_000_000_000,
+                None,
+                |_, _| async { Ok(vec![0xAA, 0xBB]) },
+            )
+            .await
+            .expect("zero deadline dispatch must succeed");
+        assert_eq!(ok, vec![0xAA, 0xBB]);
     }
 }

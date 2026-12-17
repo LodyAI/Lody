@@ -10,6 +10,7 @@ import type { SessionMeta } from '../src/schema';
 import {
   isSessionCollaborationStopped,
   readSessionOperationTargets,
+  resolveSessionOperationTargetsFromMetas,
 } from '../src/session-operation-targets';
 import {
   collectSessionArchiveTargets,
@@ -275,7 +276,18 @@ describe('Session operation target ownership', () => {
         parentSessionId: rootB.id,
         parentConversationId: rootA.id,
       });
-      for (const meta of [
+      const archivedChild = session('archived-child', {
+        isArchived: true,
+        openedBySessionId: rootB.id,
+      });
+      const archivedBridge = session('archived-bridge', {
+        isArchived: true,
+        openedBySessionId: rootA.id,
+      });
+      const activeGrandchild = session('active-grandchild', {
+        openedBySessionId: archivedBridge.id,
+      });
+      const allMetas = [
         archivedParent,
         rootA,
         rootB,
@@ -283,27 +295,67 @@ describe('Session operation target ownership', () => {
         reparented,
         attached,
         containedTab,
-      ]) {
+        archivedChild,
+        archivedBridge,
+        activeGrandchild,
+      ];
+      for (const meta of allMetas) {
         await repo.upsertDocMeta(`session-${meta.id}`, meta as unknown as JsonObject);
       }
 
+      const sortedMetas = [...allMetas].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const listDocRepo = { listDoc: repo.listDoc.bind(repo) };
       for (const targetRepo of [repo, listDocRepo]) {
         const archiveTreeA = (
           await readSessionOperationTargets(targetRepo, rootA.id, 'archive-tree')
         ).map((s) => s.id);
-        expect(new Set(archiveTreeA)).toEqual(new Set([rootA.id, attached.id]));
+        expect(new Set(archiveTreeA)).toEqual(
+          new Set([rootA.id, attached.id, archivedBridge.id, activeGrandchild.id])
+        );
 
         const archiveTreeB = (
           await readSessionOperationTargets(targetRepo, rootB.id, 'archive-tree')
         ).map((s) => s.id);
-        expect(new Set(archiveTreeB)).toEqual(new Set([rootB.id, reparented.id, containedTab.id]));
+        expect(new Set(archiveTreeB)).toEqual(
+          new Set([rootB.id, reparented.id, containedTab.id, archivedChild.id])
+        );
 
         const collabFromAttached = (
           await readSessionOperationTargets(targetRepo, attached.id, 'collaboration')
         ).map((s) => s.id);
         expect(collabFromAttached[0]).toBe(rootA.id);
-        expect(new Set(collabFromAttached)).toEqual(new Set([rootA.id, attached.id]));
+        expect(new Set(collabFromAttached)).toEqual(
+          new Set([rootA.id, attached.id, archivedBridge.id, activeGrandchild.id])
+        );
+      }
+
+      for (const operation of [
+        'archive',
+        'archive-tree',
+        'restore',
+        'delete',
+        'collaboration',
+      ] as const) {
+        for (const targetId of [
+          rootA.id,
+          rootB.id,
+          archivedChild.id,
+          activeGrandchild.id,
+        ] as const) {
+          const flockTargets = await readSessionOperationTargets(repo, targetId, operation);
+          const listDocTargets = await readSessionOperationTargets(
+            listDocRepo,
+            targetId,
+            operation
+          );
+          const metaTargets = resolveSessionOperationTargetsFromMetas(
+            sortedMetas,
+            targetId,
+            operation
+          );
+          expect(flockTargets).toEqual(listDocTargets);
+          expect(flockTargets).toEqual(metaTargets);
+        }
       }
 
       expect(await isSessionCollaborationStopped(repo, detached.id)).toBe(false);

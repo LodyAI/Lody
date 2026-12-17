@@ -2892,6 +2892,15 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
             };
             tx += 1;
             let data = match env.request {
+                // The plaintext Today workspace has no stored history yet; DocBridge reads of the
+                // encrypted workspace get opaque bytes it must forward untouched.
+                ClientRequest::LoroExportRaw { namespace, .. } if namespace == "ws-m1b-today" => {
+                    RpcResult::RawBytes {
+                        tx_id: TxId(tx),
+                        room_tx_id: TxId(1),
+                        bytes_b64: String::new(),
+                    }
+                }
                 ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
@@ -3207,6 +3216,8 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     }
 
     // 5. While agentSubsystem is disabled, UiClient TodayOutlineEngine & DocBridge work uninterrupted!
+    // Today persists through the repo, so it uses a workspace the hub really keeps plaintext.
+    let today_ws = WorkspaceId("ws-m1b-today".to_string());
     ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(30),
         METHOD_CLIENT_EXECUTE,
@@ -3250,6 +3261,25 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     );
 
     ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(302),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Workspace {
+                    action: "pin_security_mode".to_string(),
+                    workspace_id: Some(today_ws.clone()),
+                    payload: json!({ "mode": "plaintext" }),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let today_pin: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("today pin resp");
+    assert!(today_pin.error.is_none(), "{:?}", today_pin.error);
+
+    ui.send_json(&JsonRpcRequest::new(
         RequestId::Number(31),
         METHOD_CLIENT_EXECUTE,
         Some(
@@ -3259,7 +3289,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                     action: "open_page".to_string(),
                     schema_version: 1,
                     payload: json!({
-                        "workspaceId": workspace_id.0,
+                        "workspaceId": today_ws.0,
                         "userId": "u1",
                         "date": "2026-12-11",
                     }),
@@ -3287,7 +3317,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                     action: "command".to_string(),
                     schema_version: 1,
                     payload: json!({
-                        "workspaceId": workspace_id.0,
+                        "workspaceId": today_ws.0,
                         "userId": "u1",
                         "date": "2026-12-11",
                         "command": {

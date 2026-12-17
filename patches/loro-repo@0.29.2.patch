@@ -1,0 +1,22 @@
+diff --git a/dist/streams.d.ts b/dist/streams.d.ts
+--- a/dist/streams.d.ts
++++ b/dist/streams.d.ts
+@@ -219,6 +219,7 @@
+   readonly compactionOnRead?: boolean;
+ }
+ interface StreamsTransportBaseOptions {
++  readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+   /** Passed unchanged to every Meta, Doc and Flock stream. Requires SDK >= 0.22. */
+   readonly webSocket?: StreamsWebSocketOptions;
+   /** Stable runtime owner for room recovery budgets, including replacement replicas.
+diff --git a/dist/transport/streams.js b/dist/transport/streams.js
+--- a/dist/transport/streams.js
++++ b/dist/transport/streams.js
+@@ -1785,6 +1785,7 @@
+ 		try {
+ 			return new StreamsCrdt({
+ 				...options,
++				fetch: this.options.fetch,
+ 				...streamsWebSocketOptions(this.options.webSocket),
+ 				incompleteRecoveryScope: this.options.incompleteRecoveryScope ?? this,
+ 				...this.options.uploadTransport === void 0 ? {} : { uploadTransport: this.options.uploadTransport }

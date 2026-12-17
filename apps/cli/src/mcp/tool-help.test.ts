@@ -1,8 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
+import { writeUsageSharing, syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { cliStreamsHost, withMcpStreamsSource } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   actionToolInputSchema,
@@ -581,4 +588,141 @@ describe('Lody command help over MCP', () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+});
+
+async function cloudInstallation() {
+  const root = await mkdtemp(join(tmpdir(), 'streams-consent-'));
+  useTestDataDirectory(root);
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('DO_NOT_TRACK', '0');
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'false');
+  writeUsageSharing(true);
+  return async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  };
+}
+
+it('gates existing CLI and MCP transports across preference and environment changes', async () => {
+  const cleanup = await cloudInstallation();
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const tags: Array<string | null> = [];
+  const { fetch: send } = createStreamsAttribution(cliStreamsHost, {
+    target,
+    fetch: async (_, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('X-Loro-Client')).toContain('sdk=js');
+      tags.push(headers.get('X-Loro-Context'));
+      return new Response(null);
+    },
+  });
+  const chat = () => withMcpStreamsSource('lody_session_chat', () => send(target));
+  try {
+    await chat();
+    syncAccountUsageSharing(false);
+    await chat();
+    await send(target);
+    await withMcpStreamsSource('lody_session_history', async () => {
+      writeUsageSharing(true);
+      await send(target);
+    });
+    await chat();
+    expect(tags[0]).toContain('entry=mcp;action=session_chat');
+    expect(tags.slice(1, 3)).toEqual([null, null]);
+    expect(tags[3]).not.toContain('session_history');
+    expect(tags[4]).toContain('entry=mcp;action=session_chat');
+    expect(tags[4]).not.toContain(tags[0]!.match(/instance=[a-f0-9]+/u)![0]);
+    // Explicit values also work in shared Vitest workers where a previous
+    // suite replaced process.env and stubEnv(undefined) deletes from the old object.
+    for (const [key, disabled, enabled] of [
+      ['DO_NOT_TRACK', '1', '0'],
+      ['LODY_DISABLE_USAGE_SHARING', 'true', 'false'],
+      ['LODY_PLATFORM', 'local', 'cloud'],
+    ] as const) {
+      vi.stubEnv(key, disabled);
+      await chat();
+      expect(tags.at(-1)).toBeNull();
+      await send(target);
+      expect(tags.at(-1)).toBeNull();
+      vi.stubEnv(key, enabled);
+      await chat();
+      expect(tags.at(-1)).toContain('entry=mcp;action=session_chat');
+    }
+
+    tags.length = 0;
+    await withMcpStreamsSource('lody_session_history', async () => {
+      await send(target);
+      writeUsageSharing(false);
+      await send(target);
+      writeUsageSharing(true);
+      await send(target);
+    });
+    expect(tags[0]).toContain('entry=mcp;action=session_history');
+    expect(tags[1]).toBeNull();
+    expect(tags[2]).toContain('entry=background;action=sync');
+    expect(tags[2]).not.toContain(tags[0]!.match(/sync=[a-f0-9]+/u)![0]);
+  } finally {
+    await cleanup();
+  }
+});
+
+it('attributes concurrent daemon Session tool reads and retires their source on return', async () => {
+  const cleanup = await cloudInstallation();
+  const server = new McpServer({ name: 'synthetic', version: '1' });
+  const handlers: SessionToolHandlers = new Map();
+  const register = createSessionToolRegistrar(
+    createToolHelpServer(server),
+    async (_name, _args, execute) => execute(),
+    handlers
+  );
+  const tags: string[] = [];
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const { fetch: send } = createStreamsAttribution(
+    { ...cliStreamsHost, runtime: 'daemon' },
+    {
+      target,
+      fetch: async (_, init) => {
+        tags.push(new Headers(init?.headers).get('X-Loro-Context')!);
+        return new Response(null);
+      },
+    }
+  );
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const later = Promise.withResolvers<void>();
+  let background: Promise<Response> | undefined;
+  for (const name of ['lody_session_history', 'lody_session_status_many']) {
+    register(
+      name,
+      { title: 'Read', summary: 'Read', description: 'Read', inputSchema: z.object({}) },
+      async () => {
+        if (name === 'lody_session_history') {
+          entered.resolve();
+          await release.promise;
+          background = later.promise.then(() => send(target));
+        }
+        await send(target);
+        return { content: [] };
+      }
+    );
+  }
+  try {
+    const read = handlers.get('lody_session_history')!({});
+    await entered.promise;
+    await handlers.get('lody_session_status_many')!({});
+    release.resolve();
+    await read;
+    later.resolve();
+    await background;
+    await send(target);
+    expect(tags.map((tag) => tag.split(';phase')[0])).toEqual([
+      'entry=mcp;action=session_status',
+      'entry=mcp;action=session_history',
+      'entry=background;action=sync',
+      'entry=cli;action=sync',
+    ]);
+  } finally {
+    await cleanup();
+    await server.close();
+  }
 });

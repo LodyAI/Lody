@@ -407,6 +407,9 @@ agent's own session file — so `handleTurnError` never sees it. The no-output g
 backstop. It awaits the existing image upload owner before reading the current
 turn's content observation, while that epoch still owns finalization:
 metadata and checklist/status updates cannot make a silent turn successful.
+The ACP v1 driver delivers the already-received update prefix before returning a
+successful prompt response, so an answer queued behind an in-flight notification
+is attributed to the turn before the guard runs.
 Any ACP event still prevents replay. Unobservable state refuses replay and lets
 content settlement fail open; the [ACP contract](../lib/acp/AGENTS.md) owns the
 classification.

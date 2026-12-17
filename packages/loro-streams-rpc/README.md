@@ -77,6 +77,16 @@ deadline (`DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS`). A configured
 `timeout.uploadTimeoutMs` overrides it. The SDK's longer bulk-document upload
 default does not change Machine RPC request deadlines.
 
+The response dispatcher retries a stalled read after 1, 2, 4 seconds and so
+on up to 60 seconds, subject to server retry hints. It resumes at the last
+processed offset. A transport change preserves the backoff. Without progress,
+wake and appended calls awaiting receipts share one early read per ten seconds.
+They can share one additional read per ten seconds when a deadline approaches.
+Server delays apply to both. Idle history subscriptions do not accelerate
+retries. Stop cancels the wait. Each RPC retains its own deadline.
+[Response retry ownership](../../.agents/notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
+explains the SDK retry setting and partial page delivery.
+
 Browser response readers using the live-mode policy renew their connection once
 if an appended Roost input has no receipt after two seconds. This retains the
 request and its deadline, works with existing daemons, and still requires a real

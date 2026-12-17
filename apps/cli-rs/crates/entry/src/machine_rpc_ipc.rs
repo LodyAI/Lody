@@ -277,6 +277,32 @@ pub(crate) async fn handle_machine_rpc(
                 Err(err) => rpc_port_err(&err),
             }
         }
+        // Same-machine IPC only: `E2eeLocalOnlyMethod` keeps both off the encrypted channel.
+        "mcp/authentication" | "mcp/list-tools" => {
+            if let Err(err) = validate_strict_outer_envelope(&payload, &[]) {
+                return rpc_port_err(&err);
+            }
+            if owner_session_id.is_some() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP local authentication scope mismatch",
+                ));
+            }
+            let service = Arc::clone(&st.service);
+            let res = tokio::task::spawn_blocking(move || {
+                if method == "mcp/authentication" {
+                    service.mcp_local_authentication(&workspace_id, params)
+                } else {
+                    service.mcp_list_tools(&workspace_id, params)
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "session/generate-title" => {
             crate::session_title_goal_ipc::handle_session_generate_title_rpc(
                 &st,

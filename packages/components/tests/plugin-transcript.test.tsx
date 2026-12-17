@@ -778,7 +778,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
 
   clearPulseTurnSampleCache();
   const workspaceId = 'ws-pulse-test';
-  const nowMs = Date.now();
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
   const rootRef = {
     workspaceId,
     machineId: 'm-local',
@@ -1002,9 +1002,8 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   };
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
-  // PulseScreen initializes and refreshes its 7d window via Date.now(); pin
-  // it to the fixture clock so the turns never age out as calendar days pass.
-  const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
+  // PulseScreen derives its 7d window from the clock; pin it to the fixture.
+  vi.useFakeTimers({ toFake: ['Date'], now: nowMs });
   try {
     await act(async () =>
       root.render(
@@ -1043,11 +1042,12 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await act(async () => {
       await owner.setClientPluginEnabled('pulse', true);
     });
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
-      expect(container.textContent).toContain('cargo test --workspace');
-      expect(container.textContent).toContain('92%');
-    });
+    expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+    while (!container.textContent?.includes('Inspected turn history for 3 of 3 conversations')) {
+      await act(async () => {});
+    }
+    expect(container.textContent).toContain('cargo test --workspace');
+    expect(container.textContent).toContain('92%');
 
     const sidebarProbe = container.querySelector<HTMLElement>(
       '[data-testid="plugin-sidebar-probe"]'
@@ -1088,7 +1088,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     });
     expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
   } finally {
-    dateNowSpy.mockRestore();
+    vi.useRealTimers();
     setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
     await act(async () => root.unmount());
     container.remove();

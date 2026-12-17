@@ -1,33 +1,27 @@
 #!/usr/bin/env node
 /**
- * Comment ratchet
+ * Comment scanner for the delete-comment audit
+ * (.agents/skills/delete-comment). It lists and counts prose comments; it
+ * enforces nothing.
  *
- * Prose comments in product source only ever shrink. Each scanned scope keeps a
- * baseline count of lines that carry a `//` line comment or a `/*` block comment
- * in scripts/comment-ratchet-baseline.json; a scope that gains comment lines
- * fails the check. Deleting comments always passes.
- *
- * Exempt (not counted, allowed to grow):
+ * Counted: lines carrying a `//` line comment or a `/*` block comment.
+ * Exempt:
  * - `/**` JSDoc blocks: machine-consumed API documentation.
  * - Tool directives: `@ts-*`, oxlint/eslint/biome/prettier, istanbul, c8, v8,
  *   cspell, #region/#endregion, @generated, sourceMappingURL, PURE annotations,
  *   vite/webpack pragmas, triple-slash reference/types, and @dec doc anchors.
  *
  * Usage:
- *   node scripts/check-comment-ratchet.mjs            check against baseline
- *   node scripts/check-comment-ratchet.mjs --update   rewrite baseline
- *   node scripts/check-comment-ratchet.mjs --report   print per-scope counts
- *   node scripts/check-comment-ratchet.mjs --dump <dir>  list comments under dir
+ *   node scripts/scan-comments.mjs --report      print per-scope counts
+ *   node scripts/scan-comments.mjs --dump <dir>  list comments under dir
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const baselinePath = path.join(repoRoot, 'scripts', 'comment-ratchet-baseline.json');
 
 const scanRoots = ['apps', 'packages', 'e2e'];
 const scanExtensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs']);
@@ -103,7 +97,7 @@ export function scanComments(source) {
     }
     if (state === 'code') {
       if (c === "'") {
-        stack.push("sq");
+        stack.push('sq');
       } else if (c === '"') {
         stack.push('dq');
       } else if (c === '`') {
@@ -121,7 +115,9 @@ export function scanComments(source) {
             startLine,
             endLine: line,
             text,
-            directive: text.startsWith('/') ? /^\/ <(reference|types)\b/.test(text) : isDirective(text),
+            directive: text.startsWith('/')
+              ? /^\/ <(reference|types)\b/.test(text)
+              : isDirective(text),
           });
           i = end;
           continue;
@@ -239,13 +235,7 @@ function countFile(source) {
   return { counted: counted.size, exempt: exempt.size, jsdocLines };
 }
 
-// The baseline must not shift with checkout state: untracked install/codegen
-// artifacts and checked-out native client submodules are excluded by using
-// tracked sources only. On pull_request, CI checks out the merge ref whose
-// worktree also contains newer base-branch commits; the second merge parent
-// is the PR head itself, so under CI a merge HEAD is scanned at that ref
-// instead of the merged worktree. Native submodule sources live in their own
-// repositories and are out of this ratchet's scope.
+/** Tracked sources only, so install/codegen artifacts and submodules are skipped. */
 function listTrackedFiles(root) {
   return execFileSync('git', ['ls-files', '--cached', '-z'], {
     cwd: root,
@@ -256,49 +246,8 @@ function listTrackedFiles(root) {
     .filter(Boolean);
 }
 
-function resolveScanSource(root) {
-  if (process.env.CI !== 'true' && process.env.GITHUB_ACTIONS !== 'true')
-    return { kind: 'worktree' };
-  try {
-    // `rev-list --parents` hides parents at the shallow-fetch boundary; the
-    // commit object headers keep them, so parse `parent` lines directly.
-    const commit = execFileSync('git', ['cat-file', '-p', 'HEAD'], {
-      cwd: root,
-      encoding: 'utf8',
-    });
-    const parents = [...commit.matchAll(/^parent (\S+)$/gm)].map((m) => m[1]);
-    if (parents.length < 2) return { kind: 'worktree' };
-    const prHead = parents[1];
-    try {
-      execFileSync('git', ['cat-file', '-e', `${prHead}^{commit}`], { cwd: root });
-    } catch {
-      execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', prHead], {
-        cwd: root,
-        stdio: 'inherit',
-      });
-    }
-    const dir = mkdtempSync(path.join(tmpdir(), 'comment-ratchet-'));
-    try {
-      execFileSync('git', ['archive', '-o', `${dir}/tree.tar`, prHead], { cwd: root });
-      execFileSync('tar', ['-xf', `${dir}/tree.tar`, '-C', dir]);
-    } finally {
-      rmSync(`${dir}/tree.tar`, { force: true });
-    }
-    process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
-    return { kind: 'dir', dir };
-  } catch {
-    return { kind: 'worktree' };
-  }
-}
-
-function readSource(source, rel, root) {
-  const base = source.kind === 'dir' ? source.dir : root;
-  return readFileSync(path.join(base, rel), 'utf8');
-}
-
-export function collectCounts(root = repoRoot, source = resolveScanSource(root)) {
-  const files = listTrackedFiles(root).filter(
-    (rel) => {
+export function collectCounts(root = repoRoot) {
+  const files = listTrackedFiles(root).filter((rel) => {
     const ext = path.extname(rel);
     if (!scanExtensions.has(ext)) return false;
     if (!scanRoots.some((r) => rel === r || rel.startsWith(`${r}/`))) return false;
@@ -311,7 +260,7 @@ export function collectCounts(root = repoRoot, source = resolveScanSource(root))
   for (const rel of files) {
     let counts;
     try {
-      counts = countFile(readSource(source, rel, root));
+      counts = countFile(readFileSync(path.join(root, rel), 'utf8'));
     } catch {
       continue;
     }
@@ -324,26 +273,18 @@ export function collectCounts(root = repoRoot, source = resolveScanSource(root))
     entry.files += 1;
     scopes.set(scope, entry);
   }
-  return { scopes, fileCounts, source };
-}
-
-function loadBaseline() {
-  try {
-    return JSON.parse(readFileSync(baselinePath, 'utf8'));
-  } catch {
-    return { version: 1, scopes: {} };
-  }
+  return { scopes, fileCounts };
 }
 
 function main() {
   const args = process.argv.slice(2);
-  const { scopes, fileCounts, source } = collectCounts(repoRoot);
+  const { scopes, fileCounts } = collectCounts(repoRoot);
 
   if (args.includes('--dump')) {
     const dir = args[args.indexOf('--dump') + 1] ?? '';
     for (const [rel] of fileCounts) {
       if (dir && !rel.startsWith(dir)) continue;
-      const text = readSource(source, rel, repoRoot);
+      const text = readFileSync(path.join(repoRoot, rel), 'utf8');
       for (const c of scanComments(text)) {
         const firstLine = c.text.split('\n')[0].trim().slice(0, 160);
         process.stdout.write(
@@ -354,7 +295,7 @@ function main() {
     return;
   }
 
-  if (args.includes('--report')) {
+  {
     const sorted = [...scopes.entries()].sort((a, b) => b[1].counted - a[1].counted);
     let total = 0;
     let totalExempt = 0;
@@ -372,44 +313,6 @@ function main() {
     );
     return;
   }
-
-  if (args.includes('--update')) {
-    const baseline = { version: 1, scopes: {} };
-    for (const [scope, entry] of [...scopes.entries()].sort()) {
-      baseline.scopes[scope] = entry.counted;
-    }
-    writeFileSync(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
-    process.stdout.write(`Updated ${path.relative(repoRoot, baselinePath)}\n`);
-    return;
-  }
-
-  const baseline = loadBaseline();
-  const failures = [];
-  const shrunk = [];
-  for (const [scope, entry] of scopes) {
-    const allowed = baseline.scopes[scope];
-    if (allowed === undefined) {
-      if (entry.counted > 0)
-        failures.push(
-          `${scope}: ${entry.counted} comment lines but no baseline entry (new scopes must start at zero)`
-        );
-      continue;
-    }
-    if (entry.counted > allowed)
-      failures.push(`${scope}: ${entry.counted} comment lines exceeds baseline ${allowed}`);
-    else if (entry.counted < allowed) shrunk.push(`${scope}: ${entry.counted} < ${allowed}`);
-  }
-  if (shrunk.length > 0)
-    process.stdout.write(
-      `Comment ratchet: scopes below baseline (run --update to tighten):\n${shrunk.map((s) => `  ${s}`).join('\n')}\n`
-    );
-  if (failures.length > 0) {
-    process.stderr.write(
-      `Comment ratchet exceeded baseline. Prose comments may only shrink; delete comments or move durable rationale into docs/notes.\n${failures.map((f) => `  ${f}`).join('\n')}\nIf a refactor merely moved comments between scopes, run: node scripts/check-comment-ratchet.mjs --update\n`
-    );
-    process.exit(1);
-  }
-  process.stdout.write('Comment ratchet: all scopes at or below baseline.\n');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

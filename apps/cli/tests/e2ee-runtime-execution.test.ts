@@ -90,7 +90,6 @@ import {
   executionFixture,
   hex,
   memberAccount,
-  noKeyring,
   ownerAccount,
   page,
   queuedInputHarness,
@@ -1503,7 +1502,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
@@ -1594,7 +1592,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))

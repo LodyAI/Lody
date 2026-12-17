@@ -1,4 +1,7 @@
+import path from 'node:path';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { PrivateSecretStore } from '@/lib/private-secret-store';
 import { z } from 'zod';
 
 type Field = NonNullable<PluginManifest['config']>[string];
@@ -11,19 +14,20 @@ export interface MachineConfigVault {
   write(key: string, value: string): Promise<void>;
 }
 
-async function entry(key: string) {
-  const { AsyncEntry } = await import('@napi-rs/keyring');
-  return new AsyncEntry('Lody Plugin Configuration', key, { linux: { store: 'secret-service' } });
+export function createFileMachineConfigVault(
+  directory: string | (() => string) = () => path.join(getLodyDataDir(), 'plugin-config')
+): MachineConfigVault & { remove(key: string): Promise<boolean> } {
+  const store = new PrivateSecretStore(directory);
+  return {
+    remove: (key) => store.remove(key),
+    read: (key) => store.read(key),
+    write: (key, value) => store.write(key, value),
+  };
 }
+
 export const systemMachineConfigVault: MachineConfigVault & {
   remove(key: string): Promise<boolean>;
-} = {
-  remove: async (key) => (await entry(key)).deleteCredential(AbortSignal.timeout(30_000)),
-  read: async (key) => (await entry(key)).getPassword(AbortSignal.timeout(30_000)),
-  write: async (key, value) => {
-    await (await entry(key)).setPassword(value, AbortSignal.timeout(30_000));
-  },
-};
+} = createFileMachineConfigVault();
 
 export function valueFor(field: Field, value: unknown): Value {
   switch (field.type) {

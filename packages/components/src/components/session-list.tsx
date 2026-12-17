@@ -62,6 +62,7 @@ import {
   parsePullRequestUrl,
   type LocalProjectHistoryProvider,
   type MachineId,
+  type PrDisplayStatus,
   type PrStatus,
   type SessionHistoryBackendKind,
   type SessionId,
@@ -136,7 +137,7 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { sidebarRowPropsEqual } from '@/lib/sidebar-row-identity';
 
-export type { PrStatus };
+export type { PrDisplayStatus, PrStatus };
 
 /**
  * The parts of a session row that were Tailwind. The row's own box, ink and
@@ -623,7 +624,7 @@ export type SessionListRow = {
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   latestMessageAt: Date | number | string;
@@ -1271,7 +1272,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // can't clear that field, and the poller stops observing terminal
   // PRs). Gate the pill on the PR still being live.
   const isMergeable =
-    hasPr && session.prReadiness === 'y' && prStatus !== 'merged' && prStatus !== 'closed';
+    hasPr &&
+    session.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !isSelected;
   const readOnly = session.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchiveSession === 'function';
@@ -1695,6 +1700,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={hasPr ? prStatus : null}
             restIcon={
               isChatSession ? (
                 <span

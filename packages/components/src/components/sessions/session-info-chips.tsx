@@ -39,11 +39,10 @@ import {
   type LineChange,
   type MachineId,
   type PendingScheduledTask,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionGoalCommand,
   type SessionGoalMessage,
   type SessionPullRequestCiState,
-  type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
 import { cn } from '@lody/views/lib/cn';
@@ -61,6 +60,7 @@ import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
 import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
@@ -1082,7 +1082,7 @@ export function ContextChip({
    *  it a click-to-copy control for `path`. Omit for remote/repo-only sessions
    *  that have no local path to surface (leading icon stays an inert branch). */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of this context, `pr` first (see `resolveSessionPullRequestHistory`).
    *  With more than one, the PR marker opens this list instead of `pr` directly. */
@@ -1111,7 +1111,7 @@ export function ContextChip({
   if (!pr && !hasPrLinks && !projectName && !trimmedBranch && !hasDiff && !actions?.length)
     return null;
 
-  const status: PrStatus | null = pr ? (pr.status ?? 'open') : null;
+  const status: PrDisplayStatus | null = pr ? (pr.status ?? 'open') : null;
   const prPresentation = pr ? resolveGitHostPresentationFromUrl(pr.url) : null;
   const statusMeta = status && prPresentation ? prPresentation.getStatusVisual(status) : null;
   // The neutral leading glyph reflects the session's location/identity: the
@@ -1166,7 +1166,7 @@ export function ContextChip({
     <>
       {leadLinkItem.kind === 'associated' ? (
         <SessionPrIcon
-          prStatus={leadLinkItem.view.status}
+          prStatus={leadLinkItem.view.displayStatus}
           prCiState={leadLinkItem.view.ci}
           provider={leadLinkItem.view.provider}
           prUrl={leadLinkItem.url}
@@ -1414,7 +1414,7 @@ function PrHistoryControl({
               const content = (
                 <>
                   <SessionPrIcon
-                    prStatus={view.status}
+                    prStatus={view.displayStatus}
                     prCiState={view.ci}
                     provider={view.provider}
                     prUrl={view.url}

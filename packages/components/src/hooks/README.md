@@ -72,7 +72,10 @@ pending turns from synchronized history. A send whose attachments are still
 preparing, or one queued behind such a send in the same conversation, is held
 only in the runtime's in-memory `pendingSends` and written when ready. Nothing
 persists it: closing the page mid-upload loses it, and the page asks first.
-Archive and delete cancel held sends of their targets and join in-flight writes.
+Delete cancels held sends of its targets and joins in-flight writes. Archive commits
+its metadata first, then cancels and joins in the background and archives Tabs a
+joined creation commits late; restore first waits for or retries cleanup this runtime
+has not confirmed ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-22-archive-commits-before-cleanup.md)).
 See the [attachment draft Spec](../../../../specs/session-files.md).
 
 | Area                   | Entry point                                                                                                        | Responsibility                                                                             |

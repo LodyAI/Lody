@@ -1,3 +1,4 @@
+import type { CursorReason } from '@lody/shared/streams-attribution';
 import {
   LegacyConfirmationUnavailableError,
   legacyConfirmedVersions,
@@ -338,16 +339,19 @@ const isVersionCoveredByMap = (
   );
 };
 
-const isCursorCoveredByDoc = (
+const cursorMissReason = (
   doc: LoroDoc | undefined,
   cursor: RemoteCursor | null | undefined
-): cursor is RemoteCursor => {
-  if (!doc || !isValidResumableCursor(cursor)) return false;
-  if (doc.isDetached()) return false;
-  if ((doc.exportPendingUpdates()?.byteLength ?? 0) > 0) return false;
+): CursorReason | undefined => {
+  if (!cursor) return 'empty_store';
+  if (!isValidResumableCursor(cursor)) return 'decode_failed';
+  if (!doc || doc.isDetached()) return 'coverage_failed';
+  if ((doc.exportPendingUpdates()?.byteLength ?? 0) > 0) return 'pending';
   const lowerBound = parseValidCursorVersion(cursor.serverLowerBoundVersion);
-  if (!lowerBound) return false;
-  return isVersionCoveredByMap(new Map<string, number>(doc.version().toJSON()), lowerBound);
+  if (!lowerBound) return 'decode_failed';
+  if (!isVersionCoveredByMap(new Map<string, number>(doc.version().toJSON()), lowerBound))
+    return 'coverage_failed';
+  return undefined;
 };
 
 const parseByteOffset = (offset: string): bigint | null =>
@@ -667,7 +671,11 @@ export class ProcessDocumentRemoteCursorStore implements RemoteCursorStore {
     });
   }
 
-  async load(streamUrl: string): Promise<RemoteCursor | null> {
+  async load(
+    streamUrl: string,
+    note?: (reason?: CursorReason) => void
+  ): Promise<RemoteCursor | null> {
+    note?.();
     if (this.cursors.has(streamUrl)) return this.cursors.get(streamUrl) ?? null;
     const streamId = this.streamId(streamUrl);
     const doc = this.documents.get(streamId)?.deref();
@@ -676,9 +684,13 @@ export class ProcessDocumentRemoteCursorStore implements RemoteCursorStore {
     // A concurrent save/delete wins over the asynchronous disk read.
     if (this.cursors.has(streamUrl)) return this.cursors.get(streamUrl) ?? null;
     if (doc !== this.documents.get(streamId)?.deref()) return null;
-    const coveredShared = isCursorCoveredByDoc(doc, sharedCursor) ? sharedCursor : null;
-    const coveredProcess = isCursorCoveredByDoc(doc, processCursor) ? processCursor : null;
-    const seed = selectMoreAdvancedCursor(coveredShared, coveredProcess);
+    const sharedMiss = cursorMissReason(doc, sharedCursor);
+    const processMiss = cursorMissReason(doc, processCursor);
+    const seed = selectMoreAdvancedCursor(
+      sharedMiss ? null : sharedCursor,
+      processMiss ? null : processCursor
+    );
+    note?.(seed ? undefined : processCursor ? processMiss : sharedMiss);
     this.cursors.set(streamUrl, seed);
     return seed;
   }

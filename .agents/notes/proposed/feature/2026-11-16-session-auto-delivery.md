@@ -82,7 +82,7 @@ instead of retrying.
 ## Limits
 
 - Encrypted workspaces reject the setting because their PR poller is not
-  registered; the menu explains why.
+  registered; the Info Bar switch stays visible but disabled and says why.
 - Sessions with PRs in several repositories stop with `multiple_prs`.
 - Only the row's own mark shows stalled delivery. The sidebar's Focus / Later /
   Settled grouping ([sidebar status view](../../../../specs/sidebar-status-view.md))

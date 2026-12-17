@@ -72,6 +72,9 @@ const ops: Record<string, (p: any) => Promise<unknown>> = {
     bins = p
     server = await startMobileSelfhostServer({
       port: 0,
+      // Keep long-lived streams from exhausting Chromium's pairing connections.
+      publicUrl: '',
+      splitOrigins: true,
       certDir: join(sandbox.root, 'certs'),
       rustBin: p.rustBin,
       scriptedAcpBin: p.acpBin,

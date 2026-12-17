@@ -38,10 +38,7 @@ async function loadBridgeManagerModule() {
   }
   runInNewContext(
     ts.transpileModule(
-      source.replaceAll(
-        'import.meta.url',
-        "'file:///app/src/main/services/app-server-bridge-manager.ts'"
-      ),
+      source.replaceAll('import.meta.url', "'file:///app/out/main/application.js'"),
       {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
       }
@@ -251,7 +248,6 @@ void test('two-stage readiness barrier, destroyed-window port1.close() race guar
   const logs = []
 
   const manager = new AppServerBridgeManager({
-    bridgeEntryPath: '/app/out/main/app-server-bridge.js',
     shutdownGraceMs: 50,
     zombieProbeDelayMs: 0,
     resolveConfig: () => ({
@@ -262,6 +258,7 @@ void test('two-stage readiness barrier, destroyed-window port1.close() race guar
     }),
     senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
     forkUtilityProcess: (spec) => {
+      assert.equal(spec.modulePath, '/app/out/main/app-server-bridge.js')
       assert.equal(spec.allowLoadingUnsignedLibraries, false)
       assert.equal(spec.env.LODY_BRIDGE_SERVICE_NAME, spec.serviceName)
       assert.equal(JSON.stringify(spec.env).includes('super-secret-ui-token'), false)

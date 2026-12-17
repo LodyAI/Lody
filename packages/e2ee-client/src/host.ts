@@ -1385,6 +1385,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * the retained invitation qualifies, so a personal pairing identity never reads as one. */
   const retainedMember = (pairingOffer: PersonalPairingOffer) =>
     Effect.gen(function* () {
+      if (!(yield* installations.read())) return null;
       const p = yield* prepareRetained(pairingOffer);
       const saved = yield* memberOriginal(p);
       if (!saved) return null;
@@ -1507,6 +1508,47 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       );
       return { state: 'committed' as const };
     });
+  /** Cancel a never-admitted member join on the relay and journal to allow another invitation. */
+  const cancelMember = (pairingOffer: PersonalPairingOffer, expectedRequestId?: string) =>
+    Effect.gen(function* () {
+      const found = yield* retainedMember(pairingOffer);
+      if (!found) return { state: 'cancelled' as const };
+      const { p, saved } = found;
+      if (expectedRequestId !== undefined && p.offer.pairingSessionId !== expectedRequestId)
+        return yield* fail('conflict');
+      if (yield* pairings.load(key(p, 'approval'))) return { state: 'committed' as const };
+      const port = platform.members;
+      if (!port?.retire) return yield* fail('unsupported');
+      yield* guard;
+      const reply = yield* bounded(
+        port.retire({
+          token: saved.offer.token,
+          keyPackageHex: saved.keyPackageHex,
+          cancelPending: true,
+        })
+      );
+      yield* guard;
+      if (reply.state !== 'cancelled') return { state: reply.state };
+      const claimKey = key(p, 'claim');
+      const currentClaim = yield* pairings.load(claimKey);
+      if (currentClaim && !currentClaim.receipt) {
+        yield* pairings.compareAndSet(claimKey, currentClaim.revision, {
+          ...currentClaim,
+          revision: currentClaim.revision + 1,
+          receipt: encode({
+            version: 1,
+            accountId: claimKey.accountId,
+            workspaceId: claimKey.workspaceId,
+            genesisHash: toHex(claimKey.genesis.toBytes()),
+            pairingSessionId: claimKey.pairingSessionId,
+            requestHex: p.requestHex,
+            status: 'cancelled',
+          }),
+        });
+      }
+      memberUpgradeRequired.delete(p.offer.pairingSessionId);
+      return { state: 'cancelled' as const };
+    });
   return Object.freeze({
     close: () => close,
     /** Join a team from an independently transferred member invitation. Returns the
@@ -1520,6 +1562,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       requestId: string,
       recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
     ) => run(claimMember(pairingOffer, requestId, recoveryAnchor)),
+    cancelMember: (pairingOffer: PersonalPairingOffer, expectedRequestId?: string) =>
+      run(cancelMember(pairingOffer, expectedRequestId)),
     /** The retained invitation behind an identity offer, or null for a personal pairing. */
     memberJoin: (pairingOffer: PersonalPairingOffer) =>
       run(

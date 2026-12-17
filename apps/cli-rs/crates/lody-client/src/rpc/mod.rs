@@ -83,6 +83,15 @@ pub(crate) async fn handle_runtime_call(
         "agentProviderOperation" => {
             catalog::handle_agent_provider_operation(runtime, effective_workspace, params).await
         }
+        "agentProviderDetail" => {
+            catalog::handle_agent_provider_detail(runtime, effective_workspace, params).await
+        }
+        "agentProviderProbe" => {
+            catalog::handle_agent_provider_probe(runtime, effective_workspace, params).await
+        }
+        "agentProviderAuth" => {
+            catalog::handle_agent_provider_auth(runtime, effective_workspace, params).await
+        }
         "mcpCatalog" => catalog::handle_mcp_catalog(runtime, effective_workspace).await,
         // Session Subscriptions & Lifecycle (S2 + S4 tree ops)
         "openSession" => session::handle_open_session(runtime, effective_workspace, params).await,
@@ -186,6 +195,12 @@ pub(crate) async fn handle_runtime_call(
         }
         "scheduleCommand" => {
             settings::handle_schedule_command(runtime, effective_workspace, params).await
+        }
+        "inspectProposal" => {
+            session::handle_inspect_proposal(runtime, effective_workspace, params).await
+        }
+        "decideProposal" => {
+            session::handle_decide_proposal(runtime, effective_workspace, params).await
         }
         "machineSettings" => {
             settings::handle_machine_settings(runtime, effective_workspace, params).await

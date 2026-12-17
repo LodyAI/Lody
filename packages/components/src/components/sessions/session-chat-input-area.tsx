@@ -47,12 +47,25 @@ import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
 import { formatUpcoming } from '../schedules/schedule-format';
 import type { AgentConfigMeta } from '@lody/shared';
-import type {
-  AgentLockMode,
-  ComposerAgentState,
-  PendingSwitchNotice,
+import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+  type ComposerAgentState,
+  type PendingSwitchNotice,
 } from '@/lib/session-agent-switch';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import {
+  canShowSubscriptionRateLimits,
+  getContextWindowUsageData,
+  resolveAgentQuotaSummary,
+} from '@/lib/session-usage';
+import {
+  buildSlashHubAgentOptions,
+  buildSlashHubRoleItems,
+  buildSlashHubRunConfigParts,
+} from '@/components/mentions/slash-hub-controller-helpers';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
@@ -3113,6 +3126,8 @@ export const SessionChatInputArea = memo(
        values stay changeable every turn in an existing conversation too. */
     const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
     const { roles: accessibleAgentRoles } = useWorkspaceAgentRoles();
+    const sessionMachineMetaMap = useAtomValue(getMachineMetaMapAtom);
+    const sessionOnlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
     workspaceAgentRolesRef.current = accessibleAgentRoles;
     const sessionAgentRole = useSessionAgentRole({
       sessionId: session.id,
@@ -3328,6 +3343,7 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
+          displayMode={isMobile ? 'compact' : 'desktop-strip'}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>
@@ -3479,6 +3495,173 @@ export const SessionChatInputArea = memo(
        footer — that footer now holds a single `MobileSessionRunConfig`
        button that opens the run-config sheet (which owns its own picker
        coordinator). So the composer renders the same on both platforms. */
+    const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
+      if (isMobile || isArchived || submissionPending) return undefined;
+
+      const { agentLocked, presetLocked } = resolveRunConfigAgentLock({
+        agentLockMode: resolvedAgentLockMode,
+        hasChangeHandler: resolvedOnAgentConfigChange != null,
+        optionCount: machineAgentConfigs.length,
+      });
+
+      const runConfigParts = buildSlashHubRunConfigParts({
+        modelOptions,
+        selectedModelId,
+        onModelChange,
+        modeOptions,
+        selectedModeId,
+        onModeChange,
+        configOptionSelectors: configOptionSelectors ?? [],
+        configOptionValues,
+        onConfigOptionChange,
+        permissionLockedByRole: selectedAgentRolePinsPermissionMode,
+        presetLocked,
+      });
+
+      const agentOptions = buildSlashHubAgentOptions({
+        agentConfigs: machineAgentConfigs,
+        agentSelection: composerAgentSelection,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        selectedModelId,
+      });
+
+      const currentAgentConfig =
+        resolvedComposerAgent.target.agentConfig ??
+        machineAgentConfigs.find((cfg) => cfg.id === activeAgentConfigId) ??
+        null;
+
+      const sessionRoleAvailabilityById = new Map(
+        effectiveAgentRoleControl.items.map((item) => [item.role.id, item.availability])
+      );
+      const roleItems = buildSlashHubRoleItems({
+        surface: 'session',
+        roles: accessibleAgentRoles,
+        currentMachineId: session.machineId,
+        agentConfigs: machineAgentConfigs,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        resolveAvailability: (role) =>
+          sessionRoleAvailabilityById.get(role.id) ?? {
+            kind: 'unavailable',
+            reason: 'machine_offline',
+          },
+        t,
+      });
+
+      const usageSummary = resolveAgentQuotaSummary({
+        rateLimits,
+        agentType: activeAgentType,
+        agentConfigId: activeAgentConfigId,
+        modelId: selectedModelId,
+      });
+      const contextData = getContextWindowUsageData(session.contextWindowUsage);
+
+      const captureUndoSnapshot = () => {
+        const prevAgent = composerAgentSelection;
+        const prevModelId = selectedModelId;
+        const prevModeId = selectedModeId;
+        const prevConfigValues = { ...(configOptionValues ?? {}) };
+        const prevRoleId = effectiveAgentRoleControl.selectedRoleId;
+        const prevMcpIds = mcp ? [...mcp.selectedIds] : null;
+        return () => {
+          if (prevAgent && resolvedOnAgentConfigChange) {
+            resolvedOnAgentConfigChange(prevAgent);
+          }
+          if (prevRoleId) {
+            effectiveAgentRoleControl.onSelect(prevRoleId);
+          } else {
+            effectiveAgentRoleControl.onSelect(null);
+            if (prevModelId) onModelChange?.(prevModelId);
+            if (prevModeId) onModeChange?.(prevModeId);
+            for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
+              onConfigOptionChange?.(cfgId, cfgVal);
+            }
+          }
+          if (prevMcpIds && mcp) {
+            mcp.onSelectedIdsChange(prevMcpIds);
+          }
+        };
+      };
+
+      const sessionMachineMeta = sessionMachineMetaMap.get(session.machineId);
+
+      return {
+        surface: 'session',
+        currentMachineId: session.machineId,
+        currentMachineName: sessionMachineMeta?.name ?? null,
+        currentMachineResources: sessionOnlineMachineResources.get(session.machineId) ?? null,
+        agent: {
+          currentConfig: currentAgentConfig,
+          locked: agentLocked,
+          options: agentOptions,
+          onSelect: (selection) => resolvedOnAgentConfigChange?.(selection),
+        },
+        ...runConfigParts,
+        usage: {
+          summary: usageSummary,
+          contextUsedPercent: contextData?.usedPercentage ?? null,
+          onRefresh: refreshQuota,
+        },
+        roles: {
+          activeRoleId: effectiveAgentRoleControl.selectedRoleId,
+          activeRoleName: selectedAgentRoleItem?.role.name ?? null,
+          items: roleItems,
+          onSelectRole: (roleItem) => {
+            if (!roleItem.selectable) return;
+            effectiveAgentRoleControl.onSelect(roleItem.role.id);
+          },
+        },
+        mcp,
+        onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
+        onSchedule:
+          (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
+            ? scheduled.openPicker
+            : undefined,
+        scheduleDisabledReason: scheduled.disabledReason,
+        captureUndoSnapshot,
+      };
+    }, [
+      accessibleAgentRoles,
+      activeAgentConfigId,
+      activeAgentType,
+      attachmentAddEnabled,
+      composerAgentSelection,
+      configOptionSelectors,
+      configOptionValues,
+      effectiveAgentRoleControl,
+      handleAttachmentAddClick,
+      isArchived,
+      isMobile,
+      machineAgentConfigs,
+      mcp,
+      modeOptions,
+      modelOptions,
+      onConfigOptionChange,
+      onModeChange,
+      onModelChange,
+      queueEdit,
+      rateLimits,
+      refreshQuota,
+      resolvedAgentLockMode,
+      resolvedComposerAgent.target.agentConfig,
+      resolvedOnAgentConfigChange,
+      scheduled.available,
+      scheduled.disabledReason,
+      scheduled.featureUnavailable,
+      scheduled.openPicker,
+      selectedAgentRoleItem?.role.name,
+      selectedAgentRolePinsPermissionMode,
+      selectedModeId,
+      selectedModelId,
+      session.contextWindowUsage,
+      session.machineId,
+      sessionMachineMetaMap,
+      sessionOnlineMachineResources,
+      submissionPending,
+      t,
+    ]);
+
     const composerNode = (
       <ChatComposer
         tone={tone}
@@ -3550,6 +3733,7 @@ export const SessionChatInputArea = memo(
         fileItems={submissionPending ? [] : fileItems}
         extraAttachmentMentionItems={submissionPending ? undefined : queueEditExtraAttachmentItems}
         mcp={mcp}
+        slashHub={desktopSlashHubController}
         onScheduleSend={
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
             ? scheduled.openPicker

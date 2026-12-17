@@ -2036,9 +2036,9 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
     let l = list();
     assert_eq!(l["configs"], json!([]));
     assert!(setup_row().get("failureCode").is_none());
+    assert!(!l.to_string().contains("https://example.org"));
     let env = &l["preparing"][0]["config"]["env"];
-    assert_eq!(env["DEEPSEEK_BASE_URL"]["value"], "https://example.org/v1");
-    for k in ["PRIVATE_BASE_URL", "API_KEY"] {
+    for k in ["DEEPSEEK_BASE_URL", "PRIVATE_BASE_URL", "API_KEY"] {
         assert_eq!(env[k], json!({"set":true}));
     }
     assert_eq!(settle(2)["ok"], true);

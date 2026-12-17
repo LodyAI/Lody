@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import {
   Cause,
   Duration,
@@ -754,7 +756,11 @@ export function createLeaderOperations(core: ReplicaCore) {
           streamUrl,
           ...(shardUrls ? { shardUrls } : {}),
           ...(wsOptions ? { webSocket: wsOptions } : {}),
-          ...(core.options.fetch ? { fetch: core.options.fetch } : {}),
+          fetch: createStreamsAttribution(rendererStreamsHost(), {
+            target: streamUrl,
+            shardUrls,
+            fetch: core.options.fetch,
+          }).fetch,
           ...(core.options.e2ee
             ? {
                 payloadProtectionRequired: true,

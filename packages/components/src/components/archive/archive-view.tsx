@@ -26,7 +26,6 @@ import {
   Trash2,
   Undo2,
 } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -44,6 +43,7 @@ import { archiveScopeAtom } from '@/atoms/sidebar-state';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  isArchivedInputCleanupPendingError,
   isArchivedLocalProjectRestoreUnavailableError,
   useSessionActions,
 } from '@/hooks/use-session-actions';
@@ -53,6 +53,10 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useVisibleArchivedSessionMetas } from '@/hooks/use-visible-session-metas';
 import { availableLocalHistoryMachineIds } from '@/lib/session-visibility';
 import { AgentIcon } from '@/components/icons/agent-icon';
+import {
+  GitMergeQueueIcon,
+  type GitHostIconComponent as PrStatusIcon,
+} from '@/lib/git-host-presentation';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { UserAvatar } from '@/components/user-avatar';
 import { MobileArchiveScreen } from '@/components/mobile/mobile-archive-screen';
@@ -63,7 +67,7 @@ import {
   remoteRepoKey,
   resolveProjectRepoLabel,
   type MachineId,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -91,8 +95,8 @@ export type ArchivedSessionGroup = {
 };
 
 type PrStatusMeta = {
-  icon: LucideIcon;
-  tone: 'open' | 'merged' | 'closed' | 'draft';
+  icon: PrStatusIcon;
+  tone: PrDisplayStatus;
   label: string;
 };
 
@@ -212,6 +216,7 @@ const styles = stylex.create({
   prMerged: { color: 'hsl(var(--github-merged))' },
   prClosed: { color: 'hsl(var(--github-closed))' },
   prDraft: { color: 'hsl(var(--github-draft))' },
+  prQueued: { color: 'hsl(var(--github-queued))' },
   branchCell: {
     display: { default: 'none', [WIDE]: 'block' },
     flexGrow: 0,
@@ -563,6 +568,7 @@ const PR_TONE_STYLES = {
   merged: styles.prMerged,
   closed: styles.prClosed,
   draft: styles.prDraft,
+  queued: styles.prQueued,
 } as const;
 
 function SessionAgentIcon({ session, className }: { session: SessionMeta; className?: string }) {
@@ -577,7 +583,7 @@ function SessionAgentIcon({ session, className }: { session: SessionMeta; classN
   );
 }
 
-const PR_STATUS_META: Record<PrStatus, PrStatusMeta> = {
+const PR_STATUS_META: Record<PrDisplayStatus, PrStatusMeta> = {
   open: {
     icon: GitPullRequest,
     tone: 'open',
@@ -597,6 +603,11 @@ const PR_STATUS_META: Record<PrStatus, PrStatusMeta> = {
     icon: GitPullRequestDraft,
     tone: 'draft',
     label: 'Draft',
+  },
+  queued: {
+    icon: GitMergeQueueIcon,
+    tone: 'queued',
+    label: 'Queued',
   },
 };
 
@@ -757,7 +768,7 @@ type ArchivedSessionItemViewModel = {
   hasChanges: boolean;
   prUrl: string | null;
   prStatusMeta: PrStatusMeta | null;
-  PrIcon: LucideIcon | null;
+  PrIcon: PrStatusIcon | null;
   prTooltipLabel: string;
 };
 
@@ -1959,7 +1970,14 @@ export function ArchiveView() {
         return;
       }
       console.error('Failed to restore archived conversation', error);
-      toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+      toast.error(
+        isArchivedInputCleanupPendingError(error)
+          ? t(
+              'archive.restoreInputCleanupPending',
+              'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+            )
+          : t('archive.restoreFailed', 'Failed to restore conversation.')
+      );
     });
   };
 
@@ -2084,15 +2102,28 @@ export function ArchiveView() {
     setBulkActionInFlight('restore');
     try {
       const failedSessionIds: SessionId[] = [];
+      let inputCleanupPending = false;
       // Serialize queue updates to avoid overwriting machine queue entries.
       for (const sessionId of sessionIds) {
         try {
           await restoreSession(sessionId);
-        } catch {
+        } catch (error) {
           failedSessionIds.push(sessionId);
+          if (isArchivedInputCleanupPendingError(error)) {
+            console.error('Failed to restore archived conversation', error);
+            inputCleanupPending = true;
+          }
         }
       }
 
+      if (inputCleanupPending) {
+        toast.error(
+          t(
+            'archive.restoreInputCleanupPending',
+            'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+          )
+        );
+      }
       if (failedSessionIds.length > 0) {
         setSelectedIds(new Set(failedSessionIds));
         setIsMultiSelectMode(true);
@@ -2110,6 +2141,7 @@ export function ArchiveView() {
     restoreSession,
     rejectHistoryWrite,
     selectedIds,
+    t,
   ]);
 
   const handleBulkDeleteConfirm = useCallback(async () => {

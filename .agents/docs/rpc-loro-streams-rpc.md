@@ -195,13 +195,23 @@ See the [draft ACK contract](../../specs/machine-lifecycle-ack.md).
 
 ## Why the live-read watchdog exists
 
-The streams client (0.5.0) applies `connectTimeoutMs` only to the initial SSE
-fetch and has no read timeout, so a server that holds the connection open
-silently would hang forever — the documented "SSE stall, no watchdog" failure
-class. A compliant server closes about every 60s and emits `up_to_date` on
-connect, so the 120s default never fires on a healthy connection. The watchdog
-aborts with a plain `AbortError` because any custom reason is read downstream as
-a real error rather than a clean end of read.
+The SDK connect deadline covers the initial SSE fetch. An open body can
+stall later. The SDK has its own idle checks, and the JSON adapter also watches
+for delivered events. Its default 120-second watchdog uses a plain `AbortError`
+so a silent stream can end cleanly. A caller stop or transport switch cancels
+the current read independently.
+
+Web readers pass `LoroStreamsLiveModePolicy` as `liveModePolicy` to the
+dispatcher. It picks the mode per read and falls back to long-poll on unsupported
+SSE, read failures or response starvation. A new subscription retains the
+[response retry delay](../notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
+and the last processed position. While calls await receipts after append, they
+share early reads with wake and foreground recovery. Without progress, allow
+one early read per ten seconds and one extra per ten seconds if the next read
+would leave too little time for delivery. Measure intervals from read start and
+server delays from failure. A deadline probe retains the ordinary read and
+background retry times, subject to new server delays. Before an early read for
+pending calls, recheck that at least one still needs a reply. Idle history watches keep the regular backoff.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a

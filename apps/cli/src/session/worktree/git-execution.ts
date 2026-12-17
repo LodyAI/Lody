@@ -8,6 +8,10 @@ import {
   type CommandOutput,
   type RunCommandError,
 } from '@lody/shared/node/process';
+import {
+  getCliNodeExecutable,
+  cliNodeExecutableRequiresElectronRunAsNode,
+} from '@/lib/managed-daemon-release';
 import { platformLayer, type PlatformFacadeOptions } from '@/platform/process-options';
 import { GitExecutableNotFoundError } from './git-process-error';
 
@@ -150,9 +154,11 @@ export const WorktreeGitLive = Layer.effect(
         }),
       probeCredentials: (probe) =>
         runCommand({
-          command: 'node',
+          command: getCliNodeExecutable(),
           args: [probe.helperPath, 'get'],
-          env: probe.env,
+          env: cliNodeExecutableRequiresElectronRunAsNode()
+            ? { ...probe.env, ELECTRON_RUN_AS_NODE: '1' }
+            : probe.env,
           input: `protocol=https\nhost=${probe.host}\npath=/${probe.repoFullName}.git\n\n`,
           timeout: CREDENTIAL_HELPER_PROBE_TIMEOUT_MS,
         }).pipe(

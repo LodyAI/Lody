@@ -21,6 +21,7 @@ import {
   toSidebarRowSharing,
   useStableSidebarEntries,
   useStableSidebarRows,
+  useStableValue,
 } from '@/lib/sidebar-row-identity';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
@@ -56,7 +57,7 @@ import {
   type LocalProjectId,
   type LocalProjectMeta,
   type MachineId,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
@@ -582,7 +583,7 @@ import {
   SIDEBAR_MENU_TRIGGER_OPEN_CLASS,
   SIDEBAR_ROW_LIST_CLASS,
   SIDEBAR_UNSENT_TITLE_CLASS,
-  SidebarIdleSessionsContext,
+  SidebarIdleSessionsSync,
 } from '@/components/sidebar-row-shared';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import type { SessionSendState } from '@/lib/session-send-status';
@@ -594,6 +595,7 @@ import {
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
   type SidebarParentLookup,
+  type SidebarParentRecord,
 } from '@/lib/session-opened-by-tree';
 import { pinSectionKey } from '@/components/pinned-rows-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
@@ -857,7 +859,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   // identity lives on `session.project`, resolved the same way as the info
   // bar's `getSessionGitHubState`. Surface it like the GitHub rows do.
   const prInfo = getLatestPullRequestInfo(session);
-  const prStatus: PrStatus = prInfo.status ?? 'open';
+  const prStatus: PrDisplayStatus = prInfo.status ?? 'open';
   const showPr = Boolean(prInfo.url);
   const prRepoFullName = resolveProjectGitHubRepo(session.project) ?? null;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -1011,6 +1013,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             hasFailedTurn={hasFailedTurn}
             hasUnreadMessages={hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={showPr ? prStatus : null}
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>
@@ -1993,6 +1996,36 @@ function SidebarKeyboardNavReporter(opts: Parameters<typeof useSidebarKeyboardNa
   return null;
 }
 
+function sameParentRecords(
+  prev: readonly SidebarParentRecord[] | undefined,
+  next: readonly SidebarParentRecord[] | undefined
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.id !== b.id ||
+      (a.parentSessionId ?? null) !== (b.parentSessionId ?? null) ||
+      (a.parentConversationId ?? undefined) !== (b.parentConversationId ?? undefined) ||
+      (a.openedBySessionId ?? null) !== (b.openedBySessionId ?? null) ||
+      (a.openedByRootSessionId ?? null) !== (b.openedByRootSessionId ?? null) ||
+      (a.isArchived === true) !== (b.isArchived === true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameSessionList(prev: readonly SessionMeta[], next: readonly SessionMeta[]): boolean {
+  return (
+    prev === next ||
+    (prev.length === next.length && prev.every((session, index) => session === next[index]))
+  );
+}
+
 export function LoroAppSidebar({
   className,
   xstyle,
@@ -2534,17 +2567,19 @@ export function LoroAppSidebar({
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
   // every list plus the keyboard nav model so they agree on where a Session
   // opened from a child Tab lands.
-  const resolveOpenerRowId = useMemo(
-    () => buildSidebarOpenerRowResolver(allActiveSessions),
-    [allActiveSessions]
-  );
   // The parent rule walks Tabs to their owners and passes over archived
   // ancestors, so it reads the archived records too; the Status view write
   // planner applies the same rule to the metadata it reads.
   const archivedSessionRecords = useAtomValue(archivedSessionListAtom);
+  const stableParentActiveSessions = useStableValue(allActiveSessions, sameParentRecords);
+  const stableParentArchivedRecords = useStableValue(archivedSessionRecords, sameParentRecords);
+  const resolveOpenerRowId = useMemo(
+    () => buildSidebarOpenerRowResolver(stableParentActiveSessions),
+    [stableParentActiveSessions]
+  );
   const parentLookup = useMemo(
-    () => buildSidebarParentLookup(allActiveSessions, archivedSessionRecords),
-    [allActiveSessions, archivedSessionRecords]
+    () => buildSidebarParentLookup(stableParentActiveSessions, stableParentArchivedRecords),
+    [stableParentActiveSessions, stableParentArchivedRecords]
   );
   const resolveMachineName = useCallback(
     (machineId: MachineId) => machineMetaMap.get(machineId)?.name?.trim() || null,
@@ -3746,8 +3781,12 @@ export function LoroAppSidebar({
     chatSessions: workspaceChatSessions,
     repoSessions: workspaceRepoSessions,
     projectGroupSessions,
-    localProjectSessionsByKey: workspaceLocalProjectSessionsByKey,
+    localProjectSessionsByKey: rawWorkspaceLocalProjectSessionsByKey,
   } = workspaceGroups;
+  const workspaceLocalProjectSessionsByKey = useStableSidebarEntries(
+    rawWorkspaceLocalProjectSessionsByKey,
+    sameSessionList
+  );
   const repoFullNames = useMemo(
     () => getStableRepoFullNames(workspaceRepoSessions),
     [workspaceRepoSessions]
@@ -5069,129 +5108,128 @@ export function LoroAppSidebar({
         />
       </SidebarVisibilityGate>
       {!isMobile ? <WindowDragStrip /> : null}
-      <SidebarIdleSessionsContext.Provider value={idleSessionIds}>
-        <LoroSidebar
-          className={cn(
-            stylex.props(
-              appStyles.shellFill,
-              !isMobile && appStyles.desktopFill,
-              isElectron && !isElectronFullscreen && appStyles.electronShell
-            ).className
-          )}
-          workspaceName={resolvedWorkspaceName}
-          userEmail={user?.email ?? ''}
-          workspaces={workspaces}
-          currentWorkspaceId={resolvedWorkspaceId}
-          scrollStateKey={workspaceSlug}
-          workspaceSwitcherEnabled={multiWorkspaceAvailable}
-          connectionUiState={connectionUiState}
-          offlineDetail={<E2eeOfflineSummary workspaceId={resolvedWorkspaceId} />}
-          workspaceSyncing={sessionsListLoading}
-          isElectron={isElectron}
-          // Traffic lights auto-hide in native fullscreen — drop the reserved
-          // header inset so the sidebar's first row aligns with the top bar.
-          isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
-          activeNav={activeNav}
-          topContent={
-            <>
-              <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
-              {localProjectsTopContent}
-            </>
+      <SidebarIdleSessionsSync idleSessionIds={idleSessionIds} />
+      <LoroSidebar
+        className={cn(
+          stylex.props(
+            appStyles.shellFill,
+            !isMobile && appStyles.desktopFill,
+            isElectron && !isElectronFullscreen && appStyles.electronShell
+          ).className
+        )}
+        workspaceName={resolvedWorkspaceName}
+        userEmail={user?.email ?? ''}
+        workspaces={workspaces}
+        currentWorkspaceId={resolvedWorkspaceId}
+        scrollStateKey={workspaceSlug}
+        workspaceSwitcherEnabled={multiWorkspaceAvailable}
+        connectionUiState={connectionUiState}
+        offlineDetail={<E2eeOfflineSummary workspaceId={resolvedWorkspaceId} />}
+        workspaceSyncing={sessionsListLoading}
+        isElectron={isElectron}
+        // Traffic lights auto-hide in native fullscreen — drop the reserved
+        // header inset so the sidebar's first row aligns with the top bar.
+        isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
+        activeNav={activeNav}
+        topContent={
+          <>
+            <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
+            {localProjectsTopContent}
+          </>
+        }
+        desktopFilterAction={sidebarFilterMenu ?? undefined}
+        afterSessionListContent={sidebarChatsContent ?? undefined}
+        bottomFloatingContent={
+          sidebarBottomFloatingContent ??
+          (!isMobile && resolvedWorkspaceId ? (
+            <SidebarPromoBannerHost
+              workspaceId={resolvedWorkspaceId}
+              onOpenBilling={handleOpenBillingFromPromo}
+            />
+          ) : undefined)
+        }
+        labels={labels}
+        sessionListProps={sidebarSessionListProps}
+        organizeMode={organizeMode}
+        chatScope={chatScope}
+        chatScopeNarrowed={selectedTaskOwnerIds.length > 0}
+        desktopFilterBar={sidebarOwnerFilterBar}
+        onFilterShortcut={handleFilterShortcut}
+        pinnedItems={pinnedItems}
+        pinnedSectionCollapsed={pinnedSectionCollapsed}
+        pinnedSections={pinnedSections}
+        collapsedPinSectionIds={pinSectionsCollapsed}
+        pinnedHiddenCounts={pinnedHiddenCounts}
+        onTogglePinSection={handleTogglePinSection}
+        hiddenPinSectionKeys={pinSectionsHidden}
+        onSetPinSectionHidden={handleSetPinSectionHidden}
+        pinSectionActions={pinSectionActions}
+        updatedItems={updatedItems}
+        statusTiers={statusTiers}
+        updatedSelectedItemId={updatedSelectedItemId}
+        updatedBucketsCollapsed={updatedBucketCollapseState}
+        updatedRevealedRows={updatedBucketRevealedRows}
+        updatedIsLoading={organizeMode !== 'workspace' && sessionsListLoading}
+        onOrganizeModeChange={handleOrganizeModeChange}
+        showUpdatedProjectNames={showUpdatedProjectNames}
+        onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
+        showBranchNames={showBranchNames}
+        onShowBranchNamesChange={handleShowBranchNamesChange}
+        hideEmptyProjects={hideEmptyProjects}
+        onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+        onMarkAllRead={handleMarkAllRead}
+        hasUnreadItems={hasUnreadSidebarItems}
+        onChatScopeChange={handleChatScopeChanged}
+        onSelectUpdatedItem={handleSelectUpdatedItem}
+        onTogglePinnedSection={handleTogglePinnedSection}
+        onToggleUpdatedBucket={handleToggleUpdatedBucket}
+        onShowMoreUpdatedRows={handleShowMoreUpdatedRows}
+        onShowLessUpdatedRows={handleShowLessUpdatedRows}
+        onArchiveUpdatedItem={handleArchiveSession}
+        onMarkUpdatedItemUnread={handleMarkSessionUnread}
+        onRenameUpdatedItem={handleRenameSession}
+        onSetUpdatedItemParentConversation={handleSetSessionParentConversation}
+        onToggleUpdatedItemPinned={handleTogglePinSession}
+        onSnoozeUpdatedItem={statusViewWritable ? handleSnoozeSession : undefined}
+        onSettleUpdatedItem={statusViewWritable ? handleSettleSession : undefined}
+        onMoveUpdatedItemToFocus={statusViewWritable ? handleMoveSessionToFocus : undefined}
+        onDropFocusItem={statusViewWritable ? handleDropFocusItem : undefined}
+        statusNow={organizeMode === 'status' ? statusNow : undefined}
+        onCopyUpdatedItemUrl={handleCopySessionUrl}
+        onShareUpdatedItemWithTeam={handleRequestShareSession}
+        onOpenUpdatedItemPullRequest={handleOpenUpdatedItemPullRequest}
+        getUpdatedItemHref={getSessionHref}
+        defaultWidth={sidebarLastWidth > 0 ? sidebarLastWidth : undefined}
+        onWidthChange={setSidebarLastWidth}
+        onRequestCollapse={() => setSidebarCollapsed(true)}
+        onWorkspaceSelected={handleWorkspaceSelected}
+        onCreateWorkspaceClicked={handleCreateWorkspaceClicked}
+        onHomeClicked={handleHomeClicked}
+        onArchiveClicked={handleArchiveClicked}
+        onSchedulesClicked={() => {
+          if (workspaceSlug) {
+            closeMobileDrawer();
+            void router.navigate({
+              to: '/$workspaceName/schedules',
+              params: { workspaceName: workspaceSlug },
+            });
           }
-          desktopFilterAction={sidebarFilterMenu ?? undefined}
-          afterSessionListContent={sidebarChatsContent ?? undefined}
-          bottomFloatingContent={
-            sidebarBottomFloatingContent ??
-            (!isMobile && resolvedWorkspaceId ? (
-              <SidebarPromoBannerHost
-                workspaceId={resolvedWorkspaceId}
-                onOpenBilling={handleOpenBillingFromPromo}
-              />
-            ) : undefined)
-          }
-          labels={labels}
-          sessionListProps={sidebarSessionListProps}
-          organizeMode={organizeMode}
-          chatScope={chatScope}
-          chatScopeNarrowed={selectedTaskOwnerIds.length > 0}
-          desktopFilterBar={sidebarOwnerFilterBar}
-          onFilterShortcut={handleFilterShortcut}
-          pinnedItems={pinnedItems}
-          pinnedSectionCollapsed={pinnedSectionCollapsed}
-          pinnedSections={pinnedSections}
-          collapsedPinSectionIds={pinSectionsCollapsed}
-          pinnedHiddenCounts={pinnedHiddenCounts}
-          onTogglePinSection={handleTogglePinSection}
-          hiddenPinSectionKeys={pinSectionsHidden}
-          onSetPinSectionHidden={handleSetPinSectionHidden}
-          pinSectionActions={pinSectionActions}
-          updatedItems={updatedItems}
-          statusTiers={statusTiers}
-          updatedSelectedItemId={updatedSelectedItemId}
-          updatedBucketsCollapsed={updatedBucketCollapseState}
-          updatedRevealedRows={updatedBucketRevealedRows}
-          updatedIsLoading={organizeMode !== 'workspace' && sessionsListLoading}
-          onOrganizeModeChange={handleOrganizeModeChange}
-          showUpdatedProjectNames={showUpdatedProjectNames}
-          onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
-          showBranchNames={showBranchNames}
-          onShowBranchNamesChange={handleShowBranchNamesChange}
-          hideEmptyProjects={hideEmptyProjects}
-          onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
-          onMarkAllRead={handleMarkAllRead}
-          hasUnreadItems={hasUnreadSidebarItems}
-          onChatScopeChange={handleChatScopeChanged}
-          onSelectUpdatedItem={handleSelectUpdatedItem}
-          onTogglePinnedSection={handleTogglePinnedSection}
-          onToggleUpdatedBucket={handleToggleUpdatedBucket}
-          onShowMoreUpdatedRows={handleShowMoreUpdatedRows}
-          onShowLessUpdatedRows={handleShowLessUpdatedRows}
-          onArchiveUpdatedItem={handleArchiveSession}
-          onMarkUpdatedItemUnread={handleMarkSessionUnread}
-          onRenameUpdatedItem={handleRenameSession}
-          onSetUpdatedItemParentConversation={handleSetSessionParentConversation}
-          onToggleUpdatedItemPinned={handleTogglePinSession}
-          onSnoozeUpdatedItem={statusViewWritable ? handleSnoozeSession : undefined}
-          onSettleUpdatedItem={statusViewWritable ? handleSettleSession : undefined}
-          onMoveUpdatedItemToFocus={statusViewWritable ? handleMoveSessionToFocus : undefined}
-          onDropFocusItem={statusViewWritable ? handleDropFocusItem : undefined}
-          statusNow={organizeMode === 'status' ? statusNow : undefined}
-          onCopyUpdatedItemUrl={handleCopySessionUrl}
-          onShareUpdatedItemWithTeam={handleRequestShareSession}
-          onOpenUpdatedItemPullRequest={handleOpenUpdatedItemPullRequest}
-          getUpdatedItemHref={getSessionHref}
-          defaultWidth={sidebarLastWidth > 0 ? sidebarLastWidth : undefined}
-          onWidthChange={setSidebarLastWidth}
-          onRequestCollapse={() => setSidebarCollapsed(true)}
-          onWorkspaceSelected={handleWorkspaceSelected}
-          onCreateWorkspaceClicked={handleCreateWorkspaceClicked}
-          onHomeClicked={handleHomeClicked}
-          onArchiveClicked={handleArchiveClicked}
-          onSchedulesClicked={() => {
-            if (workspaceSlug) {
-              closeMobileDrawer();
-              void router.navigate({
-                to: '/$workspaceName/schedules',
-                params: { workspaceName: workspaceSlug },
-              });
-            }
-          }}
-          onTodayClicked={() => {
-            if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
-          }}
-          onDocsClicked={handleDocsClicked}
-          onGithubClicked={handleGithubClicked}
-          onJoinCommunityClicked={handleJoinCommunityClicked}
-          onFeedbackClicked={handleFeedbackClicked}
-          onBugReportClicked={handleBugReportClicked}
-          onSettingsClicked={handleSettingsClicked}
-          onSettingsIntent={() => preloadSettings()}
-          settingsIcon={<E2eeSettingsIcon />}
-          onInviteClicked={handleInviteClicked}
-          onLinkRepoClicked={handleLinkRepoClicked}
-          overlay={overlay}
-        />
-      </SidebarIdleSessionsContext.Provider>
+        }}
+        onTodayClicked={() => {
+          if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
+        }}
+        onDocsClicked={handleDocsClicked}
+        onGithubClicked={handleGithubClicked}
+        onJoinCommunityClicked={handleJoinCommunityClicked}
+        onFeedbackClicked={handleFeedbackClicked}
+        onBugReportClicked={handleBugReportClicked}
+        onSettingsClicked={handleSettingsClicked}
+        onSettingsIntent={() => preloadSettings()}
+        settingsIcon={<E2eeSettingsIcon />}
+        onInviteClicked={handleInviteClicked}
+        onLinkRepoClicked={handleLinkRepoClicked}
+        overlay={overlay}
+      />
 
       <SessionShareDialog
         open={showSessionSharing && pendingSessionShare != null}

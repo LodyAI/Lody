@@ -94,6 +94,7 @@ impl WiredE2eeBundle {
 
         let keyring_bridge = Arc::new(HubKeyringBridgeAdapter::deferred(
             LocalFsE2eeWipeFence::new(effective_data_dir),
+            host_env.e2ee_at_rest,
         ));
         let wipe_fence_store = Arc::new(E2eeWipeFenceStore::new(effective_data_dir));
         let wipe_fence: Arc<dyn E2eeWipeFencePort> =
@@ -106,6 +107,7 @@ impl WiredE2eeBundle {
             Arc::clone(&clock),
         );
         cfg.custody_mode = custody_mode;
+        cfg.at_rest_encryption = host_env.e2ee_at_rest;
         cfg.auth_token = auth_token;
         cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
         cfg.wipe_fence = wipe_fence;
@@ -319,29 +321,43 @@ fn resolve_profile_and_token(
 // 1. HubKeyringBridgeAdapter (`LoroEngineHub` + `HubKeyringAdapter` -> `E2eeKeyringBridgePort`)
 // ---------------------------------------------------------------------------
 
+/// Bridges the lifecycle controller to the engine hub's keyring and R19 at-rest key registry.
+///
+/// With at-rest sealing required, `apply_state` refuses a workspace whose at-rest key is not
+/// installed, because applying state opens the namespace database and an open without the key
+/// would create (or keep) plaintext content for an encrypted workspace.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
+    require_at_rest: bool,
+    at_rest_workspaces: Mutex<BTreeSet<String>>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
 impl HubKeyringBridgeAdapter {
-    pub fn new(hub: Arc<LoroEngineHub>, fallback_fence: LocalFsE2eeWipeFence) -> Self {
-        let adapter = OnceLock::new();
-        let keyring = HubKeyringAdapter::new(Arc::clone(&hub));
-        if adapter.set((hub, keyring)).is_err() {
-            lody_telemetry::tracing::error!("once lock freshly initialized cannot fail");
-        }
+    pub fn new(
+        hub: Arc<LoroEngineHub>,
+        fallback_fence: LocalFsE2eeWipeFence,
+        require_at_rest: bool,
+    ) -> Self {
+        let bridge = Self::deferred(fallback_fence, require_at_rest);
+        bridge.attach_hub(hub);
+        bridge
+    }
+
+    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence, require_at_rest: bool) -> Self {
         Self {
-            adapter,
+            adapter: OnceLock::new(),
+            require_at_rest,
+            at_rest_workspaces: Mutex::new(BTreeSet::new()),
             _fallback_fence: fallback_fence,
         }
     }
 
-    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
-        Self {
-            adapter: OnceLock::new(),
-            _fallback_fence: fallback_fence,
-        }
+    fn require_hub(&self) -> PortResult<&Arc<LoroEngineHub>> {
+        self.adapter
+            .get()
+            .map(|(hub, _)| hub)
+            .ok_or_else(|| PortError::capability_unavailable("engine keyring hub not attached"))
     }
 
     pub fn attach_hub(&self, hub: Arc<LoroEngineHub>) {
@@ -367,6 +383,12 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         state: &NamespaceKeyringState,
     ) -> PortResult<()> {
         let adapter = self.require_adapter()?;
+        if self.require_at_rest && !self.has_at_rest_key(workspace_id) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "e2ee_at_rest_key_required: encrypted workspace at-rest key is not installed",
+            ));
+        }
         let hub_state = HubKeyringState {
             genesis: state.genesis,
             content_version: state.content_version,
@@ -390,6 +412,7 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
     }
 
     async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()> {
+        self.forget_at_rest_key(workspace_id);
         match self.adapter.get() {
             Some((_, adapter)) => adapter.clear_namespace(&WorkspaceId(workspace_id.to_string())),
             None => Ok(()),
@@ -397,10 +420,35 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
     }
 
     async fn drop_namespace_fail_closed(&self, workspace_id: &str) -> PortResult<()> {
+        self.forget_at_rest_key(workspace_id);
         let adapter = self.require_adapter()?;
         adapter
             .drop_namespace_async(&WorkspaceId(workspace_id.to_string()))
             .await
+    }
+
+    async fn install_at_rest_key(
+        &self,
+        workspace_id: &str,
+        key: Zeroizing<[u8; 32]>,
+    ) -> PortResult<()> {
+        let hub = self.require_hub()?;
+        hub.install_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()), *key);
+        self.at_rest_workspaces
+            .lock()
+            .insert(workspace_id.to_string());
+        Ok(())
+    }
+
+    fn forget_at_rest_key(&self, workspace_id: &str) {
+        self.at_rest_workspaces.lock().remove(workspace_id);
+        if let Some((hub, _)) = self.adapter.get() {
+            hub.forget_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()));
+        }
+    }
+
+    fn has_at_rest_key(&self, workspace_id: &str) -> bool {
+        self.at_rest_workspaces.lock().contains(workspace_id)
     }
 }
 

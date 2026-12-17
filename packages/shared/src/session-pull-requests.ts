@@ -7,6 +7,8 @@ import { parsePullRequestUrl, type PullRequestProvider } from './pull-request-ur
 import {
   deriveSessionPullRequestReadiness,
   getSessionPullRequestLegacyFields,
+  resolveSessionPullRequestDisplayStatus,
+  type PrDisplayStatus,
   type PrStatus,
   type SessionPullRequestCiState,
   type SessionPullRequestLifecycle,
@@ -120,6 +122,8 @@ export type SessionPullRequestView = {
   repoFullName: string | null;
   number: number | null;
   status: PrStatus;
+  displayStatus: PrDisplayStatus;
+  queued: boolean;
   ci: SessionPullRequestCiState | null;
   merge: SessionPullRequestMergeState | null;
   readiness: SessionPullRequestReadiness | null;
@@ -161,6 +165,9 @@ export function resolveSessionPullRequestViews(
   return prs.map((pr, index) => {
     const { provider, baseUrl, repoFullName, number } = identities[index]!;
     const state = meta?.pullRequestState?.[pr.url] ?? null;
+    const merge = state?.m ?? null;
+    const displayStatus = resolveSessionPullRequestDisplayStatus(pr.status, merge);
+    const queued = displayStatus === 'queued';
     const repoKey = `${(baseUrl ?? '').toLowerCase()}|${(repoFullName ?? '').toLowerCase()}`;
     return {
       url: pr.url,
@@ -169,8 +176,10 @@ export function resolveSessionPullRequestViews(
       repoFullName,
       number,
       status: pr.status,
+      displayStatus,
+      queued,
       ci: state?.s ?? null,
-      merge: state?.m ?? null,
+      merge,
       readiness: deriveSessionPullRequestReadiness(state),
       current: !!repoFullName && lastIndexByRepo.get(repoKey) === index,
       pr,

@@ -107,7 +107,6 @@ import {
   execute,
   hex,
   iroh,
-  noKeyring,
   page,
   setup,
   soleCredentialFile,
@@ -149,7 +148,6 @@ describe('machine E2EE local runtime', () => {
               yield* owner.retainDevice(signed.genesis, prepared);
               const custody = yield* makeCliE2eeCustody({
                 directory: join(directory, 'machine'),
-                keyring: noKeyring,
               });
               const machine = yield* custody.createDevice(signed.genesis);
               let handed: Uint8Array | undefined;
@@ -212,7 +210,6 @@ describe('machine E2EE local runtime', () => {
             yield* owner.retainDevice(signed.genesis, prepared);
             const custody = yield* makeCliE2eeCustody({
               directory: join(directory, 'machine'),
-              keyring: noKeyring,
             });
             const machine = yield* custody.createDevice(signed.genesis);
             const keyring = new ContentKeyring() as ContentKeyring & {
@@ -319,7 +316,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
-              keyring: noKeyring,
             });
             const openedDevice = yield* custody.openDevice(fixture.genesis);
             return {
@@ -337,7 +333,6 @@ describe('machine E2EE local runtime', () => {
           machineId: 'machine',
           accountId,
           ...binding,
-          keyring: noKeyring,
           onUnavailable: () => {},
           cloud: {
             getHistory: async () => {
@@ -500,7 +495,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
         })
@@ -514,7 +508,6 @@ describe('machine E2EE local runtime', () => {
         accountId,
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        keyring: noKeyring,
         onUnavailable: () => {},
         cloud: {
           getHistory: async () => page(fixture.records),
@@ -755,7 +748,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
         })
@@ -811,7 +803,6 @@ describe('machine E2EE local runtime', () => {
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {},
       });
       await host.refresh();
@@ -877,7 +868,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
         })
@@ -935,7 +925,6 @@ describe('machine E2EE local runtime', () => {
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {},
       });
       await host.refresh();
@@ -1016,7 +1005,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
-              keyring: noKeyring,
             });
             return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
           })
@@ -1090,7 +1078,6 @@ describe('machine E2EE local runtime', () => {
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
           cloud,
-          keyring: noKeyring,
           onUnavailable: () => {},
         });
         const active = host;
@@ -1219,7 +1206,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
-              keyring: noKeyring,
             });
             const openedDevice = yield* custody.openDevice(fixture.genesis);
             return {
@@ -1271,7 +1257,6 @@ describe('machine E2EE local runtime', () => {
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
           cloud,
-          keyring: noKeyring,
           onUnavailable: () => {
             queueMicrotask(() => retryFailed());
           },
@@ -1472,7 +1457,6 @@ describe('machine E2EE local runtime', () => {
               Effect.gen(function* () {
                 const custody = yield* makeCliE2eeCustody({
                   directory: join(root, 'custody'),
-                  keyring: noKeyring,
                 });
                 return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
               })
@@ -1552,7 +1536,6 @@ describe('machine E2EE local runtime', () => {
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
           cloud,
-          keyring: noKeyring,
           onUnavailable: () => {},
         });
         await host.refresh();
@@ -1863,7 +1846,6 @@ describe('machine E2EE local runtime', () => {
             genesisHash: hex(fixture.genesis.toBytes()),
             membershipId: '0a'.repeat(16),
             pairingSessionId: session,
-            keyring: noKeyring,
           });
         const admit = (material: Awaited<ReturnType<typeof prepare>>) =>
           execute(
@@ -1953,7 +1935,6 @@ describe('machine E2EE local runtime', () => {
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
           cloud,
-          keyring: noKeyring,
           onUnavailable: () => {},
         };
         const original = await prepare('01'.repeat(16));
@@ -2063,7 +2044,6 @@ describe('machine E2EE local runtime', () => {
         };
         const custody = makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         });
         const prepare = (session: string, acquire = custody) =>
           execute(
@@ -2122,7 +2102,6 @@ describe('machine E2EE local runtime', () => {
         const injected = new Error(`synthetic ${phase} failure`);
         const acquire = makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         }).pipe(
           Effect.map((custody) => ({
             ...custody,
@@ -2187,7 +2166,6 @@ describe('machine E2EE local runtime', () => {
             Effect.gen(function* () {
               const custody = yield* makeCliE2eeCustody({
                 directory: join(root, 'custody'),
-                keyring: noKeyring,
               });
               return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
             })
@@ -2233,7 +2211,6 @@ describe('machine E2EE local runtime', () => {
       let original: { deviceId: string; credentialHash: string } | undefined;
       const custody = makeCliE2eeCustody({
         directory: join(root, 'custody'),
-        keyring: noKeyring,
       }).pipe(
         Effect.map((owner) => ({
           ...owner,
@@ -2330,7 +2307,7 @@ describe('machine E2EE local runtime', () => {
               { ...context, pairingSessionId: session },
               fail
                 ? Effect.fail(rejected)
-                : makeCliE2eeCustody({ directory: join(root, 'custody'), keyring: noKeyring })
+                : makeCliE2eeCustody({ directory: join(root, 'custody') })
             );
           })
         );
@@ -2431,7 +2408,7 @@ describe('machine E2EE local runtime', () => {
           const journal = yield* openMachinePairingJournal(root);
           return yield* journal.prepare(
             { ...context, pairingSessionId: '02'.repeat(16) },
-            makeCliE2eeCustody({ directory: join(root, 'custody'), keyring: noKeyring })
+            makeCliE2eeCustody({ directory: join(root, 'custody') })
           );
         })
       );
@@ -2462,7 +2439,6 @@ describe('machine E2EE local runtime', () => {
           const journal = yield* openMachinePairingJournal(root);
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           let blocked = false;
           const acquire = Effect.succeed({
@@ -2533,7 +2509,7 @@ describe('machine E2EE local runtime', () => {
         const root=process.argv[3],context=JSON.parse(process.argv[4]);
         try { await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
           const journal=yield* openMachinePairingJournal(root);
-          const custody=makeCliE2eeCustody({directory:root+'/custody',keyring:async()=>{throw new Error('synthetic absent keyring');}}).pipe(Effect.map(owner=>({...owner,prepareDeviceCredential:(genesis,key)=>owner.prepareDeviceCredential(genesis,key).pipe(Effect.tap(credential=>Effect.sync(()=>{
+          const custody=makeCliE2eeCustody({directory:root+'/custody'}).pipe(Effect.map(owner=>({...owner,prepareDeviceCredential:(genesis,key)=>owner.prepareDeviceCredential(genesis,key).pipe(Effect.tap(credential=>Effect.sync(()=>{
             process.send({deviceId:Buffer.from(key).toString('hex'),credentialHash:credential.credentialHash});
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
             throw new Error('crash fixture unexpectedly resumed');
@@ -2616,7 +2592,7 @@ describe('machine E2EE local runtime', () => {
           const journal = yield* openMachinePairingJournal(root);
           return yield* journal.prepare(
             { ...context, pairingSessionId: '02'.repeat(16) },
-            makeCliE2eeCustody({ directory: join(root, 'custody'), keyring: noKeyring })
+            makeCliE2eeCustody({ directory: join(root, 'custody') })
           );
         })
       );
@@ -2730,7 +2706,6 @@ describe('machine E2EE local runtime', () => {
           yield* Effect.promise(() => fs.mkdir(root, { recursive: true, mode: 0o700 }));
           const acquire = makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           const outage = new Error('synthetic result lost after retained credential');
           const lost = acquire.pipe(
@@ -2766,7 +2741,6 @@ describe('machine E2EE local runtime', () => {
                 ...context,
                 accountId,
                 machineId: 'machine',
-                keyring: noKeyring,
               })
             );
           const material = yield* call(next);
@@ -2839,7 +2813,7 @@ describe('machine E2EE local runtime', () => {
             const journal = yield* openMachinePairingJournal(root);
             return yield* journal.prepare(
               { ...context, pairingSessionId: session },
-              makeCliE2eeCustody({ directory: join(root, 'custody'), keyring: noKeyring })
+              makeCliE2eeCustody({ directory: join(root, 'custody') })
             );
           })
         );
@@ -3193,7 +3167,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
         })
@@ -3265,7 +3238,6 @@ describe('machine E2EE local runtime', () => {
         workspaceId,
         genesisHash: hex(fixture.genesis.toBytes()),
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {},
       });
       await host.refresh();

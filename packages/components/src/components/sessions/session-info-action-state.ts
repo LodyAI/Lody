@@ -12,8 +12,7 @@ export type SessionInfoBarGitHubActionId =
   | 'resolve-conflicts'
   | 'ready-for-review'
   | 'merge'
-  | 'merge-when-ready'
-  | 'auto-deliver';
+  | 'merge-when-ready';
 
 const SESSION_TURN_GITHUB_ACTION_IDS = new Set<SessionInfoBarGitHubActionId>([
   'create-pr',
@@ -46,14 +45,8 @@ export function resolveSessionInfoBarGitHubActionIds({
   prQueuedForMerge = false,
   prAutoMergeEnabled = false,
   canEnableAutoMerge = false,
-  canAutoDeliver = false,
 }: {
   canShowGitHubActions: boolean;
-  /**
-   * Auto delivery can be started here: the Session's automation settings are
-   * reachable, the workspace observes PRs, and it is not already on.
-   */
-  canAutoDeliver?: boolean;
   /** Direct GitHub mutation API is available, independently of summary observation. */
   canMutatePr: boolean;
   hasExistingPr: boolean;
@@ -119,14 +112,16 @@ export function resolveSessionInfoBarGitHubActionIds({
     // Merge when ready if the viewer can enable GitHub auto-merge. Skip both
     // once the PR is already queued or armed for auto-merge.
     if (canMutatePr && !prQueuedForMerge && !prAutoMergeEnabled) {
-      if (prMergeState === 'c' || prMergeState === 'u' || (prMergeQueueEnabled && prMergeState === 'h')) {
+      if (
+        prMergeState === 'c' ||
+        prMergeState === 'u' ||
+        (prMergeQueueEnabled && prMergeState === 'h')
+      ) {
         actions.push('merge');
       } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
         actions.push('merge-when-ready');
       }
     }
-    // Last: handing the remaining steps to Lody never outranks doing one now.
-    if (canAutoDeliver) actions.push('auto-deliver');
     return actions;
   }
 
@@ -144,6 +139,59 @@ export function resolveSessionInfoBarGitHubActionIds({
   if (workspaceDirty) {
     actions.push('commit-and-push');
   }
-  if (hasChanges && canAutoDeliver) actions.push('auto-deliver');
   return actions;
+}
+
+/** Why the Auto delivery switch is shown but cannot be changed. */
+export type SessionInfoBarAutoDeliveryDisabledReason =
+  /** Encrypted workspaces run no PR poller, so the Host rejects the setting. */
+  | 'encrypted-workspace'
+  /** The machine that owns the Session's automation settings cannot be reached. */
+  | 'machine-unreachable';
+
+export type SessionInfoBarAutoDeliveryToggle = {
+  checked: boolean;
+  disabledReason: SessionInfoBarAutoDeliveryDisabledReason | null;
+};
+
+/**
+ * The Info Bar's standing Auto delivery switch, separate from the repository
+ * action menu. Unlike those agent-driven actions it stays available while the
+ * agent works: the Host queues each delivery request until the Session and its
+ * Tabs are idle (`specs/session-auto-delivery.md`). Returns `null` to hide it.
+ */
+export function resolveSessionInfoBarAutoDeliveryToggle({
+  hasObservableRemote,
+  workspaceDirty,
+  workspaceUnpushed,
+  hasExistingPr,
+  prStatus,
+  autoDeliveryOn,
+  isEncryptedWorkspace,
+  automationSettingsAvailable,
+}: {
+  /** A hosted remote whose PRs/MRs Lody observes (GitHub, or GitLab through the same contract). */
+  hasObservableRemote: boolean;
+  workspaceDirty: boolean;
+  workspaceUnpushed: boolean;
+  hasExistingPr: boolean;
+  prStatus?: PrStatus | null;
+  autoDeliveryOn: boolean;
+  isEncryptedWorkspace: boolean;
+  /** The Session's automation settings were read from the machine that owns them. */
+  automationSettingsAvailable: boolean;
+}): SessionInfoBarAutoDeliveryToggle | null {
+  if (!hasObservableRemote) return null;
+  const hasOpenPr = hasExistingPr && prStatus !== 'merged' && prStatus !== 'closed';
+  // Once on, the switch stays visible so it can be turned off after the
+  // work it covers has been published.
+  if (!autoDeliveryOn && !workspaceDirty && !workspaceUnpushed && !hasOpenPr) return null;
+  return {
+    checked: autoDeliveryOn,
+    disabledReason: isEncryptedWorkspace
+      ? 'encrypted-workspace'
+      : automationSettingsAvailable
+        ? null
+        : 'machine-unreachable',
+  };
 }

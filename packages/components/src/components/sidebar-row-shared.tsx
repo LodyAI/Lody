@@ -5,9 +5,9 @@ import {
 } from './sidebar-section-markers.stylex';
 import { sidebar } from './sidebar.tokens.stylex';
 import {
-  createContext,
-  useContext,
   useId,
+  useLayoutEffect,
+  useMemo,
   useState,
   type CSSProperties,
   type ReactElement,
@@ -37,7 +37,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useWorkingHandOver, WorkingStatusMark } from '@/ui/working-status-mark';
 import {
   sessionSendStatusAtomFamily,
@@ -50,7 +50,7 @@ import {
 } from '@/atoms/session-pr-merge-status';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import type { PrStatus, SessionPullRequestCiState } from '@lody/shared';
+import type { PrDisplayStatus, SessionPullRequestCiState } from '@lody/shared';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import * as stylex from '@stylexjs/stylex';
 import { Badge } from '@lody/ui/badge';
@@ -199,6 +199,7 @@ const rowParts = stylex.create({
   prClosed: { color: themeColors.githubClosed },
   prDraft: { color: themeColors.githubDraft },
   prMerged: { color: themeColors.githubMerged },
+  prQueued: { color: themeColors.githubQueued },
   reveal: {
     opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 1 }, [GROUP_OPEN]: 1 },
     pointerEvents: {
@@ -905,7 +906,7 @@ export function SessionPrIcon({
   compact = false,
   className,
 }: {
-  prStatus: PrStatus;
+  prStatus: PrDisplayStatus;
   prCiState?: SessionPullRequestCiState | null;
   provider?: GitHostKind | null;
   prUrl?: string | null;
@@ -929,7 +930,9 @@ export function SessionPrIcon({
           ? rowParts.prClosed
           : prStatus === 'draft'
             ? rowParts.prDraft
-            : rowParts.prOpen
+            : prStatus === 'queued'
+              ? rowParts.prQueued
+              : rowParts.prOpen
     ).className ?? '';
   const verdict: PrCiVerdict | null =
     prCiState === 's'
@@ -1334,13 +1337,43 @@ export function SidebarRowActionButton({
   );
 }
 
+const EMPTY_IDLE_SET: ReadonlySet<string> = new Set();
+
 /**
  * Conversations that draw the display-only idle mark (Focus or pinned, quiet for
- * seven days, not working and not waiting). `loro-app-sidebar.tsx` provides it,
- * stable by content, from the shared Status view rule; rows read it in the end
- * slot so every organize mode marks the same conversations.
+ * seven days, not working and not waiting). `loro-app-sidebar.tsx` syncs it via
+ * {@link SidebarIdleSessionsSync} from the shared Status view rule; rows read it
+ * per row so idle flips do not re-render unrelated rows.
  */
-export const SidebarIdleSessionsContext = createContext<ReadonlySet<string>>(new Set());
+export const sidebarIdleSessionIdsAtom = atom<ReadonlySet<string>>(EMPTY_IDLE_SET);
+
+/** Leaf sync node so idle-set updates only wake rows whose idle status flipped. */
+export function SidebarIdleSessionsSync({
+  idleSessionIds,
+}: {
+  idleSessionIds: ReadonlySet<string>;
+}) {
+  const setIdleSessionIds = useSetAtom(sidebarIdleSessionIdsAtom);
+  useLayoutEffect(() => {
+    setIdleSessionIds(idleSessionIds);
+  }, [idleSessionIds, setIdleSessionIds]);
+  useLayoutEffect(
+    () => () => {
+      setIdleSessionIds(EMPTY_IDLE_SET);
+    },
+    [setIdleSessionIds]
+  );
+  return null;
+}
+
+function useSidebarRowIdle(sessionId?: string): boolean {
+  return useAtomValue(
+    useMemo(
+      () => atom((get) => Boolean(sessionId && get(sidebarIdleSessionIdsAtom).has(sessionId))),
+      [sessionId]
+    )
+  );
+}
 
 /** The low-emphasis idle mark: a faint moon left of the row's resting content. */
 export function SessionRowIdleMark() {
@@ -1384,6 +1417,7 @@ export function SidebarRowEndSlot({
   hasFailedTurn,
   hasUnreadMessages,
   foldedChildrenActivity,
+  prStatus,
   restIcon,
   menu,
   archive,
@@ -1404,6 +1438,7 @@ export function SidebarRowEndSlot({
   hasUnreadMessages?: boolean;
   /** Status of hidden sub-conversations when this opener row is folded. */
   foldedChildrenActivity?: SidebarGroupActivity | null;
+  prStatus?: PrDisplayStatus | null;
   restIcon?: ReactNode;
   /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
   menu?: ReactNode;
@@ -1460,7 +1495,7 @@ export function SidebarRowEndSlot({
     });
   // Idle is the quietest fact a row carries: any status mark replaces it, and it
   // sits beside (never instead of) the resting metrics.
-  const idle = useContext(SidebarIdleSessionsContext).has(sessionId ?? '');
+  const idle = useSidebarRowIdle(sessionId);
   const restWithIdle =
     idle && restIcon ? (
       <span {...stylex.props(rowParts.idleMark)}>
@@ -1494,6 +1529,11 @@ export function SidebarRowEndSlot({
     />
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
+  ) : prMergeStatus?.phase === 'queued' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued' ? (
+    <SessionPrIcon compact prStatus="queued" />
   ) : (
     restWithIdle
   );

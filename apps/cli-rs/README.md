@@ -117,6 +117,25 @@ new device. Mailbox fetch uses `credential`. The self-host server keeps a
 digest for append retries so it can compare requests without retaining the
 signer secret. Never log recovery inputs or file results.
 
+## Desktop R19 at-rest encryption
+
+The connected daemon seals each encrypted workspace's `loro/namespaces/ns_<hex>.sqlite3`
+(and its WAL) with an R19 at-rest key. On every unlock (pairing activation or restart
+restore) the lifecycle controller derives the key in memory from the workspace custody's
+device encryption seed, using the same `(server_id, group_id, device_id)` HKDF formula as the
+mobile client, and installs it before the runtime opens the namespace. The key is never
+persisted. Dropping or clearing the namespace (lock, revocation wipe, identity reset) forgets
+it, so later opens fail closed. With sealing on, the keyring bridge refuses to apply keyring
+state for an encrypted workspace whose key is missing. `lody doctor --daemon --json` reports
+`atRestEncryptionEnabled` and a per-workspace `atRestEncrypted` flag, never the key.
+
+Sealing is on by default. An existing plaintext namespace (`schema_version = 1`) is sealed in
+place in one transaction on its first keyed open, then vacuumed with a truncated WAL.
+`data_dir/loro/` is used only by the Rust engine; the Node CLI's `data_dir/loro-repo/` is not
+touched. `LODY_E2EE_AT_REST=0` (or `false`/`no`/`off`) stops installing keys, so plaintext
+namespaces stay plaintext. The switch does not decrypt anything: a namespace that is already
+sealed refuses content reads until sealing is re-enabled.
+
 ## Build and verification
 
 Build and test both default (`local`) and `connected` compositions:

@@ -789,9 +789,6 @@ it.each(['e2ee_pairing_required', 'e2ee_device_revoked'] as const)(
         genesisHash: workspace.genesisHash,
         cloud: {} as never,
         onUnavailable: () => {},
-        keyring: async () => {
-          throw new Error('missing custody must not probe the keyring');
-        },
       });
       throw new Error('missing original must not open a runtime');
     });
