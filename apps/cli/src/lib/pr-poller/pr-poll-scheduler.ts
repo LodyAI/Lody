@@ -896,8 +896,6 @@ export class PrPollScheduler {
     }
   }
 
-  // -------------------------------------------------------------- one batch
-
   /** Returns true when a provider request was actually dispatched. */
   private async pollBatch(batch: PrPollBatchPlan, deferredHints: number[]): Promise<boolean> {
     const { config, logger } = this.deps;
@@ -1345,8 +1343,6 @@ export class PrPollScheduler {
     }
     return fingerprintChanged;
   }
-
-  // -------------------------------------------------------------- write-back
 
   private async applyResults(
     runtime: WorkspaceRuntime,
