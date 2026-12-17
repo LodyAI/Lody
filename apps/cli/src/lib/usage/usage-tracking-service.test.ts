@@ -377,4 +377,66 @@ describe('usage delivery', () => {
       ['b', 200],
     ]);
   });
+
+  it('flushes pending usage scoped to one workspace without touching other workspaces', async () => {
+    await service.flushWorkspaceUsage('ws-empty');
+    expect(persisted).toEqual([]);
+
+    service.recordSessionUsageUpdate({ ...input(100), workspaceId: 'ws-a', sessionId: 's1' });
+    service.recordSessionUsageUpdate({
+      ...input(200),
+      workspaceId: 'ws-a',
+      sessionId: 's2',
+      acpSessionId: 'a2',
+    });
+    service.recordSessionUsageUpdate({ ...input(300), workspaceId: 'ws-b', sessionId: 's3' });
+
+    await service.flushWorkspaceUsage('ws-a');
+    expect(persisted.map((p) => [p.workspaceId, p.sessionId, p.usage.inputTokens]).sort()).toEqual([
+      ['ws-a', 's1', 100],
+      ['ws-a', 's2', 200],
+    ]);
+
+    await service.flushWorkspaceUsage('ws-a');
+    expect(persisted).toHaveLength(2);
+
+    await service.flushWorkspaceUsage('ws-b');
+    expect(persisted.at(-1)).toMatchObject({
+      workspaceId: 'ws-b',
+      sessionId: 's3',
+      usage: { inputTokens: 300 },
+    });
+  });
+
+  it('shares in-flight drains across workspace and session flushes and retains failed keys for retry', async () => {
+    const s1Gate = deferred();
+    let failS2Once = true;
+    const baseDeliver = deliver;
+    deliver = async (payload) => {
+      if (payload.sessionId === 's1') {
+        await s1Gate.promise;
+      }
+      if (payload.sessionId === 's2' && failS2Once) {
+        failS2Once = false;
+        throw new Error('transient convex error');
+      }
+      return baseDeliver(payload);
+    };
+
+    service.recordSessionUsageUpdate({ ...input(110), sessionId: 's1' });
+    service.recordSessionUsageUpdate({ ...input(220), sessionId: 's2' });
+
+    const wsFlush = service.flushWorkspaceUsage('w');
+    const sessionFlush = service.flushSessionUsage('s1');
+    s1Gate.resolve();
+    await Promise.all([wsFlush, sessionFlush]);
+
+    expect(persisted.map((p) => [p.sessionId, p.usage.inputTokens])).toEqual([['s1', 110]]);
+
+    await service.flushWorkspaceUsage('w');
+    expect(persisted.map((p) => [p.sessionId, p.usage.inputTokens])).toEqual([
+      ['s1', 110],
+      ['s2', 220],
+    ]);
+  });
 });

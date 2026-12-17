@@ -1033,6 +1033,8 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
           update: input.update as SessionUsageUpdate,
         }),
       flushSessionUsage: async (sessionId) => await usageService.flushSessionUsage(sessionId),
+      flushWorkspaceUsage: async (workspaceId) =>
+        await usageService.flushWorkspaceUsage(workspaceId),
     },
     billing,
     githubTokens: {
