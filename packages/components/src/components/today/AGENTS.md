@@ -64,7 +64,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
   rows like any other node; only the code node being edited mounts the one editor, laid transparent over the
   same highlighted lines in one grid cell and scroller (`TodayCodeBlock`), so editing keeps the
-  colours and changes no size; an IME preedit shows the editor's own glyphs until it commits.
+  colours and changes no size; an IME preedit shows the editor's own glyphs until it commits. Code tokens take a fixed
+  GitHub (Primer) palette in both modes, not the VS Code theme's syntax colours, because the
+  default dark theme greys keywords out; tables share the code block's border, radius and fill.
   A table is never edited as text: activating the node selects it, and a cell edits in place in
   `TodayTableView`, its editor overlaying the cell at the same geometry, every cell write and
   row/column action being one `TodayOutline.editTable` call inside `undo.structural`. Text never

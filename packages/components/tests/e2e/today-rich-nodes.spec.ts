@@ -327,3 +327,54 @@ test('an IME preedit in a code block stays visible until it commits', async ({ p
   await expect(row.locator('[data-today-code-tokens]')).toContainText('中');
   await expect(row.locator('[data-today-code-tokens]')).toBeVisible();
 });
+
+test('in the dark theme keywords, strings and comments each take their own colour', async ({
+  page,
+}) => {
+  await page.goto(`${STORY}&globals=theme:dark`);
+  const pre = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'retryJoin' })
+    .locator('[data-today-code-tokens]');
+  const colorOf = (word: string) =>
+    pre.evaluate(
+      (element, text) =>
+        getComputedStyle(
+          [...element.querySelectorAll('span span')].find(
+            (span) => span.textContent?.trim() === text
+          ) ?? element
+        ).color,
+      word
+    );
+  /** How far a colour is from grey: the spread of its RGB channels. */
+  const chroma = (color: string) => {
+    const [r, g, b] = color.match(/\d+/g)!.map(Number);
+    return Math.max(r!, g!, b!) - Math.min(r!, g!, b!);
+  };
+  // A keyword is a colour, not a lighter or darker grey.
+  await expect.poll(async () => chroma(await colorOf('export'))).toBeGreaterThan(60);
+  const keyword = await colorOf('export');
+  expect(await colorOf('retryJoin')).not.toBe(keyword);
+  expect(await colorOf('300_000')).not.toBe(keyword);
+  expect(await colorOf('// A failed join is never cached.')).not.toBe(keyword);
+});
+
+test('the language menu is a compact list that scrolls to the current language', async ({
+  page,
+}) => {
+  await open(page);
+  const row = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'retryJoin' })
+    .first();
+  await row.getByRole('button', { name: 'Code language' }).click();
+  const list = page.getByRole('listbox');
+  await expect(list).toBeVisible();
+  const popup = await list.evaluate((element) => {
+    const { width, height } = element.parentElement!.getBoundingClientRect();
+    return { width, height };
+  });
+  expect(popup.width).toBeLessThanOrEqual(220);
+  expect(popup.height).toBeLessThanOrEqual(280);
+  await expect(page.getByRole('option', { name: 'ts', exact: true })).toBeInViewport();
+});

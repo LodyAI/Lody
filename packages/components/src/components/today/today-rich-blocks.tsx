@@ -72,6 +72,12 @@ const styles = stylex.create({
     letterSpacing: '0.02em',
   },
   langText: { maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  /**
+   * A language menu, not a page-long select: narrow, and about ten rows tall
+   * before it scrolls (the popup caps its height at `--available-height`).
+   */
+  langMenu: { width: 208, '--available-height': '280px' },
+  langOption: { fontFamily: 'var(--font-mono)', fontSize: text.footnoteSize },
   langLabel: {
     paddingInline: 8,
     fontFamily: 'var(--font-mono)',
@@ -92,6 +98,18 @@ const styles = stylex.create({
   },
   /** One scroller and one grid cell for the highlighted lines and the editor over them. */
   scroll: {
+    // GitHub's (Primer) token colours, light and dark: keywords, strings,
+    // types and comments stay distinct whatever the VS Code theme maps them to
+    // (the default dark theme greys keywords out). Other tokens keep the
+    // shared shiki palette the frame declares.
+    '--lody-shiki-token-keyword': { default: '#cf222e', [DARK]: '#ff7b72' },
+    '--lody-shiki-token-string': { default: '#0a3069', [DARK]: '#a5d6ff' },
+    '--lody-shiki-token-string-expression': { default: '#0a3069', [DARK]: '#a5d6ff' },
+    '--lody-shiki-token-constant': { default: '#0550ae', [DARK]: '#79c0ff' },
+    '--lody-shiki-token-function': { default: '#8250df', [DARK]: '#d2a8ff' },
+    '--lody-shiki-token-parameter': { default: '#953800', [DARK]: '#ffa657' },
+    '--lody-shiki-token-comment': { default: '#6e7781', [DARK]: '#8b949e' },
+    '--lody-shiki-token-link': { default: '#0a3069', [DARK]: '#a5d6ff' },
     display: 'grid',
     gridTemplateColumns: 'minmax(100%, max-content)',
     overflowX: 'auto',
@@ -154,9 +172,16 @@ const styles = stylex.create({
   },
   foldChevron: { transitionProperty: 'transform', transitionDuration: '120ms' },
   foldChevronUp: { transform: 'rotate(180deg)' },
-  tableScroll: { overflowX: 'auto', minWidth: 0, marginBlock: 2 },
+  /** Room at the end for the last column's action pill. */
+  tableScroll: { overflowX: 'auto', minWidth: 0, marginBlock: 2, paddingInlineEnd: 12 },
+  /** The code block's materials: a hairline grid, an 8px outer radius, a faint header. */
   table: {
-    borderCollapse: 'collapse',
+    borderCollapse: 'separate',
+    borderSpacing: 0,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: conversation.codeBorder,
+    borderRadius: radius.small,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     color: colors.label,
@@ -164,16 +189,28 @@ const styles = stylex.create({
   cell: {
     maxWidth: 320,
     minWidth: 48,
-    paddingBlock: space[1],
-    paddingInline: space[2],
-    borderWidth: 1,
+    paddingBlock: 6,
+    paddingInline: 10,
+    borderWidth: 0,
     borderStyle: 'solid',
-    borderColor: colors.separator,
+    borderColor: conversation.codeBorder,
+    borderInlineEndWidth: { default: 1, ':last-child': 0 },
+    borderBottomWidth: {
+      default: 1,
+      ':is(tbody > tr:last-child > *, thead:last-child > tr > *)': 0,
+    },
     verticalAlign: 'top',
+    textAlign: 'start',
+    fontWeight: 400,
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
   },
-  headerCell: { fontWeight: 600, backgroundColor: colors.wellBackground },
+  headerCell: {
+    fontWeight: 500,
+    backgroundColor: { default: conversation.codeFill, [DARK]: conversation.codeDarkFill },
+    borderStartStartRadius: { default: 0, ':first-child': 7 },
+    borderStartEndRadius: { default: 0, ':last-child': 7 },
+  },
   editableCell: { position: 'relative', cursor: 'text' },
   selectedCell: {
     outlineWidth: 2,
@@ -181,7 +218,14 @@ const styles = stylex.create({
     outlineColor: colors.accent,
     outlineOffset: -2,
   },
-  cellMenuButton: { position: 'absolute', top: 0, right: 0 },
+  /** A small raised pill on the cell's right edge, clear of right-aligned text. */
+  cellMenuButton: {
+    position: 'absolute',
+    top: '50%',
+    right: -10,
+    zIndex: 1,
+    transform: 'translateY(-50%)',
+  },
   cellGhost: { visibility: 'hidden' },
   /** Exactly over the cell's own text box: same padding, font and wrapping. */
   cellInput: {
@@ -190,8 +234,8 @@ const styles = stylex.create({
     width: '100%',
     height: '100%',
     boxSizing: 'border-box',
-    paddingBlock: space[1],
-    paddingInline: space[2],
+    paddingBlock: 6,
+    paddingInline: 10,
     fontWeight: 'inherit',
     lineHeight: 'inherit',
     letterSpacing: 'inherit',
@@ -413,6 +457,7 @@ function TodayCodeLangPicker(props: { lang: string; onChange: (lang: string) => 
         <Combobox.Content
           anchor={anchor}
           align="start"
+          className={stylex.props(styles.langMenu).className}
           search={
             <Combobox.Search
               aria-label={t('today.code.languageSearch', 'Language')}
@@ -422,7 +467,7 @@ function TodayCodeLangPicker(props: { lang: string; onChange: (lang: string) => 
         >
           {(lang: string) => (
             <Combobox.Item key={lang || 'plain'} value={lang}>
-              {lang || plain}
+              <span {...stylex.props(lang !== '' && styles.langOption)}>{lang || plain}</span>
             </Combobox.Item>
           )}
         </Combobox.Content>
@@ -646,9 +691,11 @@ function TodayTableCellMenu(props: {
       <Menu.Trigger
         render={
           <Button
-            variant="ghost"
+            variant="secondary"
             size="mini"
             icon
+            width={20}
+            height={16}
             aria-label={t('today.table.actions', 'Row and column actions')}
             xstyle={styles.cellMenuButton}
           >

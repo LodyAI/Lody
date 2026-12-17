@@ -199,7 +199,8 @@ UniFFI.
   highlighter (Web: the chat highlighter, also while the block is edited); none required on
   native. Editing a code block changes no size, only its edge colour.
 - Table: header row emphasized, horizontal scroll inside the row, never widening the page;
-  cells wrap up to 320 px wide.
+  cells wrap up to 320 px wide. On Web it shares the code block's materials: hairline grid,
+  8 px outer radius, faint header fill.
 - Image: width = `min(displayWidth ?? width, available)`, height by aspect (or
   `displayHeight` scaled by the same factor). Rendered height caps at 480 px: taller images
   crop from the top with a bottom fade and "Expand"; expanded shows the full height. Tap/click
