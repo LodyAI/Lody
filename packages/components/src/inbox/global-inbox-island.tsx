@@ -3,6 +3,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Kbd } from '@lody/ui/kbd';
 import { Spinner } from '@lody/ui/spinner';
+import { forcedThemeClassNames } from '@lody/ui/theme';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
@@ -43,9 +44,15 @@ import type {
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
-const INK_HOVER = `color-mix(in oklab, ${colors.label}, ${colors.background} 10%)`;
-const INK_MUTED = `color-mix(in oklab, ${colors.background} 64%, ${colors.label})`;
-const DISMISS_HOVER = `color-mix(in oklab, ${colors.background} 16%, transparent)`;
+const ISLAND_SURFACE = colors.raisedBackground;
+const ISLAND_HOVER = `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 7%)`;
+const ISLAND_MUTED = `color-mix(in oklab, ${colors.label} 68%, transparent)`;
+const ISLAND_CHIP = `color-mix(in oklab, ${colors.label} 15%, transparent)`;
+const ISLAND_DISMISS_HOVER = `color-mix(in oklab, ${colors.label} 14%, transparent)`;
+const ISLAND_RIM = `color-mix(in oklab, ${colors.label} 14%, transparent)`;
+const ISLAND_TOP_HIGHLIGHT = `color-mix(in oklab, ${colors.label} 10%, transparent)`;
+const ISLAND_CAPSULE_SHADOW = `inset 0 1px 0 ${ISLAND_TOP_HIGHLIGHT}, 0 0 0 1px ${ISLAND_RIM}, 0 8px 20px -4px hsl(0 0% 0% / 0.5)`;
+const ISLAND_PEEK_SHADOW = `inset 0 1px 0 ${ISLAND_TOP_HIGHLIGHT}, 0 0 0 1px ${ISLAND_RIM}, 0 18px 42px -8px hsl(0 0% 0% / 0.62)`;
 const INSET_FOCUS_RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
 const WARNING_FILM = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
 const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 13%)`;
@@ -116,9 +123,9 @@ const styles = stylex.create({
     borderWidth: 0,
     borderRadius: radius.full,
     cornerShape: corner.round,
-    backgroundColor: { default: colors.label, ':hover': INK_HOVER },
-    boxShadow: shadow.medium,
-    color: colors.background,
+    backgroundColor: { default: ISLAND_SURFACE, ':hover': ISLAND_HOVER },
+    boxShadow: ISLAND_CAPSULE_SHADOW,
+    color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -153,8 +160,8 @@ const styles = stylex.create({
     paddingInline: 6,
     paddingBlock: 1,
     borderRadius: radius.full,
-    backgroundColor: `color-mix(in oklab, ${colors.background} 14%, transparent)`,
-    color: INK_MUTED,
+    backgroundColor: ISLAND_CHIP,
+    color: ISLAND_MUTED,
     fontSize: 10,
     lineHeight: '14px',
     fontWeight: 600,
@@ -162,7 +169,7 @@ const styles = stylex.create({
   },
   capsuleChevron: {
     flexShrink: 0,
-    color: INK_MUTED,
+    color: ISLAND_MUTED,
   },
 
   peekShell: {
@@ -177,9 +184,9 @@ const styles = stylex.create({
     paddingInline: 8,
     borderRadius: 24,
     cornerShape: corner.round,
-    backgroundColor: colors.label,
-    boxShadow: shadow.large,
-    color: colors.background,
+    backgroundColor: ISLAND_SURFACE,
+    boxShadow: ISLAND_PEEK_SHADOW,
+    color: colors.label,
     transformOrigin: 'top center',
     animationName: { default: islandPop, [REDUCED_MOTION]: 'none' },
     animationDuration: '400ms',
@@ -196,7 +203,7 @@ const styles = stylex.create({
     paddingInlineEnd: 4,
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: 'transparent', ':hover': INK_HOVER },
+    backgroundColor: { default: 'transparent', ':hover': ISLAND_HOVER },
     color: 'inherit',
     fontFamily: 'inherit',
     textAlign: 'start',
@@ -209,7 +216,7 @@ const styles = stylex.create({
     height: 32,
     flexShrink: 0,
     borderRadius: radius.full,
-    backgroundColor: `color-mix(in oklab, ${colors.background} 92%, transparent)`,
+    backgroundColor: colors.elevatedBackground,
     objectFit: 'contain',
   },
   avatarCover: {
@@ -223,8 +230,20 @@ const styles = stylex.create({
     height: 32,
     flexShrink: 0,
     borderRadius: radius.full,
-    backgroundColor: `color-mix(in oklab, ${colors.warning} 22%, transparent)`,
+    backgroundColor: `color-mix(in oklab, ${colors.warning} 20%, transparent)`,
     color: colors.warning,
+  },
+  peekIconAccent: {
+    backgroundColor: `color-mix(in oklab, ${colors.accent} 20%, transparent)`,
+    color: colors.accent,
+  },
+  peekIconDanger: {
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 20%, transparent)`,
+    color: colors.destructive,
+  },
+  peekIconSuccess: {
+    backgroundColor: `color-mix(in oklab, ${colors.success} 20%, transparent)`,
+    color: colors.success,
   },
   peekBody: {
     display: 'flex',
@@ -243,6 +262,9 @@ const styles = stylex.create({
     fontWeight: 600,
     color: colors.warning,
   },
+  peekEyebrowAccent: { color: colors.accent },
+  peekEyebrowDanger: { color: colors.destructive },
+  peekEyebrowSuccess: { color: colors.success },
   peekEyebrowText: {
     minWidth: 0,
     overflow: 'hidden',
@@ -256,13 +278,16 @@ const styles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: colors.warning,
   },
+  peekDotAccent: { backgroundColor: colors.accent },
+  peekDotDanger: { backgroundColor: colors.destructive },
+  peekDotSuccess: { backgroundColor: colors.success },
   peekExtraBadge: {
     flexShrink: 0,
     paddingInline: 5,
     paddingBlock: 1,
     borderRadius: radius.full,
-    backgroundColor: `color-mix(in oklab, ${colors.background} 16%, transparent)`,
-    color: colors.background,
+    backgroundColor: ISLAND_CHIP,
+    color: colors.label,
     fontSize: 10,
     lineHeight: '14px',
     fontWeight: 600,
@@ -276,6 +301,7 @@ const styles = stylex.create({
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 500,
+    color: colors.label,
   },
   peekActionChip: {
     flexShrink: 0,
@@ -284,7 +310,8 @@ const styles = stylex.create({
     height: 26,
     paddingInline: 11,
     borderRadius: radius.full,
-    backgroundColor: `color-mix(in oklab, ${colors.background} 18%, transparent)`,
+    backgroundColor: ISLAND_CHIP,
+    color: colors.label,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 600,
@@ -299,8 +326,8 @@ const styles = stylex.create({
     padding: 0,
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: 'transparent', ':hover': DISMISS_HOVER },
-    color: { default: INK_MUTED, ':hover': colors.background },
+    backgroundColor: { default: 'transparent', ':hover': ISLAND_DISMISS_HOVER },
+    color: { default: ISLAND_MUTED, ':hover': colors.label },
     cursor: 'pointer',
     transitionProperty: 'background-color, color',
     transitionDuration: duration.fast,
@@ -955,8 +982,10 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
   };
 
   if (!isOpen) {
+    const darkIslandClasses = forcedThemeClassNames('dark');
     if (peekItem) {
       const extraCount = Math.max(0, actionCount - 1);
+      const peekTone = peekItem.visual.kind === 'icon' ? peekItem.visual.tone : undefined;
       const handleOpenPeek = () => {
         if (peekItem.renderDetail) {
           open({ itemId: peekItem.id });
@@ -977,7 +1006,11 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
             data-global-inbox-peek={peekItem.id}
             onMouseEnter={() => setPeekHovered(true)}
             onMouseLeave={() => setPeekHovered(false)}
-            className={cn(stylex.props(styles.peekShell).className, WINDOW_DRAG_EXEMPT_CLASS)}
+            className={cn(
+              stylex.props(styles.peekShell).className,
+              ...darkIslandClasses,
+              WINDOW_DRAG_EXEMPT_CLASS
+            )}
           >
             <button
               type="button"
@@ -996,13 +1029,36 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
                   {...stylex.props(styles.peekAvatar, peekItem.visual.cover && styles.avatarCover)}
                 />
               ) : (
-                <span {...stylex.props(styles.peekIconCircle)} aria-hidden="true">
+                <span
+                  {...stylex.props(
+                    styles.peekIconCircle,
+                    peekTone === 'accent' && styles.peekIconAccent,
+                    peekTone === 'danger' && styles.peekIconDanger,
+                    peekTone === 'success' && styles.peekIconSuccess
+                  )}
+                  aria-hidden="true"
+                >
                   {renderIconGlyph(peekItem.visual.icon, 15)}
                 </span>
               )}
               <span {...stylex.props(styles.peekBody)}>
-                <span {...stylex.props(styles.peekEyebrow)}>
-                  <span {...stylex.props(styles.peekDot)} aria-hidden="true" />
+                <span
+                  {...stylex.props(
+                    styles.peekEyebrow,
+                    peekTone === 'accent' && styles.peekEyebrowAccent,
+                    peekTone === 'danger' && styles.peekEyebrowDanger,
+                    peekTone === 'success' && styles.peekEyebrowSuccess
+                  )}
+                >
+                  <span
+                    {...stylex.props(
+                      styles.peekDot,
+                      peekTone === 'accent' && styles.peekDotAccent,
+                      peekTone === 'danger' && styles.peekDotDanger,
+                      peekTone === 'success' && styles.peekDotSuccess
+                    )}
+                    aria-hidden="true"
+                  />
                   <span {...stylex.props(styles.peekEyebrowText)}>{peekItem.eyebrow}</span>
                   {extraCount > 0 ? (
                     <span {...stylex.props(styles.peekExtraBadge)}>+{extraCount}</span>
@@ -1040,7 +1096,11 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
             aria-expanded={false}
             aria-label={`${t('inbox.title', 'Inbox')} (${actionCount})`}
             data-global-inbox-capsule="alert"
-            className={cn(stylex.props(styles.capsule).className, WINDOW_DRAG_EXEMPT_CLASS)}
+            className={cn(
+              stylex.props(styles.capsule).className,
+              ...darkIslandClasses,
+              WINDOW_DRAG_EXEMPT_CLASS
+            )}
           >
             <span {...stylex.props(styles.capsuleDot)} aria-hidden="true" />
             <span {...stylex.props(styles.capsuleCount)}>{countLabel}</span>
