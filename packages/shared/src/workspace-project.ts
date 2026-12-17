@@ -477,8 +477,9 @@ export function pickProjectRepositoryLocalCopy<
  * Where a Project group's preparation is, carried as the `detail` of the
  * `initializing` / `git-clone` presence phase so clients can say it in their
  * own language. Presence is a liveness channel: the daemon publishes this at
- * lifecycle steps only (start, each member done, submodules, each setup
- * script), never per Git output line, and every field is bounded.
+ * lifecycle steps only (start, each member done, each setup script; `'submodules'`
+ * is retained for compatibility with older daemons), never per Git output line,
+ * and every field is bounded.
  */
 export type ProjectPreparationProgress =
   | { step: 'resolve' }

@@ -268,7 +268,6 @@ export async function materializeProjectGroup(
         .slice(0, 4);
       if (!ready.length) throw new Error('Project group has unresolved member dependencies');
       await settleProjectTasks(
-        'worktree',
         ready.map((id) => [id, run.members[id as keyof typeof run.members]!]),
         async ([id, member]) => {
           const target = resolved.get(id)!;
@@ -382,31 +381,6 @@ export async function materializeProjectGroup(
         }
       );
     }
-    const members = Object.entries(run.members);
-    options.onProgress?.(encodeProjectPreparationProgress({ step: 'submodules' }));
-    for (let offset = 0; offset < members.length; offset += 4) {
-      await settleProjectTasks(
-        'submodule',
-        members.slice(offset, offset + 4),
-        async ([id, member]) => {
-          const target = resolved.get(id)!;
-          if (!target.isGit) return;
-          await getWorktreeManager({
-            repoId: target.repoId,
-            source: target.source,
-            logger: options.logger,
-          }).initializeMissingProjectSubmodules(
-            path.join(root, member.path),
-            await options.brokerAuth(target.source),
-            members.flatMap(([, child]) =>
-              child.placement.kind === 'submodule' && child.placement.parent === id
-                ? [child.placement.path]
-                : []
-            )
-          );
-        }
-      );
-    }
     // Scripts may depend on other members' output; retain the prior serial ordering.
     const artifactsWereCleaned = hasWorktreeArtifactsCleaned(root);
     for (const member of setupOrder) {
@@ -426,7 +400,6 @@ export async function materializeProjectGroup(
 
 /** Promise mutations cannot be cancelled; never release their owner on the first rejection. */
 async function settleProjectTasks(
-  stage: 'worktree' | 'submodule',
   members: [string, SessionProjectMember][],
   prepare: (entry: [string, SessionProjectMember]) => Promise<void>
 ): Promise<void> {
@@ -440,7 +413,7 @@ async function settleProjectTasks(
   if (failures.length) {
     const details = failures.map(
       ({ path, cause }) =>
-        `${path.length > 120 ? '…' + path.slice(-119) : path}: ${publicProjectFailureReason(cause) ?? stage + ' preparation failed'}`
+        `${path.length > 120 ? '…' + path.slice(-119) : path}: ${publicProjectFailureReason(cause) ?? 'worktree preparation failed'}`
     );
     throw new AggregateError(
       failures.map(({ cause }) => cause),

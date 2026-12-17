@@ -1121,28 +1121,26 @@ groups; PR polling keeps native and managed targets in separate batches. Missing
 copies fail with `project_repository_not_on_machine` when managed cloning is absent.
 
 Project preparation reports the existing `git-clone` presence stage during repository
-resolution, member checkout, submodule initialization and setup. These are actual
+resolution, member checkout (including configured submodule Members), and setup
+(without a trailing unselected-submodule pass; `{ step: 'submodules' }` remains in
+`ProjectPreparationProgress` for compatibility with older daemons). These are actual
 milestones, not periodic keepalives. Up to four independent checkouts run together;
 selected submodules wait for their parent, and siblings sharing parent Git config
 are serialized. Branch receipts publish serially, and failures drain started work
-before releasing the Project owner. Selected members initialize non-recursively
-with their own credentials. Remaining submodules borrow objects from the corresponding
-checkout inside a local parent's original tree when its remote identity matches and
-its object store is complete. References are per repository and use `--dissociate`;
-parent and child clones never share one reference argument. Unsupported or absent
-sources use ordinary recursive initialization with four Git fetch jobs per command.
-Partial clones, shallow copies and linked worktrees cannot lend objects; unselected
-sources with alternates or symlinked paths are also skipped. Preparation never
-hydrates or changes the source. Existing checkouts keep their HEAD and local edits;
-missing descendants are revisited after an interrupted preparation. Selected Members
-are excluded from their parent's traversal and initialize under their own owner.
-Remaining initialization follows current index gitlinks, ignoring residual
-`.gitmodules` entries. Archive skips unmaterialized empty selected
-submodules and verifies that populated members are independent checkouts before backup;
-unknown local content is retained. Setup retains the prior serial traversal order,
-including parents before children.
-The [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
-records the source-layout and incomplete-startup recovery boundaries.
+before releasing the Project owner. Configured submodule Members initialize
+non-recursively under their own credentials against actual index gitlinks, borrowing
+objects (`--reference` + `--dissociate`) only from complete, standalone, non-shallow
+local copies without promisor config or worktree links. Preparation never hydrates or
+changes the source, and existing checkouts keep their HEAD and local edits.
+Unselected submodules remain uninitialized during preparation so agents can fetch them
+on demand. Archive skips unmaterialized empty selected submodules, verifies that
+populated members are independent checkouts before backup, refuses to discard unsaved
+commits in any agent-initialized unselected submodule, deinitializes materialized
+members deepest-first, and retains unknown local content. Setup retains the prior
+serial traversal order, including parents before children.
+The [lazy unselected-submodule decision](../../../../.agents/notes/implemented/simplification/2026-12-17-lazy-project-unselected-submodules.md)
+and [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
+record the on-demand boundary, source-layout checks, and incomplete-startup recovery guarantees.
 
 Failed release detaches the old Agent and returns its slot; see the [Inbox availability decision](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md).
 
