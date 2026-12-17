@@ -35,6 +35,8 @@ export type FileIndexScanWorkerInput = {
   readonly maxRawTextBytes: number;
   readonly entryBudget: number;
   readonly recursive: boolean;
+  readonly priorityDirectories?: readonly string[];
+  readonly precomputedUntrackedPaths?: readonly string[];
 };
 
 export type FileIndexScanWorkerResult = {
@@ -145,6 +147,8 @@ async function computeFullFileIndexState(
     maxRawTextBytes: input.maxRawTextBytes,
     entryBudget: input.entryBudget,
     recursive: !input.projectMembers,
+    priorityDirectories: input.priorityDirectories,
+    precomputedUntrackedPaths: allChangesResult.untrackedPaths,
     signal: input.signal,
   });
   if (input.projectMembers) {
@@ -194,6 +198,7 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
       readonly source: 'git' | 'diff-store';
       readonly allChanges: CodeCollabV2AllChangesState;
       readonly allChangesMs: number;
+      readonly untrackedPaths?: readonly string[];
     }
   | { readonly status: 'needs-provided-all-changes'; readonly reason: 'not-git' }
 > {
@@ -223,15 +228,18 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
   if (!resolvedBase.ok) {
     return { status: 'needs-provided-all-changes', reason: 'not-git' };
   }
+  const untrackedPaths: string[] = [];
   const allChanges = await computeAllChanges(input.workspaceRoot, {
     diffBase: resolvedBase.commit,
     signal: input.signal,
+    untrackedPathsOut: untrackedPaths,
   });
   return {
     status: 'ok',
     source: 'git',
     allChanges,
     allChangesMs: Date.now() - allChangesStartedAtMs,
+    untrackedPaths,
   };
 }
 

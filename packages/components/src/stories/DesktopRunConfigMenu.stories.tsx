@@ -9,11 +9,18 @@ import { PlatformContext } from '@lody/platform/react';
 import {
   type AgentConfigId,
   type AgentConfigMeta,
+  type LodyPresenceInstanceId,
+  type MachineAcpBinaryProgressMessage,
   type MachineId,
+  type WorkspaceId,
   getAgentConfigRoomId,
+  getLodyMachinePresenceKey,
 } from '@lody/shared';
 
 import { agentConfigMetaCacheAtom } from '@/atoms/doc-meta';
+import { setLodyPresenceStatesAtom } from '@/atoms/presence';
+import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import {
   DesktopMachineMenu,
   DesktopPermissionModeButton,
@@ -314,12 +321,15 @@ function StoryShell({
   machineSelected = true,
   configuredSelectors = selectors,
   withPermissionDefault = false,
+  offerAgentRefresh = false,
 }: {
   isEmptyConversation: boolean;
   machineSelected?: boolean;
   configuredSelectors?: AcpConfigOptionSelector[];
   /** Offers "Use for new conversations" in the permission menu. */
   withPermissionDefault?: boolean;
+  /** New-chat "Refresh <Provider>" against an online machine that keeps reading. */
+  offerAgentRefresh?: boolean;
 }) {
   const store = useMemo(() => {
     const s = createStore();
@@ -327,8 +337,47 @@ function StoryShell({
       agentConfigMetaCacheAtom,
       Object.fromEntries(agents.map((a) => [getAgentConfigRoomId(a.id), a]))
     );
+    if (offerAgentRefresh) {
+      const instanceId = 'storybook-daemon' as LodyPresenceInstanceId;
+      s.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+      s.set(currentWorkspaceIdAtom, 'workspace-storybook' as WorkspaceId);
+      // Reads model 1..40 and never finishes, so the busy row stays on screen.
+      s.set(runtimeAtom, {
+        workspaceId: 'workspace-storybook' as WorkspaceId,
+        requestMachineAcpCapabilitiesRefresh: (
+          message: { configId: AgentConfigId },
+          options?: { onProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+        ) =>
+          new Promise(() => {
+            let index = 0;
+            const tick = () => {
+              index = Math.min(40, index + 1);
+              options?.onProgress?.({
+                type: 'machine/acp-binary-progress',
+                machineId,
+                agentType: 'codex',
+                status: 'reading-model-options',
+                configId: message.configId,
+                modelId: `model-${index}`,
+                modelName: `GPT-5.${index}`,
+                modelIndex: index,
+                modelCount: 40,
+              });
+              if (index < 40) setTimeout(tick, 700);
+            };
+            setTimeout(tick, 300);
+          }),
+      } as unknown as WorkspaceRuntime);
+    }
     return s;
-  }, []);
+  }, [offerAgentRefresh]);
 
   const [model, setModel] = useState<string | null>(modelOptions[0]?.value ?? null);
   const [mode, setMode] = useState<string | null>(modeOptions[0]?.value ?? null);
@@ -347,7 +396,8 @@ function StoryShell({
             allowedMachineIds={machineSelected ? [machineId] : []}
             availableAgentConfigs={agents}
             disabledReason={machineSelected ? undefined : 'Select a machine first'}
-            agentLocked={!isEmptyConversation}
+            agentLockMode={isEmptyConversation ? 'unlocked' : 'locked'}
+            offerAgentRefresh={offerAgentRefresh}
             onAgentConfigChange={fn()}
             modelOptions={modelOptions}
             selectedModelId={model}
@@ -503,7 +553,7 @@ function GrokConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: grokId, machineId }}
             allowedMachineIds={[machineId]}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[]}
             selectedModelId={null}
             configOptionSelectors={grokSelectors}
@@ -541,7 +591,7 @@ function DeepSeekConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: deepseekId, machineId }}
             availableAgentConfigs={agents}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[
               {
                 value: 'deepseek-v4-flash',
@@ -606,7 +656,7 @@ function LongModelNameShell() {
                 agentSelection={{ agentId: codexId, machineId }}
                 allowedMachineIds={[machineId]}
                 availableAgentConfigs={agents}
-                agentLocked
+                agentLockMode="locked"
                 modelOptions={longModelOptions}
                 selectedModelId={longModelOptions[0]!.value}
                 configOptionSelectors={selectors}
@@ -670,7 +720,7 @@ function SpeedTierShell() {
               allowedMachineIds={[machineId]}
               availableAgentConfigs={agents}
               showAgentNameInTrigger
-              agentLocked
+              agentLockMode="locked"
               modelOptions={modelOptions}
               selectedModelId={modelOptions[0]!.value}
               configOptionSelectors={speedTierSelectors}
@@ -710,6 +760,10 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const LockedAgent: Story = { args: { isEmptyConversation: false } };
+/** New chat: the Agent list ends with "Refresh <Provider>" for the selected one. */
+export const NewChatAgentRefresh: Story = {
+  args: { isEmptyConversation: true, offerAgentRefresh: true },
+};
 export const EmptyConversationAgentPickable: Story = { args: { isEmptyConversation: true } };
 /** The permission menu's last row makes the current permission the default. */
 export const PermissionDefault: Story = {

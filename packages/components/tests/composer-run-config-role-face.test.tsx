@@ -17,8 +17,10 @@ import {
 vi.mock('../src/hooks/use-online-machines', () => ({ useOnlineMachines: () => [] }));
 import {
   DesktopMachineMenu,
+  DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '../src/components/sessions/desktop-run-config-menu';
+import { MobileRunConfigButton } from '../src/components/mobile/mobile-run-config-button';
 import { MobileSessionRunConfig } from '../src/components/mobile/mobile-session-run-config';
 import type { ComposerAgentRoleItem } from '../src/lib/composer-agent-roles';
 import { initI18n } from '../src/i18n';
@@ -337,10 +339,10 @@ describe('DesktopRunConfigMenu role face', () => {
   });
 
   it.each([
-    { allowedMachineIds: [] as MachineId[], agentLocked: false },
-    { allowedMachineIds: [machineId], agentLocked: true },
+    { allowedMachineIds: [] as MachineId[], agentLockMode: 'unlocked' as const },
+    { allowedMachineIds: [machineId], agentLockMode: 'locked' as const },
   ])(
-    'keeps Agent selection locked for scope/lock $agentLocked $allowedMachineIds',
+    'keeps Agent selection locked for scope/lock $agentLockMode $allowedMachineIds',
     async (props) => {
       getDefaultStore().set(agentConfigMetaCacheAtom, { [agentConfig.id]: agentConfig });
       const view = await render({ ...props, availableAgentConfigs: undefined });
@@ -453,5 +455,155 @@ describe('DesktopMachineMenu offline selection', () => {
 
   it('shows no offline mark for an available machine', () => {
     expect(renderTrigger(false)?.textContent).not.toContain('Offline');
+  });
+
+  it('renders a joined cloud machine pill with clickable power/spec settings and no duplicate cloud icon', () => {
+    let openedFor: MachineId | null = null;
+    act(() =>
+      root.render(
+        <DesktopMachineMenu
+          value={machineId}
+          options={[
+            {
+              value: machineId,
+              label: 'Lody Cloud Machine',
+              cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake' },
+            },
+          ]}
+          onChange={() => {}}
+          onOpenCloudMachineSettings={(id) => {
+            openedFor = id;
+          }}
+        />
+      )
+    );
+
+    const trigger = view.querySelector<HTMLElement>('[data-testid="chat-machine-trigger"]');
+    const settingsBtn = view.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-cloud-machine-settings"]'
+    );
+    expect(trigger?.textContent).toContain('Lody Cloud Machine');
+    expect(trigger?.textContent).not.toContain('16C · 32G');
+    expect(settingsBtn?.textContent).toContain('16C · 32G');
+    // Only the leading cloud icon should render inside the joined pill (no duplicate icon on the spec).
+    expect(trigger?.querySelectorAll('svg').length).toBe(1);
+    expect(settingsBtn?.querySelectorAll('svg').length).toBe(0);
+
+    act(() => settingsBtn?.click());
+    expect(openedFor).toBe(machineId);
+  });
+
+  it('renders inline cloud spec without settings button when onOpenCloudMachineSettings is omitted', () => {
+    act(() =>
+      root.render(
+        <DesktopMachineMenu
+          value={machineId}
+          options={[
+            {
+              value: machineId,
+              label: 'Lody Cloud Machine',
+              cloud: { shape: 'm-8', region: 'us-east', displayState: 'awake' },
+            },
+          ]}
+          onChange={() => {}}
+        />
+      )
+    );
+
+    const trigger = view.querySelector<HTMLElement>('[data-testid="chat-machine-trigger"]');
+    expect(trigger?.textContent).toContain('Lody Cloud Machine');
+    expect(trigger?.textContent).toContain('8C · 16G');
+    expect(trigger?.querySelectorAll('svg').length).toBe(1);
+    expect(view.querySelector('[data-testid="chat-cloud-machine-settings"]')).toBeNull();
+  });
+});
+
+describe('permission mode id aliases', () => {
+  let view: HTMLDivElement;
+  let root: Root;
+
+  const antigravityModes = [
+    { value: 'default', label: 'Default' },
+    { value: 'accept-edits', label: 'Accept edits' },
+    { value: 'auto', label: 'Auto' },
+    { value: 'plan', label: 'Plan' },
+  ];
+  const claudeModes = [
+    { value: 'default', label: 'Default' },
+    { value: 'acceptEdits', label: 'Accept Edits' },
+  ];
+
+  beforeEach(async () => {
+    await initI18n('en');
+    view = document.createElement('div');
+    document.body.append(view);
+    root = createRoot(view);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    view.remove();
+  });
+
+  const renderDesktopPermission = (
+    selectedModeId: string,
+    modeOptions = antigravityModes
+  ): { ariaLabel: string | null; icon: SVGSVGElement | null } => {
+    act(() => {
+      root.render(
+        createElement(
+          Tooltip.Provider,
+          { delayDuration: 0 },
+          createElement(DesktopPermissionModeButton, {
+            modeOptions,
+            selectedModeId,
+            onModeChange: () => undefined,
+          })
+        )
+      );
+    });
+    const button = view.querySelector<HTMLButtonElement>('button');
+    return {
+      ariaLabel: button?.getAttribute('aria-label') ?? null,
+      icon: button?.querySelector<SVGSVGElement>('svg') ?? null,
+    };
+  };
+
+  it('renders the edit icon for accept-edits exactly like acceptEdits on desktop', () => {
+    const defaultButton = renderDesktopPermission('default');
+    const kebabButton = renderDesktopPermission('accept-edits');
+    const camelButton = renderDesktopPermission('acceptEdits', claudeModes);
+
+    expect(kebabButton.ariaLabel).toBe('Mode: Accept edits');
+    expect(kebabButton.icon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(camelButton.icon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(kebabButton.icon?.innerHTML).toBe(camelButton.icon?.innerHTML);
+    expect(defaultButton.icon?.classList.contains('lucide-shield-check')).toBe(true);
+  });
+
+  it('shows the edit indicator on the mobile composer for accept-edits instead of hiding it', () => {
+    const renderMobile = (
+      selectedModeId: string,
+      modeOptions = antigravityModes
+    ): SVGSVGElement | null => {
+      act(() => {
+        root.render(
+          createElement(MobileRunConfigButton, {
+            modelOptions: [{ value: 'gemini-3', label: 'Gemini 3' }],
+            selectedModelId: 'gemini-3',
+            modeOptions,
+            selectedModeId,
+            onOpen: () => undefined,
+          })
+        );
+      });
+      return view.querySelector<SVGSVGElement>('button svg');
+    };
+
+    expect(renderMobile('default')).toBeNull();
+    const kebabIcon = renderMobile('accept-edits');
+    const camelIcon = renderMobile('acceptEdits', claudeModes);
+    expect(kebabIcon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(kebabIcon?.innerHTML).toBe(camelIcon?.innerHTML);
   });
 });

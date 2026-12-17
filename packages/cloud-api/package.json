@@ -10,6 +10,10 @@
       "types": "./src/seat-invite-preview.ts",
       "import": "./src/seat-invite-preview.ts"
     },
+    "./native-engine-diagnostics": {
+      "types": "./src/native-engine-diagnostics.ts",
+      "import": "./src/native-engine-diagnostics.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "import": "./src/index.ts"

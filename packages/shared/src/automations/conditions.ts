@@ -25,10 +25,28 @@ export const automationResultSchema = z.union([
 ]);
 export type AutomationResult = z.infer<typeof automationResultSchema>;
 
+/** Terminal check failure facts reported to the registering Session; frozen at the failure. */
+export const automationFailureResultSchema = z
+  .object({
+    resumeText: z.string().trim().min(1).max(32 * 1024),
+    failure: z
+      .object({
+        error: z.string().min(1).max(2000),
+        attempts: z.number().int().positive(),
+      })
+      .strict(),
+  })
+  .strict()
+  .refine(
+    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 64 * 1024,
+    'Automation failure report exceeds 64 KiB'
+  );
+export type AutomationFailureResult = z.infer<typeof automationFailureResultSchema>;
+
 export const automationRegistrationSchema = z
   .object({
     program: automationProgramSchema.describe(
-      'A JavaScript function expression `async ({ ctx }) => ...` observing state through ctx.read/ctx.fetch/ctx.exec. Return false to keep waiting, or { resumeText, payload? } to complete once. Time-triggered wake-ups do not belong here: use lody_schedule for periodic or delayed work.'
+      'A JavaScript function expression `async ({ ctx }) => ...` observing state through ctx.read/ctx.fetch/ctx.exec. Return false to keep waiting, or { resumeText, payload? } to complete once. Time-triggered wake-ups do not belong here: use lody_schedule for periodic or delayed work. ctx.exec takes exactly one options object: ctx.exec({ command: \'gh\', args: [\'pr\', \'view\', \'12\'] }) — never positional arguments, never a shell command string; the wrong shape fails the wait.'
     ),
     key: z
       .string()

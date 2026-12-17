@@ -5,6 +5,7 @@ import {
   getServerNow,
   getSessionRoomId,
   parseMachineMonitorStates,
+  resolveSessionAcpRuntimeConfig,
   SessionStatusFactory,
   type MachineId,
   type MachineMonitorObserverState,
@@ -228,6 +229,50 @@ describe('SessionDocument status metadata', () => {
     expect(upsertDocMeta).not.toHaveBeenCalledWith(parentRoomId, expect.anything());
   });
 
+  it('snapshots prior unreadMessageAt on quiet turns and restores unread on later user turns', async () => {
+    const childRoomId = getSessionRoomId('session-status-1' as SessionId);
+    let storedMeta: Record<string, unknown> = { lastMessageAt: 1_000 };
+    const upsertDocMeta = vi.fn(async (_roomId: string, patch: Record<string, unknown>) => {
+      storedMeta = { ...storedMeta, ...patch };
+    });
+    const doc = createSessionDocument({
+      getDocMeta: vi.fn(async (roomId: string) =>
+        roomId === childRoomId ? { meta: storedMeta } : { meta: {} }
+      ),
+      upsertDocMeta,
+    });
+
+    await doc.setLastMessageAt(2_000, { alertUser: false });
+    expect(storedMeta).toEqual({ lastMessageAt: 2_000, unreadMessageAt: 1_000 });
+
+    await doc.setLastMessageAt(3_000, { alertUser: false });
+    expect(storedMeta).toEqual({ lastMessageAt: 3_000, unreadMessageAt: 1_000 });
+
+    await doc.setLastMessageAt(4_000, { alertUser: true });
+    expect(storedMeta).toEqual({ lastMessageAt: 4_000, unreadMessageAt: 4_000 });
+
+    await doc.setLastMessageAt(2_500, { alertUser: true });
+    expect(storedMeta).toEqual({ lastMessageAt: 4_000, unreadMessageAt: 4_000 });
+
+    // Atomic settleIfLatest keeps settledAt monotonic and never clobbers newer snoozes or activity.
+    storedMeta = { lastMessageAt: 4_000, settledAt: 5_000, snoozedUntil: 4_500 };
+    await doc.setLastMessageAt(4_600, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 4_600,
+      unreadMessageAt: 4_000,
+      settledAt: 5_000,
+      snoozedUntil: undefined,
+    });
+
+    storedMeta = { lastMessageAt: 4_600, snoozedUntil: 9_000 };
+    await doc.setLastMessageAt(5_000, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 4_600,
+      snoozedUntil: 9_000,
+    });
+  });
+
   it('resets initializing status to idle during destroy without publishing presence', async () => {
     const upsertDocMeta = vi.fn(async () => {});
     const unloadDoc = vi.fn(async () => {});
@@ -288,6 +333,93 @@ describe('SessionDocument.appendUserTurn', () => {
     composeTestSessionDoc(doc, { doc: loro });
     expect(loro.version().toJSON()).toEqual(version);
     expect(loro.getList('history').toJSON()).toEqual(history);
+    doc.mirror?.dispose();
+  });
+
+  it('commits switched agent metadata and honors AbortSignal on commit and clear', async () => {
+    const upsertDocMeta = vi.fn(async () => {});
+    const getDocMeta = vi.fn(async () => ({ meta: { id: 'session-runtime-config' } }));
+    const doc = new SessionDocument(
+      { getDocMeta, upsertDocMeta } as unknown as LoroRepo,
+      'session-runtime-config' as SessionId,
+      async () => {},
+      {
+        debug: vi.fn(),
+        trace: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      } as unknown as Logger
+    );
+    composeTestSessionDoc(doc, {
+      history: [historyEntry('turn-1', 'user')],
+    });
+    await doc.applyAcpRuntimeConfigPatch('turn-1', {
+      acpSessionId: 'acp-old' as never,
+      modelId: 'model-old',
+    });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await doc.commitAgentSwitch(
+      {
+        agentConfigId: 'cfg-new' as never,
+        cliType: 'builtin',
+        agentType: 'claude',
+        acpSessionId: 'acp-new' as never,
+      },
+      aborted.signal
+    );
+    await doc.clearAcpRuntimeConfig('acp-new' as never, aborted.signal);
+    expect(upsertDocMeta).not.toHaveBeenCalled();
+    expect(doc.mirror?.getState().acpRuntimeConfig?.modelId).toBe('model-old');
+
+    await doc.commitAgentSwitch({
+      agentConfigId: 'cfg-new' as never,
+      cliType: 'builtin',
+      agentType: 'claude',
+      acpSessionId: 'acp-new' as never,
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'turn-2',
+        acpSessionId: 'acp-new' as never,
+        stage: 'committed',
+      },
+    });
+    expect(upsertDocMeta).toHaveBeenCalledWith(
+      getSessionRoomId('session-runtime-config' as SessionId),
+      expect.objectContaining({
+        agentConfigId: 'cfg-new',
+        acpSessionId: 'acp-new',
+        pendingAcpFork: undefined,
+      })
+    );
+    await doc.clearAcpRuntimeConfig('acp-old' as never);
+    expect(doc.mirror?.getState().acpRuntimeConfig?.modelId).toBe('model-old');
+
+    await doc.clearAcpRuntimeConfig('acp-new' as never);
+    expect(doc.mirror?.getState().acpRuntimeConfig?.acpSessionId).toBeUndefined();
+    expect(doc.mirror?.getState().acpRuntimeConfig?.modelId).toBeUndefined();
+    expect(doc.mirror?.getState().acpRuntimeConfig?.availableCommands).toBeUndefined();
+    expect(
+      resolveSessionAcpRuntimeConfig(
+        [historyEntry('turn-1', 'user')],
+        [],
+        doc.mirror?.getState().acpRuntimeConfig
+      )
+    ).toBeNull();
+
+    expect(
+      await doc.applyAcpRuntimeConfigPatch('turn-1', {
+        acpSessionId: 'acp-new' as never,
+        modelId: 'model-new',
+      })
+    ).toBe(true);
+    expect(doc.mirror?.getState().acpRuntimeConfig).toEqual({
+      acpSessionId: 'acp-new',
+      basedOnUserTurnId: 'turn-1',
+      modelId: 'model-new',
+      revision: 1,
+    });
     doc.mirror?.dispose();
   });
 });

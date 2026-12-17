@@ -76,10 +76,15 @@ export function createScanYielder() {
   };
 }
 
-const EXISTENCE_BOUNDARIES = Array.from('0123456789abcdef').flatMap((digit) => [
-  SESSION_DOC_PREFIX + digit,
-  SESSION_DOC_PREFIX + digit + '8',
-]);
+let existenceBoundaries: readonly string[] | undefined;
+
+function getExistenceBoundaries(): readonly string[] {
+  existenceBoundaries ??= Array.from('0123456789abcdef').flatMap((digit) => [
+    SESSION_DOC_PREFIX + digit,
+    SESSION_DOC_PREFIX + digit + '8',
+  ]);
+  return existenceBoundaries;
+}
 
 function scanRange(namespace: 'e' | 'm', start?: string, end?: string): FlockScanOptions {
   return {
@@ -93,9 +98,6 @@ async function tryListDocMetaEntriesFromFlock(
   repo: LoroRepo,
   signal?: AbortSignal
 ): Promise<DocMetaEntry[] | null> {
-  const scanner = (repo as RepoWithMetaScanner).getMeta?.();
-  if (!scanner) return null;
-
   const entries: DocMetaEntry[] = [];
   let yielder: ReturnType<typeof createScanYielder> | undefined;
   const addActiveEntries = (
@@ -108,6 +110,8 @@ async function tryListDocMetaEntriesFromFlock(
   };
 
   try {
+    const scanner = (repo as RepoWithMetaScanner).getMeta?.();
+    if (!scanner) return null;
     if (!scanner.scanValues) {
       const [metadataRows, existenceRows] = await Promise.all([
         scanner.scan({ prefix: ['m'] }),
@@ -123,9 +127,10 @@ async function tryListDocMetaEntriesFromFlock(
     yielder = createScanYielder();
     const existence = new Map<string, DocExistenceState>();
     let lastYield = performance.now();
-    for (let i = 0; i <= EXISTENCE_BOUNDARIES.length; i++) {
+    const boundaries = getExistenceBoundaries();
+    for (let i = 0; i <= boundaries.length; i++) {
       signal?.throwIfAborted();
-      const range = scanRange('e', EXISTENCE_BOUNDARIES[i - 1], EXISTENCE_BOUNDARIES[i]);
+      const range = scanRange('e', boundaries[i - 1], boundaries[i]);
       for (const [docId, state] of collectDocExistenceValues({
         events: scanner.scanValues(range),
       })) {
@@ -159,7 +164,8 @@ export async function listDocMetaEntries(
   signal?: AbortSignal
 ): Promise<DocMetaEntry[]> {
   signal?.throwIfAborted();
-  const batchedEntries = await tryListDocMetaEntriesFromFlock(repo, signal);
+  const batchedEntries =
+    repo.metadataMode === 'external' ? null : await tryListDocMetaEntriesFromFlock(repo, signal);
   signal?.throwIfAborted();
   if (batchedEntries) return batchedEntries;
   const entries = await repo.listDoc();

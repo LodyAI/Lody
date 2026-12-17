@@ -254,4 +254,4 @@ session-filtered delivery; E2EE members still retain content keys. Personal gran
 use `{sessionId, audience: {userId}, level: 'read'}` alongside team audiences and
 inherit only the same contained root. Only the machine owner manages either list.
 
-Ordinary Roost history supports team and individual read sharing. Encrypted Roost uses the same exact-session read authorization and revocable permits. The client requires the owning machine to advertise `e2eeRoostHistory` version 1 or later.
+Ordinary and encrypted Roost history sync directly over Loro Streams (`lody` for plaintext and `lody-ec` with `LSCE v2` `roost-update` for encrypted workspaces); encrypted Roost history RPC (`e2eeRoostHistory`, `session/history-read`, `session/history-write`) has been removed.

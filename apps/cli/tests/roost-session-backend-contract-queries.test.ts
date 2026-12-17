@@ -24,10 +24,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRoostHistoryCache } from '../../../packages/components/src/lib/roost-history-cache';
-import {
-  createLocalRoostSessionDataFactory,
-  createRemoteRoostSessionDataFactory,
-} from '../../../packages/components/src/lib/roost-session-bridge';
+import { createLocalRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
 import { AGENT_RECEIPTS_TABLE } from '../src/session/roost-content-patches';
 import { RoostHistoryCatchup } from '../src/session/roost-history-catchup';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
@@ -281,7 +278,7 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
         machineId,
         streamClient: streams,
       });
-      const peers: ReturnType<ReturnType<typeof createRemoteRoostSessionDataFactory>>[] = [];
+      const peers: ReturnType<ReturnType<typeof createLocalRoostSessionDataFactory>>[] = [];
       let receivedContentPatches = false;
       const peerDocs = [new LoroDoc(), new LoroDoc()];
       const stops: (() => void)[] = [];
@@ -1349,18 +1346,21 @@ describe('Production Roost dispatch projection', () => {
       if (!target) throw new Error('Missing recovery target');
       const committed = Promise.withResolvers<void>();
       let online = true;
-      const reader = createRemoteRoostSessionDataFactory({
+      const reader = createLocalRoostSessionDataFactory({
         accountId,
         workspaceId,
         machineId,
         incremental: true,
         patches: true,
-        requestHistoryRead: async (_machine, id, query) => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected write');
           if (!online) throw new Error('Synthetic reader offline');
-          return fixture.rpc.readSessionHistoryForRpc(id, query);
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected write');
+          return {
+            ok: true,
+            responses: [
+              await fixture.rpc.readSessionHistoryForRpc(request.sessionId, request.query),
+            ],
+          };
         },
       })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
       const observation = reader.history.observe(() => {

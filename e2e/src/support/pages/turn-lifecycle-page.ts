@@ -219,6 +219,9 @@ export class TurnLifecyclePage {
     await expect(this.page.getByRole('button', { name: /^(Stop|停止)$/u })).toBeHidden({
       timeout: 60_000,
     });
+    await expect(this.page.getByText(/^(Finalizing|收尾中)(?:…|\.{3})$/u)).toBeHidden({
+      timeout: 60_000,
+    });
     await this.expectComposerReady();
   }
 

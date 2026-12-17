@@ -71,7 +71,7 @@ async function setup(kind: 0 | 1 | 2 = 0) {
           path: file('keys'),
           mode: 'create',
           genesis: f.context.genesis,
-          recipient: f.owner.publicKey,
+          recipient: f.owner.deviceId,
           ledger: f.ledger,
           protector: protect,
         });
@@ -231,7 +231,7 @@ describe('verified targets and durable finite distribution', () => {
             path: file('recovery-keys'),
             mode: 'create',
             genesis: f.context.genesis,
-            recipient: f.phone.publicKey,
+            recipient: f.phone.deviceId,
             ledger: f.ledger,
             protector: protect,
           });
@@ -679,6 +679,58 @@ it('reconcileCurrentEpoch narrows to ledger-verified recipients and never grants
           next: null,
         });
         expect(queried).toEqual([hex(f.phone.deviceId.toBytes())]);
+      })
+    )
+  );
+});
+
+it('unwraps an epoch key once per resumePendingDeliveries round across multiple recipients', async () => {
+  const { f, file, config, protect } = await setup(0);
+  const ownerMember = f.view().inspectState().owner.toBytes();
+  const tablet = f.ed(41);
+  const laptop = f.ed(42);
+  f.append(
+    admitDeviceOperation(tablet, {
+      genesis: f.context.genesis.toBytes(),
+      membershipId: ownerMember,
+      kind: 'personal',
+    })
+  );
+  f.append(
+    admitDeviceOperation(laptop, {
+      genesis: f.context.genesis.toBytes(),
+      membershipId: ownerMember,
+      kind: 'personal',
+    })
+  );
+  let unprotectCalls = 0;
+  const countingProtector = {
+    ...protect,
+    unprotect: (blob: Uint8Array) => {
+      unprotectCalls++;
+      return protect.unprotect(blob);
+    },
+  };
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* makeSqliteKeyMailbox({
+          path: file('host'),
+          mode: 'create',
+          genesis: f.context.genesis,
+          ledger: f.ledger,
+        });
+        const owner = ok(host.bind(f.owner.deviceId));
+        const client = yield* makeSqliteKeyDistribution({
+          ...config,
+          keyStore: { ...config.keyStore, protector: countingProtector },
+          remote: owner,
+        });
+        expect((yield* client.reconcileCurrentEpoch()).scheduled).toBe(3);
+        unprotectCalls = 0;
+        const resumed = yield* client.resumePendingDeliveries();
+        expect(resumed).toMatchObject({ processed: 3, blocked: [] });
+        expect(unprotectCalls).toBe(1);
       })
     )
   );

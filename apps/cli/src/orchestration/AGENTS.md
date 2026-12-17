@@ -116,4 +116,7 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Session/Turn quotas. Preserve the bypass in both MCP-process materialization
   and daemon recovery replay; otherwise quota rejection degrades into a false
   `TARGET_TIMEOUT`.
+- `standalone: true` create Operations persist terminal item state into `items_json` inside
+  `OperationStore.finish` once target input is durable, skip Inbox wake-ups, and settle
+  `operation_progress` cards at `'created'` rather than `'succeeded'`.
 - Tests use injected clocks and explicit reconciliation/idle barriers.

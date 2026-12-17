@@ -238,6 +238,13 @@ export const clearLocalAuthState = () => {
   for (const listener of localAuthStateClearedListeners) listener();
 };
 
+/** Another tab ended or replaced this login. Ends it in this tab only: the shared storage
+ * may already hold the next account's login. */
+export const dropReplacedAuthState = (authClient: LodyAuthClient) => {
+  invalidateAuthSessionIntent(authClient);
+  for (const listener of localAuthStateClearedListeners) listener();
+};
+
 export const persistAuthToken = (token: string) => {
   writeStoredAuthToken(token);
 };

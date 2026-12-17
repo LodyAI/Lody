@@ -38,7 +38,7 @@ export const toggleMobileDrawerAtom = atom(null, (get, set) => {
 export type MobileTodayBaseTarget = {
   member?: string;
   date?: string;
-  focus?: string;
+  focus?: import('@lody/shared').TodayFocus;
 };
 
 export type MobileWorkspaceBaseContext = {

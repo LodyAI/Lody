@@ -471,3 +471,187 @@ test('settings account avatars stay square and centred on the navigation row', a
     }
   }
 });
+
+test('sidebar bottom floating update banner stays above sticky section headers', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-lodysidebar--sticky-section-headers-with-update-banner&viewMode=story'
+  );
+
+  const restartButton = page.getByRole('button', { name: 'Update & Restart' });
+  const laterButton = page.getByRole('button', { name: 'Later' });
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  const secondSectionHeader = page.getByText('MacBook Pro', { exact: true });
+
+  await expect(restartButton).toBeVisible();
+  await expect(laterButton).toBeVisible();
+  await expect(viewport).toBeVisible();
+  await expect(secondSectionHeader).toBeVisible();
+
+  // Scroll the sticky section header directly behind the update banner's action buttons.
+  const restartBox = await restartButton.boundingBox();
+  const headerBox = await secondSectionHeader.boundingBox();
+  expect(restartBox).not.toBeNull();
+  expect(headerBox).not.toBeNull();
+  const deltaY = headerBox!.y + headerBox!.height / 2 - (restartBox!.y + restartBox!.height / 2);
+  await viewport.evaluate((el, y) => {
+    el.scrollTop += y;
+  }, deltaY);
+
+  const updatedRestartBox = await restartButton.boundingBox();
+  const updatedLaterBox = await laterButton.boundingBox();
+  const updatedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(updatedRestartBox).not.toBeNull();
+  expect(updatedLaterBox).not.toBeNull();
+  expect(updatedHeaderBox).not.toBeNull();
+  expect(updatedHeaderBox!.y + updatedHeaderBox!.height).toBeGreaterThan(updatedRestartBox!.y);
+  expect(updatedHeaderBox!.y).toBeLessThan(updatedRestartBox!.y + updatedRestartBox!.height);
+
+  const restartHitInside = await restartButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedRestartBox!.x + updatedRestartBox!.width / 2,
+      y: updatedRestartBox!.y + updatedRestartBox!.height / 2,
+    }
+  );
+
+  const laterHitInside = await laterButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedLaterBox!.x + updatedLaterBox!.width / 2,
+      y: updatedLaterBox!.y + updatedLaterBox!.height / 2,
+    }
+  );
+
+  expect(restartHitInside).toBe(true);
+  expect(laterHitInside).toBe(true);
+
+  // Scrolling past the section header still pins it at the top of the scroll viewport.
+  const viewportBox = await viewport.boundingBox();
+  expect(viewportBox).not.toBeNull();
+  await viewport.evaluate(
+    (el, y) => {
+      el.scrollTop += y;
+    },
+    updatedHeaderBox!.y - viewportBox!.y + 120
+  );
+  const pinnedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(pinnedHeaderBox).not.toBeNull();
+  expect(pinnedHeaderBox!.y).toBeGreaterThanOrEqual(viewportBox!.y - 1);
+  expect(pinnedHeaderBox!.y).toBeLessThan(viewportBox!.y + 32);
+});
+
+test('sidebar overlay scrollbar stays above custom pin sections and sticky headers and remains draggable', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 500 });
+  await page.goto('/iframe.html?id=components-lodysidebar--sticky-pinned-sections&viewMode=story');
+
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  await expect(viewport).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lody Ops', exact: true })).toBeVisible();
+
+  const viewportBox = (await viewport.boundingBox())!;
+  expect(viewportBox).not.toBeNull();
+
+  // Trigger user wheel scrolling so the overlay vertical scrollbar appears.
+  await page.mouse.move(
+    viewportBox.x + viewportBox.width / 2,
+    viewportBox.y + viewportBox.height / 2
+  );
+  await page.mouse.wheel(0, 40);
+
+  const scrollbar = page.locator('[data-orientation="vertical"]').first();
+  await expect(scrollbar).toBeVisible();
+  await expect
+    .poll(() => scrollbar.evaluate((el) => getComputedStyle(el).pointerEvents))
+    .toBe('auto');
+
+  const hitResults = await page.evaluate(() => {
+    const vp = document.querySelector<HTMLElement>('[data-scroll-area-viewport]')!;
+    const root = vp.parentElement!;
+    const sb = root.querySelector<HTMLElement>('[data-orientation="vertical"]')!;
+    const thumb = sb.firstElementChild as HTMLElement;
+    const thumbRect = thumb.getBoundingClientRect();
+    const vpRect = vp.getBoundingClientRect();
+
+    return Array.from(vp.querySelectorAll<HTMLElement>('div'))
+      .filter((el) => getComputedStyle(el).position === 'sticky')
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          text: (el.textContent ?? '').trim(),
+          rect,
+        };
+      })
+      .filter(
+        ({ rect }) =>
+          rect.bottom > vpRect.top &&
+          rect.top < vpRect.bottom &&
+          rect.right > thumbRect.left &&
+          rect.bottom > thumbRect.top &&
+          rect.top < thumbRect.bottom
+      )
+      .map(({ text, rect }) => {
+        const x = thumbRect.left + 0.5;
+        const y = Math.min(
+          vpRect.bottom - 2,
+          Math.max(vpRect.top + 2, (rect.top + rect.bottom) / 2)
+        );
+        const hit = document.elementFromPoint(x, y);
+        return {
+          text,
+          x,
+          y,
+          hitsScrollbar: hit ? sb.contains(hit) : false,
+        };
+      });
+  });
+
+  expect(hitResults.length).toBeGreaterThanOrEqual(2);
+  for (const result of hitResults) {
+    expect(
+      result.hitsScrollbar,
+      `expected scrollbar on top of sticky header "${result.text}"`
+    ).toBe(true);
+  }
+
+  // Dragging from the left edge of the thumb that overlaps a sticky custom section header scrolls the list.
+  const target = hitResults[0]!;
+  await page.mouse.wheel(0, 1);
+  const scrollBeforeDrag = await viewport.evaluate((el) => el.scrollTop);
+  await page.mouse.move(target.x, target.y);
+  await page.mouse.down();
+  await page.mouse.move(target.x, target.y + 80, { steps: 6 });
+  await page.mouse.up();
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(scrollBeforeDrag + 20);
+
+  // Sticky pinning still holds when scrolling past a custom section header.
+  const lodyOpsButton = page.getByRole('button', { name: 'Lody Ops', exact: true });
+  await viewport.evaluate((el) => {
+    el.scrollTop = 140;
+  });
+  const pinnedBox = (await lodyOpsButton.boundingBox())!;
+  expect(pinnedBox.y).toBeGreaterThanOrEqual(viewportBox.y - 1);
+  expect(pinnedBox.y).toBeLessThan(viewportBox.y + 32);
+
+  // Collapsing and expanding a custom pin section still toggles its rows.
+  await viewport.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toHaveCount(0);
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+});

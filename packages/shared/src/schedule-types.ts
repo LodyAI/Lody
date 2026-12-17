@@ -234,7 +234,7 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduledMessage: z.literal(true).optional(),
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
-  projectKind: z.enum(['local', 'github']).optional(),
+  projectKind: z.enum(['local', 'github', 'gitlab']).optional(),
   projectKey: z.string().min(1).optional(),
 });
 export type ScheduleRegistryRow = z.infer<typeof ScheduleRegistryRowSchema>;

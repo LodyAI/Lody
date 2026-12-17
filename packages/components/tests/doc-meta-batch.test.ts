@@ -49,4 +49,52 @@ describe('Flock metadata bootstrap', () => {
       await repo.destroy();
     }
   });
+
+  it('defers reading SESSION_DOC_PREFIX until runtime so circular chunk evaluation never hits TDZ', async () => {
+    let initialized = false;
+    vi.resetModules();
+    vi.doMock('@lody/shared', () => ({
+      isLoroRepoDocDeleted: () => false,
+      isMachineDocRoomId: (id: string) => id.startsWith('machine-'),
+      isSessionDocRoomId: (id: string) => id.startsWith('session-'),
+      get SESSION_DOC_PREFIX() {
+        if (!initialized) {
+          throw new ReferenceError("Cannot access 'SESSION_DOC_PREFIX' before initialization");
+        }
+        return 'session-';
+      },
+    }));
+    try {
+      const mod = await import('../src/lib/doc-meta-batch');
+      initialized = true;
+      const scannedRanges: Array<{ start?: string; end?: string }> = [];
+      const fakeRepo = {
+        metadataMode: 'flock',
+        getMeta: () => ({
+          scan: () => [],
+          scanValues: (opts: {
+            prefix: string[];
+            start?: { key: string[] };
+            end?: { key: string[] };
+          }) => {
+            if (opts.prefix[0] === 'e') {
+              scannedRanges.push({ start: opts.start?.key[1], end: opts.end?.key[1] });
+            }
+            return [];
+          },
+        }),
+        listDoc: async () => [],
+      } as unknown as LoroRepo;
+
+      const entries = await mod.listDocMetaEntries(fakeRepo);
+      expect(entries).toEqual([]);
+      expect(scannedRanges[0]).toEqual({ start: undefined, end: 'session-0' });
+      expect(scannedRanges[1]).toEqual({ start: 'session-0', end: 'session-08' });
+      expect(scannedRanges.at(-1)).toEqual({ start: 'session-f8', end: undefined });
+      expect(scannedRanges).toHaveLength(33);
+    } finally {
+      vi.doUnmock('@lody/shared');
+      vi.resetModules();
+    }
+  });
 });

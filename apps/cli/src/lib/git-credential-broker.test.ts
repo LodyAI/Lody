@@ -415,7 +415,7 @@ describe('pull request report endpoint', () => {
       reason: 'session_archived',
     });
     expect(
-      (await report(h, { contextToken: 'ok', url: 'https://gitlab.com/o/r/-/merge_requests/1' }))
+      (await report(h, { contextToken: 'ok', url: 'https://bitbucket.org/o/r/pull-requests/1' }))
         .body
     ).toEqual({ linked: false, reason: 'unsupported' });
     expect(s.writes).toEqual([]);

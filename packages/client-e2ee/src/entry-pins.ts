@@ -304,7 +304,10 @@ export function personalEntryPins(databaseName: string) {
       transact(accountId, offer.workspaceId, true, (old) =>
         (old?.phase === 'ready' || (allowPending && old?.phase === 'pending')) &&
         samePersonalOffer(old.offer, offer)
-          ? { result: undefined, next: { ...old, phase: 'cancelled' as const } }
+          ? {
+              result: undefined,
+              next: { ...old, phase: 'cancelled' as const },
+            }
           : { result: undefined }
       ),
   };

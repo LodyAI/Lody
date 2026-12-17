@@ -9,10 +9,10 @@ const intent = {
   runtimeNonce: '01366fe3-c42d-4a27-bd46-2dac49e43366',
   requestId: '61637f44-fac3-4822-8703-0ad804812234',
   responseKey: {
-    type: 'rpc-secret-public-key-v1',
-    algorithm: 'ECDH-P256-AES-256-GCM',
+    type: 'rpc-secret-public-key-v2',
+    algorithm: 'XWING-HPKE-CHACHA20POLY1305',
     keyId: 'key',
-    publicKey: { kty: 'EC', crv: 'P-256', x: 'AA', y: 'AA' },
+    publicKey: 'A'.repeat(1622),
   },
 };
 

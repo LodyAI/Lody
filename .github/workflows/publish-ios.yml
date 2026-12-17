@@ -58,26 +58,15 @@ jobs:
     environment: cloud-production
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      LODY_AUTH_URL: ${{ vars.LODY_AUTH_URL }}
-      LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
-      LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
-      SITE_URL: ${{ vars.SITE_URL }}
-      VITE_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
-      VITE_CONVEX_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL || vars.LODY_AUTH_URL }}
-      VITE_CONVEX_DEPLOY_URL: ${{ vars.LODY_AUTH_URL }}
-      VITE_SITE_URL: ${{ vars.SITE_URL }}
-      VITE_SESSION_SHARE_ORIGIN: ${{ vars.VITE_SESSION_SHARE_ORIGIN }}
-      VITE_GITHUB_APP_NAME: ${{ vars.VITE_GITHUB_APP_NAME }}
-      VITE_ONESIGNAL_APP_ID: ${{ vars.VITE_ONESIGNAL_APP_ID || vars.ONESIGNAL_APP_ID }}
-      VITE_ONESIGNAL_SAFARI_WEB_ID: ${{ vars.VITE_ONESIGNAL_SAFARI_WEB_ID || vars.ONESIGNAL_SAFARI_WEB_ID }}
-      VITE_PUBLIC_POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
-      VITE_PUBLIC_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
-      VITE_VIBELOFT_WEB_AUTH_KEY: ${{ vars.VITE_VIBELOFT_WEB_AUTH_KEY }}
-      VITE_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
+      CONVEX_URL: ${{ vars.LODY_AUTH_URL }}
+      CONVEX_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL || vars.LODY_AUTH_URL }}
+      CF_WORKER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
+      LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
+      LODY_ONESIGNAL_APP_ID: ${{ vars.VITE_ONESIGNAL_APP_ID || vars.ONESIGNAL_APP_ID }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ai.lody.mobile
-      LODY_PLATFORM: cloud
-      VITE_LODY_PLATFORM: cloud
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -97,42 +86,38 @@ jobs:
             echo "App Store Connect requires iOS 26 SDK or later for iOS uploads."
             exit 1
           fi
+      - name: Prepare native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v xcodegen >/dev/null || brew install xcodegen
+          /bin/bash apps/mobile/ios/.github/scripts/ensure-metal-toolchain.sh iphoneos
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: apps/mobile/ios/package.json
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
-      - name: Install dependencies
-        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
-        env:
-          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
-      - name: Cache CocoaPods
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/Library/Caches/CocoaPods
-            ~/.cocoapods/repos/trunk
-          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cocoapods-
-      - name: Normalize mobile auth base URL
+          cache-dependency-path: apps/mobile/ios/pnpm-lock.yaml
+      - name: Install native iOS dependencies
+        working-directory: apps/mobile/ios
+        run: corepack pnpm install --frozen-lockfile
+      - name: Normalize native auth origin
         shell: bash
         run: |
           set -euo pipefail
-          raw_site_url="${VITE_CONVEX_SITE_URL:-${VITE_CONVEX_DEPLOY_URL:-}}"
-          if [[ -z "${raw_site_url}" ]]; then
-            echo "VITE_CONVEX_SITE_URL=" >> "$GITHUB_ENV"
-            exit 0
+          site_url="${CONVEX_SITE_URL%/}"
+          if [[ "$site_url" == *".convex.cloud" ]]; then
+            site_url="${site_url/.convex.cloud/.convex.site}"
           fi
-
-          normalized_site_url="${raw_site_url%/}"
-          if [[ "${normalized_site_url}" == *".convex.cloud" ]]; then
-            normalized_site_url="${normalized_site_url/.convex.cloud/.convex.site}"
-          fi
-
-          echo "VITE_CONVEX_SITE_URL=${normalized_site_url}" >> "$GITHUB_ENV"
+          echo "CONVEX_SITE_URL=${site_url}" >> "$GITHUB_ENV"
+      - name: Generate native assets and project
+        working-directory: apps/mobile/ios
+        run: corepack pnpm prebuild
       - name: Resolve iOS release version
         shell: bash
         run: |
@@ -142,7 +127,6 @@ jobs:
             echo "Could not resolve iOS release version"
             exit 1
           fi
-
           echo "MOBILE_VERSION_NAME=${version}" >> "$GITHUB_ENV"
       - name: Validate iOS release configuration
         env:
@@ -152,17 +136,17 @@ jobs:
           IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64 }}
           IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
           IOS_APP_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_APP_PROVISIONING_PROFILE_BASE64 }}
-          IOS_EXTENSION_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_EXTENSION_PROVISIONING_PROFILE_BASE64 }}
+          IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64 }}
+          IOS_SHARE_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE_BASE64 }}
           IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64 }}
         shell: bash
         run: |
           set -euo pipefail
           required_envs=(
-            "VITE_SERVER_URL"
-            "VITE_CONVEX_SITE_URL"
-            "VITE_CONVEX_DEPLOY_URL"
-            "VITE_SITE_URL"
-            "VITE_ONESIGNAL_APP_ID"
+            "CONVEX_URL"
+            "CONVEX_SITE_URL"
+            "CF_WORKER_URL"
+            "LODY_ONESIGNAL_APP_ID"
             "APPLE_TEAM_ID"
             "APPLE_API_KEY_P8"
             "APPLE_API_KEY_ID"
@@ -170,7 +154,8 @@ jobs:
             "IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64"
             "IOS_DISTRIBUTION_CERTIFICATE_PASSWORD"
             "IOS_APP_PROVISIONING_PROFILE_BASE64"
-            "IOS_EXTENSION_PROVISIONING_PROFILE_BASE64"
+            "IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64"
+            "IOS_SHARE_PROVISIONING_PROFILE_BASE64"
             "IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64"
             "IOS_BUNDLE_ID"
             "MOBILE_VERSION_NAME"
@@ -208,7 +193,8 @@ jobs:
           IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64 }}
           IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
           IOS_APP_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_APP_PROVISIONING_PROFILE_BASE64 }}
-          IOS_EXTENSION_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_EXTENSION_PROVISIONING_PROFILE_BASE64 }}
+          IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64 }}
+          IOS_SHARE_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE_BASE64 }}
           IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64 }}
         shell: bash
         run: |
@@ -260,6 +246,7 @@ jobs:
             "${keychain_path}"
 
           mkdir -p "${HOME}/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles"
 
           install_profile() {
             local secret_name="$1"
@@ -281,11 +268,11 @@ jobs:
                 exit 1
               fi
             fi
-            local uuid name
+            local uuid
             uuid="$(/usr/libexec/PlistBuddy -c 'Print UUID' "${plist_path}")"
-            name="$(/usr/libexec/PlistBuddy -c 'Print Name' "${plist_path}")"
             cp "${profile_path}" "${HOME}/Library/MobileDevice/Provisioning Profiles/${uuid}.mobileprovision"
-            echo "${env_key}=${name}" >> "$GITHUB_ENV"
+            cp "${profile_path}" "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles/${uuid}.mobileprovision"
+            echo "${env_key}=${uuid}" >> "$GITHUB_ENV"
           }
 
           install_profile \
@@ -295,8 +282,8 @@ jobs:
             "IOS_APP_PROFILE_NAME" \
             "true"
           install_profile \
-            "IOS_EXTENSION_PROVISIONING_PROFILE_BASE64" \
-            "${IOS_EXTENSION_PROVISIONING_PROFILE_BASE64}" \
+            "IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64" \
+            "${IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64}" \
             "${RUNNER_TEMP}/extension.mobileprovision" \
             "IOS_EXTENSION_PROFILE_NAME"
           install_profile \
@@ -304,78 +291,48 @@ jobs:
             "${IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64}" \
             "${RUNNER_TEMP}/live-activity-widget.mobileprovision" \
             "IOS_LIVE_ACTIVITY_WIDGET_PROFILE_NAME"
-      - name: Sync iOS project
-        run: corepack pnpm --filter @lody/mobile-capacitor run ci:sync:ios
-      - name: Run iOS Simulator startup smoke test
+          install_profile \
+            "IOS_SHARE_PROVISIONING_PROFILE_BASE64" \
+            "${IOS_SHARE_PROVISIONING_PROFILE_BASE64}" \
+            "${RUNNER_TEMP}/share.mobileprovision" \
+            "IOS_SHARE_PROFILE_NAME"
+      - name: Generate native project with manual signing
+        working-directory: apps/mobile/ios
         shell: bash
         run: |
           set -euo pipefail
-          node apps/mobile-capacitor/scripts/test-ios-simulator-smoke.mjs \
-            --skip-build \
-            --skip-sync \
-            --artifact-dir "${RUNNER_TEMP}/ios-simulator-smoke"
-      - name: Upload iOS Simulator smoke diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: publish-ios-simulator-smoke-diagnostics-${{ github.run_id }}
-          path: ${{ runner.temp }}/ios-simulator-smoke
-          if-no-files-found: ignore
-      - name: Configure manual code signing
-        working-directory: apps/mobile-capacitor/ios/App
-        shell: bash
-        run: |
-          set -euo pipefail
-          gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj --no-document
-          ruby <<'RUBY'
-          require 'xcodeproj'
-
-          project = Xcodeproj::Project.open('App.xcodeproj')
-          team = ENV.fetch('APPLE_TEAM_ID')
-          profiles = {
-            'App' => ENV.fetch('IOS_APP_PROFILE_NAME'),
-            'OneSignalNotificationServiceExtension' => ENV.fetch('IOS_EXTENSION_PROFILE_NAME'),
-            'LodyLiveActivityWidget' => ENV.fetch('IOS_LIVE_ACTIVITY_WIDGET_PROFILE_NAME'),
-          }
-
-          profiles.each do |target_name, profile_name|
-            target = project.targets.find { |t| t.name == target_name }
-            raise "Target #{target_name} not found in App.xcodeproj" unless target
-
-            target.build_configurations.each do |config|
-              next unless config.name == 'Release'
-              settings = config.build_settings
-              settings['CODE_SIGN_STYLE'] = 'Manual'
-              settings['CODE_SIGN_IDENTITY'] = 'Apple Distribution'
-              settings['CODE_SIGN_IDENTITY[sdk=iphoneos*]'] = 'Apple Distribution'
-              settings['PROVISIONING_PROFILE_SPECIFIER'] = profile_name
-              settings['DEVELOPMENT_TEAM'] = team
-              if target_name == 'App'
-                settings['LODY_PASSKEY_ENABLED'] = 'YES'
-                settings['CODE_SIGN_ENTITLEMENTS'] = 'App/App.passkey.entitlements'
-              end
-            end
-          end
-
-          project.save
-          RUBY
+          profiles="$(python3 - <<'PYTHON'
+          import json, os
+          print(json.dumps({
+              'ai.lody.mobile': os.environ['IOS_APP_PROFILE_NAME'],
+              'ai.lody.mobile.share': os.environ['IOS_SHARE_PROFILE_NAME'],
+              'ai.lody.mobile.notification-service': os.environ['IOS_EXTENSION_PROFILE_NAME'],
+              'ai.lody.mobile.LodyLiveActivityWidget': os.environ['IOS_LIVE_ACTIVITY_WIDGET_PROFILE_NAME'],
+          }))
+          PYTHON
+          )"
+          IOS_PROFILE_MAP="${profiles}" BUILD_NUMBER="${MOBILE_BUILD_NUMBER}" python3 apps/ios/scripts/prebuild-native.py
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MOBILE_VERSION_NAME}" apps/ios/.generated/Lody/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MOBILE_BUILD_NUMBER}" apps/ios/.generated/Lody/Info.plist
+          /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
       - name: Archive iOS app
-        working-directory: apps/mobile-capacitor/ios/App
+        working-directory: apps/mobile/ios/apps/ios
         shell: bash
         run: |
           set -euo pipefail
           xcodebuild \
-            -workspace App.xcworkspace \
-            -scheme App \
+            -project Lody.xcodeproj \
+            -scheme Lody \
             -configuration Release \
+            -destination 'generic/platform=iOS' \
             -archivePath "${RUNNER_TEMP}/Lody.xcarchive" \
             MARKETING_VERSION="${MOBILE_VERSION_NAME}" \
             CURRENT_PROJECT_VERSION="${MOBILE_BUILD_NUMBER}" \
-            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
             archive
-      - name: Verify iOS Passkey archive configuration
+      - name: Verify native archive
         shell: bash
-        run: bash .github/scripts/verify-ios-passkey-archive.sh "${RUNNER_TEMP}/Lody.xcarchive"
+        run: bash .github/scripts/verify-ios-native-archive.sh "${RUNNER_TEMP}/Lody.xcarchive"
       - name: Export iOS IPA
         shell: bash
         run: |
@@ -398,11 +355,15 @@ jobs:
             <dict>
               <key>ai.lody.mobile</key>
               <string>${IOS_APP_PROFILE_NAME}</string>
-              <key>ai.lody.mobile.OneSignalNotificationServiceExtension</key>
+              <key>ai.lody.mobile.share</key>
+              <string>${IOS_SHARE_PROFILE_NAME}</string>
+              <key>ai.lody.mobile.notification-service</key>
               <string>${IOS_EXTENSION_PROFILE_NAME}</string>
               <key>ai.lody.mobile.LodyLiveActivityWidget</key>
               <string>${IOS_LIVE_ACTIVITY_WIDGET_PROFILE_NAME}</string>
             </dict>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
             <key>stripSwiftSymbols</key>
             <true/>
           </dict>
@@ -414,9 +375,20 @@ jobs:
             -archivePath "${RUNNER_TEMP}/Lody.xcarchive" \
             -exportPath "${RUNNER_TEMP}/LodyIpa" \
             -exportOptionsPlist "${export_options}"
+      - name: Verify exported native IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa_path="$(find "${RUNNER_TEMP}/LodyIpa" -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$ipa_path"
+          verification_directory="${RUNNER_TEMP}/native-ipa-verification"
+          mkdir -p "$verification_directory"
+          /usr/bin/ditto -x -k "$ipa_path" "$verification_directory"
+          /bin/bash apps/mobile/ios/.github/scripts/verify-apple-bundle-linkage.sh "$verification_directory/Payload/Lody.app"
       - name: Upload iOS IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
+          compression-level: 0
           name: mobile-ios-ipa
           path: ${{ runner.temp }}/LodyIpa/*.ipa
           if-no-files-found: error
@@ -455,6 +427,15 @@ jobs:
         run: |
           security delete-keychain "${RUNNER_TEMP}/lody-ios-signing.keychain-db" || true
           rm -f "${RUNNER_TEMP}/ios_distribution.p12" "${APPLE_API_KEY_PATH:-}"
+          for profile in app extension share live-activity-widget; do
+            plist="${RUNNER_TEMP}/${profile}.mobileprovision.plist"
+            if [[ -f "$plist" ]]; then
+              uuid="$(/usr/libexec/PlistBuddy -c 'Print UUID' "$plist")"
+              rm -f "${HOME}/Library/MobileDevice/Provisioning Profiles/${uuid}.mobileprovision"
+              rm -f "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles/${uuid}.mobileprovision"
+            fi
+            rm -f "${RUNNER_TEMP}/${profile}.mobileprovision" "$plist"
+          done
     needs: validate-target
 concurrency:
   group: lody-production-release

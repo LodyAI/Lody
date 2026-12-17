@@ -5,7 +5,11 @@ import type {
   SessionHistoryReadResponse,
 } from '@lody/shared';
 import { SESSION_HISTORY_READ_MAX_RANGE } from '@lody/shared';
-import type { SessionHistoryDirectoryPage, SessionTurnRead } from '@lody/shared/session-data';
+import {
+  jsonStringifyRoostSafe,
+  type SessionHistoryDirectoryPage,
+  type SessionTurnRead,
+} from '@lody/shared/session-data';
 
 export type RoostCatchupQuery = Extract<
   SessionHistoryReadQuery,
@@ -331,7 +335,7 @@ export class RoostHistoryCatchup {
     const turns = new Map<string, SessionTurnRead>();
     const sizes = new Map<SessionTurnRead, number>();
     const reserve = (id: string, read: SessionTurnRead) => {
-      const size = Buffer.byteLength(JSON.stringify(read)) + Buffer.byteLength(id);
+      const size = Buffer.byteLength(jsonStringifyRoostSafe(read)) + Buffer.byteLength(id);
       if (bytes + size > MAX_CAPTURE_BYTES || this.bytes + size > MAX_RETAINED_BYTES) return false;
       bytes += size;
       this.bytes += size;

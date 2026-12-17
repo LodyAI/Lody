@@ -31,7 +31,9 @@ const mocks = vi.hoisted(() => {
     getSession,
   });
   return {
+    localCleanups: 0,
     localToken: 'stored-session-token' as string | null,
+    bootstrap: null as { user: { id: string }; updatedAt: number } | null,
     session,
     getSession,
     authClient: createAuthClient(),
@@ -43,19 +45,31 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock('../src/lib/auth', () => ({
-  subscribeLocalAuthStateCleared: () => () => {},
-}));
-
 vi.mock('../src/providers/convex-provider', () => ({
   useAuthClient: () => mocks.authClient,
 }));
 
-vi.mock('../src/lib/auth-bootstrap', () => ({
-  readAuthBootstrapSnapshot: () => null,
+vi.mock('../src/lib/auth-bootstrap', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/auth-bootstrap')>()),
+  readAuthBootstrapSnapshot: () => mocks.bootstrap,
   readStoredAuthToken: () => mocks.localToken,
+  clearStoredAuthToken: () => void (mocks.localToken = null),
+  clearAuthBootstrapSnapshot: () => void (mocks.bootstrap = null),
+  writeStoredAuthToken: (token: string) => void (mocks.localToken = token),
 }));
 
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
+import { createStore, Provider } from 'jotai';
+import { currentWorkspaceIdAtom, setWorkspaceContextAtom } from '../src/atoms';
+import { useLeaveReplacedLogin } from '../src/hooks/use-leave-replaced-login';
+import { clearLocalAuthState, subscribeLocalAuthStateCleared } from '../src/lib/auth';
 import { useStableSessionInternal, type StableSessionValue } from '../src/hooks/useStableSession';
 import { resetBootRequestFailuresForTests } from '../src/lib/boot-request-failures';
 
@@ -67,10 +81,13 @@ describe('useStableSessionInternal', () => {
   let container: HTMLDivElement;
   let root: Root;
   let current: StableSessionValue | null;
+  let stopCountingCleanups: () => void;
 
   beforeEach(() => {
     vi.useFakeTimers();
     mocks.localToken = 'stored-session-token';
+    mocks.localCleanups = 0;
+    mocks.bootstrap = null;
     mocks.session.data = {
       session: { id: 'stale-session' },
       user: { id: 'user-1' },
@@ -85,6 +102,7 @@ describe('useStableSessionInternal', () => {
     mocks.getSession.mockResolvedValue({ error: { status: 401 } });
     mocks.listeners.clear();
     current = null;
+    stopCountingCleanups = subscribeLocalAuthStateCleared(() => void mocks.localCleanups++);
     resetBootRequestFailuresForTests();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -94,6 +112,8 @@ describe('useStableSessionInternal', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    stopCountingCleanups();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -130,6 +150,188 @@ describe('useStableSessionInternal', () => {
 
     expect(mocks.session.refetch).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps the retained account through transport failures but never under a replaced token', async () => {
+    mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+    mocks.session.data = null;
+    mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
+
+    await act(async () => root.render(<Consumer />));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(current).toMatchObject({ isOptimistic: true, data: { user: { id: 'user-1' } } });
+
+    mocks.localToken = 'another-account-token';
+    mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
+    await act(async () => mocks.publishSession());
+    expect(current?.isOptimistic).toBe(false);
+    expect(current?.data?.user).toBeUndefined();
+  });
+
+  const storedLoginChanged = (key: string | null = 'lody_auth_token') =>
+    act(async () => void window.dispatchEvent(new StorageEvent('storage', { key })));
+  const firstLogin = {
+    session: { id: 'session-1', token: 'stored-session-token' },
+    user: { id: 'user-1' },
+  };
+
+  it.each([
+    ['opened offline from the retained login', 'lody_auth_token'],
+    ['opened offline from the retained login', null],
+    ['signed in before the outage', 'lody_auth_token'],
+    ['signed in before the outage', null],
+  ] as const)(
+    'drops an account %s when another tab signs out offline (storage key %s)',
+    async (how, key) => {
+      vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+      mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+      mocks.session.data = how === 'signed in before the outage' ? firstLogin : null;
+      mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
+      await act(async () => root.render(<Consumer />));
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(current?.data?.user.id).toBe('user-1');
+
+      mocks.localToken = null;
+      mocks.bootstrap = null;
+      await storedLoginChanged(key);
+      expect(current).toMatchObject({
+        loginReplaced: true,
+        hasRawUser: false,
+        isOptimistic: false,
+      });
+      expect(current?.data?.user).toBeUndefined();
+      expect(mocks.localCleanups).toBe(1);
+
+      mocks.session.data = { ...firstLogin };
+      mocks.session.error = null;
+      await act(async () => mocks.publishSession());
+      expect(current).toMatchObject({ loginReplaced: true, hasRawUser: false });
+      expect(current?.data?.user).toBeUndefined();
+    }
+  );
+
+  it('forgets its own session on an offline sign-out, so the app cannot store that login again', async () => {
+    mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+    mocks.session.data = firstLogin;
+    await act(async () => root.render(<Consumer />));
+    expect(current?.data?.session.token).toBe('stored-session-token');
+
+    await act(async () => clearLocalAuthState());
+    expect(mocks.localToken).toBeNull();
+    mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
+    await act(async () => mocks.publishSession());
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(current).toMatchObject({ hasLocalToken: false, hasRawUser: false, isOptimistic: false });
+    expect(current?.data).toBeNull();
+
+    mocks.session.data = { ...firstLogin, session: { id: 'session-2', token: 'new-token' } };
+    mocks.session.error = null;
+    await act(async () => mocks.publishSession());
+    expect(current?.data?.session.token).toBe('new-token');
+  });
+
+  it('drops the previous account when another tab signs a different one in, and keeps that login', async () => {
+    mocks.session.data = firstLogin;
+    await act(async () => root.render(<Consumer />));
+    expect(current?.data?.user.id).toBe('user-1');
+
+    mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
+    mocks.localToken = 'second-token';
+    await storedLoginChanged();
+    expect(current).toMatchObject({ loginReplaced: true, hasLocalToken: true, hasRawUser: false });
+    expect(current?.data?.user).toBeUndefined();
+
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(current).toMatchObject({ loginReplaced: true, confirmedUnauthenticated: false });
+
+    mocks.session.isRefetching = true;
+    await act(async () => mocks.publishSession());
+    expect(current?.isPending).toBe(true);
+    mocks.session.refetch.mockImplementation(async () => {
+      mocks.session.isRefetching = false;
+      mocks.session.data = {
+        session: { id: 'session-2', token: 'second-token' },
+        user: { id: 'user-2' },
+      };
+      mocks.publishSession();
+    });
+    await act(async () => void window.dispatchEvent(new Event('online')));
+    expect(current).toMatchObject({ loginReplaced: false, hasRawUser: true });
+    expect(current?.data?.user.id).toBe('user-2');
+  });
+
+  it.each(['storage', 'pageshow'] as const)(
+    'accepts the next account after waking with its login already stored (%s)',
+    async (wake) => {
+      mocks.session.data = firstLogin;
+      await act(async () => root.render(<Consumer />));
+
+      mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
+      mocks.localToken = 'second-token';
+      if (wake === 'storage') {
+        await storedLoginChanged();
+        await storedLoginChanged();
+      } else await act(async () => void window.dispatchEvent(new Event('pageshow')));
+      expect(current).toMatchObject({ loginReplaced: true, hasRawUser: false });
+      expect(mocks.localCleanups).toBe(1);
+
+      mocks.session.data = {
+        session: { id: 'session-2', token: 'second-token' },
+        user: { id: 'user-2' },
+      };
+      await act(async () => mocks.publishSession());
+      expect(current).toMatchObject({ loginReplaced: false, hasRawUser: true });
+      expect(current?.data?.user.id).toBe('user-2');
+    }
+  );
+
+  it('never shows the retained account under the token of a session that replaced it here', async () => {
+    mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+    mocks.session.data = null;
+    mocks.session.error = Object.assign(new Error('Client disconnected'), { status: 0 });
+    await act(async () => root.render(<Consumer />));
+    expect(current).toMatchObject({ isOptimistic: true, data: { user: { id: 'user-1' } } });
+
+    mocks.bootstrap = { user: { id: 'user-2' }, updatedAt: Date.now() };
+    mocks.localToken = 'second-token';
+    mocks.session.data = {
+      session: { id: 'session-2', token: 'second-token' },
+      user: { id: 'user-2' },
+    };
+    mocks.session.error = null;
+    await act(async () => mocks.publishSession());
+    expect(current?.data?.user.id).toBe('user-2');
+
+    mocks.session.data = null;
+    mocks.session.isPending = true;
+    await act(async () => mocks.publishSession());
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(current).toMatchObject({ data: null, bootstrapSnapshot: null, isOptimistic: false });
+  });
+
+  it.each(['retained', 'live'] as const)(
+    'changes nothing when the same account refreshes its token over a %s login',
+    async (login) => {
+      mocks.bootstrap = { user: { id: 'user-1' }, updatedAt: Date.now() };
+      mocks.session.data = login === 'live' ? firstLogin : null;
+      mocks.session.error =
+        login === 'live' ? null : Object.assign(new Error('Client disconnected'), { status: 0 });
+      await act(async () => root.render(<Consumer />));
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      const before = current;
+      expect(before?.data?.user.id).toBe('user-1');
+
+      mocks.localToken = 'refreshed-token';
+      await storedLoginChanged();
+      expect(current).toEqual(before);
+      expect(current?.data?.user).toBe(before?.data?.user);
+      expect(mocks.localCleanups).toBe(0);
+
+      mocks.localToken = null;
+      mocks.bootstrap = null;
+      await storedLoginChanged();
+      expect(current?.loginReplaced).toBe(true);
+    }
+  );
 
   it('does not sign out while a slow startup session retry is still in flight', async () => {
     // Desktop restart behind a proxy: no user has resolved yet, the first
@@ -220,5 +422,68 @@ describe('useStableSessionInternal', () => {
     await act(async () => vi.advanceTimersByTimeAsync(300));
 
     expect(mocks.session.refetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('useLeaveReplacedLogin', () => {
+  it.each([
+    ['/team/chat', false, '/login'],
+    ['/workspace/create', false, '/login'],
+    ['/team/chat', true, '/team/chat'],
+    ['/login', false, '/login'],
+    ['/onboarding', false, '/onboarding'],
+    ['/invite/invitation-1', false, '/invite/invitation-1'],
+    ['/join/token-1', false, '/join/token-1'],
+    ['/reset-password', false, '/reset-password'],
+    ['/email-verified', false, '/email-verified'],
+  ])('from %s (signing in: %s) ends on %s', async (from, signingIn, destination) => {
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const store = createStore();
+    store.set(setWorkspaceContextAtom, { slug: 'team', workspaceId: 'workspace-1' as never });
+    let signInInProgress = signingIn;
+    const rootRoute = createRootRoute({
+      component: function RootRoute() {
+        useLeaveReplacedLogin(true, signInInProgress);
+        return <Outlet />;
+      },
+    });
+    const paths = [
+      '/$workspaceName/chat',
+      '/workspace/create',
+      '/login',
+      '/onboarding',
+      '/invite/$invitationId',
+      '/join/$token',
+      '/reset-password',
+      '/email-verified',
+    ];
+    const router = createRouter({
+      routeTree: rootRoute.addChildren(
+        paths.map((path) => createRoute({ getParentRoute: () => rootRoute, path }))
+      ),
+      history: createMemoryHistory({ initialEntries: [from] }),
+    });
+    await router.load();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const render = () =>
+      act(async () =>
+        root.render(
+          <Provider store={store}>
+            <RouterProvider key={String(signInInProgress)} router={router as never} />
+          </Provider>
+        )
+      );
+    await render();
+    expect(store.get(currentWorkspaceIdAtom)).toBeNull();
+    expect(router.history.location.href).toBe(destination);
+
+    if (signingIn) {
+      signInInProgress = false;
+      await render();
+      expect(router.history.location.href).toBe('/login');
+    }
+    await act(async () => root.unmount());
+    vi.restoreAllMocks();
   });
 });

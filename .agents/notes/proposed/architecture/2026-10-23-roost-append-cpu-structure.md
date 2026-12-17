@@ -35,7 +35,7 @@ Initial authorization covered CPU investigation. The later 2026-10-23 request
 authorizes the isolated implementation/acceptance recorded below; merging,
 publishing, deploying, weakening durability or changing plain Loro remain outside scope. The common-adapter
 prototype remains stopped. The
-[preceding fixed-reference audit](../testing/2026-10-22-control-update-block-prototype.md#append-versus-history-selection-fixed-reference-audit)
+preceding fixed-reference audit
 and [validation workflow](../../../docs/roost-validation.md) own baseline and
 measurement boundaries; this report adds actual attribution.
 

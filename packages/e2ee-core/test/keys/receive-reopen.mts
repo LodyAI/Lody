@@ -30,10 +30,7 @@ try {
           path: workerData.journal,
           mode: 'open',
           genesis: f.context.genesis,
-          signer: {
-            publicKey: f.phone.publicKey,
-            sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
-          },
+          signer: { publicKey: f.phone.publicKey },
           ledgerSigner: withSignDevice(f.phone, () =>
             Effect.fail(new ContentError({ code: 'sign-failed' }))
           ),

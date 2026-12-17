@@ -33,7 +33,7 @@ function toDaemonUnavailableError(error: unknown): Error {
 }
 
 export class TerminalRelay {
-  private readonly socketPath: string
+  private readonly resolveSocketPath: () => string
   private readonly createSocket: (socketPath: string) => net.Socket
   private socket: net.Socket | null = null
   private connecting: Promise<void> | null = null
@@ -44,10 +44,10 @@ export class TerminalRelay {
   private readonly senderTerminalIds = new Map<WebContents, Set<string>>()
 
   constructor(
-    socketPath: string,
+    socketPath: string | (() => string),
     createSocket: (socketPath: string) => net.Socket = (path) => net.createConnection(path)
   ) {
-    this.socketPath = socketPath
+    this.resolveSocketPath = typeof socketPath === 'function' ? socketPath : () => socketPath
     this.createSocket = createSocket
   }
 
@@ -166,8 +166,9 @@ export class TerminalRelay {
       return await this.connecting
     }
 
+    const socketPath = this.resolveSocketPath()
     this.connecting = new Promise<void>((resolve, reject) => {
-      const socket = this.createSocket(this.socketPath)
+      const socket = this.createSocket(socketPath)
       this.socket = socket
       this.buffer = ''
       // Events of a destroyed or replaced socket must not reject requests or

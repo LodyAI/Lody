@@ -14,14 +14,15 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryReadPort, SessionHistoryWritePort } from '@/session/session-backend';
 import { createSessionBackend } from '@/session/session-backend';
 import type { LoroDocumentManager } from './loro/doc';
 import { WorkspaceSyncUnavailableError } from './command-runtime';
 
 /** The durable notice is the retry receipt. Publishing never changes the Role catalog. */
 export async function publishAgentRoleProposal(
-  backend: Pick<SessionBackend, 'readTurn' | 'appendHistoryTurn'>,
+  backend: Pick<SessionHistoryReadPort, 'readTurn'> &
+    Pick<SessionHistoryWritePort, 'appendHistoryTurn'>,
   command: AgentRoleProposalCommand,
   userId: string,
   prepare: () => Promise<AgentRoleProposalMeta>,

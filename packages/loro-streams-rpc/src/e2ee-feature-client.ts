@@ -3,9 +3,10 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
+import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared/code-collab';
 import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
 import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
-import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
+import type { RpcBinding } from './e2ee-client';
 import {
   E2eeFeatureInputSchema,
   e2eeFeatureTarget,
@@ -46,10 +47,10 @@ type OpenedFeature = {
   frame: Uint8Array;
   requestId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   epoch: number;
   expiresAt: number;
 };
-type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
 const attempt = <A>(body: () => A) =>
   Effect.try({ try: body, catch: () => new Error('e2ee_feature_invalid') });
 const isEpochMismatch = (error: unknown): boolean =>
@@ -68,7 +69,18 @@ const canonical = (input: unknown) =>
   E2eeFeatureInputSchema.parse(JSON.parse(JSON.stringify(input)));
 export { E2EE_FEATURE_MAX_RESULT_BYTES } from './e2ee-feature-parts';
 
+const rustOpenTextReply = z.strictObject({
+  ok: z.literal(true),
+  result: z.strictObject({
+    ok: z.literal(true),
+    result: z.union([CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema]),
+  }),
+});
 const parseFeatureOutcome = (input: E2eeFeatureInput, value: unknown): LocalMachineRpcResponse => {
+  if (input.request.method === 'code-collab/open-text') {
+    const nested = rustOpenTextReply.safeParse(value);
+    if (nested.success) return LocalMachineRpcResponseSchema.parse(nested.data.result);
+  }
   const outcome = LocalMachineRpcResponseSchema.parse(value);
   const request = input.request;
   if (
@@ -96,7 +108,7 @@ export function makeE2eeFeatureRpcClient(options: {
   /** Shared execution preflight (`session/fork`): `false` only for a verified withdrawal
    * on another member's machine. The receiving machine still decides. */
   authorizeSharedExecution?: (machineId: string) => Effect.Effect<boolean, unknown>;
-  binding: (resource: string) => Effect.Effect<Binding, unknown, Scope.Scope>;
+  binding: (resource: string) => Effect.Effect<RpcBinding, unknown, Scope.Scope>;
 }) {
   options = Object.freeze({
     ...options,
@@ -180,7 +192,8 @@ export function makeE2eeFeatureRpcClient(options: {
           method: body.method,
           bytes,
           requestId: hex(body.requestId),
-          requesterDevice: opened.signer,
+          requesterDevice: opened.transportKey,
+          requesterDeviceId: opened.signer,
           epoch: opened.epoch,
           expiresAt: body.expiresAt,
         };
@@ -207,6 +220,7 @@ export function makeE2eeFeatureRpcClient(options: {
         (part.requestId !== first.requestId ||
           part.method !== first.method ||
           part.requesterDevice !== first.requesterDevice ||
+          part.requesterDeviceId !== first.requesterDeviceId ||
           part.expiresAt !== first.expiresAt ||
           part.epoch !== first.epoch)
       )
@@ -242,6 +256,7 @@ export function makeE2eeFeatureRpcClient(options: {
         frame: packFrames(parts.map((part) => part.frame)),
         requestId: input.requestId,
         requesterDevice: first.requesterDevice,
+        requesterDeviceId: first.requesterDeviceId,
         epoch: first.epoch,
         expiresAt: first.expiresAt,
       };
@@ -401,6 +416,7 @@ export function makeE2eeFeatureRpcClient(options: {
       requestId: args.requestId,
       targetMachineId: machineId,
       requesterDevice: checked.requesterDevice,
+      requesterDeviceId: checked.requesterDeviceId,
       expiresAt: checked.expiresAt,
       frameHex: unpackFrames(saved.frame)[0] ?? '',
       frames: unpackFrames(saved.frame),

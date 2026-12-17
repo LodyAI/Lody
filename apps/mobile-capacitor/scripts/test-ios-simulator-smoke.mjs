@@ -7,7 +7,7 @@
  * boot + Better Auth session probe converge cleanly to /login with zero
  * uncaught errors or unhandled promise rejections.
  */
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -65,6 +65,27 @@ function runCapture(command, args, options = {}) {
   });
 }
 
+function runInheritedAsync(command, args, options = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(command, args, {
+      stdio: 'inherit',
+      ...options,
+    });
+    child.once('error', rejectPromise);
+    child.once('close', (status, signal) => {
+      if (status === 0) {
+        resolvePromise();
+        return;
+      }
+      rejectPromise(
+        new Error(
+          `${command} ${args.join(' ')} exited with ${status === null ? `signal ${signal}` : `code ${status}`}`
+        )
+      );
+    });
+  });
+}
+
 const execFileAsync = promisify(execFile);
 
 async function launchApp(udid) {
@@ -90,6 +111,7 @@ async function main() {
   const podfileSnapshots = [];
   let createdSimulatorUdid = null;
   let activeUdid = options.udid;
+  let bootController = null;
   let stub = null;
 
   try {
@@ -147,10 +169,32 @@ async function main() {
       activeUdid = createdSimulatorUdid;
     }
 
+    bootController = new AbortController();
+    const bootStartedAt = Date.now();
+    console.log(
+      `[ios-simulator-smoke] Booting simulator ${activeUdid} in parallel with xcodebuild...`
+    );
+    const bootPromise = execFileAsync('xcrun', ['simctl', 'bootstatus', activeUdid, '-b'], {
+      ...SIMCTL_LIMIT,
+      timeout: 600_000,
+      signal: bootController.signal,
+    }).then(
+      () => {
+        console.log(
+          `[ios-simulator-smoke] Simulator ${activeUdid} booted in ${Math.round((Date.now() - bootStartedAt) / 1000)}s.`
+        );
+      },
+      (error) => {
+        if (bootController?.signal.aborted) return;
+        throw error;
+      }
+    );
+    bootPromise.catch(() => {});
+
     console.log(
       `[ios-simulator-smoke] Building App scheme (${options.configuration}) for iphonesimulator...`
     );
-    runInherited(
+    await runInheritedAsync(
       'xcodebuild',
       [
         '-workspace',
@@ -167,6 +211,8 @@ async function main() {
         derivedDataPath,
         'CODE_SIGN_IDENTITY=-',
         'CODE_SIGNING_ALLOWED=YES',
+        'COMPILER_INDEX_STORE_ENABLE=NO',
+        'DEBUG_INFORMATION_FORMAT=dwarf',
         'build',
       ],
       { cwd: IOS_APP_DIR, env: process.env }
@@ -199,14 +245,13 @@ async function main() {
     });
     writeFileSync(scratchIndexPath, injectSmokeProbeHtml(originalHtml, probeScript), 'utf8');
 
-    console.log(`[ios-simulator-smoke] Booting simulator ${activeUdid}...`);
-    runInherited('xcrun', ['simctl', 'bootstatus', activeUdid, '-b'], {
-      ...SIMCTL_LIMIT,
-      timeout: 600_000,
-    });
+    console.log(`[ios-simulator-smoke] Waiting for simulator ${activeUdid} to finish booting...`);
+    await bootPromise;
 
-    spawnSync('xcrun', ['simctl', 'terminate', activeUdid, BUNDLE_ID], CLEANUP_OPTIONS);
-    spawnSync('xcrun', ['simctl', 'uninstall', activeUdid, BUNDLE_ID], CLEANUP_OPTIONS);
+    if (!createdSimulatorUdid) {
+      spawnSync('xcrun', ['simctl', 'terminate', activeUdid, BUNDLE_ID], CLEANUP_OPTIONS);
+      spawnSync('xcrun', ['simctl', 'uninstall', activeUdid, BUNDLE_ID], CLEANUP_OPTIONS);
+    }
 
     console.log('[ios-simulator-smoke] Installing scratch App.app...');
     runInherited('xcrun', ['simctl', 'install', activeUdid, scratchAppPath], SIMCTL_INSTALL_LIMIT);
@@ -285,6 +330,35 @@ async function main() {
           ],
           CLEANUP_OPTIONS
         );
+        const syslog = spawnSync(
+          'xcrun',
+          [
+            'simctl',
+            'spawn',
+            activeUdid,
+            'log',
+            'show',
+            '--style',
+            'compact',
+            '--last',
+            '3m',
+            '--predicate',
+            'process == "App" OR process CONTAINS "WebContent" OR subsystem == "ai.lody.mobile"',
+          ],
+          {
+            encoding: 'utf8',
+            timeout: 15_000,
+            killSignal: 'SIGKILL',
+            maxBuffer: 8 * 1024 * 1024,
+          }
+        );
+        if (syslog.status === 0 && syslog.stdout) {
+          writeFileSync(
+            join(options.artifactDir, 'ios-simulator-smoke-syslog.txt'),
+            syslog.stdout,
+            'utf8'
+          );
+        }
       }
     }
     if (diagnostics) {
@@ -292,6 +366,9 @@ async function main() {
     }
     throw error;
   } finally {
+    if (bootController) {
+      bootController.abort();
+    }
     if (activeUdid) {
       spawnSync('xcrun', ['simctl', 'terminate', activeUdid, BUNDLE_ID], CLEANUP_OPTIONS);
     }

@@ -1,0 +1,189 @@
+use crate::ipc::{ServerState, check_token};
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use lody_app::{
+    AppQuery, AppResponse, ApplicationService, RemoteRegistrationState, VerifiedPrincipal,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(crate) async fn handle_probe_state(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_token(&headers, &st.token)?;
+    let service = Arc::clone(&st.service);
+    let mounts = tokio::task::spawn_blocking(move || {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: Some(std::process::id()),
+            account_id: None,
+        };
+        service.query(&caller, AppQuery::ListAttachedWorkspaces)
+    })
+    .await;
+    let updated_at_ms = st.service.clock().now_epoch_ms().as_u64();
+    let (mounted_workspaces, mut issues) = match mounts {
+        Ok(Ok(AppResponse::AttachedWorkspacesListed { workspaces })) => (
+            Some(workspaces.into_iter().map(|ws| ws.workspace_id.0).collect()),
+            Vec::new(),
+        ),
+        _ => (
+            None,
+            vec![json!({
+                "id": "workspace_mount_count_unavailable",
+                "code": "workspace_mount_count_unavailable",
+                "severity": "warning",
+                "recoverable": true,
+                "message": "The daemon could not read its workspace mounts.",
+                "firstSeenAtMs": updated_at_ms,
+                "lastSeenAtMs": updated_at_ms,
+                "count": 1,
+            })],
+        ),
+    };
+    let cloud_diag =
+        append_cloud_state_diagnostics(st.service.as_ref(), updated_at_ms, &mut issues);
+    let wire = lody_wire::DaemonStateResponse {
+        schema_version: 1,
+        phase: "running".to_string(),
+        startup_stage: "ready".to_string(),
+        machine_id: st.machine_id.clone(),
+        user_id: st.local_user_id.clone(),
+        pid: std::process::id(),
+        updated_at_ms,
+        mounted_workspaces,
+        issues,
+        protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
+    };
+    let mut value = serde_json::to_value(wire).map_err(|err| {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "error".to_string(),
+            Value::String(format!("encode daemon state: {err}")),
+        );
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Object(obj)))
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+        if let Some(cloud_val) = cloud_diag {
+            obj.insert("cloud".to_string(), cloud_val);
+        }
+        obj.insert(
+            "webPreview".to_string(),
+            json!(st.service.has_web_preview()),
+        );
+        if let Some(ref sup) = st.supervisor {
+            obj.insert(
+                "supervisor".to_string(),
+                json!({
+                    "instanceId": sup.instance_id,
+                    "pid": sup.pid,
+                    "launchMode": sup.launch_mode,
+                }),
+            );
+        }
+    }
+    Ok(Json(value))
+}
+
+pub(crate) fn append_cloud_state_diagnostics(
+    service: &dyn ApplicationService,
+    updated_at_ms: u64,
+    issues: &mut Vec<Value>,
+) -> Option<Value> {
+    let diag = service.cloud_diagnostics()?;
+    if let (Some(code), Some(err_msg)) = (&diag.catalog_error_code, &diag.catalog_error) {
+        let is_network = !diag.backend_reachable;
+        let severity = if is_network { "warning" } else { "error" };
+        let message = if is_network {
+            format!("Cannot reach the Lody backend to refresh workspaces: {err_msg}")
+        } else {
+            format!("Cloud catalog authorization failed: {err_msg}")
+        };
+        issues.push(json!({
+            "id": format!("cloud_catalog:{code}"),
+            "code": code,
+            "severity": severity,
+            "recoverable": is_network,
+            "message": message,
+            "firstSeenAtMs": updated_at_ms,
+            "lastSeenAtMs": updated_at_ms,
+            "count": 1,
+        }));
+    }
+    for ws in &diag.workspaces {
+        let (code, severity, default_msg) = match ws.state {
+            RemoteRegistrationState::NotRegistered => (
+                ws.error_code.as_deref().unwrap_or("machine_not_registered"),
+                "warning",
+                format!(
+                    "Machine is not registered with the cloud backend for workspace '{}'.",
+                    ws.workspace_id
+                ),
+            ),
+            RemoteRegistrationState::NetworkUnreachable => (
+                "backend_network_unreachable",
+                "warning",
+                format!(
+                    "Network/backend unreachable for workspace '{}'.",
+                    ws.workspace_id
+                ),
+            ),
+            RemoteRegistrationState::AuthRejected => (
+                ws.error_code.as_deref().unwrap_or("cloud_auth_rejected"),
+                "error",
+                format!(
+                    "Backend credentials were rejected or revoked for workspace '{}'.",
+                    ws.workspace_id
+                ),
+            ),
+            RemoteRegistrationState::Registered => {
+                if ws.online || (ws.attempt == 0 && ws.error_code.is_none()) {
+                    continue;
+                }
+                (
+                    ws.error_code
+                        .as_deref()
+                        .unwrap_or("presence_publish_failed"),
+                    "warning",
+                    format!(
+                        "Machine is registered for workspace '{}', but cloud presence heartbeat failed (not online).",
+                        ws.workspace_id
+                    ),
+                )
+            }
+            RemoteRegistrationState::Pending => continue,
+        };
+        let msg = match (&ws.last_error, &ws.hint) {
+            (Some(err), Some(hint)) => format!("{default_msg} ({err}) {hint}"),
+            (Some(err), None) => format!("{default_msg} ({err})"),
+            (None, Some(hint)) => format!("{default_msg} {hint}"),
+            (None, None) => default_msg,
+        };
+        let ts = ws.updated_at_ms.unwrap_or(updated_at_ms);
+        issues.push(json!({
+            "id": format!("{code}:{}", ws.workspace_id),
+            "code": code,
+            "workspaceId": ws.workspace_id,
+            "severity": severity,
+            "recoverable": ws.recoverable,
+            "attempt": ws.attempt,
+            "message": msg,
+            "hint": ws.hint,
+            "firstSeenAtMs": ts,
+            "lastSeenAtMs": ts,
+            "count": ws.attempt.max(1),
+        }));
+    }
+    serde_json::to_value(diag).ok()
+}
+
+pub(crate) async fn handle_cloud_recheck(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_token(&headers, &st.token)?;
+    let triggered = st.service.trigger_cloud_recheck();
+    Ok(Json(json!({ "ok": true, "triggered": triggered })))
+}

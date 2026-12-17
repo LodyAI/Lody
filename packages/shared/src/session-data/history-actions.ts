@@ -256,15 +256,16 @@ export function applyHistoryAction(
     case 'permission-request': {
       let ownerFound = false;
       let matched = false;
-      for (const entry of history)
+      for (const entry of history) {
+        if (entry.finished === true || typeof entry.endedAt === 'number') continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
           ownerFound = true;
-          if (entry.finished === true || typeof entry.endedAt === 'number') return item;
           matched = true;
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
+      }
       const last = history.at(-1);
       if (
         !ownerFound &&

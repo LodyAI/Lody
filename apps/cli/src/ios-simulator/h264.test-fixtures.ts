@@ -1,8 +1,8 @@
 // Synthetic baseline SPS/PPS and slice headers; no captured screen pixels.
-function rbsp(bits: string) {
-  const padded = (bits + '1').padEnd(Math.ceil((bits.length + 1) / 8) * 8, '0');
-  return Buffer.from(padded.match(/.{8}/g)?.map((b) => parseInt(b, 2)) ?? []);
-}
+const rbsp = (bits: string) => {
+  const p = (bits + '1').padEnd(Math.ceil((bits.length + 1) / 8) * 8, '0');
+  return Buffer.from(p.match(/.{8}/g)?.map((b) => parseInt(b, 2)) ?? []);
+};
 const ue = (n: number) => {
   const b = (n + 1).toString(2);
   return '0'.repeat(b.length - 1) + b;
@@ -24,7 +24,7 @@ export function frame(n: number, key = n === 0, size = 100) {
     rbsp(ue(0) + ue(key ? 2 : 0) + ue(0) + n.toString(2).padStart(4, '0')),
     Buffer.alloc(size),
   ]);
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(nal.length);
-  return Buffer.concat([Buffer.from([key ? 2 : 3]), length, nal]);
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(nal.length);
+  return Buffer.concat([Buffer.from([key ? 2 : 3]), len, nal]);
 }

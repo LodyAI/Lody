@@ -1,13 +1,20 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
-import { isModelScopedSessionDefaultConfigId, type AcpConfigOptionValue } from '@lody/shared';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { atom, useAtomValue, useStore } from 'jotai';
+import type { AcpConfigOptionValue } from '@lody/shared';
 import {
+  applyAcpSessionUserConfigEdit,
   areAcpSessionConfigPreferencesEqual,
   buildAcpSessionConfigCandidates,
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   fenceAcpSessionUserEdits,
+  findGenericModelSelector,
+  hasAcpSessionConfigEditTableEntries,
   isPerModelSelector,
   resolveAcpSessionConfigSelection,
+  resolvePreferenceModelId,
   type AcpSessionConfigCandidates,
+  type AcpSessionConfigEdit,
+  type AcpSessionConfigEditModelContext,
   type AcpSessionConfigPreferences,
   type AcpSessionConfigSelectionInputs,
   type AcpSessionSelectorOptionsInput,
@@ -15,31 +22,40 @@ import {
   type ResolvedAcpSessionConfigSelection,
 } from '@/lib/acp-session-config-selection';
 import type { AcpSelectorTarget } from '@/components/shared/acp-selector-options';
-import type { SessionRunConfigDraftScope } from '@/atoms/session-run-config-drafts';
 import {
-  useSessionRunConfigDraft,
-  type SessionRunConfigModelContext,
-} from './use-session-run-config-draft';
+  chatLandingRunConfigDraftsAtom,
+  readChatLandingRunConfigEdits,
+  updateChatLandingRunConfigDraftAtom,
+} from '@/atoms/chat-landing-draft';
+import {
+  captureSessionRunConfigDraftAcceptance,
+  editSessionRunConfigDraftAtom,
+  getSessionRunConfigDraftKey,
+  readSessionRunConfigDraftEdits,
+  registerSessionRunConfigDraftLeaseAtom,
+  releaseSessionRunConfigDraftLeaseAtom,
+  sessionRunConfigDraftAccountAtom,
+  sessionRunConfigDraftsAtom,
+  type SessionRunConfigDraft,
+  type SessionRunConfigDraftLease,
+  type SessionRunConfigDraftScope,
+} from '@/atoms/session-run-config-drafts';
 
 /**
- * ACP run-config selection remains a pure derivation. The only stored state is the
- * user's unsent edits; everything else derives per render
+ * ACP run-config selection remains a pure derivation. The only stored state is
+ * the user's unsent edits; everything else derives per render
  * (`lib/acp-session-config-selection.ts` has the full story of the reconcile
  * loop this replaces — do not reintroduce a reducer that stores the resolved
  * selection or an effect that pushes inputs into it).
  *
- * Two stages, because the capability catalog itself depends on the selection
- * (Codex reasoning tiers follow the selected model; provisional menus are
- * enriched with an out-of-catalog value):
- *
- * 1. This hook returns UNVALIDATED `candidates` — feed those to
- *    `useSessionAcpSelectorContext`.
- * 2. `useResolvedAcpSessionConfigSelection(selection, selectorOptions)`
- *    validates the same inputs against the catalog those candidates produced.
- *
- * The fencing on (targetKey, preferenceRevision) happens as a render-phase
- * state adjustment: it depends only on those two inputs — never on anything
- * derived from the selection — so it settles in one extra render.
+ * Storage is selected via a discriminated union so invalid combinations (such
+ * as both session-draft and landing-draft, or mismatched `targetKey` values)
+ * are unrepresentable in types:
+ * - `'local'`: component-local state fenced on `(targetKey, preferenceRevision)`.
+ * - `'landing-draft'`: module-level `chatLandingRunConfigDraftsAtom` per target;
+ *   reads fence purely without mutating the store on transient remount frames.
+ * - `'session-draft'`: lease-fenced `sessionRunConfigDraftsAtom` retired only
+ *   when local turn admission runs `captureForSend`.
  */
 
 type EditsFence = {
@@ -55,68 +71,20 @@ type ResolvedSelectorHint = {
 };
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_PREFERENCES: AcpSessionConfigPreferences = {};
+const EMPTY_ATOM = atom<undefined>(undefined);
+
 const resolvedHintBySelection = new WeakMap<
   AcpSessionConfigSelectionInputs,
   { current: ResolvedSelectorHint }
 >();
 
-const isPerModelConfigOption = (configId: string, extra: ReadonlySet<string>): boolean =>
-  isModelScopedSessionDefaultConfigId(configId) || extra.has(configId);
+export type AcpSessionConfigSelectionStorage =
+  | { kind: 'local'; preserveUnsentUserEdits?: boolean }
+  | { kind: 'landing-draft'; draftKey: string; preserveUnsentUserEdits?: boolean }
+  | { kind: 'session-draft'; scope: Omit<SessionRunConfigDraftScope, 'targetKey'> | undefined };
 
-const resolveEditsModelId = (
-  edits: AcpSessionUserConfigEdits,
-  fallbackModelId: string | null,
-  modelConfigId: string | null
-): string | null => {
-  if (edits.model) return edits.model.value;
-  const key = modelConfigId ?? 'model';
-  const configModel = edits.configOptions[key] ?? edits.configOptions.model;
-  if (typeof configModel === 'string') return configModel;
-  return fallbackModelId;
-};
-
-const migrateFlatPerModelEdits = (
-  edits: AcpSessionUserConfigEdits,
-  outgoingModelId: string | null,
-  nextModelId: string | null,
-  perModelConfigIds: ReadonlySet<string>
-): Pick<AcpSessionUserConfigEdits, 'configOptions' | 'modelConfigOptions'> => {
-  if (!outgoingModelId || outgoingModelId === nextModelId) {
-    return {
-      configOptions: edits.configOptions,
-      ...(edits.modelConfigOptions ? { modelConfigOptions: edits.modelConfigOptions } : {}),
-    };
-  }
-  let moved = false;
-  const remainingCommon: Record<string, AcpConfigOptionValue> = {};
-  const outgoingEntries: Record<string, AcpConfigOptionValue> = {
-    ...edits.modelConfigOptions?.[outgoingModelId],
-  };
-  for (const [configId, value] of Object.entries(edits.configOptions)) {
-    if (isPerModelConfigOption(configId, perModelConfigIds)) {
-      if (!(configId in outgoingEntries)) {
-        outgoingEntries[configId] = value;
-      }
-      moved = true;
-    } else {
-      remainingCommon[configId] = value;
-    }
-  }
-  if (!moved) {
-    return {
-      configOptions: edits.configOptions,
-      ...(edits.modelConfigOptions ? { modelConfigOptions: edits.modelConfigOptions } : {}),
-    };
-  }
-  const nextModelMap = {
-    ...edits.modelConfigOptions,
-    ...(Object.keys(outgoingEntries).length > 0 ? { [outgoingModelId]: outgoingEntries } : {}),
-  };
-  return {
-    configOptions: remainingCommon,
-    ...(Object.keys(nextModelMap).length > 0 ? { modelConfigOptions: nextModelMap } : {}),
-  };
-};
+const DEFAULT_STORAGE: AcpSessionConfigSelectionStorage = { kind: 'local' };
 
 export type UseAcpSessionConfigSelectionStateArgs = {
   /** While false the selection derives from empty inputs and no fencing runs. */
@@ -125,12 +93,8 @@ export type UseAcpSessionConfigSelectionStateArgs = {
   preferenceRevision: string;
   preferences: AcpSessionConfigPreferences;
   runtimePreferences?: AcpSessionConfigPreferences | null;
-  preserveUnsentUserEdits?: boolean;
-  /** Existing-session intent: only local accepted sends consume captured edits. */
-  draftScope?: SessionRunConfigDraftScope;
+  storage?: AcpSessionConfigSelectionStorage;
 };
-
-const EMPTY_PREFERENCES: AcpSessionConfigPreferences = {};
 
 export type AcpSessionConfigSelectionHandle = {
   /** Inputs for `useResolvedAcpSessionConfigSelection`; treat as opaque. */
@@ -149,7 +113,6 @@ export type AcpSessionConfigSelectionHandle = {
   selectMode: (value: string | null) => void;
   selectModel: (value: string | null) => void;
   selectConfigOption: (configId: string, value: AcpConfigOptionValue) => void;
-  replaceConfigOptions: (values: Record<string, AcpConfigOptionValue>) => void;
   captureForSend: (inputConfig: AcpSessionConfigPreferences) => (() => void) | undefined;
 };
 
@@ -159,21 +122,79 @@ export function useAcpSessionConfigSelectionState({
   preferenceRevision,
   preferences,
   runtimePreferences,
-  preserveUnsentUserEdits = false,
-  draftScope,
+  storage = DEFAULT_STORAGE,
 }: UseAcpSessionConfigSelectionStateArgs): AcpSessionConfigSelectionHandle {
-  const resolvedHintRef = useRef<ResolvedSelectorHint>({
-    resolvedModelId: null,
-    modelConfigId: null,
-    perModelConfigIds: EMPTY_STRING_SET,
-  });
-  const modelContextRef = useRef<SessionRunConfigModelContext>({
-    fallbackModelId: null,
-    resolvedModelId: null,
-    modelConfigId: null,
-    perModelConfigIds: EMPTY_STRING_SET,
-  });
-  const draft = useSessionRunConfigDraft(draftScope, enabled, modelContextRef);
+  const store = useStore();
+  const storageKind = storage.kind;
+  const landingDraftKey = storage.kind === 'landing-draft' ? storage.draftKey : undefined;
+  const preserveUnsentUserEdits =
+    storage.kind === 'session-draft' ? false : (storage.preserveUnsentUserEdits ?? false);
+
+  const sessionAccountId = storage.kind === 'session-draft' ? storage.scope?.accountId : undefined;
+  const sessionWorkspaceId =
+    storage.kind === 'session-draft' ? storage.scope?.workspaceId : undefined;
+  const sessionId = storage.kind === 'session-draft' ? storage.scope?.sessionId : undefined;
+  const sessionScope = useMemo<SessionRunConfigDraftScope | undefined>(
+    () =>
+      storageKind === 'session-draft' &&
+      sessionAccountId &&
+      sessionWorkspaceId &&
+      sessionId &&
+      targetKey
+        ? {
+            accountId: sessionAccountId,
+            workspaceId: sessionWorkspaceId,
+            sessionId,
+            targetKey,
+          }
+        : undefined,
+    [sessionAccountId, sessionId, sessionWorkspaceId, storageKind, targetKey]
+  );
+
+  // Subscribe only to the store owned by the active storage variant.
+  const sessionAccountLifetimeAtom = useMemo(
+    () =>
+      storageKind === 'session-draft'
+        ? atom((get) => get(sessionRunConfigDraftAccountAtom).lifetime)
+        : EMPTY_ATOM,
+    [storageKind]
+  );
+  const sessionAccountLifetime = useAtomValue(sessionAccountLifetimeAtom);
+
+  const sessionDraftAtom = useMemo(
+    () =>
+      sessionScope
+        ? atom((get) =>
+            get(sessionRunConfigDraftsAtom).get(getSessionRunConfigDraftKey(sessionScope))
+          )
+        : EMPTY_ATOM,
+    [sessionScope]
+  );
+  const sessionDraft = useAtomValue(sessionDraftAtom) as SessionRunConfigDraft | undefined;
+
+  const landingDraftAtom = useMemo(
+    () =>
+      landingDraftKey
+        ? atom((get) => get(chatLandingRunConfigDraftsAtom).get(landingDraftKey))
+        : EMPTY_ATOM,
+    [landingDraftKey]
+  );
+  const landingDraft = useAtomValue(landingDraftAtom);
+
+  // Old callbacks retain their own slot when scope, account lifetime, or readiness changes.
+  const leaseSlot = useMemo<{ current?: SessionRunConfigDraftLease }>(
+    () => ({ current: undefined, scope: sessionScope, lifetime: sessionAccountLifetime, enabled }),
+    [sessionScope, sessionAccountLifetime, enabled]
+  );
+  useLayoutEffect(() => {
+    if (storageKind !== 'session-draft' || !enabled || !sessionScope) return undefined;
+    const lease = store.set(registerSessionRunConfigDraftLeaseAtom, sessionScope);
+    leaseSlot.current = lease;
+    return () => {
+      store.set(releaseSessionRunConfigDraftLeaseAtom, lease);
+    };
+  }, [enabled, leaseSlot, sessionScope, storageKind, store]);
+
   const [fence, setFence] = useState<EditsFence>({
     targetKey: null,
     preferenceRevision: null,
@@ -181,7 +202,7 @@ export function useAcpSessionConfigSelectionState({
   });
 
   if (
-    !draftScope &&
+    storageKind === 'local' &&
     enabled &&
     (fence.targetKey !== targetKey || fence.preferenceRevision !== preferenceRevision)
   ) {
@@ -199,12 +220,9 @@ export function useAcpSessionConfigSelectionState({
   /* VALUE-stabilize the preference inputs. `preferences`/`runtimePreferences`
      are object literals resolved from `sessionDoc.history`, and the doc mirror
      rebuilds `history` with unchanged values on every merge frame while an
-     agent streams. The reducer this hook replaced absorbed that churn by
-     returning the same state object; without this cache the frame-fresh
-     identities would miss every downstream memo — selector catalog rebuild and
-     a composer-subtree re-render per document frame on the conversation hot
-     path. Ref writes during render are safe here: a replaced value is always
-     value-equal to what it replaces. */
+     agent streams. Without this cache, frame-fresh identities miss downstream
+     memos and rebuild the selector catalog every frame. Ref writes during
+     render are safe here because a replaced value is always value-equal. */
   const stablePreferencesRef = useRef(preferences);
   if (!areAcpSessionConfigPreferencesEqual(stablePreferencesRef.current, preferences)) {
     stablePreferencesRef.current = preferences;
@@ -221,26 +239,48 @@ export function useAcpSessionConfigSelectionState({
 
   const effectivePreferences = enabled ? stablePreferencesRef.current : EMPTY_PREFERENCES;
   const effectiveRuntimePreferences = enabled ? stableRuntimePreferencesRef.current : null;
-  const fallbackModelId =
-    effectiveRuntimePreferences?.modelId ??
-    effectivePreferences.modelId ??
-    (typeof effectiveRuntimePreferences?.configOptionValues?.model === 'string'
-      ? effectiveRuntimePreferences.configOptionValues.model
-      : typeof effectivePreferences.configOptionValues?.model === 'string'
-        ? effectivePreferences.configOptionValues.model
-        : null);
+
+  const resolvedHintRef = useRef<ResolvedSelectorHint>({
+    resolvedModelId: null,
+    modelConfigId: null,
+    perModelConfigIds: EMPTY_STRING_SET,
+  });
+  const modelContextRef = useRef<AcpSessionConfigEditModelContext>({
+    fallbackModelId: null,
+    resolvedModelId: null,
+    modelConfigId: null,
+    perModelConfigIds: EMPTY_STRING_SET,
+  });
   modelContextRef.current = {
-    fallbackModelId,
+    fallbackModelId:
+      resolvePreferenceModelId(effectiveRuntimePreferences) ??
+      resolvePreferenceModelId(effectivePreferences),
     resolvedModelId: resolvedHintRef.current.resolvedModelId,
     modelConfigId: resolvedHintRef.current.modelConfigId,
     perModelConfigIds: resolvedHintRef.current.perModelConfigIds,
   };
 
-  const edits = enabled
-    ? draftScope
-      ? draft.edits
-      : fence.edits
-    : EMPTY_ACP_SESSION_USER_CONFIG_EDITS;
+  const sessionDraftEdits = useMemo(
+    () => readSessionRunConfigDraftEdits(sessionDraft),
+    [sessionDraft]
+  );
+  const landingDraftEdits = useMemo(
+    () =>
+      readChatLandingRunConfigEdits(landingDraft, targetKey, {
+        preferenceRevision,
+        preserveUnsentUserEdits,
+        preferences: effectivePreferences,
+      }),
+    [effectivePreferences, landingDraft, preferenceRevision, preserveUnsentUserEdits, targetKey]
+  );
+
+  const edits = !enabled
+    ? EMPTY_ACP_SESSION_USER_CONFIG_EDITS
+    : storageKind === 'session-draft'
+      ? sessionDraftEdits
+      : storageKind === 'landing-draft'
+        ? landingDraftEdits
+        : fence.edits;
 
   const selection = useMemo<AcpSessionConfigSelectionInputs>(() => {
     const inputs: AcpSessionConfigSelectionInputs = {
@@ -253,120 +293,106 @@ export function useAcpSessionConfigSelectionState({
   }, [edits, effectivePreferences, effectiveRuntimePreferences]);
   const candidates = useMemo(() => buildAcpSessionConfigCandidates(selection), [selection]);
 
-  const selectMode = useCallback((value: string | null) => {
-    setFence((prev) => ({ ...prev, edits: { ...prev.edits, mode: { value } } }));
-  }, []);
-  const selectModel = useCallback((value: string | null) => {
-    setFence((prev) => {
-      const ctx = modelContextRef.current;
-      const outgoingModelId = resolveEditsModelId(
-        prev.edits,
-        ctx.fallbackModelId ?? ctx.resolvedModelId,
-        ctx.modelConfigId
-      );
-      const migrated = migrateFlatPerModelEdits(
-        prev.edits,
-        outgoingModelId,
-        value,
-        ctx.perModelConfigIds
-      );
-      return {
-        ...prev,
-        edits: {
-          ...(prev.edits.mode ? { mode: prev.edits.mode } : {}),
-          model: { value },
-          configOptions: migrated.configOptions,
-          ...(migrated.modelConfigOptions
-            ? { modelConfigOptions: migrated.modelConfigOptions }
-            : {}),
-        },
-      };
-    });
-  }, []);
-  const selectConfigOption = useCallback((configId: string, value: AcpConfigOptionValue) => {
-    setFence((prev) => {
-      const ctx = modelContextRef.current;
-      const modelOptionId = ctx.modelConfigId ?? 'model';
-      if (configId === modelOptionId && typeof value === 'string') {
-        const outgoingModelId = resolveEditsModelId(
-          prev.edits,
-          ctx.fallbackModelId ?? ctx.resolvedModelId,
-          modelOptionId
-        );
-        const migrated = migrateFlatPerModelEdits(
-          prev.edits,
-          outgoingModelId,
-          value,
-          ctx.perModelConfigIds
-        );
-        return {
-          ...prev,
-          edits: {
-            ...(prev.edits.mode ? { mode: prev.edits.mode } : {}),
-            ...(prev.edits.model ? { model: prev.edits.model } : {}),
-            configOptions: { ...migrated.configOptions, [configId]: value },
-            ...(migrated.modelConfigOptions
-              ? { modelConfigOptions: migrated.modelConfigOptions }
-              : {}),
-          },
-        };
-      }
-      if (isPerModelConfigOption(configId, ctx.perModelConfigIds)) {
-        const activeModelId = resolveEditsModelId(prev.edits, ctx.fallbackModelId, modelOptionId);
-        if (activeModelId) {
-          const nextCommon = { ...prev.edits.configOptions };
-          delete nextCommon[configId];
-          return {
-            ...prev,
-            edits: {
-              ...prev.edits,
-              configOptions: nextCommon,
-              modelConfigOptions: {
-                ...prev.edits.modelConfigOptions,
-                [activeModelId]: {
-                  ...prev.edits.modelConfigOptions?.[activeModelId],
-                  [configId]: value,
-                },
-              },
-            },
-          };
+  const landingWriteContextRef = useRef({
+    enabled,
+    draftKey: landingDraftKey,
+    targetKey,
+    preferenceRevision,
+    preserveUnsentUserEdits,
+    preferences: effectivePreferences,
+  });
+  landingWriteContextRef.current = {
+    enabled,
+    draftKey: landingDraftKey,
+    targetKey,
+    preferenceRevision,
+    preserveUnsentUserEdits,
+    preferences: effectivePreferences,
+  };
+
+  const applyEdit = useCallback(
+    (edit: AcpSessionConfigEdit) => {
+      const modelContext = modelContextRef.current;
+      if (storageKind === 'session-draft') {
+        if (leaseSlot.current) {
+          store.set(editSessionRunConfigDraftAtom, {
+            lease: leaseSlot.current,
+            edit,
+            modelContext,
+          });
         }
+        return;
       }
-      return {
+      if (storageKind === 'landing-draft') {
+        const ctx = landingWriteContextRef.current;
+        if (!ctx.enabled || !ctx.draftKey || !ctx.targetKey) return;
+        store.set(updateChatLandingRunConfigDraftAtom, {
+          type: 'edit',
+          draftKey: ctx.draftKey,
+          targetKey: ctx.targetKey,
+          preferenceRevision: ctx.preferenceRevision,
+          preserveUnsentUserEdits: ctx.preserveUnsentUserEdits,
+          preferences: ctx.preferences,
+          edit,
+          modelContext,
+        });
+        return;
+      }
+      setFence((prev) => ({
         ...prev,
-        edits: {
-          ...prev.edits,
-          configOptions: { ...prev.edits.configOptions, [configId]: value },
-        },
-      };
-    });
-  }, []);
-  const replaceConfigOptions = useCallback((values: Record<string, AcpConfigOptionValue>) => {
-    setFence((prev) => ({
-      ...prev,
-      edits: {
-        ...(prev.edits.mode ? { mode: prev.edits.mode } : {}),
-        ...(prev.edits.model ? { model: prev.edits.model } : {}),
-        configOptions: { ...values },
-      },
-    }));
-  }, []);
+        edits: applyAcpSessionUserConfigEdit(prev.edits, edit, modelContext),
+      }));
+    },
+    [leaseSlot, storageKind, store]
+  );
+
+  const selectMode = useCallback(
+    (value: string | null) => applyEdit({ type: 'mode', value }),
+    [applyEdit]
+  );
+  const selectModel = useCallback(
+    (value: string | null) => applyEdit({ type: 'model', value }),
+    [applyEdit]
+  );
+  const selectConfigOption = useCallback(
+    (configId: string, value: AcpConfigOptionValue) =>
+      applyEdit({ type: 'config', configId, value }),
+    [applyEdit]
+  );
+  const captureForSend = useCallback(
+    (inputConfig: AcpSessionConfigPreferences) =>
+      storageKind === 'session-draft'
+        ? captureSessionRunConfigDraftAcceptance(store, leaseSlot.current, inputConfig, {
+            draft: sessionDraft,
+          })
+        : undefined,
+    [leaseSlot, sessionDraft, storageKind, store]
+  );
 
   return {
     selection,
     candidates,
-    appliedTargetKey: draftScope ? targetKey : fence.targetKey,
-    appliedPreferenceRevision: draftScope ? preferenceRevision : fence.preferenceRevision,
-    hasUserEdits:
-      edits.mode !== undefined ||
-      edits.model !== undefined ||
-      Object.keys(edits.configOptions).length > 0 ||
-      Object.keys(edits.modelConfigOptions ?? {}).length > 0,
-    selectMode: draftScope ? draft.selectMode : selectMode,
-    selectModel: draftScope ? draft.selectModel : selectModel,
-    selectConfigOption: draftScope ? draft.selectConfigOption : selectConfigOption,
-    replaceConfigOptions: draftScope ? draft.replaceConfigOptions : replaceConfigOptions,
-    captureForSend: draft.captureForSend,
+    appliedTargetKey:
+      storageKind === 'local'
+        ? fence.targetKey
+        : storageKind === 'session-draft'
+          ? targetKey
+          : enabled
+            ? targetKey
+            : null,
+    appliedPreferenceRevision:
+      storageKind === 'local'
+        ? fence.preferenceRevision
+        : storageKind === 'session-draft'
+          ? preferenceRevision
+          : enabled
+            ? preferenceRevision
+            : null,
+    hasUserEdits: hasAcpSessionConfigEditTableEntries(edits),
+    selectMode,
+    selectModel,
+    selectConfigOption,
+    captureForSend,
   };
 }
 
@@ -387,12 +413,10 @@ export function useResolvedAcpSessionConfigSelection(
   );
   const hintSlot = resolvedHintBySelection.get(selection);
   if (hintSlot) {
-    const genericModel =
-      selectorOptions.modelOptions.length === 0
-        ? selectorOptions.configOptionSelectors.find(
-            (selector) => selector.category === 'model' && selector.type === 'select'
-          )
-        : undefined;
+    const genericModel = findGenericModelSelector(
+      selectorOptions.modelOptions,
+      selectorOptions.configOptionSelectors
+    );
     const genericModelValue = genericModel
       ? resolved.configOptionValues[genericModel.configId]
       : undefined;

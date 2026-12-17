@@ -47,8 +47,8 @@ CLI / QuickTunnelSession
 
 `cloudflared-process.ts` launches the lightweight owner and interprets its typed
 origin/diagnostic/error messages. `cloudflared-worker.ts` releases resources on
-an IPC stop request, parent disconnect or termination signal; `cloudflared-native.ts`
-owns native startup/log parsing and bounded TERM → KILL escalation. There is no
+an IPC stop request, parent disconnect or termination signal, and owns native startup/log
+parsing and bounded TERM → KILL escalation. There is no
 polling, process discovery, persistent PID state, automatic restart or dev-server
 ownership. Session readiness, idle timeout and endpoint credentials stay in the CLI.
 The trade-off is one additional Node process per live tunnel, rather than a shared
@@ -73,7 +73,7 @@ cannot replace the original failure.
 
 ## First public request
 
-`preview-tunnel-dns.ts` queries the configured DNS servers with a private Node
+`preview-tunnel-readiness.ts` queries the configured DNS servers with a private Node
 Resolver, bypassing OS hostname lookup caches. A newly allocated Quick Tunnel
 hostname can initially return NXDOMAIN. Sending it to an HTTP proxy or TUN at
 that point can cache failure long after the tunnel is usable. The startup

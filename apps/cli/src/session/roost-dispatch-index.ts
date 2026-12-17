@@ -5,6 +5,7 @@ import {
   pickDirectoryScalars,
   pickDirectoryInputConfig,
   historyQueryRow,
+  jsonStringifyRoostSafe,
   type SessionEntry,
 } from '@lody/shared/session-data';
 import {
@@ -46,7 +47,7 @@ const toolOwnersTable = 'lody_history_tool_owners_v1';
 const permissionOwnersTable = 'lody_history_permission_owners_v1';
 const outputOwnersTable = 'lody_history_output_owners_v1';
 const systemTurnsTable = 'lody_history_system_turns_v1';
-const encode = (value: unknown) => utf8.encode(JSON.stringify(value));
+const encode = (value: unknown) => utf8.encode(jsonStringifyRoostSafe(value));
 const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 const stale = () =>
   Object.assign(new Error('Roost dispatch projection changed'), { code: 'stale' });
@@ -255,6 +256,22 @@ export class RoostDispatchIndex {
     return this.cached;
   }
 
+  async checkpointAtCursor(cursor: bigint): Promise<RoostDispatchCheckpoint | undefined> {
+    const cursorText = cursor.toString();
+    if (this.cached?.header.cursor === cursorText) return this.cached;
+    const [bytes] = await this.host.readIndex([marker]);
+    if (!bytes) return undefined;
+    let value: unknown;
+    try {
+      value = decode(bytes);
+    } catch {
+      return undefined;
+    }
+    const parsed = headerSchema.safeParse(value);
+    if (!parsed.success || parsed.data.cursor !== cursorText) return undefined;
+    return { header: parsed.data, bytes };
+  }
+
   async checkpoint(cursor: bigint, count: number): Promise<RoostDispatchCheckpoint | undefined> {
     if (this.cached?.header.cursor === cursor.toString() && this.cached.header.count === count)
       return this.cached;
@@ -395,7 +412,7 @@ export class RoostDispatchIndex {
         before &&
         before.position === row.position &&
         sameDispatchEntry(before.entry, row.entry) &&
-        JSON.stringify(before.inspection) === JSON.stringify(row.inspection) &&
+        jsonStringifyRoostSafe(before.inspection) === jsonStringifyRoostSafe(row.inspection) &&
         before.segments.length === row.segments.length &&
         before.segments.every(
           (segment, i) =>

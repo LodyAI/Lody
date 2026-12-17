@@ -21,6 +21,12 @@ const commands = [
     load: async () => (await import('./logout')).logoutCommand,
   },
   {
+    name: 'uninstall',
+    description: 'Remove Lody from this machine; keeps data unless --purge',
+    usage: '[options]',
+    load: async () => (await import('./uninstall')).uninstallCommand,
+  },
+  {
     name: 'start',
     description: 'Start agent service in native mode',
     usage: '[options]',
@@ -52,6 +58,12 @@ const commands = [
     load: async () => (await import('./schedule')).scheduleCommand,
   },
   {
+    name: 'today',
+    description: 'Read, search, export, and edit Today outline notes',
+    usage: '[options] [command] [date]',
+    load: async () => (await import('./today')).todayCommand,
+  },
+  {
     name: 'automation',
     description: 'Wait for a JavaScript condition and continue the registering Session.',
     usage: '[options] [command]',
@@ -62,6 +74,12 @@ const commands = [
     description: 'Sync workspace Loro data to the local cache',
     usage: '[options]',
     load: async () => (await import('./sync')).syncCommand,
+  },
+  {
+    name: 'doctor',
+    description: 'Diagnose local Lody sync logs and runtime health',
+    usage: '[options]',
+    load: async () => (await import('./doctor')).doctorCommand,
   },
   {
     name: 'workspace',
@@ -80,6 +98,12 @@ const commands = [
     description: 'Manage this machine\u2019s DSH Providers',
     usage: '[options] [command]',
     load: async () => (await import('./dsh')).dshCommand,
+  },
+  {
+    name: 'git-host',
+    description: 'Manage Git host instances (gitlab.com and self-hosted GitLab) on this machine',
+    usage: '[options] [command]',
+    load: async () => (await import('./git-host')).gitHostCommand,
   },
   {
     name: 'mcp',

@@ -72,7 +72,9 @@ export const createHomeWeekInputAtom = (userId: string | null) => {
           session.repoFullName ??
           (session.project?.kind === 'github'
             ? session.project.repoFullName
-            : session.project?.githubRepoFullName) ??
+            : session.project?.kind === 'gitlab'
+              ? session.project.remoteRepo.repoPath
+              : session.project?.githubRepoFullName) ??
           null,
       });
     }

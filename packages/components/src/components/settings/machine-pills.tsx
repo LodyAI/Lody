@@ -5,6 +5,11 @@ import { Button } from '@lody/ui/button';
 import { Toggle } from '@lody/ui/toggle';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import {
+  formatCloudMachineDisplayStateShortLabel,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
+import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 
 export type MachinePillItem = {
   id: string;
@@ -15,6 +20,7 @@ export type MachinePillItem = {
   icon?: ReactNode;
   /** Workspace Agents can include private machines without sharing them. */
   private?: boolean;
+  cloudDisplay?: CloudMachineDisplayInfo | null;
 };
 
 /**
@@ -89,13 +95,24 @@ export function MachinePills({
             >
               {pill.icon ? (
                 <span {...stylex.props(styles.glyph)}>{pill.icon}</span>
+              ) : pill.cloudDisplay ? (
+                <CloudMachineStatusIndicator
+                  displayState={pill.cloudDisplay.displayState}
+                  size="xs"
+                />
               ) : pill.online !== undefined ? (
                 <span aria-hidden {...stylex.props(styles.dot, pill.online && styles.dotOnline)} />
               ) : null}
               <span {...stylex.props(styles.label)} title={pill.label}>
                 {pill.label}
               </span>
-              {selected && pill.online === false ? (
+              {pill.cloudDisplay &&
+              (pill.cloudDisplay.displayState === 'provisioning' ||
+                pill.cloudDisplay.displayState === 'error') ? (
+                <span {...stylex.props(styles.meta)}>
+                  {formatCloudMachineDisplayStateShortLabel(pill.cloudDisplay.displayState, t)}
+                </span>
+              ) : selected && pill.online === false ? (
                 <span {...stylex.props(styles.meta)}>
                   {t('workspace.machines.offline', 'Offline')}
                 </span>

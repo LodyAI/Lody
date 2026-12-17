@@ -15,25 +15,21 @@ Sorbet management DTO set, not arbitrary method names. A prepare/execute
 handshake seals both DTO and result to one-time `rpc-secret` keys before they enter the
 shared streams. Encrypted workspaces continue using the owner-verified E2EE path.
 
-### `rpc-secret` versions
+### `rpc-secret`
 
 `rpc-secret` seals Machine RPC secrets that must not sit in plaintext in retained
-streams. v1 (`ECDH-P256-AES-256-GCM`) stays byte for byte as released, because
-released clients and daemons parse it strictly. v2 (`XWING-HPKE-CHACHA20POLY1305`,
-an `@lody/e2ee-core/protocol` X-Wing sealed box) replaces it; the wire layout is
-documented in `packages/shared/src/rpc-secret.ts`.
+streams, using an `@lody/e2ee-core/protocol` X-Wing sealed box
+(`XWING-HPKE-CHACHA20POLY1305`; wire labels `rpc-secret-*-v2`). The P-256 v1 format
+is removed and has no fallback; the layout is documented in
+`packages/shared/src/rpc-secret.ts`.
 
 - A daemon advertises `rpcSecretV2` in `MachineMeta.protocolCapabilities`. A client
-  uses v2 only toward such a daemon and only where the X-Wing WebAssembly module
-  works (`selectRpcSecretVersion`); otherwise v1. A released daemon drops a request
-  it cannot parse without replying, so a client never probes and never retries a
-  business request under the other version.
-- Each direction uses the version of the key it encrypts to. Caller-generated
-  `responseKey`s carry the caller's version. Daemon-generated keys (Sorbet
-  `prepare`, ACP authentication `start`) take the version the request names in
-  `rpcSecretVersion: 2`, a field sent only to daemons advertising `rpcSecretV2`;
-  the client refuses a key of another version.
-- Updated daemons keep answering v1 requests from released clients.
+  calls `requireRpcSecretPeer` before any feature that needs it; a daemon without the
+  capability, or a runtime without the X-Wing WebAssembly module, fails with
+  `rpc_secret_peer_unsupported` ("Update Lody on that machine") and nothing is sent.
+- Caller-generated `responseKey`s are X-Wing keys. Daemon-generated keys (Sorbet
+  `prepare`, ACP authentication `start`) are requested with `rpcSecretVersion: 2`; a
+  daemon refuses either request without it.
 - Encrypted workspaces carry `rpc-secret` only inside `machine/acp-interaction`, whose
   schemas accept v2 alone (`e2eeAcpInteraction` v2); both sides refuse v1. The other
   flows are ordinary-workspace only: `machine/sorbet-control`,
@@ -67,7 +63,8 @@ retained; further overload is logged and left to the caller's timeout/recovery.
 No overload result proves the outcome of an earlier duplicate dispatched write.
 
 The plaintext client repeats a request append after a gateway 502/503/504 only
-for the pure reads `machine/status` and `machine/ping`, using the shared short
+for the pure reads `machine/status`, `machine/ping`, `machine/preview-control`,
+and `session/preview-status`, using the shared short
 backoff in `@lody/shared/transient-gateway` while the request deadline allows.
 Every other method fails at once: a 502/504 can follow an append that was
 delivered, and the plaintext server does not deduplicate requests. The backoff
@@ -150,6 +147,33 @@ the existing identity, membership and metadata guards. Plain acceptance and guid
 application keep their separate contracts. See the
 [owner protocol](../../apps/cli/src/session/README.md#immutable-input-acceptance).
 
+## Ordinary session control
+
+For a Rust host with `verifiedSessionControl: 1`, the CLI sends an ordinary
+`session/cancel`, `session/steer` or `session/withdraw-input` envelope with
+`params = { intent, requestToken }`. The intent is the exact UTF-8 JSON of the
+original envelope, including its parameters. The CLI obtains the existing
+session edit proof for that request ID and SHA-256 of the UTF-8 domain
+`lody.session-control.v1`, one zero byte, then the intent bytes. Only the
+short-lived proof travels over Streams. A proxy would change the signed ID.
+
+For Electron Stop and Steer, main resolves the account and local machine.
+It sends a typed command over authenticated local IPC with
+`verifiedSessionControl: true`. The Node daemon checks workspace access,
+machine capability and ownership, then uses the CLI sender above. Older
+daemons reject the extra field. With the local agent disabled or unavailable,
+the desktop cannot obtain this proof. Never retry a failed handoff unsigned.
+Withdraw remains an invoking-session operation. The desktop has no verified
+invoking Session for a human input.
+
+The Rust receiver checks envelope equality, uses local target metadata for
+`verify-edit`, and requires the verified CLI issuer and requester to match
+the host account and session owner. Withdrawal also binds the invoking
+session to the source machine and checks authorship of the queued input.
+The host records the claim through proof expiry before dispatch, and checks
+the deadline and session again. An unconfirmed result requires observing
+session state. E2EE continues through its separate authenticated transport.
+
 ## Remote lifecycle acknowledgements
 
 For accepted restart/upgrade responses, `settleMachineLifecycleResponse` attempts
@@ -183,10 +207,13 @@ Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
 stable one reuses the warm connection and the cached preflight.
 
-### Foreground input receipt recovery
+### Foreground input and control receipt recovery
 
 The browser dispatcher also renews a response read when an appended
-`accept_input`/`accept_input_and_dispatch` has no response after two seconds.
+`accept_input`/`accept_input_and_dispatch`, `machine/preview-control`,
+`machine/automation-control`, or `session/preview-status` has no response after
+two seconds, and exposes `wake()` so visibility-wake and `online` events can
+proactively abort half-open live reads without dropping pending calls or offsets.
 The shared live-mode policy moves SSE to long-poll; a stalled long-poll connection
 is renewed too. One timer covers overlapping inputs and each pending input gets
 one renewal. Normal replies, request deadlines, owner cancellation and dispatcher

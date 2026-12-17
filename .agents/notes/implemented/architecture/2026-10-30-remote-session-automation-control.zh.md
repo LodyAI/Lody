@@ -8,11 +8,11 @@ Translation: current
 
 ## 摘要
 
-Electron 的 Session 控件通过现有 Machine RPC 上限定范围的操作，管理另一台机器上 Session 的 Automation；远端 Workspace Host 和账本仍是权威。Workspace RPC 无法认证请求中声明的用户，因此每个请求都携带仿照远端 Preview、绑定具体操作的云端证明。机器 owner 以及当前能编辑该 Session 的协作者可以列出、配置和取消；每条命令、读取和交付都以一个经过验证的主体执行，并在生效时重新检查其编辑权限。加密 Workspace 的 RPC 被禁用，因此没有远端控制。
+Electron 与 Web 端的 Session 控件通过现有 Machine RPC 上限定范围的操作，管理另一台机器上 Session 的 Automation；远端 Workspace Host 和账本仍是权威。Workspace RPC 无法认证请求中声明的用户，因此每个请求都携带仿照远端 Preview、绑定具体操作的云端证明。机器 owner 以及当前能编辑该 Session 的协作者可以列出、配置和取消；每条命令、读取和交付都以一个经过验证的主体执行，并在生效时重新检查其编辑权限。加密 Workspace 的 RPC 被禁用，因此没有远端控制。
 
 ## 设计边界
 
-对于支持的明文 Workspace，Session UI 通过 Workspace Machine RPC facade 寻址该 Session 的实际机器。该传输将本机请求送往现有本地 owner，将远端请求送入现有 Streams RPC。目标 daemon 对准确的 Workspace 和 Session 调用已有 Automation Workspace owner；账本、调度、取消和接纳仍由它负责。界面只有 list、settings、configure 和 cancel，并返回有界的公开结果；不通过此界面转发任意 Agent 程序，也不把账本复制到 Workspace 元数据。
+对于支持的明文 Workspace，Session UI 通过 Workspace Machine RPC facade 寻址该 Session 的实际机器。Web 没有本机机器，因此始终走这条远端路径；Electron 把本机上的 Session 留在本机 IPC，本机 CLI 不可达时也是如此。该传输将本机请求送往现有本地 owner，将远端请求送入现有 Streams RPC。目标 daemon 对准确的 Workspace 和 Session 调用已有 Automation Workspace owner；账本、调度、取消和接纳仍由它负责。界面只有 list、settings、configure 和 cancel，并返回有界的公开结果；不通过此界面转发任意 Agent 程序，也不把账本复制到 Workspace 元数据。
 
 目标机器公布带版本的 Automation 控制能力。旧机器显示不支持；离线、超时和结果未知不能显示为空列表或确认成功。修改始终绑定同一个 Session，取消仅能作用于该 Session 的 Wait。写入超时不代表失败，也不能盲目重放；应刷新 owner 状态以确认可观察的结果。可核对的内容由现有 Session 策略和取消语义决定。
 
@@ -20,7 +20,7 @@ Electron 的 Session 控件通过现有 Machine RPC 上限定范围的操作，�
 
 ## 调用者身份
 
-调用者授权遵循[远端 Preview 证明](../../../../apps/cli/src/preview/preview-control-authority.ts)的模式：签名意图绑定请求者、Workspace、机器、Session、准确操作和参数、runtime nonce、请求 ID 和响应公钥。云端签发方从登录会话取得请求者，从不采用请求体中的值；目标 daemon 使用自己的 CLI 凭证核验同一意图，验证方还要求请求者可以使用该机器。Automation 有独立的签发、验证接口、token 版本和密钥域，Preview 证明不能授权 Automation 操作。
+调用者授权遵循[远端 Preview 证明](../../../../apps/cli/src/preview/preview-service.ts)的模式：签名意图绑定请求者、Workspace、机器、Session、准确操作和参数、runtime nonce、请求 ID 和响应公钥。云端签发方从登录会话取得请求者，从不采用请求体中的值；目标 daemon 使用自己的 CLI 凭证核验同一意图，验证方还要求请求者可以使用该机器。Automation 有独立的签发、验证接口、token 版本和密钥域，Preview 证明不能授权 Automation 操作。
 
 [Machine RPC 规则](../../../../packages/loro-streams-rpc/AGENTS.md)明确指出 Workspace RPC 无法认证请求中声明的身份。`verifyMachineAccess` 检查指定用户能否访问机器，不证明请求由该用户发出。Code Collab 信封的内容密钥由 Session ID 派生，不能证明调用者身份。RPC 参数里的 `userId` 不是凭证：验证前目标只检查 Session 是否在本机有效，验证后经验证的请求者必须等于声明的请求者。
 

@@ -238,6 +238,8 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
  * TEMPORARY facade: auxiliary ACP agents become scoped processes once the
  * ACP connection layer is an Effect.
  */
+const sorbetConnectorProcesses = new WeakSet<ChildProcess>();
+
 export async function terminateAcpProcessTree(
   child: ChildProcess,
   options: {
@@ -249,6 +251,10 @@ export async function terminateAcpProcessTree(
     nodeProcess?: NodeProcessApi;
   }
 ): Promise<void> {
+  if (sorbetConnectorProcesses.has(child)) {
+    await closeSorbetConnector(child, options.nodeProcess);
+    return;
+  }
   // Deliver stdin EOF before signalling the process group so stdio ACP adapters
   // that stop child runtimes on `stdin` close (e.g. codex-acp) begin graceful
   // teardown immediately instead of waiting out the SIGTERM grace window.
@@ -331,7 +337,7 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
 };
 
 export type StartLocalAcpAgentOptions = {
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   cliType: AgentConfigCliType;
   agentType: string;
   customAcp?: CustomAcpLaunchSpec;
@@ -482,12 +488,13 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
+    const quotaArgs = ['--print', '/usage', '--output-format', 'json'];
     delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
         command: launch.command,
-        args: ['--print', '/usage', '--output-format', 'json'],
+        args: quotaArgs,
         cwd: os.tmpdir(),
         env,
         timeout: 20_000,
@@ -572,14 +579,22 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
 
 // The connector can start a shared service on a cold launch. EOF disconnects it;
 // fallback signals may target the owned connector PID only, never its Windows process tree.
-async function closeSorbetConnector(proxy: ChildProcess) {
-  proxy.stdin?.end();
+async function closeSorbetConnector(proxy: ChildProcess, nodeProcess?: NodeProcessApi) {
+  try {
+    const stdin = proxy.stdin;
+    if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+      stdin.end();
+    }
+  } catch {
+    /** Best-effort EOF before PID-only termination. */
+  }
   const owned = childTree(proxy);
   await runPromiseSquashedLegacy(
     Effect.gen(function* () {
       if (!(yield* waitUntilGone(owned, 3000)))
         yield* terminateTree(owned, { graceMs: 1000, killWaitMs: 3000 });
-    })
+    }),
+    nodeProcess ? toShared({ nodeProcess }) : undefined
   );
 }
 
@@ -719,8 +734,8 @@ async function startLocalAcpProtocol<T>(
   };
 
   const baseEnv = withoutElectronBootstrapCredentials(
-    options.codexProfile
-      ? codexProfileEnvironment(options.codexProfile.profile, options.env ?? process.env)
+    options.managedProfile
+      ? buildProfileEnvironment(options.managedProfile, options.env ?? process.env)
       : (options.env ?? process.env)
   );
   // Codex CLI reads config from `~/.codex` by default. E2E and title-agent runs use a temporary,
@@ -816,41 +831,43 @@ async function startLocalAcpProtocol<T>(
 
     captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
-    const releaseProfile =
-      options.codexProfile?.profile.profile.mode === 'chatgpt'
-        ? await registerCodexProfileProcess(options.codexProfile.profile)
-        : undefined;
-    let closeBroker: (() => Promise<void>) | undefined;
-    const releaseResources = async () => {
-      await closeBroker?.();
-      await releaseProfile?.();
-    };
+    let preparedLaunch: PreparedProfileLaunch | undefined;
     try {
-      const prepared = options.codexProfile
-        ? await codexProfileSpawnEnvironment(options.codexProfile, envWithAcpStartup)
-        : { env: envWithAcpStartup, close: undefined };
-      closeBroker = prepared.close;
-      if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+      let spawnEnv = envWithAcpStartup;
+      let spawnArgs = [...attemptArgs];
+      if (options.managedProfile) {
+        preparedLaunch = await prepareProfileSpawn(options.managedProfile, envWithAcpStartup, {
+          mode: 'acp',
+          logger: options.logger,
+        });
+        spawnEnv = preparedLaunch.env;
+        spawnArgs = [...preparedLaunch.prependArgs, ...attemptArgs];
+      }
       agentProcess = spawnAcpProcess({
         cliType: options.cliType,
         agentType: options.agentType,
         workdir: options.workdir,
-        env: prepared.env,
+        env: spawnEnv,
         command: launch.command,
-        args: [...attemptArgs],
+        args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
+      if (
+        options.cliType === 'builtin' &&
+        options.agentType === 'sorbet' &&
+        spawnArgs.some((arg) => arg.endsWith('stdio-cli.js'))
+      ) {
+        sorbetConnectorProcesses.add(agentProcess);
+      }
+      preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       agentProcess.once('exit', () => {
-        void releaseResources().catch(() => {});
+        void preparedLaunch?.release();
       });
       agentProcess.once('error', () => {
-        void (
-          agentProcess.pid === undefined ? releaseProfile?.abandonBeforeSpawn() : releaseResources()
-        )?.catch(() => {});
+        void preparedLaunch?.release();
       });
     } catch (error) {
-      await releaseProfile?.abandonBeforeSpawn();
-      await releaseResources();
+      await preparedLaunch?.release();
       // Synchronous spawn failure (e.g. spawnImpl throws). Async ENOENT/EACCES
       // surface later via the startup monitor and are captured in the catch below.
       cleanupCodexHome();
@@ -1087,8 +1104,8 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
   }
 }
 import {
-  codexProfileEnvironment,
-  codexProfileSpawnEnvironment,
-  registerCodexProfileProcess,
-  type CodexProfileExecution,
-} from './codex-profile-runtime';
+  buildProfileEnvironment,
+  prepareProfileSpawn,
+  type ManagedProfileExecution,
+  type PreparedProfileLaunch,
+} from './managed-profile';

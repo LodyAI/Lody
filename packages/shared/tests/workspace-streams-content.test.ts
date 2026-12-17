@@ -5,6 +5,7 @@ import { getWorkspaceFlockDocId } from '../src/workspace-flock';
 import type { MachineId, SessionId, WorkspaceId } from '../src/ids';
 import { getLoroSessionHistoryStreamId } from '../src/loro-streams-routing';
 import {
+  encryptedContentRoom,
   encryptedRoostHistoryRoom,
   encryptedRoostRoom,
   encryptedWorkspaceRoom,
@@ -26,6 +27,14 @@ describe('encrypted workspace room domains', () => {
     expect(() => resolve({ kind: 'flock', flockDocId: 'other:shortcut-index' })).toThrow();
   });
   const workspace = 'room-owner' as WorkspaceId;
+  it('protects the device notes of this workspace only', () => {
+    expect(
+      encryptedWorkspaceRoom(workspace, { kind: 'flock', flockDocId: `${workspace}:dn` })
+    ).toEqual({ resource: `flock:${workspace}:dn`, model: 'flock' });
+    expect(() =>
+      encryptedWorkspaceRoom(workspace, { kind: 'flock', flockDocId: 'other:dn' })
+    ).toThrow('Encrypted workspace room is unavailable');
+  });
   it('rejects other workspaces and all unimplemented Flock domains', () => {
     for (const flockDocId of [
       getMachineFlockDocId('other' as WorkspaceId, 'local' as MachineId),
@@ -55,6 +64,21 @@ describe('encrypted workspace room domains', () => {
       resource: `roost:${workspace}:sh:${sessionId}`,
       model: 'roost',
     });
+    expect(encryptedContentRoom(workspace, { kind: 'roost', streamId })).toEqual({
+      resource: `roost:${workspace}:sh:${sessionId}`,
+      model: 'roost',
+    });
+    expect(encryptedContentRoom(workspace, { kind: 'meta' })).toEqual({
+      resource: 'meta',
+      model: 'flock',
+    });
+    expect(encryptedContentRoom(workspace, { kind: 'doc', docId: 'session-1' })).toEqual({
+      resource: 'doc:session-1',
+      model: 'loro',
+    });
+    expect(() =>
+      encryptedContentRoom(workspace, Object.create({ kind: 'roost', streamId }))
+    ).toThrow('Encrypted workspace room is unavailable');
     expect(encryptedRoostHistoryRoom(workspace, sessionId)).toEqual({
       resource: `roost:${workspace}:sh:${sessionId}`,
       model: 'roost',
@@ -110,12 +134,12 @@ describe('encrypted workspace room domains', () => {
         encryptedRoostRoom(workspace, { kind: 'roost', streamId: invalidStreamId })
       ).toThrow('Encrypted workspace room is unavailable');
     }
-    expect(() =>
-      encryptedRoostHistoryRoom('_bad' as WorkspaceId, sessionId)
-    ).toThrow('Encrypted workspace room is unavailable');
-    expect(() =>
-      encryptedRoostHistoryRoom(workspace, 'bad:session' as SessionId)
-    ).toThrow('Encrypted workspace room is unavailable');
+    expect(() => encryptedRoostHistoryRoom('_bad' as WorkspaceId, sessionId)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
+    expect(() => encryptedRoostHistoryRoom(workspace, 'bad:session' as SessionId)).toThrow(
+      'Encrypted workspace room is unavailable'
+    );
   });
 });
 

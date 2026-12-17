@@ -116,11 +116,23 @@ export function runTurnDiffStoreWorker(): void {
         return;
       }
       if (request.kind === 'snapshot-bytes') {
-        port.postMessage({
-          id: request.id,
-          kind: request.kind,
-          result: store.getSnapshotBytes(request.input),
-        } satisfies TurnDiffWorkerResponse);
+        const result = store.getSnapshotBytes(request.input);
+        const transferList =
+          result.status === 'ready' &&
+          result.bytes.byteOffset === 0 &&
+          result.bytes.byteLength === result.bytes.buffer.byteLength &&
+          result.bytes.byteLength >= 8_192 &&
+          result.bytes.buffer instanceof ArrayBuffer
+            ? [result.bytes.buffer]
+            : undefined;
+        port.postMessage(
+          {
+            id: request.id,
+            kind: request.kind,
+            result,
+          } satisfies TurnDiffWorkerResponse,
+          transferList
+        );
         return;
       }
       if (request.kind === 'earliest-old') {

@@ -7,11 +7,14 @@ export function useDiffViewport({
   paths,
   priorityPath,
   scrollContainer,
+  isPathOpen,
 }: {
   active: boolean;
   paths: readonly string[];
   priorityPath: string | null;
   scrollContainer: HTMLDivElement | null;
+  /** When supplied, collapsed paths stay out of `loadPaths` until opened. */
+  isPathOpen?: (path: string) => boolean;
 }) {
   const nodes = useRef(new Map<string, HTMLDivElement>());
   const observerRef = useRef<IntersectionObserver | null>(null);
@@ -19,6 +22,8 @@ export function useDiffViewport({
   const anchorTargetRef = useRef<((node: HTMLElement) => void) | null>(null);
   const anchorTarget = useCallback((node: HTMLElement) => anchorTargetRef.current?.(node), []);
   const [nearbyPaths, setNearbyPaths] = useState<ReadonlySet<string>>(new Set());
+  const nearbyPathsRef = useRef<ReadonlySet<string>>(nearbyPaths);
+  nearbyPathsRef.current = nearbyPaths;
   const [observing, setObserving] = useState(false);
 
   const registerPath = useCallback((path: string, node: HTMLDivElement | null) => {
@@ -83,13 +88,28 @@ export function useDiffViewport({
       const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 4;
       anchor = undefined;
       fallbackAnchors = [];
-      for (const node of nodes.current.values()) {
-        const bounds = node.getBoundingClientRect();
-        if (bounds.bottom > rect.top && bounds.top < rect.bottom) {
-          const candidate = { node, offset: bounds.top - rect.top };
-          fallbackAnchors.push(candidate);
-          if (!anchor || atBottom) anchor = candidate;
+      const inspectNodes = (iterable: Iterable<HTMLDivElement>) => {
+        for (const node of iterable) {
+          const bounds = node.getBoundingClientRect();
+          if (bounds.bottom > rect.top && bounds.top < rect.bottom) {
+            const candidate = { node, offset: bounds.top - rect.top };
+            fallbackAnchors.push(candidate);
+            if (!anchor || atBottom) anchor = candidate;
+          }
         }
+      };
+      // Check intersection-tracked nearby nodes first to avoid O(N) layout reflows per scroll tick.
+      const nearby = nearbyPathsRef.current;
+      if (nearby.size > 0) {
+        const nearbyNodes: HTMLDivElement[] = [];
+        for (const path of nearby) {
+          const node = nodes.current.get(path);
+          if (node) nearbyNodes.push(node);
+        }
+        inspectNodes(nearbyNodes);
+      }
+      if (!anchor) {
+        inspectNodes(nodes.current.values());
       }
       logDiffPerfLazy('viewport:anchor', () => ({
         path: anchor?.node.dataset.diffPath,
@@ -98,8 +118,20 @@ export function useDiffViewport({
         scrollTop: viewport.scrollTop,
       }));
     };
+    let scrollRafId: number | null = null;
+    const onScroll = () => {
+      if (typeof requestAnimationFrame !== 'function') {
+        captureAnchor();
+        return;
+      }
+      if (scrollRafId !== null) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = null;
+        captureAnchor();
+      });
+    };
     captureAnchor();
-    viewport.addEventListener('scroll', captureAnchor, { passive: true });
+    viewport.addEventListener('scroll', onScroll, { passive: true });
     // Newly loaded overscan files can grow above the viewport by thousands of
     // lines. Preserve the user's visible file, including during worker commits.
     // Native scroll anchoring is disabled on the panel content to avoid applying
@@ -137,7 +169,11 @@ export function useDiffViewport({
     return () => {
       observer.disconnect();
       resizeObserver?.disconnect();
-      viewport.removeEventListener('scroll', captureAnchor);
+      viewport.removeEventListener('scroll', onScroll);
+      if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
       observerRef.current = null;
       resizeObserverRef.current = null;
       anchorTargetRef.current = null;
@@ -153,11 +189,13 @@ export function useDiffViewport({
 
   const loadPaths = useMemo(
     () =>
-      paths.filter(
-        (path, index) =>
-          active && (path === priorityPath || nearbyPaths.has(path) || (!observing && index < 2))
-      ),
-    [active, nearbyPaths, observing, paths, priorityPath]
+      paths.filter((path, index) => {
+        if (!active) return false;
+        if (path === priorityPath) return true;
+        if (isPathOpen && !isPathOpen(path)) return false;
+        return nearbyPaths.has(path) || (!observing && index < 2);
+      }),
+    [active, isPathOpen, nearbyPaths, observing, paths, priorityPath]
   );
   return { loadPaths, registerPath, anchorTarget };
 }

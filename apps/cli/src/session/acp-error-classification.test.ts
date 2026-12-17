@@ -4,6 +4,7 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import {
   ACP_ERROR_CODES,
   classifyCapacityFailure,
+  extractCapacityResetAt,
   getACPErrorUserMessage,
   isAcpSessionStorageIncompatibleError,
   isAuthenticationRequiredACPError,
@@ -351,5 +352,162 @@ describe('ACP error classification', () => {
         hasPromptOutput: true,
       })
     ).toBe(false);
+  });
+
+  it('gates stale ACP prompt recovery on handover and submission outcome boundaries', () => {
+    const disconnectError = {
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { details: 'Connection is disposed.' },
+    };
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        submissionOutcome: { status: 'transport_ambiguous', message: 'Connection is disposed.' },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: false,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(true);
+  });
+
+  it('classifies provider billing exhaustion before auth copy and never terminates the process', () => {
+    // Sorbet forwards upstream billing failures as -32603 data:{code:'model_error'}
+    // with the provider text intact; DeepSeek wraps an empty balance in generic 401 copy.
+    const cases = [
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: {
+          code: 'model_error',
+          message: 'Insufficient Balance: your available balance is insufficient',
+        },
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'API Error: 402 payment required: credit balance too low',
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'error code: 402 - insufficient balance',
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'You exceeded your current quota: billing hard limit reached',
+      },
+    ];
+    for (const error of cases) {
+      const parsed = parseACPError(error);
+      if (!parsed) throw new Error('expected ACP error to parse');
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_billing_exhausted');
+      expect(shouldTerminateOnACPError(parsed, 'acp_billing_exhausted')).toBe(false);
+    }
+  });
+
+  it('prefers structured billing_exhausted and quota_exhausted codes over text', () => {
+    const billing = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'billing_exhausted', message: 'anything' },
+    });
+    const quota = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'quota_exhausted', message: 'anything' },
+    });
+    if (!billing || !quota) throw new Error('expected ACP errors to parse');
+    expect(mapACPErrorToFailureReason(billing)).toBe('acp_billing_exhausted');
+    expect(mapACPErrorToFailureReason(quota)).toBe('acp_quota_exhausted');
+    expect(shouldTerminateOnACPError(quota, 'acp_quota_exhausted')).toBe(false);
+  });
+
+  it('maps codex usage-limit evidence to quota exhaustion', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { codexErrorInfo: 'usageLimitExceeded' },
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_quota_exhausted');
+  });
+
+  it('keeps overloaded capacity classified as overload rather than quota', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { codexErrorInfo: 'serverOverloaded' },
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_provider_overloaded');
+  });
+
+  it('does not read ordinary 429 rate-limit copy as billing or quota exhaustion', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'API Error: 429 rate limit reached, please slow down',
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_internal_error');
+  });
+
+  it('extracts structured quota reset instants ahead of provider copy', () => {
+    const structured = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'quota_exhausted', resetAtEpochSeconds: 1_900_000_000 },
+    });
+    expect(structured).toBe(new Date(1_900_000_000 * 1000).toISOString());
+
+    const capacityWait = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { 'sorbet.dev/capacityWait': { resumeAtEpochMs: 1_900_000_000_000 } },
+    });
+    expect(capacityWait).toBe(new Date(1_900_000_000_000).toISOString());
+
+    const isoCopy = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'usage limit exceeded, resets at 2033-02-03T04:05:00Z',
+    });
+    expect(isoCopy).toBe('2033-02-03T04:05:00.000Z');
+
+    const noReset = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'quota exhausted, try again later',
+    });
+    expect(noReset).toBeUndefined();
   });
 });

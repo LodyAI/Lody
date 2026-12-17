@@ -2,18 +2,33 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  installSorbetEsbuildBinary,
+  installSorbetTargetBinaries,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedNodePtyBinding,
-  installEmbeddedSqliteBinding
+  installEmbeddedSqliteBinding,
+  sqlitePrebuildFileName
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
+import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
 // electron-builder Arch enum (electron-builder/out/index Arch).
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
+
+// Extend the normalized root filter. A platform-specific files list creates a
+// second app matcher that can bypass the root exclusions and collect dist/.
+export function selectMainSqlitePrebuild(config, target) {
+  const root = config.files.find((set) => !set.from && !set.to)
+  const prefix = '!node_modules/better-sqlite3/prebuilds/!('
+  // A single builder invocation can reuse this config for several targets.
+  root.filter = [
+    ...root.filter.filter((pattern) => !pattern.startsWith(prefix)),
+    `${prefix}${sqlitePrebuildFileName(target)})`
+  ]
+}
 
 /**
  * Swaps the embedded CLI native bindings to the packaging target's
@@ -48,10 +63,16 @@ export default async function beforePack(context) {
     }
     console.log(`[icon.icns] validated ${path.basename(icnsPath)}`)
   }
-  installSorbetEsbuildBinary({ platform, arch: archName })
+  installSorbetTargetBinaries({ platform, arch: archName })
+  selectMainSqlitePrebuild(context.packager.config, { platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
   installEmbeddedKeyringBinding({ platform, arch: archName })
   installEmbeddedEsbuildBinary({ platform, arch: archName })
+  installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })
+  const rustStage = stageRustCliBinaryForTarget({ platform, arch: archName })
+  if (rustStage.staged) {
+    console.log(`[rust-cli] staged ${rustStage.binaryName} (${platform}-${archName})`)
+  }
 }

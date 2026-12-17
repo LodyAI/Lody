@@ -24,10 +24,7 @@ const result = await Effect.runPromise(
         path: file('receive'),
         mode: 'open',
         genesis: f.context.genesis,
-        signer: {
-          publicKey: f.owner.publicKey,
-          sign: () => Effect.fail(new ContentError({ code: 'bad-signature' })),
-        },
+        signer: { publicKey: f.owner.publicKey },
         ledgerSigner: {
           deviceId: f.owner.ledgerSigner.deviceId,
           keyBundle: f.owner.ledgerSigner.keyBundle,

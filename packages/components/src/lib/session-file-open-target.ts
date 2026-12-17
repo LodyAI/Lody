@@ -127,7 +127,8 @@ export function resolveSessionFileOpenTarget(
     };
   }
 
-  let sourcePath = input.rawPath;
+  const parsedInput = parseMarkdownAgentFileHref(input.rawPath);
+  let sourcePath = parsedInput?.filePath ?? input.rawPath;
   try {
     sourcePath = decodeURIComponent(sourcePath);
   } catch {

@@ -1,43 +1,35 @@
 import { z } from 'zod';
-import {
-  PreviewControlIntentSchema,
-  type PreviewControlIntent,
-  type PreviewControlProof,
-} from '@lody/shared';
+import * as S from '@lody/shared';
 import { requireCloudAuthBaseUrl } from './cloud-http-port';
 
-const TokenResponse = z
+const TokenResp = z
   .object({ requestToken: z.string().min(1), requesterUserId: z.string().min(1) })
   .strict();
 
 export async function mintPreviewControlProof(
-  intent: PreviewControlIntent,
+  intent: S.PreviewControlIntent,
   sessionToken: string | null
-): Promise<PreviewControlProof> {
+): Promise<S.PreviewControlProof> {
   const baseUrl = requireCloudAuthBaseUrl('remotePreview');
   if (!sessionToken) throw new Error('Sign in before managing a remote preview.');
-  const { requesterUserId, ...request } = PreviewControlIntentSchema.parse(intent);
-  const response = await fetch(new URL('/api/session-preview/request-token', baseUrl), {
+  const { requesterUserId, ...req } = S.PreviewControlIntentSchema.parse(intent);
+  const res = await fetch(new URL('/api/session-preview/request-token', baseUrl), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
-    body: JSON.stringify(request),
+    body: JSON.stringify(req),
     signal: AbortSignal.timeout(10_000),
   });
-  if (
-    response.status === 400 &&
-    (intent.operation.action === 'ios-simulator' ||
-      intent.operation.action === 'android-emulator' ||
-      (intent.operation.action === 'revoke' && intent.operation.stopProcess === true))
-  )
+  const op = intent.operation;
+  const newer =
+    op.action === 'ios-simulator' ||
+    op.action === 'android-emulator' ||
+    (op.action === 'revoke' && op.stopProcess);
+  if (res.status === 400 && newer)
     throw new Error(
       'Preview authorization failed (400): the Cloud authorization service rejected the validated preview control protocol. Update the connected Cloud backend to the matching version.'
     );
-  if (!response.ok) throw new Error(`Preview authorization failed (${response.status}).`);
-  const token = TokenResponse.parse(await response.json());
-  if (token.requesterUserId !== requesterUserId) throw new Error('Preview user identity changed.');
-  return {
-    runtimeNonce: intent.runtimeNonce,
-    requestId: intent.requestId,
-    requestToken: token.requestToken,
-  };
+  if (!res.ok) throw new Error(`Preview authorization failed (${res.status}).`);
+  const { requestToken, requesterUserId: respUser } = TokenResp.parse(await res.json());
+  if (respUser !== requesterUserId) throw new Error('Preview user identity changed.');
+  return { runtimeNonce: intent.runtimeNonce, requestId: intent.requestId, requestToken };
 }

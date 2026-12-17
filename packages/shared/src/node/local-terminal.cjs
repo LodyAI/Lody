@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { getInstallationProfile, getLodyDataDir } = require('./installation-profile.cjs');
@@ -40,6 +41,29 @@ function getLocalTerminalSocketPath(platform) {
   return socketPath;
 }
 
+function resolveLocalTerminalSocketPath(
+  platform,
+  runFilePath = path.join(getLodyDataDir(platform), 'run', 'daemon.json')
+) {
+  try {
+    const raw = fs.readFileSync(runFilePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.terminalSocketPath === 'string' &&
+      parsed.terminalSocketPath.trim().length > 0
+    ) {
+      return parsed.terminalSocketPath.trim();
+    }
+  } catch {
+    // Missing/unreadable run file or older Node run file without terminalSocketPath.
+  }
+  return getLocalTerminalSocketPath(platform);
+}
+
 module.exports = {
   getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath,
 };

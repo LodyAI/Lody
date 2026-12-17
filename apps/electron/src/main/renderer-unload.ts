@@ -1,6 +1,11 @@
 import { dialog, type BrowserWindow } from 'electron'
 import { translateAppText as t } from './menu'
-import { getMainWindow, productWindows, setAppQuitting } from './window-state'
+import {
+  getMainWindow,
+  isOwnedCompanionWindow,
+  productWindows,
+  setAppQuitting
+} from './window-state'
 
 /** Windows closing for app quit; a Stay answer settles the request as kept. */
 type QuitClose = {
@@ -97,9 +102,9 @@ export async function closeProductWindowsForQuit(
   reportUnconfirmed: () => void = () => {}
 ): Promise<boolean> {
   const main = getMainWindow()
-  const windows = [...productWindows].sort(
-    (left, right) => Number(left === main) - Number(right === main)
-  )
+  const windows = [...productWindows]
+    .filter((window) => !isOwnedCompanionWindow(window))
+    .sort((left, right) => Number(left === main) - Number(right === main))
   // Hide-on-close handlers must let quit closes through.
   setAppQuitting(true)
   for (const window of windows) {

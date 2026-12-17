@@ -7,7 +7,7 @@ import {
   shouldSampleEvent,
   type TelemetryNativePlatform,
   type TelemetryPlatform,
-} from '@lody/shared';
+} from '@lody/shared/analytics';
 import { readNativeAppInfo } from './native-app-info';
 import { isNativeAppShell } from './native-platform';
 
@@ -27,9 +27,14 @@ export { POSTHOG_PROPERTY_DENYLIST };
 // must exclude the reserved keys.
 const POSTHOG_RESERVED_PROPERTY_KEYS = new Set<string>(['token', 'api_key']);
 
-export const POSTHOG_INIT_PROPERTY_DENYLIST: string[] = POSTHOG_PROPERTY_DENYLIST.filter(
-  (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
-);
+let posthogInitPropertyDenylist: string[] | undefined;
+
+export function getPostHogInitPropertyDenylist(): string[] {
+  posthogInitPropertyDenylist ??= POSTHOG_PROPERTY_DENYLIST.filter(
+    (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
+  );
+  return posthogInitPropertyDenylist;
+}
 
 export type PostHogAnalyticsProperties = Record<string, unknown>;
 
@@ -162,15 +167,20 @@ export function detectTelemetryPlatform(): {
   return { platform: 'web' };
 }
 
-const POSTHOG_PROPERTY_DENYLIST_KEYS = new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+let posthogPropertyDenylistKeys: ReadonlySet<string> | undefined;
+const getPostHogPropertyDenylistKeys = (): ReadonlySet<string> => {
+  posthogPropertyDenylistKeys ??= new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+  return posthogPropertyDenylistKeys;
+};
 
 export function sanitizePostHogProperties(
   properties: PostHogAnalyticsProperties | null | undefined
 ): PostHogAnalyticsProperties {
   if (!properties) return {};
+  const denylist = getPostHogPropertyDenylistKeys();
   const safe: PostHogAnalyticsProperties = {};
   for (const [key, value] of Object.entries(properties)) {
-    if (value === undefined || POSTHOG_PROPERTY_DENYLIST_KEYS.has(key)) continue;
+    if (value === undefined || denylist.has(key)) continue;
     safe[key] = value;
   }
   return safe;

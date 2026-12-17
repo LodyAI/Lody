@@ -6,13 +6,9 @@ import {
   createRpcSecretRecipient,
   getAutomationResponseSecretContext,
   getIosSimulatorViewerSecretContext,
-  selectRpcSecretVersion,
+  requireRpcSecretPeer,
 } from '../src/rpc-secret';
-import {
-  RpcSecretEnvelopeSchema,
-  RpcSecretPublicKeySchema,
-  rpcSecretKeyVersion,
-} from '@lody/shared';
+import {} from '@lody/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
@@ -30,7 +26,7 @@ import type {
   MachineAcpCapabilitiesRefreshResponse,
   MachineId,
   MachinePingResponse,
-  RpcSecretPublicKey,
+  RpcSecretPublicKeyV2,
   SessionForkSpec,
   SessionForkResponse,
   SessionId,
@@ -40,6 +36,7 @@ import type {
 } from '@lody/shared';
 import { LoroStreamsTokenAuthError } from '@lody/shared';
 import {
+  createEncryptedCodeCollabV2RpcResponseMeasurer,
   decryptCodeCollabV2RpcPayload,
   encryptCodeCollabV2RpcPayload,
   encryptRpcSecret,
@@ -914,14 +911,15 @@ describe('LoroStreamsMachineRpcServer', () => {
   });
 
   it.each([
-    'session/preview-create',
-    'session/preview-status',
-    'session/preview-revoke',
-    'ios-simulator/control',
-  ])(
-    'rejects missing or malformed proof without dispatching %s or logging its secret',
-    async (method) => {
+    ['session/preview-create', false],
+    ['session/preview-status', false],
+    ['session/preview-revoke', false],
+    ['ios-simulator/control', true],
+  ] as const)(
+    'rejects malformed proof (and missing proof when required) without dispatching %s or logging its secret',
+    async (method, requiresProof) => {
       const fake = createFakeStreamClient();
+      const expectedWarnings = requiresProof ? 2 : 1;
       let signalLogged = () => {};
       const logged = new Promise<void>((resolve) => {
         signalLogged = resolve;
@@ -933,7 +931,7 @@ describe('LoroStreamsMachineRpcServer', () => {
           ...createSilentLogger(),
           warn: (message) => {
             warnings.push(message);
-            if (warnings.length === 2) signalLogged();
+            if (warnings.length === expectedWarnings) signalLogged();
           },
         },
         workspaceId: 'workspace-1' as WorkspaceId,
@@ -947,8 +945,11 @@ describe('LoroStreamsMachineRpcServer', () => {
         controlIosSimulator: handler,
       });
       const target = { protocol: 'http', host: '127.0.0.1', port: 5173 };
+      const invalidProofs = requiresProof
+        ? [undefined, { ...previewProof, requestId: 'invalid' }]
+        : [{ ...previewProof, requestId: 'invalid' }];
       fake.pushBatch({
-        messages: [undefined, { ...previewProof, requestId: 'invalid' }].map((proof) => ({
+        messages: invalidProofs.map((proof) => ({
           jsonrpc: '2.0',
           id: 'invalid-preview',
           method,
@@ -987,6 +988,72 @@ describe('LoroStreamsMachineRpcServer', () => {
         expect(fake.appended).toEqual([]);
         expect(warnings.join(' ')).toContain('[REDACTED PREVIEW CONTROL]');
         expect(warnings.join(' ')).not.toContain(previewProof.requestToken);
+      } finally {
+        server.stop();
+      }
+    }
+  );
+
+  it.each(['session/preview-create', 'session/preview-status', 'session/preview-revoke'] as const)(
+    'dispatches direct %s without a preview control proof',
+    async (method) => {
+      const fake = createFakeStreamClient();
+      const target = { protocol: 'http', host: '127.0.0.1', port: 5173 };
+      const handler = vi.fn(async () => ({
+        type: `${method}_response`,
+        sessionId: 'session-1',
+        success: true,
+      }));
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        streamClient: fake.streamClient,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        createSessionPreview: handler as never,
+        getSessionPreviewStatus: handler as never,
+        revokeSessionPreview: handler as never,
+      });
+      fake.pushBatch({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: `direct-${method}`,
+            method,
+            rpcVersion: '1',
+            workspaceId: 'workspace-1',
+            machineId: 'machine-1',
+            replyTo: 'workspace-1:rpc:res:machine-1',
+            sentAt: Date.now(),
+            expiresAt: Date.now() + 5000,
+            params: {
+              sessionId: 'session-1',
+              requestedByUserId: 'user-1',
+              ...(method === 'session/preview-create'
+                ? {
+                    target,
+                    approval: {
+                      source: 'browser_address',
+                      targetClass: 'loopback',
+                      target,
+                      confirmedByUserId: 'user-1',
+                      confirmedAt: 1000,
+                    },
+                  }
+                : {}),
+            },
+          },
+        ],
+        nextOffset: '1',
+        upToDate: true,
+      });
+      await server.start();
+      try {
+        await vi.waitFor(() => {
+          expect(handler).toHaveBeenCalledTimes(1);
+          expect(fake.appended).toHaveLength(1);
+        });
       } finally {
         server.stop();
       }
@@ -1412,6 +1479,7 @@ describe('LoroStreamsMachineRpcServer', () => {
             requestId: 'auth-claude',
             action: 'start',
             configId,
+            rpcSecretVersion: 2,
           },
         },
       ],
@@ -1425,8 +1493,8 @@ describe('LoroStreamsMachineRpcServer', () => {
     const authorizationProgress = (
       fake.appended[0]!.value as {
         result: {
-          authorizationCodePublicKey: RpcSecretPublicKey;
-          authenticationInputPublicKey?: RpcSecretPublicKey;
+          authorizationCodePublicKey: RpcSecretPublicKeyV2;
+          authenticationInputPublicKey?: RpcSecretPublicKeyV2;
         };
       }
     ).result;
@@ -1510,6 +1578,7 @@ describe('LoroStreamsMachineRpcServer', () => {
             requestId: 'auth-antigravity',
             action: 'start',
             configId,
+            rpcSecretVersion: 2,
           },
         },
       ],
@@ -3453,6 +3522,7 @@ describe('LoroStreamsMachineRpcServer', () => {
               requestId: 'auth-1',
               action: 'start',
               configId,
+              rpcSecretVersion: 2,
               ...(methodId === undefined ? {} : { methodId }),
             },
           },
@@ -4800,8 +4870,7 @@ it('admits a session-only read proof without lending it to another session or wr
   }
 });
 
-it('preserves encrypted point-in-time history semantics through the real feature adapter without entering writes', async () => {
-  const observed: string[] = [];
+it('rejects removed encrypted session/history-read feature queries', async () => {
   const server = new LoroStreamsMachineRpcServer({
     workspaceId: 'workspace' as WorkspaceId,
     machineId: 'machine' as MachineId,
@@ -4809,127 +4878,36 @@ it('preserves encrypted point-in-time history semantics through the real feature
     logger: createSilentLogger(),
     getMachineStatus: vi.fn(),
     refreshMachineAcpCapabilities: vi.fn(),
-    resolveSessionHistoryOwnerSessionId: async (id) => id,
-    readSessionHistory: async ({ sessionId, query }) => {
-      observed.push(query.kind);
-      return {
-        type: 'session/history-read_response',
-        sessionId,
-        success: true,
-        historyRevision: 1,
-        historyCount: 0,
-        result: { state: 'ready', checkpoint: 'next', ids: [] },
-      };
-    },
-    writeSessionHistory: async () => {
-      throw new Error('history read started a write');
-    },
   });
   try {
-    const result = await server.readFeatureQuery(
-      {
-        method: 'session/history-read',
-        machineId: 'machine',
-        workspaceId: 'workspace',
-        params: {
-          sessionId: 'root' as SessionId,
-          query: { kind: 'readChanges', checkpoint: 'previous' },
-        },
-      },
-      {
-        requestId: 'synthetic',
-        expiresAt: 1000,
-        signal: new AbortController().signal,
-        authority: { isCurrent: () => true, signal: new AbortController().signal },
-      }
-    );
-    expect(result).toMatchObject({
-      ok: true,
-      result: {
-        type: 'session/history-read_response',
-        success: true,
-        result: { checkpoint: 'next' },
-      },
-    });
-    expect(observed).toEqual(['readChanges']);
+    await expect(
+      server.readFeatureQuery(
+        {
+          method: 'session/history-read',
+          machineId: 'machine',
+          workspaceId: 'workspace',
+          params: {
+            sessionId: 'root' as SessionId,
+            query: { kind: 'readChanges', checkpoint: 'previous' },
+          },
+        } as never,
+        {
+          requestId: 'synthetic',
+          expiresAt: 1000,
+          signal: new AbortController().signal,
+          authority: { isCurrent: () => true, signal: new AbortController().signal },
+        }
+      )
+    ).rejects.toThrow();
   } finally {
     server.stop();
   }
 });
 
-it('drops encrypted history when authority is withdrawn during an in-flight read', async () => {
-  let current = true;
-  const observed: string[] = [];
-  const server = new LoroStreamsMachineRpcServer({
-    workspaceId: 'workspace' as WorkspaceId,
-    machineId: 'machine' as MachineId,
-    now: () => 1,
-    logger: createSilentLogger(),
-    getMachineStatus: vi.fn(),
-    refreshMachineAcpCapabilities: vi.fn(),
-    resolveSessionHistoryOwnerSessionId: async (id) => id,
-    readSessionHistory: async ({ sessionId, query }) => {
-      observed.push(query.kind);
-      current = false;
-      return {
-        type: 'session/history-read_response',
-        sessionId,
-        success: true,
-        historyRevision: 1,
-        historyCount: 0,
-        result: { state: 'ready', checkpoint: 'next', ids: [] },
-      };
-    },
-    writeSessionHistory: async () => {
-      throw new Error('history read started a write');
-    },
-  });
-  try {
-    const result = await server.readFeatureQuery(
-      {
-        method: 'session/history-read',
-        machineId: 'machine',
-        workspaceId: 'workspace',
-        params: {
-          sessionId: 'root' as SessionId,
-          query: { kind: 'readChanges', checkpoint: 'previous' },
-        },
-      },
-      {
-        requestId: 'synthetic',
-        expiresAt: 1000,
-        signal: new AbortController().signal,
-        authority: { isCurrent: () => current, signal: new AbortController().signal },
-      }
-    );
-    expect(result).toMatchObject({ ok: false, code: 'session_history_read_denied' });
-    expect(JSON.stringify(result)).not.toContain('checkpoint');
-    expect(observed).toEqual(['readChanges']);
-  } finally {
-    server.stop();
-  }
-});
-
-describe('rpc-secret v2 across released and updated peers in ordinary workspaces', () => {
+describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
   const workspaceId = 'workspace-1' as WorkspaceId;
   const machineId = 'machine-1' as MachineId;
   const updatedMachine = { rpcSecretV2: 1 };
-  const releasedSorbetRequest = z.discriminatedUnion('action', [
-    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
-    z
-      .object({
-        action: z.literal('execute'),
-        requestId: z.string().uuid(),
-        runtimeNonce: z.string().uuid(),
-        operationEnvelope: RpcSecretEnvelopeSchema,
-        responseKey: RpcSecretPublicKeySchema,
-      })
-      .strict(),
-  ]);
-  const releasedAutomationPayload = z
-    .object({ responseKey: RpcSecretPublicKeySchema })
-    .passthrough();
-
   const wire = () => {
     const requests = createFakeStreamClient();
     const responses = createFakeStreamClient();
@@ -4956,23 +4934,63 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
   afterEach(() => setXWingHpkeWasmEnabled(true));
 
   const cases = [
-    { name: 'updated client and machine', caps: updatedMachine, wasm: true, released: false, v: 2 },
-    {
-      name: 'updated client without WebAssembly',
-      caps: updatedMachine,
-      wasm: false,
-      released: false,
-      v: 1,
-    },
-    { name: 'updated client, released machine', caps: {}, wasm: true, released: false, v: 1 },
-    {
-      name: 'released client, updated machine',
-      caps: updatedMachine,
-      wasm: true,
-      released: true,
-      v: 1,
-    },
+    { name: 'updated client and machine', caps: updatedMachine, wasm: true, v: 2 },
   ] as const;
+
+  it('carries an Agent change and its outcome sealed, and repeats it when the answer is lost', async () => {
+    const { sent, replies, serverStream, clientStream } = wire();
+    const operation = {
+      action: 'save' as const,
+      operationId: '00000000-0000-4000-8000-000000000001',
+      expectedRevision: null,
+      config: {
+        id: 'agent-1',
+        machineId,
+        name: 'Synthetic Agent',
+        cliType: 'builtin' as const,
+        agentType: 'claude',
+        env: { ANTHROPIC_API_KEY: 'synthetic-key-never-valid' },
+      },
+    };
+    const applied: unknown[] = [];
+    const deps = {
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+    };
+    const server = new LoroStreamsMachineRpcServer({
+      ...deps,
+      controlAgentConfig: async (received) => {
+        applied.push(received);
+        if (applied.length === 1) throw new Error('synthetic-key-never-valid');
+        return { ok: true, id: 'agent-1', revision: 1 };
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      expect(await client.requestMachineAgentConfig(operation)).toEqual({
+        ok: true,
+        id: 'agent-1',
+        revision: 1,
+      });
+      expect(applied).toEqual([operation, operation]);
+      const all = JSON.stringify([sent, replies]);
+      expect(all).toContain('machine/agent-config');
+      expect(all).not.toContain('synthetic-key-never-valid');
+      expect(all).not.toContain('Synthetic Agent');
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
 
   it.each(cases)('Sorbet control round-trips both directions: $name', async (scenario) => {
     setXWingHpkeWasmEnabled(scenario.wasm);
@@ -4993,16 +5011,14 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     });
     await server.start();
     try {
-      const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
-      expect(version).toBe(scenario.v);
       const requestId = crypto.randomUUID();
       const prepared = await client.requestMachineSorbetControl({
         action: 'prepare',
         requestId,
-        ...(version === 2 ? { rpcSecretVersion: 2 as const } : {}),
+        rpcSecretVersion: 2 as const,
       });
       if (prepared?.action !== 'prepare') throw new Error('not prepared');
-      expect(rpcSecretKeyVersion(prepared.operationPublicKey)).toBe(scenario.v);
+      expect(prepared.operationPublicKey.type).toBe('rpc-secret-public-key-v2');
       const context = JSON.stringify([
         'machine/sorbet-control',
         workspaceId,
@@ -5010,7 +5026,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         requestId,
         prepared.runtimeNonce,
       ]);
-      const responseRecipient = await createRpcSecretRecipient(version);
+      const responseRecipient = await createRpcSecretRecipient();
       const executed = await client.requestMachineSorbetControl({
         action: 'execute',
         requestId,
@@ -5028,19 +5044,92 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
       );
 
       const all = JSON.stringify([sent, replies]);
-      if (scenario.v === 1) {
-        for (const request of sent)
-          expect(releasedSorbetRequest.safeParse(request.params).success).toBe(true);
-        expect(all).not.toContain('-v2');
-      } else {
-        expect(all).not.toContain('rpc-secret-public-key-v1');
-        expect(all).not.toContain('rpc-secret-envelope-v1');
-      }
+      expect(all).not.toContain('rpc-secret-public-key-v1');
+      expect(all).not.toContain('rpc-secret-envelope-v1');
     } finally {
       client.stop();
       server.stop();
     }
   });
+
+  it.each([{ name: 'v2 envelope', caps: updatedMachine, wasm: true, v: 2 as const }])(
+    'Sorbet control delivers large remote model catalogs (>30 KB) without dropping the reply: $name',
+    async (scenario) => {
+      setXWingHpkeWasmEnabled(scenario.wasm);
+      const largeModels = Array.from({ length: 240 }, (_, index) => ({
+        selector: `gateway/enterprise-model-${index}`,
+        providerId: 'gateway',
+        modelId: `enterprise-model-${index}`,
+        displayName: `Enterprise Reasoning Model ${index} (200K Context Window)`,
+      }));
+      const { serverStream, clientStream } = wire();
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId,
+        machineId,
+        streamClient: serverStream,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        controlSorbet: async () => ({
+          type: 'sorbet/models-list',
+          models: largeModels,
+        }),
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId,
+        streamClient: clientStream,
+      });
+      await server.start();
+      try {
+        const requestId = crypto.randomUUID();
+        const prepared = await client.requestMachineSorbetControl({
+          action: 'prepare',
+          requestId,
+          rpcSecretVersion: 2 as const,
+        });
+        if (prepared?.action !== 'prepare') throw new Error('not prepared');
+        const context = JSON.stringify([
+          'machine/sorbet-control',
+          workspaceId,
+          machineId,
+          requestId,
+          prepared.runtimeNonce,
+        ]);
+        const responseRecipient = await createRpcSecretRecipient();
+        const executed = await client.requestMachineSorbetControl({
+          action: 'execute',
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope: await encryptRpcSecret(
+            prepared.operationPublicKey,
+            JSON.stringify({ method: 'sorbet/models-list', params: { configId } }),
+            context
+          ),
+          responseKey: responseRecipient.publicKey,
+        });
+        if (executed?.action !== 'execute') throw new Error('not executed');
+        expect(JSON.stringify(executed.resultEnvelope).length).toBeGreaterThan(36_000);
+        const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+        const decrypted = JSON.parse(
+          await responseRecipient.decrypt(
+            executed.resultEnvelope,
+            context,
+            SorbetRemoteResultEnvelopeSchema
+          )
+        );
+        expect(decrypted).toEqual({
+          result: {
+            type: 'sorbet/models-list',
+            models: largeModels,
+          },
+        });
+      } finally {
+        client.stop();
+        server.stop();
+      }
+    }
+  );
 
   it.each(cases)(
     'ACP authorization code reaches the machine (request direction): $name',
@@ -5090,18 +5179,16 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
       });
       await server.start();
       try {
-        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
         let advertised: (value: unknown) => void = () => {};
         const keyAdvertised = new Promise((resolve) => (advertised = resolve));
         const started = client.requestMachineAcpAuthenticate({
           requestId: 'auth-1',
           action: 'start',
           configId,
-          rpcSecretVersion: version,
           onProgress: (progress) => advertised(progress.authorizationCodePublicKey),
         });
-        const key = (await keyAdvertised) as Parameters<typeof rpcSecretKeyVersion>[0];
-        expect(rpcSecretKeyVersion(key)).toBe(scenario.v);
+        const key = (await keyAdvertised) as { type: string };
+        expect(key.type).toBe('rpc-secret-public-key-v2');
         await client.requestMachineAcpAuthenticate({
           requestId: 'auth-1-code',
           action: 'submit-code',
@@ -5112,15 +5199,14 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         releaseStart();
         await started;
         const start = sent.find((request) => request.method === 'machine/acp-authenticate');
-        expect(start?.params).toEqual(
-          scenario.v === 2
-            ? { requestId: 'auth-1', action: 'start', configId, rpcSecretVersion: 2 }
-            : { requestId: 'auth-1', action: 'start', configId }
-        );
+        expect(start?.params).toEqual({
+          requestId: 'auth-1',
+          action: 'start',
+          configId,
+          rpcSecretVersion: 2,
+        });
         expect(JSON.stringify(sent)).not.toContain('browser-returned-code');
-        expect(JSON.stringify(sent)).toContain(
-          scenario.v === 2 ? 'rpc-secret-envelope-v2' : 'rpc-secret-envelope-v1'
-        );
+        expect(JSON.stringify(sent)).toContain('rpc-secret-envelope-v2');
       } finally {
         releaseStart();
         client.stop();
@@ -5156,8 +5242,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
       });
       await server.start();
       try {
-        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
-        const responseRecipient = await createRpcSecretRecipient(version);
+        const responseRecipient = await createRpcSecretRecipient();
         expect(
           await client.requestSessionAutomationControl({
             sessionId: 'session-1',
@@ -5172,7 +5257,9 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
           sent[0]!.params as CodeCollabV2RpcContentEnvelope,
           'session-1'
         );
-        expect(releasedAutomationPayload.safeParse(payload).success).toBe(scenario.v === 1);
+        expect((payload as { responseKey: { type: string } }).responseKey.type).toBe(
+          'rpc-secret-public-key-v2'
+        );
       } finally {
         client.stop();
         server.stop();
@@ -5225,8 +5312,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
       });
       await server.start();
       try {
-        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
-        const ios = await createRpcSecretRecipient(version);
+        const ios = await createRpcSecretRecipient();
         expect(
           await client.requestIosSimulatorControl({
             sessionId: 'session-1',
@@ -5236,7 +5322,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
             responseRecipient: ios,
           })
         ).toMatchObject({ preview: { phase: 'ready', viewerUrl } });
-        const android = await createRpcSecretRecipient(version);
+        const android = await createRpcSecretRecipient();
         expect(
           await client.requestAndroidEmulatorControl({
             sessionId: 'session-1',
@@ -5249,17 +5335,11 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         const all = JSON.stringify([sent, replies]);
         expect(all).not.toContain('synthetic-viewer-secret');
         for (const request of sent)
-          expect(
-            RpcSecretPublicKeySchema.safeParse(
-              (request.params as { responseKey: unknown }).responseKey
-            ).success
-          ).toBe(scenario.v === 1);
-        expect(all).toContain(
-          scenario.v === 2 ? 'rpc-secret-envelope-v2' : 'rpc-secret-envelope-v1'
-        );
-        expect(all).not.toContain(
-          scenario.v === 2 ? 'rpc-secret-envelope-v1' : 'rpc-secret-envelope-v2'
-        );
+          expect((request.params as { responseKey: { type: string } }).responseKey.type).toBe(
+            'rpc-secret-public-key-v2'
+          );
+        expect(all).toContain('rpc-secret-envelope-v2');
+        expect(all).not.toContain('rpc-secret-envelope-v1');
       } finally {
         client.stop();
         server.stop();
@@ -5320,18 +5400,16 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
       });
       await server.start();
       try {
-        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
         let advertised: (value: unknown) => void = () => {};
         const keyAdvertised = new Promise((resolve) => (advertised = resolve));
         const started = client.requestMachineAcpAuthenticate({
           requestId: 'auth-2',
           action: 'start',
           configId,
-          rpcSecretVersion: version,
           onProgress: (progress) => advertised(progress.authenticationInputPublicKey),
         });
-        const key = (await keyAdvertised) as Parameters<typeof rpcSecretKeyVersion>[0];
-        expect(rpcSecretKeyVersion(key)).toBe(scenario.v);
+        const key = (await keyAdvertised) as { type: string };
+        expect(key.type).toBe('rpc-secret-public-key-v2');
         await client.requestMachineAcpAuthenticate({
           requestId: 'auth-2-input',
           action: 'submit-input',
@@ -5343,9 +5421,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         releaseStart();
         await started;
         expect(JSON.stringify(sent)).not.toContain('synthetic-form-secret');
-        expect(JSON.stringify(sent)).toContain(
-          scenario.v === 2 ? 'rpc-secret-envelope-v2' : 'rpc-secret-envelope-v1'
-        );
+        expect(JSON.stringify(sent)).toContain('rpc-secret-envelope-v2');
       } finally {
         releaseStart();
         client.stop();
@@ -5354,9 +5430,8 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     }
   );
 
-  it.each([1, 2] as const)(
-    'Sorbet results up to the v1 plaintext limit (12,272 bytes) fit under rpc-secret v%s',
-    async (version) => {
+  it('Sorbet results up to 12,272 plaintext bytes fit in the sealed envelope', async () => {
+    {
       const { serverStream, clientStream } = wire();
       const padding = 'x'.repeat(12_272 - JSON.stringify({ result: { echoed: '' } }).length);
       const server = new LoroStreamsMachineRpcServer({
@@ -5379,7 +5454,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         const prepared = await client.requestMachineSorbetControl({
           action: 'prepare',
           requestId,
-          ...(version === 2 ? { rpcSecretVersion: 2 as const } : {}),
+          rpcSecretVersion: 2 as const,
         });
         if (prepared?.action !== 'prepare') throw new Error('not prepared');
         const context = JSON.stringify([
@@ -5389,7 +5464,7 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
           requestId,
           prepared.runtimeNonce,
         ]);
-        const responseRecipient = await createRpcSecretRecipient(version);
+        const responseRecipient = await createRpcSecretRecipient();
         const executed = await client.requestMachineSorbetControl({
           action: 'execute',
           requestId,
@@ -5410,35 +5485,175 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
         server.stop();
       }
     }
-  );
+  });
 
-  it('a recipient opens only its own version, key and context', async () => {
-    const v1 = await createRpcSecretRecipient(1);
-    const v2 = await createRpcSecretRecipient(2);
-    const other = await createRpcSecretRecipient(2);
-    const sealed = await encryptRpcSecret(v2.publicKey, 'viewer-url', 'context-a');
+  it('a recipient opens only its own key and context', async () => {
+    const recipient = await createRpcSecretRecipient();
+    const other = await createRpcSecretRecipient();
+    const sealed = await encryptRpcSecret(recipient.publicKey, 'viewer-url', 'context-a');
     expect(sealed.type).toBe('rpc-secret-envelope-v2');
-    await expect(v2.decrypt(sealed, 'context-a')).resolves.toBe('viewer-url');
-    await expect(v2.decrypt(sealed, 'context-b')).rejects.toThrow();
+    await expect(recipient.decrypt(sealed, 'context-a')).resolves.toBe('viewer-url');
+    await expect(recipient.decrypt(sealed, 'context-b')).rejects.toThrow();
     await expect(other.decrypt(sealed, 'context-a')).rejects.toThrow();
-    await expect(v1.decrypt(sealed, 'context-a')).rejects.toThrow();
     await expect(
-      v2.decrypt({ ...sealed, keyId: other.publicKey.keyId }, 'context-a')
+      recipient.decrypt({ ...sealed, keyId: other.publicKey.keyId }, 'context-a')
     ).rejects.toThrow();
-    await expect(
-      v2.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')
-    ).rejects.toThrow('version mismatch');
-    const disposable = await createRpcSecretRecipient(2);
+    const disposable = await createRpcSecretRecipient();
     const before = await encryptRpcSecret(disposable.publicKey, 'viewer-url', 'context-a');
     disposable.dispose();
     await expect(disposable.decrypt(before, 'context-a')).rejects.toThrow('disposed');
     setXWingHpkeWasmEnabled(false);
-    await expect(createRpcSecretRecipient(2)).rejects.toThrow('e2ee_wasm_unavailable');
-    await expect(encryptRpcSecret(v2.publicKey, 'viewer-url', 'context-a')).rejects.toThrow(
+    await expect(createRpcSecretRecipient()).rejects.toThrow('e2ee_wasm_unavailable');
+    await expect(encryptRpcSecret(recipient.publicKey, 'viewer-url', 'context-a')).rejects.toThrow(
       'e2ee_wasm_unavailable'
     );
-    await expect(
-      v1.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')
-    ).resolves.toBe('viewer-url');
+  });
+
+  it('a peer without rpcSecretV2 gets an update error and never a P-256 exchange', async () => {
+    await expect(requireRpcSecretPeer({})).rejects.toThrow(
+      /rpc_secret_peer_unsupported.*Update Lody/
+    );
+    await expect(requireRpcSecretPeer(undefined)).rejects.toThrow('Update Lody');
+    await expect(requireRpcSecretPeer(updatedMachine)).resolves.toBeUndefined();
+    setXWingHpkeWasmEnabled(false);
+    await expect(requireRpcSecretPeer(updatedMachine)).rejects.toThrow('e2ee_wasm_unavailable');
+  });
+
+  it('a machine refuses a prepare from a client that does not send rpcSecretVersion 2', async () => {
+    const { serverStream, clientStream } = wire();
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      controlSorbet: async () => ({}),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const refused = await client.requestMachineSorbetControl({
+        action: 'prepare',
+        requestId: crypto.randomUUID(),
+      } as never);
+      expect(refused).toMatchObject({
+        success: false,
+        message: expect.stringContaining('Update Lody on that machine'),
+      });
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+});
+
+describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope measurement', () => {
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const machineId = 'machine-1' as MachineId;
+
+  const wirePair = () => {
+    const requests = createFakeStreamClient();
+    const responses = createFakeStreamClient();
+    const sent: Array<{ method?: string; params?: unknown }> = [];
+    const replies: unknown[] = [];
+    const forward =
+      (destination: ReturnType<typeof createFakeStreamClient>, log: unknown[]) =>
+      async (_streamId: string, value: unknown) => {
+        log.push(value);
+        destination.pushBatch({ messages: [value], nextOffset: '1', upToDate: true });
+        return '1';
+      };
+    return {
+      sent,
+      replies,
+      serverStream: { ...requests.streamClient, appendJson: forward(responses, replies) },
+      clientStream: {
+        ...responses.streamClient,
+        appendJson: forward(requests, sent as unknown[]),
+      },
+    };
+  };
+
+  it('matches exact serialized encrypted envelope byte length in O(1) across payload sizes', async () => {
+    const ownerSessionId = 'session-owner' as SessionId;
+    const measure = createEncryptedCodeCollabV2RpcResponseMeasurer({
+      id: 'req-measure-1',
+      method: 'code-collab/open-diff-manifest',
+      rpcVersion: '1',
+      machineId,
+      ownerSessionId,
+    });
+    const samples: unknown[] = [
+      { status: 'ok', entries: [], nextCursor: null },
+      { status: 'ok', text: 'hello 中文 🚀', count: 42 },
+      { status: 'ok', data: 'a'.repeat(1), pad: '' },
+      { status: 'ok', data: 'a'.repeat(2), pad: '' },
+      { status: 'ok', data: 'a'.repeat(3), pad: '' },
+      { status: 'ok', data: '合成数据'.repeat(4096) },
+    ];
+    for (const payload of samples) {
+      const envelope = await encryptCodeCollabV2RpcPayload(ownerSessionId, payload);
+      const actualBytes = new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'req-measure-1',
+          method: 'code-collab/open-diff-manifest',
+          rpcVersion: '1',
+          machineId,
+          result: envelope,
+        })
+      ).byteLength;
+      expect(measure(payload)).toBe(actualBytes);
+    }
+  });
+
+  it('encrypts on-demand query RPC payloads on the wire and enforces owner authorization', async () => {
+    const { sent, replies, serverStream, clientStream } = wirePair();
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
+      searchCodeCollabFiles: async () => ({
+        status: 'ok',
+        paths: ['secret/alpha.ts'],
+        truncated: false,
+      }),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const search = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId: 'session-parent' as SessionId,
+        rootId: 'member:docs',
+        query: 'alpha',
+        limit: 20,
+      });
+      expect(search).toEqual({ status: 'ok', paths: ['secret/alpha.ts'], truncated: false });
+      expect(JSON.stringify([sent, replies])).not.toContain('secret/alpha.ts');
+
+      const denied = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId: 'wrong-owner' as SessionId,
+        query: 'alpha',
+      });
+      expect(denied).toMatchObject({ status: 'error', code: 'permission_denied' });
+    } finally {
+      client.stop();
+      server.stop();
+    }
   });
 });

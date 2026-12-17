@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { Context, Effect, Layer, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes, LedgerFeed, VerifiedLedger, type LedgerView } from '@lody/e2ee-core';
-import { encodeCbor, signLedgerSnapshot, type SnapshotTrust } from '@lody/e2ee-core/protocol';
+import { encodeCbor } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
   E2eePasskeyCancelled,
   enrollVaultPasskey,
@@ -19,6 +20,7 @@ import {
   makeWorkspaceRecovery,
   memoryRecoveryEpochKeys,
   readWorkspaceRecoveryProgress,
+  RecoveryVaults,
   type RecoveryVault,
   type RecoverySubmitResult,
   type WorkspaceRecoveryInput,
@@ -37,7 +39,7 @@ import {
   recoverySubmitOriginal,
   replaceAccountVault,
 } from '@lody/e2ee-client/vault-replacement';
-import { type RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
+import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services';
 import {
   verifiedPasskeyPrf,
   verifiedPasskeyRegistration,
@@ -163,7 +165,7 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       path: join(dir, 'keys.sqlite'),
       mode: 'create',
       genesis: f.initial.genesis,
-      recipient: f.owner.publicKey,
+      recipient: f.owner.deviceId,
       ledger: () => Effect.sync(f.view),
       protector: labSyntheticProtector,
     });
@@ -181,9 +183,39 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       return compactView;
     });
   const advance = Effect.fnUntraced(function* () {
-    // 65 genuine, authorized records move the pending position outside the
-    // retained hash window without changing the recovery devices or epoch.
-    for (let n = 0; n < 33; n++) {
+    // Pad to checkpoint position 129, emit a checkpoint, then append 65 records
+    // so the pending position moves outside the retained hash window.
+    let curView = f.view();
+    const pushRecord = (record: Uint8Array) => {
+      const copy = new Uint8Array(record);
+      f.records.push(copy);
+      curView = ok(
+        extendLedger(curView, [copy], {
+          head: hashRecordBytes(copy),
+          length: curView.length + 1,
+        })
+      );
+    };
+    while (f.records.length < 129) {
+      pushRecord(
+        yield* signLedgerRecord(
+          ok(
+            prepareLedgerCommand(curView, f.owner.deviceId, {
+              _tag: 'DeclareCapabilities',
+              capabilities: [1, 2],
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+    }
+    pushRecord(
+      yield* signLedgerRecord(
+        ok(prepareLedgerCommand(curView, f.owner.deviceId, { _tag: 'Checkpoint' })),
+        f.owner.ledgerSigner
+      )
+    );
+    for (let n = 0; n < 32; n++) {
       const peer = yield* generateDevice();
       const admission = yield* prepareDeviceAdmission({
         genesis: f.initial.genesis,
@@ -192,44 +224,37 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
         signer: peer.ledgerSigner,
       });
       const commands =
-        n === 32
+        n === 31
           ? [admission.command]
           : [admission.command, { _tag: 'RevokeDevice', target: peer.deviceId } as const];
       for (const command of commands)
-        f.records.push(
-          new Uint8Array(
-            yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view(), f.owner.deviceId, command)),
-              f.owner.ledgerSigner
-            )
+        pushRecord(
+          yield* signLedgerRecord(
+            ok(prepareLedgerCommand(curView, f.owner.deviceId, command)),
+            f.owner.ledgerSigner
           )
         );
     }
   });
   const compact = Effect.fnUntraced(function* () {
-    const prefix = f.records.slice(0, f.records.length - 64);
+    const pre = f.records.slice(0, 129);
+    const preView = ok(
+      verifyLedger({
+        anchor: f.initial.genesis,
+        records: pre,
+        checkpoint: { head: hashRecordBytes(pre[pre.length - 1]!), length: pre.length },
+      })
+    );
+    const archive = ok(buildSnapshotArchive(preView));
+    const checkpointRecord = f.records[129]!;
+    const prefix = f.records.slice(0, 130);
     const snapView = ok(
       verifyLedger({
         anchor: f.initial.genesis,
         records: prefix,
-        checkpoint: { head: hashRecordBytes(prefix[prefix.length - 1]!), length: prefix.length },
+        checkpoint: { head: hashRecordBytes(checkpointRecord), length: prefix.length },
       })
     );
-    const endorsed = yield* signLedgerSnapshot({
-      signer: f.owner,
-      ledger: () => Effect.succeed(snapView),
-    });
-    const trust: SnapshotTrust = {
-      source: 'external-confirmation',
-      genesis: f.initial.genesis,
-      head: snapView.head,
-      length: snapView.length,
-      endorser: f.owner.publicKey,
-      membershipId: f.membership,
-      role: 'owner',
-      kind: 'personal',
-      headSignature: endorsed.headSignature,
-    };
     const stores = Layer.mergeAll(
       sqliteLedgerFeedStore({ path: join(dir, 'compact-feed.sqlite'), mode: 'create-or-open' }),
       sqliteLedgerPinStore({ path: join(dir, 'compact-pin.sqlite'), mode: 'create-or-open' })
@@ -237,8 +262,18 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
     const context = yield* Layer.build(
       LedgerFeed.layer({
         origin: {
-          kind: 'snapshot',
-          snapshot: { bytes: endorsed.snapshot, trust, offset: 'compact:snap' },
+          kind: 'checkpoint',
+          checkpoint: {
+            join: {
+              genesis: f.initial.genesis,
+              position: 129,
+              checkpointRecord,
+              checkpointHash: hashRecordBytes(checkpointRecord),
+              snapshot: archive.snapshotBytes,
+              budget: 130 * 4096,
+            },
+            offset: 'compact:snap',
+          },
         },
         expected: { head: snapView.head, length: snapView.length },
         budget: { maxRecords: 1000, maxBytes: 1_000_000 },
@@ -294,6 +329,7 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
     });
   let envelopeFails = false;
   let envelopeHeld = false;
+  let beforeEnvelope: Effect.Effect<void, unknown> = Effect.void;
   const credentials: Uint8Array[] = [];
   const fetchEnvelope: WorkspaceRecoveryInput['fetchCurrentEnvelope'] = (
     recipient,
@@ -305,7 +341,7 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       credentials.push(new Uint8Array(credential));
       if (envelopeFails) return yield* Effect.fail(new Error('synthetic no envelope'));
       if (envelopeHeld) return { pending: true as const };
-      return {
+      const envelope = {
         sender: f.owner.deviceId,
         frame: yield* prepareEpochEnvelope({
           context: {
@@ -319,6 +355,8 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
           ledger: () => Effect.sync(f.view),
         }),
       };
+      yield* beforeEnvelope;
+      return envelope;
     });
   const owner = (vault: RecoveryVault, keys: WorkspaceRecoveryInput['installed'] = installed) =>
     makeWorkspaceRecovery({
@@ -395,6 +433,9 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
     submit,
     recoveryDevices,
     replace,
+    beforeEnvelope: (next: typeof beforeEnvelope) => {
+      beforeEnvelope = next;
+    },
     holdEnvelope: (held: boolean) => {
       envelopeHeld = held;
     },
@@ -935,7 +976,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'keys.sqlite'),
               mode: 'create',
               genesis: f.initial.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.sync(f.view),
               protector: labSyntheticProtector,
             });
@@ -1175,7 +1216,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 path: join(dir, 'keys.sqlite'),
                 mode: 'create',
                 genesis: f.initial.genesis,
-                recipient: f.owner.publicKey,
+                recipient: f.owner.deviceId,
                 ledger: () => Effect.sync(f.view),
                 protector: labSyntheticProtector,
               });
@@ -1293,6 +1334,56 @@ describe('encrypted recovery vault and genuine workflow', () => {
         )
       );
     }));
+  it.each(['before', 'during'] as const)(
+    'keeps the old backup when the new recovery device is revoked %s its envelope test',
+    (moment) =>
+      inDir(async (dir) => {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const r = yield* replacementFixture(dir);
+              let finished = 0;
+              const run = (workflow: typeof r.newOwner) =>
+                Effect.result(
+                  r.replace(workflow, () =>
+                    Effect.sync(() => {
+                      finished += 1;
+                    })
+                  )
+                );
+              const revokeNew = Effect.gen(function* () {
+                const added = [...r.f.view().inspectState().devices.values()].find(
+                  (device) => device.kind === 'recovery' && transportKeyHex(device) !== r.oldR
+                )!;
+                yield* r.submit(
+                  yield* signLedgerRecord(
+                    ok(
+                      prepareLedgerCommand(r.f.view(), r.f.owner.deviceId, {
+                        _tag: 'RevokeDevice',
+                        target: added.deviceId,
+                      })
+                    ),
+                    r.f.owner.ledgerSigner
+                  )
+                );
+              });
+              if (moment === 'before') {
+                r.holdEnvelope(true);
+                yield* run(r.newOwner);
+                yield* revokeNew;
+                r.holdEnvelope(false);
+              } else r.beforeEnvelope(revokeNew);
+              const result = yield* run(r.newOwner);
+              expect(r.recoveryDevices()).toEqual([r.oldR]);
+              expect(finished).toBe(0);
+              expect(Result.isSuccess(result) && result.success.outcome === 'Committed').toBe(
+                false
+              );
+            })
+          )
+        );
+      })
+  );
   it('rebuilds a revocation once the ledger proves its original can never commit', () =>
     inDir(async (dir) => {
       await Effect.runPromise(
@@ -1702,7 +1793,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'new-device-keys.sqlite'),
               mode: 'create',
               genesis: r.f.initial.genesis,
-              recipient: r.f.personal.publicKey,
+              recipient: r.f.personal.deviceId,
               ledger: () => Effect.sync(r.f.view),
               protector: labSyntheticProtector,
             });
@@ -1881,7 +1972,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                             path: join(dir, `restored-${adoptions}.sqlite`),
                             mode: 'create',
                             genesis: r.f.initial.genesis,
-                            recipient: device.publicKey,
+                            recipient: device.deviceId,
                             ledger: () => Effect.sync(r.f.view),
                             protector: labSyntheticProtector,
                           });
@@ -2052,6 +2143,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   membershipId: hex(r.f.membership.toBytes()),
                   stage: 'registered',
                   testedEpoch: null,
+                  recoveryDevice: expect.stringMatching(/^[0-9a-f]+$/),
                 },
               ]
             );
@@ -2064,6 +2156,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   membershipId: hex(r.f.membership.toBytes()),
                   stage: 'recoverable',
                   testedEpoch: 0,
+                  recoveryDevice: expect.stringMatching(/^[0-9a-f]+$/),
                 },
               ]
             );
@@ -2096,14 +2189,33 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const rows = yield* readWorkspaceRecoveryProgress(damaged, vaultId);
             expect(rows).toEqual(
               expect.arrayContaining([
-                { genesis: 'aa', membershipId: 'bb', stage: 'unknown', testedEpoch: null },
-                { genesis: 'cc', membershipId: 'dd', stage: 'unknown', testedEpoch: null },
-                { genesis: 'ee', membershipId: 'ff', stage: 'unknown', testedEpoch: null },
+                {
+                  genesis: 'aa',
+                  membershipId: 'bb',
+                  stage: 'unknown',
+                  testedEpoch: null,
+                  recoveryDevice: null,
+                },
+                {
+                  genesis: 'cc',
+                  membershipId: 'dd',
+                  stage: 'unknown',
+                  testedEpoch: null,
+                  recoveryDevice: null,
+                },
+                {
+                  genesis: 'ee',
+                  membershipId: 'ff',
+                  stage: 'unknown',
+                  testedEpoch: null,
+                  recoveryDevice: null,
+                },
                 {
                   genesis,
                   membershipId: hex(r.f.membership.toBytes()),
                   stage: 'recoverable',
                   testedEpoch: 0,
+                  recoveryDevice: expect.stringMatching(/^[0-9a-f]+$/),
                 },
               ])
             );
@@ -2151,7 +2263,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               path: join(dir, 'keys.sqlite'),
               mode: 'create',
               genesis: f.initial.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.sync(f.view),
               protector: labSyntheticProtector,
             });
@@ -2602,6 +2714,81 @@ describe('passkey wrapping of one vault master key', () => {
             expect(yield* storage.store.readEntry(vault.vaultId, entryId)).toBeNull();
             expect(yield* vault.pendingPasskeyRemovals()).toEqual([]);
             expect(Result.isFailure(yield* Effect.result(vault.removePasskey(entryId)))).toBe(true);
+          })
+        )
+      );
+    }));
+  it('keeps one way to open V, also when two devices each remove one at the same time', () =>
+    inDir(async (dir) => {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const locator = 'https://synthetic.invalid/vault';
+            const { store, local } = yield* makeLabRecoveryVaultStore({
+              path: join(dir, 'vault.sqlite'),
+              mode: 'create',
+            });
+            const other = yield* makeLabRecoveryVaultStore({
+              path: join(dir, 'other.sqlite'),
+              mode: 'create',
+            });
+            const a = yield* passkey('credential-a', 21),
+              b = yield* passkey('credential-b', 22);
+            const vaults = yield* Layer.build(
+              RecoveryVaults.layer.pipe(
+                Layer.provide(Layer.succeed(RecoveryVaultStore, store)),
+                Layer.provide(Layer.succeed(RecoveryVaultLocalStore, local))
+              )
+            );
+            const { vault } = yield* Context.get(vaults, RecoveryVaults).createWithPasskey({
+              vaultId: hex(new Uint8Array(32).fill(7)),
+              locator,
+              ...a,
+            });
+            const [entryA] = (yield* vault.listPasskeys()).map((row) => row.entryId);
+            expect(yield* Effect.result(vault.removePasskey(entryA!))).toMatchObject({
+              _tag: 'Failure',
+              failure: { code: 'last-method' },
+            });
+            const entryB = yield* vault.addPasskey(b);
+
+            let race: Effect.Effect<unknown, unknown> = Effect.void;
+            const racing = yield* openRecoveryVaultWithPasskey({
+              vaultId: vault.vaultId,
+              locator,
+              credential: a.assertion,
+              store: {
+                ...store,
+                compareAndSwapIndex: (...args) =>
+                  Effect.andThen(
+                    Effect.suspend(() => {
+                      const first = race;
+                      race = Effect.void;
+                      return first;
+                    }),
+                    store.compareAndSwapIndex(...args)
+                  ),
+              },
+              local: other.local,
+            });
+            race = vault.removePasskey(entryA!);
+            expect(Result.isFailure(yield* Effect.result(racing.removePasskey(entryB)))).toBe(true);
+            expect(yield* Effect.result(racing.removePasskey(entryB))).toMatchObject({
+              _tag: 'Failure',
+              failure: { code: 'last-method' },
+            });
+            expect(yield* racing.pendingPasskeyRemovals()).toEqual([]);
+            const opened = yield* openRecoveryVaultWithPasskey({
+              vaultId: vault.vaultId,
+              locator,
+              credential: b.assertion,
+              store,
+              local,
+            });
+            expect((yield* opened.listPasskeys()).map((row) => row.entryId)).toEqual([entryB]);
+
+            yield* vault.createRecoveryFile();
+            yield* vault.removePasskey(entryB);
           })
         )
       );

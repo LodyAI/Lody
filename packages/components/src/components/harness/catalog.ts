@@ -22,40 +22,6 @@ export interface Device {
   status: DeviceStatus;
 }
 
-export type PairMethod = 'local' | 'remote' | 'cloud';
-
-export const PAIR_METHODS: {
-  id: PairMethod;
-  title: string;
-  body: string;
-  tag?: string;
-  kind: DeviceKind;
-  /** Hidden methods keep their code but are not offered in the picker. */
-  hidden?: boolean;
-}[] = [
-  {
-    id: 'local',
-    title: 'This computer',
-    body: "Run agents next to your editor. Uses the desktop app that's already open.",
-    tag: 'Detected',
-    kind: 'laptop',
-  },
-  {
-    id: 'remote',
-    title: 'Remote machine',
-    body: 'A workstation, homelab box or VM. Pair it with one terminal command.',
-    kind: 'server',
-  },
-  // Hidden until there is a cloud-VM backend to call; CloudPair stays in pair.tsx.
-  {
-    id: 'cloud',
-    title: 'Cloud sandbox',
-    body: 'An isolated VM we host for you. Ready in about 20 seconds.',
-    kind: 'cloud',
-    hidden: true,
-  },
-];
-
 export type AuthMethod = 'oauth' | 'key' | 'local';
 export type AuthenticationMethod = NonNullable<
   import('@lody/shared/local-machine-rpc').SorbetCredentialsListResult['authenticationMethods']
@@ -107,11 +73,26 @@ export function providerRows(
   return [...rows.values()];
 }
 
+/**
+ * Rows whose two auth methods are really two different backends, so their
+ * method names cannot explain the choice. Absent ids keep the method summary.
+ */
+const PROVIDER_SUBTITLE_KEY: Readonly<Record<string, string | undefined>> = {
+  openai: 'harness.providers.subtitle.openai',
+  'openai-codex': 'harness.providers.subtitle.openaiCodex',
+};
+
+/** The i18n key that describes this row's sign-in choice, when one exists. */
+export function providerSubtitleKey(providerId: string): string | undefined {
+  return PROVIDER_SUBTITLE_KEY[providerId];
+}
+
 export type Autonomy = 'ask' | 'smart' | 'auto';
 
 /**
  * The three cards are Sorbet's selectable permission modes (`ask`, `auto`,
- * `full-access`; see `AUTONOMY_PERMISSION_MODE`), described as Sorbet runs them.
+ * `agent-full-access` on the wire; see `AUTONOMY_PERMISSION_MODE`), described as
+ * Sorbet runs them.
  */
 export const AUTONOMY: { id: Autonomy; title: string; body: string; example: string }[] = [
   {

@@ -1,7 +1,7 @@
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto'
 import { Bytes, encodeCbor, hashRecordBytes } from '@lody/e2ee-core/protocol'
 import { encodeEpochStagedGroup } from '@lody/e2ee-core/host'
 import { Effect, Fiber, Result, Scope, Exit } from 'effect'
@@ -775,9 +775,52 @@ void test('management ledger transport reuses the cached position for delta read
           ['01', '02']
         )
         assert.deepEqual(historyCalls, [
-          { workspaceId: access.workspaceId },
-          { workspaceId: access.workspaceId, after: 'p1:w:1:first' }
+          { workspaceId: access.workspaceId, fromIndex: 0, limit: 129 },
+          { workspaceId: access.workspaceId, after: 'p1:w:1:first', limit: 129 }
         ])
+      })
+    )
+  )
+})
+
+void test('5D-1: management ledger transport pages past 256 pages sending cursor only on continuations', async () => {
+  const group = stagedGroup()
+  const historyCalls = []
+  const totalPages = 260
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(async (_url, init) => {
+          const {
+            path,
+            args: [args]
+          } = JSON.parse(init.body)
+          assert.equal(path, 'e2eeWorkspaces:history')
+          historyCalls.push(args)
+          const index = args.cursor ? Number(args.cursor) : args.fromIndex
+          const next = index + 1
+          return response({
+            workspaceId: access.workspaceId,
+            genesisHash: group.genesis,
+            checkpoint: { length: totalPages, headHash: '04'.repeat(32) },
+            startIndex: index,
+            recordsHex: ['01'],
+            position: `p1:w:${next}:pos`,
+            nextCursor: next < totalPages ? String(next) : null
+          })
+        })
+        const anchor = Result.getOrThrow(Bytes.genesisHash(Buffer.from(group.genesis, 'hex')))
+        const log = client.ledgerLog(access.workspaceId)
+        const result = yield* log.read(anchor)
+        assert.equal(result.records.length, totalPages)
+        assert.equal(historyCalls.length, totalPages)
+        assert.deepEqual(historyCalls[0], {
+          workspaceId: access.workspaceId,
+          fromIndex: 0,
+          limit: 129
+        })
+        assert.deepEqual(historyCalls[1], { workspaceId: access.workspaceId, cursor: '1' })
+        assert.deepEqual(historyCalls[259], { workspaceId: access.workspaceId, cursor: '259' })
       })
     )
   )
@@ -1158,6 +1201,43 @@ for (const [serverCode, code] of [
     )
   })
 
+void test("an approver's code the service already holds is reported as used", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(async () =>
+          Response.json(
+            {
+              status: 'error',
+              errorMessage: 'synthetic',
+              errorData: { code: 'e2ee_account_pairing_conflict' }
+            },
+            { status: 560 }
+          )
+        )
+        for (const [direction, code] of [
+          ['approver-shows', 'pairing-used'],
+          ['requester-shows', undefined]
+        ]) {
+          const result = yield* Effect.result(
+            client.pairingSubmit({
+              lookupId: '11'.repeat(16),
+              requestHex: '00',
+              requestTagHex: '22'.repeat(32),
+              direction,
+              deviceName: 'Synthetic desktop',
+              expiresAt: 1,
+              workspaces: []
+            })
+          )
+          assert.equal(result._tag, 'Failure')
+          assert.equal(result.failure.code, code)
+        }
+      })
+    )
+  )
+})
+
 const jwtExpiringAt = (seconds, id) =>
   [
     Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url'),
@@ -1430,23 +1510,19 @@ void test('mailbox put and epoch staging inline receipts save post-write readbac
             revision: 0,
             status: 'EnvelopeStored'
           })
-          // Single-use receipt: a second read/status goes back to the server.
           assert.deepEqual(yield* mailbox.read(id), frame)
           assert.deepEqual(yield* mailbox.status(target), {
             ...target,
             revision: 0,
             status: 'EnvelopeStored'
           })
-          // Second put on an older backend sends no includeReceipt flag.
           yield* mailbox.put(id, frame)
 
-          // Stage in a round-scoped instance and read back on a fresh instance (matching makeRoundStaging).
           yield* client.staging(access, undefined, 'round-1').stageGroup(group)
           assert.deepEqual(
             encodeEpochStagedGroup(yield* client.staging(access).readGroup(dto)),
             dto
           )
-          // Second readGroup hits the server after the single-use readback was consumed.
           assert.deepEqual(
             encodeEpochStagedGroup(yield* client.staging(access).readGroup(dto)),
             dto
@@ -1521,15 +1597,11 @@ void test('mailbox fetch inline slot primes self status cache, report invalidate
           const mailbox = client.mailbox(access)
           const page = yield* mailbox.fetch(target.epoch, null, 10)
           assert.equal(page.items.length, 1)
-          // 4 consecutive status reads (mirroring KeyReceiver) hit server 0 times when fetch primed slot,
-          // and 1 time (cached for the next 3) when older backend did not inline slot.
           for (let i = 0; i < 4; i++) {
             assert.deepEqual(yield* mailbox.status(target), slotStatus)
           }
-          // Report must invalidate the cached slot status immediately.
           yield* mailbox.report(new Uint8Array([9, 8, 7]))
           assert.deepEqual(yield* mailbox.status(target), afterReportStatus)
-          // Second fetch after fallback does not resend includeSlot on older backend.
           yield* mailbox.fetch(target.epoch, null, 10)
         })
       )
@@ -1578,9 +1650,7 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
             throw new Error(`unexpected endpoint ${path}`)
           })
           const mailbox = client.mailbox(access)
-          // Single-slot call in its own microtask tick must use single status endpoint.
           assert.deepEqual(yield* mailbox.status(slotA), statusOf(slotA))
-          // Wait > 200ms (or use distinct slots/epochs) — here distinct slots in the same tick coalesce.
           const slotC = { genesis: '11'.repeat(32), epoch: 2, recipient: 'cc'.repeat(32) }
           const slotD = { genesis: '11'.repeat(32), epoch: 2, recipient: 'dd'.repeat(32) }
           const [resC, resD] = yield* Effect.all([mailbox.status(slotC), mailbox.status(slotD)], {
@@ -1588,7 +1658,6 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
           })
           assert.deepEqual(resC, statusOf(slotC))
           assert.deepEqual(resD, statusOf(slotD))
-          // Next concurrent batch after fallback does not retry batchStatus.
           const slotE = { genesis: '11'.repeat(32), epoch: 3, recipient: 'ee'.repeat(32) }
           const slotF = { genesis: '11'.repeat(32), epoch: 3, recipient: 'ff'.repeat(32) }
           yield* Effect.all([mailbox.status(slotE), mailbox.status(slotF)], { concurrency: 2 })
@@ -1608,7 +1677,6 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
 })
 
 void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway blips with bounded backoff without masking 401/403/409/429/500/560 or e2ee_* refusals', async () => {
-  // 1. Recovers after transient 502/503/504 responses using [100, 300] ms delays without burning token cache.
   {
     const delays = []
     let minted = 0
@@ -1642,7 +1710,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     assert.equal(minted, 1)
   }
 
-  // 2. Exhausting 4 consecutive 504 attempts surfaces unavailable and drops cached token.
   {
     const delays = []
     let minted = 0
@@ -1669,7 +1736,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
           assert.equal(failed.failure.reason, 'unavailable')
           assert.equal(attempts, 4)
           assert.deepEqual(delays, [100, 300, 800])
-          // Next call mints a fresh token and succeeds.
           const recovered = yield* client.mailbox(access).status(target)
           assert.equal(recovered.status, 'NeedsEnvelope')
           assert.equal(minted, 2)
@@ -1678,7 +1744,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     )
   }
 
-  // 3. Non-retryable statuses (401, 403, 409, 429, 500, 560) and e2ee_* refusals (even inside 503) NEVER retry.
   const nonRetryableCases = [
     { status: 401, body: 'unauthorized', expectedReason: 'unavailable' },
     { status: 403, body: 'forbidden', expectedReason: 'unavailable' },
@@ -1738,7 +1803,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     assert.deepEqual(delays, [])
   }
 
-  // 4. Caller AbortSignal aborts immediately during retry delay without waiting for the next attempt.
   {
     let attempts = 0
     const controller = new AbortController()
@@ -1810,4 +1874,557 @@ void test('only an explicit recovery-disabled response reports disabled; transpo
       )
     )
   }
+})
+
+void test('5D P1-4: desktop history decode accepts 129-record pages and refuses 130-record pages', async () => {
+  const makePage = (count) => ({
+    workspaceId: 'workspace-p1-4',
+    genesisHash: '11'.repeat(32),
+    checkpoint: { headHash: '22'.repeat(32), length: count },
+    startIndex: 0,
+    recordsHex: Array.from({ length: count }, () => 'aa'),
+    position: `p1:workspace-p1-4:${count}:tail:0`,
+    nextCursor: null
+  })
+  const accepted = await Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(
+        build(async () => response(makePage(129))),
+        (client) => client.history({ workspaceId: 'workspace-p1-4', fromIndex: 0, limit: 129 })
+      )
+    )
+  )
+  assert.equal(accepted.recordsHex.length, 129)
+
+  await assert.rejects(
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(
+          build(async () => response(makePage(130))),
+          (client) => client.history({ workspaceId: 'workspace-p1-4', fromIndex: 0, limit: 129 })
+        )
+      )
+    ),
+    (error) => error.reason === 'invalid-response'
+  )
+})
+
+void test('joinSource reads positional history and streams checkpoint snapshots over snapshotRoutes', async () => {
+  const genesisHex = '11'.repeat(32)
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHex, 'hex')))
+  const snapshotBody = new Uint8Array([10, 20, 30, 40, 50])
+  const digestBytes = new Uint8Array(32).fill(0xab)
+  const stateDigest = Result.getOrThrow(Bytes.stateDigest(digestBytes))
+  const chunkDigest = new Uint8Array(
+    createHash('sha256')
+      .update('lody-e2ee/snapshot-chunk/v1\0')
+      .update(new Uint8Array([0, 0, 0, 0]))
+      .update(snapshotBody)
+      .digest()
+  )
+  const manifestBytes = Result.getOrThrow(
+    encodeCbor([7, digestBytes, snapshotBody.length, 2_097_152, chunkDigest])
+  )
+  const archive = { manifest: manifestBytes, chunks: [snapshotBody] }
+  const seenHeaders = []
+  const client = build(
+    async (url, init) => {
+      const targetUrl = String(url)
+      if (targetUrl.startsWith('https://synthetic.convex.site/')) {
+        seenHeaders.push({
+          url: targetUrl,
+          auth: new Headers(init?.headers).get('authorization'),
+          credential: new Headers(init?.headers).get('x-lody-e2ee-credential')
+        })
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        return new Response(archive.chunks[0], {
+          status: 200,
+          headers: { 'content-length': String(archive.chunks[0].length) }
+        })
+      }
+      const {
+        path,
+        args: [args]
+      } = JSON.parse(init.body)
+      assert.equal(path, 'e2eeWorkspaces:history')
+      assert.equal(args.fromIndex, 129)
+      assert.equal(args.limit, 1)
+      return response({
+        workspaceId: 'workspace',
+        genesisHash: genesisHex,
+        checkpoint: { length: 130, headHash: '22'.repeat(32) },
+        startIndex: 129,
+        recordsHex: ['aabb'],
+        position: 'p1:workspace:130:next',
+        nextCursor: null
+      })
+    },
+    {
+      snapshotRoutes: {
+        origin: 'https://synthetic.convex.site',
+        sessionToken: async () => 'desktop-session-token'
+      }
+    }
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cloud = yield* client
+        const join = cloud.joinSource('workspace', genesis, {
+          credential: 'synthetic-device-credential'
+        })
+        const page = yield* join.readRecords(129, 1)
+        assert.equal(page.records.length, 1)
+        assert.equal(page.tip.length, 130)
+        assert.equal(page.nextOffset, 'p1:workspace:130:next')
+        const downloaded = yield* join.readSnapshot(stateDigest, 4096)
+        assert.deepEqual(downloaded, snapshotBody)
+      })
+    )
+  )
+  assert.equal(seenHeaders.length, 2)
+  assert.equal(seenHeaders[0].auth, 'Bearer desktop-session-token')
+  assert.equal(seenHeaders[0].credential, 'synthetic-device-credential')
+
+  const withoutRoutes = build(async () => new Response('', { status: 500 }))
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cloud = yield* withoutRoutes
+        const join = cloud.joinSource('workspace', genesis)
+        const outcome = yield* Effect.result(join.readSnapshot(stateDigest, 4096))
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
+
+  let abortedInChunk = false
+  let chunkEntered
+  const entered = new Promise((resolve) => {
+    chunkEntered = resolve
+  })
+  let fetchAfterClose = 0
+  let activeAccount = true
+  const abortingScope = Effect.runSync(Scope.make())
+  const scopedCloud = await Effect.runPromise(
+    build(
+      async (url, init) => {
+        if (!activeAccount) {
+          fetchAfterClose++
+          return new Response('', { status: 500 })
+        }
+        const targetUrl = String(url)
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        chunkEntered()
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              abortedInChunk = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true }
+          )
+        })
+      },
+      {
+        snapshotRoutes: {
+          origin: 'https://synthetic.convex.site',
+          accountActive: () => activeAccount,
+          sessionToken: async () => 'desktop-session-token'
+        }
+      }
+    ).pipe(Scope.provide(abortingScope))
+  )
+  const callerAbort = new AbortController()
+  let callerAbortedInChunk = false
+  let callerChunkEntered
+  const callerEntered = new Promise((resolve) => {
+    callerChunkEntered = resolve
+  })
+  const callerCloud = await Effect.runPromise(
+    build(
+      async (url, init) => {
+        const targetUrl = String(url)
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        callerChunkEntered()
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              callerAbortedInChunk = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true }
+          )
+        })
+      },
+      {
+        snapshotRoutes: {
+          origin: 'https://synthetic.convex.site',
+          accountActive: () => activeAccount,
+          sessionToken: async () => 'desktop-session-token'
+        }
+      }
+    ).pipe(Scope.provide(abortingScope))
+  )
+  const callerJoin = callerCloud.joinSource(
+    'workspace',
+    genesis,
+    { credential: 'synthetic-device-credential' },
+    callerAbort.signal
+  )
+  const callerInFlight = Effect.runPromise(
+    Effect.result(callerJoin.readSnapshot(stateDigest, 4096))
+  )
+  await callerEntered
+  callerAbort.abort()
+  const callerOutcome = await callerInFlight
+  assert.equal(callerAbortedInChunk, true)
+  assert.equal(Result.isFailure(callerOutcome), true)
+
+  const scopedJoin = scopedCloud.joinSource('workspace', genesis, {
+    credential: 'synthetic-device-credential'
+  })
+  const inFlight = Effect.runPromise(Effect.result(scopedJoin.readSnapshot(stateDigest, 4096)))
+  await entered
+  await Effect.runPromise(Scope.close(abortingScope, Exit.void))
+  const abortedOutcome = await inFlight
+  assert.equal(abortedInChunk, true)
+  assert.equal(Result.isFailure(abortedOutcome), true)
+  activeAccount = false
+  const postSwitchOutcome = await Effect.runPromise(
+    Effect.result(scopedJoin.readSnapshot(stateDigest, 4096))
+  )
+  assert.equal(Result.isFailure(postSwitchOutcome), true)
+  assert.equal(fetchAfterClose, 0)
+
+  // Open scope with switched account still refuses snapshot reads without calling fetch or sessionToken.
+  let switchedTokenCalls = 0
+  let switchedFetchCalls = 0
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const switchedCloud = yield* build(
+          async () => {
+            switchedFetchCalls++
+            return new Response('', { status: 500 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              accountActive: () => false,
+              sessionToken: async () => {
+                switchedTokenCalls++
+                return 'new-account-token'
+              }
+            }
+          }
+        )
+        const switchedJoin = switchedCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const outcome = yield* Effect.result(switchedJoin.readSnapshot(stateDigest, 4096))
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
+  assert.equal(switchedTokenCalls, 0)
+  assert.equal(switchedFetchCalls, 0)
+
+  let cachedHistoryFetches = 0
+  let cachedAccountActive = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cachedCloud = yield* build(
+          async () => {
+            cachedHistoryFetches++
+            return response({
+              workspaceId: 'workspace',
+              genesisHash: genesisHex,
+              checkpoint: { length: 130, headHash: '22'.repeat(32) },
+              startIndex: 129,
+              recordsHex: ['aabb'],
+              position: 'p1:workspace:130:next',
+              nextCursor: null
+            })
+          },
+          {
+            now: () => 1_000_000,
+            convexToken: async () => ({ data: { token: jwtExpiringAt(1_000 + 600, 1) } }),
+            accountActive: () => cachedAccountActive
+          }
+        )
+        const cachedJoin = cachedCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const firstPage = yield* cachedJoin.readRecords(129, 1)
+        assert.equal(firstPage.records.length, 1)
+        cachedAccountActive = false
+        const afterSwitch = yield* Effect.result(cachedJoin.readRecords(129, 1))
+        assert.equal(Result.isFailure(afterSwitch), true)
+      })
+    )
+  )
+  assert.equal(cachedHistoryFetches, 1)
+
+  let retryHistoryFetches = 0
+  let retryAccountActive = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const retryCloud = yield* build(
+          async () => {
+            retryHistoryFetches++
+            return new Response('gateway blip', { status: 503 })
+          },
+          {
+            now: () => 1_000_000,
+            convexToken: async () => ({ data: { token: jwtExpiringAt(1_000 + 600, 1) } }),
+            accountActive: () => retryAccountActive,
+            retryDelay: async () => {
+              retryAccountActive = false
+            }
+          }
+        )
+        const retryJoin = retryCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const retryOutcome = yield* Effect.result(retryJoin.readRecords(129, 1))
+        assert.equal(Result.isFailure(retryOutcome), true)
+      })
+    )
+  )
+  assert.equal(retryHistoryFetches, 1)
+
+  let tokenSignalAborted = false
+  let tokenEntered
+  const tokenWait = new Promise((resolve) => {
+    tokenEntered = resolve
+  })
+  const tokenAbort = new AbortController()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tokenCloud = yield* build(async () => new Response('', { status: 500 }), {
+          snapshotRoutes: {
+            origin: 'https://synthetic.convex.site',
+            sessionToken: async (sig) => {
+              tokenEntered()
+              return await new Promise((_resolve, reject) => {
+                sig?.addEventListener(
+                  'abort',
+                  () => {
+                    tokenSignalAborted = true
+                    reject(new DOMException('Aborted', 'AbortError'))
+                  },
+                  { once: true }
+                )
+              })
+            }
+          }
+        })
+        const tokenJoin = tokenCloud.joinSource('workspace', genesis, undefined, tokenAbort.signal)
+        const pending = Effect.runPromise(Effect.result(tokenJoin.readSnapshot(stateDigest, 4096)))
+        yield* Effect.promise(() => tokenWait)
+        tokenAbort.abort()
+        const outcome = yield* Effect.promise(() => pending)
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
+  assert.equal(tokenSignalAborted, true)
+
+  let fiberSignalAborted = false
+  let fiberTokenEntered
+  const fiberTokenWait = new Promise((resolve) => {
+    fiberTokenEntered = resolve
+  })
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tokenCloud = yield* build(async () => new Response('', { status: 500 }), {
+          snapshotRoutes: {
+            origin: 'https://synthetic.convex.site',
+            sessionToken: async (sig) => {
+              fiberTokenEntered()
+              return await new Promise((_resolve, reject) => {
+                sig?.addEventListener(
+                  'abort',
+                  () => {
+                    fiberSignalAborted = true
+                    reject(new DOMException('Aborted', 'AbortError'))
+                  },
+                  { once: true }
+                )
+              })
+            }
+          }
+        })
+        const tokenJoin = tokenCloud.joinSource('workspace', genesis)
+        const fiber = yield* Effect.forkChild(tokenJoin.readSnapshot(stateDigest, 4096))
+        yield* Effect.promise(() => fiberTokenWait)
+        yield* Fiber.interrupt(fiber)
+      })
+    )
+  )
+  assert.equal(fiberSignalAborted, true)
+
+  const chunk0 = new Uint8Array(2_097_152).fill(0x31)
+  const chunk1 = new Uint8Array(64).fill(0x32)
+  const fullSnapshot = new Uint8Array(chunk0.byteLength + chunk1.byteLength)
+  fullSnapshot.set(chunk0, 0)
+  fullSnapshot.set(chunk1, chunk0.byteLength)
+  const fullDigestBytes = new Uint8Array(32).fill(0xcd)
+  const fullDigest = Result.getOrThrow(Bytes.stateDigest(fullDigestBytes))
+  const digestChunk = (index, bytes) => {
+    const idx = new Uint8Array(4)
+    new DataView(idx.buffer).setUint32(0, index, false)
+    return new Uint8Array(
+      createHash('sha256')
+        .update('lody-e2ee/snapshot-chunk/v1\0')
+        .update(idx)
+        .update(bytes)
+        .digest()
+    )
+  }
+  const chunkDigests = new Uint8Array(64)
+  chunkDigests.set(digestChunk(0, chunk0), 0)
+  chunkDigests.set(digestChunk(1, chunk1), 32)
+  const manifestBody = Result.getOrThrow(
+    encodeCbor([7, fullDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
+  const fetchedPaths = []
+  let failChunk1Once = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sharedCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            fetchedPaths.push(path)
+            if (path.endsWith('/manifest')) {
+              return new Response(manifestBody, {
+                status: 200,
+                headers: { 'content-length': String(manifestBody.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              if (failChunk1Once) {
+                failChunk1Once = false
+                return new Response('transient', { status: 503 })
+              }
+              return new Response(chunk1, {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const budget = 4 * 1024 * 1024
+        const firstAttempt = yield* Effect.result(
+          sharedCloud.joinSource('workspace', genesis).readSnapshot(fullDigest, budget)
+        )
+        assert.equal(Result.isFailure(firstAttempt), true)
+        const secondAttempt = yield* sharedCloud
+          .joinSource('workspace', genesis)
+          .readSnapshot(fullDigest, budget)
+        assert.deepEqual(secondAttempt, fullSnapshot)
+      })
+    )
+  )
+  assert.equal(fetchedPaths.filter((p) => p.endsWith('/chunks/0')).length, 1)
+
+  const tightDigestBytes = new Uint8Array(32).fill(0xef)
+  const tightDigest = Result.getOrThrow(Bytes.stateDigest(tightDigestBytes))
+  const tightManifest = Result.getOrThrow(
+    encodeCbor([7, tightDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        let chunk0Calls = 0
+        let chunk1Calls = 0
+        const tightCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            if (path.endsWith('/manifest')) {
+              return new Response(tightManifest, {
+                status: 200,
+                headers: { 'content-length': String(tightManifest.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              chunk0Calls++
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              chunk1Calls++
+              if (chunk1Calls <= 3) {
+                return new Response(chunk1.subarray(0, 32), {
+                  status: 200,
+                  headers: { 'content-length': String(chunk1.byteLength) }
+                })
+              }
+              return new Response(chunk1, {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const exactBudget = fullSnapshot.byteLength
+        const first = yield* Effect.result(
+          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(first), true)
+        assert.equal(first.failure?.cause?.code, 'truncated')
+        // Retry must not be permanently locked out and must resume from cached verified chunk 0.
+        const retry = yield* tightCloud
+          .joinSource('workspace', genesis)
+          .readSnapshot(tightDigest, exactBudget)
+        assert.deepEqual(retry, fullSnapshot)
+        assert.equal(chunk0Calls, 1)
+      })
+    )
+  )
 })

@@ -325,8 +325,11 @@ export interface LedgerFeedContents {
 export class LedgerFeedStore extends Context.Service<
   LedgerFeedStore,
   {
-    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords`. */
-    load(maxRecords: number): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
+    /** All contents, or `null` if never initialized. Fails `capacity` past `maxRecords` or `maxBytes`. */
+    load(
+      maxRecords: number,
+      maxBytes?: number
+    ): Effect.Effect<LedgerFeedContents | null, LocalStoreError>;
     /** The stored tail only, or `null` if never initialized. */
     tail(): Effect.Effect<LedgerFeedTail | null, LocalStoreError>;
     /**

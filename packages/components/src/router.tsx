@@ -55,7 +55,17 @@ export function RouterErrorComponent({ error, info, reset }: ErrorComponentProps
   );
 }
 
+/** The app host owns navigation. Only required initial imports may ask it for recovery. */
+export type StartupAssets = {
+  /** Aborted permanently once editing or the first destination ends startup. */
+  readonly signal: AbortSignal;
+  ready(): void;
+  recover(error: unknown, owner: AbortSignal): Promise<'offline' | 'failed'>;
+  refreshAndReload(): Promise<void>;
+};
+
 export type RouterContext = {
+  startupAssets?: StartupAssets;
   authClient: LodyAuthClient;
   recoveryPage?: ComponentType;
   /** Optional application-owned browser/native-shell host; local and Electron keep their owners. */
@@ -65,6 +75,7 @@ export type RouterContext = {
 };
 
 type CreateRouterOptions = {
+  startupAssets?: StartupAssets;
   authClient: LodyAuthClient;
   recoveryPage?: ComponentType;
   /** Optional application-owned browser/native-shell host; local and Electron keep their owners. */
@@ -97,6 +108,7 @@ export const createRouter = (options: CreateRouterOptions) => {
     scrollRestoration: ({ location }) => shouldRouterRestoreScroll(location.pathname),
     context: {
       authClient: options.authClient,
+      startupAssets: options.startupAssets,
       recoveryPage: options.recoveryPage,
       createE2eeRuntime: options.createE2eeRuntime,
       prepareE2eeCreation: options.prepareE2eeCreation,

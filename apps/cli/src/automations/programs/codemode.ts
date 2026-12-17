@@ -56,7 +56,15 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
       Effect.try(() => {
         if (new TextEncoder().encode(JSON.stringify(input)).byteLength > 128 * 1024)
           throw new Error('AUTOMATION_TOOL_INPUT_TOO_LARGE');
-        return automationReadRequestSchema.parse(input);
+        try {
+          return automationReadRequestSchema.parse(input);
+        } catch (cause) {
+          // One frozen input shape; the retry count cannot repair it, so the engine fails fast.
+          throw new Error(
+            'AUTOMATION_CHECK_INPUT_INVALID: ' +
+              (cause instanceof Error ? cause.message : String(cause))
+          );
+        }
       }).pipe(
         Effect.flatMap((request) => slots.withPermit(observed(read(request)))),
         Effect.flatMap((output) => Effect.try(() => automationReadResponseSchema.parse(output)))
@@ -81,16 +89,24 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
     input: Schema.Unknown,
     output: Schema.Unknown,
     execute: (input) =>
-      Effect.try(() =>
-        z
-          .object({
-            command: z.string().min(1),
-            args: z.array(z.string()).optional(),
-            cwd: z.string().optional(),
-          })
-          .strict()
-          .parse(input)
-      ).pipe(
+      Effect.try(() => {
+        try {
+          return z
+            .object({
+              command: z.string().min(1),
+              args: z.array(z.string()).optional(),
+              cwd: z.string().optional(),
+            })
+            .strict()
+            .parse(input);
+        } catch (cause) {
+          // One frozen input shape; the retry count cannot repair it, so the engine fails fast.
+          throw new Error(
+            'AUTOMATION_CHECK_INPUT_INVALID: ' +
+              (cause instanceof Error ? cause.message : String(cause))
+          );
+        }
+      }).pipe(
         Effect.flatMap((request) =>
           slots.withPermit(
             observed(exec ? exec(request) : Effect.fail(new Error('AUTOMATION_EXEC_UNAVAILABLE')))

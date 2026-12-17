@@ -93,12 +93,11 @@ conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. `Mark all as read` closes the menu
-without a section heading — one caption row in the menu's uniform rhythm reads
-as dead air.
-It writes a read receipt for every unread row in the
-current task scope (in either organize mode, including collapsed groups) and
-stays disabled while nothing is unread. A new or unset branch preference
+conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+closes the menu, writes a read receipt for every unread row in the current task
+scope across all organize modes (including local projects, woken snoozes, open
+child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+A new or unset branch preference
 starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
 60% opacity in every row state. Nested opened Sessions stay one title line so
@@ -131,8 +130,9 @@ Status organize mode lists the same rows as Updated below the Pinned area, in th
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
 order and opened-by nesting and plans every Status and pin-section write;
-`buildSidebarUpdatedBuckets` adapts its tiers for both the renderer and keyboard
-navigation, and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+`buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
+renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
+tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
 mounted while empty as a drop target, only Settled folds behind Show all, and tier
 collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
 write shared state (an encrypted workspace's Guest, a read-only membership) are not
@@ -149,6 +149,12 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
+
+- [Startup assets](startup-assets.tsx) reports a required layout import failure
+  only when its fallback commits. Desktop signals readiness in the workspace
+  shell. Mobile waits for its layout and, on stack routes, the visible stack.
+  [Recovery ownership](../../../../.agents/notes/implemented/architecture/2026-12-14-workspace-startup-imports.md)
+  explains why the same layout import can be optional during warm-up.
 
 - Entry and workspace-gate redirects use `BootNavigate` to hint target geometry;
   `PreloadedMainLayout` owns the boot-shell Suspense fallback. Inside `RootOutlet`'s
@@ -181,7 +187,7 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   layout action; the mounted desktop Session publishes its right-panel controls.
 
 - Sidebar Search, immediately below New Chat, opens the shared command palette
-  through `lib/commands/palette-state.ts`; see the [Spec](../../../../specs/sidebar-search.md).
+  through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
   collapses its sidebar to an icon rail when the panel is at most 720px wide:

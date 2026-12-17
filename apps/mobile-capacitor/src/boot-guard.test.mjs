@@ -67,7 +67,7 @@ for (const config of [{ native: false, plugin: {} }, { native: true }]) {
   void test(`does not advertise reset on ${config.native ? 'an old shell' : 'web'}`, () => {
     const { context, root, timers } = boot(config);
     assert.equal(context.__LODY_NATIVE_RESET__, undefined);
-    timers.get(12000)();
+    timers.get(25000)();
     assert.equal(
       buttons(root).some((b) => b.textContent === 'Reset app data'),
       false
@@ -115,7 +115,7 @@ void test('watchdog offers reset without the bundle, confirms and permits retry 
       },
     },
   });
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   assert.ok(reset);
   context.confirm = () => false;
@@ -166,7 +166,7 @@ void test('pending native navigation keeps reset disabled and native diagnostic 
     },
   });
   context.__LODY_APP_INFO__ = { install_id: 'native-install' };
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   void reset.listeners.click();
   await nativeInvoked;
@@ -265,9 +265,29 @@ void test('reopens the same workspace route without plugin activation or resetti
       destination = url;
     },
   };
-  timers.get(12000)();
+  timers.get(25000)();
   buttons(root)
     .find((b) => b.textContent === 'Reload without plugins')
     .listeners.click();
   assert.equal(destination, 'capacitor://localhost/workspace/session?tab=chat&safeMode=1#latest');
+});
+
+void test('hard timeout routes through __LODY_BOOT__.fail and preserves message with WebKit stack', () => {
+  const { context, root, timers } = boot();
+  const reported = [];
+  const origFail = context.__LODY_BOOT__.fail.bind(context.__LODY_BOOT__);
+  context.__LODY_BOOT__.fail = (err) => {
+    reported.push(err);
+    if (err && typeof err === 'object') err.stack = '@capacitor://localhost:290:41';
+    return origFail(err);
+  };
+  timers.get(25000)();
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].message, /did not finish loading in time/);
+  const pre = root.children
+    .flatMap((child) => child.children ?? [])
+    .find((child) => child.tag === 'pre');
+  assert.ok(pre);
+  assert.ok(pre.textContent.includes('Error: Lody did not finish loading in time. Please reload.'));
+  assert.ok(pre.textContent.includes('@capacitor://localhost:290:41'));
 });

@@ -1,5 +1,4 @@
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
-import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { acceptSessionUserTurn } from './session-send-admission';
 import { dispatchUserTurn, steerUserTurn } from './session-send-delivery';
 import type {
@@ -15,13 +14,16 @@ import {
   getSessionRoomId,
   getMachineRoomId,
   getServerNow,
+  isWorktreeSessionMeta,
   LEGACY_SESSION_HISTORY_BACKEND,
+  machineSupportsE2eeRoostStreams,
   normalizeSessionTurnInputConfig,
   resolveNewSessionHistoryBackend,
   type MachineMeta,
   type SessionHistoryBackendKind,
   SessionStatusFactory,
 } from '@lody/shared';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { resolveSessionCreateRepoFullName } from './session-repo';
@@ -96,11 +98,7 @@ function buildSessionCreateResult(
   if (payload.projectRun) {
     sessionMeta.projectRun = payload.projectRun;
   }
-  if (
-    payload.isWorktree === true ||
-    payload.project?.kind === 'github' ||
-    payload.project?.useWorktree === true
-  ) {
+  if (isWorktreeSessionMeta(payload)) {
     sessionMeta.isWorktree = true;
   }
   const baseBranch =
@@ -139,7 +137,6 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   } = ports;
 
   const prepareCreate = async (payload: SessionToCreate): Promise<CreateSessionResult> => {
-    const encrypted = runtime?.contentMode === 'e2ee';
     const wanted = payload.historyBackend ?? defaultHistoryBackend;
     const machine =
       wanted === 'roost'
@@ -147,13 +144,18 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
             | MachineMeta
             | undefined)
         : undefined;
-    if (encrypted && wanted === 'roost') requireEncryptedRoostOwner(machine);
-    const backend = encrypted
-      ? wanted
-      : resolveNewSessionHistoryBackend(machine, {
-          requested: payload.historyBackend,
-          preferred: defaultHistoryBackend,
-        });
+    const backend =
+      runtime!.contentMode === 'e2ee' &&
+      wanted === 'roost' &&
+      !machineSupportsE2eeRoostStreams(machine)
+        ? (() => {
+            if (payload.historyBackend === 'roost') requireEncryptedRoostStreamsOwner(machine);
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(machine, {
+            requested: payload.historyBackend,
+            preferred: defaultHistoryBackend,
+          });
     const result = buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);
     // A new top-level conversation lands at the top of Status Focus. Sessions
     // opened by another conversation and child Tabs render nested under their
@@ -200,7 +202,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
 
   const startSession = async (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ): Promise<StartSessionResult> => {
     if (!runtime) {
@@ -215,7 +217,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // archived).
     sessionMeta.lastMessageAt = getServerNow();
     const sessionRoomId = getSessionRoomId(sessionId);
-    const historyEntry = { ...history, id: uuidv4() } as SessionHistory;
+    const historyEntry = { ...history, id: history.id ?? uuidv4() } as SessionHistory;
     const inputConfig = normalizeSessionTurnInputConfig(historyEntry.inputConfig);
     const userId = historyEntry.userId?.trim();
     const timestamp = historyEntry.timestamp?.trim();
@@ -322,7 +324,12 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   const requestSessionDispatch = async (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => {
     if (!runtime) {
       throw new Error('Runtime not ready');

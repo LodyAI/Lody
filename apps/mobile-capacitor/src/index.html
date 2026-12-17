@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=overlaps-content"
     />
     <title>Lody</title>
+    <link rel="stylesheet" href="/index.css" />
     <style>
       html,
       body {
@@ -103,7 +104,7 @@
           parent.appendChild(reset);
         }
 
-        var HARD_TIMEOUT_MS = 12000;
+        var HARD_TIMEOUT_MS = 25000;
         var ERROR_GRACE_MS = 1500;
         var handled = false;
         var firstError = null;
@@ -126,10 +127,17 @@
 
         function describe(error) {
           if (!error) return 'Lody failed to start.';
-          if (error.stack) return String(error.stack);
-          if (error.message) {
-            return error.name ? error.name + ': ' + error.message : error.message;
+          var head = error.message
+            ? error.name
+              ? error.name + ': ' + error.message
+              : String(error.message)
+            : '';
+          var stack = error.stack ? String(error.stack) : '';
+          if (head && stack) {
+            return stack.indexOf(error.message) !== -1 ? stack : head + '\n' + stack;
           }
+          if (head) return head;
+          if (stack) return stack;
           return String(error);
         }
 
@@ -254,6 +262,15 @@
           if (!firstError) firstError = error;
         }
 
+        function reportFailure(error) {
+          var controller = window.__LODY_BOOT__;
+          if (controller && typeof controller.fail === 'function') {
+            controller.fail(error);
+            return;
+          }
+          fail(error);
+        }
+
         window.addEventListener(
           'error',
           function (event) {
@@ -268,7 +285,7 @@
             // late markBooted() can cancel it.
             if (!booted() && !errorTimer) {
               errorTimer = setTimeout(function () {
-                if (!booted()) fail(firstError);
+                if (!booted()) reportFailure(firstError);
               }, ERROR_GRACE_MS);
             }
           },
@@ -287,7 +304,9 @@
 
         hardTimer = setTimeout(function () {
           if (!booted()) {
-            fail(firstError || new Error('Lody did not finish loading in time. Please reload.'));
+            reportFailure(
+              firstError || new Error('Lody did not finish loading in time. Please reload.')
+            );
           }
         }, HARD_TIMEOUT_MS);
 

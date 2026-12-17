@@ -2,18 +2,12 @@ import { NativePluginRow } from '../plugins/shell-surfaces';
 import { isElectronRenderer } from '@/lib/electron';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { SessionWindowMenuItem } from './session-window-menu-item';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { themeColors } from '../style/theme-colors.stylex';
 import { sidebar } from './sidebar.tokens.stylex';
-import {
-  themeDuration,
-  themeEasing,
-  themeFontWeight,
-  themeRadius,
-  themeSpace,
-} from '../style/theme-scale.stylex';
+import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
   DndContext,
@@ -63,16 +57,16 @@ import {
 } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
-import type {
-  LocalProjectHistoryProvider,
-  MachineId,
-  PrStatus,
-  SessionHistoryBackendKind,
-  SessionId,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type MachineId,
+  type PrStatus,
+  type SessionHistoryBackendKind,
+  type SessionId,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import {
   ONLY_CHATS_KEY,
@@ -87,6 +81,8 @@ import {
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
   pinnedFirstRootRank,
+  resolveSidebarRowOpenerRootId,
+  resolveSidebarRowParentId,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
@@ -106,7 +102,9 @@ import {
   SessionMergeablePill,
   SessionOpenedByTreeRow,
   SessionRowOpenedByMenuItems,
+  SessionRowParentMenuItems,
   SidebarListSkeleton,
+  buildFoldedChildrenActivityMap,
   buildSessionRowOpenedByTreeSlot,
   SIDEBAR_HOVER_ACTION_CLASS,
   SIDEBAR_MENU_TRIGGER_OPEN_CLASS,
@@ -123,7 +121,6 @@ import {
   summarizeSidebarGroupActivity,
   type SidebarGroupActivity,
   useSessionUnsentNewConversation,
-  withSessionSendStates,
 } from '@/components/sidebar-row-shared';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
@@ -132,7 +129,12 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  detachSessionParentWithToast,
+  useOpenParentConversationPicker,
+} from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual } from '@/lib/sidebar-row-identity';
 
 export type { PrStatus };
 
@@ -185,7 +187,6 @@ const rowStyles = stylex.create({
     userSelect: 'none',
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 2)',
-    fontWeight: 'var(--font-weight-normal)',
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: 'var(--default-transition-duration)',
@@ -271,7 +272,6 @@ const rowStyles = stylex.create({
   fullWidth: { width: '100%' },
   dragging: { opacity: 0.6 },
   spacer: { flex: '1 1 0%' },
-  repoMedium: { fontWeight: themeFontWeight.medium },
   groupSpacing: { marginBottom: { default: themeSpace[3], ':last-child': 0 } },
   groupSpacingCollapsed: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   projectGroupSpacing: { marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
@@ -604,12 +604,14 @@ export type SessionListRow = {
    */
   openedBySessionId?: string | null;
   /**
-   * Sidebar row this one nests under — the opener's ROOT Session when the
-   * opener is a child Tab (child Tabs have no sidebar row), otherwise the opener
-   * itself. This is the route half of child-Tab navigation as well as the
-   * nesting target; it never replaces the precise provenance id. Resolved by
-   * `buildSidebarOpenerRowResolver` in `sessions/session-list-rows.ts`.
-   * Falls back to `openedBySessionId` when the caller did not resolve it.
+   * Root route id for creation provenance (`openedBySessionId`), preserved even
+   * after `parentConversationId` detaches or reparents the conversation.
+   */
+  openerRootSessionId?: string | null;
+  /**
+   * Sidebar row this one nests under — respects explicit `parentConversationId`
+   * (`null` detaches as standalone, string attaches to that root), falling back
+   * to the opener's root Session when `parentConversationId` is omitted.
    */
   openedByRowSessionId?: string | null;
   /** Machine the session runs on; the sidebar resolves it to `machineName`. */
@@ -716,6 +718,11 @@ export type SessionListProps = {
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   /**
@@ -773,8 +780,7 @@ export const MAX_VISIBLE_SESSIONS = 5;
 /** Tree accessors shared by the renderer and the keyboard navigation model. */
 export const SESSION_ROW_OPENED_BY_TREE_ACCESSORS = {
   getId: (session: SessionListRow) => session.sessionId,
-  getOpenedBySessionId: (session: SessionListRow) =>
-    session.openedByRowSessionId ?? session.openedBySessionId ?? null,
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
 /**
@@ -833,18 +839,6 @@ function normalizeRepoFullName(value: SessionListRow['repoFullName']): string | 
 function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : null;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: SessionListRow['latestMessageAt']): Date | null {
@@ -1086,6 +1080,11 @@ type SessionGroupSectionProps = {
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
@@ -1138,6 +1137,7 @@ type SessionGroupRowProps = Pick<
   | 'onArchiveSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
+  | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
@@ -1159,6 +1159,7 @@ type SessionGroupRowProps = Pick<
   followsOpener: boolean;
   moreActionsLabel: string;
   beginRename: (sessionId: string, currentTitle: string) => void;
+  foldedChildrenActivity?: SidebarGroupActivity | null;
 };
 
 function measureSidebarSessionTitle(row: HTMLElement, isMobile: boolean) {
@@ -1196,6 +1197,14 @@ function setSidebarSessionTitleSwipeOffset(
   );
 }
 
+/** The tree `node` is rebuilt with its group; an unchanged one must not re-render the row. */
+const SESSION_GROUP_ROW_VALUE_KEYS: ReadonlySet<string> = new Set([
+  'node',
+  'foldedChildrenActivity',
+]);
+const sessionGroupRowPropsEqual = (prev: SessionGroupRowProps, next: SessionGroupRowProps) =>
+  sidebarRowPropsEqual(prev, next, SESSION_GROUP_ROW_VALUE_KEYS);
+
 /**
  * One session row of a group. Memoized on its own props so a selection change
  * re-renders only the previously and newly selected rows: a group can hold
@@ -1212,11 +1221,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isMobile,
   moreActionsLabel,
   beginRename,
+  foldedChildrenActivity,
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -1238,18 +1249,19 @@ const SessionGroupRow = memo(function SessionGroupRow({
   } | null>(null);
   const suppressTitleClickRef = useRef(false);
   const { t } = useTranslation();
+  const openParentPicker = useOpenParentConversationPicker();
   const isSelectable = typeof onSelectSession === 'function';
   const session = node.item;
   const openerSessionId = normalizeSessionRowId(session.openedBySessionId);
-  const openerRootSessionId =
-    normalizeSessionRowId(session.openedByRowSessionId) ?? openerSessionId;
+  const currentParentId = resolveSidebarRowParentId(session);
+  const openerRootSessionId = resolveSidebarRowOpenerRootId(session);
   const showSelectedState = isSelected && !isMobile;
   const prUrl = normalizePrUrl(session.prUrl);
   const prNumber =
     typeof session.prNumber === 'number' && Number.isFinite(session.prNumber)
       ? session.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus = session.prStatus ?? 'open';
   const hasPr = Boolean(prUrl);
@@ -1264,6 +1276,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const readOnly = session.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchiveSession === 'function';
   const canRename = !readOnly && typeof onRenameSession === 'function';
+  const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
   const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
   const showInlineArchive = canArchive && !isMobile;
   const isChatSession = groupKind === 'chat';
@@ -1364,6 +1377,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const canToggleOpenedSessions = openedByOpener !== null;
   const hasStandardMenuActions = Boolean(
     canRename ||
+    canSetParent ||
     onTogglePinSession ||
     canArchive ||
     canMarkUnread ||
@@ -1680,6 +1694,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             isWorking={session.isWorking}
             hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
+            foldedChildrenActivity={foldedChildrenActivity}
             restIcon={
               isChatSession ? (
                 <span
@@ -1712,7 +1727,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
                   ) : null}
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   {hasPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={session.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={session.prCiState}
+                      prUrl={session.prUrl}
+                    />
                   ) : null}
                 </span>
               ) : undefined
@@ -1772,7 +1792,30 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {contextMenuLabels.rename}
           </ContextMenu.Item>
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename) &&
+        {canSetParent ? (
+          <SessionRowParentMenuItems
+            hasParent={Boolean(currentParentId)}
+            onSetParent={() =>
+              openParentPicker({
+                sessionId: session.sessionId as SessionId,
+                sessionTitle: session.title,
+                onSelectParent: onSetSessionParentConversation
+                  ? async (id, parentId) => {
+                      await onSetSessionParentConversation(id, parentId);
+                    }
+                  : undefined,
+              })
+            }
+            onDetachParent={() =>
+              detachSessionParentWithToast(
+                onSetSessionParentConversation
+                  ? () => onSetSessionParentConversation(session.sessionId, null)
+                  : undefined
+              )
+            }
+          />
+        ) : null}
+        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1825,6 +1868,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           onTogglePinSession ||
           canMarkUnread ||
           canRename ||
+          canSetParent ||
           onCopySessionUrl ||
           session.branchName ||
           shareMenuState) &&
@@ -1867,6 +1911,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           onTogglePinSession ||
           canMarkUnread ||
           canRename ||
+          canSetParent ||
           onCopySessionUrl ||
           session.branchName ||
           shareMenuState ||
@@ -1967,7 +2012,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
       {rowContent}
     </SessionOpenedByTreeRow>
   );
-});
+}, sessionGroupRowPropsEqual);
 
 /**
  * A Project group's row, built like a local project's: the group mark turns
@@ -2022,6 +2067,7 @@ function ProjectGroupHeaderRow({
         'group',
         stylex.props(
           rowStyles.projectHeader,
+          sidebarSurface.heading,
           !selected && !isMobile
             ? rowStyles.projectHeaderInteractive
             : rowStyles.projectHeaderPlain,
@@ -2172,6 +2218,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -2272,11 +2319,19 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const collapsedActivity = useMemo(
     () =>
       group.collapsed
-        ? summarizeSidebarGroupActivity(
-            withSessionSendStates(group.sessions, (row) => row.sessionId, sendStates)
-          )
+        ? summarizeSidebarGroupActivity(group.sessions, sendStates, (row) => row.sessionId)
         : null,
     [group.collapsed, group.sessions, sendStates]
+  );
+  const foldedChildrenActivityById = useMemo(
+    () =>
+      buildFoldedChildrenActivityMap(
+        visibleNodes,
+        (row) => row,
+        sendStates,
+        (row) => row.sessionId
+      ),
+    [sendStates, visibleNodes]
   );
   const showMoreLabel = t('sessions.showMore', 'Show more');
   const showLessLabel = t('sessions.showLess', 'Show less');
@@ -2291,7 +2346,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const headerBaseColorClass = isGroupLabel ? SIDEBAR_GROUP_LABEL_COLOR_CLASS : undefined;
   const headerTypographyClass = isGroupLabel
     ? SIDEBAR_GROUP_LABEL_CLASS
-    : cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(rowStyles.repoMedium).className);
+    : cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(sidebarSurface.heading).className);
 
   return (
     <div
@@ -2556,11 +2611,13 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 isMobile={isMobile}
                 moreActionsLabel={moreActionsLabel}
                 beginRename={beginRename}
+                foldedChildrenActivity={foldedChildrenActivityById.get(node.id) ?? null}
                 onSelectSession={onSelectSession}
                 onNavigateSessionTab={onNavigateSessionTab}
                 onArchiveSession={onArchiveSession}
                 onMarkSessionUnread={onMarkSessionUnread}
                 onRenameSession={onRenameSession}
+                onSetSessionParentConversation={onSetSessionParentConversation}
                 onTogglePinSession={onTogglePinSession}
                 onCopySessionUrl={onCopySessionUrl}
                 onShareSessionWithTeam={onShareSessionWithTeam}
@@ -2788,6 +2845,7 @@ export const SessionList = memo(function SessionList({
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -2986,6 +3044,7 @@ export const SessionList = memo(function SessionList({
                     onArchiveSession={onArchiveSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
+                    onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
@@ -3031,6 +3090,7 @@ export const SessionList = memo(function SessionList({
                   onArchiveSession={onArchiveSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}
+                  onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}

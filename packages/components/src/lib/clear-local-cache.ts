@@ -165,12 +165,18 @@ const LOCAL_STORAGE_CACHE_KEYS = [
   AVATAR_CACHE_INDEX_KEY,
 ];
 
-const LOCAL_STORAGE_CACHE_KEY_PREFIXES = [
-  'lody:scheduledMessageDraft:',
-  // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
-  `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
-  `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
-];
+let localStorageCacheKeyPrefixes: readonly string[] | undefined;
+const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
+  localStorageCacheKeyPrefixes ??= [
+    'lody:scheduledMessageDraft:',
+    // Per-session `genui` render-failure fingerprints (`genui-diagnostics.ts`).
+    'lody:genui-diagnostics:v1:',
+    // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
+    `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
+    `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
+  ];
+  return localStorageCacheKeyPrefixes;
+};
 
 /** Remove the connection-state caches above. Never throws. */
 function clearLodyLocalStorageCaches(): void {
@@ -180,10 +186,11 @@ function clearLodyLocalStorageCaches(): void {
   } catch {
     return;
   }
+  const prefixes = getLocalStorageCacheKeyPrefixes();
   for (const key of keys) {
     if (
       LOCAL_STORAGE_CACHE_KEYS.includes(key) ||
-      LOCAL_STORAGE_CACHE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+      prefixes.some((prefix) => key.startsWith(prefix))
     ) {
       try {
         localStorage.removeItem(key);

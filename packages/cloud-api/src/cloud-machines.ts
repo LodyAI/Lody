@@ -12,6 +12,12 @@ export type CloudMachineLifecycleState =
 
 export type CloudMachinePowerState = 'asleep' | 'waking' | 'awake' | 'stopping' | 'unknown';
 
+export type CloudMachineProvisionStage =
+  | 'creating_volume'
+  | 'creating_machine'
+  | 'booting_daemon'
+  | 'waiting_for_online';
+
 export type CloudMachineWorkspaceAccess = {
   workspaceId: string;
   supported: boolean;
@@ -19,6 +25,8 @@ export type CloudMachineWorkspaceAccess = {
   status: CloudMachineGrantStatus;
   maxMachines: number;
   activeMachineCount: number;
+  readyMachineCount?: number;
+  provisioningMachineCount?: number;
   defaultShape: CloudMachineShape;
   allowedShapes: CloudMachineShape[];
   region: string;
@@ -34,6 +42,8 @@ export type CloudMachineSummary = {
   appliedShape: CloudMachineShape | null;
   lifecycleState: CloudMachineLifecycleState;
   powerState: CloudMachinePowerState;
+  provisionStage?: CloudMachineProvisionStage | null;
+  provisionStartedAt?: number | null;
   region: string;
   lastWokenAt: number | null;
   lastError: string | null;

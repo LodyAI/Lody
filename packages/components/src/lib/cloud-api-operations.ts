@@ -18,6 +18,16 @@ import {
   type CloudQuery,
   type PlatformCapability,
 } from '@lody/platform';
+import {
+  CompleteSyncLogUploadReplySchema,
+  RequestSyncLogUploadUrlReplySchema,
+  SyncLogUploadRequestSchema,
+  type CompleteSyncLogUploadInput,
+  type CompleteSyncLogUploadReply,
+  type RequestSyncLogUploadUrlInput,
+  type RequestSyncLogUploadUrlReply,
+  type SyncLogUploadRequest,
+} from '@lody/shared/sync-diagnostics';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
 import type { MachinePairingView } from '@lody/shared';
 
@@ -118,7 +128,7 @@ function capabilityForOperation(name: string): PlatformCapability {
   if (name.startsWith('usage:')) return 'usageAnalytics';
   if (name.startsWith('github:') || name.startsWith('githubPersonalAuthorization:'))
     return 'githubIntegration';
-  if (name.startsWith('activity:')) return 'telemetry';
+  if (name.startsWith('activity:') || name.startsWith('syncDiagnostics:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
   if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
@@ -220,6 +230,13 @@ const VisibleMachineSchema = z
 
 const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
 
+const CloudMachineProvisionStageSchema = z.enum([
+  'creating_volume',
+  'creating_machine',
+  'booting_daemon',
+  'waiting_for_online',
+]);
+
 const CloudMachineWorkspaceAccessSchema = z.object({
   workspaceId: z.string(),
   supported: z.boolean(),
@@ -227,6 +244,8 @@ const CloudMachineWorkspaceAccessSchema = z.object({
   status: z.enum(['none', 'invited', 'active', 'revoked']),
   maxMachines: z.number(),
   activeMachineCount: z.number(),
+  readyMachineCount: z.number().optional(),
+  provisioningMachineCount: z.number().optional(),
   defaultShape: CloudMachineShapeSchema,
   allowedShapes: z.array(CloudMachineShapeSchema),
   region: z.string().optional().default(''),
@@ -249,6 +268,8 @@ const CloudMachineSummarySchema = z.object({
     'removed',
   ]),
   powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+  provisionStage: CloudMachineProvisionStageSchema.optional().nullable().default(null),
+  provisionStartedAt: z.number().optional().nullable().default(null),
   region: z.string().optional().default(''),
   lastWokenAt: z.number().nullable(),
   lastError: z.string().nullable(),
@@ -274,6 +295,8 @@ const CloudMachineEnsureAwakeReplySchema = z
     status: z.enum(['awake', 'waking']),
     powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
     machine: CloudMachineSummarySchema,
+    wakeOperationId: z.string().optional(),
+    wakeTelemetryReceipt: z.string().optional(),
   })
   .passthrough();
 
@@ -400,6 +423,23 @@ export const cloudOperations = {
     setUsageSharing: defineCloudMutation<{ enabled: boolean }, null>(
       'telemetry',
       'analytics:setUsageSharing'
+    ),
+  },
+  syncDiagnostics: {
+    listPendingRequests: defineCloudQuery<{ workspaceId: string }, SyncLogUploadRequest[]>(
+      'telemetry',
+      'syncDiagnostics:listPendingRequests',
+      listDecoder('convex.syncDiagnostics.listPendingRequests', SyncLogUploadRequestSchema)
+    ),
+    requestUploadUrl: defineCloudAction<RequestSyncLogUploadUrlInput, RequestSyncLogUploadUrlReply>(
+      'telemetry',
+      'syncDiagnostics:requestUploadUrl',
+      objectDecoder('convex.syncDiagnostics.requestUploadUrl', RequestSyncLogUploadUrlReplySchema)
+    ),
+    completeRequest: defineCloudMutation<CompleteSyncLogUploadInput, CompleteSyncLogUploadReply>(
+      'telemetry',
+      'syncDiagnostics:completeRequest',
+      objectDecoder('convex.syncDiagnostics.completeRequest', CompleteSyncLogUploadReplySchema)
     ),
   },
   e2eeMachineSharing: {
@@ -766,9 +806,16 @@ export const cloudOperations = {
       'cloudMachines:provision',
       objectDecoder('convex.cloudMachines.provision', CloudMachineMutationReplySchema)
     ),
+    startProvision: action<ConvexApi['cloudMachines']['startProvision']>(
+      'cloudMachines:startProvision',
+      objectDecoder('convex.cloudMachines.startProvision', CloudMachineMutationReplySchema)
+    ),
     ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>(
       'cloudMachines:ensureAwake',
       objectDecoder('convex.cloudMachines.ensureAwake', CloudMachineEnsureAwakeReplySchema)
+    ),
+    reportWakeClientMilestone: mutation<ConvexApi['cloudMachines']['reportWakeClientMilestone']>(
+      'cloudMachines:reportWakeClientMilestone'
     ),
     updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>(
       'cloudMachines:updateSpec',

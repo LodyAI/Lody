@@ -10,9 +10,11 @@ import {
   applyRoostPermissionResponses,
   collectPendingPermissionRequestIds,
   createRoostDirectoryRow,
+  isValidRoostPrimaryContent,
   normalizeRoostSessionEntry,
   parseRoostPermissionResponse,
   projectRoostEntry,
+  selectAuthoritativeRoostPrimary,
   stripMutableUserTurnFields,
   type RoostPermissionResponseRecord,
   type SessionDirectoryRow,
@@ -20,13 +22,156 @@ import {
   type SessionHistoryDirectoryPage,
 } from '@lody/shared/session-data';
 import { jsonValueEqual } from '../json-value-equal';
-import {
-  HEX_32,
-  hex,
-  readCurrentBackwardState,
-  unhex,
-  type OpenedLocalReplica,
-} from './storage';
+import { HEX_32, hex, readCurrentBackwardState, unhex, type OpenedLocalReplica } from './storage';
+
+function isAssistantPrimaryContent(content: unknown): boolean {
+  return (
+    content !== null &&
+    typeof content === 'object' &&
+    !Array.isArray(content) &&
+    (content as Record<string, unknown>).role === 'assistant'
+  );
+}
+
+function requiresSameOwnerStates(
+  item: VisibleMessageEntry,
+  primaryContent: unknown,
+  encrypted: boolean
+): boolean {
+  if (!item.primary.sealed) return true;
+  if (!encrypted) return false;
+  if (isAssistantPrimaryContent(primaryContent)) return true;
+  const role =
+    primaryContent !== null && typeof primaryContent === 'object' && !Array.isArray(primaryContent)
+      ? (primaryContent as Record<string, unknown>).role
+      : undefined;
+  return role !== 'user' && role !== 'system';
+}
+
+function filterTrustedStates(
+  item: VisibleMessageEntry,
+  primaryContent: unknown,
+  encrypted: boolean
+) {
+  if (!requiresSameOwnerStates(item, primaryContent, encrypted)) {
+    return item.states;
+  }
+  const primaryOwnerHex = hex(item.primary.owner);
+  return item.states.filter((state) => hex(state.owner) === primaryOwnerHex);
+}
+
+export function selectAuthoritativeVisibleEntry(
+  local: OpenedLocalReplica,
+  entries: readonly VisibleMessageEntry[]
+): VisibleMessageEntry | undefined {
+  return selectAuthoritativeRoostPrimary(entries, {
+    encrypted: local.encrypted,
+    getContent: (item) => toApplicationJson(item.primary.content),
+    getBusinessId: (item) => item.primary.businessId,
+    isLocalOwner: (item) => hex(item.primary.owner) === local.localOwnerHex,
+    preferLocalAssistant: false,
+  });
+}
+
+export async function selectAuthoritativePrimaryTurnIds(
+  local: OpenedLocalReplica,
+  batch: ReadonlyMap<string, readonly Uint8Array[]>,
+  knownItems?: readonly VisibleMessageEntry[]
+): Promise<Map<string, Uint8Array>> {
+  const selected = new Map<string, Uint8Array>();
+  const groups: Array<{
+    readonly businessId: string;
+    readonly turnIds: readonly Uint8Array[];
+  }> = [];
+  const knownByTurnHex = new Map<string, VisibleMessageEntry>();
+  if (knownItems) {
+    for (const item of knownItems) {
+      knownByTurnHex.set(hex(item.primary.turnId), item);
+    }
+  }
+  const missingTurnIds: Uint8Array[] = [];
+  const missingSeen = new Set<string>();
+
+  for (const [businessId, turnIds] of batch) {
+    if (turnIds.length === 0) continue;
+    groups.push({ businessId, turnIds });
+    for (const turnId of turnIds) {
+      const turnHex = hex(turnId);
+      if (!knownByTurnHex.has(turnHex) && !missingSeen.has(turnHex)) {
+        missingSeen.add(turnHex);
+        missingTurnIds.push(turnId);
+      }
+    }
+  }
+
+  if (groups.length > 0) {
+    const loadedByTurnHex = new Map<string, { content: unknown; ownerHex: string }>();
+    for (let offset = 0; offset < missingTurnIds.length; offset += 256) {
+      const loaded = await local.history.readVisibleMessagesByTurnIds(
+        missingTurnIds.slice(offset, offset + 256)
+      );
+      for (const msg of loaded) {
+        loadedByTurnHex.set(hex(msg.turnId), {
+          content: toApplicationJson(msg.content),
+          ownerHex: hex(msg.owner),
+        });
+      }
+    }
+    for (const { businessId, turnIds } of groups) {
+      const candidates: Array<{ turnId: Uint8Array; content: unknown; ownerHex: string }> = [];
+      for (const turnId of turnIds) {
+        const turnHex = hex(turnId);
+        const known = knownByTurnHex.get(turnHex);
+        if (known) {
+          candidates.push({
+            turnId,
+            content: toApplicationJson(known.primary.content),
+            ownerHex: hex(known.primary.owner),
+          });
+        } else {
+          const loaded = loadedByTurnHex.get(turnHex);
+          if (loaded) {
+            candidates.push({ turnId, content: loaded.content, ownerHex: loaded.ownerHex });
+          }
+        }
+      }
+      const winner = selectAuthoritativeRoostPrimary(candidates, {
+        encrypted: local.encrypted,
+        getContent: (candidate) => candidate.content,
+        getBusinessId: () => businessId,
+        isLocalOwner: (candidate) => candidate.ownerHex === local.localOwnerHex,
+        preferLocalAssistant: false,
+      });
+      if (winner) {
+        selected.set(businessId, winner.turnId);
+      }
+    }
+  }
+
+  return selected;
+}
+
+export function projectVisibleEntryWithoutPermissions(
+  item: VisibleMessageEntry,
+  options?: { readonly encrypted?: boolean }
+): SessionEntry {
+  const primaryContent = toApplicationJson(item.primary.content);
+  const trustedStates = filterTrustedStates(item, primaryContent, options?.encrypted === true);
+  const primaryOwnerHex = hex(item.primary.owner);
+  const projected = projectRoostEntry(
+    primaryContent,
+    hex(item.primary.turnId),
+    trustedStates.map((state) => toApplicationJson(state.content)),
+    undefined,
+    {
+      businessId: item.primary.businessId,
+      strictState: false,
+      encrypted: options?.encrypted === true,
+      isPrimaryOwnerState: (index) => hex(trustedStates[index]!.owner) === primaryOwnerHex,
+    }
+  );
+  return normalizeRoostSessionEntry(item.primary.businessId, projected);
+}
 
 export async function projectVisibleEntries(
   local: OpenedLocalReplica,
@@ -39,6 +184,7 @@ export async function projectVisibleEntries(
       pending = local.history.listPermissionResponses(requestId).then((messages) => {
         const parsed: RoostPermissionResponseRecord[] = [];
         for (const msg of messages) {
+          if (local.encrypted && hex(msg.owner) !== local.localOwnerHex) continue;
           const recordItem = parseRoostPermissionResponse(
             requestId,
             toApplicationJson(msg.content),
@@ -56,13 +202,20 @@ export async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
-    const stateContents = item.states.map((state) => toApplicationJson(state.content));
+    if (!isValidRoostPrimaryContent(primaryContent, item.primary.businessId)) continue;
+    const trustedStates = filterTrustedStates(item, primaryContent, local.encrypted);
+    const primaryOwnerHex = hex(item.primary.owner);
     let projected = projectRoostEntry(
       primaryContent,
       hex(item.primary.turnId),
-      stateContents,
+      trustedStates.map((state) => toApplicationJson(state.content)),
       undefined,
-      { businessId: item.primary.businessId, strictState: false }
+      {
+        businessId: item.primary.businessId,
+        strictState: false,
+        encrypted: local.encrypted,
+        isPrimaryOwnerState: (index) => hex(trustedStates[index]!.owner) === primaryOwnerHex,
+      }
     );
     const pendingRequestIds = collectPendingPermissionRequestIds(projected);
     if (pendingRequestIds.length) {
@@ -70,7 +223,11 @@ export async function projectVisibleEntries(
         await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
       ).flat();
       if (responses.length) {
-        projected = applyRoostPermissionResponses(projected, responses);
+        projected = applyRoostPermissionResponses(
+          projected,
+          responses,
+          local.encrypted ? { requireE2eeIntent: true } : undefined
+        );
       }
     }
     entries.push(normalizeRoostSessionEntry(item.primary.businessId, projected));
@@ -155,16 +312,14 @@ export async function classifyAppliedRemoteUpdates(
   }
 }
 
-export async function decodeCursor(
-  local: OpenedLocalReplica,
-  cursor: string
-): Promise<Uint8Array> {
+export async function decodeCursor(local: OpenedLocalReplica, cursor: string): Promise<Uint8Array> {
   if (HEX_32.test(cursor)) return unhex(cursor);
   if (cursor.startsWith('id:')) {
     const businessId = cursor.slice(3);
     if (businessId) {
       const found = await local.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
-      const turnId = found.get(businessId)?.at(-1);
+      const selected = await selectAuthoritativePrimaryTurnIds(local, found);
+      const turnId = selected.get(businessId);
       if (turnId) return turnId;
     }
   }
@@ -182,12 +337,17 @@ export async function filterLatestVisibleEntries(
     const batch = await local.history.readVisiblePrimaryTurnIdsByBusinessIds(
       businessIds.slice(offset, offset + 256)
     );
-    for (const [businessId, turnIds] of batch) {
-      const latest = turnIds.at(-1);
-      if (latest) latestByBusinessId.set(businessId, latest);
+    for (const [businessId, selected] of await selectAuthoritativePrimaryTurnIds(
+      local,
+      batch,
+      items
+    )) {
+      latestByBusinessId.set(businessId, selected);
     }
   }
   return items.filter((item) => {
+    if (!isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId))
+      return false;
     const latest = latestByBusinessId.get(item.primary.businessId);
     return latest !== undefined && hex(latest) === hex(item.primary.turnId);
   });
@@ -249,7 +409,7 @@ export async function findMatchingPrimarySegment(
   }
   if (fallbackMatch) {
     const visible = await local.history.readVisibleByBusinessId(businessId);
-    const latestVisible = visible.at(-1);
+    const latestVisible = selectAuthoritativeVisibleEntry(local, visible);
     const sameInput =
       latestVisible !== undefined &&
       jsonValueEqual(

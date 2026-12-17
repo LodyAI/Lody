@@ -39,14 +39,16 @@ import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
-import { useAtom, useSetAtom } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
   bugReportDialogOpenAtom,
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
+  settingsContextAtom,
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
-  settingsSelectedProjectKeyAtom,
+  settingsMachineOwnerFilterAtom,
+  settingsEncryptionSectionAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
@@ -318,8 +320,7 @@ function SettingsModalBody() {
   const contentScopeId = useId();
   const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
   const resetPlugin = useSetAtom(settingsPluginTargetAtom);
-  const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setSettingsContext = useSetAtom(settingsContextAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
   const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
@@ -338,11 +339,10 @@ function SettingsModalBody() {
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
-      setSelectedMachineId(null);
-      setSelectedProjectKey(null);
+      setSettingsContext({});
       setActiveTab(tabId);
     },
-    [resetPlugin, setActiveTab, setSelectedMachineId, setSelectedProjectKey]
+    [resetPlugin, setActiveTab, setSettingsContext]
   );
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {
@@ -694,6 +694,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // Mobile routes keep the machine in URL search. The modal uses a shared atom
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
+  const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
+  const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
 
   switch (tabId) {
     case 'preferences':
@@ -704,6 +706,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return <WorkspaceSettings />;
     case 'people':
       return <WorkspaceSettings surface="members" />;
+    case 'encryption':
+      return <WorkspaceSettings surface="encryption" section={encryptionSection} />;
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':
@@ -738,6 +742,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
           mode="machines"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
+          ownerFilterUserId={machineOwnerFilter}
+          onOwnerFilterClear={() => setMachineOwnerFilter(null)}
         />
       );
     case 'github':

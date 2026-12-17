@@ -36,6 +36,14 @@ export const CLAUDE_ENV_AUTH_KEYS = [
   'CLAUDE_CODE_USE_FOUNDRY',
   'AWS_BEARER_TOKEN_BEDROCK',
   'ANTHROPIC_VERTEX_PROJECT_ID',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR',
+  'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+  'CLAUDE_CODE_HOST_CREDS_FILE',
+  'CLAUDE_CODE_HOST_AUTH_ENV_VAR',
 ] as const;
 
 /** True when `env` already authenticates the built-in agent by itself. */
@@ -85,7 +93,8 @@ export const usesAcpProtocolAuthentication = (
 ): boolean =>
   cliType === 'registry' ||
   cliType === 'custom' ||
-  (cliType === 'builtin' && (agentType === 'devin' || agentType === 'sorbet'));
+  (cliType === 'builtin' &&
+    (agentType === 'devin' || agentType === 'minimax' || agentType === 'sorbet'));
 
 /**
  * True when Lody has any sign-in flow to offer for this config after the agent

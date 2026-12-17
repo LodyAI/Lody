@@ -1,14 +1,6 @@
 import { Chunk, HashMap, HashSet, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import { concat } from '../foundation/concat';
-import {
-  bytesEqual,
-  decodeSnapshotCbor,
-  encodeSnapshotCbor,
-  type CborValue,
-} from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
-import { verifySignature } from '../foundation/signature';
 import { deviceKeyBundle } from '../crypto/device-keys';
 import { LedgerError } from './errors';
 import { decodeMachineId, encodeMachineId } from './machine-id';
@@ -29,32 +21,15 @@ import {
 import {
   authorizationStateDigest,
   decodeRetainedStateV7,
-  decodeSnapshotV7,
   encodeRetainedStateV7,
-  encodeSnapshotV7,
   type AuthorizationTables,
   type CloudMachineEntry,
   type DeviceEntry,
   type MembershipEntry,
 } from './state-v7';
 
-const domain = (name: string) => new TextEncoder().encode(`lody-e2ee/${name}\0`);
 const lift = <A>(r: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
   Result.mapError(r, (e) => new LedgerError({ code: e.code }));
-/**
- * Endorsed snapshot envelope version. Until checkpoints replace endorsements,
- * the endorsement wraps a snapshot v7 body (formats-v1 §7.1) and is still
- * signed with the endorser's Ed25519 transport key under `snapshot/v1`.
- */
-const SNAPSHOT_ENVELOPE_VERSION = 7;
-const array = (v: CborValue | undefined): Result.Result<readonly CborValue[], LedgerError> =>
-  Array.isArray(v) ? Result.succeed(v) : fail('canonical');
-const uint = (v: CborValue | undefined): Result.Result<number, LedgerError> =>
-  typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
-    ? Result.succeed(v)
-    : fail('canonical');
-const exact = (v: CborValue | undefined, n: number): Result.Result<Uint8Array, LedgerError> =>
-  v instanceof Uint8Array && v.length === n ? Result.succeed(v) : fail('canonical');
 const id = (v: { toBytes(): Uint8Array }) => keyId(v.toBytes());
 const nibble = (c: number) => (c & 0xf) + (c >> 6) * 9;
 const raw = (s: string) => {
@@ -64,50 +39,12 @@ const raw = (s: string) => {
   return bytes;
 };
 
-/** Independent authenticated contact and expected position; never obtained from the snapshot/journal itself. */
-export interface SnapshotIdentityPin {
-  readonly genesis: Bytes.GenesisHash;
-  readonly endorser: Bytes.SigningPublicKey;
-  readonly head: Bytes.RecordHash;
-  readonly length: number;
-  readonly headSignature: Bytes.Signature;
-}
-/** Externally confirmed qualification of a snapshot endorser (identity, position, role and kind). */
-export interface SnapshotTrust extends SnapshotIdentityPin {
-  readonly source: 'external-confirmation';
-  readonly membershipId: Bytes.MembershipId;
-  readonly role: 'owner' | 'admin';
-  readonly kind: 'personal';
-  /** Optional additional pin of externally confirmed complete state, not a substitute for role facts. */
-  readonly stateDigest?: Bytes.RecordHash;
-}
 function safely<A>(work: () => Result.Result<A, LedgerError>): Result.Result<A, LedgerError> {
   return Result.try({
     try: () => Result.getOrThrow(work()),
     catch: (error) =>
       error instanceof LedgerError ? error : new LedgerError({ code: 'canonical' }),
   });
-}
-function ownedPin(pin: SnapshotIdentityPin) {
-  return safely(() =>
-    Result.gen(function* () {
-      const length = pin.length;
-      if (!Number.isSafeInteger(length) || length < 1) return yield* fail('oversize');
-      return Object.freeze({
-        genesis: yield* lift(Bytes.genesisHash(pin.genesis.toBytes())),
-        endorser: yield* lift(Bytes.signingPublicKey(pin.endorser.toBytes())),
-        head: yield* lift(Bytes.recordHash(pin.head.toBytes())),
-        length,
-        headSignature: yield* lift(Bytes.signature(pin.headSignature.toBytes())),
-      });
-    })
-  );
-}
-/** Bytes a manager signs to endorse a snapshot: body, snapshot signing bytes and head attestation. */
-export interface SnapshotProposal {
-  readonly bodyBytes: Uint8Array;
-  readonly signingBytes: Uint8Array;
-  readonly headAttestationSigningBytes: Uint8Array;
 }
 /** Out-of-band comparison tuple: workspace, head, length, state digest and the note's signer. */
 export interface ComparisonNote {
@@ -134,11 +71,6 @@ export type Comparison =
       readonly independent: boolean;
       readonly confirmationSource?: 'manual' | 'authenticated-channel';
     };
-/** Exact bytes an endorser signs for a snapshot body. */
-export const snapshotSigningBytes = (body: Uint8Array) => concat([domain('snapshot/v1'), body]);
-/** Exact bytes an endorser signs to attest a head. */
-export const headAttestationSigningBytes = (genesis: Bytes.GenesisHash, head: Bytes.RecordHash) =>
-  concat([domain('head-attest/v1'), genesis.toBytes(), head.toBytes()]);
 
 const ROLE_OF: Readonly<Record<Member['role'], MembershipEntry['role']>> = {
   owner: 'owner',
@@ -438,36 +370,6 @@ function stateFromTables(
   });
 }
 
-function eligible(s: InternalState, signer: Bytes.SigningPublicKey) {
-  const device = stateGet(s.devices, id(signer));
-  const member = device && stateGet(s.members, id(device.membershipId));
-  return device?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin');
-}
-export function proposalOf(
-  s: InternalState,
-  signer: Bytes.SigningPublicKey
-): Result.Result<SnapshotProposal, LedgerError> {
-  return Result.gen(function* () {
-    if (!eligible(s, signer)) return yield* fail('unauthorized');
-    const head = hashAt(s, s.hashes.length - 1)!;
-    const snapshot = yield* encodeSnapshotV7(yield* tablesOf(s));
-    const bodyBytes = yield* lift(
-      encodeSnapshotCbor([
-        SNAPSHOT_ENVELOPE_VERSION,
-        s.genesis.toBytes(),
-        s.hashesOffset + s.hashes.length,
-        head.toBytes(),
-        signer.toBytes(),
-        snapshot,
-      ])
-    );
-    return {
-      bodyBytes,
-      signingBytes: snapshotSigningBytes(bodyBytes),
-      headAttestationSigningBytes: headAttestationSigningBytes(s.genesis, head),
-    };
-  });
-}
 export function noteOf(
   s: InternalState,
   signer: Bytes.SigningPublicKey
@@ -484,40 +386,51 @@ export function noteOf(
     });
   });
 }
-/** Packaging bytes does not establish endorsement or author authority. */
-export function encodeSignedSnapshot(
-  bodyBytes: Uint8Array,
-  signature: Bytes.Signature
-): Result.Result<Uint8Array, LedgerError> {
-  return Result.gen(function* () {
-    const body = yield* lift(decodeSnapshotCbor(bodyBytes));
-    const sig = yield* lift(Bytes.signature(signature.toBytes()));
-    return yield* lift(encodeSnapshotCbor([body, sig.toBytes()]));
-  });
-}
 /** A party's own retained state bytes (retained state v7) and the canonical state digest. */
 export function encodeRetainedState(
-  s: InternalState
+  s: InternalState,
+  budget?: number
 ): Result.Result<{ bytes: Uint8Array; stateDigest: Bytes.RecordHash }, LedgerError> {
   return Result.gen(function* () {
     const origin = s.verification === 'endorsed-snapshot' ? s.origin : undefined;
     if (s.verification === 'endorsed-snapshot' && !origin) return yield* fail('canonical');
-    const bytes = yield* encodeRetainedStateV7({
-      tables: yield* tablesOf(s),
-      source: origin
-        ? {
-            kind: 'checkpoint-join',
-            anchorPosition: origin.position,
-            anchorHead: origin.head.toBytes(),
-            anchorStateDigest: origin.stateDigest.toBytes(),
-          }
-        : { kind: 'full-history' },
-      hashesOffset: s.hashesOffset,
-      hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
-      epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
-        .sort(([a], [b]) => a - b)
-        .map(([epoch, record]) => ({ epoch, record })),
-    });
+    if (budget !== undefined) {
+      if (!Number.isSafeInteger(budget) || budget < 0) return yield* fail('oversize');
+      let lowerBound =
+        64 +
+        s.hashes.length * 32 +
+        HashMap.size(s.membershipUsers) * 65 +
+        HashMap.size(s.deviceHistory) * 265 +
+        HashSet.size(s.closedJoins) * 64 +
+        HashMap.size(s.historyPackets) * 32 +
+        HashMap.size(s.cloudMachines) * 193;
+      if (lowerBound > budget) return yield* fail('oversize');
+      if (s.epochPublications) {
+        for (const [, record] of s.epochPublications) {
+          lowerBound += 6 + record.length;
+          if (lowerBound > budget) return yield* fail('oversize');
+        }
+      }
+    }
+    const bytes = yield* encodeRetainedStateV7(
+      {
+        tables: yield* tablesOf(s),
+        source: origin
+          ? {
+              kind: 'checkpoint-join',
+              anchorPosition: origin.position,
+              anchorHead: origin.head.toBytes(),
+              anchorStateDigest: origin.stateDigest.toBytes(),
+            }
+          : { kind: 'full-history' },
+        hashesOffset: s.hashesOffset,
+        hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
+        epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
+          .sort(([a], [b]) => a - b)
+          .map(([epoch, record]) => ({ epoch, record })),
+      },
+      budget
+    );
     return { bytes, stateDigest: yield* stateDigestOf(s) };
   });
 }
@@ -533,6 +446,7 @@ export function decodeRetainedState(
     readonly head: Bytes.RecordHash;
     readonly length: number;
     readonly stateDigest?: Bytes.RecordHash | undefined;
+    readonly budget?: number | undefined;
   }
 ): Result.Result<InternalState, LedgerError> {
   return safely(() =>
@@ -540,12 +454,16 @@ export function decodeRetainedState(
       const genesis = yield* lift(Bytes.genesisHash(expected.genesis.toBytes()));
       const length = expected.length;
       if (!Number.isSafeInteger(length) || length < 1) return yield* fail('checkpoint-mismatch');
-      const retained = yield* decodeRetainedStateV7(bytes, {
-        genesis: genesis.toBytes(),
-        position: length - 1,
-        head: expected.head.toBytes(),
-        stateDigest: expected.stateDigest?.toBytes(),
-      });
+      const retained = yield* decodeRetainedStateV7(
+        bytes,
+        {
+          genesis: genesis.toBytes(),
+          position: length - 1,
+          head: expected.head.toBytes(),
+          stateDigest: expected.stateDigest?.toBytes(),
+        },
+        expected.budget
+      );
       const source = retained.source;
       const state = yield* stateFromTables(
         retained.tables,
@@ -567,156 +485,6 @@ export function decodeRetainedState(
         records = HashMap.set(records, row.epoch, new Uint8Array(row.record));
       state.epochPublications = records;
       return state;
-    })
-  );
-}
-/** Internal parser only. Authority creation is performed by replay's module-private view factory. */
-function claimedSnapshotState(
-  inputBytes: Uint8Array,
-  trust: SnapshotIdentityPin,
-  budget?: number
-): Result.Result<InternalState, LedgerError> {
-  return Result.gen(function* () {
-    // Snapshot/journal metadata cannot replace this independently supplied anchor/contact/position.
-    const genesis = yield* lift(Bytes.genesisHash(trust.genesis.toBytes()));
-    const signer = yield* lift(Bytes.signingPublicKey(trust.endorser.toBytes()));
-    const head = yield* lift(Bytes.recordHash(trust.head.toBytes()));
-    const headSig = yield* lift(Bytes.signature(trust.headSignature.toBytes()));
-    if (
-      !Number.isSafeInteger(trust.length) ||
-      trust.length < 1 ||
-      trust.length > Number.MAX_SAFE_INTEGER
-    )
-      return yield* fail('oversize');
-    const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes, budget)));
-    if (root.length !== 2) return yield* fail('canonical');
-    const body = yield* array(root[0]);
-    const envelopeVersion = yield* uint(body[0]);
-    if (envelopeVersion > SNAPSHOT_ENVELOPE_VERSION) return yield* fail('upgrade-required');
-    if (envelopeVersion !== SNAPSHOT_ENVELOPE_VERSION) return yield* fail('unknown-version');
-    if (body.length !== 6) return yield* fail('canonical');
-    if (!bytesEqual(yield* exact(body[1], 32), genesis.toBytes()))
-      return yield* fail('wrong-anchor');
-    if (
-      (yield* uint(body[2])) !== trust.length ||
-      !bytesEqual(yield* exact(body[3], 32), head.toBytes())
-    )
-      return yield* fail('checkpoint-mismatch');
-    if (!bytesEqual(yield* exact(body[4], 32), signer.toBytes()))
-      return yield* fail('unauthorized');
-    const sig = yield* exact(root[1], 64);
-    const bodyBytes = yield* lift(encodeSnapshotCbor(body));
-    yield* lift(
-      verifySignature(
-        signer.toBytes(),
-        headAttestationSigningBytes(genesis, head),
-        headSig.toBytes()
-      )
-    );
-    yield* lift(verifySignature(signer.toBytes(), snapshotSigningBytes(bodyBytes), sig));
-    if (!(body[5] instanceof Uint8Array)) return yield* fail('canonical');
-    const decoded = yield* decodeSnapshotV7(body[5], { budget });
-    const tables = decoded.tables;
-    if (
-      !bytesEqual(tables.genesis, genesis.toBytes()) ||
-      tables.position !== trust.length - 1 ||
-      !bytesEqual(tables.head, head.toBytes())
-    )
-      return yield* fail('checkpoint-mismatch');
-    const state = yield* stateFromTables(tables, genesis, 'endorsed-snapshot');
-    state.hashesOffset = trust.length - 1;
-    state.hashes = Chunk.of(head);
-    state.origin = Object.freeze({
-      position: trust.length - 1,
-      head,
-      stateDigest: yield* lift(Bytes.recordHash(decoded.stateDigest)),
-    });
-    if (!eligible(state, signer)) return yield* fail('unauthorized');
-    return state;
-  });
-}
-/** External independent role facts are mandatory; no role inference from signed self-claims. */
-export function verifiedSnapshotState(
-  bytes: Uint8Array,
-  trust: SnapshotTrust,
-  /** Receiver's download budget in bytes; absent, the held bytes bound decoding. */
-  budget?: number
-): Result.Result<InternalState, LedgerError> {
-  return safely(() =>
-    Result.gen(function* () {
-      const source = trust.source,
-        role = trust.role,
-        kind = trust.kind;
-      if (
-        source !== 'external-confirmation' ||
-        kind !== 'personal' ||
-        (role !== 'owner' && role !== 'admin')
-      )
-        return yield* fail('unauthorized');
-      const pin = yield* ownedPin(trust),
-        membership = yield* lift(Bytes.membershipId(trust.membershipId.toBytes()));
-      const digest = trust.stateDigest
-        ? yield* lift(Bytes.recordHash(trust.stateDigest.toBytes()))
-        : undefined;
-      const state = yield* claimedSnapshotState(bytes, pin, budget);
-      const device = stateGet(state.devices, id(pin.endorser))!;
-      if (
-        !device.membershipId.equals(membership) ||
-        device.kind !== kind ||
-        stateGet(state.members, id(membership))?.role !== role
-      )
-        return yield* fail('unauthorized');
-      if (digest) {
-        const note = yield* noteOf(state, pin.endorser);
-        if (!note.stateDigest.equals(digest)) return yield* fail('checkpoint-mismatch');
-      }
-      return state;
-    })
-  );
-}
-/** Signature evidence from a snapshot whose endorser is pinned by identity only; carries role claims, not a view. */
-export interface SnapshotEvidence {
-  readonly stage: 'signature-evidence';
-  readonly genesis: Bytes.GenesisHash;
-  readonly head: Bytes.RecordHash;
-  readonly length: number;
-  readonly stateDigest: Bytes.RecordHash;
-  readonly claims: {
-    readonly endorser: Bytes.SigningPublicKey;
-    readonly membershipId: Bytes.MembershipId;
-    readonly role: 'owner' | 'admin';
-    readonly kind: 'personal';
-  };
-}
-/** Role remains a claim. This result is neither LedgerView nor an authority constructor.
- * `budget` bounds the snapshot bytes as in `verifyLedgerSnapshot`. */
-export function authenticateLedgerSnapshotEvidence(
-  bytes: Uint8Array,
-  pin: SnapshotIdentityPin,
-  budget?: number
-): Result.Result<SnapshotEvidence, LedgerError> {
-  return safely(() =>
-    Result.gen(function* () {
-      const owned = yield* ownedPin(pin),
-        state = yield* claimedSnapshotState(bytes, owned, budget),
-        note = yield* noteOf(state, owned.endorser);
-      const device = stateGet(state.devices, id(owned.endorser))!,
-        member = stateGet(state.members, id(device.membershipId))!;
-      const role = member.role;
-      if (role !== 'owner' && role !== 'admin') return yield* fail('unauthorized');
-      return Object.freeze({
-        stage: 'signature-evidence' as const,
-        genesis: owned.genesis,
-        head: owned.head,
-        length: owned.length,
-        stateDigest: note.stateDigest,
-        claims: Object.freeze({
-          endorser: owned.endorser,
-          membershipId: device.membershipId,
-          role,
-          kind: 'personal' as const,
-        }),
-      });
     })
   );
 }

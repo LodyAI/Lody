@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Effect } from 'effect';
 import {
+  encodeRemoteMachineCommandPayload,
   machineBootstrapV2Bytes,
   normalizeHttpsOrigin,
+  remoteMachineClaimMacV1,
   remoteMachineOfferV2Bytes,
   remoteMachineSummaryV2,
   RemoteMachineOfferV2Schema,
@@ -12,6 +14,8 @@ import {
   signMachineBootstrapV2,
   signRemoteMachineOfferV2,
   verifyMachineBootstrapV2,
+  verifyRemoteMachineClaimMacV1,
+  verifyRemoteMachineCommandV2,
   verifyRemoteMachineOfferV2,
 } from '../src/e2ee-remote-pairing';
 import {
@@ -265,8 +269,73 @@ describe('machine summary v2 and bootstrap record v2 (formats-v1 §15–16)', ()
         expiresAt: 1,
         material,
         location: null,
-      }).material
-    ).toEqual(material);
+        claimMac: 'ab'.repeat(32),
+      }).claimMac
+    ).toBe('ab'.repeat(32));
+  });
+
+  it('encodes out-of-band claimSecret in the command payload and verifies claimMac against tampering', async () => {
+    const approver = await testSigner(7);
+    const signedOffer = await run(
+      signRemoteMachineOfferV2(
+        {
+          version: 2,
+          accountId: 'account-A',
+          workspaceId: 'workspace-A',
+          genesisHash: offer.genesisHash,
+          membershipId: offer.membershipId,
+          checkpointPosition: 0,
+          checkpointHash: offer.genesisHash,
+          pairingSessionId: offer.pairingSessionId,
+          token: '55'.repeat(32),
+          deploymentUrl: 'https://cloud.example',
+          ingressUrl: 'https://site.example',
+          expiresAt: 1000,
+        },
+        approver
+      )
+    );
+    const claimSecret = 'cd'.repeat(32);
+    const encoded = encodeRemoteMachineCommandPayload(signedOffer, claimSecret);
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    const verified = await run(verifyRemoteMachineCommandV2(decoded));
+    expect(verified).not.toBeNull();
+    expect(verified?.claimSecret).toBe(claimSecret);
+    expect(
+      await run(verifyRemoteMachineCommandV2({ ...decoded, claimSecret: 'not-hex' }))
+    ).toBeNull();
+
+    const claimMac = await remoteMachineClaimMacV1({
+      claimSecret,
+      pairingSessionId: signedOffer.pairingSessionId,
+      genesisHash: signedOffer.genesisHash,
+      material,
+    });
+    expect(claimMac).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      await verifyRemoteMachineClaimMacV1({
+        claimSecret,
+        pairingSessionId: signedOffer.pairingSessionId,
+        genesisHash: signedOffer.genesisHash,
+        material,
+        claimMac,
+      })
+    ).toBe(true);
+    for (const tampered of [
+      { claimSecret: 'ef'.repeat(32), material, claimMac },
+      { claimSecret, material: { ...material, deviceId: 'ff'.repeat(32) }, claimMac },
+      { claimSecret, material: { ...material, bindingSignature: '00'.repeat(96) }, claimMac },
+      { claimSecret, material: { ...material, protection: 'os-keystore' as const }, claimMac },
+      { claimSecret, material, claimMac: '00'.repeat(32) },
+    ]) {
+      expect(
+        await verifyRemoteMachineClaimMacV1({
+          pairingSessionId: signedOffer.pairingSessionId,
+          genesisHash: signedOffer.genesisHash,
+          ...tampered,
+        })
+      ).toBe(false);
+    }
   });
 
   it('signs the machine routing record with its own key, omitting an absent ingress', async () => {

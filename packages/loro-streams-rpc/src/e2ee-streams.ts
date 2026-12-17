@@ -11,11 +11,18 @@ import {
   transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
 import type {
+  LoroJsonLiveAutoCreateOptions,
   LoroJsonStreamState,
   LoroStreamsJsonStreamClient,
   LoroJsonLiveBatchHandler,
 } from './rpc';
 import { e2eeRpcRequestStream, e2eeRpcResponseStream } from './e2ee-resource';
+
+const E2EE_RPC_RETENTION_SECONDS = 86400;
+const E2EE_RPC_AUTO_CREATE: LoroJsonLiveAutoCreateOptions = {
+  contentType: 'application/json',
+  ttlSeconds: E2EE_RPC_RETENTION_SECONDS,
+};
 
 const envelopeSchema = z.object({
   id: z.string().regex(/^[0-9a-f]{32}$/),
@@ -81,8 +88,9 @@ export const retryTransientGateway = <A, E, R>(effect: Effect.Effect<A, E, R>) =
  */
 export const makeEncryptedStreamsEnvelopeDelivery = (client: LoroStreamsJsonStreamClient) => {
   const ensured = new Set<string>();
+  const skipUpfrontEnsure = client.webSocketEnabled === true;
   const ensureOnce = async (stream: string) => {
-    await client.ensureJsonStream(stream, 86400);
+    await client.ensureJsonStream(stream, E2EE_RPC_RETENTION_SECONDS);
     if (ensured.size >= 128) ensured.clear();
     ensured.add(stream);
   };
@@ -91,18 +99,18 @@ export const makeEncryptedStreamsEnvelopeDelivery = (client: LoroStreamsJsonStre
   return {
     ensure: (stream: string) =>
       attempt(async () => {
-        if (!ensured.has(stream)) await ensureOnce(stream);
+        if (!skipUpfrontEnsure && !ensured.has(stream)) await ensureOnce(stream);
       }),
     deliver: (stream: string, envelope: { id: string; frame: string }, admit?: () => void) =>
       attempt(async () => {
         const value = e2eeRpcEnvelope(envelope);
-        if (!ensured.has(stream)) await ensureOnce(stream);
+        if (!skipUpfrontEnsure && !ensured.has(stream)) await ensureOnce(stream);
         admit?.();
         try {
           await client.appendJson(stream, value);
         } catch (cause) {
           ensured.delete(stream);
-          if (gatewayStatus(cause) !== 404) throw cause;
+          if (!isStreamNotFound(cause)) throw cause;
           await ensureOnce(stream);
           admit?.();
           await client.appendJson(stream, value);
@@ -117,7 +125,8 @@ const readOwned = (
   client: LoroStreamsJsonStreamClient,
   stream: string,
   state: LoroJsonStreamState,
-  onBatch: LoroJsonLiveBatchHandler
+  onBatch: LoroJsonLiveBatchHandler,
+  autoCreate?: LoroJsonLiveAutoCreateOptions
 ) =>
   Effect.acquireUseRelease(
     Effect.sync(() => ({
@@ -129,6 +138,7 @@ const readOwned = (
         try: () => {
           owner.raw = client.readJsonLive(stream, state, onBatch, {
             signal: owner.controller.signal,
+            ...(autoCreate ? { autoCreate } : {}),
           });
           return owner.raw;
         },
@@ -147,6 +157,7 @@ const readOwned = (
 export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, Output>(options: {
   workspaceId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   client: LoroStreamsJsonStreamClient;
   acceptResponse: (
     prepared: E2eePreparedDispatch,
@@ -160,7 +171,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
   admit?: () => Promise<void>;
 }) {
   const scope = yield* Effect.scope;
-  const responseStream = e2eeRpcResponseStream(options.workspaceId, options.requesterDevice);
+  const responseStream = e2eeRpcResponseStream(options.workspaceId, options.requesterDeviceId);
   const pending = new Map<
     string,
     {
@@ -170,8 +181,9 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
     }
   >();
   const state: LoroJsonStreamState = { nextOffset: '0' };
+  const useWsAutoCreate = options.client.webSocketEnabled === true;
   let closed = false;
-  let responseNeedsEnsure = true;
+  let responseNeedsEnsure = !useWsAutoCreate;
   const replies = yield* Queue.dropping<{
     envelope: z.infer<typeof envelopeSchema>;
     call: NonNullable<ReturnType<typeof pending.get>>;
@@ -212,17 +224,23 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
     }
   };
   let reconnectAttempt = 0;
-  const read = readOwned(options.client, responseStream, state, (batch) => {
-    reconnectAttempt = 0;
-    for (const message of batch.messages) {
-      if (closed) return;
-      const parsed = envelopeSchema.safeParse(message);
-      if (!parsed.success) continue;
-      const call = pending.get(parsed.data.id);
-      if (!call) continue;
-      Queue.offerUnsafe(replies, { envelope: parsed.data, call });
-    }
-  }).pipe(
+  const read = readOwned(
+    options.client,
+    responseStream,
+    state,
+    (batch) => {
+      reconnectAttempt = 0;
+      for (const message of batch.messages) {
+        if (closed) return;
+        const parsed = envelopeSchema.safeParse(message);
+        if (!parsed.success) continue;
+        const call = pending.get(parsed.data.id);
+        if (!call) continue;
+        Queue.offerUnsafe(replies, { envelope: parsed.data, call });
+      }
+    },
+    useWsAutoCreate ? E2EE_RPC_AUTO_CREATE : undefined
+  ).pipe(
     Effect.catch((cause) => {
       if (isStreamNotFound(cause)) responseNeedsEnsure = true;
       return Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));
@@ -236,7 +254,8 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
           while (!closed) {
             const ensured = yield* Effect.result(
               Effect.tryPromise({
-                try: () => options.client.ensureJsonStream(responseStream, 86400),
+                try: () =>
+                  options.client.ensureJsonStream(responseStream, E2EE_RPC_RETENTION_SECONDS),
                 catch: (cause) => cause,
               })
             );
@@ -268,6 +287,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
         if (
           closed ||
           prepared.requesterDevice !== options.requesterDevice ||
+          prepared.requesterDeviceId !== options.requesterDeviceId ||
           pending.size >= 128 ||
           pending.has(prepared.requestId)
         )
@@ -318,6 +338,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
 export const makeEncryptedStreamsRpc = (options: {
   workspaceId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   client: LoroStreamsJsonStreamClient;
   acceptResponse: (
     prepared: E2eePreparedDispatch,
@@ -345,8 +366,9 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
   const queue = yield* Queue.dropping<z.infer<typeof envelopeSchema>>(128);
   const stream = e2eeRpcRequestStream(options.workspaceId, options.machineId);
   const state: LoroJsonStreamState = { nextOffset: '0' };
+  const useWsAutoCreate = options.client.webSocketEnabled === true;
   let closed = false;
-  let needsEnsure = true;
+  let needsEnsure = !useWsAutoCreate;
   for (let worker = 0; worker < 4; worker++)
     yield* Effect.forkIn(
       Effect.gen(function* () {
@@ -380,7 +402,7 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
           while (!closed) {
             const ensured = yield* Effect.result(
               Effect.tryPromise({
-                try: () => options.client.ensureJsonStream(stream, 86400),
+                try: () => options.client.ensureJsonStream(stream, E2EE_RPC_RETENTION_SECONDS),
                 catch: (cause) => cause,
               })
             );
@@ -392,25 +414,31 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
           }
           if (closed) return;
         }
-        yield* readOwned(options.client, stream, state, (batch) => {
-          reconnectAttempt = 0;
-          if (closed) return;
-          for (const message of batch.messages) {
-            const parsed = envelopeSchema.safeParse(message);
-            if (parsed.success) {
-              try {
-                options.trace?.({
-                  stage: 'target-receive',
-                  requestId: parsed.data.id,
-                  at: Date.now(),
-                });
-              } catch {
-                /* Observation only. */
+        yield* readOwned(
+          options.client,
+          stream,
+          state,
+          (batch) => {
+            reconnectAttempt = 0;
+            if (closed) return;
+            for (const message of batch.messages) {
+              const parsed = envelopeSchema.safeParse(message);
+              if (parsed.success) {
+                try {
+                  options.trace?.({
+                    stage: 'target-receive',
+                    requestId: parsed.data.id,
+                    at: Date.now(),
+                  });
+                } catch {
+                  /* Observation only. */
+                }
+                Queue.offerUnsafe(queue, parsed.data);
               }
-              Queue.offerUnsafe(queue, parsed.data);
             }
-          }
-        }).pipe(
+          },
+          useWsAutoCreate ? E2EE_RPC_AUTO_CREATE : undefined
+        ).pipe(
           Effect.catch((cause) => {
             if (isStreamNotFound(cause)) needsEnsure = true;
             return Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));
@@ -426,3 +454,143 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
     })
   );
 });
+
+export function createMachineForkClaimRpc(options: {
+  readonly workspaceId: string;
+  readonly ensureEncryptedRpc: () => Promise<
+    | {
+        readonly requestFeature: (
+          request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+          options?: { readonly requestId?: string; readonly signal?: AbortSignal }
+        ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+      }
+    | undefined
+  >;
+  readonly signForkClaimResolution?: (input: {
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+  }) => Promise<{ readonly envelopeHex: string }>;
+}) {
+  const requestMachineListForkConflicts = async (
+    targetMachineId: string,
+    callOptions?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ): Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse> => {
+    const dispatch = await options.ensureEncryptedRpc();
+    if (!dispatch) throw new Error('e2ee_rpc_unavailable');
+    return dispatch.requestFeature(
+      {
+        workspaceId: options.workspaceId,
+        machineId: targetMachineId,
+        method: 'machine/list-fork-conflicts',
+        params: {},
+        ...(callOptions?.timeoutMs !== undefined ? { timeoutMs: callOptions.timeoutMs } : {}),
+      },
+      {
+        requestId: globalThis.crypto.randomUUID().replaceAll('-', ''),
+        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+      }
+    );
+  };
+  const requestMachineResolveForkClaim = async (input: {
+    readonly targetMachineId: string;
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse> => {
+    if (!options.signForkClaimResolution) throw new Error('e2ee_rpc_unavailable');
+    const requestIdHex = input.requestIdHex ?? globalThis.crypto.randomUUID().replaceAll('-', '');
+    const { envelopeHex } = await options.signForkClaimResolution({
+      targetMachineDeviceIdHex: input.targetMachineDeviceIdHex,
+      conflictSignerDeviceIdHex: input.conflictSignerDeviceIdHex,
+      conflictPosition: input.conflictPosition,
+      localHeadHex: input.localHeadHex,
+      claimedHeadHex: input.claimedHeadHex,
+      requestIdHex,
+    });
+    const dispatch = await options.ensureEncryptedRpc();
+    if (!dispatch) throw new Error('e2ee_rpc_unavailable');
+    return dispatch.requestFeature(
+      {
+        workspaceId: options.workspaceId,
+        machineId: input.targetMachineId,
+        method: 'machine/resolve-fork-claim',
+        params: { envelopeHex },
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      },
+      {
+        requestId: requestIdHex,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }
+    );
+  };
+  const resolveMachinePendingForkConflicts = async (
+    targetMachineId: string,
+    callOptions?: {
+      readonly targetMachineDeviceIdHex?: string;
+      readonly conflicts?: ReadonlyArray<{
+        readonly conflictSignerDeviceId: string;
+        readonly conflictPosition: number;
+        readonly localHead: string;
+        readonly claimedHead: string;
+      }>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }
+  ): Promise<{
+    readonly resolved: number;
+    readonly pendingOwnerConflicts: number;
+    readonly resumed: boolean;
+  }> => {
+    let targetMachineDeviceIdHex = callOptions?.targetMachineDeviceIdHex;
+    let conflicts = callOptions?.conflicts;
+    if (!targetMachineDeviceIdHex || !conflicts) {
+      const listResponse = await requestMachineListForkConflicts(targetMachineId, callOptions);
+      if (
+        !listResponse.ok ||
+        !('type' in listResponse.result) ||
+        listResponse.result.type !== 'machine/list-fork-conflicts' ||
+        !listResponse.result.targetMachineDeviceId
+      ) {
+        throw new Error('e2ee_fork_conflicts_unavailable');
+      }
+      targetMachineDeviceIdHex = listResponse.result.targetMachineDeviceId;
+      conflicts = listResponse.result.conflicts;
+    }
+    let resolved = 0;
+    let pendingOwnerConflicts = conflicts.length;
+    let resumed = false;
+    for (const conflict of conflicts) {
+      const res = await requestMachineResolveForkClaim({
+        targetMachineId,
+        targetMachineDeviceIdHex,
+        conflictSignerDeviceIdHex: conflict.conflictSignerDeviceId,
+        conflictPosition: conflict.conflictPosition,
+        localHeadHex: conflict.localHead,
+        claimedHeadHex: conflict.claimedHead,
+        ...(callOptions?.timeoutMs !== undefined ? { timeoutMs: callOptions.timeoutMs } : {}),
+        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+      });
+      if (!res.ok || !('type' in res.result) || res.result.type !== 'machine/resolve-fork-claim') {
+        throw new Error(res.ok ? 'e2ee_fork_resolution_invalid' : res.error);
+      }
+      if (res.result.outcome === 'resolved') resolved += 1;
+      pendingOwnerConflicts = res.result.pendingOwnerConflicts;
+      resumed = resumed || res.result.resumed;
+    }
+    return { resolved, pendingOwnerConflicts, resumed };
+  };
+  return {
+    requestMachineListForkConflicts,
+    requestMachineResolveForkClaim,
+    resolveMachinePendingForkConflicts,
+  };
+}

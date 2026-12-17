@@ -159,7 +159,11 @@ export const pairingApprovalOf = (
   requestDigest: Uint8Array,
   admissions: readonly PairingApprovalAdmission[]
 ): PairingApproval => {
-  const sorted = [...admissions].sort((a, b) => (hex(a.genesis) < hex(b.genesis) ? -1 : 1));
+  const sorted = [...admissions].sort((a, b) => {
+    const ah = hex(a.genesis);
+    const bh = hex(b.genesis);
+    return ah < bh ? -1 : ah > bh ? 1 : 0;
+  });
   return {
     requestDigest,
     approverDeviceId: sorted[0]!.approver,
@@ -177,8 +181,19 @@ export type AccountPairingRefusal =
   | 'pairing-expired'
   | 'pairing-used'
   | 'pairing-elsewhere';
-const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt') =>
+const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt' | 'network') =>
   Object.assign(new Error(`e2ee_${code}`), { code });
+const isUpgradeRequiredFailure = (error: unknown): boolean => {
+  if (error instanceof Error && error.message.includes('upgrade-required')) return true;
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code: unknown }).code
+      : null;
+  return code === 'upgrade-required' || code === 'e2ee_upgrade-required';
+};
+const isPairingUsed = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'pairing-used');
+const CANCEL_NOTICE_MS = 3_000;
 const isTerminalInstallFailure = (error: unknown): boolean => {
   if (
     error instanceof Error &&
@@ -429,12 +444,13 @@ export interface AccountPairingState {
   direction: 'requester-shows' | 'approver-shows';
   pairingString: string | null;
   expiresAt: number;
-  status: 'waiting' | 'joined' | 'declined' | 'expired';
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
   workspaces: {
     workspaceId: string;
     name: string;
     state: 'pending' | 'joined' | 'blocked';
     approval: 'waiting' | 'approved' | 'omitted';
+    upgradeRequired?: boolean;
   }[];
 }
 export interface AccountPairingPreview {
@@ -443,7 +459,7 @@ export interface AccountPairingPreview {
   approximateLocation: string | null;
   requestedAt: number;
   expiresAt: number;
-  workspaces: { workspaceId: string; name: string }[];
+  workspaces: { workspaceId: string; name: string; deviceId: string; admitted?: true }[];
   unavailable: { workspaceId: string; name: string }[];
 }
 export interface AccountPairingApproval {
@@ -543,6 +559,12 @@ export function makeAccountPairing(input: {
   const usingCode = <A, E, R>(code: string, use: (secret: Uint8Array) => Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(parseCode(code), use, (secret) => Effect.sync(() => secret.fill(0)));
 
+  const upgradeRequired = new Map<string, Set<string>>();
+  const markUpgradeRequired = (lookupId: string, genesisHex: string) => {
+    const set = upgradeRequired.get(lookupId) ?? new Set<string>();
+    set.add(genesisHex);
+    upgradeRequired.set(lookupId, set);
+  };
   const terminal = (lookupId: string) =>
     Effect.map(sql(store.terminal(lookupId)), (state) => (state ? { state } : undefined));
   /** First terminal state wins; it is never replaced or revived. */
@@ -551,7 +573,9 @@ export function makeAccountPairing(input: {
       Effect.sync(() => {
         if (role === 'requester') secrets.get(lookupId)?.fill(0);
         secrets.delete(lookupId);
+        blocked.delete(lookupId);
         permanentlyFailed.delete(lookupId);
+        upgradeRequired.delete(lookupId);
         verifiedSigners.delete(lookupId);
       })
     );
@@ -579,12 +603,45 @@ export function makeAccountPairing(input: {
     knownWorkspaces?: readonly AccountPairingRequesterWorkspace[]
   ) {
     const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
-    const workspaces =
-      knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
     const joined = yield* sql(joinedSet(row.lookup_id));
     const settled = (yield* terminal(row.lookup_id))?.state;
+    const upgradeGeneses = upgradeRequired.get(row.lookup_id);
+    const workspaces =
+      knownWorkspaces ??
+      (yield* requesterWorkspaces(undefined, requestedGeneses(request)).pipe(
+        Effect.catch(() => Effect.succeed([] as readonly AccountPairingRequesterWorkspace[]))
+      ));
     const secret = secrets.get(row.lookup_id);
     const covered = coverage.get(row.lookup_id);
+    const mappedWorkspaces = request.rows.map((item) => {
+      const genesisHex = hex(item.genesis);
+      const workspace =
+        workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
+        listedByGenesis.get(genesisHex);
+      const workspaceId = workspace?.workspaceId ?? genesisHex;
+      const isJoined = joined.has(workspaceId);
+      const isUpgradeRequired = !isJoined && Boolean(upgradeGeneses?.has(genesisHex));
+      return {
+        workspaceId,
+        name: workspace?.name ?? workspaceId,
+        state: isJoined
+          ? ('joined' as const)
+          : blocked.get(row.lookup_id)?.has(workspaceId)
+            ? ('blocked' as const)
+            : ('pending' as const),
+        approval:
+          isJoined || covered?.approved.has(genesisHex)
+            ? ('approved' as const)
+            : covered?.seen
+              ? ('omitted' as const)
+              : ('waiting' as const),
+        ...(isUpgradeRequired ? { upgradeRequired: true } : {}),
+      };
+    });
+    const allResolvedWithUpgrade =
+      !settled &&
+      Boolean(upgradeGeneses && upgradeGeneses.size > 0) &&
+      mappedWorkspaces.every((w) => w.state === 'joined' || w.upgradeRequired);
     const status: AccountPairingState['status'] =
       settled === 'approved'
         ? 'joined'
@@ -592,7 +649,9 @@ export function makeAccountPairing(input: {
           ? 'declined'
           : settled
             ? 'expired'
-            : 'waiting';
+            : allResolvedWithUpgrade
+              ? 'upgrade-required'
+              : 'waiting';
     return {
       lookupId: row.lookup_id,
       direction: request.direction,
@@ -602,27 +661,7 @@ export function makeAccountPairing(input: {
           : null,
       expiresAt: request.expiresAt,
       status,
-      workspaces: request.rows.map((item) => {
-        const workspace =
-          workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
-          listedByGenesis.get(hex(item.genesis));
-        const workspaceId = workspace?.workspaceId ?? hex(item.genesis);
-        return {
-          workspaceId,
-          name: workspace?.name ?? workspaceId,
-          state: joined.has(workspaceId)
-            ? ('joined' as const)
-            : blocked.get(row.lookup_id)?.has(workspaceId)
-              ? ('blocked' as const)
-              : ('pending' as const),
-          approval:
-            joined.has(workspaceId) || covered?.approved.has(hex(item.genesis))
-              ? ('approved' as const)
-              : covered?.seen
-                ? ('omitted' as const)
-                : ('waiting' as const),
-        };
-      }),
+      workspaces: mappedWorkspaces,
     } satisfies AccountPairingState;
   });
   const submitExact = (
@@ -633,29 +672,48 @@ export function makeAccountPairing(input: {
     Effect.gen(function* () {
       const workspaces =
         knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
-      yield* relay.submit({
-        lookupId: row.lookup_id,
-        requestHex: hex(row.request),
-        requestTagHex: row.request_tag,
-        direction: request.direction,
-        deviceName: request.deviceName,
-        expiresAt: request.expiresAt,
-        workspaces: request.rows.flatMap((item) => {
-          const workspace =
-            workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
-            listedByGenesis.get(hex(item.genesis));
-          return workspace
-            ? [{ workspaceId: workspace.workspaceId, genesisHash: hex(item.genesis) }]
-            : [];
-        }),
-      });
+      yield* relay
+        .submit({
+          lookupId: row.lookup_id,
+          requestHex: hex(row.request),
+          requestTagHex: row.request_tag,
+          direction: request.direction,
+          deviceName: request.deviceName,
+          expiresAt: request.expiresAt,
+          workspaces: request.rows.flatMap((item) => {
+            const workspace =
+              workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
+              listedByGenesis.get(hex(item.genesis));
+            return workspace
+              ? [{ workspaceId: workspace.workspaceId, genesisHash: hex(item.genesis) }]
+              : [];
+          }),
+        })
+        .pipe(
+          Effect.tapError((error) =>
+            isPairingUsed(error) ? settle(row.lookup_id, 'requester', 'cancelled') : Effect.void
+          )
+        );
     });
   /** Ends the latest request locally if it is past its own expiry or its secret is gone. */
   const expireStale = Effect.fnUntraced(function* () {
     const row = yield* sql(latestRequest());
     if (!row || (yield* terminal(row.lookup_id))) return row;
-    if (now() >= row.expires_at || !secrets.has(row.lookup_id))
+    if (now() >= row.expires_at || !secrets.has(row.lookup_id)) {
+      const decoded = decodePairingRequest(row.request);
+      if (Result.isSuccess(decoded) && decoded.success.rows.length > 0) {
+        const joined = yield* sql(joinedSet(row.lookup_id));
+        const allJoined = decoded.success.rows.every((item) => {
+          const wsId = listedByGenesis.get(hex(item.genesis))?.workspaceId;
+          return wsId !== undefined && joined.has(wsId);
+        });
+        if (allJoined) {
+          yield* settle(row.lookup_id, 'requester', 'approved');
+          return row;
+        }
+      }
       yield* settle(row.lookup_id, 'requester', 'expired');
+    }
     return row;
   });
 
@@ -666,6 +724,7 @@ export function makeAccountPairing(input: {
     preserveExisting?: true;
     workspaceId?: string;
     workspace?: { workspaceId: string; name: string; genesisHash: string };
+    primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string };
   }) {
     const hints = options.workspace ? [options.workspace] : undefined;
     const targetWorkspaceId = options.workspaceId ?? options.workspace?.workspaceId;
@@ -761,7 +820,7 @@ export function makeAccountPairing(input: {
               expiresAt: row.expires_at,
             })
           );
-          return { row, request, available };
+          return { row, request, available: workspaces } as const;
         })
       ),
       (exit) =>
@@ -805,9 +864,28 @@ export function makeAccountPairing(input: {
           if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
           const first = approval.success.rows[0];
           if (!first) continue;
+          const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
           const signerKey = `${hex(digest)}:${hex(first.genesis)}:${hex(first.admissionRecordHash)}`;
           const verified = verifiedSigners.get(row.lookup_id) ?? new Map<string, string>();
           let signerHex = verified.get(signerKey);
+          const batchWorkspaceIds = new Set<string>();
+          for (const approved of approval.success.rows) {
+            const workspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (
+              workspace &&
+              (!alreadyJoined.has(workspace.workspaceId) ||
+                (signerHex === undefined && hex(approved.genesis) === hex(first.genesis)))
+            )
+              batchWorkspaceIds.add(workspace.workspaceId);
+          }
+          const batchHelper = workspaces.find(
+            (workspace) =>
+              batchWorkspaceIds.has(workspace.workspaceId) && workspace.prepareHistoryBatch
+          )?.prepareHistoryBatch;
+          if (batchWorkspaceIds.size && batchHelper)
+            yield* Effect.result(batchHelper([...batchWorkspaceIds]));
           if (signerHex === undefined) {
             const firstWorkspace = workspaces.find(
               (item) => hex(item.genesis) === hex(first.genesis)
@@ -818,6 +896,8 @@ export function makeAccountPairing(input: {
             );
             if (Result.isFailure(signer)) {
               rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
+              if (isUpgradeRequiredFailure(signer.failure))
+                markUpgradeRequired(row.lookup_id, hex(firstWorkspace.genesis));
               continue;
             }
             signerHex = hex(signer.success);
@@ -831,19 +911,6 @@ export function makeAccountPairing(input: {
             if (request.rows.some((item) => hex(item.genesis) === hex(approved.genesis)))
               covers.approved.add(hex(approved.genesis));
           coverage.set(row.lookup_id, covers);
-          const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
-          const historyWorkspaces = approval.success.rows.flatMap((approved) => {
-            const workspace = workspaces.find(
-              (item) => hex(item.genesis) === hex(approved.genesis)
-            );
-            return workspace && !alreadyJoined.has(workspace.workspaceId) ? [workspace] : [];
-          });
-          if (historyWorkspaces.length && historyWorkspaces[0]?.prepareHistoryBatch)
-            yield* Effect.result(
-              historyWorkspaces[0].prepareHistoryBatch(
-                historyWorkspaces.map((workspace) => workspace.workspaceId)
-              )
-            );
           const tasks: {
             workspace: AccountPairingRequesterWorkspace;
             install: Effect.Effect<void, unknown>;
@@ -870,11 +937,13 @@ export function makeAccountPairing(input: {
               (item) => hex(item.genesis) === hex(approved.genesis)
             );
             if (!requested) continue;
-            const install = workspace.acceptHistory(approved.admissionRecordHash, requested, hints);
             seenWorkspaces.add(workspace.workspaceId);
-            tasks.push({ workspace, install });
+            tasks.push({
+              workspace,
+              install: workspace.acceptHistory(approved.admissionRecordHash, requested, hints),
+            });
           }
-          // A failure here affects only that workspace; the next poll retries it.
+          // A failure here affects only that workspace; healthy siblings still join.
           const installed = yield* Effect.forEach(
             tasks,
             ({ workspace, install }) =>
@@ -884,6 +953,13 @@ export function makeAccountPairing(input: {
           for (const { workspace, accepted } of installed) {
             if (Result.isFailure(accepted)) {
               rememberDesktopE2eeFailure('account-pairing-accept', accepted.failure);
+              if (isUpgradeRequiredFailure(accepted.failure)) {
+                markUpgradeRequired(row.lookup_id, hex(workspace.genesis));
+                const set = permanentlyFailed.get(row.lookup_id) ?? new Set<string>();
+                set.add(workspace.workspaceId);
+                permanentlyFailed.set(row.lookup_id, set);
+                continue;
+              }
               const code =
                 accepted.failure &&
                 typeof accepted.failure === 'object' &&
@@ -903,6 +979,7 @@ export function makeAccountPairing(input: {
             }
             blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
             permanentlyFailed.get(row.lookup_id)?.delete(workspace.workspaceId);
+            upgradeRequired.get(row.lookup_id)?.delete(hex(workspace.genesis));
             yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
           }
         }
@@ -910,44 +987,85 @@ export function makeAccountPairing(input: {
     );
     const joined = yield* sql(joinedSet(row.lookup_id));
     const requested = request.rows.flatMap((item) => {
+      const genesisHex = hex(item.genesis);
       const workspace =
-        workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
-        listedByGenesis.get(hex(item.genesis));
+        workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
+        listedByGenesis.get(genesisHex);
       return workspace ? [workspace.workspaceId] : [];
     });
-    if (requested.length > 0 && requested.every((id) => joined.has(id)))
+    if (requested.length === request.rows.length && requested.every((id) => joined.has(id)))
       yield* settle(row.lookup_id, 'requester', 'approved');
     else if (now() >= row.expires_at) yield* settle(row.lookup_id, 'requester', 'expired');
     return yield* stateOf(row, workspaces);
   });
 
-  const cancelAccountPairing = Effect.fnUntraced(function* (options?: {
-    expectedLookupId: string;
-  }) {
+  const cancelLocally = Effect.fnUntraced(function* (options?: { expectedLookupId: string }) {
     if (options && !/^[0-9a-f]{32}$/.test(options.expectedLookupId))
       return yield* Effect.fail(fail('invalid-input'));
     const row = yield* sql(latestRequest());
     if (
-      row &&
-      (!options || row.lookup_id === options.expectedLookupId) &&
-      !(yield* terminal(row.lookup_id))
+      !row ||
+      (options && row.lookup_id !== options.expectedLookupId) ||
+      (yield* terminal(row.lookup_id))
     )
-      yield* settle(row.lookup_id, 'requester', 'cancelled');
+      return null;
+    const { lookup_id: lookupId } = row;
+    const answered = coverage.get(lookupId)?.seen || (yield* sql(joinedSet(lookupId))).size > 0;
+    yield* settle(lookupId, 'requester', 'cancelled');
+    return row.direction === 'approver-shows' && !answered ? row : null;
+  });
+  /** The local cancel is final. Withdrawing this device's own request at the service, never
+   * another phone's under the same code, is best effort and holds no permit. */
+  const cancelAccountPairing = Effect.fnUntraced(function* (options?: {
+    expectedLookupId: string;
+  }) {
+    const unanswered = yield* serial.withPermit(cancelLocally(options));
+    if (!unanswered) return;
+    yield* Effect.ignore(
+      Effect.gen(function* () {
+        const request = yield* relay.read(unanswered.lookup_id);
+        if (
+          request?.requestHex === hex(unanswered.request) &&
+          request.requestTagHex === unanswered.request_tag
+        )
+          yield* relay.decline(request.requestId);
+      }).pipe(Effect.timeout(CANCEL_NOTICE_MS))
+    );
   });
 
   // ----- Approving device -----
 
-  /** Fetches the request for a code and authenticates it. Journaled bytes are used
-   * on resume, and must equal whatever the relay returns. */
-  const verifiedRequests = new Map<string, NonNullable<E2eeAccountPairingReplies['read']>>();
-  const authenticate = Effect.fnUntraced(function* (keys: PairingKeys) {
+  const signedFor = (lookupId: string) => store.admissionCount(lookupId);
+  /** Authenticates a code's request. Later reads must equal the first verified original, so
+   * approval signs what was displayed. An outage falls back to it. */
+  const verifiedRequests = new Map<
+    string,
+    { relayed: NonNullable<E2eeAccountPairingReplies['read']>; expiresAt: number }
+  >();
+  const authenticate = Effect.fnUntraced(function* (
+    keys: PairingKeys,
+    read: 'cached' | 'latest' = 'cached'
+  ) {
     const lookupId = hex(keys.lookupId);
     const settled = (yield* terminal(lookupId))?.state;
     if (settled === 'expired') return yield* Effect.fail(fail('pairing-expired'));
     if (settled) return yield* Effect.fail(fail('pairing-used'));
     for (const [id, cached] of verifiedRequests)
       if (cached.expiresAt <= now()) verifiedRequests.delete(id);
-    const relayed = verifiedRequests.get(lookupId) ?? (yield* relay.read(lookupId));
+    const cached = verifiedRequests.get(lookupId)?.relayed;
+    const relayed =
+      cached && read === 'cached'
+        ? cached
+        : yield* relay
+            .read(lookupId)
+            .pipe(Effect.catch((error) => (cached ? Effect.succeed(cached) : Effect.fail(error))));
+    if (
+      relayed &&
+      cached &&
+      (relayed.requestHex !== cached.requestHex || relayed.requestTagHex !== cached.requestTagHex)
+    )
+      return yield* Effect.fail(fail('pairing-tampered'));
+    if (!relayed && read !== 'cached' && (yield* sql(signedFor(lookupId))) === 0) return null;
     const retained = yield* sql(store.approvedRequest(lookupId));
     const journaled = retained
       ? { request: retained.request, request_tag: retained.requestTag }
@@ -985,7 +1103,10 @@ export function makeAccountPairing(input: {
     if (relayed) {
       if (verifiedRequests.size >= 32 && !verifiedRequests.has(lookupId))
         verifiedRequests.delete(verifiedRequests.keys().next().value!);
-      verifiedRequests.set(lookupId, structuredClone(relayed));
+      verifiedRequests.set(lookupId, {
+        relayed: structuredClone(relayed),
+        expiresAt: request.expiresAt,
+      });
     }
     return { lookupId, request, bytes, tag, relayed };
   });
@@ -1061,7 +1182,7 @@ export function makeAccountPairing(input: {
       usingCode(pairingString, (secret) =>
         withKeys(secret, (keys) =>
           Effect.gen(function* () {
-            const found = yield* authenticate(keys);
+            const found = yield* authenticate(keys, 'latest');
             if (!found) return null;
             const geneses = new Set(found.request.rows.map((item) => hex(item.genesis)));
             const workspaces = yield* list({ geneses });
@@ -1080,12 +1201,18 @@ export function makeAccountPairing(input: {
               const workspace = workspaces.find(
                 (candidate) => hex(candidate.genesis) === hex(item.genesis)
               );
-              if (workspace)
+              if (workspace) {
+                // Display only: approval reads it again and decides on its own.
+                const original = workspace.original
+                  ? yield* Effect.orElseSucceed(workspace.original(item), () => null)
+                  : null;
                 preview.workspaces.push({
                   workspaceId: workspace.workspaceId,
                   name: workspace.name,
+                  deviceId: hex(rowDeviceId(item)),
+                  ...(original ? { admitted: true as const } : {}),
                 });
-              else {
+              } else {
                 const hint = found.relayed?.workspaces.find(
                   (hinted) => hinted.genesisHash === hex(item.genesis)
                 );
@@ -1106,7 +1233,6 @@ export function makeAccountPairing(input: {
     Effect.map(store.admission(workspaceId, hex(signingKey)), (record) =>
       record ? toAdmissionRow(record) : undefined
     );
-  const signedFor = (lookupId: string) => store.admissionCount(lookupId);
 
   const approveAccountPairing = (options: {
     pairingString: string;
@@ -1125,7 +1251,8 @@ export function makeAccountPairing(input: {
                 return yield* Effect.fail(fail('pairing-used'));
               return structuredClone(cached.result);
             }
-            const found = yield* authenticate(keys);
+            const signed = yield* sql(signedFor(hex(keys.lookupId)));
+            const found = yield* authenticate(keys, signed === 0 ? 'latest' : 'cached');
             if (!found) return yield* Effect.fail(fail('pairing-expired'));
             if (found.relayed && found.relayed.requestId !== options.requestId)
               return yield* Effect.fail(fail('invalid-input'));
@@ -1374,12 +1501,14 @@ export function makeAccountPairing(input: {
             // Every committed admission is delivered through the new device's verified
             // history (formats-v1 §17.2): no snapshot invitation is signed or relayed.
             const deliverable = committed;
-            const withheld = [...outcomes.values()].includes('awaiting-delivery');
-            if (withheld)
-              for (const item of deliverable)
-                outcomes.set(item.workspace.workspaceId, 'awaiting-delivery');
-            if (deliverable.length > 0 && !withheld) {
-              deliverable.sort((a, b) => (a.journaled.genesis < b.journaled.genesis ? -1 : 1));
+            if (deliverable.length > 0) {
+              deliverable.sort((a, b) =>
+                a.journaled.genesis < b.journaled.genesis
+                  ? -1
+                  : a.journaled.genesis > b.journaled.genesis
+                    ? 1
+                    : 0
+              );
               const approval = pairingApprovalOf(
                 yield* fromResult(pairingRequestDigest(request), 'corrupt'),
                 deliverable.map((item) => ({
@@ -1483,6 +1612,10 @@ export function makeAccountPairing(input: {
     usingCode(options.pairingString, (secret) =>
       withKeys(secret, (keys) =>
         Effect.gen(function* () {
+          if ((yield* terminal(hex(keys.lookupId)))?.state === 'declined') {
+            yield* relay.decline(options.requestId);
+            return undefined;
+          }
           const found = yield* authenticate(keys);
           if (!found) return yield* Effect.fail(fail('pairing-expired'));
           const signed = yield* sql(signedFor(found.lookupId));
@@ -1502,7 +1635,7 @@ export function makeAccountPairing(input: {
   return {
     requestAccountPairing: one(requestAccountPairing),
     accountPairingRequest: one(accountPairingRequest),
-    cancelAccountPairing: one(cancelAccountPairing),
+    cancelAccountPairing,
     accountPairingCode,
     inspectAccountPairing: one(inspectAccountPairing),
     approveAccountPairing: one(approveAccountPairing),

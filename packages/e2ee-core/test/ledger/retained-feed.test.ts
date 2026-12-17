@@ -7,8 +7,6 @@ import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import {
   decodeRetainedCbor,
-  decodeSnapshotCbor,
-  encodeSnapshotCbor,
   encodeRetainedCbor,
   encodeCbor,
   type CborValue,
@@ -23,11 +21,11 @@ import {
   hashRecordBytes,
   latestVerifiedCheckpoint,
   ledgerStateDigest,
+  verifyLedger,
   epochPublicationRecord,
-  signLedgerSnapshot,
-  snapshotSigningBytes,
-  verifyLedgerSnapshot,
+  verifyCheckpointJoin,
 } from '../../src/protocol';
+import { buildSnapshotArchive } from '../../src/host';
 import {
   LedgerFeedSource,
   LedgerViewSource,
@@ -47,18 +45,12 @@ const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 const ok = Result.getOrThrow;
 
 describe('retained ledger feed', () => {
-  it('preserves v5 snapshot bytes, signatures and comparison digest identically across retained round-trip', async () => {
+  it('preserves state bytes and comparison digest identically across retained round-trip', () => {
     const f = envelopeFixture();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-    );
     const saved = ok(exportVerifiedState(f.view()));
     const restored = ok(restoreVerifiedState(saved));
-    const again = await Effect.runPromise(
-      signLedgerSnapshot({ signer: f.owner.signer, ledger: () => Effect.succeed(restored) })
-    );
-    expect(again.snapshot).toEqual(signed.snapshot);
-    expect(again.headSignature.toBytes()).toEqual(signed.headSignature.toBytes());
+    const again = ok(exportVerifiedState(restored));
+    expect(again.bytes).toEqual(saved.bytes);
     expect(saved.stateDigest.toBytes()).toEqual(ok(ledgerStateDigest(f.view())).toBytes());
     expect(ok(ledgerStateDigest(restored)).toBytes()).toEqual(saved.stateDigest.toBytes());
   });
@@ -227,76 +219,28 @@ describe('retained ledger feed', () => {
   });
 
   it('refuses invalid or unsupported origins before discovering a local cache or replaying a network source', async () => {
-    const f = envelopeFixture(),
-      signed = await Effect.runPromise(
-        signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-      );
-    const trust = {
-      source: 'external-confirmation' as const,
-      genesis: f.context.genesis,
-      endorser: f.owner.publicKey,
-      membershipId: f.view().inspectState().owner,
-      role: 'owner' as const,
-      kind: 'personal' as const,
-      head: signed.head,
-      length: signed.length,
-      headSignature: signed.headSignature,
-    };
-    const snapshot = ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[],
-      body = snapshot[0] as CborValue[];
-    const inner = ok(decodeRetainedCbor(body[5])) as CborValue[];
-    inner[6] = [3];
-    body[5] = ok(encodeRetainedCbor(inner));
-    const unsupported = ok(
-      encodeSnapshotCbor([
-        body,
-        f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(body)))),
-      ])
-    );
-    const newerBody = [
-      ...((ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[])[0] as CborValue[]),
-    ];
-    const newerInner = ok(decodeRetainedCbor(newerBody[5])) as CborValue[];
-    newerInner[0] = 8;
-    newerBody[5] = ok(encodeRetainedCbor(newerInner));
-    const newer = ok(
-      encodeSnapshotCbor([
-        newerBody,
-        f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(newerBody)))),
-      ])
-    );
+    const f = envelopeFixture();
     const badGenesis = new Uint8Array(f.genesisRecord);
     badGenesis[badGenesis.length - 1] ^= 1;
     const saved = ok(exportVerifiedState(f.view())),
       root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
     (root[1] as CborValue[])[6] = [3];
+    const newerRoot = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
+    (newerRoot[1] as CborValue[])[0] = 8;
     const variants = [
       { origin: { kind: 'genesis' as const, record: badGenesis }, code: 'wrong-parent' },
       {
         origin: {
-          kind: 'snapshot' as const,
-          snapshot: { bytes: new Uint8Array([0]), trust, offset: 'two' },
-        },
-        code: 'wrong-parent',
-      },
-      {
-        origin: {
-          kind: 'snapshot' as const,
-          snapshot: { bytes: unsupported, trust, offset: 'two' },
-        },
-        code: 'upgrade-required',
-      },
-      {
-        origin: {
-          kind: 'snapshot' as const,
-          snapshot: { bytes: newer, trust, offset: 'two' },
+          kind: 'retained' as const,
+          state: { ...saved, bytes: ok(encodeRetainedCbor(root)) },
+          offset: 'two',
         },
         code: 'upgrade-required',
       },
       {
         origin: {
           kind: 'retained' as const,
-          state: { ...saved, bytes: ok(encodeRetainedCbor(root)) },
+          state: { ...saved, bytes: ok(encodeRetainedCbor(newerRoot)) },
           offset: 'two',
         },
         code: 'upgrade-required',
@@ -1025,24 +969,18 @@ describe('retained ledger feed', () => {
   });
   it('preserves endorsed provenance and rejects other-genesis, unknown-format and invalid-suffix state without progress', async () => {
     const f = envelopeFixture();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-    );
-    const ownerMember = f.view().inspectState().owner;
+    while (f.records().length < 129) f.append([9, [1, 2]]);
+    const archive = ok(buildSnapshotArchive(f.view()));
+    f.append([9, [1, 2]]);
+    const checkpointRecord = f.records()[129]!;
     const snapshotView = ok(
-      verifyLedgerSnapshot({
-        snapshot: signed.snapshot,
-        trust: {
-          source: 'external-confirmation',
-          genesis: f.context.genesis,
-          endorser: f.owner.publicKey,
-          membershipId: ownerMember,
-          role: 'owner',
-          kind: 'personal',
-          head: signed.head,
-          length: signed.length,
-          headSignature: signed.headSignature,
-        },
+      verifyCheckpointJoin({
+        genesis: f.context.genesis,
+        position: 129,
+        checkpointRecord,
+        checkpointHash: hashRecordBytes(checkpointRecord),
+        snapshot: archive.snapshotBytes,
+        budget: 130 * 4096,
       })
     );
     const saved = ok(exportVerifiedState(snapshotView));
@@ -1193,4 +1131,94 @@ describe('retained ledger feed', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it('rebuilds incrementally across >256 pages and auto-rebases during retained catch-up when suffix exceeds budget', async () => {
+    const f = envelopeFixture();
+    while (f.records().length < 260) {
+      f.append([9, [1, 2]]);
+    }
+    const allRecords = f.records();
+    const finalView = f.view();
+    const directory = mkdtempSync(join(tmpdir(), 'retained-ha-260-'));
+    const workspace = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
+    const stores = Layer.mergeAll(
+      sqliteLedgerFeedStore({ path: join(directory, 'feed.sqlite'), mode: 'create-or-open' }),
+      sqliteLedgerPinStore({ path: join(directory, 'pin.sqlite'), mode: 'create-or-open' })
+    ).pipe(Layer.provideMerge(workspace));
+    let servedPages = 0;
+    const singleRecordSource = Layer.succeed(LedgerFeedSource, {
+      readAfter: (offset) =>
+        Effect.sync(() => {
+          servedPages++;
+          const start = offset === '-1' ? 0 : Number(offset.slice('after:'.length));
+          const slice = allRecords.slice(start, start + 1);
+          const end = start + slice.length;
+          return {
+            requestOffset: offset,
+            nextOffset: `after:${end}`,
+            records: slice,
+            upToDate: end === allRecords.length,
+          };
+        }),
+    });
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              LedgerFeed.layer({
+                origin: { kind: 'genesis', record: f.genesisRecord },
+                expected: { head: finalView.head, length: finalView.length },
+                budget: { maxRecords: 64, maxBytes: 64 * 1024, maxStateBytes: 4 * 1024 * 1024 },
+              }).pipe(Layer.provideMerge(stores), Layer.provide(singleRecordSource))
+            );
+            const current = yield* Context.get(ctx, LedgerFeed).current();
+            expect(current.view.length).toBe(allRecords.length);
+            expect(current.view.head.equals(finalView.head)).toBe(true);
+            expect(servedPages).toBeGreaterThan(256);
+          })
+        )
+      );
+
+      const dir2 = mkdtempSync(join(tmpdir(), 'retained-ha-catchup-'));
+      try {
+        const earlyView = ok(
+          verifyLedger({
+            anchor: f.context.genesis,
+            records: allRecords.slice(0, 10),
+            checkpoint: { head: hashRecordBytes(allRecords[9]!), length: 10 },
+          })
+        );
+        const earlyExport = ok(exportVerifiedState(earlyView));
+        const stores2 = Layer.mergeAll(
+          sqliteLedgerFeedStore({ path: join(dir2, 'feed.sqlite'), mode: 'create-or-open' }),
+          sqliteLedgerPinStore({ path: join(dir2, 'pin.sqlite'), mode: 'create-or-open' })
+        ).pipe(Layer.provideMerge(workspace));
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                LedgerFeed.layer({
+                  origin: { kind: 'retained', state: earlyExport, offset: 'after:10' },
+                  expected: { head: finalView.head, length: finalView.length },
+                  budget: {
+                    maxRecords: 32,
+                    maxBytes: 32 * 1024,
+                    maxStateBytes: 4 * 1024 * 1024,
+                  },
+                }).pipe(Layer.provideMerge(stores2), Layer.provide(singleRecordSource))
+              );
+              const current = yield* Context.get(ctx, LedgerFeed).current();
+              expect(current.view.length).toBe(allRecords.length);
+              expect(current.view.head.equals(finalView.head)).toBe(true);
+            })
+          )
+        );
+      } finally {
+        rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

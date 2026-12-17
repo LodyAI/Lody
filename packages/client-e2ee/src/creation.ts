@@ -100,6 +100,7 @@ export interface PortableCreateOptions {
   readonly namespace: 'web' | 'mobile';
   readonly protection: 'web-crypto' | 'os-keystore';
   readonly client: PersonalCloudConnection['client'];
+  readonly snapshotRoutes?: PersonalCloudConnection['snapshotRoutes'];
   /** Platform custody factory. The creation pass uses a private routing scope;
    * workspaces use the real account/workspace/genesis scope. */
   readonly custody: (
@@ -620,7 +621,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
       const body = new Uint8Array(header + 32);
       body.set(purpose);
       body.set(binding.genesis.toBytes(), purpose.length);
-      body.set(binding.device.toBytes(), purpose.length + 32);
+      body.set(binding.deviceId.toBytes(), purpose.length + 32);
       new DataView(body.buffer).setUint32(purpose.length + 64, 0);
       body.set(commitment.toBytes(), purpose.length + 68);
       body.set(epochKey, header);
@@ -890,6 +891,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
                 platformNamespace: input.namespace,
                 mode: 'create-or-open',
                 client: input.client,
+                ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
                 currentAccount: () => Effect.succeed(record.accountId),
                 // No earlier reader exists for this brand-new binding. A replacement
                 // must go through the application owner, never this creation path.

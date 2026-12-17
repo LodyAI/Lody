@@ -177,6 +177,9 @@ export async function invoke(action: string, n = 0) {
             };
           }
           case 'largeSize': {
+            const overBudget = yield* Effect.result(feed.load(100, 1024));
+            if (Result.isSuccess(overBudget) || overBudget.failure.reason !== 'capacity')
+              throw new Error('expected capacity failure for over-budget IDB load');
             const saved = yield* feed.load(100);
             return {
               size: saved?.origin.length,

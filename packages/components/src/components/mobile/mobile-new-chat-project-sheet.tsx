@@ -6,6 +6,7 @@ import {
   Check,
   ChevronsUpDown,
   CircleSlash2,
+  Cloud,
   FolderKanban,
   FolderOpen,
   FolderPlus,
@@ -24,13 +25,20 @@ import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { sheetSurface } from './sheet-surface';
 import type { UnifiedProjectSelection } from '@/components/chat/unified-project-selector';
+import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 import { MachineResourceSummary } from '@/components/shared/machine-resource-summary';
+import {
+  formatCloudMachineDisplayStateShortLabel,
+  formatCloudMachineShapeCompactLabel,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
 import { filterMobileProjectOptions } from './mobile-new-chat-project-options';
 
 export type MobileProjectMachine = {
   id: MachineId;
   name: string;
   online: boolean;
+  cloud?: CloudMachineDisplayInfo | null;
   disabledReason?: string;
   resources?: LodyMachinePresenceResources;
 };
@@ -232,8 +240,22 @@ export function MobileNewChatProjectSheet({
               <span {...stylex.props(styles.machineLabel)}>
                 {t('chat.mobileNewChat.machineLabel', 'Machine')}
               </span>
-              <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
-              <span {...stylex.props(styles.truncateGrow)}>{machineName}</span>
+              {selectedMachine?.cloud ? (
+                <Cloud {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
+              ) : (
+                <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
+              )}
+              <span {...stylex.props(styles.truncateGrow)}>
+                {selectedMachine?.cloud
+                  ? `${machineName} (${formatCloudMachineShapeCompactLabel(selectedMachine.cloud.shape, t)})`
+                  : machineName}
+              </span>
+              {selectedMachine?.cloud ? (
+                <CloudMachineStatusIndicator
+                  displayState={selectedMachine.cloud.displayState}
+                  size="xs"
+                />
+              ) : null}
               {lockedMachineId ? (
                 <LockKeyhole
                   {...stylex.props(styles.lockedGlyph)}
@@ -252,7 +274,32 @@ export function MobileNewChatProjectSheet({
                       ? (lockedMachineReason ?? t('chat.mobileNewChat.roleMachineLocked'))
                       : undefined);
                   const selected = machine.id === selectedMachineId;
-                  const showResources = machine.online && machine.resources != null;
+                  const showResources =
+                    (machine.cloud ? machine.cloud.displayState === 'awake' : machine.online) &&
+                    machine.resources != null;
+                  const cloudMeta = machine.cloud
+                    ? machine.cloud.displayState === 'provisioning' && disabledReason
+                      ? formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)
+                      : `${formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)} · ${formatCloudMachineDisplayStateShortLabel(machine.cloud.displayState, t)}`
+                    : null;
+                  const MachineIcon = machine.cloud ? Cloud : Monitor;
+                  const rowTrailing = (
+                    <>
+                      {disabledReason ? (
+                        <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
+                      ) : null}
+                      {machine.cloud &&
+                      (!disabledReason || machine.cloud.displayState === 'provisioning') ? (
+                        <CloudMachineStatusIndicator
+                          displayState={machine.cloud.displayState}
+                          size="xs"
+                        />
+                      ) : null}
+                      {!disabledReason && selected ? (
+                        <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
+                      ) : null}
+                    </>
+                  );
                   return (
                     <button
                       key={machine.id}
@@ -262,35 +309,32 @@ export function MobileNewChatProjectSheet({
                       aria-pressed={selected}
                       {...stylex.props(
                         styles.machineRow,
-                        showResources && styles.machineRowStacked,
+                        Boolean(showResources || cloudMeta) && styles.machineRowStacked,
                         selected && styles.selectedRow,
                         Boolean(disabledReason) && styles.disabledRow
                       )}
                     >
-                      {showResources ? (
+                      {showResources || cloudMeta ? (
                         <>
                           <span {...stylex.props(styles.machineRowHeader)}>
-                            <Monitor {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
+                            <MachineIcon {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
                             <span {...stylex.props(styles.truncateGrow)}>{machine.name}</span>
-                            {disabledReason ? (
-                              <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
-                            ) : selected ? (
-                              <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
-                            ) : null}
+                            {rowTrailing}
                           </span>
-                          <span {...stylex.props(styles.machineRowMetrics)}>
-                            <MachineResourceSummary resources={machine.resources!} />
-                          </span>
+                          {cloudMeta ? (
+                            <span {...stylex.props(styles.machineRowMeta)}>{cloudMeta}</span>
+                          ) : null}
+                          {showResources ? (
+                            <span {...stylex.props(styles.machineRowMetrics)}>
+                              <MachineResourceSummary resources={machine.resources!} />
+                            </span>
+                          ) : null}
                         </>
                       ) : (
                         <>
-                          <Monitor {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
+                          <MachineIcon {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
                           <span {...stylex.props(styles.truncateGrow)}>{machine.name}</span>
-                          {disabledReason ? (
-                            <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
-                          ) : selected ? (
-                            <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
-                          ) : null}
+                          {rowTrailing}
                         </>
                       )}
                     </button>
@@ -681,6 +725,12 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '10px',
     minWidth: 0,
+  },
+  machineRowMeta: {
+    paddingInlineStart: '26px',
+    fontSize: '12px',
+    lineHeight: '16px',
+    color: themeColors.mutedForeground,
   },
   machineRowMetrics: {
     paddingInlineStart: '26px',

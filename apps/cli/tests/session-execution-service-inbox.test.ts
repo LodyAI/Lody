@@ -14,7 +14,7 @@ import {
 } from '@lody/shared/notifications';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
 import { getSessionRoomId, type SessionId, type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { pendingEventFromAgentEditEvidence } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
+import { pendingEventsFromAgentEditEvidenceBatch } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
 import { TurnPostProcessingService } from '../src/session/turn-post-processing-service';
 import { CodeCollabV2DiffStore } from '../src/lib/code-collab/code-collab-v2-diff-store';
 import { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
@@ -706,12 +706,20 @@ describe('Operation Inbox execution boundary', () => {
         if (turn === 'assistant:human-input') {
           entered.resolve();
           await finish.promise;
-          if (kind === 'edit evidence')
-            captured = await pendingEventFromAgentEditEvidence({
+          if (kind === 'edit evidence') {
+            const batch = await pendingEventsFromAgentEditEvidenceBatch({
               workspaceRoot: root,
-              edit: { path: file, changeType: 'update', contentOldText: 'BASE\n' },
-              latestText: { status: 'untracked' },
+              edits: [
+                {
+                  path: file,
+                  changeType: 'update',
+                  contentDiff: { oldText: 'BASE\n', newText: 'TURN_ONE\n' },
+                },
+              ],
+              getLatestText: async () => ({ status: 'untracked' }),
             });
+            captured = batch.ok ? (batch.events[0] ?? null) : null;
+          }
         }
         return kind === 'edit evidence';
       };
@@ -2555,6 +2563,8 @@ describe('Provider quota refresh', () => {
       return true;
     });
     await ready.promise;
+    // Invalidating while a refresh is in flight never breaks coalescing.
+    cache.invalidate('a');
     const same = cache.run('a', 'old', async () => {
       throw new Error('duplicate owner');
     });
@@ -2568,8 +2578,19 @@ describe('Provider quota refresh', () => {
     await Promise.all([first, same, next]);
     expect(states).toEqual(['old-released', 'new']);
     await expect(cache.run('a', 'new', async () => false)).resolves.toBe(true);
+    cache.invalidate('a');
+    await expect(
+      cache.run('a', 'new', async () => {
+        states.push('after-invalidate');
+        return true;
+      })
+    ).resolves.toBe(true);
+    expect(states).toEqual(['old-released', 'new', 'after-invalidate']);
     now = 15_000;
     await expect(cache.run('a', 'new', async () => false)).resolves.toBe(false);
+    // Invalidation never bypasses the 5-second failure backoff.
+    cache.invalidate('a');
+    await expect(cache.run('a', 'new', async () => true)).resolves.toBe(false);
     now += 5_000;
     await expect(cache.run('a', 'new', async () => true)).resolves.toBe(true);
   });
@@ -2584,6 +2605,7 @@ describe('Provider quota refresh', () => {
         throw new Error('unreleased child');
       })
     ).resolves.toBe(false);
+    cache.invalidate('a');
     await expect(cache.run('a', 'new', async () => true)).resolves.toBe(false);
     await expect(cache.run('b', 'other', async () => true)).resolves.toBe(true);
   });

@@ -19,6 +19,7 @@ export class PersonalHostError extends Data.TaggedError('PersonalHostError')<{
     | 'unsupported'
     /** formats-v1 §4.5 authorization halt: a genuine record needs a newer Lody. */
     | 'upgrade-required'
+    | 'snapshot-budget-exceeded'
     | 'wasm-unavailable'
     | 'storage'
     | 'network'

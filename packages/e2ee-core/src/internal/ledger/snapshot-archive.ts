@@ -91,8 +91,8 @@ export interface SnapshotDownload {
   readonly remaining: () => number;
   /**
    * Charges `bytes` received from the network as they arrive; `oversize` once the total would
-   * exceed `min(B, totalBytes)`, after which the reader must abort. Charges are never refunded,
-   * so a rejected chunk spends its bytes and the download cannot complete afterwards.
+   * exceed this attempt's transfer cap (`min(3 * B, max(3 * totalBytes, 4 MiB))`), after which
+   * the reader must abort. Snapshot size is checked separately (`totalBytes <= B`).
    */
   readonly charge: (bytes: number) => Res<void>;
   /**
@@ -105,10 +105,17 @@ export interface SnapshotDownload {
   readonly complete: () => Res<Uint8Array<ArrayBuffer>>;
 }
 
+const SNAPSHOT_TRANSFER_RETRY_MULTIPLIER = 3;
+const SNAPSHOT_MIN_TRANSFER_CAP_BYTES = 4 * 1024 * 1024;
+const MAX_SAFE_TRIPLE_INPUT = Math.floor(
+  Number.MAX_SAFE_INTEGER / SNAPSHOT_TRANSFER_RETRY_MULTIPLIER
+);
+
 /**
  * Starts a bounded snapshot download for a manifest decoded under budget `B`, after requiring
- * its `stateDigest` to be the one the verified checkpoint carries. Every network byte of every
- * chunk attempt is charged against `min(B, totalBytes)`, independently of what is retained.
+ * `manifest.totalBytes <= B` and its `stateDigest` to match the verified checkpoint. Network
+ * transfer bytes are capped separately at `min(3 * B, max(3 * totalBytes, 4 MiB))` so transient
+ * chunk retries succeed without allowing unbounded downloads.
  */
 export function makeSnapshotDownload(
   manifest: SnapshotManifestV7,
@@ -117,7 +124,18 @@ export function makeSnapshotDownload(
 ): Res<SnapshotDownload> {
   if (!Number.isSafeInteger(budget) || budget < manifest.totalBytes) return fail('oversize');
   if (!bytesEqual(manifest.stateDigest, expectedStateDigest)) return fail('checkpoint-mismatch');
-  const limit = Math.min(budget, manifest.totalBytes);
+  const maxTransferByBudget =
+    budget <= MAX_SAFE_TRIPLE_INPUT
+      ? budget * SNAPSHOT_TRANSFER_RETRY_MULTIPLIER
+      : Number.MAX_SAFE_INTEGER;
+  const maxTransferByManifest =
+    manifest.totalBytes <= MAX_SAFE_TRIPLE_INPUT
+      ? manifest.totalBytes * SNAPSHOT_TRANSFER_RETRY_MULTIPLIER
+      : Number.MAX_SAFE_INTEGER;
+  const limit = Math.min(
+    maxTransferByBudget,
+    Math.max(maxTransferByManifest, SNAPSHOT_MIN_TRANSFER_CAP_BYTES)
+  );
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let consumed = 0,
     retained = 0;

@@ -86,9 +86,9 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ]),
   },
   {
-    name: 'seven-day-auto-settle-and-restore',
+    name: 'seven-quiet-days-mark-idle-only-explicit-settle-settles',
     description:
-      'Seven quiet days settle a row unless it is working or was restored to Focus since; an explicit settle holds until a newer message. nextChangeAt is the earliest coming auto-settle.',
+      'Seven quiet days leave a row in Focus marked idle unless it is working or was restored to Focus since; only an explicit settle settles, holding until a newer message, newest settle first. nextChangeAt is the earliest coming idle mark.',
     input: layoutInput([
       session('quiet-7d', { lastMessageAt: NOW - 7 * DAY, lastReadAt: NOW - 7 * DAY }),
       session('quiet-almost', {
@@ -527,6 +527,13 @@ export const COMMAND_CASES: CommandCase[] = [
       'settledAt is never before the row activity (contained Tabs included), so a Tab clock running ahead cannot keep the row out of Settled.',
     state: state([session('ahead', { lastMessageAt: NOW - HOUR, activityAt: NOW + 2 * MINUTE })]),
     command: { type: 'settle', sessionId: 'ahead', includeOpened: false },
+  },
+  {
+    name: 'settle-pinned-row-unpins-keeping-order-key',
+    description:
+      'Settling a pinned row unpins it and clears its section while keeping orderKey and writing settledAt.',
+    state: pinState(),
+    command: { type: 'settle', sessionId: 'p-work-keyed', includeOpened: false },
   },
   {
     name: 'move-in-focus-over-read-only-unkeyed-row-is-refused',

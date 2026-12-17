@@ -103,7 +103,7 @@ describe('session input attachment preparation', () => {
     expect(buildCommandInputBlocks('', blocks)).toEqual(blocks);
   });
 
-  it('checks all sources before any upload and rejects escaped paths and symlinks', async () => {
+  it('checks all sources before any upload, allows external regular files, and rejects symlinks', async () => {
     await fs.writeFile(path.join(root, 'valid.txt'), 'valid');
     const relay = new SessionAttachmentTransfer('token', 'https://relay.invalid');
     vi.stubGlobal('fetch', () => {
@@ -120,20 +120,18 @@ describe('session input attachment preparation', () => {
     const inside = path.join(root, 'inside');
     await fs.mkdir(inside);
     await fs.symlink(path.join(root, 'valid.txt'), path.join(inside, 'escape.txt'));
-    await expect(
-      prepareSessionInputAttachments({
-        ...scope,
-        paths: ['../valid.txt'],
-        cwd: inside,
-        containWithin: inside,
-      })
-    ).rejects.toThrow('outside');
+    const externalBlocks = await prepareSessionInputAttachments({
+      ...scope,
+      paths: ['../valid.txt', path.join(root, 'valid.txt')],
+      cwd: inside,
+    });
+    expect(externalBlocks).toHaveLength(2);
+    expect(externalBlocks[0]).toMatchObject({ type: 'file', fileName: 'valid.txt', sizeBytes: 5 });
     await expect(
       prepareSessionInputAttachments({
         ...scope,
         paths: ['escape.txt'],
         cwd: inside,
-        containWithin: inside,
       })
     ).rejects.toThrow();
     expect(await fs.readdir(inside)).toEqual(['escape.txt']);

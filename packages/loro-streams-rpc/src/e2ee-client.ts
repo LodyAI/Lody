@@ -94,24 +94,25 @@ const key = (args: Pick<E2eeDispatchInput, 'sessionId' | 'userTurnId' | 'inputCo
 export const E2EE_DISPATCH_NO_DEADLINE = 0;
 export const e2eeRpcDigest = (frame: Uint8Array) => sha256(frame);
 type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
-/** The core binding names frame signers by deviceId; RPC originals and intents still name the
- * Ed25519 transport key, so this adapter maps between them at the current ledger. */
+/** Keep the frame signer for routing and intent verification. Authorization and
+ * retained originals also need its Ed25519 transport key from the verified ledger. */
+export type RpcBinding = ReturnType<typeof transportSignerBinding>;
 function transportSignerBinding(
   binding: Binding,
   ledger: () => Effect.Effect<LedgerView, unknown>
-): Binding {
+) {
   return {
     ...binding,
-    openRequest: (frame) =>
+    openRequest: (frame: Uint8Array) =>
       Effect.flatMap(binding.openRequest(frame), (opened) =>
         Effect.flatMap(ledger(), (view) => {
           const device = view.inspectState().devices.get(opened.signer as DeviceIdHex);
           return device
-            ? Effect.succeed({ ...opened, signer: transportKeyHex(device) })
+            ? Effect.succeed({ ...opened, transportKey: transportKeyHex(device) })
             : Effect.fail(new Error('e2ee_rpc_denied'));
         }).pipe(Effect.onError(() => Effect.sync(() => opened.plaintext.fill(0))))
       ),
-    openResponse: (frame, signer, epoch) =>
+    openResponse: (frame: Uint8Array, signer: string, epoch: number) =>
       Effect.flatMap(ledger(), (view) => {
         const deviceId = /^[0-9a-f]{64}$/.test(signer)
           ? deviceIdOfTransportKey(view, unhex(signer))
@@ -120,14 +121,14 @@ function transportSignerBinding(
           ? binding.openResponse(frame, deviceId, epoch)
           : Effect.fail(new Error('e2ee_rpc_denied'));
       }),
-  } as Binding;
+  };
 }
 
 /** Native workspace adapter. Purpose-bound preparation persists one original before
  * the caller may transmit it. Reopen/retry verifies and reuses those bytes. No
  * renderer-supplied signer/deadline, private export or arbitrary sign API. Feature
  * methods are restricted to the fixed product allowlist. */
-export function makeE2eeRpcClient(options: {
+export function makeE2eeRpcClient(inputOptions: {
   workspaceId: string;
   requesterDevice: string;
   originals: E2eeRpcStore['Service'];
@@ -139,20 +140,19 @@ export function makeE2eeRpcClient(options: {
   /** This device's execution intent v2 signature and verified ledger claim over one input. */
   signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<E2eeSignedIntent, unknown>;
 }) {
-  const bindingOf = options.binding;
-  const ledgerOf = options.ledger;
-  options = Object.freeze({
-    ...options,
+  const { binding: bindingOf, ledger, originals } = inputOptions;
+  const options = Object.freeze({
+    ...inputOptions,
     binding: (resource: string) =>
-      Effect.map(bindingOf(resource), (binding) => transportSignerBinding(binding, ledgerOf)),
+      Effect.map(bindingOf(resource), (binding) => transportSignerBinding(binding, ledger)),
     originals: Object.freeze({
-      read: options.originals.read.bind(options.originals),
-      retain: options.originals.retain.bind(options.originals),
-      replaceSent: options.originals.replaceSent?.bind(options.originals),
-      readResponse: options.originals.readResponse.bind(options.originals),
-      retainResponse: options.originals.retainResponse.bind(options.originals),
-      retainResponsePages: options.originals.retainResponsePages.bind(options.originals),
-      close: options.originals.close.bind(options.originals),
+      read: originals.read.bind(originals),
+      retain: originals.retain.bind(originals),
+      replaceSent: originals.replaceSent?.bind(originals),
+      readResponse: originals.readResponse.bind(originals),
+      retainResponse: originals.retainResponse.bind(originals),
+      retainResponsePages: originals.retainResponsePages.bind(originals),
+      close: originals.close.bind(originals),
     }),
   });
   const targetSigner = Effect.fnUntraced(function* (machineId: string, sharedDispatch = false) {
@@ -195,14 +195,11 @@ export function makeE2eeRpcClient(options: {
         // The transport signer must be the intent's signer; the machine verifies the
         // intent itself against the content it runs.
         const decodedIntent = decodeE2eeIntentRecord(e2eeIntent);
-        const transportDeviceId = deviceIdOfTransportKey(
-          yield* options.ledger(),
-          unhex(opened.signer)
-        );
         if (
           !decodedIntent ||
-          !transportDeviceId ||
-          hex(decodedIntent.signerDeviceId) !== transportDeviceId
+          (decodedIntent.kind !== E2EE_INTENT_KIND.memberInput &&
+            decodedIntent.kind !== E2EE_INTENT_KIND.machineInput) ||
+          hex(decodedIntent.signerDeviceId) !== opened.signer
         )
           return yield* Effect.fail(new Error('e2ee_rpc_invalid'));
         const timestamp = Date.parse(args.timestamp);
@@ -216,7 +213,8 @@ export function makeE2eeRpcClient(options: {
           return yield* Effect.fail(new Error('e2ee_rpc_expiry'));
         return {
           args,
-          requesterDevice: opened.signer,
+          requesterDevice: opened.transportKey,
+          requesterDeviceId: opened.signer,
           epoch: opened.epoch,
           requestId: hex(body.requestId),
           expiresAt: body.expiresAt,
@@ -372,6 +370,7 @@ export function makeE2eeRpcClient(options: {
           targetMachineId: machineId,
           frameHex: hex(saved.frame),
           requesterDevice: checked.requesterDevice,
+          requesterDeviceId: checked.requesterDeviceId,
           expiresAt: checked.expiresAt,
           e2eeIntent: checked.e2eeIntent,
         } satisfies E2eePreparedDispatch;
@@ -495,8 +494,8 @@ export function makeE2eeRpcClient(options: {
           }
         })
       ),
-    responseStream: (requesterDevice: string) =>
-      e2eeRpcResponseStream(options.workspaceId, requesterDevice),
+    responseStream: ({ requesterDeviceId }: { requesterDeviceId: string }) =>
+      e2eeRpcResponseStream(options.workspaceId, requesterDeviceId),
   };
 }
 

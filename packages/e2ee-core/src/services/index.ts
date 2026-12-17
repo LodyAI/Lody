@@ -25,6 +25,7 @@
  */
 export {
   BackendError,
+  EngineKeyringSinkError,
   KeyProtectorError,
   LedgerLogError,
   LedgerViewSourceError,
@@ -41,6 +42,7 @@ export {
 export {
   EpochPublicationSource,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerFeedInvalidation,
   LedgerLog,
   LedgerPinStore,
@@ -71,6 +73,7 @@ export {
   type RepairTaskRow,
 } from './stores';
 export { DeviceIdentity, WorkspaceScope } from './workspace';
+export { EngineKeyringSink, type EngineKeyringDevice } from './engine-keyring';
 export { RecoveryVaultLocalStore, RecoveryVaultStore } from './recovery';
 export {
   ClientCustodyError,
@@ -87,8 +90,6 @@ export {
 } from './client-custody';
 
 // Value types that appear in port signatures.
-export type { DeviceSigner } from '../internal/foundation/signing';
-export { nativeDeviceSigner } from '../internal/foundation/signing';
 export type { GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
 export type { LedgerTip, LedgerView } from '../internal/ledger';
 export { LedgerFeedError, type LedgerReadPage } from '../internal/ledger/feed-page';

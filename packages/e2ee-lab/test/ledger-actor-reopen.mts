@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { Effect, Result } from 'effect';
 import { StreamsClient } from '@loro-dev/streams-client';
-import { Bytes, ContentError } from '@lody/e2ee-core';
+import { Bytes } from '@lody/e2ee-core';
 import { makeLabLedgerActor } from '../src/platform/ledger-actor';
 import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const input = JSON.parse(readFileSync(process.argv[2]!, 'utf8'));
@@ -25,7 +25,6 @@ const output = await Effect.runPromise(
         checkpoint: () => Effect.succeed(endpoint),
         signer: {
           publicKey: Result.getOrThrow(Bytes.signingPublicKey(bytes(input.publicKey))),
-          sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
         },
         ledgerSigner: {
           ...testDevice(51, { encryptionSeed: 54 }).ledgerSigner,

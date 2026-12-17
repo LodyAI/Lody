@@ -340,7 +340,7 @@ describe('current signed-genesis workspace publication', () => {
             path: keysPath,
             mode: 'create',
             genesis: f.anchor,
-            recipient: device.publicKey,
+            recipient: device.deviceId,
             ledger: () => Effect.succeed(initialView),
             protector: labSyntheticProtector,
           });
@@ -435,6 +435,7 @@ describe('current signed-genesis workspace publication', () => {
             });
             const gateway = yield* makeLabControlGateway({
               quotaPath: join(dir, 'ledger-quota.sqlite'),
+              snapshotPath: join(dir, 'checkpoint-snapshots.sqlite'),
               genesis: f.anchor,
               stream: creation.stream,
               checkpoint: creation.checkpoint,
@@ -558,7 +559,7 @@ describe('current signed-genesis workspace publication', () => {
               path: keysPath,
               mode: 'open',
               genesis: f.anchor,
-              recipient: device.publicKey,
+              recipient: device.deviceId,
               ledger: () => workspace.control.current().pipe(Effect.map((value) => value.view)),
               protector: labSyntheticProtector,
             });
@@ -733,6 +734,7 @@ describe('current signed-genesis workspace publication', () => {
             });
             const gateway = yield* makeLabControlGateway({
               quotaPath: join(directory, 'ledger-quota.sqlite'),
+              snapshotPath: join(directory, 'checkpoint-snapshots.sqlite'),
               genesis: f.genesis,
               stream: creation.stream,
               checkpoint: creation.checkpoint,

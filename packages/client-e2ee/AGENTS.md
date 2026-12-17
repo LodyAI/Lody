@@ -36,6 +36,8 @@
   the same device/epoch material into the real workspace binding, writes the
   initial request and approval originals, and only then marks the entry pin ready.
   Retrying the same intent never signs a second genesis.
+- A retained, unconfirmed login opens only `ready` pins. Network calls await the live login,
+  bounded ([offline open](README.md#offline-open)).
 - Entry pins route an exact desktop offer; they grant no approval. Never clear a
   ready/pending pin to bypass replacement or missing native protection.
   Only `seal` and `openContent` may use `reuse-active`; all other entry calls
@@ -45,7 +47,8 @@
   `revoked`, exact plain `Error(code)`, or a status missing this device. Confirmed
   under a definite same-account session and matching ready/cancelled pin, it cancels
   that pin (keeping offer/genesis) and retires the entry. A credential
-  `e2ee_device_revoked` history read retries once under account login. Cloud calls
+  `e2ee_device_revoked` history or snapshot read fails with that refusal and is never
+  re-read under the account login (specs/e2ee/snapshot-join.md). Cloud calls
   time out at 30 s as retryable `unavailable` (never access loss), retrying only
   gateway 502/503/504 thrice with Effect sleep and account guards.
 - Content calls snapshot the complete caller DTO before lazy account/pin I/O.
@@ -56,8 +59,8 @@
 - Account pairing maps a named `workspace` to its `workspaceId` only after it matches the
   requester list's ID and genesis (`pairing-tampered` otherwise), and cancellation keeps
   its `expectedLookupId`. The relay parses the backend's exact reply DTOs; as on desktop, only
-  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes; all else
-  stays retryable. The approver offers every `ready` pin of the account (`listReady`),
+  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes, and
+  `_conflict` for an approver-shown code becomes `pairing-used`; all else stays retryable. The approver offers every `ready` pin of the account (`listReady`),
   opening unopened ones on demand; display names are best effort. Requester methods
   exist only when the host passes `requester`.
 - Every approval session comes from `approvalSession`: acquisition and operations

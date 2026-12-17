@@ -19,6 +19,8 @@ directories and is not the rule source. Archives are history, not current author
   policy also reads [e2ee-machine-sharing](packages/e2ee-machine-sharing/AGENTS.md).
 - Adding or changing Loro Streams stream IDs, buckets, or token scopes: read
   [Loro Streams UserSpace](.agents/docs/loro-streams-user-space.md).
+- Workspace Meta, named local Flocks, or their sync and import/export paths:
+  read the [native engine switch rules](packages/shared/src/node/AGENTS.md#native-engine-switch-and-the-legacy-path).
 - Session history, quotes, steer, queued input, delegation, or MCP/Role catalogs
   and their UI: read [shared contracts](packages/shared/AGENTS.md). MCP tool
   acceptance and replies also read [CLI MCP](apps/cli/src/mcp/AGENTS.md).

@@ -7,13 +7,23 @@ import {
 
 /** Runtime capability, deliberately excluded from serializable/mutable SessionConfig. */
 export type SessionCredentials =
-  | { readonly mode: 'native'; release(): Promise<void> }
+  | { readonly mode: 'native'; readonly ownerUserId?: string; release(): Promise<void> }
   | { readonly mode: 'managed'; readonly lease: GitCredentialLease; release(): Promise<void> };
 
 export const nativeSessionCredentials: SessionCredentials = {
   mode: 'native',
   release: async () => {},
 };
+
+/**
+ * Native credentials bound to the machine owner who started a non-GitHub session,
+ * so ownership transfer still retires the live process before a non-owner continues.
+ */
+export const createOwnerNativeSessionCredentials = (ownerUserId: string): SessionCredentials => ({
+  mode: 'native',
+  ownerUserId,
+  release: async () => {},
+});
 
 /**
  * Temporary Promise boundary for Session/SessionManager. The broker acquisition

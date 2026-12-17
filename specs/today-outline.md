@@ -386,17 +386,27 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   `Today/Stress` story holds the benchmark outline.
 - The sidebar's pinned-row pointer drag bridge currently delivers only on release; it needs a hover callback to
   draw the insertion line. The change runs through pinned-section dragging and needs regression coverage there.
-- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>` and register it in
-  [deep links](deep-links.md); its userId accepts normalized `%XX` encoding, a deliberate exception to session links.
-- No MCP tools are exposed; agents cannot read or write Today.
+- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<encodedFocus>]` and register it in
+  [deep links](deep-links.md); its `userId` and optional `focus` (`day` or `<counter>@<peer>`) accept normalized `%XX`
+  encoding, a deliberate exception to session links. Chat Markdown renders these links as clickable chips in live
+  workspaces and inert chips in read-only shares.
+- CLI and MCP access (owner decision 2026-12-07): expose `lody today` (`[read]`, `list`, `search`, `export`, `open`,
+  `add`, `edit`, `todo`, `move`, `rm`) and two thin daemon-routed MCP tools (`lody_today` read-only and
+  `lody_today_edit` write, plus `lody_catalog` `members`) over one shared `TodayCommandService`. Members may read and
+  write any workspace member's Today subject to workspace write authorization; session mentions respect
+  `resolveSessionVisibilityState` and redact deleted or inaccessible sessions to `Unavailable`. Reads never register
+  empty pages, `export`/`search`/`rm` traverse `getAllNodes()` (including folded subtrees), `add` creates a single node
+  unless `--outline` is passed, `move` is same-page only in v1, and `lody export` includes `today/` unless `--no-today`
+  is passed.
 
 ## Out of scope
 
 - Inline formatting, images, a link on text other than its address, embeds beyond YouTube and X, and embeds
   on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
-- Moving to tomorrow or to a chosen date; a backlog area; rolling unfinished items over automatically.
+- Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
+  area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
-- Agents reading or writing Today; Today in encrypted workspaces on native iOS (ships with native E2EE).
+- Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 

@@ -18,7 +18,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { deriveMcpLocalState, liveMachineState } from '../src/components/settings/mcp-row-state';
-import { userAtom } from '../src/atoms';
+import { settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
 import { initI18n } from '../src/i18n';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -26,6 +26,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const catalog = vi.hoisted(() => ({
   servers: Array<WorkspaceMcpServerMeta>(),
   upsert: vi.fn<(entry: WorkspaceMcpServerMeta) => Promise<void>>(),
+  machineDefaults: new Map<string, McpServerId[]>(),
   requestLocalMcpTools: vi.fn<WorkspaceRuntime['requestLocalMcpTools']>(),
   requestLocalMcpAuthentication: vi.fn<WorkspaceRuntime['requestLocalMcpAuthentication']>(
     async () => ({ type: 'mcp/authentication', status: 'unknown', hasCredentials: false })
@@ -38,17 +39,39 @@ vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: catalog.openExter
 vi.mock('../src/atoms/runtime', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/atoms/runtime')>();
   const { atom } = await import('jotai');
+  const shared = await import('@lody/shared');
   return {
     ...actual,
     activeWorkspaceRuntimeAtom: atom({
+      workspaceId: 'workspace-1' as import('@lody/shared').WorkspaceId,
       requestLocalMcpTools: catalog.requestLocalMcpTools,
       requestLocalMcpAuthentication: catalog.requestLocalMcpAuthentication,
-    } satisfies Pick<WorkspaceRuntime, 'requestLocalMcpTools' | 'requestLocalMcpAuthentication'>),
+      writer: {
+        flockRowPut: async (docId: string, key: readonly unknown[], value: unknown) => {
+          const parsed = shared.parseMachineFlockDocId(docId);
+          if (parsed && key[0] === 'mcpDefault') {
+            const normalized = shared.normalizeMcpDefaultSelection(value);
+            if (normalized) {
+              catalog.machineDefaults = new Map(catalog.machineDefaults).set(parsed.machineId, [
+                ...normalized.ids,
+              ]);
+            }
+          }
+        },
+        flockRowDelete: async () => {},
+      },
+      repo: {
+        openFlockDoc: async () => ({ syncOnce: async () => {} }),
+      },
+    } as unknown as WorkspaceRuntime),
   };
 });
 vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalog: () => ({ servers: catalog.servers, synced: true }),
-  useWorkspaceMcpCatalogActions: () => ({ upsert: catalog.upsert, remove: vi.fn() }),
+  useWorkspaceMcpCatalogActions: () => ({
+    upsert: catalog.upsert,
+    remove: vi.fn(),
+  }),
 }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 
@@ -63,34 +86,45 @@ function openTools(scope: ParentNode, label: string) {
 vi.mock('../src/hooks/use-machine-flock-rows', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>();
   const shared = await import('@lody/shared');
+  const buildRows = (machineIds: readonly string[]) =>
+    new Map(
+      machineIds.map((machineId) => {
+        const rows: Record<string, unknown> = {};
+        if (catalog.readyMachines.has(machineId)) {
+          for (const server of catalog.servers) {
+            const key = shared.machineFlockKeys.mcpReadiness(server.id);
+            rows[shared.serializeMachineFlockKey(key)] = {
+              key,
+              value: {
+                v: 1,
+                fingerprint: shared.mcpConnectionFingerprint(server.connection),
+                state: 'ready',
+                toolCount: 1,
+                observedAt: 1,
+              },
+            };
+          }
+        }
+        const defaultIds = catalog.machineDefaults.get(machineId);
+        if (defaultIds !== undefined) {
+          const key = shared.machineFlockKeys.mcpDefault();
+          rows[shared.serializeMachineFlockKey(key)] = {
+            key,
+            value: { ids: [...defaultIds] },
+          };
+        }
+        return [machineId, rows];
+      })
+    );
   return {
     ...actual,
-    useMachineFlockRowsByMachineIds: (machineIds: readonly string[]) =>
-      new Map(
-        machineIds.map((machineId) => [
-          machineId,
-          catalog.readyMachines.has(machineId)
-            ? Object.fromEntries(
-                catalog.servers.map((server) => {
-                  const key = shared.machineFlockKeys.mcpReadiness(server.id);
-                  return [
-                    shared.serializeMachineFlockKey(key),
-                    {
-                      key,
-                      value: {
-                        v: 1,
-                        fingerprint: shared.mcpConnectionFingerprint(server.connection),
-                        state: 'ready',
-                        toolCount: 1,
-                        observedAt: 1,
-                      },
-                    },
-                  ];
-                })
-              )
-            : {},
-        ])
-      ),
+    useMachineFlockRowsByMachineIds: (machineIds: readonly string[]) => buildRows(machineIds),
+    useMachineFlockRowsByMachineIdsState: (machineIds: readonly string[]) => ({
+      rowsByMachineId: buildRows(machineIds),
+      remoteSyncedMachineIds: new Set(machineIds),
+      localLoadedMachineIds: new Set(machineIds),
+      localFailedMachineIds: new Set(),
+    }),
   };
 });
 
@@ -532,9 +566,11 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(sharedWrites).toHaveLength(1);
     expect(sharedWrites[0]).toMatchObject({
       name: 'Linear',
-      enabledByDefault: true,
+      enabledByDefault: false,
       connection: { transport: 'http', url: 'https://mcp.linear.app/mcp', authentication: 'local' },
     });
+    expect(catalog.machineDefaults.get('local')).toEqual([sharedWrites[0]!.id]);
+    expect(catalog.machineDefaults.get('server-box')).toBeUndefined();
     expect(catalog.openExternal).not.toHaveBeenCalled();
     await act(async () => button('Authorize', dialog).click());
     expect(catalog.openExternal).toHaveBeenCalledWith('https://issuer.example/authorize?state=s1');
@@ -811,5 +847,126 @@ it('centres the wide add picker on the settings window instead of the right pane
     await act(async () => root.unmount());
     pane.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+it('switches per-machine MCP defaults independently across Mac, Windows, and read-only shared machines', async () => {
+  await initI18n('en');
+  catalog.servers = [
+    {
+      id: 'mac-mcp' as McpServerId,
+      name: 'Mac MCP',
+      transport: 'stdio',
+      connection: { transport: 'stdio', command: '/usr/local/bin/mac-mcp' },
+      enabledByDefault: true,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    {
+      id: 'win-mcp' as McpServerId,
+      name: 'Win MCP',
+      transport: 'stdio',
+      connection: { transport: 'stdio', command: 'C:\\tools\\win-mcp.exe' },
+      enabledByDefault: false,
+      createdAt: 2,
+      updatedAt: 2,
+    },
+  ];
+  catalog.readyMachines = new Set();
+  // MacBook already customized its defaults; Windows PC starts uncustomized (inheriting workspace defaults).
+  catalog.machineDefaults = new Map([['mac' as MachineId, ['mac-mcp' as McpServerId]]]);
+  catalog.upsert.mockReset();
+
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'mac' });
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId('mac' as MachineId)]: {
+      id: 'mac',
+      name: 'MacBook',
+      ownerUserId: 'owner',
+    },
+    [getMachineRoomId('win' as MachineId)]: {
+      id: 'win',
+      name: 'Windows PC',
+      ownerUserId: 'owner',
+    },
+    [getMachineRoomId('shared' as MachineId)]: {
+      id: 'shared',
+      name: 'Teammate Box',
+      ownerUserId: 'someone-else',
+    },
+  } as unknown as Record<string, MachineMeta>);
+
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = () =>
+    act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <McpSetting />
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+  const switchFor = (name: string) => {
+    const found = [...container.querySelectorAll<HTMLElement>('[role="switch"]')].find((el) =>
+      el.getAttribute('aria-label')?.includes(name)
+    );
+    if (!found) throw new Error(`Missing switch for ${name}`);
+    return found;
+  };
+  const pill = (label: string) => {
+    const found = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]'),
+    ].find((btn) => btn.textContent?.includes(label));
+    if (!found) throw new Error(`Missing machine pill ${label}`);
+    return found;
+  };
+
+  try {
+    await render();
+    expect(switchFor('Mac MCP').getAttribute('aria-checked')).toBe('true');
+    expect(switchFor('Win MCP').getAttribute('aria-checked')).toBe('false');
+
+    // Switch to Windows PC: hides local probe action and inherits workspace default ('mac-mcp').
+    await act(async () => pill('Windows PC').click());
+    expect(switchFor('Mac MCP').getAttribute('aria-checked')).toBe('true');
+    expect(switchFor('Win MCP').getAttribute('aria-checked')).toBe('false');
+    expect(
+      [...container.querySelectorAll('button')].some((btn) => btn.textContent === 'Check')
+    ).toBe(false);
+
+    // First toggle on Windows PC snapshots inherited defaults plus 'win-mcp' into Windows PC's Machine Flock.
+    await act(async () => switchFor('Win MCP').click());
+    expect(catalog.upsert).not.toHaveBeenCalled();
+    expect(catalog.machineDefaults.get('win')).toEqual(['mac-mcp', 'win-mcp']);
+    expect(catalog.machineDefaults.get('mac')).toEqual(['mac-mcp']);
+
+    // Switch to Teammate Box: read-only notice and disabled switches.
+    await act(async () => pill('Teammate Box').click());
+    expect(container.textContent).toContain('Only the owner of Teammate Box');
+    const isDisabled = (el: HTMLElement) =>
+      el.hasAttribute('data-disabled') ||
+      el.getAttribute('aria-disabled') === 'true' ||
+      (el as HTMLButtonElement).disabled === true;
+    expect(isDisabled(switchFor('Mac MCP'))).toBe(true);
+    expect(isDisabled(switchFor('Win MCP'))).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+    catalog.machineDefaults = new Map();
   }
 });

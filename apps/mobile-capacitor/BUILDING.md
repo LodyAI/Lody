@@ -70,6 +70,14 @@ largest build number for the selected prerelease version.
   can turn hoisted exported functions into late assignments in the shared app
   chunk; Recharts/D3 then crashes during native app boot before React mounts.
 
+- `src/index.html` must statically link `src/index.css` (`@import '@lody/components/style/index.css'`)
+  so Vite always emits an `index-*.css` entry stylesheet for `@stylexjs/unplugin`.
+  Because `src/bootstrap.ts` dynamically imports `src/main.tsx`, importing the base
+  stylesheet only from `src/main.tsx` leaves its filename to Rollup's shared chunk
+  naming (e.g. `__vite-browser-external-*.css`), causing `cssInjectionTarget` to miss
+  and `@stylexjs/unplugin` to fall back into a lazy feature stylesheet. `vite-stylex-entry-guard.ts`
+  fails the build if StyleX ever lands outside a stylesheet linked by `index.html`.
+
 ## iOS app icons
 
 - `src/app-icon.ts` installs the iOS-only `__LODY_APP_ICON__` bridge for the shared

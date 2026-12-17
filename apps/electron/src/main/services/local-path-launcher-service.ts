@@ -311,7 +311,9 @@ const builtinIds = new Set([
   'windsurf',
   'zed',
   'sublime',
+  'see',
   'warp',
+  'ghostty',
   'delta',
   'xcode'
 ])
@@ -321,6 +323,8 @@ export function resolvePathLauncher(request: PathLauncherRequest): LaunchLocalPa
   const targetPath = path.normalize(request.targetPath)
   if (builtinIds.has(request.launcherId)) {
     if (request.launcherId === 'xcode' && process.platform !== 'darwin') return null
+    if (request.launcherId === 'ghostty' && !['darwin', 'linux'].includes(process.platform))
+      return null
     return buildPathLauncherLaunchInput(
       {
         kind: 'builtin',

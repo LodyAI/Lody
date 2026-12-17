@@ -1,11 +1,11 @@
-import { Cause, Clock, Effect, Exit, Result, Semaphore, type Layer } from 'effect';
+import { Cause, Effect, Exit, Result, Semaphore, type Layer } from 'effect';
 import type {
   E2eeWorkspaceRuntime,
   E2eeRuntimeStatus,
   E2eeContentRoom,
   E2eeMemberKeyDelivery,
 } from '@lody/platform';
-import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content';
+import { encryptedContentRoom } from '@lody/shared/workspace-streams-content';
 import {
   Bytes,
   decodeRecord,
@@ -38,6 +38,7 @@ import {
 import { fromHex, toHex } from './bytes';
 import { captureSeal, captureOpen, capturePage } from './runtime-input';
 import type { PersonalKeyRoundMode } from './maintenance';
+import { startOpenKeyRound, type OpenKeyRoundOptions } from './open-key-round';
 
 const isAllowedGatewayUrl = (rawUrl: unknown): boolean => {
   if (typeof rawUrl !== 'string' || !rawUrl) return false;
@@ -110,11 +111,7 @@ export interface PersonalRuntimeOptions<E> {
   };
   /** The background key round after an open: its start delay and minimum spacing in
    * milliseconds; tests inject `sleep` instead of waiting. */
-  readonly openKeyRound?: {
-    readonly delay?: number;
-    readonly interval?: number;
-    readonly sleep?: (ms: number) => Effect.Effect<void>;
-  };
+  readonly openKeyRound?: OpenKeyRoundOptions;
   /** Bounded local diagnostics for background work no caller awaits. */
   readonly diagnostics?: (scope: string, cause: unknown) => void;
 }
@@ -209,20 +206,23 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
    */
   const keyPending = Effect.fnUntraced(function* (
     session: Session,
-    model: 'loro' | 'flock',
+    model: 'loro' | 'flock' | 'roost',
     input: { readonly sealed: Uint8Array; readonly context?: { readonly kind?: string } },
     original: ContentError
   ) {
     const snapshot = input.context?.kind === 'snapshot';
+    if (model === 'roost' && snapshot) return yield* original;
     const metadata = inspectContentFrame(
       input.sealed,
       model === 'loro'
         ? snapshot
           ? 'doc-snapshot'
           : 'doc-update'
-        : snapshot
-          ? 'flock-snapshot'
-          : 'flock-update'
+        : model === 'roost'
+          ? 'roost-update'
+          : snapshot
+            ? 'flock-snapshot'
+            : 'flock-update'
     );
     if (Result.isFailure(metadata)) return yield* original;
     return (yield* session.keyPending(metadata.success.epoch, original.code === 'unauthorized'))
@@ -346,7 +346,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   });
   const room = (input: E2eeContentRoom) =>
     Effect.try({
-      try: () => encryptedWorkspaceRoom(workspaceId, input),
+      try: () => encryptedContentRoom(workspaceId, input),
       catch: () => fail('invalid-input'),
     });
   const isConflict = (error: unknown) =>
@@ -493,13 +493,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   // the current key (another device just rotated it) is not skipped: like an installing
   // refresh, each round receives and installs before it distributes, and a round that asks
   // for the ledger catches up and runs again (at most four). Core decides whether this
-  // device may send at all. It starts after a delay, so the open and its first reads go first;
-  // it holds the reader only while it runs and never opens one. At most one is in flight and
-  // rounds that reach the reader are spaced by the interval. A failure is only reported.
-  // Desktop composes its own runtime, so this never doubles its maintenance.
-  const openRoundDelay = options.openKeyRound?.delay ?? 30_000;
-  const openRoundInterval = options.openKeyRound?.interval ?? 10 * 60_000;
-  const openRoundSleep = options.openKeyRound?.sleep ?? ((ms: number) => Effect.sleep(ms));
+  // device may send at all. It holds the reader only while it runs and never opens one. A
+  // failure is only reported. Desktop composes its own runtime on the same schedule.
   const report = (scope: string, cause: unknown) => {
     try {
       options.diagnostics?.(scope, cause);
@@ -508,45 +503,27 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     }
   };
   const openRound = { running: false, due: 0 };
-  const startOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
-    if (
-      retired ||
-      openRound.running ||
-      opened.memberRole === null ||
-      opened.deviceKind === null ||
-      opened.deviceKind === 'recovery'
-    )
-      return;
-    openRound.running = true;
-    const round = Effect.gen(function* () {
-      if ((yield* Clock.currentTimeMillis) < openRound.due) return;
-      yield* openRoundSleep(openRoundDelay);
-      yield* withSession(id, (session) =>
-        Effect.gen(function* () {
-          openRound.due = (yield* Clock.currentTimeMillis) + openRoundInterval;
-          yield* installKeys(session);
-        })
-      );
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          openRound.running = false;
-        })
-      )
+  const beginOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
+    if (retired) return;
+    const round = startOpenKeyRound(
+      openRound,
+      opened,
+      (begin) => withSession(id, (session) => Effect.andThen(begin, installKeys(session))),
+      options.openKeyRound
     );
-    void run(round).catch((cause: unknown) => report('e2ee-open-key-round', cause));
+    if (round) void run(round).catch((cause: unknown) => report('e2ee-open-key-round', cause));
   };
   /** Joining a team on this device. The application retains the identity offer
    * `memberPairingOffer` derives before preparing, so pending and claim find the
    * same identity; a personal pairing identity never reads as a member join. */
   const joinRuntime = host.capabilities.memberJoin
     ? ({
-        prepareMemberJoin: (supplied) =>
+        prepareMemberJoin: (supplied, options) =>
           run(
             Effect.gen(function* () {
               yield* guard(supplied.workspaceId);
               if (supplied.genesisHash !== genesisHash) return yield* fail('scope-mismatch');
-              const { request } = yield* host.prepareMember(supplied);
+              const { request } = yield* host.prepareMember(supplied, options);
               yield* guard(supplied.workspaceId);
               return request;
             })
@@ -566,12 +543,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               return yield* host.memberJoin(parsed);
             })
           ),
-        claimMemberJoin: (id, requestId) =>
+        claimMemberJoin: (id, requestId, recoveryAnchor) =>
           run(
             Effect.gen(function* () {
               const result = yield* host.claimMember(
                 yield* retainedRequest(id, requestId),
-                requestId
+                requestId,
+                recoveryAnchor
               );
               yield* guard(id);
               return { ready: result.state === 'committed', state: result.state };
@@ -859,7 +837,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       const observed = supplied ? { ...supplied } : undefined;
       const readerOwner = requestedOwner ?? `${ownerId}:${++nextReader}`;
       return opened(id, observed, expected, readerOwner).then((value) => {
-        startOpenKeyRound(id, value);
+        beginOpenKeyRound(id, value);
         return value;
       });
     },
@@ -1274,6 +1252,20 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           'governance'
         )
       ),
+    revokeDeviceAndRotate: (id, key) =>
+      run(
+        withSession(id, (session) =>
+          Effect.gen(function* () {
+            if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
+            yield* session.revokeDeviceAndRotate(key);
+            return undefined;
+          })
+        )
+      ).then(() => {
+        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
+          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
+        );
+      }),
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>
@@ -1317,6 +1309,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     // schedule saved from any host carries its setter's signature.
     signScheduleDeclaration: (id, document, manualRunKey) =>
       run(withSession(id, (session) => session.signScheduleDeclaration(document, manualRunKey))),
+    signForkClaimResolution: (id, input) =>
+      run(withSession(id, (session) => session.signForkClaimResolution(input))),
+    signPermissionResponse: (id, input) =>
+      run(withSession(id, (session) => session.signPermissionResponse(input))),
     /** Owner only, as on desktop: hands ownership to an existing non-guest member and
      * this owner becomes an admin. Core authorizes the signed record again. */
     transferOwnership: (id, membership) =>
@@ -1399,6 +1395,16 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     prepareAccountIdentity: (pin) => checked(requester.prepareAccountIdentity(pin)),
     pendingPersonalJoin: () => checked(requester.pendingPersonalJoin()),
     acceptAccountHistory: (input) => checked(requester.acceptAccountHistory(input)),
+    ...(requester.acceptAccountCheckpoint
+      ? {
+          acceptAccountCheckpoint: (input) => checked(requester.acceptAccountCheckpoint!(input)),
+        }
+      : {}),
+    ...(requester.deviceCredential
+      ? {
+          deviceCredential: () => checked(requester.deviceCredential!()),
+        }
+      : {}),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

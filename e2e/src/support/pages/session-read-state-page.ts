@@ -138,6 +138,9 @@ export class SessionReadStatePage {
     await expect(this.page.getByText(SESSION_RESPONSE_TEXT, { exact: true })).toBeVisible({
       timeout: 60_000,
     });
+    await expect(this.page.getByRole('button', { name: /^(Stop|停止)$/u })).toBeHidden({
+      timeout: 30_000,
+    });
   }
 
   private row(sessionId: string): Locator {

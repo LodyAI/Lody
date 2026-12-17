@@ -25,7 +25,7 @@ to product intent. It extends the routing described in the
 [maintenance proposal](../../proposed/process/2026-09-05-human-reviewed-spec-maintenance.md)
 without approving that whole proposal or any Spec. It preserves the directly
 visible Spec/Note obligations established by
-[explicit note triggers](../../archived/process/2026-09-07-explicit-agent-note-triggers.md).
+explicit note triggers.
 
 Binding rules still live in `AGENTS.md`, with explanations in `.agents/docs/`.
 For contracts spanning directories, the common ancestor names the behavior that

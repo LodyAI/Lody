@@ -4,7 +4,7 @@ import {
   IosSimulatorPreviewSchema,
   IosSimulatorResponseSchema,
 } from './ios-simulator';
-import { AnyRpcSecretEnvelopeSchema } from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema } from './rpc-secret';
 export const AndroidEmulatorQualitySchema = z.enum(['saver', 'balanced', 'clear']);
 export type AndroidEmulatorQuality = z.infer<typeof AndroidEmulatorQualitySchema>;
 const id = z.string().min(1).max(200);
@@ -45,7 +45,7 @@ export const AndroidEmulatorResponseSchema = IosSimulatorResponseSchema.omit({ e
   .strict();
 export const AndroidEmulatorRemoteResponseSchema = AndroidEmulatorResponseSchema.extend({
   preview: AndroidEmulatorPreviewSchema.omit({ viewerUrl: true })
-    .extend({ viewerUrlEnvelope: AnyRpcSecretEnvelopeSchema.optional() })
+    .extend({ viewerUrlEnvelope: RpcSecretEnvelopeV2Schema.optional() })
     .strict()
     .refine((p) => p.phase !== 'ready' || p.viewerUrlEnvelope !== undefined)
     .optional(),

@@ -78,6 +78,17 @@ reference data, so the agent can distinguish an automation wake from a human
 message and a stale continuation cannot masquerade as a fresh instruction. The
 prefix carries facts only; it does not direct the agent's work.
 
+**Terminal failure is an outcome, not a silent end.** A wait whose checks fail
+terminally — repeated errors, or an input the frozen `ctx` shapes reject — queues
+one failure continuation in the registering Session, through the same atomic
+pipeline, causal budget and admission rechecks as a matched outcome. The input
+carries the frozen error as reference data; repairing the program or abandoning
+the wait is the agent's own decision. Because the failure lineage lives in the
+slot, a corrected re-registration supersedes it and withdraws the not-yet-started
+failure wake. Without this delivery the only witness of a failed condition is a
+user-facing note, and an agent that mistyped its program waits for a wake that
+never comes.
+
 **The ledger retires what has ended.** A receipt settles when the input it
 delivered settles, regardless of other work the Session group still runs;
 delegated outcomes own their own reporting. Cancelling, expiry, failure and

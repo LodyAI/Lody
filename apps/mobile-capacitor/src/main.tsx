@@ -4,7 +4,6 @@ import { Effect } from 'effect';
 import { createRoot } from 'react-dom/client';
 import { RouterProvider } from '@tanstack/react-router';
 import { createRouter } from '@lody/components/router';
-import '@lody/components/style/index.css';
 import { jotaiStore } from '@lody/components/lib';
 import {
   detectBrowserLanguage,
@@ -12,6 +11,7 @@ import {
   initI18n,
   readStoredLanguagePreference,
 } from '@lody/components/i18n';
+import { currentE2eeDeviceLabel } from '@lody/components/lib/e2ee-device-profile';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@lody/components/atoms/settings';
 import { Provider } from 'jotai';
 import { isNativePlatform } from 'better-auth-capacitor/client';
@@ -29,7 +29,8 @@ import { hideNativeSplash, initNativeSplashHandoff, initStartupThemeBridge } fro
 import { initResumeRecovery } from './resume-recovery';
 import { cacheAppInfoForDiagnostics, showMobileBootFailure } from './boot-failure-mobile';
 import { ErrorBoundary } from '@/components/error-boundary';
-import { authClient } from './auth';
+import { authClient, getConvexAuthToken } from './auth';
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import { convexClient } from '@lody/components/providers/convex-provider';
 import { mobilePersonalHost } from './e2ee/mobile-host';
 import { Capacitor } from '@capacitor/core';
@@ -81,8 +82,39 @@ try {
       { once: true }
     );
   }
+  const normalizeSnapshotOrigin = (raw: string | undefined): string | undefined => {
+    const https = normalizeHttpsOrigin(raw);
+    if (https) return https;
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    try {
+      const url = new URL(trimmed);
+      if (
+        url.protocol === 'http:' &&
+        !url.username &&
+        !url.password &&
+        (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]')
+      ) {
+        return url.origin;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+  const snapshotOrigin = normalizeSnapshotOrigin(import.meta.env.VITE_CONVEX_SITE_URL);
   const encryptedHost = window.__LODY_NATIVE__
-    ? mobilePersonalHost(convexClient, Effect.runPromise)
+    ? mobilePersonalHost(convexClient, Effect.runPromise, undefined, {
+        deviceLabel: currentE2eeDeviceLabel,
+        ...(snapshotOrigin
+          ? {
+              snapshotRoutes: {
+                origin: snapshotOrigin,
+                sessionToken: () => Effect.promise((signal) => getConvexAuthToken(signal)),
+              },
+            }
+          : {}),
+      })
     : undefined;
   // Workspace recovery borrows the same owner the router uses; never a second host.
   let recoveryRuntime: E2eeWorkspaceRuntime | undefined;

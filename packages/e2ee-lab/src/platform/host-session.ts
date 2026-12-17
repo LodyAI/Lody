@@ -192,6 +192,7 @@ export const makeLabHostSession = Effect.fn('Lab.makeHostSession')(function* (in
       };
       const control = yield* makeLabControlGateway({
         quotaPath: join(directory, 'ledger-quota.sqlite'),
+        snapshotPath: join(directory, 'checkpoint-snapshots.sqlite'),
         genesis: creation.genesis,
         stream: creation.stream,
         checkpoint: () =>

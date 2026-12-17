@@ -127,30 +127,44 @@ const styles = stylex.create({
     backgroundColor: {
       default: button.primaryBackground,
       ':hover': `color-mix(in oklab, ${button.primaryBackground}, ${button.primaryLabel} 12%)`,
+      ':disabled': button.primaryBackgroundDisabled,
     },
-    backgroundImage: { default: button.primarySheen, ':active': 'none' },
-    color: button.primaryLabel,
+    backgroundImage: {
+      default: button.primarySheen,
+      ':active': button.primarySheenActive,
+      ':disabled': button.primarySheenDisabled,
+    },
+    color: { default: button.primaryLabel, ':disabled': button.primaryLabelDisabled },
     boxShadow: {
       default: button.primaryEdge,
       ':focus-visible': `${RING}, ${button.primaryEdge}`,
       ':active': 'none',
+      ':disabled': button.primaryEdgeDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   secondary: {
     backgroundColor: {
       default: button.secondaryBackground,
       ':hover': `color-mix(in oklab, ${button.secondaryBackground}, ${colors.label} 4%)`,
+      ':disabled': button.secondaryBackgroundDisabled,
     },
-    backgroundImage: { default: button.secondarySheen, ':active': 'none' },
-    color: colors.label,
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':active': button.secondarySheenActive,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    color: { default: button.secondaryLabel, ':disabled': button.secondaryLabelDisabled },
     boxShadow: {
       default: button.secondaryShadow,
       ':focus-visible': `${RING}, ${button.secondaryShadow}`,
       // Pressed flush: the lift goes and the edge stays, sunk by one hair, so
       // a white button on a white card does not vanish under the finger.
       ':active': PRESSED_EDGE,
+      ':disabled': button.secondaryShadowDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   ghost: {
@@ -164,22 +178,40 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': `color-mix(in oklab, ${button.primaryBackground} 90%, transparent)`,
       },
+      ':disabled': button.primaryBackgroundDisabled,
     },
-    color: button.primaryLabel,
-    boxShadow: { default: 'none', ':focus-visible': RING },
+    backgroundImage: {
+      default: button.solidSheen,
+      ':active': button.solidSheenActive,
+      ':disabled': button.solidSheenDisabled,
+    },
+    color: { default: button.primaryLabel, ':disabled': button.primaryLabelDisabled },
+    boxShadow: {
+      default: button.solidEdge,
+      ':focus-visible': `${RING}, ${button.solidEdge}`,
+      ':disabled': 'none',
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
   },
   destructive: {
     backgroundColor: {
-      default: colors.destructive,
-      ':hover': `color-mix(in oklab, ${colors.destructive}, ${colors.label} 10%)`,
+      default: button.destructiveBackground,
+      ':hover': `color-mix(in oklab, ${button.destructiveBackground}, ${colors.label} 10%)`,
+      ':disabled': button.destructiveBackgroundDisabled,
     },
-    backgroundImage: { default: button.primarySheen, ':active': 'none' },
-    color: colors.onDestructive,
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':active': button.destructiveSheenActive,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    color: { default: button.destructiveLabel, ':disabled': button.destructiveLabelDisabled },
     boxShadow: {
-      default: button.primaryEdge,
-      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
       ':active': 'none',
+      ':disabled': button.destructiveEdgeDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   link: {

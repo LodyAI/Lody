@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { forwardRef, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 

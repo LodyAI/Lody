@@ -16,21 +16,35 @@ unread in the shared ⋯ menu. When a row's whole surface is a navigation anchor
 browser starts its own link drag unless `draggable` sits on the row and the anchor
 opts out.
 
-## Two fields, not one
+## Three fields, distinct roles
 
-`SessionMeta.openedBySessionId` records the Session that created another one — for
-example through the `lody_session_create` MCP tool. Opened Sessions keep their own
-workspace and stay first-class rows. Archive follows the opened-by descendants as
-well as contained Tabs; restore and deletion still use direct containment only. See
-[Session relations](../../specs/session-relations.md). Meanwhile,
-`parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
+`SessionMeta.openedBySessionId` records immutable creation provenance — the Session or Tab
+that created another one (e.g. via `lody_session_create`). `SessionMeta.parentConversationId`
+(`SessionId | null | undefined`) is the mutable logical parent used for sidebar nesting,
+Workspace group placement, Info Bar relations, Status-tree actions, opted-in archive trees,
+and collaboration stop (`null` detaches as standalone, a root id attaches/reparents, and
+`undefined` falls back to `openedBySessionId`). Opened and attached Sessions keep their own
+workspace and stay first-class rows. Restore and permanent deletion still use direct
+containment (`parentSessionId`) only. See [Session relations](../../specs/session-relations.md)
+and the [orchestration hierarchy and unread decision](../notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md).
+Meanwhile, `parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
 
-`openedByRowSessionId` exists because the precise opener may be a child Tab, which has
-no sidebar row of its own. `buildSidebarOpenerRowResolver` walks `parentSessionId` up to
-the root row to find something that can be indented under. Collapsing the two fields
-into one by rewriting `openedBySessionId` to the root would break "Go to Opener Session"
-and the conversation's "Opened by" entry, which must land on the exact Tab that created
-the Session.
+`openedByRowSessionId` on sidebar row models carries the resolved logical parent row id
+(`resolveSidebarLogicalParentRowId`), keeping explicit `null` distinct from omitted `undefined`
+so detached conversations never fall back to `openedBySessionId`. `openerRootSessionId`
+(`resolveSidebarOpenerProvenanceRootId`) independently preserves the creation opener's root
+route so "Go to Opener Session" and the conversation's "Opened by" entry keep landing on the
+exact Tab that created the Session even after detachment or reparenting.
+
+Manually collapsed opener rows aggregate the highest-priority status of their hidden children
+(`sendFailed > waiting > working > sending > failedTurn > unread`) into the parent row's single
+trailing status mark via memoized `buildFoldedChildrenActivityMap` and
+`sidebarGroupActivityToStatusFlags` in `SidebarRowEndSlot` (`foldedChildrenActivity`), matching
+`SidebarGroupActivityMark` without inline count badges. Changing a root conversation's parent
+opens the workspace-singleton `<ParentConversationPickerHost />` (via
+`useOpenParentConversationPicker`, deriving live root parent and candidates from
+`allActiveSessionsAtom`) and runs inline detaches through `detachSessionParentWithToast`
+(sidebar drag-to-reparent is deferred).
 
 The resolver needs `allActiveSessions` because that is the only view that still contains
 child Tabs; a list that re-derives the set from its own rows cannot resolve openers that

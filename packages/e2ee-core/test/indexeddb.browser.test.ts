@@ -84,10 +84,17 @@ async function mutate(
             const row = read.result;
             if (change === 'delete') store.delete(0);
             else if (change === 'revision') store.put({ ...row, revision: 0 }, 0);
-            else {
+            else if (row.origin) {
               const origin = new Uint8Array(row.origin);
               origin[origin.length - 2] ^= 1;
               store.put({ ...row, origin }, 0);
+            } else {
+              const originRead = store.get(1);
+              originRead.onsuccess = () => {
+                const origin = new Uint8Array(originRead.result);
+                origin[origin.length - 2] ^= 1;
+                store.put(origin, 1);
+              };
             }
           };
         };
@@ -115,11 +122,18 @@ async function rawFeed(page: Page, databaseName: string) {
           const metadata = tx.objectStore('feed').get(0);
           metadata.onsuccess = () => {
             const r = metadata.result;
-            feed = {
-              ...r,
-              origin: Array.from(r.origin),
-              tail: { ...r.tail, head: Array.from(r.tail.head) },
+            const attachOrigin = (rawOrigin: Uint8Array) => {
+              feed = {
+                ...r,
+                origin: Array.from(rawOrigin),
+                tail: { ...r.tail, head: Array.from(r.tail.head) },
+              };
             };
+            if (r.origin) attachOrigin(r.origin);
+            else {
+              const originReq = tx.objectStore('feed').get(1);
+              originReq.onsuccess = () => attachOrigin(originReq.result);
+            }
           };
           const rows = tx.objectStore('records').openCursor();
           rows.onsuccess = () => {
@@ -357,6 +371,181 @@ it.each(['chromium', 'webkit'] as const)(
       await boot(page, 'large-origin', undefined, 'open-existing');
       expect((await api(page, 'largeSize')).value).toEqual(large);
       await stop(page);
+
+      await boot(page, 'legacy-feed');
+      await api(page, 'initialize');
+      await stop(page);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opening = indexedDB.open('legacy-feed', 1);
+            opening.onerror = () => reject(opening.error);
+            opening.onsuccess = () => {
+              const db = opening.result;
+              const tx = db.transaction(['meta', 'feed'], 'readwrite');
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+              tx.objectStore('meta').delete('feed-origin-external-v1');
+              const feed = tx.objectStore('feed');
+              feed.delete(1);
+              feed.put(
+                {
+                  version: 1,
+                  revision: 1,
+                  origin: new Uint8Array(64 * 1024).fill(9),
+                  originCount: 1,
+                  tail: {
+                    head: new Uint8Array(32).fill(1),
+                    count: 1,
+                    offset: 'legacy-1',
+                    bootstrap: false,
+                    bytes: 64 * 1024,
+                  },
+                },
+                0
+              );
+            };
+          })
+      );
+      await page.evaluate(() => {
+        const get = IDBObjectStore.prototype.get;
+        const clear = IDBObjectStore.prototype.clear;
+        const w = globalThis as any;
+        w.clearedFeed = false;
+        w.readsBeforeClear = 0;
+        w.legacyOriginReads = 0;
+        w.restoreIdb = () => {
+          IDBObjectStore.prototype.get = get;
+          IDBObjectStore.prototype.clear = clear;
+        };
+        IDBObjectStore.prototype.clear = function () {
+          if (this.name === 'feed') w.clearedFeed = true;
+          return Reflect.apply(clear, this, []);
+        };
+        IDBObjectStore.prototype.get = function (key: IDBValidKey | IDBKeyRange) {
+          if (this.name === 'feed' && key === 0 && !w.clearedFeed) w.readsBeforeClear++;
+          const req = Reflect.apply(get, this, [key]) as IDBRequest;
+          if (this.name === 'feed' && key === 0) {
+            req.addEventListener('success', () => {
+              if (req.result && req.result.origin instanceof Uint8Array) w.legacyOriginReads++;
+            });
+          }
+          return req;
+        };
+      });
+      await boot(page, 'legacy-feed', undefined, 'open-existing');
+      const legacyCheck = await page.evaluate(() => {
+        const w = globalThis as any;
+        w.restoreIdb();
+        return {
+          clearedFeed: w.clearedFeed as boolean,
+          readsBeforeClear: w.readsBeforeClear as number,
+          legacyOriginReads: w.legacyOriginReads as number,
+        };
+      });
+      expect(legacyCheck).toEqual({
+        clearedFeed: true,
+        readsBeforeClear: 0,
+        legacyOriginReads: 0,
+      });
+      expect((await api(page, 'snapshot')).value.feed).toBeNull();
+      await stop(page);
+
+      await boot(page, 'legacy-race');
+      await api(page, 'initialize');
+      await stop(page);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opening = indexedDB.open('legacy-race', 1);
+            opening.onerror = () => reject(opening.error);
+            opening.onsuccess = () => {
+              const db = opening.result;
+              const tx = db.transaction(['meta', 'feed'], 'readwrite');
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+              tx.objectStore('meta').delete('feed-origin-external-v1');
+              const feed = tx.objectStore('feed');
+              feed.delete(1);
+              feed.put(
+                {
+                  version: 1,
+                  revision: 1,
+                  origin: new Uint8Array(64 * 1024).fill(9),
+                  originCount: 1,
+                  tail: {
+                    head: new Uint8Array(32).fill(1),
+                    count: 1,
+                    offset: 'legacy-1',
+                    bootstrap: false,
+                    bytes: 64 * 1024,
+                  },
+                },
+                0
+              );
+            };
+          })
+      );
+      await page.evaluate(() => {
+        const makeTx = IDBDatabase.prototype.transaction;
+        const w = globalThis as any;
+        w.tab1Paused = new Promise<void>((resolve) => {
+          w.markTab1Paused = resolve;
+        });
+        w.tab1Release = new Promise<void>((resolve) => {
+          w.releaseTab1 = resolve;
+        });
+        w.restoreTx = () => {
+          IDBDatabase.prototype.transaction = makeTx;
+        };
+        let pausedOnce = false;
+        IDBDatabase.prototype.transaction = function (
+          storeNames: string | Iterable<string>,
+          mode?: IDBTransactionMode,
+          options?: IDBTransactionOptions
+        ) {
+          const tx = Reflect.apply(makeTx, this, [storeNames, mode, options]) as IDBTransaction;
+          if (!pausedOnce && mode === 'readonly') {
+            pausedOnce = true;
+            const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
+            Object.defineProperty(tx, 'oncomplete', {
+              configurable: true,
+              set(handler: ((this: IDBTransaction, ev: Event) => unknown) | null) {
+                desc.set!.call(tx, function (this: IDBTransaction, ev: Event) {
+                  w.markTab1Paused();
+                  w.tab1Release.then(() => handler?.call(this, ev));
+                });
+              },
+              get() {
+                return desc.get!.call(tx);
+              },
+            });
+          }
+          return tx;
+        };
+      });
+      const raceTab = await context.newPage();
+      await raceTab.goto(url);
+      const raceBoot1 = boot(page, 'legacy-race', undefined, 'open-existing');
+      await page.evaluate(() => (globalThis as any).tab1Paused);
+      await boot(raceTab, 'legacy-race', undefined, 'open-existing');
+      expect((await api(raceTab, 'initialize')).ok).toBe(true);
+      await page.evaluate(() => {
+        const w = globalThis as any;
+        w.restoreTx();
+        w.releaseTab1();
+      });
+      await raceBoot1;
+      expect((await api(page, 'snapshot')).value.feed.tail.count).toBe(1);
+      await stop(page);
+      await stop(raceTab);
+      await raceTab.close();
 
       // Hold a genuine native transaction using test-only requests, then close its owner.
       await boot(page, 'closing');

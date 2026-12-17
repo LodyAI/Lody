@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const FEATURE_NAME = /^[a-z0-9][a-z0-9-]*$/u;
@@ -13,7 +13,7 @@ export function parseRequestedFeatures(body) {
     for (const raw of match[1].split(/[\s,]+/u)) {
       const name = raw
         .replace(/^`|`$/gu, '')
-        .replace(/\.feature$/u, '')
+        .replace(/\.(?:feature|spec\.ts)$/u, '')
         .trim();
       if (name) names.push(name);
     }
@@ -41,23 +41,23 @@ export function planJourneys({ mode, requested = [], features }) {
   return { paths, script: mode === 'smoke' ? 'smoke' : 'full' };
 }
 
-export function readFeatures(featureDir) {
-  return readdirSync(featureDir)
-    .filter((file) => file.endsWith('.feature'))
+export function readFeatures(specDir) {
+  return readdirSync(specDir)
+    .filter((file) => file.endsWith('.spec.ts'))
     .map((file) => ({
-      name: file.replace(/\.feature$/u, ''),
-      path: `src/features/${file}`,
-      p0: /(^|\s)@P0(\s|$)/mu.test(readFileSync(join(featureDir, file), 'utf8')),
+      name: file.replace(/\.spec\.ts$/u, ''),
+      path: `src/specs/${file}`,
+      p0: /['"`]@P0['"`]/u.test(readFileSync(join(specDir, file), 'utf8')),
     }));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const env = process.env;
-  const featureDir = fileURLToPath(new URL('../src/features', import.meta.url));
+  const specDir = fileURLToPath(new URL('../src/specs', import.meta.url));
   const plan = planJourneys({
     mode: env.E2E_MODE,
     requested: parseRequestedFeatures(env.PR_BODY),
-    features: readFeatures(featureDir),
+    features: readFeatures(specDir),
   });
   console.log(`Desktop E2E ${env.E2E_MODE} journeys:`);
   for (const path of plan.paths) console.log(`  - ${path}`);

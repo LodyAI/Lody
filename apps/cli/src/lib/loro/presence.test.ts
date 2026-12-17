@@ -175,6 +175,33 @@ const diagnosticLogger = () => {
 };
 
 describe('presence replica and local-origin contracts', () => {
+  it('encodes session lastOutputAt as compact whole-second age (o) and advances it on republish', () => {
+    const replica = new PresenceReplica(REMOTE_INSTANCE_ID);
+    try {
+      replica.setSessionPresence(
+        {
+          sessionId: SESSION_ID,
+          machineId: MACHINE_ID,
+          status: { type: 'running' },
+          lastOutputAt: 10_000,
+        },
+        14_400
+      );
+      const first = Object.values(replica.getPresenceStates()).find(
+        (s) => s.kind === 'session' && s.sessionId === SESSION_ID
+      );
+      expect(first?.kind === 'session' ? first.o : undefined).toBe(4);
+
+      replica.republish(44_400);
+      const republished = Object.values(replica.getPresenceStates()).find(
+        (s) => s.kind === 'session' && s.sessionId === SESSION_ID
+      );
+      expect(republished?.kind === 'session' ? republished.o : undefined).toBe(34);
+    } finally {
+      replica.destroy();
+    }
+  });
+
   it('discards invalid IDs throughout publish, heartbeat and clear without wire bytes', () => {
     for (const instance of [
       REMOTE_INSTANCE_ID,

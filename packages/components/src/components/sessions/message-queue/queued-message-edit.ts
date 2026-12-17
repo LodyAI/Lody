@@ -11,6 +11,8 @@ import {
 import { queueTask } from './queue-task';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { QUEUED_EDIT_RENEW_INTERVAL_MS } from '@/lib/queued-edit-lease';
+import { reconstructComposerDraftFromAttachmentSpans } from '@/components/mentions/mention-attachment-source';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 
 export { QUEUED_EDIT_RENEW_INTERVAL_MS };
 
@@ -23,6 +25,8 @@ export type QueuedMessageEditState = {
   text: string;
   /** Non-text input the edit still carries (images, files, references), in their order. */
   keptBlocks: SessionInputBlock[];
+  /** Reconstructed inline attachment mention ranges when inline-attachments is active. */
+  attachmentMentions?: PersistedMentionRange[];
 };
 
 export const queuedMessageEditAtomFamily = atomFamily((_sessionId: string) =>
@@ -43,13 +47,63 @@ function textOf(blocks: readonly SessionInputBlock[]): string {
     .trim();
 }
 
-export function beginQueuedMessageEdit(item: MessageQueueItem): QueuedMessageEditState {
+export function getKeptAttachmentMentionId(
+  block: Extract<SessionInputBlock, { type: 'image' | 'file' | 'local_attachment' }>
+): string {
+  if (block.type === 'image') return `kept:image:${block.imageId}`;
+  if (block.type === 'file') return `kept:file:${block.fileId}`;
+  return `kept:local:${block.machineId}:${block.path}`;
+}
+
+export function beginQueuedMessageEdit(
+  item: MessageQueueItem,
+  options?: { restoreInlineAttachments?: boolean }
+): QueuedMessageEditState {
   const blocks = queuedInputBlocksOf(item);
+  const keptBlocks = blocks.filter((block) => block.type !== 'text');
+  if (!options?.restoreInlineAttachments) {
+    return {
+      cid: item.$cid,
+      original: item,
+      text: textOf(blocks),
+      keptBlocks,
+    };
+  }
+  const keptAttachments = keptBlocks
+    .filter(
+      (
+        block
+      ): block is Extract<SessionInputBlock, { type: 'image' | 'file' | 'local_attachment' }> =>
+        block.type === 'image' || block.type === 'file' || block.type === 'local_attachment'
+    )
+    .map((block, index) => ({
+      id: getKeptAttachmentMentionId(block),
+      name: block.fileName ?? `image-${index + 1}.png`,
+    }));
+  const textBlocks = blocks.filter(
+    (block): block is Extract<SessionInputBlock, { type: 'text' }> => block.type === 'text'
+  );
+  if (textBlocks.length !== 1 || keptAttachments.length === 0) {
+    return {
+      cid: item.$cid,
+      original: item,
+      text: textOf(blocks),
+      keptBlocks,
+    };
+  }
+  const reconstructed = reconstructComposerDraftFromAttachmentSpans({
+    text: textBlocks[0]!.text,
+    spans: textBlocks[0]!.spans,
+    attachments: keptAttachments,
+  });
   return {
     cid: item.$cid,
     original: item,
-    text: textOf(blocks),
-    keptBlocks: blocks.filter((block) => block.type !== 'text'),
+    text: reconstructed.text,
+    keptBlocks,
+    ...(reconstructed.attachmentMentions.length > 0
+      ? { attachmentMentions: reconstructed.attachmentMentions }
+      : {}),
   };
 }
 
@@ -151,27 +205,49 @@ export type QueuedMessageEditResult =
  * configuration together and makes the editor the author (owner decision
  * 2026-11-27). An unchanged run configuration keeps the frozen Role revision.
  */
+function hasAttachmentSpans(blocks: readonly SessionInputBlock[]): boolean {
+  return blocks.some(
+    (block) => block.type === 'text' && block.spans?.some((span) => span.kind === 'attachment')
+  );
+}
+
+function serializeAttachmentSpans(blocks: readonly SessionInputBlock[]): string {
+  return JSON.stringify(
+    blocks.flatMap((block) =>
+      block.type === 'text'
+        ? (block.spans ?? []).filter((span) => span.kind === 'attachment')
+        : []
+    )
+  );
+}
+
 export function resolveQueuedMessageEdit(save: QueuedMessageEditSave): QueuedMessageEditResult {
   const { edit } = save;
   const original = edit.original;
   const originalBlocks = queuedInputBlocksOf(original);
+  const originalTextBlocks = originalBlocks.filter((block) => block.type === 'text');
+  const originalNonTextBlocks = originalBlocks.filter((block) => block.type !== 'text');
   const originalText = textOf(originalBlocks);
   const composerText = textOf(save.composerBlocks);
-  const textBlocks =
-    composerText === originalText
-      ? originalBlocks.filter((block) => block.type === 'text')
-      : save.composerBlocks.filter((block) => block.type === 'text');
   const addedBlocks = save.composerBlocks.filter((block) => block.type !== 'text');
+  const nonTextUnchanged =
+    save.attachments.length === 0 &&
+    addedBlocks.length === 0 &&
+    stripSpans(edit.keptBlocks) === stripSpans(originalNonTextBlocks);
+  const composerTextBlocks = save.composerBlocks.filter((block) => block.type === 'text');
+  const attachmentSpansChanged =
+    (Boolean(edit.attachmentMentions?.length) || hasAttachmentSpans(composerTextBlocks)) &&
+    serializeAttachmentSpans(composerTextBlocks) !== serializeAttachmentSpans(originalTextBlocks);
+  const textBlocks =
+    composerText === originalText && !attachmentSpansChanged
+      ? originalTextBlocks
+      : composerTextBlocks;
   const inputBlocks = [...edit.keptBlocks, ...addedBlocks, ...textBlocks];
   if (inputBlocks.length === 0 && save.attachments.length === 0) return { kind: 'empty' };
 
   const configUnchanged = queuedRunConfigEquals(save.runConfig, queuedRunConfigOf(original));
   const contentUnchanged =
-    save.attachments.length === 0 &&
-    addedBlocks.length === 0 &&
-    composerText === originalText &&
-    stripSpans(edit.keptBlocks) ===
-      stripSpans(originalBlocks.filter((block) => block.type !== 'text'));
+    nonTextUnchanged && composerText === originalText && !attachmentSpansChanged;
   if (configUnchanged && contentUnchanged) return { kind: 'unchanged' };
 
   const prompt = textOf(textBlocks);

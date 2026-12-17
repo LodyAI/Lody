@@ -18,8 +18,6 @@ export {
   MAX_RECORD_BYTES,
 } from './foundation/cbor';
 export { disposeEpochKey, copyEpochKeyBytes } from './foundation/epoch-key';
-/** Tests only: turn the strict Ed25519 WebAssembly verifier off to exercise the Web Crypto fallback. */
-export { setEd25519WasmEnabled } from './foundation/ed25519-wasm';
 /** Tests only: turn the X-Wing HPKE WebAssembly backend off to exercise fail-closed handling. */
 export { setXWingHpkeWasmEnabled, resetXWingHpkeWasmForTests } from './crypto/xwing-hpke-wasm';
 /** Internal/Lab only: mint an opaque X-Wing encryption handle from a 32-byte seed. */

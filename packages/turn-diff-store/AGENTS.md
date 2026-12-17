@@ -54,6 +54,12 @@ IMMEDIATE`; unowned lookalikes are never modified, and owned resets/version writ
   migration, mutation or garbage collection.
 - The current pre-FastCDC Loro schema is intentionally replaced in place. Do not add
   a partial reader or mix the two schemas.
+- `minKnownExpiry` caches the earliest un-expired turn expiry in memory to skip no-op
+  retention GC scans; advance it only AFTER `commit.immediate()` succeeds (never inside
+  an uncommitted transaction) and invalidate it to `unknown` whenever turns are deleted,
+  pruned, or rolled back. Prepared-statement caches are strictly connection-scoped and
+  cleared on reset/close. Worker replies transfer zero-copy `ArrayBuffer` slices only
+  after copying out of any shared slab so transferred buffers never alias live storage.
 
 GC tests use deterministic data. Background-GC tests wait on its completion callback,
 never sleeps, wall-clock races, or scheduler timing.

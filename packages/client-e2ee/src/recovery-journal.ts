@@ -193,5 +193,18 @@ export const clientRecoveryJournal = (
             }
           };
         }),
+      delete: (key) =>
+        transaction<void>('readwrite', (store, done, abort) => {
+          if (!validKey(key)) throw fail();
+          check();
+          const request = store.delete(key);
+          request.onsuccess = () => {
+            try {
+              done(undefined);
+            } catch (error) {
+              abort(error);
+            }
+          };
+        }),
     } satisfies RecoveryVaultLocalStore['Service'];
   });

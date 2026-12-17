@@ -25,7 +25,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
   getNavigationSidebarDefaultWidth,
@@ -89,6 +89,7 @@ import {
 } from './session-list';
 import {
   SidebarUpdatedSessionList,
+  type SidebarStatusTiers,
   type SidebarUpdatedBucketKey,
   type SidebarUpdatedItem,
   type SidebarUpdatedSessionListLabels,
@@ -231,7 +232,9 @@ const shellStyles = stylex.create({
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
 
-  focusRing: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
+  focusRing: {
+    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
+  },
   /** A navigation row's own box. */
   navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
   /** The navigation row's icon slot. */
@@ -327,7 +330,15 @@ const shellStyles = stylex.create({
     paddingInlineEnd: 'calc(12px + var(--safe-area-right))',
   },
   /** The scroll area's own column. */
-  scrollColumn: { minHeight: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  scrollColumn: {
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    // Keep internal row and sticky-header z-indices inside the scroll list so
+    // they never paint over sibling sidebar chrome (such as floating banners).
+    isolation: 'isolate',
+  },
   scrollColumnDesktop: { marginTop: themeSpace[3] },
   scrollColumnMobile: {
     marginTop: themeSpace[4],
@@ -698,8 +709,16 @@ export interface LoroSidebarProps {
   chatScope?: LoroSidebarChatScope;
   /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
   chatScopeNarrowed?: boolean;
-  /** Items rendered when {@link organizeMode} is 'updated' or 'status'. */
+  /**
+   * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
+   * source of the Settled section every organize mode ends with.
+   */
   updatedItems?: SidebarUpdatedItem[];
+  /**
+   * The shared layout's Focus, Later and Settled rows: the Status view renders
+   * them as laid out, and the other organize modes end with its Settled section.
+   */
+  statusTiers?: SidebarStatusTiers;
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
   pinnedItems?: SidebarUpdatedItem[];
   /** Whether the dedicated pinned section is collapsed. */
@@ -748,6 +767,9 @@ export interface LoroSidebarProps {
   /** Project view: whether projects without Session rows are hidden. */
   hideEmptyProjects?: boolean;
   onHideEmptyProjectsChange?: (next: boolean) => void;
+  /** Sweep every unread row in the current task scope into a read receipt. */
+  onMarkAllRead?: () => void;
+  hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
   onSelectUpdatedItem?: (id: string, tabSessionId?: string) => void;
@@ -764,6 +786,11 @@ export interface LoroSidebarProps {
   onMarkUpdatedItemUnread?: (id: string) => void;
   /** Rename an Updated row through the shared Rename Chat dialog. */
   onRenameUpdatedItem?: (id: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) an Updated/Status/Pinned conversation's logical parent. */
+  onSetUpdatedItemParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   /** Toggle pin for an Updated row. Mirrors `sessionListProps.onTogglePinSession`. */
   onToggleUpdatedItemPinned?: (id: string, nextPinned: boolean) => void;
   /** Snooze a session into Status Later until `snoozedUntil` (epoch ms). */
@@ -1316,6 +1343,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   chatScope = 'my',
   chatScopeNarrowed = false,
   updatedItems,
+  statusTiers,
   pinnedItems,
   pinnedSectionCollapsed = false,
   pinnedSections,
@@ -1335,6 +1363,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   onShowBranchNamesChange,
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
+  onMarkAllRead,
+  hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
   onSelectUpdatedItem,
@@ -1345,6 +1375,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onArchiveUpdatedItem,
   onMarkUpdatedItemUnread,
   onRenameUpdatedItem,
+  onSetUpdatedItemParentConversation,
   onToggleUpdatedItemPinned,
   onSnoozeUpdatedItem,
   onSettleUpdatedItem,
@@ -1526,6 +1557,45 @@ export const LoroSidebar = memo(function LoroSidebar({
     : null;
   const sessionListClassName = sessionListProps?.className;
   const chatsSessionListClassName = resolvedChatsSessionListProps?.className;
+  const resolvedPinnedSections = useMemo<SidebarPinnedSection[]>(
+    () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
+    [pinnedItems, pinnedSections]
+  );
+  const pinnedListProps = useMemo(
+    () => ({
+      now,
+      isMobile,
+      showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
+      selectedItemId: updatedSelectedItemId ?? null,
+      onSelectItem: onSelectUpdatedItem,
+      onArchiveItem: onArchiveUpdatedItem,
+      onMarkItemUnread: onMarkUpdatedItemUnread,
+      onRenameItem: onRenameUpdatedItem,
+      onSetItemParentConversation: onSetUpdatedItemParentConversation,
+      onTogglePinItem: onToggleUpdatedItemPinned,
+      onCopyItemUrl: onCopyUpdatedItemUrl,
+      onShareItemWithTeam: onShareUpdatedItemWithTeam,
+      onOpenPullRequest: onOpenUpdatedItemPullRequest,
+      getItemHref: getUpdatedItemHref,
+    }),
+    [
+      now,
+      isMobile,
+      organizeMode,
+      showUpdatedProjectNames,
+      updatedSelectedItemId,
+      onSelectUpdatedItem,
+      onArchiveUpdatedItem,
+      onMarkUpdatedItemUnread,
+      onRenameUpdatedItem,
+      onSetUpdatedItemParentConversation,
+      onToggleUpdatedItemPinned,
+      onCopyUpdatedItemUrl,
+      onShareUpdatedItemWithTeam,
+      onOpenUpdatedItemPullRequest,
+      getUpdatedItemHref,
+    ]
+  );
   if (!isMobile && collapsed) {
     return null;
   }
@@ -1548,6 +1618,8 @@ export const LoroSidebar = memo(function LoroSidebar({
           onShowBranchNamesChange={onShowBranchNamesChange}
           hideEmptyProjects={hideEmptyProjects}
           onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+          onMarkAllRead={onMarkAllRead}
+          hasUnreadItems={hasUnreadItems}
           labels={mergedLabels.filter}
           side="right"
           align="start"
@@ -1555,43 +1627,6 @@ export const LoroSidebar = memo(function LoroSidebar({
         />
       ))
     : null;
-  const resolvedPinnedSections = useMemo<SidebarPinnedSection[]>(
-    () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
-    [pinnedItems, pinnedSections]
-  );
-  const pinnedListProps = useMemo(
-    () => ({
-      now,
-      isMobile,
-      showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
-      selectedItemId: updatedSelectedItemId ?? null,
-      onSelectItem: onSelectUpdatedItem,
-      onArchiveItem: onArchiveUpdatedItem,
-      onMarkItemUnread: onMarkUpdatedItemUnread,
-      onRenameItem: onRenameUpdatedItem,
-      onTogglePinItem: onToggleUpdatedItemPinned,
-      onCopyItemUrl: onCopyUpdatedItemUrl,
-      onShareItemWithTeam: onShareUpdatedItemWithTeam,
-      onOpenPullRequest: onOpenUpdatedItemPullRequest,
-      getItemHref: getUpdatedItemHref,
-    }),
-    [
-      now,
-      isMobile,
-      organizeMode,
-      showUpdatedProjectNames,
-      updatedSelectedItemId,
-      onSelectUpdatedItem,
-      onArchiveUpdatedItem,
-      onMarkUpdatedItemUnread,
-      onRenameUpdatedItem,
-      onToggleUpdatedItemPinned,
-      onCopyUpdatedItemUrl,
-      onShareUpdatedItemWithTeam,
-      onOpenUpdatedItemPullRequest,
-      getUpdatedItemHref,
-    ]
-  );
   // An empty user section still renders: it is where conversations get dragged to.
   const hasPinnedItems = resolvedPinnedSections.some(
     (section) => section.id !== null || section.items.length > 0
@@ -2135,176 +2170,216 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
-            <PluginSidebar workspaceId={currentWorkspaceId} activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}>
-            {hasPinnedItems ? (
-              <div
-                className={
-                  stylex.props(
-                    pinnedSectionCollapsed
-                      ? shellStyles.pinnedStackCollapsed
-                      : shellStyles.pinnedStackOpen
-                  ).className
-                }
-              >
-                <SidebarPinnedSections
-                  sections={resolvedPinnedSections}
-                  defaultLabel={mergedLabels.pinned}
-                  defaultCollapsed={pinnedSectionCollapsed}
-                  onToggleDefault={onTogglePinnedSection}
-                  collapsedSectionIds={collapsedPinSectionIds}
-                  hiddenCounts={pinnedHiddenCounts}
-                  onToggleSection={onTogglePinSection}
-                  hiddenSectionKeys={hiddenPinSectionKeys}
-                  onSetSectionHidden={onSetPinSectionHidden}
-                  headerAction={sectionHeaderFilterAction ?? undefined}
-                  actions={pinSectionActions}
-                  onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                  emptyTitle={mergedLabels.updated.emptyTitle}
-                  emptyDescription={mergedLabels.updated.emptyDescription}
-                  listProps={pinnedListProps}
-                />
-              </div>
-            ) : null}
-            {organizeMode !== 'workspace' ? (
-              // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-              !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
+            <PluginSidebar
+              workspaceId={currentWorkspaceId}
+              activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}
+            >
+              {hasPinnedItems ? (
                 <div
                   className={
-                    hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
+                    stylex.props(
+                      pinnedSectionCollapsed
+                        ? shellStyles.pinnedStackCollapsed
+                        : shellStyles.pinnedStackOpen
+                    ).className
                   }
                 >
-                  <SidebarUpdatedSessionList
-                    items={updatedItems ?? []}
-                    now={now}
-                    isMobile={isMobile}
-                    isLoading={updatedIsLoading}
-                    grouping={organizeMode === 'status' ? 'status' : 'recency'}
-                    showProjectContext={showUpdatedProjectNames}
-                    selectedItemId={updatedSelectedItemId ?? null}
-                    labels={mergedLabels.updated}
-                    collapsedBuckets={updatedBucketsCollapsed}
-                    revealedRowsByBucket={updatedRevealedRows}
-                    onSelectItem={onSelectUpdatedItem}
-                    onToggleBucket={onToggleUpdatedBucket}
-                    onShowMore={onShowMoreUpdatedRows}
-                    onShowLess={onShowLessUpdatedRows}
-                    onArchiveItem={onArchiveUpdatedItem}
-                    onMarkItemUnread={onMarkUpdatedItemUnread}
-                    onRenameItem={onRenameUpdatedItem}
-                    onTogglePinItem={onToggleUpdatedItemPinned}
-                    onSnoozeItem={onSnoozeUpdatedItem}
-                    onSettleItem={onSettleUpdatedItem}
-                    onMoveItemToFocus={onMoveUpdatedItemToFocus}
-                    onDropFocusSession={onDropFocusItem}
-                    onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
-                    onCopyItemUrl={onCopyUpdatedItemUrl}
-                    onShareItemWithTeam={onShareUpdatedItemWithTeam}
-                    onOpenPullRequest={onOpenUpdatedItemPullRequest}
-                    getItemHref={getUpdatedItemHref}
-                    headerAction={
-                      hasPinnedItems ? undefined : (sectionHeaderFilterAction ?? undefined)
+                  <SidebarPinnedSections
+                    sections={resolvedPinnedSections}
+                    defaultLabel={mergedLabels.pinned}
+                    defaultCollapsed={pinnedSectionCollapsed}
+                    onToggleDefault={onTogglePinnedSection}
+                    collapsedSectionIds={collapsedPinSectionIds}
+                    hiddenCounts={pinnedHiddenCounts}
+                    onToggleSection={onTogglePinSection}
+                    hiddenSectionKeys={hiddenPinSectionKeys}
+                    onSetSectionHidden={onSetPinSectionHidden}
+                    headerAction={sectionHeaderFilterAction ?? undefined}
+                    actions={pinSectionActions}
+                    onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
+                    onSettleSectionItem={
+                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
                     }
+                    emptyTitle={mergedLabels.updated.emptyTitle}
+                    emptyDescription={mergedLabels.updated.emptyDescription}
+                    listProps={pinnedListProps}
                   />
                 </div>
-              ) : null
-            ) : (
-              <>
-                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
-                  repo list, renders just below as the sibling SessionList. */}
-                {topContent ? (
+              ) : null}
+              {organizeMode !== 'workspace' ? (
+                // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
+                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
                   <div
                     className={
-                      stylex.props(
-                        hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
-                      ).className
+                      hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
                     }
                   >
-                    {topContent}
+                    <SidebarUpdatedSessionList
+                      items={updatedItems ?? []}
+                      now={now}
+                      isMobile={isMobile}
+                      isLoading={updatedIsLoading}
+                      grouping={organizeMode === 'status' ? 'status' : 'recency'}
+                      statusTiers={statusTiers}
+                      showProjectContext={showUpdatedProjectNames}
+                      selectedItemId={updatedSelectedItemId ?? null}
+                      labels={mergedLabels.updated}
+                      collapsedBuckets={updatedBucketsCollapsed}
+                      revealedRowsByBucket={updatedRevealedRows}
+                      onSelectItem={onSelectUpdatedItem}
+                      onToggleBucket={onToggleUpdatedBucket}
+                      onShowMore={onShowMoreUpdatedRows}
+                      onShowLess={onShowLessUpdatedRows}
+                      onArchiveItem={onArchiveUpdatedItem}
+                      onMarkItemUnread={onMarkUpdatedItemUnread}
+                      onRenameItem={onRenameUpdatedItem}
+                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                      onTogglePinItem={onToggleUpdatedItemPinned}
+                      onSnoozeItem={onSnoozeUpdatedItem}
+                      onSettleItem={onSettleUpdatedItem}
+                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      onDropFocusSession={onDropFocusItem}
+                      onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
+                      onCopyItemUrl={onCopyUpdatedItemUrl}
+                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                      getItemHref={getUpdatedItemHref}
+                      headerAction={
+                        hasPinnedItems ? undefined : (sectionHeaderFilterAction ?? undefined)
+                      }
+                    />
                   </div>
-                ) : null}
-                {sessionListProps ? (
-                  <SessionList
-                    {...sessionListProps}
-                    className={sessionListClassName}
-                    emptyState={workspaceEmptyState}
-                    headerAction={
-                      topContent || hasPinnedItems || afterSessionListContent
-                        ? sessionListProps.headerAction
-                        : (sessionListProps.headerAction ?? sectionHeaderFilterAction ?? undefined)
-                    }
-                  />
-                ) : null}
-                {afterSessionListContent}
-              </>
-            )}
-            {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
-              <div {...stylex.props(shellStyles.repoStack)}>
-                {repoSections.map((section, sectionIndex) => (
-                  <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
+                ) : null
+              ) : (
+                <>
+                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
+                  {topContent ? (
                     <div
-                      className={cn(
-                        SIDEBAR_CONTROL_TEXT_CLASS,
-                        stylex.props(shellStyles.repoHeader).className
-                      )}
+                      className={
+                        stylex.props(
+                          hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
+                        ).className
+                      }
                     >
-                      <Github {...stylex.props(shellStyles.repoHeaderGlyph)} />
-                      <span {...stylex.props(shellStyles.clipped)}>{section.repoFullName}</span>
-                      {sectionIndex === 0 && sectionHeaderFilterAction ? (
-                        <span {...stylex.props(shellStyles.repoHeaderAction)}>
-                          {sectionHeaderFilterAction}
-                        </span>
-                      ) : null}
+                      {topContent}
                     </div>
-
-                    {/* A project with no sessions yet is its header alone, not an empty tray. */}
-                    {section.items.length > 0 ? (
-                      <GlassSurface className={stylex.props(shellStyles.trayPadding).className}>
-                        <ul>
-                          {section.items.map((item) => (
-                            <li key={item.id} {...stylex.props(shellStyles.trayItem)}>
-                              <div
-                                className={cn(
-                                  SIDEBAR_ROW_TEXT_CLASS,
-                                  stylex.props(
-                                    shellStyles.repoRow,
-                                    item.isSelected
-                                      ? shellStyles.repoRowSelected
-                                      : shellStyles.repoRowIdle
-                                  ).className
-                                )}
-                              >
-                                <span {...stylex.props(shellStyles.repoDot)} />
-                                <span {...stylex.props(shellStyles.repoTitle)}>{item.title}</span>
-                                {item.ageLabel ? (
-                                  <span
-                                    className={cn(
-                                      SIDEBAR_CAPTION_TEXT_CLASS,
-                                      stylex.props(shellStyles.repoAge).className
-                                    )}
-                                  >
-                                    {item.ageLabel}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      </GlassSurface>
-                    ) : null}
-                  </div>
-                ))}
-
-                <div {...stylex.props(shellStyles.chatsPadding)}>
-                  {resolvedChatsSessionListProps ? (
+                  ) : null}
+                  {sessionListProps ? (
                     <SessionList
-                      {...resolvedChatsSessionListProps}
-                      className={chatsSessionListClassName}
+                      {...sessionListProps}
+                      className={sessionListClassName}
+                      emptyState={workspaceEmptyState}
+                      headerAction={
+                        topContent || hasPinnedItems || afterSessionListContent
+                          ? sessionListProps.headerAction
+                          : (sessionListProps.headerAction ??
+                            sectionHeaderFilterAction ??
+                            undefined)
+                      }
                     />
                   ) : null}
+                  {afterSessionListContent}
+                  {statusTiers?.settled.length ? (
+                    // Settled conversations leave their groups for one section at the end.
+                    <SidebarUpdatedSessionList
+                      items={updatedItems ?? []}
+                      now={now}
+                      isMobile={isMobile}
+                      grouping="settled"
+                      statusTiers={statusTiers}
+                      selectedItemId={updatedSelectedItemId ?? null}
+                      labels={mergedLabels.updated}
+                      collapsedBuckets={updatedBucketsCollapsed}
+                      revealedRowsByBucket={updatedRevealedRows}
+                      onSelectItem={onSelectUpdatedItem}
+                      onToggleBucket={onToggleUpdatedBucket}
+                      onShowMore={onShowMoreUpdatedRows}
+                      onShowLess={onShowLessUpdatedRows}
+                      onArchiveItem={onArchiveUpdatedItem}
+                      onMarkItemUnread={onMarkUpdatedItemUnread}
+                      onRenameItem={onRenameUpdatedItem}
+                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                      onTogglePinItem={onToggleUpdatedItemPinned}
+                      onSnoozeItem={onSnoozeUpdatedItem}
+                      onSettleItem={onSettleUpdatedItem}
+                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      onCopyItemUrl={onCopyUpdatedItemUrl}
+                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                      getItemHref={getUpdatedItemHref}
+                    />
+                  ) : null}
+                </>
+              )}
+              {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
+                <div {...stylex.props(shellStyles.repoStack)}>
+                  {repoSections.map((section, sectionIndex) => (
+                    <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
+                      <div
+                        className={cn(
+                          SIDEBAR_CONTROL_TEXT_CLASS,
+                          stylex.props(shellStyles.repoHeader).className
+                        )}
+                      >
+                        <Github {...stylex.props(shellStyles.repoHeaderGlyph)} />
+                        <span {...stylex.props(shellStyles.clipped)}>{section.repoFullName}</span>
+                        {sectionIndex === 0 && sectionHeaderFilterAction ? (
+                          <span {...stylex.props(shellStyles.repoHeaderAction)}>
+                            {sectionHeaderFilterAction}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {/* A project with no sessions yet is its header alone, not an empty tray. */}
+                      {section.items.length > 0 ? (
+                        <GlassSurface className={stylex.props(shellStyles.trayPadding).className}>
+                          <ul>
+                            {section.items.map((item) => (
+                              <li key={item.id} {...stylex.props(shellStyles.trayItem)}>
+                                <div
+                                  className={cn(
+                                    SIDEBAR_ROW_TEXT_CLASS,
+                                    stylex.props(
+                                      shellStyles.repoRow,
+                                      item.isSelected
+                                        ? shellStyles.repoRowSelected
+                                        : shellStyles.repoRowIdle
+                                    ).className
+                                  )}
+                                >
+                                  <span {...stylex.props(shellStyles.repoDot)} />
+                                  <span {...stylex.props(shellStyles.repoTitle)}>{item.title}</span>
+                                  {item.ageLabel ? (
+                                    <span
+                                      className={cn(
+                                        SIDEBAR_CAPTION_TEXT_CLASS,
+                                        stylex.props(shellStyles.repoAge).className
+                                      )}
+                                    >
+                                      {item.ageLabel}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        </GlassSurface>
+                      ) : null}
+                    </div>
+                  ))}
+
+                  <div {...stylex.props(shellStyles.chatsPadding)}>
+                    {resolvedChatsSessionListProps ? (
+                      <SessionList
+                        {...resolvedChatsSessionListProps}
+                        className={chatsSessionListClassName}
+                      />
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            ) : null}
-          </PluginSidebar>
+              ) : null}
+            </PluginSidebar>
           </div>
         </ScrollArea>
 
@@ -2418,6 +2493,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               onShowBranchNamesChange={onShowBranchNamesChange}
               hideEmptyProjects={hideEmptyProjects}
               onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+              onMarkAllRead={onMarkAllRead}
+              hasUnreadItems={hasUnreadItems}
               labels={mergedLabels.filter}
             />
           ) : null}

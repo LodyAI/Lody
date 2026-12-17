@@ -104,7 +104,7 @@ the spacer is visible, Chromium may adjust `scrollTop` itself.
 Related fixes: #674, #695, #856, #888, #896, #940, #945.
 
 - **The hazard was named, but only for after reveal.** The
-  [keyed fork note](../../implemented/architecture/2026-09-24-virtua-keyed-fork.md) rejects
+  keyed fork note rejects
   a continuous second writer, because it "would undo a programmatic jump whose scroll
   event has not arrived". The pre-reveal reapplication from #896, carried into #940, is
   exactly that writer, and #945 did not revisit it. #940 and #945 merged on the same day.

@@ -1,7 +1,7 @@
 import { control, radius as sharedRadius, text as type } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useCallback, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -29,7 +29,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import { shouldShowQueuedItemSteer } from './queued-message-steer';
+import { resolveQueuedItemPrimaryAction, shouldShowQueuedItemSteer } from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -310,6 +310,7 @@ export type QueuedRowPendingEdit = {
   error?: string;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 };
 
@@ -338,14 +339,17 @@ export type MessageQueueRowProps = {
   roomy?: boolean | 'airy';
   /** The sheet is too narrow for inline actions: fold them into More. */
   compact?: boolean;
+  /** Native Capacitor shell or coarse pointer: always use touch rows and More menu. */
+  touch?: boolean;
   senderAvatar?: ReactNode;
   runConfig?: QueuedRunConfigSummary;
 };
 
 export function MessageQueueRow(props: MessageQueueRowProps) {
   const { item, canReorder, isEditing, pendingEdit } = props;
+  const touchRow = Boolean(props.touch);
   const held = isEditing || pendingEdit !== undefined;
-  const sortable = useSortable({ id: item.$cid, disabled: !canReorder || held });
+  const sortable = useSortable({ id: item.$cid, disabled: !canReorder || held || touchRow });
   const constrainedTransform = sortable.transform
     ? { ...sortable.transform, x: 0, scaleX: 1, scaleY: 1 }
     : null;
@@ -375,8 +379,9 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
   const rowProps = stylex.props(
     stylex.defaultMarker(),
     queueSurface.row,
-    props.roomy && queueRowStyles.roomyPosition,
+    (props.roomy || touchRow) && queueRowStyles.roomyPosition,
     props.roomy && queueSurface.roomyRow,
+    touchRow && queueSurface.touchRow,
     props.roomy === 'airy' && queueSurface.airyRow,
     transitionColors.colors,
     sortable.isDragging && queueRowStyles.rowDragging
@@ -395,7 +400,7 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
         'group/row'
       )}
     >
-      {props.roomy ? (
+      {touchRow ? null : props.roomy ? (
         <span {...stylex.props(queueSurface.leading)}>
           <LeadingHandle {...props} held={held} sortable={sortable} />
         </span>
@@ -504,7 +509,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
   const inlineImages = imageBlocks.slice(0, MAX_INLINE_IMAGES);
   const overflowImageCount = Math.max(0, imageBlocks.length - inlineImages.length);
   // The difference tag is a hint; narrow sheets and touch rows leave it to the details.
-  const tag = !props.compact && !props.roomy ? runConfig?.differenceTag : null;
+  const tag = !props.compact && !props.roomy && !props.touch ? runConfig?.differenceTag : null;
   const externalAuthor = readMessageAuthor(item.author);
   const externalOriginLabel =
     externalAuthor?.kind === 'external'
@@ -516,10 +521,20 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
   const dim = (props.isEditing || props.pendingEdit !== undefined) && queueRowStyles.rowHeld;
 
   return (
-    <div {...stylex.props(queueRowStyles.rowBody, props.roomy && queueSurface.roomyBody)}>
+    <div
+      {...stylex.props(
+        queueRowStyles.rowBody,
+        props.roomy && queueSurface.roomyBody,
+        props.touch && queueSurface.touchBody
+      )}
+    >
       {senderAvatar && externalAuthor?.kind !== 'external' ? (
         <span
-          {...stylex.props(queueRowStyles.sender, props.roomy && queueRowStyles.roomySender, dim)}
+          {...stylex.props(
+            queueRowStyles.sender,
+            (props.roomy || props.touch) && queueRowStyles.roomySender,
+            dim
+          )}
           title={item.userName}
         >
           {senderAvatar}
@@ -540,11 +555,24 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
           ) : null}
         </div>
       ) : null}
-      <div {...stylex.props(queueRowStyles.rowText, props.roomy && queueSurface.roomyBody)}>
+      <div
+        {...stylex.props(
+          queueRowStyles.rowText,
+          props.roomy && queueSurface.roomyBody,
+          props.touch && queueSurface.touchBody
+        )}
+      >
         <div
-          {...stylex.props(queueSurface.text, props.roomy && queueSurface.roomyBody, dim)}
+          {...stylex.props(
+            queueSurface.text,
+            props.roomy && queueSurface.roomyBody,
+            props.touch && queueSurface.touchBody,
+            dim
+          )}
           style={{
-            ...queuePreviewStyle(props.footerPosition === 'inline' || !!props.compact),
+            ...queuePreviewStyle(
+              props.footerPosition === 'inline' || !!props.compact || !!props.touch
+            ),
           }}
         >
           {tag ? (
@@ -576,7 +604,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
 function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
   const { t } = useTranslation();
   const { item, pendingEdit } = props;
-  const fine = !props.roomy;
+  const fine = !props.roomy && !props.touch;
   if (pendingEdit?.error && !pendingEdit.busy) {
     return (
       <Menu.Root>
@@ -585,6 +613,11 @@ function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
           <Menu.Item icon={Send} onClick={pendingEdit.onRetry}>
             {t('sessions.retryPendingSend')}
           </Menu.Item>
+          {pendingEdit.onEdit ? (
+            <Menu.Item icon={Pencil} onClick={pendingEdit.onEdit}>
+              {t('sessions.editPendingSend')}
+            </Menu.Item>
+          ) : null}
           <Menu.Item icon={Trash2} tone="destructive" onClick={pendingEdit.onCancel}>
             {t('sessions.messageQueue.discardEdit', 'Discard this edit')}
           </Menu.Item>
@@ -649,6 +682,13 @@ function HeldStatus({ props }: { props: MessageQueueRowProps }) {
             ariaLabel={t('sessions.retryPendingSend')}
             onClick={pendingEdit.onRetry}
           />
+          {pendingEdit.onEdit ? (
+            <IconAction
+              icon={Pencil}
+              label={t('sessions.editPendingSend')}
+              onClick={pendingEdit.onEdit}
+            />
+          ) : null}
           <IconAction
             icon={X}
             label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}
@@ -705,11 +745,20 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     onOpenDetails,
   } = props;
   const detailsLabel = t('sessions.messageQueue.details.open', 'Message details');
+  const useTouchMenu = Boolean(props.touch) || (mobile && Boolean(props.roomy));
+  const useMenu = useTouchMenu || Boolean(props.compact);
+  const fine = !useTouchMenu && !props.roomy;
 
   // A held row keeps its place: it offers its details and its edit status only.
-  if (held && ((mobile && props.roomy) || props.compact)) {
+  if (held && useMenu) {
     return (
-      <div {...stylex.props(queueSurface.actions, props.roomy && queueSurface.roomyActions)}>
+      <div
+        {...stylex.props(
+          queueSurface.actions,
+          props.roomy && queueSurface.roomyActions,
+          props.touch && queueSurface.touchActions
+        )}
+      >
         <CompactHeldStatus props={props} />
       </div>
     );
@@ -736,18 +785,43 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
   });
 
-  // Phones, and any sheet too narrow for inline actions, fold every action into More.
-  if ((mobile && props.roomy) || props.compact) {
+  const primaryAction = resolveQueuedItemPrimaryAction({
+    sendWhileIdle: props.sendWhileIdle === true,
+    nativeSteerAvailable,
+  });
+  const primaryActionText =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guideAction', 'Steer')
+        : t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+  const primaryActionAriaLabel =
+    primaryAction === 'send'
+      ? primaryActionText
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
+        : t(
+            'sessions.messageQueue.interruptAndSend',
+            'Interrupt the active response and send this message'
+          );
+
+  // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
+  // narrow for inline actions fold every action into More.
+  if (useMenu) {
     return (
-      <div {...stylex.props(queueSurface.actions, props.roomy && queueSurface.roomyActions)}>
+      <div
+        {...stylex.props(
+          queueSurface.actions,
+          props.roomy && queueSurface.roomyActions,
+          props.touch && queueSurface.touchActions
+        )}
+      >
         <Menu.Root>
-          <Menu.Trigger render={<MoreTrigger fine={!props.roomy} />} />
+          <Menu.Trigger render={<MoreTrigger fine={fine} />} />
           <Menu.Content align="end" width="compact">
             {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {props.sendWhileIdle
-                  ? t('sessions.messageQueue.sendAction', 'Send')
-                  : t('sessions.messageQueue.guideAction', 'Steer')}
+                {primaryActionText}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -793,19 +867,13 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       {steer ? (
         <button
           type="button"
-          aria-label={
-            props.sendWhileIdle
-              ? t('sessions.messageQueue.sendAction', 'Send')
-              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
-          }
+          aria-label={primaryActionAriaLabel}
           {...stylex.props(queueSurface.steer)}
           onClick={() => {
             void onSteer(item);
           }}
         >
-          {props.sendWhileIdle
-            ? t('sessions.messageQueue.sendAction', 'Send')
-            : t('sessions.messageQueue.guideAction', 'Steer')}
+          {primaryActionText}
         </button>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />

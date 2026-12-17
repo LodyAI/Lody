@@ -5,7 +5,17 @@ export {
   type PersonalCloudCustodyAdapter,
   type PersonalCloudPlatformNamespace,
 } from './ports';
-export { makePersonalCloudNetwork, type PersonalCloudConnection } from './network';
+export {
+  makePersonalCloudNetwork,
+  type PersonalCloudConnection,
+  type SnapshotRoutesConfig,
+} from './network';
+export {
+  readSnapshotManifest,
+  readSnapshotChunk,
+  SnapshotReadError,
+  type SnapshotRouteAccess,
+} from './snapshot-reader';
 export {
   personalEntry,
   personalEntryRecovery,

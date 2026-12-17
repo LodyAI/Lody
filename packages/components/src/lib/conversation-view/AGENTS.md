@@ -47,7 +47,7 @@
   object — placeholder and Virtua caches key on that identity — so carry forward
   the counts a directory refresh does not supply before comparing them.
 - A row's send configuration projects on first read and memoizes. Do not force
-  it while collecting sources; the resolver reads the newest turn or two.
+  it while collecting sources; the resolver reads the newest turn or two. `TurnIndexInputConfig` retains `agentConfigId`, `isLatestAssistantForkBlockedByAgentSwitch` derives post-switch fork blocking from index rows, and `resolveInFlightTurnAgentConfigId` reads pending/processing switch provenance without hydrating bodies.
 - Derivations retain small facts and weak identity hints, not evicted bodies.
   Whole-directory business readers omit prose summaries and patch reported ids;
   token deltas still refresh visible bodies and live outline summaries. Adjacent

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { initI18n } from '../src/i18n';
+import { MotionConfig } from 'framer-motion';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,12 +14,14 @@ import type {
 } from '@lody/shared';
 
 import { __agentConfigs } from '../src/atoms/agents';
+import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
 import {
   ModelsPanel,
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
 } from '../src/components/harness/panels';
+import { Settings } from '../src/components/harness/settings';
 import { getHarness, harness, type HarnessState } from '../src/components/harness/store';
 import type { DeviceCapabilities } from '../src/components/harness/device-capabilities';
 
@@ -33,6 +36,10 @@ vi.mock('../src/components/harness/device-capabilities', () => ({
   useDeviceCapabilities: () => capabilities.current,
 }));
 
+/** Machines whose Agent store refuses a patch, and how; empty means every write lands. */
+const agentStore = vi.hoisted(() => ({
+  refused: new Map<string, 'conflict' | 'not-found' | 'invalid' | 'unavailable'>(),
+}));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
   discovered: [] as Array<{
@@ -41,6 +48,7 @@ const machine = vi.hoisted(() => ({
     modelId: string;
     displayName: string;
   }>,
+  hostPatches: [] as Array<Record<string, unknown>>,
 }));
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
@@ -75,12 +83,22 @@ vi.mock('../src/components/harness/sorbet', () => {
     useSorbetManagementTarget: () => null,
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
-    sorbet: actions,
+    sorbet: {
+      ...actions,
+      updateHostSettings: async (patch: Record<string, unknown>) => {
+        machine.hostPatches.push(patch);
+      },
+      refreshHostSettings: () => {},
+    },
     captureSorbetActions: () => actions,
     isCurrentSorbetActions: (value: unknown) => value === actions,
   };
 });
 
+type AgentConfigPatchInput = {
+  config: AgentConfigMeta;
+  patch: (current: AgentConfigMeta) => Partial<AgentConfigMeta>;
+};
 vi.mock('../src/atoms/agents', async () => {
   const { atom } = await import('jotai');
   const __agentConfigs = atom<AgentConfigMeta[]>([]);
@@ -113,8 +131,21 @@ vi.mock('../src/atoms/agents', async () => {
       );
       return Promise.resolve();
     }),
+    deleteProviderSetupAtom: atom(null, (get, set, id: AgentConfigId) => {
+      set(
+        setups,
+        get(setups).filter((setup) => setup.id !== id)
+      );
+      return Promise.resolve();
+    }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
-    cmdUpdateAgentConfigAtom: atom(null, (get, set, config: AgentConfigMeta) => {
+    cmdPatchAgentConfigAtom: atom(null, async (get, set, input: AgentConfigPatchInput) => {
+      const refused = agentStore.refused.get(input.config.machineId);
+      if (refused) {
+        const { MachineAgentError } = await import('../src/lib/machine-agent-control');
+        throw new MachineAgentError(refused, 'The machine did not answer.');
+      }
+      const config = { ...input.config, ...input.patch(input.config) } as AgentConfigMeta;
       set(
         __agentConfigs,
         get(__agentConfigs).map((row) => (row.id === config.id ? config : row))
@@ -129,11 +160,29 @@ vi.mock('../src/hooks/use-refresh-machine-acp-capabilities', () => ({
     return { success: true };
   },
 }));
+/** The device rows the pages read; a case can add a second machine with its own name. */
+const deviceRows = vi.hoisted(() => ({
+  rows: [
+    {
+      id: 'machine-a',
+      name: 'MyMac',
+      kind: 'laptop',
+      status: 'online',
+      os: 'macOS',
+      host: 'MyMac.local',
+      version: '0.76.0',
+    },
+  ],
+}));
 vi.mock('../src/components/harness/machines', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/harness/machines')>()),
-  useActiveDevice: () => ({
-    device: { id: 'machine-a', name: 'MyMac', kind: 'laptop', status: 'online' },
-    devices: [],
+  useActiveDevice: () => ({ device: deviceRows.rows[0], devices: deviceRows.rows }),
+  useHarnessDevices: () => ({
+    devices: deviceRows.rows,
+    machines: new Map(),
+    activeDevice: deviceRows.rows[0].id,
+    select: () => {},
+    isLoading: false,
   }),
 }));
 const mcp = vi.hoisted(() => ({ servers: [] as WorkspaceMcpServerMeta[] }));
@@ -196,7 +245,8 @@ describe('harness models page', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
@@ -418,6 +468,188 @@ describe('harness models page', () => {
     }
   });
 
+  it('groups a multi-vendor endpoint by vendor under the endpoint, not by the id prefix', async () => {
+    // The selector's first segment is a vendor prefix (`opencode-go/…`), never
+    // the provider: the endpoint is the provider, and its several vendors each
+    // earn a sub-group so one gateway's catalogue stays navigable.
+    harness.applyRemote({
+      credentials: {},
+      customs: [
+        {
+          id: 'endpoint-uuid',
+          name: 'Magpie Gateway',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          models: [],
+        },
+      ],
+      models: [],
+      status: 'ready',
+    });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4-pro',
+          name: 'DeepSeek V4 Pro',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4-pro',
+        },
+        {
+          id: 'endpoint-uuid/opencode-go%2Fglm-5.3',
+          name: 'GLM-5.3',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/glm-5.3',
+        },
+        {
+          id: 'endpoint-uuid/codex%2Fgpt-6-sol',
+          name: 'GPT-6-Sol',
+          providerId: 'endpoint-uuid',
+          modelId: 'codex/gpt-6-sol',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    await render();
+    await act(async () => {
+      (container.querySelector('[aria-label="Main model"]') as HTMLElement).click();
+    });
+    expect(document.body.textContent).toContain('Magpie Gateway · opencode-go');
+    expect(document.body.textContent).toContain('Magpie Gateway · codex');
+    expect(document.body.textContent).not.toContain('Models\nopencode-go');
+  });
+
+  it('keeps a single-vendor endpoint as one group under its own name', async () => {
+    harness.applyRemote({
+      credentials: {},
+      customs: [
+        {
+          id: 'endpoint-uuid',
+          name: 'Magpie Gateway',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          models: [],
+        },
+      ],
+      models: [],
+      status: 'ready',
+    });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4-pro',
+          name: 'DeepSeek V4 Pro',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4-pro',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    await render();
+    await act(async () => {
+      (container.querySelector('[aria-label="Main model"]') as HTMLElement).click();
+    });
+    expect(document.body.textContent).toContain('Magpie Gateway');
+    expect(document.body.textContent).not.toContain('Magpie Gateway · opencode-go');
+  });
+
+  it('writes the stored child model by its real provider pair and clears back to the main model', async () => {
+    harness.applyHostSettings(
+      {
+        defaultChildModel: {
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      },
+      true,
+      { status: 'ready', clearSupported: true }
+    );
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4.1-flash',
+          name: 'DeepSeek V4.1 Flash',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    machine.hostPatches.length = 0;
+    await render();
+
+    // The stored reference resolves through the pool: the row names the model,
+    // not the encoded selector.
+    const picker = container.querySelector<HTMLButtonElement>('[aria-label="Subagent model"]');
+    expect(picker?.disabled).toBe(false);
+    expect(picker?.textContent).toContain('DeepSeek V4.1 Flash');
+
+    await act(async () => {
+      picker!.click();
+    });
+    const clearRow = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+      el.textContent?.includes('Same as the main model')
+    );
+    expect(clearRow).toBeTruthy();
+    await act(async () => {
+      clearRow!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      clearRow!.click();
+    });
+    expect(machine.hostPatches).toEqual([{ defaultChildModel: null }]);
+  });
+
+  it('writes a picked child model by its real provider pair, not the split selector', async () => {
+    harness.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        {
+          id: 'endpoint-uuid/opencode-go%2Fdeepseek-v4.1-flash',
+          name: 'DeepSeek V4.1 Flash',
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      ],
+      modelOption: undefined,
+      effortOption: undefined,
+    });
+    machine.hostPatches.length = 0;
+    await render();
+
+    await act(async () => {
+      (container.querySelector('[aria-label="Subagent model"]') as HTMLElement).click();
+    });
+    // A fresh pick offers no way back before anything is stored.
+    expect(
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].some((el) =>
+        el.textContent?.includes('Same as the main model')
+      )
+    ).toBe(false);
+    await act(async () => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        el.textContent?.includes('DeepSeek V4.1 Flash')
+      )!;
+      option.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option.click();
+    });
+    expect(machine.hostPatches).toEqual([
+      {
+        defaultChildModel: {
+          providerId: 'endpoint-uuid',
+          modelId: 'opencode-go/deepseek-v4.1-flash',
+        },
+      },
+    ]);
+  });
   it('says what it can when the agent advertises no models', async () => {
     withCapabilities({
       status: 'ready',
@@ -513,6 +745,55 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.querySelector('form')).toBeNull();
   });
 
+  it('names the backend on the two OpenAI rows instead of their auth methods', async () => {
+    act(() =>
+      harness.applyAuthentication(
+        [
+          {
+            id: 'sorbet:openai:api_key',
+            providerId: 'openai',
+            providerName: 'OpenAI',
+            type: 'api_key',
+            name: 'OpenAI API key',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:openai:oauth',
+            providerId: 'openai',
+            providerName: 'OpenAI',
+            type: 'oauth',
+            name: 'OpenAI (ChatGPT subscription)',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:openai-codex:oauth',
+            providerId: 'openai-codex',
+            providerName: 'OpenAI Codex',
+            type: 'oauth',
+            name: 'OpenAI (ChatGPT Plus/Pro)',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:anthropic:oauth',
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'Anthropic (Claude Pro/Max)',
+            isCustom: false,
+          },
+        ],
+        'ready'
+      )
+    );
+    await render();
+
+    expect(container.textContent).toContain('Lists every OpenAI model');
+    expect(container.textContent).toContain('Subscription only, Codex backend');
+    expect(container.textContent).not.toContain('OpenAI (ChatGPT subscription)');
+    // Rows with one obvious method keep saying what it is.
+    expect(container.textContent).toContain('Anthropic (Claude Pro/Max)');
+  });
+
   it('offers no edit on a daemon without endpoint updates', async () => {
     machine.supportsEdit = false;
     await render();
@@ -525,12 +806,15 @@ describe('harness permissions and plugins pages', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
+    agentStore.refused.clear();
+    deviceRows.rows.length = 1;
     capabilities.current = {
       status: 'ready',
       models: [],
@@ -543,9 +827,12 @@ describe('harness permissions and plugins pages', () => {
             name: 'Permissions',
             type: 'select',
             currentValue: 'ask',
+            // The adapter advertises the warning-mode id, not the runtime's
+            // internal `full-access` name (Sorbet #445).
             options: [
               { value: 'ask', name: 'Ask' },
-              { value: 'full-access', name: 'Full access' },
+              { value: 'auto', name: 'Automatic review' },
+              { value: 'agent-full-access', name: 'Full access' },
             ],
           },
         ],
@@ -571,20 +858,136 @@ describe('harness permissions and plugins pages', () => {
       root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
     });
     expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
-    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
 
     await act(async () => {
       card('Full access').click();
     });
 
     expect(defaultsOn('machine-a')).toEqual({
-      configOptionValues: { permission_mode: 'full-access' },
+      configOptionValues: { permission_mode: 'agent-full-access' },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
     expect(reprobed).toEqual(['machine-a']);
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('names the device and the reason when a profile write misses one machine', async () => {
+    deviceRows.rows.push({
+      id: 'machine-b',
+      name: 'Travel Mac',
+      kind: 'laptop',
+      status: 'offline',
+      os: 'macOS',
+      host: 'Travel.local',
+      version: '0.76.0',
+    });
+    agentStore.refused.set('machine-b', 'unavailable');
+    await act(async () => {
+      root.render(<PermissionsPanel scope="profile" />);
+    });
+
+    await act(async () => {
+      card('Full access').click();
+    });
+
+    // The machine that answered keeps the setting; the notice names the one that did
+    // not and why, instead of a device count the reader cannot act on.
+    expect(defaultsOn('machine-a')).toEqual({
+      configOptionValues: { permission_mode: 'agent-full-access' },
+    });
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(container.textContent).toContain('Saved everywhere except Travel Mac.');
+    expect(container.textContent).toContain('The machine did not answer.');
+    expect(reprobed).toEqual(['machine-a']);
+
+    // Retry reaches the device that missed it, not the one that already saved.
+    agentStore.refused.clear();
+    const retry = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Retry'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      retry.click();
+    });
+    expect(defaultsOn('machine-b')).toEqual({
+      configOptionValues: { permission_mode: 'agent-full-access' },
+    });
+    expect(reprobed).toEqual(['machine-a', 'machine-b']);
+    expect(container.textContent).not.toContain('Saved everywhere except');
+  });
+
+  it('still reads the internal full-access name runtimes before the rename stored', async () => {
+    const [first] = configs();
+    getDefaultStore().set(__agentConfigs, [
+      {
+        ...first!,
+        sessionDefaults: { configOptionValues: { permission_mode: 'full-access' } },
+      },
+      ...configs().slice(1),
+    ]);
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Full access').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('disables a card the runtime does not advertise', async () => {
+    capabilities.current = {
+      ...capabilities.current,
+      capability: sorbetEntry({
+        configOptions: [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'ask',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'agent-full-access', name: 'Full access' },
+            ],
+          },
+        ],
+      }),
+    };
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(false);
+    expect(container.textContent).toContain('Sandbox unavailable on machine-a');
+    expect(container.textContent).toContain('sessions run without sandboxing');
+    expect(container.textContent).toContain('Requires OS sandboxing on this device.');
+  });
+
+  it('does not show the sandbox-unavailable notice when all modes are offered or under an ask-only ceiling', async () => {
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(container.textContent).not.toContain('Sandbox unavailable');
+
+    capabilities.current = {
+      ...capabilities.current,
+      capability: sorbetEntry({
+        configOptions: [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'ask',
+            options: [{ value: 'ask', name: 'Ask' }],
+          },
+        ],
+      }),
+    };
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(true);
+    expect(container.textContent).not.toContain('Sandbox unavailable');
+    expect(container.textContent).toContain('Not offered by this device’s agent.');
   });
 
   it('attaches a workspace MCP server to new conversations by default', async () => {
@@ -609,5 +1012,182 @@ describe('harness permissions and plugins pages', () => {
       (container.querySelector('[aria-label="Attach GitHub by default"]') as HTMLElement).click();
     });
     expect(mcp.servers[0]?.enabledByDefault).toBe(true);
+  });
+
+  it('localizes the Settings navigation and Providers surface in Chinese without leaking Sorbet codenames', async () => {
+    await initI18n('zh_CN');
+    harness.applyAuthentication(
+      [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude subscription',
+          isCustom: false,
+        },
+      ],
+      'ready'
+    );
+    harness.applyRemote({
+      credentials: {},
+      customs: [],
+      models: [],
+      status: 'ready',
+    });
+
+    await act(async () => {
+      root.render(
+        <Settings stage="settings" page="providers" onPage={() => {}} onPair={() => {}} />
+      );
+    });
+
+    const text = container.textContent ?? '';
+    for (const tab of ['服务商', '模型', '插件', '权限', '设备', '支持']) {
+      expect(text).toContain(tab);
+    }
+    expect(text).toContain('订阅账号');
+    expect(text).toContain('自定义网关');
+    expect(text).toContain('凭据仅保存在所选设备的 Lody Agent 本地存储中');
+    expect(text).not.toContain('Sorbet');
+  });
+
+  it('renders the Lody Agent spotlight stage interactively without mutating persisted harness storage', async () => {
+    await initI18n('zh_CN');
+    window.localStorage.removeItem('lody-harness-v1');
+    let opened = true;
+    let configured = 0;
+
+    await act(async () => {
+      root.render(
+        <MotionConfig reducedMotion="always">
+          <LodyAgentSpotlightDialog
+            open={opened}
+            onOpenChange={(next) => {
+              opened = next;
+            }}
+            onConfigure={() => {
+              configured += 1;
+            }}
+          />
+        </MotionConfig>
+      );
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('认识 Lody Agent');
+    expect(dialog?.textContent).not.toContain('·');
+
+    const modelsTab = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === '模型'
+    );
+    await act(async () => {
+      modelsTab?.click();
+    });
+    expect(dialog?.textContent).toContain('主模型');
+    expect(window.localStorage.getItem('lody-harness-v1')).toBeNull();
+
+    const configureButton = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === '开始配置'
+    );
+    await act(async () => {
+      configureButton?.click();
+    });
+    expect(configured).toBe(1);
+    expect(opened).toBe(false);
+  });
+
+  it('defaults PermissionsPanel sandbox to workspace-write + open and edits allowedDomains and approvalReviewer', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    capabilities.current = {
+      status: 'ready',
+      models: [
+        {
+          id: 'anthropic/claude-haiku-4-5',
+          name: 'Claude Haiku 4.5',
+          providerId: 'anthropic',
+          modelId: 'claude-haiku-4-5',
+        },
+      ],
+    };
+    harness.select('machine-a');
+    harness.applyHostSettings(
+      {
+        approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku-4-5' },
+      },
+      true
+    );
+
+    await act(async () => {
+      root.render(<PermissionsPanel />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Read & write');
+    expect(text).toContain('Open');
+    expect(text).toContain('Reviewer model');
+    expect(text).toContain('Claude Haiku 4.5');
+
+    const allowlistButton = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Allowlist'
+    );
+    expect(allowlistButton).toBeDefined();
+    await act(async () => {
+      allowlistButton?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
+    });
+
+    await act(async () => {
+      harness.applyHostSettings(
+        {
+          sandboxMode: 'workspace-write',
+          network: {
+            mode: 'allowlist',
+            allowedDomains: ['api.github.com'],
+            allowLocalBinding: true,
+          },
+        },
+        true
+      );
+    });
+    expect(container.textContent).toContain('Allowed domains');
+    expect(container.textContent).toContain('api.github.com');
+
+    const openAddDomainButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Add domain')
+    );
+    expect(openAddDomainButton).toBeDefined();
+    await act(async () => {
+      openAddDomainButton?.click();
+    });
+
+    const domainInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="api.example.com"]'
+    );
+    expect(domainInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      setter?.call(domainInput, 'https://Registry.npmjs.org/packages');
+      domainInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      domainInput?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: {
+        mode: 'allowlist',
+        allowLocalBinding: true,
+        allowedDomains: ['api.github.com', 'registry.npmjs.org'],
+      },
+    });
   });
 });

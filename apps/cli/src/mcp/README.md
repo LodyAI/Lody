@@ -106,6 +106,16 @@ Session status, history and Operation help document observation quality, partial
 failures, truncation and pagination so agents can retrieve evidence without
 restarting work. These details stay in help rather than the discovery summaries.
 
+For a busy target, `lody_session_chat` queues by default. An explicit
+`deliveryMode: "steer"` asks the running Agent to redirect its work and can fall
+back to the queue. In a single chat or a batch item, `deliveryMode: "interrupt"`
+requests a stop only for the turn observed in another Session owned by the same
+user. Use it only with permission to stop that work. The follow-up must be durable
+and accepted by the machine first. Earlier inputs keep their position.
+`interrupt_requested` confirms a stop request. The original turn may still be
+finishing or may have ended before the request arrived. `queued` carries no stop confirmation, including on older machines
+that cannot keep the inbox running. Retrying the Operation never repeats a stop.
+
 ## Catalog size
 
 Every Lody-started Agent loads the whole `tools/list`; clients that do not defer MCP
@@ -128,7 +138,7 @@ low-frequency families are action tools
   `arguments.*` path, the action's field summary and the help reminder), and
   `lody_help({command})` returns every action's description and field summary,
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
-  (rename, archive, share, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
+  (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
   `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools
@@ -596,3 +606,31 @@ preflight every contained target before writes or cleanup and recheck each write
 These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
+
+## Hierarchy, standalone creates, and proactive settle
+
+`lody_session_create` maps `standalone: true`, `parentConversationId`, and
+`useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
+contract (rejected both by Zod schemas and `findCreatePlacementConflict`). When
+`parentConversationId` is provided, `resolveAuthorizedCreateParentConversationId`
+resolves selectors, checks `assertSessionManagementAccess` on both the target parent and
+its root (`resolveSessionRootConversationId`), and validates against child Tabs, archived
+parents, self-parenting, and cycles. `standalone: true` skips Role auto-Tab creation,
+writes `parentConversationId: null` and `_lodyStandaloneCreate: true`, finishes the
+Operation immediately once the target input is durable, and alerts the human user on
+completion while leaving `getActiveInvocationContext().sender` author-derived.
+
+`lody_session_manage` adds `set_parent` (single root conversation, using shared
+`validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
+selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
+`snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
+`lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
+`SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
+research and settling finished sub-conversations
+([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

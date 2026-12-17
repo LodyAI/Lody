@@ -40,18 +40,22 @@ cloud dependency. Remote viewing uses an ephemeral Quick Tunnel directly; no
 Worker gateway, custom transport protocol, legacy link mapping, or fallback.
 The two endpoints share forwarding code, never credentials or listeners.
 
-Share creates or reuses the Session's one remote endpoint and copies its
-capability-bearing URL. Anyone with that link may view and interact without
-logging into Lody. Every HTTP request and WebSocket upgrade must authenticate;
-matching Origin or a tokenless Referer is not authorization. A link holder cannot
-create, restore, or retarget a tunnel. Only an authenticated authorized Session
-user can perform those control operations.
+Share creates or reuses the Session's one remote endpoint and copies its clean
+ephemeral Quick Tunnel URL (`https://<random>.trycloudflare.com/...`). Anyone
+with that link may view and interact without logging into Lody; remote Web Quick
+Tunnels do not append a separate URL capability token, whereas local desktop
+proxies and device-preview tunnels continue enforcing endpoint tokens. A link
+holder cannot create, restore, or retarget a tunnel; workspace members control
+Web preview lifecycle through workspace RPC.
 
-Remote control requires the machine's `previewControl` protocol capability v1.
-A dedicated `machine/preview-control` handshake supplies the runtime nonce used
-by signed control proofs; it does not grant access or create an endpoint.
-Keep the general `machine/status` response unchanged for older clients. Machines
-without the capability require an upgrade, not a legacy Preview fallback.
+Under `previewControl` v2, ordinary remote Web preview create, status, and
+revoke run directly over workspace RPC without the `machine/preview-control`
+handshake or Convex proof minting. Destructive `stopProcess: true` revoke,
+simulator/emulator controls, and legacy `previewControl` v1 daemons continue
+using the `machine/preview-control` handshake (with per-machine cached runtime
+nonce) and signed control proofs. Keep the general `machine/status` response
+unchanged for older clients. Machines without `previewControl` v1 require an
+upgrade, not a legacy Preview fallback.
 
 Only exact localhost or literal loopback targets are allowed. Requests remain
 bound to the approved origin. Probe and forwarding use the same literal loopback
@@ -76,13 +80,16 @@ completion waits for actual process exit; cleanup failure is an error. This does
 not promise recovery when the lifecycle child itself is forcibly killed.
 
 Remote state is `creating`, `active`, `closed` (with reason), or `failed`.
-Active requires a successful public HTTP round trip, independently of optional
-annotation. Failures retain their cause; there is no automatic replacement or
-silent transport fallback. One Session serializes creation and closure.
-Foreground Browser status refreshes check public reachability with a bounded
-probe, not child-process liveness. A failed check exposes failure and restore;
-forwarded application 4xx/5xx responses are not tunnel faults. Checks cannot renew
-idle time or overwrite a newer endpoint.
+Active requires a successful public round trip to the proxy's built-in
+`/__lody_preview_health` endpoint, independently of optional annotation and
+without triggering application SSR. Failures retain their cause; there is no
+automatic replacement or silent transport fallback. One Session serializes
+creation and closure. Foreground Browser status refreshes and 1-minute keepalives
+verify public reachability directly against `/__lody_preview_health(?renew=1)`
+over HTTPS (falling back to Machine RPC for older daemons); CLI `getStatus`
+returns in-memory tunnel state immediately without blocking on a public probe.
+Forwarded application 4xx/5xx responses are not tunnel faults. Observational
+checks cannot renew idle time or overwrite a newer endpoint.
 
 Remote idle timeout is one hour. Authorized HTTP requests, application WebSocket
 data, and a foreground remote Browser's low-frequency control heartbeat renew it.
@@ -142,9 +149,10 @@ Evidence: [CLI preview](../apps/cli/src/preview/AGENTS.md),
 
 Startup public-route verification allows up to 90 seconds for a newly allocated
 route to propagate; active-route health checks remain bounded to five seconds.
-DNS publication is an optimization with a ten-second budget, not a requirement
-that local DNS agree with proxy DNS. Persistent local negative answers fall back
-to the authenticated public probe within the original startup deadline.
+DNS publication is an optimization with a three-second budget and progressive
+retry backoff, not a requirement that local DNS agree with proxy DNS. Persistent
+local negative answers fall back to the public `/__lody_preview_health` probe
+within the original startup deadline.
 Default create RPC callers allow eight minutes for acquisition and startup.
 
 During startup, temporary network/host unreachability retries within that same

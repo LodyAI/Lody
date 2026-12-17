@@ -24,7 +24,12 @@ export const AutomaticPairingContextSchema = z
 export type AutomaticPairingContext = z.infer<typeof AutomaticPairingContextSchema>;
 
 type Hint = { workspaceId: string; name: string; genesisHash: string };
-type ApprovableWorkspace = { readonly workspaceId: string; readonly name: string };
+type ApprovableWorkspace = {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly deviceId?: string;
+  readonly admitted?: true;
+};
 /** The relay transports public announcements only. It never receives a pairing code. */
 export interface AutomaticPairingRelay {
   subscribe?(changed: () => void): () => void;
@@ -96,6 +101,8 @@ type RequesterState =
        * retained open request with this deadline is this device's own original. */
       readonly _tag: 'Preparing';
       readonly attempted: boolean;
+      readonly targetOnly?: boolean;
+      readonly fresh?: boolean;
     }
   | {
       readonly _tag: 'Waiting';
@@ -110,7 +117,14 @@ type RequesterState =
   | {
       readonly _tag: 'Terminal';
       /** `revoked` / `removed`: this device's exact access loss for this workspace. */
-      readonly outcome: 'joined' | 'declined' | 'cancelled' | 'expired' | 'revoked' | 'removed';
+      readonly outcome:
+        | 'joined'
+        | 'declined'
+        | 'cancelled'
+        | 'expired'
+        | 'revoked'
+        | 'removed'
+        | 'upgrade-required';
       readonly lookupId?: string;
       readonly attempted: boolean;
     };
@@ -120,6 +134,7 @@ type VerifiedRequest = {
   readonly pairingString: string;
   readonly nativeRequestId: string;
   readonly deviceName: string;
+  readonly requestedAt: number;
   readonly workspaces: readonly ApprovableWorkspace[];
 };
 
@@ -472,6 +487,7 @@ export function makeAutomaticPairingRuntime(options: {
       ...(verified
         ? {
             requestId: verified.nativeRequestId,
+            requestedAt: verified.requestedAt,
             workspaces: verified.workspaces.map((item) => ({ ...item })),
           }
         : {}),
@@ -491,7 +507,14 @@ export function makeAutomaticPairingRuntime(options: {
 
   const settleRequesterTerminal = (
     value: RequesterEntry,
-    outcome: 'joined' | 'declined' | 'cancelled' | 'expired' | 'revoked' | 'removed'
+    outcome:
+      | 'joined'
+      | 'declined'
+      | 'cancelled'
+      | 'expired'
+      | 'revoked'
+      | 'removed'
+      | 'upgrade-required'
   ) => {
     const prev = value.state;
     const lookupId = requesterLookupIdOf(prev);
@@ -510,12 +533,16 @@ export function makeAutomaticPairingRuntime(options: {
     advanceApprover(value, value.state._tag, { _tag: 'Terminal', outcome });
   };
 
+  const isRequesterUpgradeHalted = (state: RequesterState) =>
+    state._tag === 'Terminal' && state.outcome === 'upgrade-required';
+
   const expiresRequester = Effect.fnUntraced(function* (value: RequesterEntry) {
     yield* check();
     // An access loss stays the reported outcome; expiry never relabels it.
     if (
       !isRequesterAdmitted(value.state) &&
       !isRequesterLost(value.state) &&
+      !isRequesterUpgradeHalted(value.state) &&
       (yield* now) >= value.context.expiresAt
     ) {
       settleRequesterTerminal(value, 'expired');
@@ -646,7 +673,59 @@ export function makeAutomaticPairingRuntime(options: {
     return true;
   });
 
+  const stateHaltedForWorkspace = (
+    state: E2eeAccountPairingRequestState | null | undefined,
+    workspaceId: string,
+    genesisHash: string
+  ) => {
+    if (state?.status !== 'upgrade-required') return false;
+    const hasExplicitHalts = state.workspaces.some((w) => w.upgradeRequired);
+    if (hasExplicitHalts) {
+      return state.workspaces.some(
+        (w) =>
+          w.upgradeRequired === true &&
+          (w.workspaceId === workspaceId || w.workspaceId === genesisHash)
+      );
+    }
+    return state.workspaces.some(
+      (w) =>
+        (w.workspaceId === workspaceId || w.workspaceId === genesisHash) &&
+        w.state !== 'joined' &&
+        w.approval !== 'omitted'
+    );
+  };
+
+  const syncPersistedUpgradeHalt = Effect.fnUntraced(function* (value: RequesterEntry) {
+    if (
+      !runtime.accountPairingRequest ||
+      isRequesterAdmitted(value.state) ||
+      isRequesterLost(value.state) ||
+      isRequesterUpgradeHalted(value.state)
+    )
+      return false;
+    const persisted = yield* promise(() => runtime.accountPairingRequest!());
+    if (!persisted) return false;
+    const expectedLookupId = requesterLookupIdOf(value.state);
+    if (expectedLookupId && persisted.lookupId && persisted.lookupId !== expectedLookupId)
+      return false;
+    if (stateHaltedForWorkspace(persisted, value.context.workspaceId, value.context.genesisHash)) {
+      settleRequesterTerminal(value, 'upgrade-required');
+      return true;
+    }
+    return false;
+  });
+
   const requesterTick = Effect.fnUntraced(function* (value: RequesterEntry) {
+    if (
+      (value.state._tag !== 'Terminal' &&
+        value.state._tag !== 'AdmittedSyncing' &&
+        (yield* now) >= value.context.expiresAt) ||
+      (value.state._tag === 'Terminal' &&
+        value.state.outcome === 'expired' &&
+        value.state.attempted)
+    ) {
+      if (yield* syncPersistedUpgradeHalt(value)) return snapshotRequester(value);
+    }
     if (yield* expiresRequester(value)) {
       if (value.state._tag === 'Terminal' && value.state.outcome === 'joined')
         yield* recheckJoined(value);
@@ -669,21 +748,83 @@ export function makeAutomaticPairingRuntime(options: {
     const hint = workspace(value.context.workspaceId);
     if (!hint || hint.genesisHash !== value.context.genesisHash || !runtime.requestAccountPairing)
       return yield* Effect.fail(refuse('pairing-unavailable'));
+    const stateJoinedWorkspace = (state: E2eeAccountPairingRequestState | null | undefined) =>
+      Boolean(
+        state?.workspaces.some(
+          (w) =>
+            (w.workspaceId === hint.workspaceId || w.workspaceId === hint.genesisHash) &&
+            w.state === 'joined'
+        )
+      );
+    const completeJoinedWorkspace = (state: E2eeAccountPairingRequestState) =>
+      Effect.gen(function* () {
+        const lookupId = requesterLookupIdOf(value.state) ?? state.lookupId;
+        toAdmittedSyncing(value);
+        yield* updateKeys(value);
+        if (lookupId) {
+          if (hasPendingApprovedSiblings(state, hint.workspaceId))
+            ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
+          else yield* releaseSettledPartialApproval(lookupId, state);
+        }
+        return snapshotRequester(value);
+      });
     if (value.state._tag === 'Preparing') {
+      let targetOnly = Boolean(value.state.targetOnly);
+      const fresh = Boolean(value.state.fresh);
       if (!value.state.attempted) {
         const retained = yield* promise(
           () => runtime.accountPairingRequest?.() ?? Promise.resolve(null)
         );
+        if (!fresh && retained && retained.status !== 'joined' && stateJoinedWorkspace(retained))
+          return yield* completeJoinedWorkspace(retained);
+        if (retained?.status === 'upgrade-required') {
+          if (stateHaltedForWorkspace(retained, hint.workspaceId, hint.genesisHash)) {
+            settleRequesterTerminal(value, 'upgrade-required');
+            return snapshotRequester(value);
+          }
+          if (retained.lookupId && runtime.cancelAccountPairing) {
+            yield* Effect.result(
+              promise(() => runtime.cancelAccountPairing!({ expectedLookupId: retained.lookupId! }))
+            );
+          }
+          targetOnly = true;
+        }
         if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
-        advanceRequester(value, 'Preparing', { _tag: 'Preparing', attempted: true });
+        advanceRequester(value, 'Preparing', {
+          _tag: 'Preparing',
+          attempted: true,
+          ...(targetOnly ? { targetOnly: true } : {}),
+          ...(fresh ? { fresh: true } : {}),
+        });
       }
       const submitted = yield* promise(() =>
         runtime.requestAccountPairing!({
           expiresAt: value.context.expiresAt,
           preserveExisting: true,
+          primaryWorkspace: {
+            workspaceId: hint.workspaceId,
+            name: hint.name,
+            genesisHash: hint.genesisHash,
+          },
+          ...(targetOnly
+            ? {
+                workspaceId: hint.workspaceId,
+                workspace: {
+                  workspaceId: hint.workspaceId,
+                  name: hint.name,
+                  genesisHash: hint.genesisHash,
+                },
+              }
+            : {}),
         })
       );
       yield* check();
+      if (!fresh && submitted.status !== 'joined' && stateJoinedWorkspace(submitted))
+        return yield* completeJoinedWorkspace(submitted);
+      if (stateHaltedForWorkspace(submitted, hint.workspaceId, hint.genesisHash)) {
+        settleRequesterTerminal(value, 'upgrade-required');
+        return snapshotRequester(value);
+      }
       if (
         submitted.expiresAt !== value.context.expiresAt ||
         submitted.direction !== 'requester-shows' ||
@@ -696,6 +837,36 @@ export function makeAutomaticPairingRuntime(options: {
         yield* Effect.result(
           promise(() => runtime.cancelAccountPairing!({ expectedLookupId: submitted.lookupId! }))
         );
+        if (!targetOnly) {
+          const probe = yield* Effect.result(
+            promise(() =>
+              runtime.requestAccountPairing!({
+                expiresAt: value.context.expiresAt,
+                preserveExisting: true,
+                workspaceId: hint.workspaceId,
+                workspace: {
+                  workspaceId: hint.workspaceId,
+                  name: hint.name,
+                  genesisHash: hint.genesisHash,
+                },
+              })
+            )
+          );
+          if (
+            Result.isSuccess(probe) &&
+            stateHaltedForWorkspace(probe.success, hint.workspaceId, hint.genesisHash)
+          ) {
+            settleRequesterTerminal(value, 'upgrade-required');
+            return snapshotRequester(value);
+          }
+          if (Result.isSuccess(probe) && probe.success.lookupId && runtime.cancelAccountPairing) {
+            yield* Effect.result(
+              promise(() =>
+                runtime.cancelAccountPairing!({ expectedLookupId: probe.success.lookupId! })
+              )
+            );
+          }
+        }
         return yield* Effect.fail(refuse('pairing-unavailable'));
       }
       if (value.state._tag === 'Preparing')
@@ -707,24 +878,19 @@ export function makeAutomaticPairingRuntime(options: {
       yield* announce(value);
       return snapshotRequester(value);
     }
-    if (!(yield* announce(value))) return snapshotRequester(value);
-    if (yield* expiresRequester(value)) return snapshotRequester(value);
     const state = yield* promise(() => runtime.accountPairingRequest!());
     yield* check();
+    if (state && stateJoinedWorkspace(state)) return yield* completeJoinedWorkspace(state);
+    if (stateHaltedForWorkspace(state, hint.workspaceId, hint.genesisHash)) {
+      settleRequesterTerminal(value, 'upgrade-required');
+      return snapshotRequester(value);
+    }
     if (state?.status === 'declined' || state?.status === 'expired') {
       settleRequesterTerminal(value, state.status);
       return snapshotRequester(value);
     }
-    if (state?.workspaces.some((w) => w.workspaceId === hint.workspaceId && w.state === 'joined')) {
-      const lookupId = requesterLookupIdOf(value.state);
-      toAdmittedSyncing(value);
-      yield* updateKeys(value);
-      if (lookupId) {
-        if (hasPendingApprovedSiblings(state, hint.workspaceId))
-          ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
-        else yield* releaseSettledPartialApproval(lookupId, state);
-      }
-    }
+    if (!(yield* announce(value))) return snapshotRequester(value);
+    if (yield* expiresRequester(value)) return snapshotRequester(value);
     return snapshotRequester(value);
   });
 
@@ -786,20 +952,26 @@ export function makeAutomaticPairingRuntime(options: {
     const value = yield* setup.withPermit(
       Effect.gen(function* () {
         for (const other of requesting.values()) {
-          if (
-            other.context.workspaceId !== workspaceId &&
-            !isRequesterAdmitted(other.state) &&
-            !(yield* expiresRequester(other))
-          )
-            return yield* Effect.fail(refuse('pairing-elsewhere'));
+          if (other.context.workspaceId !== workspaceId && !isRequesterAdmitted(other.state)) {
+            if (
+              other.state._tag !== 'Terminal' &&
+              (yield* now) >= other.context.expiresAt &&
+              (yield* syncPersistedUpgradeHalt(other))
+            )
+              continue;
+            if (!(yield* expiresRequester(other)))
+              return yield* Effect.fail(refuse('pairing-elsewhere'));
+          }
         }
         let retained = requesting.get(workspaceId);
+        if (retained) yield* syncPersistedUpgradeHalt(retained);
         if (
           retained &&
           (yield* expiresRequester(retained)) &&
           isRequesterAttempted(retained.state) &&
           !isRequesterAdmitted(retained.state) &&
-          !isRequesterLost(retained.state)
+          !isRequesterLost(retained.state) &&
+          !isRequesterUpgradeHalted(retained.state)
         ) {
           const expectedLookupId = requesterLookupIdOf(retained.state);
           if (expectedLookupId)
@@ -814,6 +986,9 @@ export function makeAutomaticPairingRuntime(options: {
         // A device whose access loss ended its request pairs again only when asked, and
         // then as a new pairing: its retained credential is the revoked one.
         const revoked = retained?.state._tag === 'Terminal' && retained.state.outcome === 'revoked';
+        const fresh =
+          retained?.state._tag === 'Terminal' &&
+          (retained.state.outcome === 'revoked' || retained.state.outcome === 'removed');
         if (
           !retained ||
           (retained.state._tag === 'Terminal' &&
@@ -821,7 +996,11 @@ export function makeAutomaticPairingRuntime(options: {
               retained.state.outcome
             ))
         ) {
-          let initialState: RequesterState = { _tag: 'Preparing', attempted: false };
+          let initialState: RequesterState = {
+            _tag: 'Preparing',
+            attempted: false,
+            ...(fresh ? { fresh: true } : {}),
+          };
           if (runtime.status && !revoked) {
             const currentStatus = yield* Effect.result(promise(() => runtime.status(workspaceId)));
             const loss = Result.isFailure(currentStatus)
@@ -868,7 +1047,17 @@ export function makeAutomaticPairingRuntime(options: {
     if (!runtime.inspectAccountPairing || !runtime.approveAccountPairing) return [];
     const clock = yield* now;
     for (const [id, value] of approving) if (value.context.expiresAt <= clock) approving.delete(id);
-    for (const value of requesting.values()) yield* expiresRequester(value);
+    for (const value of requesting.values()) {
+      if (
+        value.state._tag !== 'Terminal' &&
+        value.state._tag !== 'AdmittedSyncing' &&
+        clock >= value.context.expiresAt
+      ) {
+        const synced = yield* Effect.result(syncPersistedUpgradeHalt(value));
+        if (Result.isFailure(synced) || synced.success) continue;
+      }
+      yield* expiresRequester(value);
+    }
     for (const [id, expiry] of notified) if (expiry <= clock) notified.delete(id);
     const rows = (yield* relay.pending()).slice(0, 10);
     const result: E2eeAutomaticPairingReview[] = [];
@@ -954,12 +1143,16 @@ export function makeAutomaticPairingRuntime(options: {
           pairingString,
           nativeRequestId: preview.requestId,
           deviceName: preview.deviceName,
+          requestedAt: preview.requestedAt,
           workspaces: [
-            { workspaceId: own.workspaceId, name: own.name },
-            ...preview.workspaces
-              .filter((w) => w.workspaceId !== own.workspaceId)
-              .map((w) => ({ workspaceId: w.workspaceId, name: w.name })),
-          ],
+            own,
+            ...preview.workspaces.filter((w) => w.workspaceId !== own.workspaceId),
+          ].map(({ workspaceId, name, deviceId, admitted }) => ({
+            workspaceId,
+            name,
+            ...(deviceId ? { deviceId } : {}),
+            ...(admitted ? { admitted } : {}),
+          })),
         };
         advanceApprover(value, value.state._tag, { _tag: 'Verified', ...verified });
         return reviewApprover(value);

@@ -43,11 +43,12 @@ automatic.
 ## Cloud client releases
 
 [`nightly-cloud.yml`](nightly-cloud.yml) and
-[`release-clients.yml`](release-clients.yml) stage the public cloud client migration.
-The five existing `publish-*.yml` workflows provide commit-pinned single-platform recovery.
-Nightly iOS uses [`publish-ios-native.yml`](publish-ios-native.yml) to archive the
-pinned native iOS client and upload it to TestFlight. Stable iOS recovery retains
-the Capacitor publisher.
+[`release-clients.yml`](release-clients.yml) publish the public cloud clients.
+The five `publish-*.yml` workflows provide commit-pinned single-platform recovery.
+Nightly, Stable/Next, and manual mobile recovery all build and publish the pinned
+native mobile submodules (`apps/mobile/ios` and `apps/mobile/android`): Nightly iOS
+calls [`publish-ios-native.yml`](publish-ios-native.yml), while Stable and manual
+recovery build native iOS and Android directly.
 They remain disabled until `CLIENT_RELEASES_ENABLED=true`. See the
 [integration and cutover guide](../client-releases.md) for A/B dependencies,
 environments, npm OIDC, version reservation and rollback.

@@ -187,6 +187,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: daemon-sea-${{ github.run_id }}-${{ matrix.platform }}
           path: daemon-sea-work/release
           if-no-files-found: error

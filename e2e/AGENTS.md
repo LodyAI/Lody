@@ -6,31 +6,36 @@ also applies.
 ## Runtime boundary
 
 - Application E2E always launches the built OSS desktop through Playwright
-  Electron. A browser-only renderer test belongs in `packages/components`.
-- Build once before a run. Scenarios consume `apps/electron/out/main/index.js`
+  Electron (`@playwright/test`). A browser-only renderer test belongs in
+  `packages/components`.
+- Build once before a run via `pnpm e2e:build` (`apps/electron/scripts/build-e2e-fast.mjs`,
+  content-hash incremental build). Scenarios consume `apps/electron/out/main/index.js`
   and the synced CLI under `apps/electron/resources/cli`; they never rebuild.
 - Use a real Electron main process, preload, renderer, IPC graph, and bundled
-  CLI. Only an external model/provider wire may be simulated.
+  CLI. Only an external model/provider wire may be simulated, via the unified
+  HTTP-controlled `ScriptedAcpServer` (`src/harness/scripted-acp-server.ts` +
+  `fixtures/unified-acp.mjs`).
+- Non-onboarding scenarios launch directly into the workspace (`forceOnboarding: false`)
+  and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge
+  (`window.__LODY_E2E_BRIDGE__`), which delegates to real production atoms/commands.
 - Every run owns a temporary Electron user-data directory, Lody data directory,
-  workspace, artifact directory, and CLI host endpoint. `LODY_E2E=1` and the
-  random TCP port on POSIX or unique named pipe on Windows must travel together
+  workspace, artifact directory, and kernel-assigned loopback CLI host port (or
+  unique Windows named pipe). `LODY_E2E=1` and the host endpoint travel together
   to Electron and all CLI descendants. Never kill or attach to a user's
   existing Lody process.
-- The scenario artifact directory is keyed by stable id, so every retry and
-  every local run shares it. Name a fixture event log or control file there only
-  through `freshScenarioFile`, which removes the previous attempt's copy;
-  otherwise a retry reads stale ACP events and reports a misleading failure.
+- Scenarios run in parallel across isolated Electron workers by default. For
+  sub-2s local iteration, `pnpm e2e:warm` (`LODY_E2E_WARM=1`) reuses a worker-scoped
+  Electron+CLI process across non-`@isolated` specs; mark tests that restart/kill
+  Electron, change theme/shortcuts/onboarding, or install init scripts with `@isolated`.
 - Unpackaged smoke sets the existing dev-only plaintext-auth storage flag in
   that disposable profile to avoid shared macOS Keychain approval dialogs.
   These runs do not establish native Keychain acceptance or packaged auth behavior.
 - An embedding repository may launch its own composition of the same desktop by setting
-  `LODY_E2E_APP_DIR` (a directory with `package.json`, `out/` and `resources/cli/`) and
-  `LODY_E2E_APP_CONFIG` (JSON `{ env, args }` with extra environment and Chromium
-  switches). Unset, the harness
-  launches the OSS build unchanged. Isolation keys always override extra values, and
-  nothing private is named in this repository.
-- Run scenarios serially until every remaining fixed OS endpoint has an
-  explicit shared test binding. Do not raise Cucumber parallelism first.
+  `LODY_E2E_APP_DIR` (a directory with `package.json`, `out/` and `resources/cli/`),
+  `LODY_E2E_APP_CONFIG` (JSON `{ env, args }`), and `LODY_E2E_TARGET` /
+  `LODY_E2E_TARGET_MODULE` (calling `registerPlaywrightDesktopTarget`). Unset, the
+  harness launches the OSS build unchanged. Isolation keys always override extra
+  values, and nothing private is named in this repository.
 - Keep the unpackaged E2E BrowserWindow hidden by default and disable renderer
   background throttling. `LODY_E2E_SHOW_WINDOW=1` opts into visible debugging.
 
@@ -57,8 +62,8 @@ also applies.
 - `@P0` is a short merge-blocking journey. `@P1` is a deeper scheduled or
   labeled journey. `@runtime-none` means no ACP model runtime is needed; it
   does not mean the bundled CLI may be mocked.
-- Do not commit `@wip` scenarios. Keep Gherkin steps thin and put selectors and
-  interaction policy in Page Objects.
+- Do not commit `@wip` scenarios. Keep specs declarative in `src/specs/*.spec.ts`
+  and put reusable selectors and interaction policy in `DesktopApp` or Page Objects.
 - Prefer accessible roles and stable product-owned test ids. Never select by
   generated class names or animation timing.
 - Await observable state or an explicit protocol response. Real sleeps,

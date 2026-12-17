@@ -35,10 +35,13 @@ export interface AttachmentAddMenuMcp {
   };
   disableAll?: {
     active: boolean;
+    label?: string;
+    hint?: string;
     onSelect: () => void;
   };
   footerHint?: string;
   onManageMcp?: () => void;
+  onOpenServer?: (serverId: McpServerId) => void;
   disabled?: boolean;
 }
 
@@ -144,6 +147,7 @@ const styles = stylex.create({
     lineHeight: '1.375',
     color: themeColors.mutedForeground,
   },
+  fullHint: { display: 'block' },
   rowMono: {
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
@@ -445,8 +449,13 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         >
           <span {...stylex.props(styles.rowBody)}>
             <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
-              {t('schedules.mcp.disableAll', 'None (disable external MCP)')}
+              {mcp.disableAll.label ?? t('schedules.mcp.disableAll', 'None (disable external MCP)')}
             </span>
+            {mcp.disableAll.hint ? (
+              <span {...stylex.props(styles.rowDetail, styles.fullHint)}>
+                {mcp.disableAll.hint}
+              </span>
+            ) : null}
           </span>
         </Menu.CheckboxItem>
       ) : null}
@@ -455,6 +464,8 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         <>
           {mcp.servers.map((server) => {
             const missingConnection = !server.connection;
+            const opensServerSettings =
+              missingConnection && !selected.has(server.id) && mcp.onOpenServer !== undefined;
             const description = describeMcpServer(server, i18n.language);
             const detail = missingConnection
               ? t('schedules.mcp.missingConnection', 'No connection configured')
@@ -467,8 +478,14 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
                 checked={selected.has(server.id)}
                 disabled={mcp.disabled}
                 xstyle={isMobile && styles.checkboxMobile}
-                closeOnClick={false}
-                onCheckedChange={(checked) => toggle(server.id, checked === true)}
+                closeOnClick={opensServerSettings}
+                onCheckedChange={(checked) => {
+                  if (opensServerSettings) {
+                    mcp.onOpenServer?.(server.id);
+                    return;
+                  }
+                  toggle(server.id, checked === true);
+                }}
               >
                 <span {...stylex.props(styles.rowBody)}>
                   <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>

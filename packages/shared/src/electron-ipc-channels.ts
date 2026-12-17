@@ -9,6 +9,7 @@ import type {
   ElectronLocalSessionControlResponseEvent,
   ElectronPublicBrowserState,
   ElectronPublicBrowserInteraction,
+  ElectronPublicBrowserFocusEvent,
   ElectronStorageGuardState,
   ElectronUpdaterState,
   ElectronWindowTarget,
@@ -26,17 +27,25 @@ export type IpcPushMap = {
     | { type: 'error'; code: string; message: string };
   'loro.event': LocalLoroDataPlaneServerMessage;
   'loro.status': boolean;
+  'nativeWorkspaceMeta.update': import('./native-workspace-meta-ipc').NativeMetaEvent;
+  'nativeWorkspaceMeta.flock': import('./native-workspace-meta-ipc').NativeFlockEvent;
+  'nativeWorkspaceMeta.doc': import('./native-workspace-meta-ipc').NativeDocEvent;
+  'nativeWorkspaceMeta.docPaths': import('./native-workspace-meta-ipc').NativeDocPathsEvent;
+  'nativeWorkspaceMeta.fileIndex': import('./native-workspace-meta-ipc').NativeFileIndexEvent;
+  'nativeWorkspaceMeta.roost': import('./native-workspace-meta-ipc').NativeRoostEvent;
   'cli.state': ElectronCliState;
   'updater.state': ElectronUpdaterState;
   'storageGuard.state': ElectronStorageGuardState;
   'publicBrowser.state': ElectronPublicBrowserState;
   'publicBrowser.interaction': ElectronPublicBrowserInteraction;
+  'publicBrowser.focus': ElectronPublicBrowserFocusEvent;
   'sessionControl.response': ElectronLocalSessionControlResponseEvent;
   'app.deepLink': string;
   'auth.loginState': ElectronLoginState;
   'app.menuAction': string;
+  'app.previewFocusExit': null;
   'app.fullscreen': boolean;
-  'app.todayCompanionFullscreen': { name: string; fullscreen: boolean };
+  'app.companionFullscreen': { name: string; fullscreen: boolean };
   'app.nativeTheme': 'light' | 'dark';
   'app.globalShortcut': GlobalShortcutTriggeredPayload;
   'app.sessionCompletionClick': SessionCompletionNotificationClickPayload;
@@ -75,17 +84,25 @@ export const IPC_PUSH_CHANNELS = {
   terminalEvent: 'terminal.event',
   loroEvent: 'loro.event',
   loroStatus: 'loro.status',
+  nativeWorkspaceMeta: 'nativeWorkspaceMeta.update',
+  nativeFlockDoc: 'nativeWorkspaceMeta.flock',
+  nativeDoc: 'nativeWorkspaceMeta.doc',
+  nativeDocPaths: 'nativeWorkspaceMeta.docPaths',
+  nativeFileIndex: 'nativeWorkspaceMeta.fileIndex',
+  nativeRoost: 'nativeWorkspaceMeta.roost',
   cliState: 'cli.state',
   updaterState: 'updater.state',
   storageGuardState: 'storageGuard.state',
   publicBrowserState: 'publicBrowser.state',
   publicBrowserInteraction: 'publicBrowser.interaction',
+  publicBrowserFocus: 'publicBrowser.focus',
   sessionControlResponse: 'sessionControl.response',
   appDeepLink: 'app.deepLink',
   authLoginState: 'auth.loginState',
   appMenuAction: 'app.menuAction',
+  appPreviewFocusExit: 'app.previewFocusExit',
   appFullscreen: 'app.fullscreen',
-  appTodayCompanionFullscreen: 'app.todayCompanionFullscreen',
+  appCompanionFullscreen: 'app.companionFullscreen',
   appNativeTheme: 'app.nativeTheme',
   appGlobalShortcut: 'app.globalShortcut',
   appSessionCompletionClick: 'app.sessionCompletionClick',
@@ -121,6 +138,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
   inspect: 'e2ee.inspectClientLoss',
   effects: 'e2ee.clientLossEffects',
 } as const;
+
+export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
 
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);

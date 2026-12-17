@@ -26,8 +26,8 @@ top, square bottom) sitting directly on the bar, or on the composer when the bar
 has nothing to show; never with a gap, and never inside the input area.
 
 Rows are inset tiles without hairline dividers; desktop rows share a 16 px index
-gutter, mobile rows drop it. Actions always end the row and stay on the message line, because a separate action
-line looked detached and cost a full row per item. Mobile rows, and any sheet
+gutter, touch rows drop it. Actions always end the row and stay on the message line, because a separate action
+line looked detached and cost a full row per item. Mobile, native Capacitor (iOS/Android), and coarse-pointer rows — including in wide landscape viewports — as well as any sheet
 narrower than 520 px, fold them into one More button (a real 40 × 36 px box on 36 px touch rows)
 whose menu preserves Steer, move-to-top, details, edit and delete when applicable. One-line
 previews use ellipsis, not `display: -webkit-box`: that display ignores the clamp
@@ -40,9 +40,9 @@ Prior intent:
 
 Queue-bound sends held in memory (`runtime.pendingSends`) while attachments
 prepare render here as local rows (`pending-queue-row.tsx`) after the real items,
-never in `mq` and never in the conversation stream. They are display-only (retry
-and cancel only; no drag, edit or steer) and are hidden by `userTurnId` once the
-real item exists. A failed local row shows its failure reason under its text, so
+never in `mq` and never in the conversation stream. They have no drag or steer
+and are hidden by `userTurnId` once the real item exists; failed local rows and
+failed held queue edits can retry, cancel, or return to the composer for editing. A failed local row shows its failure reason under its text, so
 the sender can see what failed and what to do before choosing Continue sending.
 Continue sending replaces the button with a loading status for at least a short
 interval, so a retry that fails again at once still visibly registers; a

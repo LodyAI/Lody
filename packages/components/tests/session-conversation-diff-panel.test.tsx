@@ -179,4 +179,116 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
     await render({ scope: 'uncommitted', fileProvider: makeProvider(true) });
     expect(container.textContent).toContain('no commits yet');
   });
+
+  it('does not fetch deferred All Changes blobs for collapsed cards until a card is expanded', async () => {
+    const getDiff = vi.fn(async (filePath: string) => ({
+      status: 'ready' as const,
+      path: filePath,
+      oldSnapshot: { kind: 'text' as const, text: 'before\n' },
+      newSnapshot: { kind: 'text' as const, text: 'after\n' },
+    }));
+    const provider = {
+      getAllChangesDiff: async () => ({
+        status: 'ready' as const,
+        base: branchBase,
+        truncated: false,
+        entries: [
+          { path: 'alpha.txt', diff: { status: 'deferred' as const, path: 'alpha.txt' } },
+          { path: 'beta.txt', diff: { status: 'deferred' as const, path: 'beta.txt' } },
+        ],
+      }),
+      getDiff,
+    } as unknown as SessionFileProvider;
+
+    await render({
+      scope: 'branch',
+      filePaths: ['alpha.txt', 'beta.txt'],
+      fileProvider: provider,
+    });
+
+    // Unfocused All Changes starts every card collapsed, so zero per-file blob loads run.
+    expect(getDiff).not.toHaveBeenCalled();
+
+    const betaHeader = [...container.querySelectorAll<HTMLElement>('[role="button"]')].find((el) =>
+      el.textContent?.includes('beta.txt')
+    );
+    expect(betaHeader?.getAttribute('aria-expanded')).toBe('false');
+
+    await act(async () => {
+      betaHeader?.click();
+      await Promise.resolve();
+    });
+
+    // Expanding beta.txt loads only beta.txt; alpha.txt stays collapsed and unloaded.
+    expect(getDiff).toHaveBeenCalledTimes(1);
+    expect(getDiff).toHaveBeenCalledWith('beta.txt', undefined, undefined, {
+      allChangesScope: 'branch',
+    });
+
+    // Switching focusFilePath resets user-expanded overrides across BOTH viewport loading
+    // and card UI state so beta.txt does not stay stranded open while unloaded.
+    const originalScrollTo = HTMLElement.prototype.scrollTo;
+    HTMLElement.prototype.scrollTo = () => {};
+    try {
+      await render({
+        scope: 'branch',
+        filePaths: ['alpha.txt', 'beta.txt'],
+        focusFilePath: 'alpha.txt',
+        fileProvider: provider,
+      });
+    } finally {
+      HTMLElement.prototype.scrollTo = originalScrollTo;
+    }
+    const betaAfterFocus = container.querySelector('[data-diff-path="beta.txt"] [aria-expanded]');
+    const alphaAfterFocus = container.querySelector('[data-diff-path="alpha.txt"] [aria-expanded]');
+    expect(betaAfterFocus?.getAttribute('aria-expanded')).toBe('false');
+    expect(alphaAfterFocus?.getAttribute('aria-expanded')).toBe('true');
+    expect(getDiff).toHaveBeenCalledWith('alpha.txt', undefined, undefined, {
+      allChangesScope: 'branch',
+    });
+  });
+
+  it('refetches All Changes with the same stable provider when refreshToken or changed-file revision advances', async () => {
+    const listeners = new Set<() => void>();
+    const versions = ['v1.txt', 'v2.txt', 'v3.txt'];
+    let index = 0;
+    const stableProvider = {
+      getAllChangesDiff: async () => {
+        const currentPath = versions[Math.min(index, versions.length - 1)]!;
+        index += 1;
+        return {
+          status: 'ready' as const,
+          base: branchBase,
+          truncated: false,
+          entries: [{ path: currentPath, diff: { ...readyEntry.diff, path: currentPath } }],
+        };
+      },
+      subscribeChangedFiles: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    } as unknown as SessionFileProvider;
+
+    await render({
+      scope: 'branch',
+      filePaths: ['v1.txt'],
+      fileProvider: stableProvider,
+      refreshToken: 1,
+    });
+    expect(container.textContent).toContain('v1.txt');
+
+    await render({
+      scope: 'branch',
+      filePaths: ['v1.txt'],
+      fileProvider: stableProvider,
+      refreshToken: 2,
+    });
+    expect(container.textContent).toContain('v2.txt');
+
+    await act(async () => {
+      for (const listener of listeners) listener();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('v3.txt');
+  });
 });

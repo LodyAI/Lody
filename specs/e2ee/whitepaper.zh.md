@@ -61,6 +61,7 @@ Beta MUST 同时支持 macOS、Windows、Linux 桌面、Web、手机（iOS、And
 - **在线状态。** MVP presence 以明文发布白名单字段：machineId、instanceId、sessionId、userId、固定 kind／status 枚举及时间戳（见[基础规范](../e2ee-foundations.zh.md#mvp-presence最小明文owner-已批准2026-10-28)）。
 - **配对请求。** 账号级配对请求中由新设备自报的设备名、服务端按请求 IP 估算的大致位置、请求时间及涉及的工作区；机器配对同样显示按连接 IP 估算的位置（§7）。
 - **工作区与成员资料。** 创建加密工作区时提交的名称与 slug，以及账号目录资料（名称、头像、邀请邮箱）。这些资料不建立账本成员关系或密钥信任。
+- **问题报告诊断。** 桌面用户在加密工作区提交问题报告时，可以在预览后附上原生引擎诊断：计数、事件距今的整分钟数、枚举状态和短代码，不含内容、密钥、token 或 ID。服务端按严格的格式校验，加密工作区不接受其他附件（owner 2026-11-30 批准；[原生引擎 Spec 第 6 节](../native-engine-cloud-e2ee.zh.md#6-明文只在本地新增的泄露面)）。
 - **iroh 公共中继（第三方）。** 在 Lody 自营中继上线前，官方构建使用 n0 的公共中继；它只转发端到端加密流量，但能看到设备传输公钥（iroh EndpointId）、IP 地址以及哪些设备在通信（见[基础规范](../e2ee-foundations.zh.md#首选通道iroh)）。
 
 ## 2. 密钥体系

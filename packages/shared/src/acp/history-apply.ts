@@ -956,8 +956,61 @@ const mergeToolCallMessage = (
         ? incoming.schedulingTimeZone
         : prev.schedulingTimeZone,
     recordedAtMs: prev.recordedAtMs ?? incoming.recordedAtMs,
+    ...(prev.startedAtMs !== undefined || incoming.startedAtMs !== undefined
+      ? { startedAtMs: prev.startedAtMs ?? incoming.startedAtMs }
+      : {}),
+    ...(prev.endedAtMs !== undefined || incoming.endedAtMs !== undefined
+      ? { endedAtMs: prev.endedAtMs ?? incoming.endedAtMs }
+      : {}),
     toolName: incoming.toolName ?? prev.toolName,
     activityKind: incoming.activityKind !== undefined ? incoming.activityKind : prev.activityKind,
+  };
+};
+
+const isTerminalToolStatus = (status: ToolCallMessage['status'] | undefined): boolean =>
+  status === 'completed' || status === 'failed';
+
+/**
+ * Latch live wall-clock execution bounds on a tool call without contaminating
+ * offline external-history imports or counting pre-approval `pending` waits.
+ */
+const stampLiveToolCallTiming = (
+  prev: ToolCallMessage | undefined,
+  current: ToolCallMessage,
+  nowMs: number | undefined
+): ToolCallMessage => {
+  if (nowMs === undefined || !Number.isFinite(nowMs)) {
+    return current;
+  }
+  const status = current.status || 'pending';
+  const unresolvedPermission = Boolean(
+    current.permissionRequest && current.permissionRequest.outcome === undefined
+  );
+  let startedAtMs = prev?.startedAtMs ?? current.startedAtMs;
+  let endedAtMs = prev?.endedAtMs ?? current.endedAtMs;
+
+  if (status === 'in_progress' && !unresolvedPermission && startedAtMs === undefined) {
+    startedAtMs = nowMs;
+  } else if (isTerminalToolStatus(status)) {
+    if (startedAtMs === undefined) {
+      startedAtMs = nowMs;
+    }
+    if (!isTerminalToolStatus(prev?.status) || endedAtMs === undefined) {
+      endedAtMs = Math.max(startedAtMs, nowMs);
+    }
+  }
+
+  if (endedAtMs !== undefined && startedAtMs !== undefined && endedAtMs < startedAtMs) {
+    endedAtMs = startedAtMs;
+  }
+
+  if (startedAtMs === current.startedAtMs && endedAtMs === current.endedAtMs) {
+    return current;
+  }
+  return {
+    ...current,
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(endedAtMs !== undefined ? { endedAtMs } : {}),
   };
 };
 
@@ -1366,6 +1419,11 @@ export type ApplyNotificationOnHistoryOptions = {
   createId?: () => string;
   now?: () => string;
   targetAssistantEntryId?: string;
+  /**
+   * Stamp write-once `startedAtMs` / `endedAtMs` on live streaming tool calls.
+   * Disabled by default so offline external-history replay stays deterministic.
+   */
+  stampToolTimings?: boolean;
 };
 
 /**
@@ -1381,6 +1439,7 @@ class NotificationOnHistoryApplier {
   private readonly createId: () => string;
   private readonly now: () => string;
   private readonly targetAssistantEntryId: string | undefined;
+  private readonly stampToolTimings: boolean;
 
   private readonly parsedItemsByEntryIndex: Array<MessageContent[] | null>;
   private readonly toolCallEntryIndexById = new Map<string, number | null>();
@@ -1399,6 +1458,7 @@ class NotificationOnHistoryApplier {
     this.createId = options.createId ?? defaultCreateId;
     this.now = options.now ?? (() => new Date().toISOString());
     this.targetAssistantEntryId = options.targetAssistantEntryId;
+    this.stampToolTimings = options.stampToolTimings === true;
     this.parsedItemsByEntryIndex = Array.from({ length: history.length }, () => null);
   }
 
@@ -1631,8 +1691,12 @@ class NotificationOnHistoryApplier {
         const previous = run.items[index];
         const tool = previous?.type === 'tool_call' ? previous : undefined;
         const incoming = this.stampSchedulingToolCall(buildToolCallMessageForHistory(update, tool));
+        const merged = this.applyLiveToolTiming(
+          tool,
+          tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming
+        );
         const content: Extract<SubagentRunItem, { type: 'tool_call' }> = {
-          ...(tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming),
+          ...merged,
           ...(identity.nativeTurnId !== undefined ? { nativeTurnId: identity.nativeTurnId } : {}),
           ...(identity.messageId !== undefined ? { messageId: identity.messageId } : {}),
         };
@@ -1993,6 +2057,14 @@ class NotificationOnHistoryApplier {
     this.changed = true;
   }
 
+  private applyLiveToolTiming(
+    prev: ToolCallMessage | undefined,
+    current: ToolCallMessage
+  ): ToolCallMessage {
+    if (!this.stampToolTimings) return current;
+    return stampLiveToolCallTiming(prev, current, Date.parse(this.now()));
+  }
+
   private upsertToolCall(entryIndex: number, incoming: ToolCallMessage, replaceContent = false) {
     const entry = this.history[entryIndex];
     if (!entry) return;
@@ -2003,12 +2075,15 @@ class NotificationOnHistoryApplier {
     );
     if (toolIndex >= 0) {
       const prevTool = items[toolIndex] as ToolCallMessage;
-      items[toolIndex] = mergeToolCallMessage(prevTool, incoming, replaceContent);
+      items[toolIndex] = this.applyLiveToolTiming(
+        prevTool,
+        mergeToolCallMessage(prevTool, incoming, replaceContent)
+      );
       this.changed = true;
       return;
     }
 
-    items.push({
+    const inserted = this.applyLiveToolTiming(undefined, {
       ...incoming,
       ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
       status: incoming.status || 'pending',
@@ -2018,6 +2093,7 @@ class NotificationOnHistoryApplier {
           })
         : undefined,
     });
+    items.push(inserted);
     this.changed = true;
   }
 
@@ -2201,6 +2277,7 @@ export type ApplyMessageContentsBatchOptions = {
   now?: () => string;
   targetAssistantEntryId?: string;
   model?: ModelInfo;
+  stampToolTimings?: boolean;
 };
 
 export const applyMessageContentsBatch = (
@@ -2390,9 +2467,12 @@ export const applyMessageContentsBatch = (
     );
     if (toolIndex >= 0) {
       const prevTool = state.items[toolIndex] as ToolCallMessage;
-      state.items[toolIndex] = mergeToolCallMessage(prevTool, incoming);
+      const merged = mergeToolCallMessage(prevTool, incoming);
+      state.items[toolIndex] = options.stampToolTimings
+        ? stampLiveToolCallTiming(prevTool, merged, Date.parse(now()))
+        : merged;
     } else {
-      state.items.push({
+      const inserted: ToolCallMessage = {
         ...incoming,
         ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
         status: incoming.status || 'pending',
@@ -2401,7 +2481,12 @@ export const applyMessageContentsBatch = (
               kind: (incoming.kind ?? undefined) as ToolKind | null | undefined,
             })
           : undefined,
-      });
+      };
+      state.items.push(
+        options.stampToolTimings
+          ? stampLiveToolCallTiming(undefined, inserted, Date.parse(now()))
+          : inserted
+      );
     }
     state.dirty = true;
   };

@@ -10,7 +10,7 @@ import { TodayView } from './today-view';
 export function TodayPage(props: {
   memberId?: string;
   anchorDate?: string;
-  focus?: string;
+  focus?: import('@lody/shared').TodayFocus;
   onMobileBack?: () => void;
 }) {
   const navigate = useNavigate();

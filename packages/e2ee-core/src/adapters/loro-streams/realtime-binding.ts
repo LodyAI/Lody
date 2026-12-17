@@ -15,6 +15,7 @@ import {
   openRpcResponseContent,
   sealRpcRequestContent,
   sealRpcResponseContent,
+  sealNotificationContent,
 } from '../../internal/content/realtime';
 
 /** Scoped opaque RPC crypto for trusted hosts. The caller supplies an independently
@@ -81,7 +82,12 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
     Effect.acquireUseRelease(input.readEpochKey(epoch), work, (key) =>
       Effect.sync(() => disposeEpochKey(key))
     );
-  const seal = (plaintext: Uint8Array, purpose: 'request' | 'response', epoch?: number) =>
+  const seal = (
+    plaintext: Uint8Array,
+    purpose: 'request' | 'response' | 'notification',
+    epoch?: number,
+    additionalData?: Uint8Array
+  ) =>
     lease(
       Effect.acquireUseRelease(
         Effect.sync(() => Uint8Array.from(plaintext)),
@@ -100,7 +106,11 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
               )
             );
             const frame = yield* withKey(selected, (epochKey) =>
-              (purpose === 'request' ? sealRpcRequestContent : sealRpcResponseContent)({
+              (purpose === 'request'
+                ? sealRpcRequestContent
+                : purpose === 'notification'
+                  ? sealNotificationContent
+                  : sealRpcResponseContent)({
                 scope: {
                   genesis: hex(input.genesis.toBytes()),
                   resource: input.resource,
@@ -110,6 +120,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
                 signer,
                 registeredSigningKey,
                 plaintext: owned,
+                ...(additionalData ? { additionalData } : {}),
               })
             );
             const latest = yield* current();
@@ -174,6 +185,12 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
     sealRequest: (plaintext: Uint8Array) => seal(plaintext, 'request'),
     /** Seal purpose 9 at the original request epoch; incompatible rotation refuses. */
     sealResponse: (plaintext: Uint8Array, epoch: number) => seal(plaintext, 'response', epoch),
+    /** Seal a push-notification frame (purpose 11) at the current epoch. Only a binding created
+     * for the resource `notification` may call it; the relay sees ciphertext only. */
+    sealNotification: (plaintext: Uint8Array, additionalData: Uint8Array) =>
+      input.resource === 'notification'
+        ? seal(plaintext, 'notification', undefined, additionalData)
+        : Effect.fail(fail()),
     /** Authenticate current purpose 8; returned plaintext is caller-owned and must be wiped. */
     openRequest: (frame: Uint8Array) => open(frame, 'request'),
     /** Authenticate purpose 9 against the original target signer (deviceId hex) and epoch, still currently valid. */

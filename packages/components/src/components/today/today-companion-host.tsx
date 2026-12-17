@@ -87,7 +87,7 @@ export function TodayCompanionHost() {
   }, [store]);
 
   if (!companion) return null;
-  return <BoundTodayCompanion companion={companion} />;
+  return <BoundTodayCompanion key={companion.name} companion={companion} />;
 }
 
 function BoundTodayCompanion({ companion }: { companion: Companion }) {

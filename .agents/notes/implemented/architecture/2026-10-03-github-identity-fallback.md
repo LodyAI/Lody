@@ -19,7 +19,7 @@ writes. Production GitHub and Windows end-to-end behavior remain unverified.
 
 The [draft contract](../../../../specs/github-identity-fallback.md) replaces the
 fail-closed-on-policy-outage decision in
-[policy recovery](../bug-fix/2026-10-01-github-policy-recovery.md).
+policy recovery.
 Lower-priority credentials may have broader rights. This is the requested
 availability policy, not evidence that the original identity-service fault is fixed.
 Machine eligibility still comes from matching trusted conversation/machine owners;

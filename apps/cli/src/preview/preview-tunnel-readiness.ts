@@ -1,246 +1,146 @@
+import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import {
-  buildManagedPreviewViewerUrl,
-  setPreviewQueryParamInUrl,
-  type PreviewTarget,
-} from '@lody/shared';
+import { PREVIEW_HEALTH_PATH } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
-import { waitForPreviewDns, waitForPreviewRetry } from './preview-tunnel-dns';
 
-// Fresh Quick Tunnel routes can take over a minute to accept TLS after allocation.
-const TUNNEL_ROUND_TRIP_TIMEOUT_MS = 90_000;
-const TUNNEL_HEALTH_TIMEOUT_MS = 5_000;
-const TUNNEL_ROUND_TRIP_MAX_REDIRECTS = 5;
-
+export const DNS_PUBLICATION_BUDGET_MS = 1_500;
 export const VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER = 'x-lody-preview-runtime';
 export const VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION = 'visual-annotation-v1';
 export const PREVIEW_PROXY_RESPONSE_HEADER = 'x-lody-preview-proxy';
 export const PREVIEW_PROXY_RESPONSE_VERSION = '1';
 export const PREVIEW_PROBE_HEADER = 'x-lody-preview-probe';
+const TIMEOUT_MS = 90_000;
+const DELAYS = [50, 100, 150, 250, 400];
+const TRANSIENT =
+  /^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNRESET|ECONNREFUSED|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/;
+const FAIL_PREFIX = 'Preview public route round-trip failed for ';
 
-// Fetch messages can contain credentials. Inspect bounded causes/aggregate
-// branches, retaining only errno codes and validated connection addresses.
-function networkFailures(error: unknown) {
-  const failures: Array<{ code: string; address?: string }> = [];
+function waitRetry(sig: AbortSignal, attempt: number): Promise<void> {
+  sig.throwIfAborted();
+  return new Promise((res, rej) => {
+    const onAb = () => (clearTimeout(t), rej(sig.reason));
+    const t = setTimeout(
+      () => (sig.removeEventListener('abort', onAb), res()),
+      DELAYS[Math.min(attempt, DELAYS.length - 1)] ?? 400
+    );
+    sig.addEventListener('abort', onAb, { once: true });
+  });
+}
+function inspectError(err: unknown) {
+  const list: Array<{ code: string; addr?: string }> = [];
   const seen = new Set<unknown>();
-  const pending: unknown[] = [error];
+  const q: unknown[] = [err];
   let complete = true;
-  while (pending.length && seen.size < 32) {
-    const current = pending.shift();
-    if (!(current instanceof Error) || seen.has(current)) continue;
-    seen.add(current);
-    if (
-      'code' in current &&
-      typeof current.code === 'string' &&
-      /^[A-Z0-9_]{1,80}$/.test(current.code)
-    ) {
-      const address =
-        'address' in current &&
-        typeof current.address === 'string' &&
-        !current.address.includes('%') &&
-        isIP(current.address)
-          ? current.address
-          : undefined;
-      failures.push({ code: current.code, address });
+  while (q.length && seen.size < 32) {
+    const cur = q.shift();
+    if (!(cur instanceof Error) || seen.has(cur)) continue;
+    seen.add(cur);
+    const code = 'code' in cur && typeof cur.code === 'string' ? cur.code : '';
+    if (/^[A-Z0-9_]{1,80}$/.test(code)) {
+      const a = 'address' in cur && typeof cur.address === 'string' ? cur.address : '';
+      list.push({ code, addr: a && !a.includes('%') && isIP(a) ? a : undefined });
     }
-    if (current.cause !== undefined) pending.push(current.cause);
-    if (current instanceof AggregateError) {
-      if (current.errors.length > 32) complete = false;
-      pending.push(...current.errors.slice(0, 32));
+    if (cur.cause !== undefined) q.push(cur.cause);
+    if (cur instanceof AggregateError) {
+      if (cur.errors.length > 32) complete = false;
+      q.push(...cur.errors.slice(0, 32));
     }
   }
-  return { failures, complete: complete && pending.length === 0 };
+  const codes =
+    list.map((f) => (f.addr ? `${f.code} (IPv${isIP(f.addr)} ${f.addr})` : f.code)).join(' -> ') ||
+    'network error (no code)';
+  return {
+    codes,
+    transient:
+      complete && !q.length && list.length > 0 && list.every((f) => TRANSIENT.test(f.code)),
+  };
 }
-
-function networkErrorCodes(error: unknown): string {
-  return (
-    networkFailures(error)
-      .failures.map(({ code, address }) =>
-        address ? `${code} (IPv${isIP(address)} ${address})` : code
-      )
-      .join(' -> ') || 'network error (no code)'
-  );
-}
-
-function isTransientNetworkError(error: unknown): boolean {
-  const { failures, complete } = networkFailures(error);
-  return (
-    complete &&
-    failures.length > 0 &&
-    failures.every(({ code }) =>
-      [
-        'ENOTFOUND',
-        'EAI_AGAIN',
-        'ENETUNREACH',
-        'EHOSTUNREACH',
-        'ECONNRESET',
-        'ECONNREFUSED',
-        'ETIMEDOUT',
-        'UND_ERR_CONNECT_TIMEOUT',
-        'UND_ERR_SOCKET',
-      ].includes(code)
-    )
-  );
-}
-
-async function fetchReadyRoute(
-  url: URL,
-  signal: AbortSignal,
-  fetcher: typeof fetch,
-  waitForPropagation: boolean,
-  observe: (outcome: string, completed: boolean) => void
-): Promise<Response> {
-  while (true) {
-    signal.throwIfAborted();
-    observe('request pending', false);
-    try {
-      const response = await fetcher(url, {
-        method: 'GET',
-        headers: { accept: 'text/html', [PREVIEW_PROBE_HEADER]: '1' },
-        redirect: 'manual',
-        signal,
-      });
-      observe(
-        `HTTP ${response.status}; proxyMarker=${response.headers.get(PREVIEW_PROXY_RESPONSE_HEADER) === PREVIEW_PROXY_RESPONSE_VERSION}; cloudflare=${response.headers.get('server') === 'cloudflare'}`,
-        true
-      );
-      if (
-        !waitForPropagation ||
-        response.headers.get(PREVIEW_PROXY_RESPONSE_HEADER) === PREVIEW_PROXY_RESPONSE_VERSION ||
-        response.headers.get('server') !== 'cloudflare' ||
-        ![502, 503, 530].includes(response.status)
-      )
-        return response;
-      await response.body?.cancel();
-    } catch (error) {
-      signal.throwIfAborted();
-      observe(networkErrorCodes(error), true);
-      if (!waitForPropagation || !isTransientNetworkError(error)) throw error;
+async function waitForDns(host: string, sig: AbortSignal) {
+  sig.throwIfAborted();
+  const resolver = new Resolver({ timeout: 1_500, tries: 1 });
+  const budget = new AbortController();
+  const dnsSig = AbortSignal.any([sig, budget.signal]);
+  const t = setTimeout(() => budget.abort(), DNS_PUBLICATION_BUDGET_MS);
+  const cancel = () => resolver.cancel();
+  dnsSig.addEventListener('abort', cancel, { once: true });
+  try {
+    for (let i = 0; ; i += 1) {
+      dnsSig.throwIfAborted();
+      try {
+        if ((await resolver.resolve4(host)).length) return;
+      } catch (e) {
+        dnsSig.throwIfAborted();
+        const c = e instanceof Error && 'code' in e ? String(e.code) : '';
+        if (c !== 'ENOTFOUND' && c !== 'ENODATA') return;
+      }
+      await waitRetry(dnsSig, i);
     }
-    await waitForPreviewRetry(signal);
+  } catch (err) {
+    sig.throwIfAborted();
+    if (!budget.signal.aborted) throw err;
+  } finally {
+    clearTimeout(t);
+    dnsSig.removeEventListener('abort', cancel);
+    resolver.cancel();
   }
 }
-
-const isRedirectResponse = (response: Response): boolean =>
-  response.status >= 300 && response.status < 400;
-
 export async function verifyPreviewTunnelRoundTrip(args: {
   publicUrl: string;
-  target: PreviewTarget;
   signal?: AbortSignal;
   fetch?: typeof fetch;
-  mode?: 'readiness' | 'health';
   registered?: Promise<void>;
-  onDiagnostic?: (message: string) => void;
-}): Promise<void> {
-  const gateway = new URL(args.publicUrl);
-  const initialViewerUrl = buildManagedPreviewViewerUrl(gateway, args.target);
-  const authorizationParams = [...gateway.searchParams.entries()];
-  const controller = new AbortController();
-  const startedAt = performance.now();
-  let attempts = 0;
-  let lastOutcome = 'none';
-  let pending = false;
-  const diagnostic = () =>
-    `attempts=${attempts}; elapsedMs=${Math.round(performance.now() - startedAt)}; pending=${pending}; lastOutcome=${lastOutcome}`;
-  const observe = (outcome: string, completed: boolean) => {
-    pending = !completed;
-    if (completed) lastOutcome = outcome;
-    else attempts += 1;
-    args.onDiagnostic?.(`${args.mode ?? 'readiness'} host=${gateway.host}; ${diagnostic()}`);
-  };
-  const waitForPropagation = args.mode !== 'health';
-  const timeoutMs = waitForPropagation ? TUNNEL_ROUND_TRIP_TIMEOUT_MS : TUNNEL_HEALTH_TIMEOUT_MS;
-  const timeout = setTimeout(() => {
-    controller.abort(new Error(`Preview public route round-trip exceeded ${timeoutMs} ms limit`));
-  }, timeoutMs);
-  timeout.unref?.();
-  const signal = args.signal
-    ? AbortSignal.any([controller.signal, args.signal])
-    : controller.signal;
-
-  let viewerUrl = initialViewerUrl;
+}) {
+  const gw = new URL(args.publicUrl);
+  const url = Object.assign(new URL(PREVIEW_HEALTH_PATH, gw.origin), { search: gw.search });
+  const ac = new AbortController();
+  const t = setTimeout(
+    () => ac.abort(new Error(`Preview public route round-trip exceeded ${TIMEOUT_MS} ms limit`)),
+    TIMEOUT_MS
+  ).unref?.();
+  const sig = args.signal ? AbortSignal.any([ac.signal, args.signal]) : ac.signal;
+  const fetcher = args.fetch ?? fetch;
+  const fail = (d: string, cause?: unknown) =>
+    new Error(`${FAIL_PREFIX}${url.host}: ${d}`, cause ? { cause } : undefined);
   try {
-    if (waitForPropagation && gateway.hostname.endsWith('.trycloudflare.com')) {
-      signal.throwIfAborted();
-      let abort = () => {};
-      const aborted = new Promise<never>((_resolve, reject) => {
-        abort = () => reject(signal.reason);
-      });
-      signal.addEventListener('abort', abort, { once: true });
-      try {
-        await Promise.race([
-          Promise.all([
-            args.registered,
-            waitForPreviewDns(gateway.hostname, signal, args.onDiagnostic),
-          ]),
-          aborted,
-        ]);
-      } finally {
-        signal.removeEventListener('abort', abort);
-      }
-      signal.throwIfAborted();
-    }
-    for (
-      let redirectCount = 0;
-      redirectCount <= TUNNEL_ROUND_TRIP_MAX_REDIRECTS;
-      redirectCount += 1
-    ) {
-      let response: Response;
-      try {
-        response = await fetchReadyRoute(
-          viewerUrl,
-          signal,
-          args.fetch ?? fetch,
-          waitForPropagation,
-          observe
-        );
-      } catch (error) {
-        throw new Error(
-          `Preview public route round-trip failed for ${initialViewerUrl.host}: ${signal.aborted ? formatErrorMessage(signal.reason) : networkErrorCodes(error)}; ${diagnostic()}`,
-          { cause: error }
-        );
-      }
-
-      if (response.headers.get(PREVIEW_PROXY_RESPONSE_HEADER) === PREVIEW_PROXY_RESPONSE_VERSION) {
-        await response.body?.cancel();
-        return;
-      }
-
-      if (isRedirectResponse(response)) {
-        const location = response.headers.get('location');
-        await response.body?.cancel();
-        if (!location) {
-          throw new Error(
-            `Preview public route round-trip failed for ${initialViewerUrl.host}: HTTP ${response.status} omitted the redirect location`
-          );
-        }
-        if (redirectCount === TUNNEL_ROUND_TRIP_MAX_REDIRECTS) {
-          throw new Error(
-            `Preview public route round-trip failed for ${initialViewerUrl.host}: too many redirects`
-          );
-        }
-        let redirected = new URL(location, viewerUrl);
-        if (redirected.origin !== initialViewerUrl.origin) {
-          throw new Error(
-            `Preview public route round-trip failed for ${initialViewerUrl.host}: redirect left the isolated preview origin`
-          );
-        }
-        for (const [name, value] of authorizationParams) {
-          redirected = setPreviewQueryParamInUrl(redirected, name, value);
-        }
-        viewerUrl = redirected;
-        continue;
-      }
-
-      await response.body?.cancel();
-      throw new Error(
-        `Preview public route round-trip failed for ${initialViewerUrl.host}: HTTP ${response.status} did not return the preview proxy marker.`
+    if (gw.hostname.endsWith('.trycloudflare.com')) {
+      sig.throwIfAborted();
+      let onAb = () => {};
+      const ab = new Promise<never>((_r, rej) =>
+        sig.addEventListener('abort', (onAb = () => rej(sig.reason)), { once: true })
       );
+      await Promise.race([
+        Promise.all([args.registered, waitForDns(gw.hostname, sig)]),
+        ab,
+      ]).finally(() => sig.removeEventListener('abort', onAb));
+      sig.throwIfAborted();
+    }
+    let last = '';
+    const headers = { accept: 'application/json', [PREVIEW_PROBE_HEADER]: '1' };
+    for (let i = 0; ; i += 1) {
+      try {
+        if (i > 0) await waitRetry(sig, i - 1);
+        sig.throwIfAborted();
+        const res = await fetcher(url, { method: 'GET', headers, redirect: 'manual', signal: sig });
+        const ok =
+          res.headers.get(PREVIEW_PROXY_RESPONSE_HEADER) === PREVIEW_PROXY_RESPONSE_VERSION;
+        const cf = res.headers.get('server') === 'cloudflare';
+        last = `HTTP ${res.status}`;
+        await res.body?.cancel();
+        if (ok) return;
+        if (!cf || ![502, 503, 530].includes(res.status))
+          throw fail(`HTTP ${res.status} did not return the preview proxy marker.`);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith(FAIL_PREFIX)) throw err;
+        const { codes, transient } = inspectError(err);
+        if (sig.aborted || !transient) {
+          const reason = sig.aborted ? formatErrorMessage(sig.reason) : codes;
+          throw fail(last ? `${reason} (${last})` : reason, err);
+        }
+        last = codes;
+      }
     }
   } finally {
-    clearTimeout(timeout);
-    // A failed registration also cancels any DNS query still running in parallel.
-    controller.abort();
+    clearTimeout(t);
+    ac.abort();
   }
 }

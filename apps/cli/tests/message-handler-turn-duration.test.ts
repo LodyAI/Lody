@@ -18,13 +18,14 @@ import {
   getSessionRoomId,
   type ACPSessionId,
   type AcpConfigOptionValue,
+  type AgentConfigId,
   type ModelInfo,
   type SessionHistoryInput,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
 
-import { MessageHandler } from '../src/lib/message-handler';
+import { MessageHandler, resolveEffectiveAcpAgentConfigId } from '../src/lib/message-handler';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { SessionManager } from '../src/session/session-manager';
@@ -666,6 +667,45 @@ describe('MessageHandler Claude Fable Fast mode compatibility', () => {
     });
 
     expect(setSessionConfigOption).toHaveBeenCalledWith('acp-session-1', 'fast', value);
+  });
+});
+
+describe('resolveEffectiveAcpAgentConfigId', () => {
+  it('prefers explicit override > null > mounted live identity > persisted session meta', () => {
+    const oldId = 'cfg-a' as AgentConfigId;
+    const newId = 'cfg-b' as AgentConfigId;
+    expect(
+      resolveEffectiveAcpAgentConfigId({
+        override: newId,
+        hasLiveIdentity: true,
+        liveAgentConfigId: oldId,
+        metaAgentConfigId: oldId,
+      })
+    ).toBe(newId);
+    expect(
+      resolveEffectiveAcpAgentConfigId({
+        override: null,
+        hasLiveIdentity: true,
+        liveAgentConfigId: oldId,
+        metaAgentConfigId: oldId,
+      })
+    ).toBeUndefined();
+    expect(
+      resolveEffectiveAcpAgentConfigId({
+        override: undefined,
+        hasLiveIdentity: true,
+        liveAgentConfigId: newId,
+        metaAgentConfigId: oldId,
+      })
+    ).toBe(newId);
+    expect(
+      resolveEffectiveAcpAgentConfigId({
+        override: undefined,
+        hasLiveIdentity: false,
+        liveAgentConfigId: newId,
+        metaAgentConfigId: oldId,
+      })
+    ).toBe(oldId);
   });
 });
 

@@ -37,4 +37,4 @@ Roost 投影未知且无目标时，首次扫描四页耗时 5.45–5.47 秒，�
 - [Backend 与 GC 接入](../../../../apps/cli/tests/session-history-targeted-write.test.ts)：经过 SessionDocument 和 MessageHandler 检查旧目标及原地清除。
 - [Native 契约](../../../../apps/cli/tests/roost-session-backend-contract.test.ts)：覆盖投影、回查、编辑、复制、重开，以及内容和 generation 并发变化。
 
-桌面验证使用真实 Electron、bundled CLI 和外部合成 ACP Agent。完成 23 个回合后，位于最新 40 条消息之前的目标仍保护 Agent，较新的无目标对照会话被回收；通过 UI 清除目标后，原 Agent 随之回收。隔离测试进程使用 1000ms 空闲超时和 250ms 扫描间隔。[目标控制场景](../../../../e2e/src/features/session-goal.feature)覆盖目标的界面操作。
+桌面验证使用真实 Electron、bundled CLI 和外部合成 ACP Agent。完成 23 个回合后，位于最新 40 条消息之前的目标仍保护 Agent，较新的无目标对照会话被回收；通过 UI 清除目标后，原 Agent 随之回收。隔离测试进程使用 1000ms 空闲超时和 250ms 扫描间隔。[目标控制场景](../../../../e2e/src/specs/session-goal.spec.ts)覆盖目标的界面操作。

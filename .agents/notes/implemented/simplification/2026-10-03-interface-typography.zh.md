@@ -18,7 +18,7 @@ Appearance 原本已经改变消息正文和文档基准，但固定的 primitiv
 ## 决策
 
 扩展[五档交互](2026-09-19-conversation-font-size-tiers.zh.md)，替换
-[消息字号比例](2026-09-14-conversation-font-size-scale.zh.md)中独立的输出公式。
+消息字号比例中独立的输出公式。
 当前意图见[界面文字 Spec](../../../../specs/interface-typography.zh.md)，状态为 draft，
 并未标记人工批准。
 

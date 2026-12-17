@@ -6,10 +6,12 @@ import {
   deriveXWingPublicKey,
   openDeviceKeySigner,
 } from '@lody/e2ee-core/internal';
-import { verifySignature, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
-import { type DeviceSigner } from '@lody/e2ee-core';
-import { nativeDeviceSigner } from '@lody/e2ee-core/services';
-import { labPossessionMessage } from './credentials';
+import { type DeviceKeySigner } from '@lody/e2ee-core/protocol';
+import {
+  LAB_POSSESSION_DOMAIN,
+  labPossessionMessage,
+  verifyLabPossessionSignature,
+} from './credentials';
 
 export class LabDeviceError extends Data.TaggedError('LabDeviceError')<{
   readonly code: 'invalid-fixture' | 'native-crypto';
@@ -33,7 +35,8 @@ const fixtureSeeds = new WeakMap<
 
 /** Synthetic fixture only. Caller owns native handles; WebCrypto has no key close
  * or revocation API. Exportable fixture keys are not a platform custody contract. */
-export interface DemoDevice extends DeviceSigner {
+export interface DemoDevice {
+  readonly publicKey: Bytes.SigningPublicKey;
   readonly enc: Bytes.EncryptionPublicKey;
   readonly signing: CryptoKeyPair;
   readonly encryption: CryptoKeyPair;
@@ -49,7 +52,7 @@ async function device(
   encryptionSeed: Uint8Array,
   signatureSeed: Uint8Array
 ): Promise<DemoDevice> {
-  const signer = ok(nativeDeviceSigner(ok(Bytes.signingPublicKey(publicKey)), signing.privateKey));
+  const transportPublicKey = ok(Bytes.signingPublicKey(publicKey));
   const opened = await Effect.runPromise(
     Effect.mapError(
       openDeviceKeySigner({
@@ -61,7 +64,7 @@ async function device(
     )
   );
   const out = Object.freeze({
-    ...signer,
+    publicKey: transportPublicKey,
     enc: ok(Bytes.encryptionPublicKey(enc)),
     signing: Object.freeze({ ...signing }),
     encryption: Object.freeze({ ...encryption }),
@@ -217,17 +220,18 @@ export function importDevice(raw: string) {
 export function possessionProof(account: string, value: DemoDevice, nonce: string) {
   return Effect.flatMap(
     Effect.fromResult(labPossessionMessage(account, value.publicKey, nonce)),
-    value.sign
+    (message) => value.ledgerSigner.signDevice(LAB_POSSESSION_DOMAIN, message)
   );
 }
 export function verifyPossession(
   account: string,
   publicKey: Bytes.SigningPublicKey,
+  signingPublicKey: Uint8Array,
   nonce: string,
-  signature: Bytes.Signature
+  signature: Uint8Array
 ) {
   return Effect.gen(function* () {
     const message = yield* Effect.fromResult(labPossessionMessage(account, publicKey, nonce));
-    return Result.isSuccess(verifySignature(publicKey.toBytes(), message, signature.toBytes()));
+    return verifyLabPossessionSignature(signingPublicKey, message, signature);
   });
 }

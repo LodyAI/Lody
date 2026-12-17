@@ -13,6 +13,15 @@ export const loroStreamsWebSocketAuthPoolKey = (
   accountId?: string | null
 ): string => (accountId ? `${workspaceId}:${accountId}` : workspaceId);
 
+/**
+ * The native engine's live transport under the same switch: an explicitly disabled
+ * value selects SSE, while an unset switch keeps the engine's WebSocket default.
+ */
+export const isNativeLoroStreamsWebSocketEnabled = (environment?: unknown): boolean =>
+  environment === undefined ||
+  environment === '' ||
+  isLoroStreamsWebSocketEnabled(undefined, environment);
+
 /** WebSocket transport options shared across @loro-dev/streams-crdt and loro-repo. */
 export type LoroStreamsWebSocketOptions = {
   readonly enabled: true;

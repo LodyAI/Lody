@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { SessionHistory, SessionMeta } from '@lody/shared';
 import en from '../../../locales/en.json';
 import { userAtom } from '../src/atoms';
-import { localMachineIdAtom } from '../src/atoms/local-probe';
+import { lastKnownLocalMachineIdAtom, localMachineIdAtom } from '../src/atoms/local-probe';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { installCloudHttpPort } from '../src/lib/cloud-http-port';
 import { SessionLimitContinueAction } from '../src/components/schedules/quota-continue-action';
@@ -32,7 +32,10 @@ vi.mock('../src/components/sessions/use-local-session-continuation', () => ({
 }));
 vi.mock('../src/atoms/local-probe', async () => {
   const { atom } = await import('jotai');
-  return { localMachineIdAtom: atom<string | null>(null) };
+  return {
+    localMachineIdAtom: atom<string | null>(null),
+    lastKnownLocalMachineIdAtom: atom<string | null>(null),
+  };
 });
 vi.mock('../src/hooks/use-resolved-workspace-scope', () => ({
   useResolvedWorkspaceScope: () => ({ enabled: true, workspaceId: 'workspace' }),
@@ -80,6 +83,7 @@ describe('Claude quota recovery action', () => {
     state.setTweak.mockReset();
     getDefaultStore().set(userAtom, { id: 'owner' } as never);
     getDefaultStore().set(localMachineIdAtom, 'machine' as never);
+    getDefaultStore().set(lastKnownLocalMachineIdAtom, 'machine' as never);
     getDefaultStore().set(runtimeAtom, {
       workspaceId: 'workspace',
       contentMode: 'plaintext',
@@ -128,6 +132,7 @@ describe('Claude quota recovery action', () => {
     });
     try {
       getDefaultStore().set(localMachineIdAtom, 'other-machine' as never);
+      getDefaultStore().set(lastKnownLocalMachineIdAtom, 'other-machine' as never);
       await render();
       // Remote control rides workspace Machine RPC, which encrypted workspaces withhold.
       expect(container.textContent).toBe('');
@@ -141,9 +146,51 @@ describe('Claude quota recovery action', () => {
       uninstall();
     }
   });
+  it('offers recovery from a web client with no local machine, in plaintext workspaces only', async () => {
+    getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(lastKnownLocalMachineIdAtom, null);
+    const uninstall = installCloudHttpPort({
+      authBaseUrl: 'https://synthetic.invalid',
+      serverBaseUrl: null,
+      mintAutomationControlProof: async () => {
+        throw new Error('not minted in this test');
+      },
+    });
+    try {
+      await render();
+      expect(container.textContent).toContain('Enable automatic recovery');
+      getDefaultStore().set(runtimeAtom, {
+        workspaceId: 'workspace',
+        contentMode: 'e2ee',
+      } as never);
+      await render();
+      // Encrypted workspaces withhold workspace Machine RPC.
+      expect(container.textContent).toBe('');
+    } finally {
+      uninstall();
+    }
+  });
+  it('does not route the desktop Session on its own unreachable CLI machine to remote recovery', async () => {
+    getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(lastKnownLocalMachineIdAtom, 'machine' as never);
+    const uninstall = installCloudHttpPort({
+      authBaseUrl: 'https://synthetic.invalid',
+      serverBaseUrl: null,
+      mintAutomationControlProof: async () => {
+        throw new Error('not minted in this test');
+      },
+    });
+    try {
+      await render();
+      expect(container.textContent).toBe('');
+    } finally {
+      uninstall();
+    }
+  });
   it('offers recovery to a teammate editing a Session on another machine, never to a reader', async () => {
     getDefaultStore().set(userAtom, { id: 'teammate' } as never);
     getDefaultStore().set(localMachineIdAtom, 'other-machine' as never);
+    getDefaultStore().set(lastKnownLocalMachineIdAtom, 'other-machine' as never);
     const uninstall = installCloudHttpPort({
       authBaseUrl: 'https://synthetic.invalid',
       serverBaseUrl: null,

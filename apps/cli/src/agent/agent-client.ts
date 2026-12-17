@@ -48,6 +48,7 @@ import {
   rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
+  type BackgroundEntityRef,
   type DomainAvailableCommand,
   type DomainContentBlock,
   type DomainMcpServerConfig,
@@ -113,6 +114,7 @@ import {
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { assembleV1SessionPorts, type V1WireConnection } from './drivers/v1/v1-driver';
 import {
+  V1AntigravityPlanTracker,
   V1CodexRetryTracker,
   buildV1LegacyQuestionCompatMeta,
   getBuiltinToolPermissionOutcome,
@@ -127,7 +129,6 @@ import {
 import {
   upliftV1ContentBlock,
   upliftV1NegotiatedCapabilities,
-  upliftV1SessionActivityUpdate,
   upliftV1SessionNotification,
 } from './drivers/v1/v1-uplift-mapper';
 import { assembleV2SessionPorts, type V2WireConnection } from './drivers/v2/v2-driver';
@@ -136,7 +137,6 @@ import {
   mapV2AvailableCommands,
   mapV2NegotiatedCapabilities,
   mapV2SessionNotification,
-  mapV2StateUpdateToSnapshot,
 } from './drivers/v2/v2-event-mapper';
 import {
   domainConfigOptionsToLegacy,
@@ -372,6 +372,8 @@ export type AcpStartupTimeoutOptions = {
 export type AgentSessionWarning = {
   message: string;
   source?: string;
+  /** For local-worktree base notices: the Git ref the worktree started from. */
+  branch?: string;
 };
 
 export type SteerApplicationLease = {
@@ -588,6 +590,39 @@ export interface AgentClientOptions {
 /** See {@link AgentClient.getNativeWork}. */
 export type NativeAgentWork = 'running' | 'background' | null;
 
+const hasRunningBackgroundSubagent = (
+  background: readonly BackgroundEntityRef[],
+  childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>,
+  visited: Set<string>
+): boolean => {
+  for (const entry of background) {
+    if (entry.kind !== 'subagent' || visited.has(entry.id)) continue;
+    visited.add(entry.id);
+    const child = childSnapshots.get(entry.id);
+    if (!child || child.state === 'running' || child.state === 'requires_action') {
+      return true;
+    }
+    if (hasRunningBackgroundSubagent(child.background, childSnapshots, visited)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const deriveNativeWork = (
+  snapshot: SessionActivitySnapshot,
+  childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>
+): NativeAgentWork => {
+  if (
+    snapshot.state === 'running' ||
+    snapshot.state === 'requires_action' ||
+    hasRunningBackgroundSubagent(snapshot.background, childSnapshots, new Set())
+  ) {
+    return 'running';
+  }
+  return snapshot.background.length > 0 ? 'background' : null;
+};
+
 export type AcpWriteTextFileEvidence = {
   readonly path: string;
   readonly oldText: string | null;
@@ -596,9 +631,10 @@ export type AcpWriteTextFileEvidence = {
 
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
-  private activitySnapshot: SessionActivitySnapshot | null = null;
+  private notifiedNativeWork: NativeAgentWork = null;
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
+  private readonly antigravityPlanTracker = new V1AntigravityPlanTracker();
   logger: Logger;
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
@@ -615,6 +651,9 @@ export class AgentClient {
   private readonly steerApplicationWaiters = new Map<string, SteerApplicationWaiter>();
   private activePromptCompletion: ActivePromptCompletion | null = null;
   private readonly pendingPrompts = new Set<Promise<unknown>>();
+  private inboundSeq = 0;
+  private pendingConfigSeq = 0;
+  private configVersionSeq = 0;
   private sessionWorkdir: string | null = null;
   /** Session config options returned by the agent; the source of model/mode choices and names. */
   private configOptions: acp.SessionConfigOption[] = [];
@@ -666,6 +705,7 @@ export class AgentClient {
   }
 
   private disposeActiveTransport(): void {
+    this.notifiedNativeWork = null;
     if (this.transport.kind === 'disconnected') return;
     const prev = this.transport;
     this.transport = { kind: 'disconnected' };
@@ -673,6 +713,7 @@ export class AgentClient {
     if (prev.kind === 'v2') {
       void prev.mcpBridgeRegistration?.dispose().catch(() => {});
     }
+    this.antigravityPlanTracker.clear();
     prev.connection.close();
   }
 
@@ -723,7 +764,6 @@ export class AgentClient {
    */
   handleUnexpectedProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.transport.kind === 'disconnected') return;
-    this.activitySnapshot = null;
     this.markSubagentsDisconnected();
     this.disposeActiveTransport();
     const reason =
@@ -971,7 +1011,35 @@ export class AgentClient {
       signal,
     });
   }
-  async sessionUpdate(params: acp.SessionNotification) {
+  private static isConfigSelectionUpdate(kind: string): boolean {
+    return kind === 'config_option_update' || kind === 'current_mode_update';
+  }
+
+  private readonly recordInboundUpdate = (kind: string, sessionId?: string): number => {
+    const seq = ++this.inboundSeq;
+    if (
+      AgentClient.isConfigSelectionUpdate(kind) &&
+      (sessionId === undefined || this.acpSessionId === null || sessionId === this.acpSessionId)
+    ) {
+      this.pendingConfigSeq = seq;
+    }
+    return seq;
+  };
+
+  private commitConfigAuthority(): number {
+    const seq = ++this.inboundSeq;
+    this.configVersionSeq = seq;
+    return seq;
+  }
+
+  hasPendingConfigUpdates(): boolean {
+    return this.pendingConfigSeq > this.configVersionSeq;
+  }
+
+  async sessionUpdate(params: acp.SessionNotification, receivedSeq?: number) {
+    const seq =
+      receivedSeq ??
+      this.recordInboundUpdate(params.update.sessionUpdate, params.sessionId as unknown as string);
     await this.sessionRuntime.awaitSteerBarrier();
     if (
       this.acpSessionId !== null &&
@@ -996,10 +1064,23 @@ export class AgentClient {
       return;
     }
 
-    const notification = normalizeV1AntigravityToolNotification(
+    const isAntigravity = this.isAntigravityServer();
+    const normalized = normalizeV1AntigravityToolNotification(
       parseSessionNotification(params),
-      this.isAntigravityServer()
+      isAntigravity
     );
+    const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
+    if (planTranslation.kind === 'drop') {
+      return;
+    }
+    const notification =
+      planTranslation.kind === 'replace' ? planTranslation.notification : normalized;
+    const isConfigSelection = AgentClient.isConfigSelectionUpdate(
+      notification.update.sessionUpdate
+    );
+    if (isConfigSelection && seq < this.configVersionSeq) {
+      return;
+    }
 
     if (notification.update.sessionUpdate === 'available_commands_update') {
       this.availableCommands = notification.update.availableCommands.map(
@@ -1008,10 +1089,6 @@ export class AgentClient {
           description: description ?? undefined,
         })
       );
-    }
-
-    if (notification.update.sessionUpdate === 'config_option_update') {
-      this.applyConfigOptionsState(notification.update.configOptions, true);
     }
 
     this.handleGoalSessionInfoUpdate(notification);
@@ -1030,6 +1107,21 @@ export class AgentClient {
     const uplifted = upliftV1SessionNotification(notification);
     if (uplifted.length > 0) {
       await this.sessionRuntime.ingestEvents(uplifted);
+    }
+
+    if (isConfigSelection) {
+      if (seq < this.configVersionSeq) {
+        return;
+      }
+      this.configVersionSeq = seq;
+      if (notification.update.sessionUpdate === 'config_option_update') {
+        this.applyConfigOptionsState(notification.update.configOptions, true);
+      } else if (notification.update.sessionUpdate === 'current_mode_update') {
+        const modeOption = this.findConfigOptionByCategory('mode');
+        if (modeOption) {
+          this.retainLegacyConfigOptionValue(modeOption.id, notification.update.currentModeId);
+        }
+      }
     }
 
     this.options.onUpdateMessage(notification);
@@ -1264,7 +1356,12 @@ export class AgentClient {
     return [...expandedHead, ...blocks.slice(1)];
   }
 
-  private async v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
+  private async v2SessionUpdate(
+    params: v2.UpdateSessionNotification,
+    receivedSeq?: number
+  ): Promise<void> {
+    const seq =
+      receivedSeq ?? this.recordInboundUpdate(params.update.sessionUpdate, params.sessionId);
     await this.sessionRuntime.awaitSteerBarrier();
     if (!this.isAcceptedV2SessionId(params.sessionId)) {
       this.logger.debug(
@@ -1276,25 +1373,34 @@ export class AgentClient {
     const rootSessionId = this.acpSessionId ?? params.sessionId;
     const isRootSession = this.acpSessionId === null || params.sessionId === this.acpSessionId;
     const update = asKnownV2(params.update);
+    const isRootConfigUpdate = isRootSession && update.sessionUpdate === 'config_option_update';
+    if (isRootConfigUpdate && seq < this.configVersionSeq) {
+      return;
+    }
     const resolvedScope = await this.sessionRuntime.resolveSessionScope(
       asAgentWireSessionId(params.sessionId)
     );
+    if (isRootConfigUpdate && seq < this.configVersionSeq) {
+      return;
+    }
 
     const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
     const transitions =
       domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
+    if (isRootConfigUpdate && seq < this.configVersionSeq) {
+      return;
+    }
+
+    if (update.sessionUpdate === 'state_update') {
+      this.syncNativeWorkNotification();
+      return;
+    }
+
+    if (update.sessionUpdate === 'subagent_update' && update.state !== undefined) {
+      this.syncNativeWorkNotification();
+    }
 
     if (isRootSession) {
-      if (update.sessionUpdate === 'state_update') {
-        const previousWork = this.getNativeWork();
-        this.activitySnapshot = mapV2StateUpdateToSnapshot(update);
-        const currentWork = this.getNativeWork();
-        if (previousWork !== currentWork) {
-          this.options.onNativeWorkChanged?.(currentWork);
-        }
-        return;
-      }
-
       if (update.sessionUpdate === 'usage_update') {
         this.handleUsageUpdate(update);
         return;
@@ -1302,10 +1408,14 @@ export class AgentClient {
 
       if (update.sessionUpdate === 'notice') {
         if (update.severity === 'warning' || update.severity === 'error') {
-          const message = update.description
-            ? `${update.title}: ${update.description}`
-            : update.title;
-          this.options.onAgentWarning?.({ message, source: 'agentNotice' });
+          const structuredNotice = decodeNoticeFromSessionInfoMeta(
+            update._meta as Record<string, unknown> | null | undefined
+          );
+          const source = structuredNotice?.source ?? 'agentNotice';
+          const message =
+            structuredNotice?.message ??
+            (update.description ? `${update.title}: ${update.description}` : update.title);
+          this.options.onAgentWarning?.({ message, source });
         }
         return;
       }
@@ -1342,7 +1452,8 @@ export class AgentClient {
         );
       }
 
-      if (update.sessionUpdate === 'config_option_update') {
+      if (isRootConfigUpdate) {
+        this.configVersionSeq = seq;
         this.applyConfigOptionsState(
           toLegacyConfigOptions(update.configOptions) as unknown as acp.SessionConfigOption[],
           true
@@ -1777,14 +1888,10 @@ export class AgentClient {
         if (
           this.reportsSessionActivity() &&
           this.acpSessionId !== null &&
-          event.update.sessionId === this.acpSessionId
+          event.event.scope.sessionId === this.acpSessionId
         ) {
-          const previous = this.getNativeWork();
-          const domainEvent = upliftV1SessionActivityUpdate(event.update);
-          this.activitySnapshot = domainEvent.snapshot;
-          const current = this.getNativeWork();
-          if (previous !== current) this.options.onNativeWorkChanged?.(current);
-          await this.sessionRuntime.ingestEvents([domainEvent]);
+          await this.sessionRuntime.ingestEvents([event.event]);
+          this.syncNativeWorkNotification();
         }
         return;
       case 'rateLimits':
@@ -1862,7 +1969,10 @@ export class AgentClient {
     return this.acpSessionId !== null && acpSessionId === this.acpSessionId;
   }
 
-  private applySessionResponseState(sessionResponse: acp.NewSessionResponse): void {
+  private applySessionResponseState(
+    sessionResponse: acp.NewSessionResponse,
+    options?: { readonly preserveExistingConfigOptions?: boolean }
+  ): void {
     const initialCommands = readSessionAvailableCommands(sessionResponse);
     this.availableCommands = initialCommands ?? this.availableCommands;
     if (initialCommands !== undefined) {
@@ -1884,10 +1994,15 @@ export class AgentClient {
     this.currentModel = undefined;
     this.latestCapacityObservation = undefined;
     this.latestContextObservation = undefined;
-    this.applyConfigOptionsState(
-      sessionResponse.configOptions ?? [],
-      sessionResponse.configOptions !== undefined
-    );
+    if (
+      sessionResponse.configOptions !== undefined ||
+      options?.preserveExistingConfigOptions !== true
+    ) {
+      this.applyConfigOptionsState(
+        sessionResponse.configOptions ?? [],
+        sessionResponse.configOptions !== undefined
+      );
+    }
     this.legacySessionModelState = readLegacySessionModelState(sessionResponse) ?? null;
     const initialModelOption = this.findConfigOptionByCategory('model');
     if (
@@ -1982,19 +2097,61 @@ export class AgentClient {
     }
   }
 
+  private parseLegacyCodexBracketedModelId(
+    rawModelId: string
+  ): { readonly modelId: string; readonly effort: string } | null {
+    if (
+      this.options.agentConfig?.cliType !== 'builtin' ||
+      this.options.agentConfig.agentType !== 'codex'
+    ) {
+      return null;
+    }
+    const match = /^([^\[]+)\[([^\]]+)\]$/.exec(rawModelId);
+    const base = match?.[1]?.trim();
+    const effort = match?.[2]?.trim();
+    return base && effort ? { modelId: base, effort } : null;
+  }
+
   private buildInitialConfigValues(protocolVersion: AgentProtocolVersion): {
     readonly modelId?: string;
     readonly initialConfigValues: Readonly<Record<string, string | boolean>>;
   } {
-    const modelId = this.currentModel?.modelId ?? this.options.modelId;
-    const initialConfigValues: Record<string, string | boolean> =
-      protocolVersion === 2
-        ? {
-            ...this.configOptionValues,
-            ...(modelId && this.configOptionValues.model === undefined ? { model: modelId } : {}),
-          }
-        : { ...this.configOptionValues };
-    return { modelId, initialConfigValues };
+    const rawModelId = (this.currentModel?.modelId ?? this.options.modelId)?.trim() || undefined;
+    if (protocolVersion !== 2) {
+      return { modelId: rawModelId, initialConfigValues: { ...this.configOptionValues } };
+    }
+
+    const parsedLegacyCodex = rawModelId ? this.parseLegacyCodexBracketedModelId(rawModelId) : null;
+    const rawConfigModel =
+      typeof this.configOptionValues.model === 'string'
+        ? this.configOptionValues.model.trim() || undefined
+        : undefined;
+    const parsedConfigCodex = rawConfigModel
+      ? this.parseLegacyCodexBracketedModelId(rawConfigModel)
+      : null;
+    const effectiveModel =
+      parsedConfigCodex?.modelId ?? rawConfigModel ?? parsedLegacyCodex?.modelId ?? rawModelId;
+    const derivedEffort = parsedConfigCodex?.effort ?? parsedLegacyCodex?.effort;
+
+    // ACP v2 adapters apply initial `configOptions` sequentially, and changing
+    // `mode` or `model` can reset or revalidate model-dependent options such as
+    // `reasoning_effort`, `effort`, and `fast-mode`. Emit `mode` and `model` first.
+    const ordered: Record<string, string | boolean> = {};
+    if (this.configOptionValues.mode !== undefined) {
+      ordered.mode = this.configOptionValues.mode;
+    }
+    if (effectiveModel !== undefined) {
+      ordered.model = effectiveModel;
+    }
+    for (const [key, value] of Object.entries(this.configOptionValues)) {
+      if (key === 'mode' || key === 'model') continue;
+      if (typeof value === 'string' && !value.trim()) continue;
+      ordered[key] = value;
+    }
+    if (derivedEffort !== undefined && ordered.reasoning_effort === undefined) {
+      ordered.reasoning_effort = derivedEffort;
+    }
+    return { modelId: rawModelId, initialConfigValues: ordered };
   }
 
   async startSession(
@@ -2007,9 +2164,11 @@ export class AgentClient {
     forkSessionTurnId?: string
   ): Promise<acp.NewSessionResponse> {
     this.disposeActiveTransport();
+    const startupBaseSeq = this.commitConfigAuthority();
     this.availableCommands = undefined;
     this.antigravitySessionCwd = null;
-    this.activitySnapshot = null;
+    this.antigravityPlanTracker.clear();
+    this.notifiedNativeWork = null;
     this.markSubagentsDisconnected();
     this.subagentSnapshots.clear();
     await this.sessionRuntime.resetSessionStartup();
@@ -2058,6 +2217,7 @@ export class AgentClient {
     const v1InitRequest: acp.InitializeRequest = {
       protocolVersion: acp.PROTOCOL_VERSION,
       ...(grokClientIdentifier ? { _meta: { clientIdentifier: grokClientIdentifier } } : {}),
+      clientInfo: { name: 'lody', title: 'Lody', version: '1' },
       clientCapabilities: {
         terminal: this.terminalEnabled,
         plan: {},
@@ -2150,14 +2310,16 @@ export class AgentClient {
               v2InitRequest,
               v1InitRequest,
               v2Callbacks: {
-                sessionUpdate: (params) => this.v2SessionUpdate(params),
+                recordInboundUpdate: this.recordInboundUpdate,
+                sessionUpdate: (params, receivedSeq) => this.v2SessionUpdate(params, receivedSeq),
                 requestPermission: (params, sig) => this.v2RequestPermission(params, sig),
                 createElicitation: (params, sig) => this.v2CreateElicitation(params, sig),
                 onExtensionRequest: (method, params) => this.extMethod(method, params),
                 onExtensionNotification: (method, params) => this.extNotification!(method, params),
               },
               v1Callbacks: {
-                sessionUpdate: (params) => this.sessionUpdate(params),
+                recordInboundUpdate: this.recordInboundUpdate,
+                sessionUpdate: (params, receivedSeq) => this.sessionUpdate(params, receivedSeq),
                 requestPermission: (params) => this.requestPermission(params),
                 createElicitation: (params, sig) => this.unstable_createElicitation(params, sig),
                 readTextFile: (params) => this.readTextFile!(params),
@@ -2215,6 +2377,7 @@ export class AgentClient {
         | null
         | undefined;
       const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
+      const v2AcknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
       const capabilities = mapV2NegotiatedCapabilities({
         initResponse,
         lodyCapabilities,
@@ -2244,7 +2407,7 @@ export class AgentClient {
           transport: 'prompt',
           appliedNotificationMethod: '',
           upstreamTurn: 'same',
-          configPolicy: 'apply',
+          configPolicy: v2AcknowledgedSteer?.configPolicy ?? 'apply',
         },
         mcpBridgeRegistration: null,
         closeListener,
@@ -2370,7 +2533,9 @@ export class AgentClient {
         ...(probeCommands !== undefined
           ? ({ availableCommands: probeCommands } as Record<string, unknown>)
           : {}),
+        ...(optionsRes.rawMeta ? { _meta: optionsRes.rawMeta } : {}),
       };
+      this.commitConfigAuthority();
       this.applySessionResponseState(probeSynthesized);
       this.acpSessionId = null;
       this.sessionWorkdir = workdir;
@@ -2548,14 +2713,22 @@ export class AgentClient {
     this.logger.debug(`ACP Session started: ${summarizeNewSessionResponse(sessionResponse)}`);
     this.logger.trace('ACP Session started (full response):', sessionResponse);
 
-    await this.sessionRuntime.setActiveWireSession(established.sessionId);
+    this.sessionRuntime.setActiveWireSessionSync(established.sessionId);
+    const startupConfigOptions = established.configOptions;
+    if (startupConfigOptions !== undefined) {
+      this.commitConfigAuthority();
+    }
+    this.applySessionResponseState(sessionResponse, {
+      preserveExistingConfigOptions:
+        startupConfigOptions === undefined && this.configVersionSeq > startupBaseSeq,
+    });
     const startupEvents = [
-      ...(established.configOptions !== undefined
+      ...(startupConfigOptions !== undefined
         ? [
             {
               kind: 'config_options_updated' as const,
               scope: rootSessionScope(established.sessionId),
-              configOptions: established.configOptions,
+              configOptions: startupConfigOptions,
             },
           ]
         : []),
@@ -2572,12 +2745,16 @@ export class AgentClient {
     if (startupEvents.length > 0) {
       await this.sessionRuntime.ingestEvents(startupEvents);
     }
-    this.applySessionResponseState(sessionResponse);
 
+    const modeConfigOption = established.configOptions?.find(
+      (option) => option.category === 'mode' && option.type === 'select'
+    );
+    const modeConfigOptionCount =
+      modeConfigOption?.type === 'select' ? modeConfigOption.options.length : 0;
     captureAcpSessionEstablished({
       ...startupAnalyticsProps,
       sessionPath,
-      availableModesCount: established.legacyModes?.availableModes.length ?? 0,
+      availableModesCount: established.legacyModes?.availableModes.length ?? modeConfigOptionCount,
       establishDurationMs: newSessionDurationMs,
     });
     captureAcpStartupCompleted({
@@ -2589,6 +2766,7 @@ export class AgentClient {
     });
 
     this.acpSessionId = established.sessionId;
+    this.notifiedNativeWork = this.getNativeWork();
     this.devinSubagentTaskIds.clear();
     this.sessionWorkdir = workdir;
     return sessionResponse;
@@ -2691,23 +2869,22 @@ export class AgentClient {
   }
 
   adoptPreparedSession(sessionResponse: acp.NewSessionResponse): void {
-    const previousWork = this.getNativeWork();
     this.availableCommands = undefined;
-    this.activitySnapshot = null;
-    void this.sessionRuntime
-      .setActiveWireSession(asAgentWireSessionId(sessionResponse.sessionId))
-      .catch(() => {});
+    this.sessionRuntime.setActiveWireSessionSync(asAgentWireSessionId(sessionResponse.sessionId));
+    if (sessionResponse.configOptions !== undefined) {
+      this.commitConfigAuthority();
+    }
     this.applySessionResponseState(sessionResponse);
     this.acpSessionId = sessionResponse.sessionId;
     const mount = this.preparedMcpMounts.get(sessionResponse);
     if (mount) this.options.onExternalMcpServersMounted?.(mount);
-    const currentWork = this.getNativeWork();
-    if (previousWork !== currentWork) this.options.onNativeWorkChanged?.(currentWork);
     this.devinSubagentTaskIds.clear();
+    this.antigravityPlanTracker.clear();
     this.authenticationRequired = false;
     this.logger.debug(
       `[${this.options.sessionId}] Adopted replacement ACP session: ${sessionResponse.sessionId}`
     );
+    this.syncNativeWorkNotification();
   }
 
   supportsSessionFork(): boolean {
@@ -2982,17 +3159,27 @@ export class AgentClient {
     });
   }
 
+  private syncNativeWorkNotification(): void {
+    const current = this.getNativeWork();
+    if (current === this.notifiedNativeWork) return;
+    this.notifiedNativeWork = current;
+    this.options.onNativeWorkChanged?.(current);
+  }
+
   /**
    * What the agent does that no Lody turn accounts for, from the Core
    * `sessionActivity` level or V2 `state_update`: `running` while it works by
-   * itself or waits on a permission request, else `background` while background
-   * tasks it will be woken by are live. Null when idle or unreported.
+   * itself, waits on a permission request, or runs a detached background
+   * subagent; else `background` while auxiliary background terminals/tasks
+   * (such as a dev server or monitor) remain live so GC can spare the process
+   * without marking the conversation as running. Null when idle or unreported.
    */
   getNativeWork(): NativeAgentWork {
-    const snap = this.activitySnapshot;
-    if (!snap || this.acpSessionId === null) return null;
-    if (snap.state === 'running' || snap.state === 'requires_action') return 'running';
-    return snap.background.length > 0 ? 'background' : null;
+    if (this.transport.kind === 'disconnected' || this.acpSessionId === null) return null;
+    return deriveNativeWork(
+      this.sessionRuntime.getActivitySnapshotSync(),
+      this.sessionRuntime.getChildActivitySnapshotsSync()
+    );
   }
 
   /** True while authoritative native work is active. */
@@ -3097,7 +3284,7 @@ export class AgentClient {
                 options?.onSubmissionOutcome?.(outcome);
               },
             });
-            if (idleSnapshot.state === 'idle' && idleSnapshot.stopReason === 'error') {
+            if (idleSnapshot.stopReason === 'error') {
               const errMessage = idleSnapshot.error?.message ?? 'ACP V2 turn ended with error';
               throw Object.assign(new Error(errMessage), {
                 ...(idleSnapshot.error?.code !== undefined
@@ -3108,9 +3295,7 @@ export class AgentClient {
                   : {}),
               });
             }
-            const stopReason = (
-              idleSnapshot.state === 'idle' ? (idleSnapshot.stopReason ?? 'end_turn') : 'end_turn'
-            ) as acp.StopReason;
+            const stopReason = (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason;
             return { stopReason };
           } catch (error) {
             if (abortSignal?.aborted) {
@@ -3323,7 +3508,12 @@ export class AgentClient {
     );
     if (!outcome) return undefined;
 
+    this.commitConfigAuthority();
     if (outcome.configOptions !== undefined) {
+      const legacyOptions = domainConfigOptionsToLegacy(
+        outcome.configOptions
+      ) as unknown as acp.SessionConfigOption[];
+      this.applyConfigOptionsState(legacyOptions, true);
       await this.sessionRuntime.ingestEvents([
         {
           kind: 'config_options_updated',
@@ -3331,10 +3521,6 @@ export class AgentClient {
           configOptions: outcome.configOptions,
         },
       ]);
-      const legacyOptions = domainConfigOptionsToLegacy(
-        outcome.configOptions
-      ) as unknown as acp.SessionConfigOption[];
-      this.applyConfigOptionsState(legacyOptions, true);
       this.logger.debug(
         `[${this.options.sessionId}] ACP session config option set: ${configId}=${value}`
       );
@@ -3472,9 +3658,11 @@ export class AgentClient {
   /**
    * Whether permission/sandbox mode changes should call protocol
    * session/set_mode directly instead of the generic config option API.
+   * ACP v2 removed `session/set_mode` and represents modes exclusively as
+   * `category: 'mode'` config options, so this quirk applies only on V1.
    */
   private shouldUseProtocolSetModeRouting(): boolean {
-    return usesLegacyV1ProtocolSetMode(this.options.agentConfig);
+    return this.transport.kind === 'v1' && usesLegacyV1ProtocolSetMode(this.options.agentConfig);
   }
 
   async setSessionMode(sessionId: ACPSessionId, modeId: string) {
@@ -3488,6 +3676,13 @@ export class AgentClient {
       this.logger.debug(
         `[${this.options.sessionId}] Using setSessionConfigOption for mode (configId=${modeConfigOption.id} value=${modeId})`
       );
+      if (this.transport.kind !== 'v1') {
+        await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        this.logger.debug(
+          `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
+        );
+        return;
+      }
       try {
         await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
         this.logger.debug(
@@ -3501,12 +3696,19 @@ export class AgentClient {
       }
     }
 
-    this.logger.debug(
-      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
-    );
+    if (this.transport.kind === 'v2') {
+      throw new Error(
+        `[ACP_MODE_SWITCH_UNSUPPORTED] Agent did not advertise a mode config option on ACP v2`
+      );
+    }
+
     if (this.transport.kind !== 'v1') {
       return;
     }
+
+    this.logger.debug(
+      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
+    );
     const v1Conn = this.transport.connection;
     await this.sessionRuntime.runTransportRetry(
       () =>
@@ -3516,6 +3718,11 @@ export class AgentClient {
         ),
       'setSessionMode'
     );
+    this.commitConfigAuthority();
+    const legacyModeOption = this.findConfigOptionByCategory('mode');
+    if (legacyModeOption) {
+      this.retainLegacyConfigOptionValue(legacyModeOption.id, modeId);
+    }
     this.logger.debug(`[${this.options.sessionId}] ACP session mode set: ${modeId}`);
   }
 
@@ -3527,19 +3734,38 @@ export class AgentClient {
 
     const modelConfigOption = this.findConfigOptionByCategory('model');
     if (modelConfigOption) {
+      const legacyCodex =
+        modelConfigOption.type === 'select' &&
+        !this.findSelectOptionName(modelConfigOption.options, modelId)
+          ? this.parseLegacyCodexBracketedModelId(modelId)
+          : null;
+      const effectiveModelId =
+        legacyCodex &&
+        modelConfigOption.type === 'select' &&
+        this.findSelectOptionName(modelConfigOption.options, legacyCodex.modelId)
+          ? legacyCodex.modelId
+          : modelId;
       this.logger.debug(
-        `[${this.options.sessionId}] Using setSessionConfigOption for model (configId=${modelConfigOption.id} value=${modelId})`
+        `[${this.options.sessionId}] Using setSessionConfigOption for model (configId=${modelConfigOption.id} value=${effectiveModelId})`
       );
       try {
         const updatedConfigOptions = await this.setSessionConfigOption(
           sessionId,
           modelConfigOption.id,
-          modelId
+          effectiveModelId
         );
         if (!updatedConfigOptions) return;
-        this.currentModel = this.resolveModelInfo(modelId);
+        if (legacyCodex && effectiveModelId === legacyCodex.modelId) {
+          const effortOption = this.configOptions.find(
+            (opt) => opt.category === 'thought_level' || opt.id === 'reasoning_effort'
+          );
+          if (effortOption) {
+            await this.setSessionConfigOption(sessionId, effortOption.id, legacyCodex.effort);
+          }
+        }
+        this.currentModel = this.resolveModelInfo(effectiveModelId);
         this.logger.debug(
-          `[${this.options.sessionId}] ACP session model set via configOption: ${modelId}`
+          `[${this.options.sessionId}] ACP session model set via configOption: ${effectiveModelId}`
         );
         return;
       } catch (error) {
@@ -3574,7 +3800,12 @@ export class AgentClient {
       'setSessionModel'
     );
     if (!switched) return;
+    this.commitConfigAuthority();
     this.currentModel = this.resolveModelInfo(modelId);
+    const legacyModelOption = this.findConfigOptionByCategory('model');
+    if (legacyModelOption) {
+      this.retainLegacyConfigOptionValue(legacyModelOption.id, modelId);
+    }
     this.logger.debug(
       `[${this.options.sessionId}] ACP session model set via legacy session/set_model: ${modelId}`
     );

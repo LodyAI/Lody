@@ -132,11 +132,15 @@ export function progressIsSettled(
     (content?.items ?? []).map((item) => [getOperationProgressTargetKey(item.target), item.status])
   );
   const expected = new Map(observed);
+  const standaloneKeys = new Set<string>();
   for (const item of operation.items) {
     if (!('target' in item) || !item.target) continue;
     const key = getOperationProgressTargetKey(item.target);
     if (expected.has(key)) continue;
-    if (
+    if (item.status === 'succeeded' && item.standalone === true) {
+      standaloneKeys.add(key);
+      expected.set(key, 'created');
+    } else if (
       item.status === 'succeeded' ||
       item.status === 'cancelled' ||
       (item.status === 'failed' &&
@@ -147,9 +151,41 @@ export function progressIsSettled(
   }
   // Previously published targets stay owned even when metadata is temporarily absent.
   if (published.size !== expected.size) return false;
-  return [...expected].every(
-    ([key, status]) => status !== 'created' && status !== 'running' && published.get(key) === status
+  return [...expected].every(([key, status]) =>
+    standaloneKeys.has(key)
+      ? published.has(key)
+      : status !== 'created' && status !== 'running' && published.get(key) === status
   );
+}
+
+function readCreateOperationItemCommand(
+  operation: Pick<StoredLodyOperation, 'kind' | 'canonicalCommand'>,
+  index: number
+): Record<string, unknown> | undefined {
+  if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') {
+    return undefined;
+  }
+  const root = operation.canonicalCommand;
+  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    return undefined;
+  }
+  const rootRecord = root as Record<string, unknown>;
+  const selected =
+    operation.kind === 'session_create_many'
+      ? Array.isArray(rootRecord.items)
+        ? rootRecord.items[index]
+        : undefined
+      : rootRecord;
+  return selected && typeof selected === 'object' && !Array.isArray(selected)
+    ? (selected as Record<string, unknown>)
+    : undefined;
+}
+
+export function isStandaloneCreateOperationItem(
+  operation: Pick<StoredLodyOperation, 'kind' | 'canonicalCommand'>,
+  index: number
+): boolean {
+  return readCreateOperationItemCommand(operation, index)?.standalone === true;
 }
 
 export function resolveOperationTargetMachineId(args: {
@@ -162,28 +198,17 @@ export function resolveOperationTargetMachineId(args: {
   if (args.operation.kind !== 'session_create' && args.operation.kind !== 'session_create_many') {
     return undefined;
   }
-  const root = args.operation.canonicalCommand;
-  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+  const command = readCreateOperationItemCommand(args.operation, args.index);
+  if (!command) {
     return args.requesterMeta?.machineId;
   }
-  const rootRecord = root as Record<string, unknown>;
-  const selected =
-    args.operation.kind === 'session_create_many'
-      ? Array.isArray(rootRecord.items)
-        ? rootRecord.items[args.index]
-        : undefined
-      : rootRecord;
-  const command =
-    selected && typeof selected === 'object' && !Array.isArray(selected)
-      ? (selected as Record<string, unknown>)
-      : undefined;
-  if (typeof command?.machineId === 'string' && command.machineId.length > 0) {
+  if (typeof command.machineId === 'string' && command.machineId.length > 0) {
     return command.machineId as MachineId;
   }
-  if (typeof command?.agentRoleMachineId === 'string' && command.agentRoleMachineId.length > 0) {
+  if (typeof command.agentRoleMachineId === 'string' && command.agentRoleMachineId.length > 0) {
     return command.agentRoleMachineId as MachineId;
   }
-  if (typeof command?.agentRoleId === 'string' && command.agentRoleId.length > 0) {
+  if (typeof command.agentRoleId === 'string' && command.agentRoleId.length > 0) {
     return undefined;
   }
   return args.requesterMeta?.machineId;

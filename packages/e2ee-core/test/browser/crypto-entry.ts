@@ -25,8 +25,6 @@ export async function runBrowserCrypto() {
           sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
           recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
         };
-        const message = Uint8Array.of(83, 77, 21);
-        const signature = yield* Public.signVerified(d, message);
         const opened = yield* Public.openEpochKeyHpke(d.encryption, d.enc, context, {
           enc: bytes(v.enc),
           ct: bytes(v.ct),
@@ -42,12 +40,9 @@ export async function runBrowserCrypto() {
           )
         );
         return {
-          wasm: Public.ed25519WasmActive(),
           xwingWasm: Public.xwingHpkeWasmActive(),
           wasmCryptoAvailable: Public.isWebAssemblyCryptoAvailable(),
-          signatureValid: Result.isSuccess(
-            Public.verifySignature(d.publicKey.toBytes(), message, signature.toBytes())
-          ),
+          publicKeyValid: Result.isSuccess(Public.Bytes.signingPublicKey(d.publicKey.toBytes())),
           original: hex(copyEpochKeyBytes(opened)),
           roundtrip: hex(copyEpochKeyBytes(roundtrip)),
           wrongAadRejected: Result.isFailure(wrong),
@@ -59,12 +54,7 @@ export async function runBrowserCrypto() {
 
 export async function runBrowserCryptoWithoutWasm() {
   const v = vector.epoch;
-  // RFC 8032 test vector 1 (public-data Ed25519 verification must still work without WASM).
   const pubKey = bytes('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a');
-  const sig = bytes(
-    'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155' +
-      '5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'
-  );
   const importError = await Effect.runPromise(
     Effect.scoped(
       Effect.flip(
@@ -91,11 +81,10 @@ export async function runBrowserCryptoWithoutWasm() {
     )
   );
   return {
-    wasm: Public.ed25519WasmActive(),
     xwingWasm: Public.xwingHpkeWasmActive(),
     wasmCryptoAvailable: Public.isWebAssemblyCryptoAvailable(),
     importErrorCode: importError.code,
     sealErrorCode: sealError.code,
-    publicVerifyValid: Result.isSuccess(Public.verifySignature(pubKey, new Uint8Array(0), sig)),
+    publicKeyValid: Result.isSuccess(Public.Bytes.signingPublicKey(pubKey)),
   };
 }

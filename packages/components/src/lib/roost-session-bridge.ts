@@ -42,10 +42,6 @@ import {
 } from '@lody/shared/session-data';
 import { sendLocalSessionControl } from './electron-ipc-client';
 import { RoostHistoryError, SessionHistoryRequestError } from './roost-history-error';
-import type {
-  SessionHistoryRpcReadResponse,
-  SessionHistoryRpcWriteResponse,
-} from '@lody/loro-streams-rpc';
 import {
   createRoostHistoryCache,
   parseRoostCacheCursor,
@@ -106,23 +102,6 @@ export type LocalRoostSessionBridgeOptions = RoostHistoryObservationOptions & {
   readonly workspaceId: WorkspaceId;
   readonly machineId: MachineId;
   readonly sendControl?: typeof sendLocalSessionControl;
-};
-
-export type RemoteRoostSessionBridgeOptions = RoostHistoryObservationOptions & {
-  readonly accountId?: string | null;
-  readonly workspaceId: WorkspaceId;
-  readonly machineId: MachineId;
-  readonly requestHistoryRead: (
-    machineId: MachineId,
-    sessionId: SessionId,
-    query: SessionHistoryReadQuery
-  ) => Promise<SessionHistoryRpcReadResponse>;
-  readonly requestHistoryWrite: (args: {
-    readonly machineId: MachineId;
-    readonly sessionId: SessionId;
-    readonly operation: SessionHistoryWriteOperation;
-    readonly payload: Record<string, unknown>;
-  }) => Promise<SessionHistoryRpcWriteResponse>;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -220,7 +199,9 @@ const validateDirectoryPage = (value: unknown, source: string): SessionHistoryDi
     if (
       startPosition < 0 ||
       totalCount < startPosition + rows.length ||
-      rows.some((row, index) => row.position !== undefined && row.position !== startPosition + index)
+      rows.some(
+        (row, index) => row.position !== undefined && row.position !== startPosition + index
+      )
     ) {
       throw new Error(`${source} returned inconsistent page positions`);
     }
@@ -297,7 +278,7 @@ function createDeferred<T>() {
 
 class RoostHistoryPlaneMismatchError extends Error {
   constructor() {
-    super('Plaintext remote Roost session history requires Loro Streams cloud replica');
+    super('Remote Roost session history requires Loro Streams cloud replica');
     this.name = 'RoostHistoryPlaneMismatchError';
   }
 }
@@ -679,10 +660,7 @@ const createRoostSessionDataFactoryFromTransport =
           ...(cursorPaging ? { cursorAddressed: true as const } : {}),
           ...(incremental ? { withCheckpoint: true } : {}),
         };
-      } else if (
-        incremental &&
-        (query.kind === 'readOldestPage' || query.kind === 'readNewerPage')
-      )
+      } else if (incremental && (query.kind === 'readOldestPage' || query.kind === 'readNewerPage'))
         query = { ...query, withCheckpoint: true };
       const skipCacheCommit = readOptions?.skipCacheCommit === true;
       const key = skipCacheCommit ? `no-commit:${JSON.stringify(query)}` : JSON.stringify(query);
@@ -717,9 +695,7 @@ const createRoostSessionDataFactoryFromTransport =
           throw new Error('Roost history read has no durable observation');
         }
         if (
-          (query.kind === 'readTurn' ||
-            query.kind === 'readTurns' ||
-            query.kind === 'readRange') &&
+          (query.kind === 'readTurn' || query.kind === 'readTurns' || query.kind === 'readRange') &&
           query.atCheckpoint
         )
           return response;
@@ -871,7 +847,9 @@ const createRoostSessionDataFactoryFromTransport =
             `Roost history directory returned ${page.length} rows for [${start}, ${end})`
           );
         }
-        if (page.some((row, index) => row.position !== undefined && row.position !== start + index)) {
+        if (
+          page.some((row, index) => row.position !== undefined && row.position !== start + index)
+        ) {
           throw new HistoryDirectoryChangedDuringReadError(
             `Roost history directory positions changed while reading [${start}, ${end})`
           );
@@ -1148,280 +1126,280 @@ const createRoostSessionDataFactoryFromTransport =
       let run: Promise<void> | undefined;
       run = (async () => {
         try {
-        const prior = await cached(() => cache.getHead());
-        if (epoch !== historyEpoch) return;
-        if (appliedCheckpoint && prior?.checkpoint && prior.checkpoint !== appliedCheckpoint) {
-          adoptCachedHead(prior);
-          epoch = historyEpoch;
-        }
-        const checkpoint = prior?.checkpoint ?? prior?.recoveryCheckpoint;
-        let ownerReset = false;
-        if (incrementalEnabled() && prior && !checkpoint) {
-          replacingSnapshot = true;
-          bodies.clear();
-        }
-        if (!replacingSnapshot && incrementalEnabled() && prior && checkpoint) {
-          const withPatches = patchesEnabled() && prior.checkpoint !== undefined;
-          const response = await readOwner({
-            kind: 'readChanges',
-            checkpoint,
-            includeBodies: true,
-            latestLimit: 40,
-            ...(withPatches ? { withPatches: true as const } : {}),
-          });
-          const revision = response.historyRevision!;
-          const change = SessionHistoryChangesSchema.parse(response.result);
-          if (change.state === 'ready') {
-            const hasStructure = Boolean(change.structure || change.from !== undefined);
-            const removedIds = change.removedIds ?? [];
-            if (
-              change.checkpoint === prior.checkpoint &&
-              change.ids.length === 0 &&
-              !hasStructure &&
-              removedIds.length === 0 &&
-              response.historyRevision === prior.revision
-            ) {
-              adoptCachedHead(prior);
-              retryDelay = 0;
-              consecutiveSupersessions = 0;
-              return;
-            }
-            const readTurnAtCheckpoint = async (turnId: string) => {
-              const read = () =>
-                readOwner({ kind: 'readTurn', turnId, atCheckpoint: change.checkpoint });
-              try {
-                return await read();
-              } catch (error) {
-                if (!isHistoryReadTimeout(error)) throw error;
-                return read();
-              }
-            };
-            const affected = (await cached(() => cache.readAffected(change.ids))) ?? [];
-            const changedTurns: SessionHistoryInput[] = [];
-            const removedSet = new Set(removedIds);
-            const patches = new Map(
-              withPatches && change.patches && change.patches.baseCheckpoint === prior.checkpoint
-                ? change.patches.turns.map((patch) => [patch.turnId, patch.operations])
-                : []
-            );
-            const changedBodies =
-              change.bodies === undefined
-                ? undefined
-                : new Map(
-                    validateHistory(change.bodies.changed, 'Roost incremental bodies').map(
-                      (turn) => [turn.id, turn]
-                    )
-                  );
-            for (const row of affected) {
-              if (removedSet.has(row.turnId)) continue;
-              const operations = patches.get(row.turnId);
-              if (operations) {
-                let prepared: SessionHistoryInput | undefined;
-                try {
-                  [prepared] = validateHistory(
-                    [applySessionHistoryPatches(row.turn, operations)],
-                    'Roost content patches'
-                  );
-                } catch {
-                  // Keep the cached checkpoint; repair this body at the owner's target checkpoint.
-                }
-                if (prepared) {
-                  changedTurns.push(prepared);
-                  continue;
-                }
-              }
-              if (changedBodies) {
-                const turn = changedBodies.get(row.turnId);
-                if (turn) {
-                  changedTurns.push(turn);
-                  continue;
-                }
-                if (!change.patches?.turns.some((patch) => patch.turnId === row.turnId))
-                  throw new HistoryIncrementalRebuildRequiredError(
-                    'Roost incremental body is incomplete'
-                  );
-              }
-              const read = await readTurnAtCheckpoint(row.turnId);
-              if (read.historyRevision !== revision) throw new HistoryRefreshSupersededError();
-              const turn = validateTurnRead(read.result, 'Roost incremental body');
-              if (turn.state !== 'ready' || turn.turn.id !== row.turnId)
-                throw new HistoryIncrementalRebuildRequiredError(
-                  'Roost incremental turn is unavailable'
-                );
-              changedTurns.push(turn.turn as SessionHistoryInput);
-            }
-
-            let latestPage: SessionHistoryDirectoryPage | undefined;
-            let latestTurns: readonly SessionHistoryInput[] | undefined;
-            if (hasStructure) {
-              if (change.bodies?.latestPage && change.bodies.latestTurns) {
-                latestPage = validateDirectoryPage(
-                  change.bodies.latestPage,
-                  'Roost incremental latest page'
-                );
-                latestTurns = validateHistory(
-                  change.bodies.latestTurns,
-                  'Roost incremental latest turns'
-                );
-              } else {
-                const pageResp = await readOwner(
-                  { kind: 'readLatestPage', limit: 40 },
-                  { skipCacheCommit: true }
-                );
-                if (pageResp.historyRevision !== revision)
-                  throw new HistoryRefreshSupersededError();
-                latestPage = validateDirectoryPage(pageResp.result, 'Roost incremental page');
-                latestTurns = validateHistory(pageResp.pageTurns, 'Roost incremental page turns');
-              }
-            }
-
-            const latestWindowStart =
-              response.historyCount !== undefined
-                ? Math.max(0, response.historyCount - (latestPage?.rows.length ?? 0))
-                : !prior.hasMoreOlder
-                  ? Math.max(0, prior.turnIds.length - (latestPage?.rows.length ?? 0))
-                  : undefined;
-            const latestIdSet = new Set(latestPage?.rows.map((row) => row.turnId) ?? []);
-            const hasChangedOutsideLatest = change.ids.some(
-              (id) => !latestIdSet.has(id) && !removedSet.has(id)
-            );
-            const replacePrefix =
-              hasStructure &&
-              change.from !== undefined &&
-              (change.from === 0 ||
-                latestWindowStart === undefined ||
-                change.from < latestWindowStart) &&
-              (removedIds.length === 0 || hasChangedOutsideLatest);
-
-            const applied = await cached(() =>
-              epoch === historyEpoch
-                ? cache.applyChanges(prior, revision, change.checkpoint, {
-                    structure: hasStructure,
-                    ...(replacePrefix ? { replacePrefix: true } : {}),
-                    removedIds,
-                    changedTurns,
-                    ...(latestPage && latestTurns ? { latestPage, latestTurns } : {}),
-                    completeBodies: !withPatches,
-                    changedIds: change.ids,
-                  })
-                : Promise.resolve(false)
-            );
-            if (epoch !== historyEpoch) return;
-            if (applied === undefined) throw new Error('Roost history cache is unavailable');
-            if (!applied) throw new HistoryRefreshSupersededError();
-            await notificationQueue;
-            // The cache transaction committed this interval. A newer hint can
-            // request catch-up, but must not suppress its view invalidations.
-            if (disposed || epoch !== historyEpoch) return;
-            hasIncrementalCheckpoint = true;
-            replacingSnapshot = false;
-            replacingOwnerReset = false;
-            appliedCheckpoint = change.checkpoint;
-            if (revision < (ownerRevision ?? 0) || revision < observedHistoryRevision)
-              refreshRequested = true;
-            displayedCacheRevision = revision;
-            for (const turn of changedTurns) rememberBody(turn);
-            if (latestTurns) for (const turn of latestTurns) rememberBody(turn);
-            notifyAppliedChanges(hasStructure || removedIds.length > 0, change.ids);
-            retryDelay = refreshRequested ? 0 : 250;
-            consecutiveSupersessions = 0;
-            return;
-          } else {
-            // Revisions belong to a Native generation. An explicit owner reset
-            // can start a new generation with a lower revision.
-            ownerReset = true;
-            replacingOwnerReset = true;
-            epoch = ++historyEpoch;
-            ownerRevision = revision;
-            observedHistoryRevision = revision;
-            latestChange = undefined;
+          const prior = await cached(() => cache.getHead());
+          if (epoch !== historyEpoch) return;
+          if (appliedCheckpoint && prior?.checkpoint && prior.checkpoint !== appliedCheckpoint) {
+            adoptCachedHead(prior);
+            epoch = historyEpoch;
+          }
+          const checkpoint = prior?.checkpoint ?? prior?.recoveryCheckpoint;
+          let ownerReset = false;
+          if (incrementalEnabled() && prior && !checkpoint) {
             replacingSnapshot = true;
             bodies.clear();
+          }
+          if (!replacingSnapshot && incrementalEnabled() && prior && checkpoint) {
+            const withPatches = patchesEnabled() && prior.checkpoint !== undefined;
+            const response = await readOwner({
+              kind: 'readChanges',
+              checkpoint,
+              includeBodies: true,
+              latestLimit: 40,
+              ...(withPatches ? { withPatches: true as const } : {}),
+            });
+            const revision = response.historyRevision!;
+            const change = SessionHistoryChangesSchema.parse(response.result);
+            if (change.state === 'ready') {
+              const hasStructure = Boolean(change.structure || change.from !== undefined);
+              const removedIds = change.removedIds ?? [];
+              if (
+                change.checkpoint === prior.checkpoint &&
+                change.ids.length === 0 &&
+                !hasStructure &&
+                removedIds.length === 0 &&
+                response.historyRevision === prior.revision
+              ) {
+                adoptCachedHead(prior);
+                retryDelay = 0;
+                consecutiveSupersessions = 0;
+                return;
+              }
+              const readTurnAtCheckpoint = async (turnId: string) => {
+                const read = () =>
+                  readOwner({ kind: 'readTurn', turnId, atCheckpoint: change.checkpoint });
+                try {
+                  return await read();
+                } catch (error) {
+                  if (!isHistoryReadTimeout(error)) throw error;
+                  return read();
+                }
+              };
+              const affected = (await cached(() => cache.readAffected(change.ids))) ?? [];
+              const changedTurns: SessionHistoryInput[] = [];
+              const removedSet = new Set(removedIds);
+              const patches = new Map(
+                withPatches && change.patches && change.patches.baseCheckpoint === prior.checkpoint
+                  ? change.patches.turns.map((patch) => [patch.turnId, patch.operations])
+                  : []
+              );
+              const changedBodies =
+                change.bodies === undefined
+                  ? undefined
+                  : new Map(
+                      validateHistory(change.bodies.changed, 'Roost incremental bodies').map(
+                        (turn) => [turn.id, turn]
+                      )
+                    );
+              for (const row of affected) {
+                if (removedSet.has(row.turnId)) continue;
+                const operations = patches.get(row.turnId);
+                if (operations) {
+                  let prepared: SessionHistoryInput | undefined;
+                  try {
+                    [prepared] = validateHistory(
+                      [applySessionHistoryPatches(row.turn, operations)],
+                      'Roost content patches'
+                    );
+                  } catch {
+                    // Keep the cached checkpoint; repair this body at the owner's target checkpoint.
+                  }
+                  if (prepared) {
+                    changedTurns.push(prepared);
+                    continue;
+                  }
+                }
+                if (changedBodies) {
+                  const turn = changedBodies.get(row.turnId);
+                  if (turn) {
+                    changedTurns.push(turn);
+                    continue;
+                  }
+                  if (!change.patches?.turns.some((patch) => patch.turnId === row.turnId))
+                    throw new HistoryIncrementalRebuildRequiredError(
+                      'Roost incremental body is incomplete'
+                    );
+                }
+                const read = await readTurnAtCheckpoint(row.turnId);
+                if (read.historyRevision !== revision) throw new HistoryRefreshSupersededError();
+                const turn = validateTurnRead(read.result, 'Roost incremental body');
+                if (turn.state !== 'ready' || turn.turn.id !== row.turnId)
+                  throw new HistoryIncrementalRebuildRequiredError(
+                    'Roost incremental turn is unavailable'
+                  );
+                changedTurns.push(turn.turn as SessionHistoryInput);
+              }
+
+              let latestPage: SessionHistoryDirectoryPage | undefined;
+              let latestTurns: readonly SessionHistoryInput[] | undefined;
+              if (hasStructure) {
+                if (change.bodies?.latestPage && change.bodies.latestTurns) {
+                  latestPage = validateDirectoryPage(
+                    change.bodies.latestPage,
+                    'Roost incremental latest page'
+                  );
+                  latestTurns = validateHistory(
+                    change.bodies.latestTurns,
+                    'Roost incremental latest turns'
+                  );
+                } else {
+                  const pageResp = await readOwner(
+                    { kind: 'readLatestPage', limit: 40 },
+                    { skipCacheCommit: true }
+                  );
+                  if (pageResp.historyRevision !== revision)
+                    throw new HistoryRefreshSupersededError();
+                  latestPage = validateDirectoryPage(pageResp.result, 'Roost incremental page');
+                  latestTurns = validateHistory(pageResp.pageTurns, 'Roost incremental page turns');
+                }
+              }
+
+              const latestWindowStart =
+                response.historyCount !== undefined
+                  ? Math.max(0, response.historyCount - (latestPage?.rows.length ?? 0))
+                  : !prior.hasMoreOlder
+                    ? Math.max(0, prior.turnIds.length - (latestPage?.rows.length ?? 0))
+                    : undefined;
+              const latestIdSet = new Set(latestPage?.rows.map((row) => row.turnId) ?? []);
+              const hasChangedOutsideLatest = change.ids.some(
+                (id) => !latestIdSet.has(id) && !removedSet.has(id)
+              );
+              const replacePrefix =
+                hasStructure &&
+                change.from !== undefined &&
+                (change.from === 0 ||
+                  latestWindowStart === undefined ||
+                  change.from < latestWindowStart) &&
+                (removedIds.length === 0 || hasChangedOutsideLatest);
+
+              const applied = await cached(() =>
+                epoch === historyEpoch
+                  ? cache.applyChanges(prior, revision, change.checkpoint, {
+                      structure: hasStructure,
+                      ...(replacePrefix ? { replacePrefix: true } : {}),
+                      removedIds,
+                      changedTurns,
+                      ...(latestPage && latestTurns ? { latestPage, latestTurns } : {}),
+                      completeBodies: !withPatches,
+                      changedIds: change.ids,
+                    })
+                  : Promise.resolve(false)
+              );
+              if (epoch !== historyEpoch) return;
+              if (applied === undefined) throw new Error('Roost history cache is unavailable');
+              if (!applied) throw new HistoryRefreshSupersededError();
+              await notificationQueue;
+              // The cache transaction committed this interval. A newer hint can
+              // request catch-up, but must not suppress its view invalidations.
+              if (disposed || epoch !== historyEpoch) return;
+              hasIncrementalCheckpoint = true;
+              replacingSnapshot = false;
+              replacingOwnerReset = false;
+              appliedCheckpoint = change.checkpoint;
+              if (revision < (ownerRevision ?? 0) || revision < observedHistoryRevision)
+                refreshRequested = true;
+              displayedCacheRevision = revision;
+              for (const turn of changedTurns) rememberBody(turn);
+              if (latestTurns) for (const turn of latestTurns) rememberBody(turn);
+              notifyAppliedChanges(hasStructure || removedIds.length > 0, change.ids);
+              retryDelay = refreshRequested ? 0 : 250;
+              consecutiveSupersessions = 0;
+              return;
+            } else {
+              // Revisions belong to a Native generation. An explicit owner reset
+              // can start a new generation with a lower revision.
+              ownerReset = true;
+              replacingOwnerReset = true;
+              epoch = ++historyEpoch;
+              ownerRevision = revision;
+              observedHistoryRevision = revision;
+              latestChange = undefined;
+              replacingSnapshot = true;
+              bodies.clear();
+              observedDirectoryEpoch += 1;
+              for (const listener of listeners) listener({ kind: 'structure' });
+            }
+          }
+          const delta = latestChange;
+          const deltaRevision = observedHistoryRevision;
+          if (
+            !replacingSnapshot &&
+            prior &&
+            prior.revision + 1 === deltaRevision &&
+            delta?.kind === 'changed' &&
+            delta.ids.length <= 500
+          ) {
+            const responses = await Promise.all(
+              delta.ids.map((turnId) => readOwner({ kind: 'readTurn', turnId }))
+            );
+            if (responses.every((response) => response.historyRevision === deltaRevision)) {
+              const turns = responses.map((response, index) => {
+                const read = validateTurnRead(response.result, 'Roost changed turn');
+                if (read.state !== 'ready' || read.turn.id !== delta.ids[index])
+                  throw new Error('Changed history turn is unavailable');
+                return read.turn as SessionHistoryInput;
+              });
+              const applied = await cached(() => cache.updateTurns(deltaRevision, turns));
+              if (applied) {
+                retryDelay = 250;
+                consecutiveSupersessions = 0;
+                return;
+              }
+            }
+          }
+          const response = await readOwner({ kind: 'readLatestPage', limit: 40 });
+          const revision = response.historyRevision;
+          const page = validateDirectoryPage(response.result, 'Roost refresh page');
+          if (displayedCacheRevision !== undefined && displayedCacheRevision !== revision) {
+            displayedCacheRevision = undefined;
+            for (const listener of listeners) listener({ kind: 'structure' });
+          }
+          const rebuilding = replacingSnapshot;
+          if (replacingSnapshot) {
+            const turns = validateHistory(response.pageTurns, 'Roost replacement window');
+            const applied = await cached(() =>
+              cache.acceptPage(
+                page,
+                turns,
+                revision!,
+                response.historyChange,
+                prior,
+                ownerReset || replacingOwnerReset
+              )
+            );
+            if (applied === undefined) throw new Error('Roost history cache is unavailable');
+            if (!applied) throw new HistoryRefreshSupersededError();
+            if (disposed || epoch !== historyEpoch) return;
+            replacingSnapshot = false;
+            replacingOwnerReset = false;
+            hasIncrementalCheckpoint = page.checkpoint !== undefined;
+            if (revision! < Math.max(ownerRevision ?? 0, observedHistoryRevision))
+              refreshRequested = true;
+          }
+          const previousCheckpoint = appliedCheckpoint;
+          appliedCheckpoint = page.checkpoint;
+          // Without IndexedDB, an authoritative page is itself the readable view.
+          if (!disposed && (rebuilding || (!prior && page.checkpoint !== previousCheckpoint))) {
             observedDirectoryEpoch += 1;
             for (const listener of listeners) listener({ kind: 'structure' });
           }
-        }
-        const delta = latestChange;
-        const deltaRevision = observedHistoryRevision;
-        if (
-          !replacingSnapshot &&
-          prior &&
-          prior.revision + 1 === deltaRevision &&
-          delta?.kind === 'changed' &&
-          delta.ids.length <= 500
-        ) {
-          const responses = await Promise.all(
-            delta.ids.map((turnId) => readOwner({ kind: 'readTurn', turnId }))
-          );
-          if (responses.every((response) => response.historyRevision === deltaRevision)) {
-            const turns = responses.map((response, index) => {
-              const read = validateTurnRead(response.result, 'Roost changed turn');
-              if (read.state !== 'ready' || read.turn.id !== delta.ids[index])
-                throw new Error('Changed history turn is unavailable');
-              return read.turn as SessionHistoryInput;
-            });
-            const applied = await cached(() => cache.updateTurns(deltaRevision, turns));
-            if (applied) {
-              retryDelay = 250;
-              consecutiveSupersessions = 0;
-              return;
-            }
+          retryDelay = refreshRequested ? 0 : 250;
+          consecutiveSupersessions = 0;
+        } catch (error) {
+          // Cached history remains readable. This retries connection recovery,
+          // never a user command or an uncertain provider delivery.
+          refreshRequested = true;
+          if (error instanceof HistoryIncrementalRebuildRequiredError) {
+            replacingSnapshot = true;
+            consecutiveSupersessions = 0;
+            retryDelay = 0;
+          } else if (isHistorySuperseded(error)) {
+            consecutiveSupersessions += 1;
+            retryDelay =
+              consecutiveSupersessions <= 2 ? 0 : Math.min(10_000, Math.max(250, retryDelay) * 2);
+          } else {
+            consecutiveSupersessions = 0;
+            retryDelay = Math.min(10_000, Math.max(250, retryDelay) * 2);
           }
-        }
-        const response = await readOwner({ kind: 'readLatestPage', limit: 40 });
-        const revision = response.historyRevision;
-        const page = validateDirectoryPage(response.result, 'Roost refresh page');
-        if (displayedCacheRevision !== undefined && displayedCacheRevision !== revision) {
-          displayedCacheRevision = undefined;
-          for (const listener of listeners) listener({ kind: 'structure' });
-        }
-        const rebuilding = replacingSnapshot;
-        if (replacingSnapshot) {
-          const turns = validateHistory(response.pageTurns, 'Roost replacement window');
-          const applied = await cached(() =>
-            cache.acceptPage(
-              page,
-              turns,
-              revision!,
-              response.historyChange,
-              prior,
-              ownerReset || replacingOwnerReset
-            )
-          );
-          if (applied === undefined) throw new Error('Roost history cache is unavailable');
-          if (!applied) throw new HistoryRefreshSupersededError();
-          if (disposed || epoch !== historyEpoch) return;
-          replacingSnapshot = false;
-          replacingOwnerReset = false;
-          hasIncrementalCheckpoint = page.checkpoint !== undefined;
-          if (revision! < Math.max(ownerRevision ?? 0, observedHistoryRevision))
-            refreshRequested = true;
-        }
-        const previousCheckpoint = appliedCheckpoint;
-        appliedCheckpoint = page.checkpoint;
-        // Without IndexedDB, an authoritative page is itself the readable view.
-        if (!disposed && (rebuilding || (!prior && page.checkpoint !== previousCheckpoint))) {
-          observedDirectoryEpoch += 1;
-          for (const listener of listeners) listener({ kind: 'structure' });
-        }
-        retryDelay = refreshRequested ? 0 : 250;
-        consecutiveSupersessions = 0;
-      } catch (error) {
-        // Cached history remains readable. This retries connection recovery,
-        // never a user command or an uncertain provider delivery.
-        refreshRequested = true;
-        if (error instanceof HistoryIncrementalRebuildRequiredError) {
-          replacingSnapshot = true;
-          consecutiveSupersessions = 0;
-          retryDelay = 0;
-        } else if (isHistorySuperseded(error)) {
-          consecutiveSupersessions += 1;
-          retryDelay =
-            consecutiveSupersessions <= 2 ? 0 : Math.min(10_000, Math.max(250, retryDelay) * 2);
-        } else {
-          consecutiveSupersessions = 0;
-          retryDelay = Math.min(10_000, Math.max(250, retryDelay) * 2);
-        }
         } finally {
           refreshing = false;
           if (activeRefreshPromise === run) activeRefreshPromise = undefined;
@@ -1626,7 +1604,8 @@ const createRoostSessionDataFactoryFromTransport =
         for (const id of turnIds) {
           if (resolved.has(id)) continue;
           const body = bodies.get(id);
-          if (body) resolved.set(id, { state: 'ready', turn: structuredClone(body) as SessionTurn });
+          if (body)
+            resolved.set(id, { state: 'ready', turn: structuredClone(body) as SessionTurn });
         }
         const missingAfterMemory = turnIds.filter((id) => !resolved.has(id));
         if (missingAfterMemory.length > 0 && canCache && !incrementalEnabled()) {
@@ -1982,47 +1961,6 @@ function localHistoryTransport(
   };
 }
 
-function remoteHistoryTransport(
-  options: RemoteRoostSessionBridgeOptions,
-  sessionId: SessionId
-): RoostHistoryTransport {
-  return {
-    readHistory: async (query) => {
-      const response = await options.requestHistoryRead(options.machineId, sessionId, query);
-      if (response.sessionId !== sessionId) {
-        throw new Error('Roost history read response targeted a different session');
-      }
-      if (response.rpcFailure) {
-        throw new SessionHistoryRequestError('read', response.rpcFailure, response.error ?? '');
-      }
-      if (!response.success)
-        throw new RoostHistoryError('read', response.error ?? '', response.retryReason);
-      return response;
-    },
-    writeHistory: async (operation, payload) => {
-      const response = await options.requestHistoryWrite({
-        machineId: options.machineId,
-        sessionId,
-        operation,
-        payload,
-      });
-      if (response.sessionId !== sessionId || response.operation !== operation) {
-        throw new Error('Roost history write response targeted a different operation');
-      }
-      if (response.rpcFailure) {
-        throw new SessionHistoryRequestError('write', response.rpcFailure, response.error ?? '');
-      }
-      if (!response.success) throw new RoostHistoryError('write', response.error ?? '');
-      return {
-        result: response.result,
-        historyRevision: response.historyRevision,
-        historyCount: response.historyCount,
-        historyChange: response.historyChange,
-      };
-    },
-  };
-}
-
 /** Renderer bridge for an owner reached through the local Electron process. */
 export function createLocalRoostSessionDataFactory(
   options: LocalRoostSessionBridgeOptions
@@ -2036,23 +1974,10 @@ export function createLocalRoostSessionDataFactory(
   );
 }
 
-/** Renderer bridge for an owner reached through encrypted Machine RPC. */
-export function createRemoteRoostSessionDataFactory(
-  options: RemoteRoostSessionBridgeOptions
-): ConversationSessionDataFactory {
-  return createRoostSessionDataFactoryFromTransport(
-    (sessionId) => remoteHistoryTransport(options, sessionId),
-    (sessionId) => historyCacheScope(options, sessionId),
-    options.machineId,
-    options,
-    async () => false
-  );
-}
-
 /**
  * Keep the owner fixed while switching between Electron local IPC (`local`)
- * and the browser Loro Streams Roost replica (`cloud`). Plaintext remote
- * sessions never fall back to machine RPC.
+ * and the browser Loro Streams Roost replica (`cloud`). Remote sessions never
+ * fall back to machine RPC.
  */
 export function createRoostSessionDataFactoryForMachine(
   options: LocalRoostSessionBridgeOptions & {

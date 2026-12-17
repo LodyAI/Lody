@@ -38,6 +38,7 @@ import type { SessionDataChangeListener, SessionTurnRead } from '@lody/shared/se
 import type { RoostHistoryReplicaOptions } from '../roost-history-replica';
 import type { ReplicaChannelClient } from './channel-rpc';
 import {
+  RoostLocalReadOnlyError,
   getTransportErrorStatus,
   isTerminalRefusalStatus,
   isWriteBlockedTransportError,
@@ -72,6 +73,7 @@ export type LeaderRuntime = {
   readonly runtime: ManagedRuntime.ManagedRuntime<StreamsAuth, never>;
   readonly healthFiber: Fiber.Fiber<void, never>;
   readonly missingStreamProbeFiber?: Fiber.Fiber<void, never>;
+  readonly readOnlyPullSkipSeq: number;
   teardownPromise?: Promise<void>;
 };
 
@@ -89,6 +91,11 @@ export type ReplicaCore = {
   writeBlockedError: RoostCloudHistoryRequestError | undefined;
   hasAuthorizedWindow: boolean;
   isLeader: boolean;
+  pendingFollowerWrite: boolean;
+  pendingFollowerWriteSeq: number;
+  peerLocalWritePending: boolean;
+  peerLocalWriteSeq: number;
+  onReadOnlyPullSkip?: () => void;
   leaderAttemptSeq: number;
   bootingLeader: LeaderRuntime | undefined;
   leaderRuntime: LeaderRuntime | undefined;
@@ -423,16 +430,19 @@ export function createLeaderOperations(core: ReplicaCore) {
     uploadOptions?: { readonly resumeWriteBlocked?: boolean }
   ): Promise<boolean> => {
     const resumeWriteBlocked = uploadOptions?.resumeWriteBlocked === true;
-    if (resumeWriteBlocked) {
-      core.assertNotRefused();
-      if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
-    } else {
-      core.assertWritable();
+    core.assertNotRefused();
+    if (core.options.canWrite && !core.options.canWrite()) {
+      throw new RoostLocalReadOnlyError();
     }
+    if (!resumeWriteBlocked && core.writeBlockedError) {
+      throw core.writeBlockedError;
+    }
+    if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
     if (core.abort.signal.aborted || core.syncAbort.signal.aborted || signal?.aborted) return false;
     const combinedSignal = signal
       ? AbortSignal.any([core.abort.signal, core.syncAbort.signal, signal])
       : AbortSignal.any([core.abort.signal, core.syncAbort.signal]);
+    const beforeSkipSeq = leader.readOnlyPullSkipSeq;
     if (resumeWriteBlocked && (core.writeBlockedError || leader.subscription.health.writeBlocked)) {
       await leader.runtime
         .runPromise(leader.durableStream.resumeWrites, { signal: combinedSignal })
@@ -441,7 +451,10 @@ export function createLeaderOperations(core: ReplicaCore) {
     await leader.runtime
       .runPromise(leader.durableStream.nudgeLocalWrite, { signal: combinedSignal })
       .catch(() => {});
-    if (combinedSignal.aborted) return false;
+    if (combinedSignal.aborted || !core.isSyncAllowed()) return false;
+    if (core.options.canWrite && !core.options.canWrite()) {
+      throw new RoostLocalReadOnlyError();
+    }
     let outcome: { kind: string };
     try {
       outcome = await leader.runtime.runPromise(leader.durableStream.awaitUploaded, {
@@ -451,6 +464,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (error instanceof DurableFailure) {
         if (isWriteBlockedTransportError(error.transport)) {
+          if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
           throw latchWriteBlockedOnLeader(leader, getTransportErrorStatus(error.transport));
         }
         const st = getTransportErrorStatus(error.transport);
@@ -465,6 +479,13 @@ export function createLeaderOperations(core: ReplicaCore) {
     }
     if (core.refusedError) throw core.refusedError;
     if (outcome.kind === 'acked') {
+      if (combinedSignal.aborted || !core.isSyncAllowed()) return false;
+      if (core.options.canWrite && !core.options.canWrite()) {
+        throw new RoostLocalReadOnlyError();
+      }
+      if (leader.readOnlyPullSkipSeq !== beforeSkipSeq) {
+        return false;
+      }
       clearWriteBlockedAfterRecovery(leader);
       return true;
     }
@@ -502,8 +523,18 @@ export function createLeaderOperations(core: ReplicaCore) {
     const initialAccess = await core.options.resolveStreamsTransport({ signal: runSignal });
     assertAttemptActive();
 
+    const bucketId = core.options.e2ee
+      ? initialAccess.bucketId
+      : (initialAccess.bucketId ?? core.options.bucketId ?? LORO_STREAMS_BUCKET_ID);
+    if (
+      core.options.e2ee &&
+      (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID || bucketId !== local.bucketId)
+    ) {
+      throw new Error('e2ee_content_bucket_unavailable');
+    }
+
     const streamUrl = createLoroStreamUrl({
-      bucketId: LORO_STREAMS_BUCKET_ID,
+      bucketId: bucketId ?? LORO_STREAMS_BUCKET_ID,
       streamId: core.physicalStreamId,
       baseUrl: initialAccess.gatewayBaseUrl,
     });
@@ -577,16 +608,29 @@ export function createLeaderOperations(core: ReplicaCore) {
 
     let activeLeader: LeaderRuntime | undefined;
     let pendingDependenciesDuringBoot = false;
+    let readOnlyPullSkipSeq = 0;
     tailJoinPages = 0;
 
     const adapter: ExplicitDurableAdapter<BatchReceiptEntry[]> = {
       pullPendingBatch: (io, { maxPlaintextBytes }) =>
         io.fromPromise(async () => {
+          if (core.options.canWrite && !core.options.canWrite()) {
+            readOnlyPullSkipSeq += 1;
+            core.onReadOnlyPullSkip?.();
+            return null;
+          }
+          const beforeSeq = core.peerLocalWriteSeq;
           const maxBytes = Math.min(maxPlaintextBytes, ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES);
           const batch = await local.explicitSync.pullPendingBatch(local.stream, local.scope, {
             maxBytes,
             partial: true,
           });
+          if (core.options.canWrite && !core.options.canWrite()) {
+            readOnlyPullSkipSeq += 1;
+            core.onReadOnlyPullSkip?.();
+            return null;
+          }
+          if (!batch && core.peerLocalWriteSeq === beforeSeq) core.peerLocalWritePending = false;
           return batch ? { items: batch.items, receipt: batch.receipt } : null;
         }),
       ackPendingBatch: (receipt, _ack, io) =>
@@ -628,7 +672,9 @@ export function createLeaderOperations(core: ReplicaCore) {
               streamUrl,
               initialized: true,
               reachedStart,
-              ...(!reachedStart && context.startOffset ? { beforeOffset: context.startOffset } : {}),
+              ...(!reachedStart && context.startOffset
+                ? { beforeOffset: context.startOffset }
+                : {}),
             };
             await saveBackwardState(local, nextBackward);
             hasPendingDependencies = await hasSameTurnSequenceGaps(local);
@@ -709,6 +755,16 @@ export function createLeaderOperations(core: ReplicaCore) {
           ...(shardUrls ? { shardUrls } : {}),
           ...(wsOptions ? { webSocket: wsOptions } : {}),
           ...(core.options.fetch ? { fetch: core.options.fetch } : {}),
+          ...(core.options.e2ee
+            ? {
+                payloadProtectionRequired: true,
+                e2ee: {
+                  provider: core.options.e2ee.provider,
+                  readPolicy: core.options.e2ee.readPolicy ?? 'encrypted-only',
+                  writePolicy: core.options.e2ee.writePolicy ?? 'encrypt',
+                },
+              }
+            : {}),
           maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
           backwardPageBytes: BACKWARD_PAGE_BYTES,
           adapter,
@@ -790,6 +846,9 @@ export function createLeaderOperations(core: ReplicaCore) {
         runtime,
         healthFiber,
         missingStreamProbeFiber,
+        get readOnlyPullSkipSeq() {
+          return readOnlyPullSkipSeq;
+        },
       };
       activeLeader = nextLeader;
       core.bootingLeader = nextLeader;
@@ -830,6 +889,9 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (core.bootingLeader === nextLeader) core.bootingLeader = undefined;
       core.leaderRuntime = nextLeader;
+      if (readOnlyPullSkipSeq > 0 && (!core.options.canWrite || core.options.canWrite())) {
+        triggerLeaderRefresh(nextLeader);
+      }
       mapHealthToSyncState(subscription.health);
       core.channel.broadcastSyncStatus(core.status, true);
       return nextLeader;

@@ -1,10 +1,11 @@
 import { recordBootRequestResult } from './boot-request-failures';
 import {
+  AUTH_TOKEN_STORAGE_KEY,
   readAuthBootstrapSnapshot,
   readStoredAuthToken,
   type AuthBootstrapSnapshot,
 } from './auth-bootstrap';
-import { subscribeLocalAuthStateCleared, type LodyAuthClient } from './auth';
+import { dropReplacedAuthState, subscribeLocalAuthStateCleared, type LodyAuthClient } from './auth';
 import { acquireAuthSessionStore, type AuthSessionSnapshot } from './auth-session-store';
 import {
   DEFAULT_AUTHENTICATED_SESSION_GRACE_MS,
@@ -39,6 +40,9 @@ export type StableSessionValue = {
   isRetrying: boolean;
   error: AuthSessionSnapshot['error'];
   confirmedUnauthenticated: boolean;
+  /** Another tab signed this login out or replaced it with another account, and no new
+   * session has resolved here. Nothing of the previous account may stay mounted. */
+  loginReplaced?: boolean;
   refetch: AuthSessionSnapshot['refetch'];
 };
 
@@ -82,6 +86,10 @@ export function createStableSessionSupervisor(
   const resumeRefetchThrottleMs =
     options.resumeRefetchThrottleMs ?? DEFAULT_SESSION_RESUME_REFETCH_THROTTLE_MS;
   const bootstrapSnapshot = typeof window === 'undefined' ? null : readAuthBootstrapSnapshot();
+  let bootstrapToken = readStoredAuthToken();
+  let knownToken = bootstrapToken;
+  let loginReplaced = false;
+  let replacedToken: string | null = null;
   const rawRefetch = (queryParams?: Parameters<AuthSessionSnapshot['refetch']>[0]) =>
     authSession.refetch(queryParams);
 
@@ -124,6 +132,7 @@ export function createStableSessionSupervisor(
       snapshot.isRetrying === next.isRetrying &&
       snapshot.error === next.error &&
       snapshot.confirmedUnauthenticated === next.confirmedUnauthenticated &&
+      snapshot.loginReplaced === next.loginReplaced &&
       snapshot.refetch === next.refetch
     ) {
       return;
@@ -191,7 +200,7 @@ export function createStableSessionSupervisor(
         throttleMs: resumeRefetchThrottleMs,
         isDocumentVisible: typeof document === 'undefined' || document.visibilityState !== 'hidden',
         isBrowserOnline: typeof navigator === 'undefined' || navigator.onLine,
-        isPending: snapshot.isPending,
+        isPending: snapshot.isPending && !loginReplaced,
       })
     ) {
       return;
@@ -201,19 +210,83 @@ export function createStableSessionSupervisor(
     void rawRefetch();
   };
 
+  /** Forgets the session this tab holds. Left in memory it would stay on screen, and the
+   * app would store its login again. */
+  const dropSession = () => {
+    const tokens = [knownToken, authSession.getSnapshot().data?.session?.token];
+    knownToken = readStoredAuthToken();
+    lastAuthenticatedData = null;
+    previousHadRawUser = false;
+    preserveUntilMs = null;
+    hasConsumedInitialBootstrapGrace = true;
+    retryCount = 0;
+    authSession.withhold(
+      tokens.filter((value) => value != null).filter((value) => value !== knownToken)
+    );
+  };
+
+  /** Compares the stored login with the one this tab shows. The tab that signs in stores
+   * the account snapshot before its token, so the snapshot names a new token's owner. */
+  const reviewStoredLogin = (storageChanged = false) => {
+    const token = readStoredAuthToken();
+    if (token === knownToken && !(storageChanged && token === null)) return;
+    if (loginReplaced) {
+      knownToken = token;
+      if (token === null) return;
+      if (token === replacedToken) {
+        loginReplaced = false;
+        authSession.release();
+      } else {
+        retryCount = 0;
+        void rawRefetch();
+      }
+      return;
+    }
+    const accountId = snapshot.data?.user?.id;
+    if (!accountId) {
+      knownToken = token;
+      return;
+    }
+    const sessionToken = rawSession.data?.session?.token;
+    const ownsToken = readAuthBootstrapSnapshot()?.user.id === accountId;
+    if (token !== null && (token === sessionToken || ownsToken)) {
+      if (ownsToken && bootstrapSnapshot?.user.id === accountId) bootstrapToken = token;
+      knownToken = token;
+      return;
+    }
+    loginReplaced = true;
+    replacedToken = knownToken ?? sessionToken ?? null;
+    dropSession();
+    dropReplacedAuthState(authClient);
+    if (token !== null) void rawRefetch();
+  };
+
   const installBrowserListeners = () => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') refetchIfNeeded();
     };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== AUTH_TOKEN_STORAGE_KEY && event.key !== null) return;
+      if (event.storageArea && event.storageArea !== window.localStorage) return;
+      reviewStoredLogin(true);
+      reconcile();
+    };
+    const handlePageShow = () => {
+      reviewStoredLogin();
+      reconcile();
+      refetchIfNeeded();
+    };
+    window.addEventListener('storage', handleStorage);
     window.addEventListener('focus', refetchIfNeeded);
     window.addEventListener('online', refetchIfNeeded);
-    window.addEventListener('pageshow', refetchIfNeeded);
+    window.addEventListener('pageshow', handlePageShow);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     browserCleanup = () => {
+      window.removeEventListener('storage', handleStorage);
       window.removeEventListener('focus', refetchIfNeeded);
       window.removeEventListener('online', refetchIfNeeded);
-      window.removeEventListener('pageshow', refetchIfNeeded);
+      window.removeEventListener('pageshow', handlePageShow);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   };
@@ -284,11 +357,13 @@ export function createStableSessionSupervisor(
 
   function reconcile() {
     if (!started) return;
+    if (readStoredAuthToken() !== null) reviewStoredLogin();
     rawSession = authSession.getSnapshot();
     const { data, error } = rawSession;
     const isPending =
       rawSession.isPending || (rawSession.isRefetching && !hasAuthenticatedUser(data));
-    const hasLocalToken = Boolean(readStoredAuthToken());
+    const localToken = readStoredAuthToken();
+    const hasLocalToken = Boolean(localToken);
     const hasRawUser = hasAuthenticatedUser(data);
     const hasUnauthorizedSessionError = isUnauthorizedSessionError(error);
 
@@ -313,6 +388,7 @@ export function createStableSessionSupervisor(
       // atom update. Cached user data plus a new transport error must still
       // consume the bounded retry budget.
       if (rawUserChanged) retryCount = 0;
+      loginReplaced = false;
       lastAuthenticatedData = data;
       preserveUntilMs = null;
       hasConsumedInitialBootstrapGrace = true;
@@ -386,19 +462,21 @@ export function createStableSessionSupervisor(
 
     updatePreserveTimer();
     const now = Date.now();
-    const confirmedUnauthenticated = shouldConfirmUnauthenticated({
-      hasLocalToken,
-      hasRawUser,
-      isPending,
-      shouldRetry:
-        shouldScheduleRetry ||
-        isConfirmingSessionUnauthorized ||
-        isForcedUnauthorizedRefreshPending,
-      hasFinalError: finalError !== null,
-      isSessionUnauthorized: isConfirmedSessionUnauthorized,
-      preserveUntilMs,
-      now,
-    });
+    const confirmedUnauthenticated =
+      !authSession.isWithholding() &&
+      shouldConfirmUnauthenticated({
+        hasLocalToken,
+        hasRawUser,
+        isPending,
+        shouldRetry:
+          shouldScheduleRetry ||
+          isConfirmingSessionUnauthorized ||
+          isForcedUnauthorizedRefreshPending,
+        hasFinalError: finalError !== null,
+        isSessionUnauthorized: isConfirmedSessionUnauthorized,
+        preserveUntilMs,
+        now,
+      });
     const shouldUsePreservedSession =
       !confirmedUnauthenticated &&
       shouldUsePreservedAuthenticatedSession({
@@ -409,7 +487,7 @@ export function createStableSessionSupervisor(
         now,
       });
     const optimisticBootstrapSnapshot: AuthBootstrapSnapshot | null =
-      hasLocalToken && bootstrapSnapshot ? bootstrapSnapshot : null;
+      hasLocalToken && !loginReplaced && localToken === bootstrapToken ? bootstrapSnapshot : null;
     const shouldUseOptimisticBootstrap =
       !shouldUsePreservedSession &&
       !hasRawUser &&
@@ -437,6 +515,7 @@ export function createStableSessionSupervisor(
         isForcedUnauthorizedRefreshPending,
       error: finalError,
       confirmedUnauthenticated,
+      loginReplaced,
       refetch: rawRefetch,
     });
 
@@ -498,6 +577,7 @@ export function createStableSessionSupervisor(
     isRetrying: false,
     error: null,
     confirmedUnauthenticated: false,
+    loginReplaced: false,
     refetch: rawRefetch,
   };
 
@@ -514,7 +594,10 @@ export function createStableSessionSupervisor(
         rawSession = authSession.getSnapshot();
         reconcile();
       });
-      unsubscribeLocalAuthState = subscribeLocalAuthStateCleared(() => reconcile());
+      unsubscribeLocalAuthState = subscribeLocalAuthStateCleared(() => {
+        dropSession();
+        reconcile();
+      });
       authSession.start();
       installBrowserListeners();
       reconcile();

@@ -95,6 +95,7 @@ function createHarness(
     beforeRollback?: () => Promise<void>;
     /** A compensation whose follow-up step rejects after restoring the range. */
     rollbackError?: Error;
+    meta?: Partial<SessionMeta>;
     history?: SessionHistoryInput[];
     /** Encrypted workspace: the machine's own input signer. */
     signMachineInput?: (input: {
@@ -144,6 +145,7 @@ function createHarness(
     agentType: 'codex',
     agentConfigId: 'agent-config-1' as AgentConfigId,
     ...(options.acpSessionId === null ? {} : { acpSessionId: options.acpSessionId ?? 'acp-old' }),
+    ...options.meta,
   } as SessionMeta;
   storedMeta = meta;
   const sessionDoc = withHistoryPort({
@@ -932,5 +934,73 @@ describe('SessionEditAndResendService non-resident first-message recovery', () =
       latestUserMsgId: 'user-3',
     });
     expect(harness.getHistory().map((row) => row.id)).toEqual(['user-3']);
+  });
+
+  it('blocks editing the first user turn immediately after an agent_switched notice', async () => {
+    const postSwitchHistory: SessionHistoryInput[] = [
+      historyFixture()[0]!,
+      historyFixture()[1]!,
+      {
+        id: 'notice-switch',
+        timestamp: '2026-08-03T00:00:01.500Z',
+        role: 'system',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_switched',
+            meta: { toCliType: 'builtin', toAgentType: 'claude' },
+          },
+        ],
+        fileDiff: [],
+      },
+      historyFixture()[2]!,
+      historyFixture()[3]!,
+    ];
+    const harness = createHarness({
+      resident: true,
+      acpSessionId: 'acp-switched',
+      history: postSwitchHistory,
+    });
+
+    const result = await harness.service.editAndResend(spec);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'USER_TURN_NOT_EDITABLE' },
+    });
+    expect(harness.agentClient.prepareReplacementSession).not.toHaveBeenCalled();
+  });
+
+  it('blocks editing the trigger turn while pendingAgentSwitchHandover precedes notice write without blocking later turns on a stale marker', async () => {
+    const blockedHarness = createHarness({
+      resident: true,
+      acpSessionId: 'acp-switched',
+      meta: {
+        pendingAgentSwitchHandover: {
+          triggerUserTurnId: 'user-2',
+          acpSessionId: 'acp-switched',
+          stage: 'committed',
+        },
+      },
+    });
+    const blockedResult = await blockedHarness.service.editAndResend(spec);
+    expect(blockedResult).toMatchObject({
+      success: false,
+      error: { code: 'USER_TURN_NOT_EDITABLE' },
+    });
+    expect(blockedHarness.agentClient.prepareReplacementSession).not.toHaveBeenCalled();
+
+    const staleHarness = createHarness({
+      resident: true,
+      acpSessionId: 'acp-old',
+      meta: {
+        pendingAgentSwitchHandover: {
+          triggerUserTurnId: 'user-1',
+          acpSessionId: 'acp-old',
+          stage: 'committed',
+        },
+      },
+    });
+    const allowedResult = await staleHarness.service.editAndResend(spec);
+    expect(allowedResult, JSON.stringify(allowedResult)).toMatchObject({ success: true });
   });
 });

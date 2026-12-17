@@ -9,11 +9,13 @@ import {
   Fiber,
   Layer,
   ManagedRuntime,
+  Option,
   Queue,
   Scope,
   Semaphore,
   Stream,
 } from 'effect';
+import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import {
   DurableReleaseFailure,
   StreamsAuth,
@@ -58,6 +60,99 @@ const SYNCED_MARKER_VALUE = new Uint8Array([1]);
 const DEFAULT_IDLE_UNSUBSCRIBE_MS = 5 * 60_000;
 const DEFAULT_MAX_RESIDENT_ROOMS = 64;
 const LOCAL_BACKLOG_PROBE_CONCURRENCY = 2;
+export class RoostSyncDrainIncompleteError extends Error {
+  readonly phases: readonly string[];
+  readonly releaseSettled?: Promise<boolean>;
+
+  constructor(
+    phases: readonly string[],
+    cause?: unknown,
+    options?: { readonly releaseSettled?: Promise<boolean> }
+  ) {
+    super(
+      `Roost cloud history sync drain did not finish cleanly (${phases.join(', ')})`,
+      cause !== undefined ? { cause } : undefined
+    );
+    this.name = 'RoostSyncDrainIncompleteError';
+    this.phases = [...phases];
+    if (options?.releaseSettled) this.releaseSettled = options.releaseSettled;
+  }
+}
+
+const UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES = new Set<string>([
+  'lease-release',
+  'owner-acquire',
+  'client-acquire',
+  'scope-close',
+]);
+
+export function isRoostHandleReleaseUnconfirmed(error: unknown): boolean {
+  if (!(error instanceof RoostSyncDrainIncompleteError)) return true;
+  if (error.cause !== undefined || error.phases.length === 0) return true;
+  return error.phases.some((phase) => UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES.has(phase));
+}
+
+export function pendingRoostHandleRelease(error: unknown): Promise<boolean> | undefined {
+  if (
+    error instanceof RoostSyncDrainIncompleteError &&
+    error.cause === undefined &&
+    isRoostHandleReleaseUnconfirmed(error) &&
+    error.phases.length > 0 &&
+    !error.phases.includes('scope-close')
+  ) {
+    return error.releaseSettled;
+  }
+  return undefined;
+}
+
+function awaitBounded(
+  effect: Effect.Effect<unknown, unknown>,
+  timeoutMs: number
+): Effect.Effect<boolean> {
+  return Effect.gen(function* () {
+    const fiber = yield* Effect.forkDetach(Effect.exit(effect), {
+      startImmediately: true,
+    });
+    const polled = fiber.pollUnsafe();
+    if (polled !== undefined) {
+      return Exit.isSuccess(polled) && Exit.isSuccess(polled.value);
+    }
+    if (timeoutMs <= 0) {
+      yield* Effect.forkDetach(Fiber.interrupt(fiber));
+      return false;
+    }
+    const awaited = yield* Fiber.await(fiber).pipe(
+      Effect.timeoutOption(Duration.millis(timeoutMs))
+    );
+    if (Option.isNone(awaited)) {
+      yield* Effect.forkDetach(Fiber.interrupt(fiber));
+      return false;
+    }
+    return Exit.isSuccess(awaited.value) && Exit.isSuccess(awaited.value.value);
+  });
+}
+
+const closeScopeQuietlyHelper = (
+  scope: Scope.Closeable,
+  label: string,
+  timeoutMs: number,
+  logger: Logger
+): Effect.Effect<boolean> =>
+  awaitBounded(
+    Effect.exit(Scope.close(scope, Exit.void)).pipe(
+      Effect.flatMap((exit) => {
+        if (Exit.isFailure(exit)) {
+          logger.debug(
+            `[${label}] Roost streams scope close failed: ${formatErrorMessage(Cause.pretty(exit.cause))}`
+          );
+          return Effect.failCause(exit.cause);
+        }
+        return Effect.void;
+      })
+    ),
+    timeoutMs
+  );
+
 const DEFAULT_RELEASE_TIMEOUT_MS = 5_000;
 const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_HOLE_REPAIRS = 2;
@@ -97,6 +192,9 @@ export type RoostStreamsSyncOptions = {
   readonly isSessionActive?: (sessionId: SessionId) => boolean;
   readonly logger: Logger;
   readonly fetch?: typeof fetch;
+  readonly payloadProtection?: {
+    readonly resolveProvider: (sessionId: SessionId) => PayloadProtectionProvider;
+  };
   readonly acquireOwner?: () => Promise<RoostStreamsSyncOwner>;
   readonly resolveLocalStream?: (
     client: RoostNativeClient,
@@ -400,7 +498,7 @@ type SessionRoom = {
   pinnedUntilIdle: boolean;
   writeBlockedLogged: boolean;
   closed: boolean;
-  closeDeferred: Deferred.Deferred<void> | undefined;
+  closeDeferred: Deferred.Deferred<boolean> | undefined;
 };
 
 type JoinRoomOutcome =
@@ -432,7 +530,7 @@ export interface RoostStreamsSync {
   readonly pendingWork: () => ReadonlyMap<SessionId, boolean>;
   readonly pendingBacklogProbes: () => ReadonlySet<SessionId>;
   readonly activeRoomCount: () => number;
-  readonly close: Effect.Effect<void>;
+  readonly close: Effect.Effect<void, RoostSyncDrainIncompleteError>;
 }
 
 /** Native Effect workspace-scoped bidirectional Roost history sync over `makeDurableStream`. */
@@ -442,6 +540,12 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   const managerScope = yield* Scope.Scope;
   const clock = yield* Clock.Clock;
   const bucketId = options.bucketId ?? LORO_STREAMS_BUCKET_ID;
+  if (
+    options.payloadProtection &&
+    (!options.bucketId || options.bucketId === LORO_STREAMS_BUCKET_ID)
+  ) {
+    throw new Error('Encrypted Roost Streams sync requires a non-plaintext bucketId');
+  }
   const partial = options.replicaMode === 'partial';
   const idleUnsubscribeMs = options.idleUnsubscribeMs ?? DEFAULT_IDLE_UNSUBSCRIBE_MS;
   const maxResidentRooms = options.maxResidentRooms ?? DEFAULT_MAX_RESIDENT_ROOMS;
@@ -465,11 +569,13 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   const shardUrls = getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix);
 
   let closed = false;
-  let closeDeferred: Deferred.Deferred<void> | undefined;
+  let closeDeferred: Deferred.Deferred<void, RoostSyncDrainIncompleteError> | undefined;
   let ownerLease: RoostStreamsSyncOwner | undefined;
   let ownerAcquiring: Deferred.Deferred<RoostStreamsSyncOwner, unknown> | undefined;
+  let lateLeaseReleaseFailed = false;
   let activeEnsureCount = 0;
   let activeEnsureIdle: Deferred.Deferred<void> | undefined;
+  let abortedEnsureCleanupFailed = false;
 
   const rooms = new Map<SessionId, SessionRoom>();
   const joiningRooms = new Map<SessionId, symbol>();
@@ -534,10 +640,24 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         const deferred = Deferred.makeUnsafe<RoostStreamsSyncOwner, unknown>();
         ownerAcquiring = deferred;
         const releaseQuietly = (lease: RoostStreamsSyncOwner) =>
-          Effect.tryPromise({
-            try: () => lease.release(),
-            catch: () => undefined,
-          }).pipe(Effect.ignore);
+          Effect.exit(
+            Effect.tryPromise({
+              try: () => lease.release(),
+              catch: (error) => error,
+            })
+          ).pipe(
+            Effect.tap((releaseExit) =>
+              Exit.isFailure(releaseExit)
+                ? Effect.sync(() => {
+                    lateLeaseReleaseFailed = true;
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost owner release failed after close: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
+                    );
+                  })
+                : Effect.void
+            ),
+            Effect.asVoid
+          );
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const exit = yield* Effect.exit(
@@ -610,32 +730,28 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
       return Fiber.interrupt(fiber);
     });
 
-  const closeScopeQuietly = (scope: Scope.Closeable, label: string): Effect.Effect<void> =>
-    Effect.exit(
-      Scope.close(scope, Exit.void).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-    ).pipe(
-      Effect.tap((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.sync(() => {
-              options.logger.debug(
-                `[${label}] Roost streams scope close failed: ${formatErrorMessage(Cause.pretty(exit.cause))}`
-              );
-            })
-          : Effect.void
-      ),
-      Effect.asVoid
-    );
+  const closeScopeQuietly = (
+    scope: Scope.Closeable,
+    label: string,
+    timeoutMs: number = releaseTimeoutMs
+  ): Effect.Effect<boolean> => closeScopeQuietlyHelper(scope, label, timeoutMs, options.logger);
 
-  const closeRoom = (room: SessionRoom): Effect.Effect<void> =>
+  const closeRoom = (room: SessionRoom): Effect.Effect<boolean> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.suspend(() => {
         if (room.closeDeferred) return restore(Deferred.await(room.closeDeferred));
-        const done = Deferred.makeUnsafe<void>();
+        const done = Deferred.makeUnsafe<boolean>();
         room.closeDeferred = done;
         room.closed = true;
         if (rooms.get(room.sessionId) === room) rooms.delete(room.sessionId);
         closingRooms.add(room);
+        let completedCleanly = false;
         return Effect.gen(function* () {
+          let ok = true;
+          const roomCloseStartedAt = yield* Clock.currentTimeMillis;
+          const remainingRoomCloseMs = Effect.map(Clock.currentTimeMillis, (now) =>
+            Math.max(1, releaseTimeoutMs - Math.max(0, now - roomCloseStartedAt))
+          );
           const helperFibers: Fiber.Fiber<void, never>[] = [];
           if (room.holeRepairFiber) {
             helperFibers.push(room.holeRepairFiber);
@@ -646,31 +762,60 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
             room.reconnectFiber = undefined;
           }
           if (helperFibers.length > 0) {
-            yield* Effect.exit(
+            const helpersBudgetMs = Math.max(1, Math.floor(releaseTimeoutMs / 3));
+            const helpersOk = yield* awaitBounded(
               Effect.forEach(helperFibers, (fiber) => Fiber.interrupt(fiber), {
                 concurrency: 'unbounded',
-              }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
+              }),
+              helpersBudgetMs
             );
+            if (!helpersOk) ok = false;
           }
-          const closeExit = yield* Effect.exit(
-            room.stream.close.pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
+          const streamCloseBudgetMs = yield* remainingRoomCloseMs;
+          const streamCloseFiber = yield* Effect.forkDetach(
+            Effect.exit(room.stream.close).pipe(
+              Effect.tap((closeExit) =>
+                Exit.isFailure(closeExit)
+                  ? Effect.sync(() => {
+                      const reason = Cause.pretty(closeExit.cause);
+                      options.logger.warn(
+                        `[${room.sessionId}] Roost streams room close failed: ${formatErrorMessage(reason)}`
+                      );
+                    })
+                  : Effect.void
+              )
+            ),
+            { startImmediately: true }
           );
-          if (Exit.isFailure(closeExit)) {
-            const reason = Cause.pretty(closeExit.cause);
-            options.logger.warn(
-              `[${room.sessionId}] Roost streams room close failed: ${formatErrorMessage(reason)}`
+          const polledStreamClose = streamCloseFiber.pollUnsafe();
+          if (polledStreamClose !== undefined) {
+            if (!(Exit.isSuccess(polledStreamClose) && Exit.isSuccess(polledStreamClose.value))) {
+              ok = false;
+            }
+          } else {
+            const awaited = yield* Fiber.await(streamCloseFiber).pipe(
+              Effect.timeoutOption(Duration.millis(streamCloseBudgetMs))
             );
-          } else if (closeExit.value._tag === 'None') {
-            options.logger.warn(
-              `[${room.sessionId}] Roost streams room close timed out after ${releaseTimeoutMs}ms`
-            );
+            if (Option.isNone(awaited)) {
+              ok = false;
+              yield* Effect.forkDetach(Fiber.interrupt(streamCloseFiber));
+              options.logger.warn(
+                `[${room.sessionId}] Roost streams room close timed out after ${streamCloseBudgetMs}ms`
+              );
+            } else if (!(Exit.isSuccess(awaited.value) && Exit.isSuccess(awaited.value.value))) {
+              ok = false;
+            }
           }
-          yield* closeScopeQuietly(room.roomScope, room.sessionId);
+          const scopeBudgetMs = yield* remainingRoomCloseMs;
+          const scopeOk = yield* closeScopeQuietly(room.roomScope, room.sessionId, scopeBudgetMs);
+          if (!scopeOk) ok = false;
+          completedCleanly = ok;
+          return ok;
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
               closingRooms.delete(room);
-              Deferred.doneUnsafe(done, Exit.void);
+              Deferred.doneUnsafe(done, Exit.succeed(completedCleanly));
               notifyRoomCapacity();
             })
           )
@@ -766,9 +911,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
       room.holeRepairFiber = fiber;
     });
 
-  yield* Effect.forever(
+  const holeRepairWorkerFiber = yield* Effect.forever(
     Queue.take(holeRepairQueue).pipe(Effect.flatMap((room) => startHoleRepair(room)))
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
   const hasSyncedAncestor = (
     client: RoostNativeClient,
@@ -946,7 +1091,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       deferredTriggers.delete(sessionId);
                       yield* cancelRetry(sessionId);
                       const stale = rooms.get(sessionId);
-                      if (stale) yield* closeRoom(stale);
+                      if (stale) {
+                        const staleClosed = yield* closeRoom(stale);
+                        if (closed && !staleClosed) abortedEnsureCleanupFailed = true;
+                      }
                       return { status: 'not-owned' as const };
                     }
                     const ownerExit = yield* Effect.exit(restore(getOwner));
@@ -1010,7 +1158,11 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                         }
                         joiningRooms.set(sessionId, slotToken);
                       }
-                      yield* closeRoom(existing);
+                      const roomClosedCleanly = yield* closeRoom(existing);
+                      if (!roomClosedCleanly) {
+                        if (closed) abortedEnsureCleanupFailed = true;
+                        return { status: 'retry-capacity' as const };
+                      }
                     } else if (hasCap && !ownsSlot) {
                       if (
                         joiningRooms.has(sessionId) ||
@@ -1139,6 +1291,17 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                               releaseTimeoutMs,
                               shardUrls,
                               fetch: fetchImpl,
+                              ...(options.payloadProtection
+                                ? {
+                                    payloadProtectionRequired: true,
+                                    e2ee: {
+                                      provider:
+                                        options.payloadProtection.resolveProvider(sessionId),
+                                      readPolicy: 'encrypted-only' as const,
+                                      writePolicy: 'encrypt' as const,
+                                    },
+                                  }
+                                : {}),
                               ...webSocketOptions,
                             }).pipe(Effect.provide(authLayer));
                             const subscription = yield* stream.join;
@@ -1148,25 +1311,26 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       )
                     );
                     if (Exit.isFailure(joinExit)) {
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && !scopeOk) abortedEnsureCleanupFailed = true;
                       return yield* Effect.failCause(joinExit.cause);
                     }
                     if (subscribeError !== undefined) {
-                      yield* Effect.exit(
-                        joinExit.value.stream.close.pipe(
-                          Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-                        )
+                      const streamOk = yield* awaitBounded(
+                        joinExit.value.stream.close,
+                        releaseTimeoutMs
                       );
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && (!streamOk || !scopeOk)) abortedEnsureCleanupFailed = true;
                       return yield* Effect.fail(subscribeError);
                     }
                     if (closed || isRemoving(sessionId)) {
-                      yield* Effect.exit(
-                        joinExit.value.stream.close.pipe(
-                          Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-                        )
+                      const streamOk = yield* awaitBounded(
+                        joinExit.value.stream.close,
+                        releaseTimeoutMs
                       );
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && (!streamOk || !scopeOk)) abortedEnsureCleanupFailed = true;
                       return { status: 'closed' as const };
                     }
 
@@ -1292,23 +1456,35 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         ),
         Effect.andThen(triggerSession(sessionId, true, undefined, true)),
         Effect.ignore,
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
+      if (closed) {
+        yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
       retryFibers.set(sessionId, fiber);
     });
 
   const trackBackground = (effect: Effect.Effect<void, never>): Effect.Effect<void> =>
     Effect.gen(function* () {
       if (closed) return;
+      let selfFiber: Fiber.Fiber<void, never> | undefined;
+      let finished = false;
       const fiber = yield* effect.pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            backgroundFibers.delete(fiber);
+            finished = true;
+            if (selfFiber) backgroundFibers.delete(selfFiber);
           })
         ),
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
-      backgroundFibers.add(fiber);
+      selfFiber = fiber;
+      if (closed) {
+        if (!finished) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
+      if (!finished) backgroundFibers.add(fiber);
     });
 
   const needsReconnect = (room: SessionRoom): boolean => {
@@ -1454,9 +1630,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         })
       )
     )
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
-  yield* Effect.forever(
+  const retiredGenerationWorkerFiber = yield* Effect.forever(
     Queue.take(retiredGenerationQueue).pipe(
       Effect.flatMap((sessionId) =>
         closed || isRemoving(sessionId)
@@ -1464,7 +1640,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           : triggerSession(sessionId, false, undefined, true)
       )
     )
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
   const cancelRemove = (sessionId: SessionId): Effect.Effect<void> =>
     Effect.sync(() => {
@@ -1692,8 +1868,12 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           })
         ),
         Effect.ignore,
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
+      if (closed) {
+        yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
       backlogRetryFiber = fiber;
     });
 
@@ -1825,7 +2005,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   for (let workerIndex = 0; workerIndex < LOCAL_BACKLOG_PROBE_CONCURRENCY; workerIndex += 1) {
     const fiber = yield* Effect.forever(
       Queue.take(localBacklogQueue).pipe(Effect.flatMap((id) => probeOneLocalBacklog(id)))
-    ).pipe(Effect.forkIn(managerScope));
+    ).pipe(Effect.forkDetach);
     backlogProbeFibers.push(fiber);
   }
 
@@ -1905,15 +2085,16 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           })
         )
       )
-    ).pipe(Effect.forkIn(managerScope));
+    ).pipe(Effect.forkDetach);
   }
 
-  const close: Effect.Effect<void> = Effect.uninterruptible(
+  const close: Effect.Effect<void, RoostSyncDrainIncompleteError> = Effect.uninterruptible(
     Effect.suspend(() => {
       if (closeDeferred) return Deferred.await(closeDeferred);
-      const done = Deferred.makeUnsafe<void>();
+      const done = Deferred.makeUnsafe<void, RoostSyncDrainIncompleteError>();
       closeDeferred = done;
       closed = true;
+      let closeExit: Exit.Exit<void, RoostSyncDrainIncompleteError> = Exit.void;
       return Effect.gen(function* () {
         const retries = [...retryFibers.values()];
         retryFibers.clear();
@@ -1935,76 +2116,174 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         inFlightTriggers.clear();
         pendingRemovals.clear();
         generationBlockedSessions.clear();
-        yield* Effect.exit(
-          Effect.forEach(
-            [
-              ...retries,
-              ...backgrounds,
-              ...backlogProbes,
-              overflowTrimFiber,
-              ...(backlogRetry ? [backlogRetry] : []),
-              ...(sweep ? [sweep] : []),
-            ],
-            (fiber) => Fiber.interrupt(fiber),
-            {
-              concurrency: 'unbounded',
-            }
-          ).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
+        const incompletePhases: string[] = [];
+        const closeStartedAt = yield* Clock.currentTimeMillis;
+        const backgroundBudgetMs = Math.max(1, Math.floor((releaseTimeoutMs * 2) / 5));
+        const roomsFloorBudgetMs = Math.max(1, Math.floor((releaseTimeoutMs * 2) / 5));
+        const acquiringFloorBudgetMs = Math.max(
+          1,
+          releaseTimeoutMs - backgroundBudgetMs - roomsFloorBudgetMs
         );
+        const remainingPreLeaseMs = (floorMs: number) =>
+          Effect.map(Clock.currentTimeMillis, (now) =>
+            Math.max(floorMs, releaseTimeoutMs - Math.max(0, now - closeStartedAt))
+          );
+        const trackedFibers = [
+          ...retries,
+          ...backgrounds,
+          ...backlogProbes,
+          holeRepairWorkerFiber,
+          overflowTrimFiber,
+          retiredGenerationWorkerFiber,
+          ...(backlogRetry ? [backlogRetry] : []),
+          ...(sweep ? [sweep] : []),
+        ];
+        if (trackedFibers.length > 0) {
+          const fibersOk = yield* awaitBounded(
+            Effect.forEach(trackedFibers, (fiber) => Fiber.interrupt(fiber), {
+              concurrency: 'unbounded',
+            }),
+            backgroundBudgetMs
+          );
+          if (!fibersOk) incompletePhases.push('tracked-fibers');
+        }
 
         if (activeEnsureCount > 0) {
           activeEnsureIdle ??= Deferred.makeUnsafe<void>();
-          yield* Effect.exit(
-            Deferred.await(activeEnsureIdle).pipe(
-              Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-            )
+          const elapsedAfterFibers = Math.max(0, (yield* Clock.currentTimeMillis) - closeStartedAt);
+          const ensureBudgetMs = Math.max(
+            acquiringFloorBudgetMs,
+            backgroundBudgetMs - elapsedAfterFibers
           );
+          const ensureOk = yield* awaitBounded(Deferred.await(activeEnsureIdle), ensureBudgetMs);
+          if (!ensureOk) incompletePhases.push('active-ensure');
+        }
+        if (abortedEnsureCleanupFailed && !incompletePhases.includes('active-ensure')) {
+          incompletePhases.push('active-ensure');
         }
 
         const roomsToClose = [...new Set([...rooms.values(), ...closingRooms])];
-        yield* Effect.exit(
-          Effect.forEach(roomsToClose, (room) => closeRoom(room), {
-            concurrency: 'unbounded',
-          }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-        );
+        if (roomsToClose.length > 0) {
+          const roomsBudgetMs = yield* remainingPreLeaseMs(roomsFloorBudgetMs);
+          let allRoomsClosedCleanly = true;
+          const roomsOk = yield* awaitBounded(
+            Effect.forEach(
+              roomsToClose,
+              (room) =>
+                closeRoom(room).pipe(
+                  Effect.tap((clean) =>
+                    clean
+                      ? Effect.void
+                      : Effect.sync(() => {
+                          allRoomsClosedCleanly = false;
+                        })
+                  )
+                ),
+              { concurrency: 'unbounded' }
+            ),
+            roomsBudgetMs
+          );
+          if (!roomsOk || !allRoomsClosedCleanly) incompletePhases.push('rooms');
+        }
         rooms.clear();
         roomLocks.clear();
 
+        const pendingNativeSettlements: Promise<boolean>[] = [];
         if (ownerAcquiring) {
-          yield* Effect.exit(
-            Deferred.await(ownerAcquiring).pipe(
-              Effect.exit,
-              Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-            )
+          const pendingAcquire = ownerAcquiring;
+          const acquireBudgetMs = yield* remainingPreLeaseMs(acquiringFloorBudgetMs);
+          const acquireOk = yield* awaitBounded(
+            Deferred.await(pendingAcquire).pipe(Effect.exit),
+            acquireBudgetMs
           );
+          if (!acquireOk) {
+            incompletePhases.push('owner-acquire');
+            pendingNativeSettlements.push(
+              Effect.runPromise(Deferred.await(pendingAcquire).pipe(Effect.exit)).then(
+                () => !lateLeaseReleaseFailed,
+                () => false
+              )
+            );
+          }
         }
 
         const lease = ownerLease;
         ownerLease = undefined;
+        let leaseReleaseRejected = false;
         if (lease) {
-          const releaseExit = yield* Effect.exit(
-            Effect.tryPromise({
-              try: () => lease.release(),
-              catch: (error) => error,
-            }).pipe(Effect.timeoutOption(Duration.millis(releaseTimeoutMs)))
-          );
-          if (Exit.isFailure(releaseExit)) {
-            options.logger.warn(
-              `[${options.workspaceId}] Roost owner release failed: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
-            );
+          let releasePromise: Promise<void>;
+          try {
+            releasePromise = Promise.resolve(lease.release());
+          } catch (error) {
+            releasePromise = Promise.reject(error);
           }
+          const releaseOk = yield* awaitBounded(
+            Effect.exit(
+              Effect.tryPromise({
+                try: () => releasePromise,
+                catch: (error) => error,
+              })
+            ).pipe(
+              Effect.flatMap((releaseExit) => {
+                if (Exit.isFailure(releaseExit)) {
+                  leaseReleaseRejected = true;
+                  options.logger.warn(
+                    `[${options.workspaceId}] Roost owner release failed: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
+                  );
+                  return Effect.failCause(releaseExit.cause);
+                }
+                return Effect.void;
+              })
+            ),
+            releaseTimeoutMs
+          );
+          if (!releaseOk) {
+            incompletePhases.push('lease-release');
+            if (!leaseReleaseRejected) {
+              pendingNativeSettlements.push(
+                releasePromise.then(
+                  () => !lateLeaseReleaseFailed,
+                  (error) => {
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost owner release failed: ${formatErrorMessage(error)}`
+                    );
+                    return false;
+                  }
+                )
+              );
+            }
+          }
+        }
+        if (lateLeaseReleaseFailed && !incompletePhases.includes('lease-release')) {
+          incompletePhases.push('lease-release');
+        }
+
+        if (incompletePhases.length > 0) {
+          const releaseSettled =
+            pendingNativeSettlements.length > 0 && !leaseReleaseRejected && !lateLeaseReleaseFailed
+              ? Promise.all(pendingNativeSettlements).then(
+                  (results) => results.every(Boolean) && !lateLeaseReleaseFailed
+                )
+              : undefined;
+          const drainError = new RoostSyncDrainIncompleteError(
+            incompletePhases,
+            undefined,
+            releaseSettled ? { releaseSettled } : undefined
+          );
+          closeExit = Exit.fail(drainError);
+          return yield* Effect.fail(drainError);
         }
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            Deferred.doneUnsafe(done, Exit.void);
+            Deferred.doneUnsafe(done, closeExit);
           })
         )
       );
     })
   );
 
-  yield* Scope.addFinalizer(managerScope, close);
+  yield* Scope.addFinalizer(managerScope, close.pipe(Effect.ignore));
 
   return {
     enqueue: (sessionId, localStreamId) => triggerSession(sessionId, false, localStreamId),
@@ -2070,10 +2349,12 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
 export class RoostStreamsSyncLegacy {
   private readonly runtime = ManagedRuntime.make(Layer.empty);
   private readonly scope = Scope.makeUnsafe();
+  private readonly releaseTimeoutMs: number;
   private readonly service: RoostStreamsSync;
   private closing: Promise<void> | undefined;
 
   constructor(options: RoostStreamsSyncOptions) {
+    this.releaseTimeoutMs = options.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
     this.service = this.runtime.runSync(
       makeRoostStreamsSync(options).pipe(Scope.provide(this.scope))
     );
@@ -2138,12 +2419,41 @@ export class RoostStreamsSyncLegacy {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     return (this.closing = (async () => {
+      const incompletePhases: string[] = [];
+      let closeError: unknown;
+      let releaseSettled: Promise<boolean> | undefined;
       try {
         await this.runtime.runPromise(this.service.close);
+      } catch (error) {
+        if (error instanceof RoostSyncDrainIncompleteError) {
+          incompletePhases.push(...error.phases);
+          releaseSettled = error.releaseSettled;
+        } else {
+          closeError = error;
+        }
       } finally {
-        await this.runtime.runPromise(Scope.close(this.scope, Exit.void)).catch(() => {});
-        await this.runtime.dispose().catch(() => {});
+        const tailBudgetMs = Math.min(this.releaseTimeoutMs, 500);
+        const scopeOk = await this.runtime
+          .runPromise(awaitBounded(Scope.close(this.scope, Exit.void), tailBudgetMs))
+          .catch(() => false);
+        if (!scopeOk) incompletePhases.push('scope-close');
+        const disposeOk = await Effect.runPromise(
+          awaitBounded(this.runtime.disposeEffect, tailBudgetMs)
+        ).catch(() => false);
+        if (!disposeOk) incompletePhases.push('runtime-dispose');
       }
+      if (incompletePhases.length > 0) {
+        const canRecover =
+          closeError === undefined &&
+          !incompletePhases.includes('scope-close') &&
+          releaseSettled !== undefined;
+        throw new RoostSyncDrainIncompleteError(
+          incompletePhases,
+          closeError,
+          canRecover ? { releaseSettled } : undefined
+        );
+      }
+      if (closeError !== undefined) throw closeError;
     })());
   }
 }

@@ -366,7 +366,7 @@ function StoryShell({
       <DesktopRunConfigMenu
         agentSelection={agentSelection}
         availableAgentConfigs={agents}
-        agentLocked={existingSession}
+        agentLockMode={existingSession ? 'locked' : 'unlocked'}
         showAgentNameInTrigger={!landing}
         onAgentConfigChange={setAgentSelection}
         modelOptions={models}

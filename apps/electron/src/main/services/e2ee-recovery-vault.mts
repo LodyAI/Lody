@@ -10,10 +10,13 @@ import {
   type WorkspaceRecoveryInput
 } from '@lody/e2ee-core'
 import {
+  exportVerifiedState,
   getCommittedEpochStagingKey,
   hashRecordBytes,
+  hasVerifiedRecordHash,
+  hasVerifiedTip,
   type DeviceKeySigner,
-  type DeviceSigner
+  type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
 import {
@@ -22,10 +25,12 @@ import {
   unlockVaultWithPasskey
 } from '@lody/e2ee-client/passkey-unlock'
 import {
+  persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
   recoveryLedger,
   recoveryRestoreIncomplete,
   restoreVaultWorkspaces,
+  retryDisplacedOriginal,
   type RecoveryHistoryPage,
   type RecoveryRestoreTarget,
   type VaultWorkspaceRestoreResult
@@ -39,6 +44,7 @@ import {
   readVaultMethods,
   recoveryFetchEnvelope,
   recoverySubmitOriginal,
+  recoveryWorkspaceStatus,
   replaceAccountVaultOneStep,
   syncVaultMethodsSummary,
   type RecoveryVaultReplacement,
@@ -59,6 +65,7 @@ import {
 import { recoveryServiceLocator } from '@lody/e2ee-client/recovery-locator'
 import { sqliteRecoveryVaultLocalStore } from '@lody/e2ee-core/adapters/node-sqlite'
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { E2eeTransitionRefusedError } from './e2ee-cloud-client.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -100,7 +107,8 @@ const publicCodes = new Set([
   'storage',
   'missing',
   'random-unavailable',
-  'prf-unavailable'
+  'prf-unavailable',
+  'last-method'
 ])
 /** Only stable, non-secret reason codes cross IPC; storage/backend detail stays in main. */
 export function recoveryVaultFailure(error: unknown): Error {
@@ -310,14 +318,6 @@ export const recentAccountSecurityEvents = (
       .sort((a, b) => b.occurredAt - a.occurredAt)
   )
 
-/** One workspace's recovery state on this device, for settings. */
-export type RecoveryWorkspaceStatus =
-  | { readonly kind: 'notSet' }
-  | { readonly kind: 'saved' }
-  | { readonly kind: 'verified'; readonly update: number }
-  /** This device's journal row or identity for the workspace could not be read. */
-  | { readonly kind: 'unknown' }
-
 /** What a replacement would cover, and whether one is already running. */
 export const recoveryReplacementPlan = (
   io: RecoveryVaultIo & {
@@ -327,26 +327,26 @@ export const recoveryReplacementPlan = (
       unknown
     >
     readonly hasIdentity: (workspaceId: string) => Effect.Effect<boolean, unknown>
+    /** The workspace's devices in this device's stored verified ledger. Main always passes
+     * it; external harnesses that omit it get the journal-only status. */
+    readonly ledgerDevices?: (workspaceId: string) => Parameters<typeof recoveryWorkspaceStatus>[1]
   }
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const state = yield* io.replacement.state()
-      const workspaces = yield* io.accountWorkspaces
+      const [state, workspaces] = yield* Effect.all(
+        [io.replacement.state(), io.accountWorkspaces],
+        { concurrency: 'unbounded' }
+      )
       const local = yield* RecoveryVaultLocalStore
-      const methods =
-        state.current !== null && typeof io.store?.readEntry === 'function'
-          ? yield* readVaultMethods({ vaultId: state.current, store: io.store, local })
-          : undefined
-      const replacingMethods =
-        state.replacing !== null && typeof io.store?.readEntry === 'function'
-          ? yield* readVaultMethods({
-              vaultId: state.replacing,
-              store: io.store,
-              local,
-              isReplacing: true
-            })
-          : undefined
+      const readMethods = (vaultId: string | null, isReplacing: boolean) =>
+        vaultId !== null && typeof io.store?.readEntry === 'function'
+          ? readVaultMethods({ vaultId, store: io.store, local, isReplacing })
+          : Effect.succeed(undefined)
+      const [methods, replacingMethods] = yield* Effect.all(
+        [readMethods(state.current, false), readMethods(state.replacing, true)],
+        { concurrency: 'unbounded' }
+      )
       // One workspace whose identity cannot be read right now (a removal still erasing, a
       // busy lease, a failed close) is shown as unknown and not acted on; it must not take
       // the whole plan, and with it every other workspace's controls, down with it.
@@ -367,30 +367,31 @@ export const recoveryReplacementPlan = (
       const progress = state.current
         ? yield* readWorkspaceRecoveryProgress(local, state.current)
         : []
-      // Read from this device's journal, so it needs no V. A key update after the test is
-      // not visible here; the next real test reports it.
-      const status = (genesisHash: string | undefined): RecoveryWorkspaceStatus => {
-        const found = progress.find((row) => row.genesis === genesisHash)
-        if (!found) return { kind: 'notSet' }
-        if (found.stage === 'unknown') return { kind: 'unknown' }
-        return found.stage === 'recoverable' && found.testedEpoch !== null
-          ? { kind: 'verified', update: found.testedEpoch }
-          : { kind: 'saved' }
-      }
       const usableIds = new Set(
         yield* Effect.filter(
           workspaces.map((row) => row.id),
           usable
         )
       )
-      const plan = planVaultReplacement(
-        workspaces.map((row) => ({
-          id: row.id,
-          name: row.name,
-          status: unreadable.has(row.id) ? ({ kind: 'unknown' } as const) : status(row.genesisHash)
-        })),
-        usableIds
+      const rows = yield* Effect.forEach(workspaces, ({ id, name, genesisHash }) =>
+        Effect.map(
+          unreadable.has(id)
+            ? Effect.succeed({ kind: 'unknown' } as const)
+            : Effect.suspend(() => {
+                const row = progress.find((entry) => entry.genesis === genesisHash)
+                return recoveryWorkspaceStatus(
+                  row,
+                  io.ledgerDevices
+                    ? io.ledgerDevices(id)
+                    : Effect.succeed(
+                        row?.recoveryDevice ? [{ key: row.recoveryDevice, kind: 'recovery' }] : []
+                      )
+                )
+              }),
+          (status) => ({ id, name, status })
+        )
       )
+      const plan = planVaultReplacement(rows, usableIds)
       return {
         hasVault: state.current !== null,
         replaceable: state.current !== null,
@@ -437,11 +438,38 @@ export interface RecoveryWorkspaceTarget {
   >
 }
 
+/** Report a record refused for its position as a conflict, so core checks the verified
+ * ledger and re-signs a displaced original instead of resending it forever. */
+const appendOrConflict = (
+  append: RecoveryWorkspaceTarget['append'],
+  request: Parameters<RecoveryWorkspaceTarget['append']>[0]
+) =>
+  Effect.catchIf(
+    append(request),
+    (error) => error instanceof E2eeTransitionRefusedError,
+    () => Effect.succeed({ status: 'conflict' as const })
+  )
+
 const submitFor = (target: RecoveryWorkspaceTarget) =>
   recoverySubmitOriginal({
-    append: (request) => target.append({ workspaceId: target.id, ...request }),
+    append: (request) => appendOrConflict(target.append, { workspaceId: target.id, ...request }),
     refresh: target.refresh
   })
+
+const openWorkspaceOwner = (
+  target: RecoveryWorkspaceTarget,
+  vault: RecoveryVault,
+  local: RecoveryVaultLocalStore['Service']
+) =>
+  Effect.map(
+    target.owner({
+      vault,
+      local,
+      submitOriginal: submitFor(target),
+      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
+    }),
+    (owner) => ({ ...owner, setup: () => retryDisplacedOriginal(owner.setup()) })
+  )
 
 const openWorkspaceTargets = <T extends object>(
   targets: readonly RecoveryWorkspaceTarget[],
@@ -464,15 +492,7 @@ const openReplacementWorkspaces = (
   targets: readonly RecoveryWorkspaceTarget[],
   vault: RecoveryVault,
   local: RecoveryVaultLocalStore['Service']
-) =>
-  openWorkspaceTargets(targets, (target) =>
-    target.owner({
-      vault,
-      local,
-      submitOriginal: submitFor(target),
-      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
-    })
-  )
+) => openWorkspaceTargets(targets, (target) => openWorkspaceOwner(target, vault, local))
 
 /**
  * One-step whole-vault replacement: reserve and create a password, passkey or file vault,
@@ -753,12 +773,7 @@ export const setupWorkspaceRecovery = (
       const { current } = yield* io.replacement.state()
       if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
       yield* syncVaultMethodsSummary(vault)
-      const owner = yield* io.target.owner({
-        vault,
-        local: yield* RecoveryVaultLocalStore,
-        submitOriginal: submitFor(io.target),
-        fetchCurrentEnvelope: recoveryFetchEnvelope(io.target)
-      })
+      const owner = yield* openWorkspaceOwner(io.target, vault, yield* RecoveryVaultLocalStore)
       const result = yield* owner.setup()
       return { outcome: result.outcome, recoverable: result.status.recoverable }
     }).pipe(Effect.provide(vaults(io)))
@@ -798,15 +813,7 @@ export const setupWorkspacesRecovery = (
             for (const { target, position } of lane) {
               const result = Effect.map(
                 Effect.exit(
-                  Effect.flatMap(
-                    target.owner({
-                      vault,
-                      local,
-                      submitOriginal: submitFor(target),
-                      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
-                    }),
-                    (owner) => owner.setup()
-                  )
+                  Effect.flatMap(openWorkspaceOwner(target, vault, local), (owner) => owner.setup())
                 ),
                 (exit) =>
                   Exit.isSuccess(exit)
@@ -834,8 +841,10 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
   readonly append: RecoveryWorkspaceTarget['append']
   readonly hasIdentity: () => boolean | 'unknown'
   readonly history: (next?: {
-    readonly cursor: string
-    readonly checkpoint: P['checkpoint']
+    readonly fromIndex?: number
+    readonly limit?: number
+    readonly cursor?: string
+    readonly checkpoint?: P['checkpoint']
   }) => Effect.Effect<P, unknown>
   readonly mailbox: RecoveryWorkspaceTarget['mailbox']
   readonly stagedGroup: (
@@ -848,7 +857,8 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly membershipId: string
   }) => Effect.Effect<
     {
-      readonly device: DeviceSigner & {
+      readonly device: {
+        readonly publicKey: Bytes.SigningPublicKey
         readonly enc: Bytes.EncryptionPublicKey
         readonly ledgerSigner: DeviceKeySigner
       }
@@ -862,13 +872,26 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly endorser: string
     readonly pairingSessionId: string
     readonly pages: readonly P[]
+    readonly view?: LedgerView
+    readonly offset?: string
+    readonly fetchHistory?: (next?: {
+      readonly fromIndex?: number
+      readonly limit?: number
+      readonly cursor?: string
+      readonly checkpoint?: P['checkpoint']
+    }) => Effect.Effect<P, unknown>
+    readonly deviceId?: string
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }) => Effect.Effect<void, unknown>
 }): RecoveryRestoreTarget => {
   let prepared: Exit.Exit<P, unknown> | undefined
   const read = (next?: Parameters<typeof input.history>[0]) =>
     Effect.suspend(() => {
-      if (next || prepared === undefined) return input.history(next)
+      if (
+        (next && ('cursor' in next || (next.fromIndex !== undefined && next.fromIndex !== 0))) ||
+        prepared === undefined
+      )
+        return input.history(next)
       const page = prepared
       prepared = undefined
       return Exit.isSuccess(page) ? Effect.succeed(page.value) : Effect.failCause(page.cause)
@@ -879,7 +902,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     genesisHash: input.genesisHash,
     hasIdentity: input.hasIdentity,
     prepareHistory: () =>
-      Effect.map(Effect.exit(input.history()), (page) => {
+      Effect.map(Effect.exit(input.history({ fromIndex: 0, limit: 129 })), (page) => {
         prepared = page
       }),
     connect: (anchor) =>
@@ -894,10 +917,59 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
         })
         const keys = memoryRecoveryEpochKeys()
         yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()))
-        const ledger = recoveryLedger({
-          genesis: anchor.genesis,
-          pages: () => readRecoveryHistory(read)
-        })
+        let cachedState: { readonly view: LedgerView; readonly offset?: string } | undefined
+        let cachedPages: P[] = []
+        const loadLedger = anchor.local
+          ? persistedRecoveryLedgerWithOffset({
+              workspaceId: input.id,
+              genesis: anchor.genesis,
+              local: anchor.local,
+              expectedTip: anchor.trustTip,
+              readPage: (query) =>
+                Effect.tap(
+                  'cursor' in query
+                    ? input.history({ cursor: query.cursor })
+                    : query.fromIndex === 0
+                      ? read({ fromIndex: 0, limit: query.limit })
+                      : input.history({ fromIndex: query.fromIndex, limit: query.limit }),
+                  (page) =>
+                    Effect.sync(() => {
+                      if (page.startIndex === 0) {
+                        cachedPages = [page]
+                      } else if (
+                        cachedPages.length > 0 &&
+                        cachedPages.at(-1)!.startIndex + cachedPages.at(-1)!.recordsHex.length ===
+                          page.startIndex
+                      ) {
+                        cachedPages.push(page)
+                      }
+                    })
+                )
+            })
+          : () =>
+              Effect.map(
+                recoveryLedger({
+                  genesis: anchor.genesis,
+                  pages: () =>
+                    Effect.tap(
+                      readRecoveryHistory<P, unknown>((next) => read(next)),
+                      (rows) =>
+                        Effect.sync(() => {
+                          cachedPages = [...rows]
+                        })
+                    )
+                })(),
+                (view) => ({ view, offset: cachedPages.at(-1)?.position })
+              )
+        const ledgerState = () =>
+          cachedState
+            ? Effect.succeed(cachedState)
+            : Effect.tap(loadLedger(), (state) =>
+                Effect.sync(() => {
+                  cachedState = state
+                })
+              )
+        const ledger = () => Effect.map(ledgerState(), ({ view }) => view)
         // Identity-bound across first admission, failed adoption and later R-only key repair.
         const pairingSessionId = createHash('sha256')
           .update('lody-e2ee/recovery-personal-join/v1\0')
@@ -926,19 +998,38 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
           submitOriginalAsRecovery: (record, _identity, credential, evidence) =>
             Effect.gen(function* () {
               const admission = hexOf(hashRecordBytes(record).toBytes())
-              // A retry after a failed install: the admission already landed.
-              const pages = yield* readRecoveryHistory(input.history)
-              if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
-                credential.fill(0)
-                return { outcome: 'Committed', record: new Uint8Array(record) } as const
+              // A retry after a failed install: reuse the verified persisted view instead of rereading from genesis.
+              if (anchor.local) {
+                const current = yield* ledgerState()
+                if (
+                  Result.getOrElse(
+                    hasVerifiedRecordHash(current.view, hashRecordBytes(record)),
+                    () => false
+                  )
+                ) {
+                  credential.fill(0)
+                  return { outcome: 'Committed', record: new Uint8Array(record) } as const
+                }
+              } else {
+                const pages = yield* readRecoveryHistory((next) => input.history(next))
+                if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
+                  credential.fill(0)
+                  return { outcome: 'Committed', record: new Uint8Array(record) } as const
+                }
               }
-              const reply = yield* input.append({
+              const reply = yield* appendOrConflict(input.append, {
                 workspaceId: input.id,
                 requestId: admission,
                 recordHex: hexOf(record),
                 ...(evidence ? { evidenceHex: hexOf(evidence), credentialHash } : {}),
                 signerCredential: hexOf(credential)
-              })
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    cachedState = undefined
+                  })
+                )
+              )
               credential.fill(0)
               return {
                 outcome: reply.status === 'committed' ? 'Committed' : 'Conflict',
@@ -947,17 +1038,38 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
             }),
           acquirePersonal: () => Effect.fail({ code: 'invalid-input' }),
           recovered: keys.entries,
-          adopt: (recovered) =>
-            Effect.flatMap(readRecoveryHistory(input.history), (pages) =>
-              input.adopt({
-                genesisRecordHex,
-                membershipId,
-                endorser: hexOf(anchor.recovery.toBytes()),
-                pairingSessionId,
-                pages,
-                recovered
-              })
-            )
+          adopt: (recovered) => {
+            const targetDeviceId = device.ledgerSigner?.deviceId
+            const deviceIdField = targetDeviceId ? { deviceId: hexOf(targetDeviceId) } : {}
+            return anchor.local
+              ? Effect.flatMap(ledgerState(), (finalState) =>
+                  input.adopt({
+                    genesisRecordHex,
+                    membershipId,
+                    endorser: hexOf(anchor.recovery.toBytes()),
+                    pairingSessionId,
+                    ...deviceIdField,
+                    pages: cachedPages,
+                    view: finalState.view,
+                    offset: finalState.offset,
+                    fetchHistory: input.history,
+                    recovered
+                  })
+                )
+              : Effect.flatMap(
+                  readRecoveryHistory<P, unknown>((next) => input.history(next)),
+                  (pages) =>
+                    input.adopt({
+                      genesisRecordHex,
+                      membershipId,
+                      endorser: hexOf(anchor.recovery.toBytes()),
+                      pairingSessionId,
+                      ...deviceIdField,
+                      pages,
+                      recovered
+                    })
+                )
+          }
         }
       })
   }
@@ -1016,72 +1128,279 @@ export const inspectRecoveryFile = (
 /** Adopt verified recovery history once, or repair keys on the existing completed identity.
  * Only missing identity permits preparing a join; corruption and foreign pins propagate.
  * All history is already fetched, so this local owner turn performs no network work. */
+type AdoptedWorkspaceOwner = {
+  readonly accountId?: string
+  readonly generation?: number
+  readonly bootstrap: Pick<
+    Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
+    'creationFor' | 'prepareRecoveryPersonalJoin' | 'acceptPersonalHistory'
+  > &
+    Partial<
+      Pick<
+        Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
+        'acceptPersonalRetained'
+      >
+    >
+  readonly host: Pick<
+    Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
+    'open' | 'ingestLedgerRecords' | 'installRecoveredKeys'
+  > &
+    Partial<
+      Pick<
+        Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
+        'hasVerifiedTip'
+      >
+    >
+}
+
+const verifyPageMatchesView = (
+  view: LedgerView,
+  page: { readonly startIndex: number; readonly recordsHex: readonly string[] }
+): boolean => {
+  if (!page.recordsHex.length || page.startIndex >= view.length) return true
+  const end = page.startIndex + page.recordsHex.length
+  const checkLength = Math.min(end, view.length)
+  const hex = page.recordsHex[checkLength - 1 - page.startIndex]
+  if (
+    typeof hex !== 'string' ||
+    hex.length === 0 ||
+    hex.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/i.test(hex)
+  )
+    return false
+  const head = hashRecordBytes(Buffer.from(hex, 'hex'))
+  return Result.getOrElse(hasVerifiedTip(view, { head, length: checkLength }), () => false)
+}
+
+export function scopedRecoveryOwner<O extends { readonly accountId: string }>(input: {
+  readonly expectedAccountId: string
+  readonly expectedGeneration: number
+  readonly currentIdentity: () => {
+    readonly userId: string | null | undefined
+    readonly generation: number
+  }
+  readonly withAccount: <A>(
+    use: (owner: O) => Effect.Effect<A, unknown>
+  ) => Effect.Effect<A, unknown>
+}) {
+  return function runScoped<A>(
+    use: (owner: O & { readonly generation: number }) => Effect.Effect<A, unknown>
+  ): Effect.Effect<A, unknown> {
+    return input.withAccount((owner) => {
+      const latest = input.currentIdentity()
+      if (
+        owner.accountId !== input.expectedAccountId ||
+        latest.userId !== input.expectedAccountId ||
+        latest.generation !== input.expectedGeneration
+      )
+        return Effect.fail({ code: 'conflict' })
+      return use({ ...owner, generation: latest.generation })
+    })
+  }
+}
+
 export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   readonly workspaceId: string
   readonly genesisHash: string
+  readonly expectedAccountId?: string
+  readonly expectedGeneration?: number
   readonly join: {
     readonly genesisRecordHex: string
     readonly membershipId: string
     readonly endorser: string
     readonly pairingSessionId: string
+    readonly deviceId?: string
     readonly pages: readonly import('@lody/cloud-api').E2eeWorkspaceHistoryPage[]
+    readonly view?: LedgerView
+    readonly offset?: string
+    readonly fetchHistory?: (next?: {
+      readonly fromIndex?: number
+      readonly limit?: number
+      readonly cursor?: string
+      readonly checkpoint?: import('@lody/cloud-api').E2eeWorkspaceHistoryPage['checkpoint']
+    }) => Effect.Effect<import('@lody/cloud-api').E2eeWorkspaceHistoryPage, unknown>
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }
-  readonly bootstrap: Pick<
-    Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
-    'creationFor' | 'prepareRecoveryPersonalJoin' | 'acceptPersonalHistory'
-  >
-  readonly host: Pick<
-    Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
-    'open' | 'ingestLedgerRecords' | 'installRecoveredKeys'
-  >
+  readonly bootstrap?: AdoptedWorkspaceOwner['bootstrap']
+  readonly host?: AdoptedWorkspaceOwner['host']
+  readonly withOwner?: <A>(
+    use: (owner: AdoptedWorkspaceOwner) => Effect.Effect<A, unknown>
+  ) => Effect.Effect<A, unknown>
 }) {
-  const { workspaceId, genesisHash, join, bootstrap, host } = input
-  const existing = yield* Effect.result(bootstrap.creationFor(workspaceId))
-  if (Result.isSuccess(existing)) {
-    if (
-      existing.success.genesisHash !== genesisHash ||
-      Buffer.from(existing.success.record).toString('hex') !== join.genesisRecordHex
-    )
-      return yield* Effect.fail({ code: 'conflict' })
-  } else {
-    const error = existing.failure
-    if (
-      !(
-        typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        error.code === 'missing-binding'
-      )
-    )
-      return yield* Effect.fail(error)
-    yield* bootstrap.prepareRecoveryPersonalJoin(
-      {
-        version: 1,
-        workspaceId,
-        genesisHash,
-        genesisRecordHex: join.genesisRecordHex,
-        endorser: join.endorser,
-        membershipId: join.membershipId,
-        pairingSessionId: join.pairingSessionId
-      },
-      join.pages
-    )
-    yield* bootstrap.acceptPersonalHistory(workspaceId, join.pages)
+  const { workspaceId, genesisHash, join } = input
+  let pinnedAccountId = input.expectedAccountId
+  let pinnedGeneration = input.expectedGeneration
+  let pinnedDeviceId = join.deviceId
+  const verifyOwnerScope = (owner: AdoptedWorkspaceOwner) => {
+    if (pinnedAccountId !== undefined) {
+      if (owner.accountId !== pinnedAccountId) return Effect.fail({ code: 'conflict' })
+    } else if (owner.accountId !== undefined) {
+      pinnedAccountId = owner.accountId
+    }
+    if (pinnedGeneration !== undefined) {
+      if (owner.generation !== pinnedGeneration) return Effect.fail({ code: 'conflict' })
+    } else if (owner.generation !== undefined) {
+      pinnedGeneration = owner.generation
+    }
+    return Effect.void
   }
-  let current = yield* host.open(workspaceId)
-  if (current.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
-  for (const page of join.pages) {
-    // A completed snapshot origin need not retain the earlier prefix. Feed only
-    // the verified suffix, retaining each original page's exact end locator.
-    const end = page.startIndex + page.recordsHex.length
-    if (end <= current.length) continue
-    const start = Math.max(page.startIndex, current.length)
-    current = yield* host.ingestLedgerRecords(workspaceId, {
-      ...page,
-      startIndex: start,
-      recordsHex: page.recordsHex.slice(start - page.startIndex)
+  const verifyOpenedDevice = (opened: { readonly deviceId?: string }) => {
+    if (pinnedDeviceId !== undefined) {
+      if (opened.deviceId !== pinnedDeviceId) return Effect.fail({ code: 'conflict' })
+    } else if (opened.deviceId !== undefined) {
+      pinnedDeviceId = opened.deviceId
+    }
+    return Effect.void
+  }
+  const withOwner: <A>(
+    use: (owner: AdoptedWorkspaceOwner) => Effect.Effect<A, unknown>
+  ) => Effect.Effect<A, unknown> =
+    input.withOwner ??
+    ((use) => {
+      if (!input.bootstrap || !input.host) return Effect.fail({ code: 'invalid-input' })
+      return use({ bootstrap: input.bootstrap, host: input.host })
     })
+  const verifyBinding = (bootstrap: AdoptedWorkspaceOwner['bootstrap']) =>
+    Effect.gen(function* () {
+      const existing = yield* bootstrap.creationFor(workspaceId)
+      if (
+        existing.genesisHash !== genesisHash ||
+        Buffer.from(existing.record).toString('hex') !== join.genesisRecordHex
+      )
+        return yield* Effect.fail({ code: 'conflict' })
+    })
+  let current = yield* withOwner((owner) =>
+    Effect.gen(function* () {
+      yield* verifyOwnerScope(owner)
+      const { bootstrap, host } = owner
+      const existing = yield* Effect.result(bootstrap.creationFor(workspaceId))
+      if (Result.isSuccess(existing)) {
+        if (
+          existing.success.genesisHash !== genesisHash ||
+          Buffer.from(existing.success.record).toString('hex') !== join.genesisRecordHex
+        )
+          return yield* Effect.fail({ code: 'conflict' })
+      } else {
+        const error = existing.failure
+        if (
+          !(
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'missing-binding'
+          )
+        )
+          return yield* Effect.fail(error)
+        const offer = {
+          version: 1 as const,
+          workspaceId,
+          genesisHash,
+          genesisRecordHex: join.genesisRecordHex,
+          endorser: join.endorser,
+          membershipId: join.membershipId,
+          pairingSessionId: join.pairingSessionId
+        }
+        if (join.view && bootstrap.acceptPersonalRetained) {
+          const exported = yield* Effect.fromResult(exportVerifiedState(join.view))
+          yield* bootstrap.prepareRecoveryPersonalJoin(offer, join.view)
+          yield* bootstrap.acceptPersonalRetained(
+            workspaceId,
+            exported,
+            join.offset ?? `p1:${workspaceId}:${join.view.length}:0`
+          )
+        } else {
+          yield* bootstrap.prepareRecoveryPersonalJoin(offer, join.pages)
+          yield* bootstrap.acceptPersonalHistory(workspaceId, join.pages)
+        }
+      }
+      let opened = yield* host.open(workspaceId)
+      if (opened.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+      yield* verifyOpenedDevice(opened)
+      for (const page of join.pages) {
+        const end = page.startIndex + page.recordsHex.length
+        if (end <= opened.length) continue
+        if (page.startIndex > opened.length) break
+        if (join.view && !verifyPageMatchesView(join.view, page))
+          return yield* Effect.fail({ code: 'conflict' })
+        const start = Math.max(page.startIndex, opened.length)
+        opened = yield* host.ingestLedgerRecords(workspaceId, {
+          ...page,
+          startIndex: start,
+          recordsHex: page.recordsHex.slice(start - page.startIndex)
+        })
+      }
+      return opened
+    })
+  )
+  if (join.view && current.length < join.view.length && join.fetchHistory) {
+    let cursor: string | undefined
+    let expectedStart: number | undefined
+    while (current.length < join.view.length) {
+      const page = yield* cursor
+        ? join.fetchHistory({ cursor })
+        : join.fetchHistory({ fromIndex: current.length, limit: 129 })
+      if (expectedStart !== undefined && page.startIndex !== expectedStart) {
+        return yield* Effect.fail({ code: 'conflict' })
+      }
+      expectedStart = page.startIndex + page.recordsHex.length
+      if (expectedStart > page.checkpoint.length) {
+        return yield* Effect.fail({ code: 'conflict' })
+      }
+      if (expectedStart > current.length) {
+        if (page.startIndex > current.length) return yield* Effect.fail({ code: 'conflict' })
+        if (!verifyPageMatchesView(join.view, page)) return yield* Effect.fail({ code: 'conflict' })
+        const previousPin = { length: current.length, headHash: current.headHash }
+        current = yield* withOwner((owner) =>
+          Effect.gen(function* () {
+            yield* verifyOwnerScope(owner)
+            const { bootstrap, host } = owner
+            yield* verifyBinding(bootstrap)
+            const latest = yield* host.open(workspaceId)
+            if (latest.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+            yield* verifyOpenedDevice(latest)
+            if (latest.length !== previousPin.length || latest.headHash !== previousPin.headHash) {
+              if (latest.length >= expectedStart!) return latest
+              if (page.startIndex > latest.length) return yield* Effect.fail({ code: 'conflict' })
+            }
+            const start = Math.max(page.startIndex, latest.length)
+            return yield* host.ingestLedgerRecords(workspaceId, {
+              ...page,
+              startIndex: start,
+              recordsHex: page.recordsHex.slice(start - page.startIndex)
+            })
+          })
+        )
+      }
+      if (!page.nextCursor) break
+      if (!page.recordsHex.length || page.nextCursor === cursor)
+        return yield* Effect.fail({ code: 'conflict' })
+      cursor = page.nextCursor
+    }
   }
-  yield* host.installRecoveredKeys(workspaceId, join.recovered)
+  yield* withOwner((owner) =>
+    Effect.gen(function* () {
+      yield* verifyOwnerScope(owner)
+      const { bootstrap, host } = owner
+      yield* verifyBinding(bootstrap)
+      const latest = yield* host.open(workspaceId)
+      if (latest.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+      yield* verifyOpenedDevice(latest)
+      if (join.view) {
+        if (latest.length < join.view.length) return yield* Effect.fail({ code: 'conflict' })
+        if (host.hasVerifiedTip) {
+          const matched = yield* host.hasVerifiedTip(workspaceId, {
+            head: join.view.head,
+            length: join.view.length
+          })
+          if (!matched) return yield* Effect.fail({ code: 'conflict' })
+        } else if (
+          latest.length === join.view.length &&
+          latest.headHash !== Buffer.from(join.view.head.toBytes()).toString('hex')
+        ) {
+          return yield* Effect.fail({ code: 'conflict' })
+        }
+      }
+      yield* host.installRecoveredKeys(workspaceId, join.recovered)
+    })
+  )
 })

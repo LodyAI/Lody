@@ -37,7 +37,6 @@ import {
   LedgerViewSourceError,
   SubmissionJournal,
   WorkspaceScope,
-  type DeviceSigner,
   type EpochStagedGroupKey,
   type GenesisHash,
   type KeyMailboxStatus,
@@ -56,6 +55,7 @@ import {
 } from '../../adapters/node-sqlite';
 import { InstalledKeyError, makeInstalledKeySealer } from '../keys/installed-keys';
 import { makeAdmissionGate } from '../lifecycle';
+import type { DeviceId } from '../foundation/bytes';
 import { ContentError } from '../foundation/errors';
 
 export interface NativeEpochProtector {
@@ -88,10 +88,8 @@ export interface DistributionMailboxRemote extends RecipientMailboxRemote {
 }
 
 const NO_PAIR = {} as CryptoKeyPair;
-const verifierOnly = (publicKey: SigningPublicKey): DeviceSigner => ({
-  publicKey,
-  sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
-});
+const verifierOnly = (publicKey: SigningPublicKey) => ({ publicKey });
+const refuseSigning = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
 /** A ledger signer for harness identities that never sign records: every signature is refused. */
 export const refusingLedgerSigner = (): DeviceKeySigner => {
   const set = Result.getOrThrow(
@@ -101,14 +99,20 @@ export const refusingLedgerSigner = (): DeviceKeySigner => {
       transportSeed: new Uint8Array(32).fill(0xe3),
     })
   );
-  const refuse = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
   return Object.freeze({
     deviceId: set.deviceId,
     keyBundle: set.bundle,
-    signControl: refuse,
-    signDevice: refuse,
+    signControl: refuseSigning,
+    signDevice: refuseSigning,
   });
 };
+const verifierOnlyLedgerSigner = (deviceId: DeviceId): DeviceKeySigner =>
+  Object.freeze({
+    deviceId: deviceId.toBytes(),
+    keyBundle: undefined as never,
+    signControl: refuseSigning,
+    signDevice: refuseSigning,
+  });
 const pinFile = (file?: string) =>
   path.join(
     file ? path.dirname(file) : mkdtempSync(path.join(tmpdir(), 'e2ee-pin-')),
@@ -124,7 +128,7 @@ const missing = () =>
 /** Workspace, device and the verified ledger, pinned next to `anchorFile`. */
 const identity = (input: {
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Names the device and signs envelopes and reports; key stores alone may omit it. */
   readonly ledgerSigner?: DeviceKeySigner;
   readonly pair?: CryptoKeyPair;
@@ -207,7 +211,7 @@ export const makeSqliteProtectedEpochKeys = (input: {
   readonly path: string;
   readonly mode: Mode;
   readonly genesis: GenesisHash;
-  readonly recipient: SigningPublicKey;
+  readonly recipient: DeviceId;
   readonly ledger: Ledger;
   readonly protector: NativeEpochProtector;
 }) =>
@@ -215,7 +219,12 @@ export const makeSqliteProtectedEpochKeys = (input: {
     open(
       keysLayer(input).pipe(
         Layer.provide(
-          identity({ ...input, signer: verifierOnly(input.recipient), anchorFile: input.path })
+          identity({
+            ...input,
+            signer: verifierOnly(undefined as never),
+            ledgerSigner: verifierOnlyLedgerSigner(input.recipient),
+            anchorFile: input.path,
+          })
         )
       )
     ),
@@ -225,16 +234,18 @@ export const makeSqliteProtectedEpochKeys = (input: {
 /** The installed-key sealer alone, without storage. */
 export const makeHostEpochProtection = (input: {
   readonly genesis: GenesisHash;
-  readonly recipient: SigningPublicKey;
+  readonly recipient: DeviceId;
   readonly ledger: Ledger;
   readonly protector: NativeEpochProtector;
   readonly anchorFile?: string;
 }) =>
   Effect.flatMap(
     open(
-      identity({ ...input, signer: verifierOnly(input.recipient) }).pipe(
-        Layer.provideMerge(KeyProtector.layerFromPromises(input.protector))
-      )
+      identity({
+        ...input,
+        signer: verifierOnly(undefined as never),
+        ledgerSigner: verifierOnlyLedgerSigner(input.recipient),
+      }).pipe(Layer.provideMerge(KeyProtector.layerFromPromises(input.protector)))
     ),
     (context) =>
       Effect.gen(function* () {
@@ -271,7 +282,7 @@ interface ReceiverInput {
   readonly path: string;
   readonly mode: Mode;
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
   readonly ledgerSigner: DeviceKeySigner;
   readonly pair: CryptoKeyPair;
@@ -447,7 +458,7 @@ export const makeSqliteEpochRotation = (input: {
   readonly path: string;
   readonly mode: Mode;
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
   readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;

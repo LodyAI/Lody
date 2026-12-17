@@ -154,7 +154,10 @@ export interface E2eeManagementState {
   readonly updateInProgress?: boolean;
   readonly recoveryIssue?: 'candidate-unavailable';
   readonly devices: readonly {
+    /** Transport public key: the handle revoke commands take. Never shown as the device ID. */
     key: string;
+    /** Ledger deviceId, lowercase hex: what people see and what device notes are keyed by. */
+    deviceId?: string;
     kind: 'personal' | 'machine' | 'recovery';
     /** Account display lookup key derived from this device's verified ledger member. */
     cryptoUserId?: string;
@@ -205,6 +208,13 @@ export interface E2eeAccountApprovalSession {
   release(): Promise<void>;
 }
 
+export type SignPermissionResponseInput = {
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly outcome: unknown;
+  readonly prompt: import('@lody/shared').PermissionResponsePromptBinding;
+};
 /** Purpose-limited host contract for desktop IPC and portable personal-device assembly. Opening existing content never creates an identity. */
 export interface E2eeWorkspaceRuntime
   extends E2eeAccountPairingRuntime, E2eeAutomaticPairingRuntime {
@@ -262,7 +272,8 @@ export interface E2eeWorkspaceRuntime
     email?: string;
   }): Promise<import('@lody/cloud-api').E2eeMemberOffer>;
   prepareMemberJoin?(
-    offer: import('@lody/cloud-api').E2eeMemberOffer
+    offer: import('@lody/cloud-api').E2eeMemberOffer,
+    options?: { readonly linkSecret?: string }
   ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still
@@ -271,6 +282,7 @@ export interface E2eeWorkspaceRuntime
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    upgradeRequired?: boolean;
   } | null>;
   memberJoinRequests?(
     workspaceId: string
@@ -293,7 +305,8 @@ export interface E2eeWorkspaceRuntime
   revokeMemberInvitation?(workspaceId: string, token: string): Promise<{ revoked: true }>;
   claimMemberJoin?(
     workspaceId: string,
-    requestId: string
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
   ): Promise<{ ready: boolean; state: string }>;
   personalPairingOffer?(workspaceId: string): Promise<E2eePersonalPairingOffer>;
   preparePersonalJoin?(
@@ -331,16 +344,22 @@ export interface E2eeWorkspaceRuntime
   account(options?: {
     token?: string;
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
-  beginRemoteMachinePairing?(
-    workspaceId: string
-  ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }
+  /** `payload` is the encoded command for `lody machine pair --offer` or the installer's
+   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored. */
+  beginRemoteMachinePairing?(workspaceId: string): Promise<
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      command: string;
+      payload: string;
+    }
   >;
   inspectRemoteMachinePairing?(
     workspaceId: string,
     pairingSessionId: string
   ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { summary: string | null }
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      summary: string | null;
+      macVerified?: boolean;
+    }
   >;
   approveRemoteMachinePairing?(
     workspaceId: string,
@@ -352,9 +371,13 @@ export interface E2eeWorkspaceRuntime
     pairingSessionId: string
   ): Promise<import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2>;
   /** Prepare public same-user machine evidence; this never admits the device. */
-  prepareLocalAgent?(
-    workspaceId: string
-  ): Promise<{ pairingSessionId: string; protection: 'os-keystore' | 'file'; admitted: boolean }>;
+  prepareLocalAgent?(workspaceId: string): Promise<{
+    pairingSessionId: string;
+    protection: 'os-keystore' | 'file';
+    admitted: boolean;
+    /** The machine's ledger deviceId, lowercase hex. */
+    deviceId?: string;
+  }>;
   /** Explicit approval only; retries reconcile the persisted original ledger record. */
   admitLocalAgent?(
     workspaceId: string,
@@ -399,6 +422,20 @@ export interface E2eeWorkspaceRuntime
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ): Promise<string>;
+  signForkClaimResolution?(
+    workspaceId: string,
+    input: {
+      readonly targetMachineDeviceIdHex: string;
+      readonly conflictSignerDeviceIdHex: string;
+      readonly conflictPosition: number;
+      readonly localHeadHex: string;
+      readonly claimedHeadHex: string;
+      readonly requestIdHex?: string;
+    }
+  ): Promise<{ readonly envelopeHex: string }>;
+  /** Sign one permission prompt response with this device. The host computes the
+   * canonical prompt and outcome digest; callers never supply a digest or signer. */
+  signPermissionResponse?(workspaceId: string, input: SignPermissionResponseInput): Promise<string>;
   /**
    * Optional iroh route (desktop main with relays and the native module). `irohReady`
    * reports a live connection to the machine's ledger device and starts one when
@@ -464,7 +501,8 @@ export interface E2eeWorkspaceRuntime
 export type E2eeContentRoom =
   | { kind: 'meta' }
   | { kind: 'doc'; docId: string }
-  | { kind: 'flock'; flockDocId: string };
+  | { kind: 'flock'; flockDocId: string }
+  | { kind: 'roost'; streamId: string };
 export type E2eeContentContext = {
   protocol: 'loro-streams-crdt-payload-protection';
   version: 2;

@@ -15,7 +15,6 @@ import {
 } from '@lody/shared';
 import { type SessionInputAttachment } from './session-input-content';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
-import { resolveContainedUploadPath } from './session-file-attachments';
 import { copyIntoSessionFileBlobStore, removeSessionFileBlob } from './session-file-blob-store';
 
 /**
@@ -26,7 +25,6 @@ import { copyIntoSessionFileBlobStore, removeSessionFileBlob } from './session-f
 export async function prepareSessionInputAttachments(args: {
   paths: readonly string[];
   cwd: string;
-  containWithin?: string;
   workspaceId: WorkspaceId;
   sessionId: SessionId;
   sourceMachineId: MachineId;
@@ -46,10 +44,9 @@ export async function prepareSessionInputAttachments(args: {
   try {
     const files = [];
     for (const [index, input] of args.paths.entries()) {
-      if (!input.trim()) throw new Error('Attachment path is empty');
-      const absolutePath = args.containWithin
-        ? await resolveContainedUploadPath(input, args.containWithin)
-        : path.resolve(args.cwd, input);
+      const trimmed = input.trim();
+      if (!trimmed) throw new Error('Attachment path is empty');
+      const absolutePath = path.resolve(args.cwd, trimmed);
       const targetDir = path.join(dir, String(index));
       await fs.mkdir(targetDir, { mode: 0o700 });
       const snapshot = path.join(targetDir, path.basename(absolutePath));

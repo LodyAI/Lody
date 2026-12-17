@@ -15,6 +15,7 @@ import {
   createAccountWorkspace,
   createRequire,
   deferredMember,
+  e2eeIpcDependencies,
   electronIpc,
   fakeKeyDeliveryTimers,
   identityStorage,
@@ -24,6 +25,7 @@ import {
   load,
   makeE2eeCloudClient,
   memberIpcFixture,
+  mkdtemp,
   nativeAccountFixture,
   personalApprovalFixture,
   personalApprovalRequest,
@@ -32,8 +34,11 @@ import {
   randomUUID,
   readFile,
   readdir,
-  test
+  rm,
+  test,
+  tmpdir
 } from './e2ee-account-runtime-test-helpers.mjs'
+import * as recoveryVault from './e2ee-recovery-vault.mts'
 
 void test('prepareDispatch isolates JWT, transport and parse failures from credential authority through the real cloud client', async (t) => {
   for (const hasReader of [false, true]) {
@@ -802,6 +807,7 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     frameHex: '0b'.repeat(300),
     targetMachineId: 'machine',
     requesterDevice: '0c'.repeat(32),
+    requesterDeviceId: 'ad'.repeat(32),
     expiresAt: 4_102_444_800_000
   }
   const input = {
@@ -900,9 +906,9 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     },
     client: async () => ({
       ensureJsonStream: async () => {},
-      readJsonLive: (_stream, _state, batch, options) => {
+      readJsonLive: (stream, _state, batch, options) => {
         onBatch = batch
-        readerReady.resolve()
+        readerReady.resolve(stream)
         return new Promise((resolve) => options.signal.addEventListener('abort', resolve))
       },
       appendJson: async (_stream, frame) => {
@@ -956,6 +962,10 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     assert.ok(returnedAt < 200, 'prepared frame must arrive before the renderer deadline')
     assert.equal(reports.at(-1)?.effects.turnStarts, 1)
     assert.equal(responseFulfilled, 1, 'real dispatchResponse boundary fulfilled')
+    assert.equal(
+      await readerReady.promise,
+      `${workspaceId}:e2ee-rpc:res:${original.requesterDeviceId}`
+    )
     assert.equal(frames.length, 1)
     assert.equal(meta.latestUserMsgId, input.userTurnId, 'normal durable activation is retained')
     await run(TestClock.adjust('700 millis'))
@@ -1184,6 +1194,7 @@ void test('remote commands use workspace custody and never create an account con
           client: {
             machineBegin: ({ workspaceId, offer }) =>
               Effect.sync(() => {
+                assert.equal(offer.claimSecret, undefined)
                 sessions.set(workspaceId, {
                   pairingSessionId: offer.pairingSessionId,
                   status: 'pending',
@@ -1229,12 +1240,15 @@ void test('remote commands use workspace custody and never create an account con
     ['second', second]
   ]) {
     await ipcBridge.invoke('e2ee.open', workspaceId)
+    const before = Date.now()
     const started = await ipcBridge.invoke('e2ee.beginRemoteMachinePairing', workspaceId)
-    const offer = JSON.parse(
-      Buffer.from(started.command.split(' --offer ')[1], 'base64url').toString()
-    )
+    const after = Date.now()
+    assert.equal(started.command, `lody machine pair --offer ${started.payload}`)
+    const offer = JSON.parse(Buffer.from(started.payload, 'base64url').toString())
+    assert.ok(offer.expiresAt >= before + 30 * 60_000 && offer.expiresAt <= after + 30 * 60_000)
     assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
+    assert.match(offer.claimSecret, /^[0-9a-f]{64}$/)
     await assert.rejects(
       ipcBridge.invoke(
         'e2ee.approveRemoteMachinePairing',
@@ -1257,6 +1271,39 @@ void test('remote commands use workspace custody and never create an account con
         )
       ).status,
       'pending'
+    )
+    sessions.set(workspaceId, {
+      ...sessions.get(workspaceId),
+      status: 'claimed',
+      material: {
+        ok: true,
+        version: 2,
+        type: 'prepare',
+        machineId: 'machine-mitm',
+        pairingSessionId: offer.pairingSessionId,
+        deviceId: '11'.repeat(32),
+        possessionEvidenceHex: '22'.repeat(64),
+        credentialHash: '33'.repeat(32),
+        bindingSignature: '44'.repeat(96),
+        protection: 'file'
+      },
+      claimMac: '00'.repeat(32)
+    })
+    const unverified = await ipcBridge.invoke(
+      'e2ee.inspectRemoteMachinePairing',
+      workspaceId,
+      offer.pairingSessionId
+    )
+    assert.equal(unverified.macVerified, false)
+    assert.equal(unverified.summary, null)
+    await assert.rejects(
+      ipcBridge.invoke(
+        'e2ee.approveRemoteMachinePairing',
+        workspaceId,
+        offer.pairingSessionId,
+        Array(8).fill('00000000').join(' ')
+      ),
+      /e2ee_pairing_mac_invalid/
     )
     assert.equal(
       (
@@ -1338,7 +1385,9 @@ void test('member invitation retains its original native namespace across a dela
 
 for (const sameAccount of [true, false])
   void test(`late member installation cannot read or release a replacement namespace (same account: ${sameAccount})`, async () => {
-    const f = await memberIpcFixture()
+    const f = await memberIpcFixture({
+      bootstrap: { acceptedMemberJoin: () => Effect.succeed('request') }
+    })
     const operation = f.ipc.claimMemberJoin('team', 'request')
     const rejected = assert.rejects(operation, /e2ee_account_mismatch/)
     await f.keyEntered.promise
@@ -1367,28 +1416,26 @@ void test('a background reader closes only the namespace returned by its own ope
   await assert.rejects(f.ipc.open('team', undefined, 'A'), /e2ee_account_mismatch/)
 })
 
-for (const publish of [true, false])
-  void test(`personal approval publishes before a blocked key round; publication succeeds: ${publish}`, async () => {
-    const f = await personalApprovalFixture({ publish })
-    const approval = f.ipc.approvePersonalJoin('team', f.session)
-    try {
-      await f.keyEntered.promise
-      // The old full-refresh sequence reaches this gate before it can publish.
-      assert.equal(f.publicationAttempted(), true)
-      assert.equal(f.published(), publish)
-      assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: publish })
-      assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivering')
-      // Closing the approving window cannot abandon a committed device's delivery.
-      f.owner().readers.get('team').delete(1)
-      assert.deepEqual(f.closed, [])
-    } finally {
-      f.keyGate.resolve()
-      await approval.catch(() => {})
-      await f.ipc.keyDeliveryIdle('A', 'team')
-    }
-    assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivered')
-    assert.deepEqual(f.closed, ['original-A'])
-  })
+void test('personal approval admits without snapshot publication and does not block on key round', async () => {
+  const f = await personalApprovalFixture({ publish: true })
+  const approval = f.ipc.approvePersonalJoin('team', f.session)
+  try {
+    await f.keyEntered.promise
+    assert.equal(f.publicationAttempted(), false)
+    assert.equal(f.published(), false)
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
+    assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivering')
+    // Closing the approving window cannot abandon a committed device's delivery.
+    f.owner().readers.get('team').delete(1)
+    assert.deepEqual(f.closed, [])
+  } finally {
+    f.keyGate.resolve()
+    await approval.catch(() => {})
+    await f.ipc.keyDeliveryIdle('A', 'team')
+  }
+  assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivered')
+  assert.deepEqual(f.closed, ['original-A'])
+})
 
 void test('personal approval cannot publish or start delivery before ledger confirmation', async () => {
   const f = await personalApprovalFixture({ confirmed: false })
@@ -1402,26 +1449,22 @@ void test('personal approval cannot publish or start delivery before ledger conf
   }
 })
 
-void test('a late personal invitation publication cannot restart delivery after workspace reset', async () => {
-  const publication = { entered: deferredMember(), release: deferredMember() }
-  const f = await personalApprovalFixture({ publication })
+void test('workspace reset drains in-flight personal key delivery without restarting it', async () => {
+  const f = await personalApprovalFixture()
   const approval = f.ipc.approvePersonalJoin('team', f.session)
   let delivery
   try {
-    await publication.entered.promise
     await f.keyEntered.promise
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
     delivery = f.ipc.keyDeliveryIdle('A', 'team')
     await f.ipc
       .resetIdentity({ workspaceId: 'team', resetId: randomUUID(), confirm: true })
       .catch(() => {})
     f.keyGate.resolve()
     await delivery
-    publication.release.resolve()
-    await assert.rejects(approval, /e2ee_account_mismatch/)
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)
   } finally {
     f.keyGate.resolve()
-    publication.release.resolve()
     await approval.catch(() => {})
     await delivery
   }
@@ -1516,7 +1559,7 @@ for (const resetScope of ['workspace', 'account'])
         assert.ok(result.error)
         assert.equal(f.ipc.keyDelivery.slots.has('A\nother'), false)
       } else {
-        assert.deepEqual(plain(result.value), { admitted: true, invitationPublished: true })
+        assert.deepEqual(plain(result.value), { admitted: true, invitationPublished: false })
         await f.keyEntered.promise
         f.keyGate.resolve()
         await f.ipc.keyDeliveryIdle('A', 'other')
@@ -1555,7 +1598,7 @@ void test('a control-only personal approver receives its missing current key bef
   try {
     assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
       admitted: true,
-      invitationPublished: true
+      invitationPublished: false
     })
     await Promise.race([received.promise, f.ipc.keyDeliveryIdle('A', 'team')])
     assert.equal(receiving, true)
@@ -1587,7 +1630,7 @@ void test('personal key failures keep admission, exhaust bounded backoff, and ac
   f.ipc.keyDeliveryNow = () => now
   assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
     admitted: true,
-    invitationPublished: true
+    invitationPublished: false
   })
   for (let retry = 0; retry <= 8; retry++) {
     await f.ipc.keyDeliveryIdle('A', 'team')
@@ -1622,7 +1665,7 @@ for (const Terminal of [E2eeDeviceRevokedError, E2eeMemberRemovedError])
     f.ipc.keyDeliveryTimers = clock.timers
     assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
       admitted: true,
-      invitationPublished: true
+      invitationPublished: false
     })
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)
@@ -1749,4 +1792,208 @@ void test('reset while native admission preparation is pending prevents any late
     await outcome
     await f.ipc.keyDeliveryIdle('A', 'team')
   }
+})
+
+void test('windows reading recovery status together share one read, never across a recovery change or another account', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-recovery-plan-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const identity = { userId: 'acc1', generation: 1 }
+  const vaults = {
+    acc1: { current: 'a'.repeat(64), replacing: 'b'.repeat(64) },
+    acc2: { current: null, replacing: null }
+  }
+  let reads = 0
+  let held = Promise.withResolvers()
+  let started = Promise.withResolvers()
+  const client = (accountId) => ({
+    history: () => Effect.die('unexpected history read'),
+    recoveryVault: () => ({}),
+    recoveryVaultReplacement: () => ({
+      state: () =>
+        Effect.promise(async () => {
+          reads += 1
+          const value = { ...vaults[accountId] }
+          started.resolve()
+          await held.promise
+          return value
+        })
+    }),
+    recoveryVaultAccountWorkspaces: () => Effect.succeed([]),
+    hasRecoveryVault: () => Effect.succeed(true)
+  })
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    ...e2eeIpcDependencies(
+      {
+        desktopE2eeCloudClient: async () => ({
+          accountId: identity.userId,
+          client: client(identity.userId)
+        }),
+        desktopE2eeRecoveryJournalPath: (accountId) => join(directory, `${accountId}.sqlite`)
+      },
+      Object.assign(new EventEmitter(), { id: 1 })
+    ),
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ ...identity }) }
+      })
+    },
+    '../../services/e2ee-recovery-vault.mjs': {
+      ...recoveryVault,
+      abandonAccountVaultReplacement: () =>
+        Effect.sync(() => {
+          vaults.acc1 = { ...vaults.acc1, replacing: null }
+          return { outcome: 'Committed' }
+        })
+    }
+  })
+  const ipc = new E2eeIpc()
+
+  const together = [ipc.recoveryReplacementPlan(), ipc.recoveryReplacementPlan()]
+  const change = ipc.abandonRecoveryReplacement()
+  const afterChange = ipc.recoveryReplacementPlan()
+  held.resolve()
+  assert.deepEqual(
+    (await Promise.all(together)).map((plan) => plan.replacing),
+    [true, true]
+  )
+  assert.equal((await change).outcome, 'Committed')
+  assert.equal((await afterChange).replacing, false)
+  assert.equal(reads, 2)
+
+  vaults.acc1 = { ...vaults.acc1, replacing: 'c'.repeat(64) }
+  const changedElsewhere = await ipc.recoveryReplacementPlan()
+  assert.equal(changedElsewhere.replacing, true, 'a finished read is never reused')
+
+  held = Promise.withResolvers()
+  started = Promise.withResolvers()
+  const previousAccount = ipc.recoveryReplacementPlan()
+  const refused = assert.rejects(previousAccount, /e2ee_account_mismatch/)
+  await started.promise
+  identity.userId = 'acc2'
+  identity.generation += 1
+  const nextAccount = ipc.recoveryReplacementPlan()
+  held.resolve()
+  await refused
+  assert.equal((await nextAccount).hasVault, false)
+})
+
+void test('replacing the recovery vault reserves nothing while a stored workspace identity cannot be read', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'healthy')
+  const damaged = await createAccountWorkspace(api, 'damaged')
+  await api.closeDesktopE2eeAccount()
+  const db = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  db.prepare('UPDATE workspace_bindings SET genesis=?').run('00'.repeat(32))
+  db.close()
+  const reserved = []
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    {
+      ...e2eeIpcDependencies(
+        {
+          ...api,
+          desktopE2eeCloudClient: async () => ({
+            accountId: 'acc1',
+            client: {
+              recoveryVault: () => ({}),
+              hasRecoveryVault: () => Effect.succeed(true),
+              recoveryVaultReplacement: () => ({
+                state: () => Effect.succeed({ current: '11'.repeat(16), replacing: null }),
+                reserve: (vaultId) =>
+                  Effect.suspend(() => {
+                    reserved.push(vaultId)
+                    return Effect.fail({ code: 'storage' })
+                  })
+              }),
+              recoveryVaultAccountWorkspaces: () =>
+                Effect.succeed([
+                  { id: 'healthy', name: 'Healthy' },
+                  { id: 'damaged', name: 'Damaged' },
+                  { id: 'elsewhere', name: 'Only on another device' }
+                ])
+            }
+          })
+        },
+        Object.assign(new EventEmitter(), { id: 1 })
+      ),
+      '../ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: { getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }) }
+        })
+      },
+      '../../services/e2ee-recovery-vault.mjs': recoveryVault
+    },
+    undefined,
+    { VITE_SITE_URL: 'https://lody.example' }
+  )
+  const ipc = new E2eeIpc()
+  const replace = () =>
+    ipc.replaceRecoveryVault({
+      method: 'password',
+      password: 'synthetic replacement passphrase',
+      compromised: false
+    })
+  await assert.rejects(replace())
+  assert.deepEqual(reserved, [])
+  const repaired = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  repaired.prepare('UPDATE workspace_bindings SET genesis=?').run(damaged.creation.genesisHashHex)
+  repaired.close()
+  await assert.rejects(replace())
+  assert.equal(reserved.length, 1)
+})
+
+void test('abandoning a recovery vault replacement skips a workspace identity that cannot be read', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'healthy')
+  const damaged = await createAccountWorkspace(api, 'damaged')
+  await api.closeDesktopE2eeAccount()
+  const db = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  db.prepare('UPDATE workspace_bindings SET genesis=?').run('00'.repeat(32))
+  db.close()
+  let abandoned = null
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    {
+      ...e2eeIpcDependencies(
+        {
+          ...api,
+          desktopE2eeCloudClient: async () => ({
+            accountId: 'acc1',
+            client: {
+              recoveryVault: () => ({}),
+              hasRecoveryVault: () => Effect.succeed(true),
+              recoveryVaultReplacement: () => ({
+                state: () =>
+                  Effect.succeed({ current: '11'.repeat(16), replacing: '22'.repeat(16) })
+              }),
+              recoveryVaultAccountWorkspaces: () =>
+                Effect.succeed([
+                  { id: 'healthy', name: 'Healthy' },
+                  { id: 'damaged', name: 'Damaged' }
+                ])
+            }
+          })
+        },
+        Object.assign(new EventEmitter(), { id: 1 })
+      ),
+      '../ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: { getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }) }
+        })
+      },
+      '../../services/e2ee-recovery-vault.mjs': {
+        ...recoveryVault,
+        abandonAccountVaultReplacement: ({ workspaces }) =>
+          Effect.sync(() => {
+            abandoned = workspaces.map((workspace) => workspace.id)
+            return { outcome: 'Committed' }
+          })
+      }
+    },
+    undefined,
+    { VITE_SITE_URL: 'https://lody.example' }
+  )
+  const result = await new E2eeIpc().abandonRecoveryReplacement()
+  assert.equal(result.outcome, 'Committed')
+  assert.deepEqual([...abandoned], ['healthy'])
 })

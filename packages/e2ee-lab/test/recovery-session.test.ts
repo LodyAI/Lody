@@ -106,7 +106,6 @@ it('uses an active Recovery device to durably enroll its own new personal device
             fetch: transport,
             signer: {
               publicKey: recovery.publicKey,
-              sign: recovery.sign,
               ledgerSigner: {
                 ...recovery.ledgerSigner,
                 signControl: (ctx, message) =>
@@ -222,7 +221,6 @@ it('uses an active Recovery device to durably enroll its own new personal device
             fetch: transport,
             signer: {
               publicKey: recovery.publicKey,
-              sign: recovery.sign,
               ledgerSigner: {
                 ...recovery.ledgerSigner,
                 signControl: () => Effect.fail(new ContentError({ code: 'new-signing-forbidden' })),

@@ -3,7 +3,6 @@
 Date: 2026-12-03
 Status: implemented
 Translation: current
-Supersedes: [2026-10-11-e2ee-hpke-primitive](../../archived/architecture/2026-10-11-e2ee-hpke-primitive.md)
 
 [中文](2026-12-03-e2ee-xwing-hpke.zh.md)
 

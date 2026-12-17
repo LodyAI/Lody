@@ -2,7 +2,6 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { setEd25519WasmEnabled } from '@lody/e2ee-core/internal';
 import { withInitialDeclaration, xwingPk } from './ledger-fixture';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
@@ -55,7 +54,7 @@ describe('current content-v1 protected snapshots with the released SDK', () => {
                 path: join(f.dir, 'keys.sqlite'),
                 mode: 'create',
                 genesis: genesis.genesis,
-                recipient: f.owner.publicKey,
+                recipient: f.owner.deviceId,
                 ledger,
                 protector: labSyntheticProtector,
               });
@@ -276,8 +275,6 @@ describe('current content-v1 protected snapshots with the released SDK', () => {
 
 describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
   // These tests pause native Web Crypto verification; the WebAssembly verifier is synchronous.
-  beforeAll(() => setEd25519WasmEnabled(false));
-  afterAll(() => setEd25519WasmEnabled(true));
   it.each(['publish-epoch', 'revoke-author'] as const)(
     'rechecks snapshot admission after %s during actual native signature verification',
     async (transition) => {

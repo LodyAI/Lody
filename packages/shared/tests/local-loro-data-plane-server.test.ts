@@ -471,3 +471,123 @@ describe('local data-plane UTF-8 chunk decoding', () => {
     }
   });
 });
+
+describe('LocalLoroDataPlaneServerLegacy subscribe on shared relay socket', () => {
+  it('re-sends the workspace presence snapshot when another peer subscribes on the same connection', async () => {
+    const store = new EphemeralStore(30_000);
+    store.set('machine:m1', { online: true });
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: WORKSPACE_ID,
+      resolveDoc: async () => new LoroDoc(),
+      resolveFlockDoc: async () => new MemoryFlock(),
+      presenceSource: {
+        encodeLocalOrigin: () => store.encodeAll(),
+        subscribeLocalOrigin: () => () => {},
+      },
+    });
+    const { connection, received } = makeConnection('shared-relay-socket');
+    try {
+      await server.handleMessage(connection, {
+        type: 'subscribe',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'renderer:window-1',
+      });
+      await settle();
+      expect(received.filter((m) => m.type === 'presence')).toHaveLength(1);
+
+      await server.handleMessage(connection, {
+        type: 'subscribe',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'renderer:window-2',
+      });
+      await settle();
+      expect(received.filter((m) => m.type === 'presence')).toHaveLength(2);
+    } finally {
+      await server.disposeLegacy();
+      store.destroy();
+    }
+  });
+
+  it('notifies meta and flock-doc update handlers only when flock-json changes the flock', async () => {
+    const metaFlock = new MemoryFlock('server-meta');
+    const namedFlock = new MemoryFlock('server-named');
+    const clientFlock = new MemoryFlock('client-peer');
+    let metaUpdates = 0;
+    const flockUpdates: string[] = [];
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: WORKSPACE_ID,
+      resolveDoc: async () => new LoroDoc(),
+      resolveMetaFlock: async () => metaFlock,
+      resolveFlockDoc: async () => namedFlock,
+      onMetaFlockUpdate: () => {
+        metaUpdates += 1;
+      },
+      onFlockRoomUpdate: (flockDocId) => {
+        flockUpdates.push(flockDocId);
+      },
+    });
+    const { connection } = makeConnection('update-hooks');
+    try {
+      await server.handleMessage(connection, {
+        type: 'join',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        requestId: 'join-meta',
+        workspaceId: WORKSPACE_ID,
+        peerId: 'client-peer',
+        room: { scope: 'meta' },
+      });
+      await server.handleMessage(connection, {
+        type: 'join',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        requestId: 'join-flock',
+        workspaceId: WORKSPACE_ID,
+        peerId: 'client-peer',
+        room: { scope: 'flock-doc', flockDocId: 'ws:mf:m1' },
+      });
+      await settle();
+
+      const metaEntryKey = JSON.stringify(['e', 'session-1']);
+      clientFlock.set(metaEntryKey, true);
+      const bundle = await clientFlock.exportJson({});
+      await server.handleMessage(connection, {
+        type: 'update',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'client-peer',
+        room: { scope: 'meta' },
+        haveVersion: clientFlock.version(),
+        payload: { kind: 'flock-json', bundle },
+      });
+      expect(metaUpdates).toBe(1);
+      expect(metaFlock.get(metaEntryKey)).toBe(true);
+
+      await server.handleMessage(connection, {
+        type: 'update',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'client-peer',
+        room: { scope: 'meta' },
+        haveVersion: clientFlock.version(),
+        payload: { kind: 'flock-json', bundle },
+      });
+      expect(metaUpdates).toBe(1);
+
+      await server.handleMessage(connection, {
+        type: 'update',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'client-peer',
+        room: { scope: 'flock-doc', flockDocId: 'ws:mf:m1' },
+        haveVersion: clientFlock.version(),
+        payload: { kind: 'flock-json', bundle },
+      });
+      expect(flockUpdates).toEqual(['ws:mf:m1']);
+    } finally {
+      await server.disposeLegacy();
+    }
+  });
+});

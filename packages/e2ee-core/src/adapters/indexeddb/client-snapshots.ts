@@ -71,7 +71,7 @@ const mapError = (e: unknown) =>
           e instanceof LocalStoreError
             ? e.store === 'SnapshotPublication/busy'
               ? 'busy'
-              : e.reason === 'missing'
+              : e.reason === 'missing' || e.reason === 'incompatible'
                 ? 'storage'
                 : e.reason
             : 'storage',

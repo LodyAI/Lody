@@ -12,16 +12,19 @@ import { LocalPlatformIpc } from './services/local-platform-ipc'
 import { LocalProjectsIpc } from './services/local-projects-ipc'
 import { LoroIpc } from './services/loro-ipc'
 import { MachineRpcIpc } from './services/machine-rpc-ipc'
+import { NativeWorkspaceMetaIpc } from './services/native-workspace-meta-ipc'
 import { NotificationsIpc } from './services/notifications-ipc'
 import { PublicBrowserIpc } from './services/public-browser-ipc'
 import { SessionControlIpc } from './services/session-control-ipc'
 import { StorageGuardIpc } from './services/storage-guard-ipc'
+import { SyncLogsIpc } from './services/sync-logs-ipc'
 import { TerminalIpc } from './services/terminal-ipc'
 import { UpdaterIpc } from './services/updater-ipc'
 import { WorkspaceBundleIpc } from './services/workspace-bundle-ipc'
 import { setIpcServiceDeps, type IpcServiceDeps } from './ipc-service-deps'
 import { onProductWindowMessage } from './product-window-ipc-service'
 import { registerClientLossProbe } from '../services/e2ee-client-loss-probe'
+import { nativeWorkspaceMetaEnabled } from '../platform'
 
 type TerminalFireAndForgetType = 'attach' | 'input' | 'resize' | 'close' | 'close_session'
 
@@ -35,17 +38,23 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   LocalProjectsIpc,
   LoroIpc,
   MachineRpcIpc,
+  NativeWorkspaceMetaIpc,
   NotificationsIpc,
   PublicBrowserIpc,
   SessionControlIpc,
   StorageGuardIpc,
+  SyncLogsIpc,
   TerminalIpc,
   UpdaterIpc,
   WorkspaceBundleIpc
 ] as const
 
 function createRegisteredIpcServices() {
-  return createServices(IPC_SERVICE_CONSTRUCTORS)
+  return createServices(
+    IPC_SERVICE_CONSTRUCTORS.filter(
+      (service) => nativeWorkspaceMetaEnabled() || service !== NativeWorkspaceMetaIpc
+    )
+  )
 }
 
 export type ElectronIpcServices = MergeIpcService<ReturnType<typeof createRegisteredIpcServices>>

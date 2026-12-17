@@ -1,0 +1,1592 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useAtomValue } from 'jotai';
+import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
+import {
+  CheckCircle2,
+  Ellipsis,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import {
+  machineSupportsGitHostControl,
+  remoteRepoKey,
+  normalizeUserGitHostUrl,
+  type DiscoveredGitHostCandidate,
+  type GitHostAuthMode,
+  type GitHostConnectionTestResult,
+  type GitHostUpsertInput,
+  type MachineGitHostSummary,
+  type MachineId,
+  type MachineViewMeta,
+} from '@lody/shared';
+import { Button } from '@lody/ui/button';
+import { Checkbox } from '@lody/ui/checkbox';
+import { Popover } from '@lody/ui/popover';
+import { Switch } from '@lody/ui/switch';
+import { settingsSelectedMachineIdAtom, settingsSelectedProjectKeyAtom } from '@/atoms';
+import { Input } from '@lody/ui/input';
+import { Select } from '@lody/ui/select';
+import { Spinner } from '@lody/ui/spinner';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import { Dialog } from '@/ui/dialog';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import {
+  invalidateGitLabMachineCache,
+  useGitLabMachineRepos,
+  useGitLabProjects,
+  useSelectedGitLabProjects,
+} from '@/hooks/use-gitlab-machine-repos';
+import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { GitLabIcon } from '@/lib/git-host-presentation';
+import { toast } from '@/lib/toast';
+import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
+import { settingsRecordsCard } from './compact-layout';
+import { CollapsibleSection, Field, FormMessage } from './form-primitives';
+import { MachinePills, type MachinePillItem } from './machine-pills';
+
+const styles = stylex.create({
+  panel: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
+  stack: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  band: {
+    flexWrap: 'wrap',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+  },
+  bandIcon: { width: '14px', height: '14px', flexShrink: 0, color: colors.secondaryLabel },
+  bandTitle: { margin: 0, fontSize: uiText.footnoteSize, fontWeight: 600, color: colors.label },
+  bandActions: {
+    flexWrap: 'wrap',
+    marginInlineStart: 'auto',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+  },
+  bandNote: {
+    margin: 0,
+    paddingInline: space[3],
+    paddingBottom: space[3],
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  bandNotePadded: { paddingTop: space[3] },
+  pills: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBottom: space[3],
+  },
+  pill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    maxWidth: '100%',
+    minWidth: 0,
+    padding: `calc(${space[1]} / 2)`,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 5%)`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, transparent, ${colors.label} 8%)`,
+  },
+  activePill: {
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.accent} 8%)`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, transparent, ${colors.accent} 42%)`,
+  },
+  pillButton: { flexShrink: 1, minWidth: 0 },
+  truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+  pillStatus: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+    fontWeight: 400,
+  },
+  account: { color: colors.secondaryLabel, fontWeight: 400 },
+
+  row: {
+    paddingInline: space[3],
+    paddingBlock: space[3],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: `color-mix(in oklab, transparent, ${colors.label} 8%)`,
+    overflowWrap: 'anywhere',
+  },
+  line: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: space[2] },
+  rowMain: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    flex: '1 1 200px',
+    minWidth: 0,
+  },
+  rowName: { fontWeight: 600, color: colors.label },
+  rowMeta: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  connected: { color: colors.success },
+  rowError: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    color: colors.destructive,
+    lineHeight: 1.35,
+  },
+  details: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    overflowWrap: 'anywhere',
+    maxHeight: '60dvh',
+    overflowY: 'auto',
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  icon12: { width: '12px', height: '12px', flexShrink: 0 },
+  icon14: { width: '14px', height: '14px', flexShrink: 0 },
+  dialogBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    paddingBlock: space[2],
+    maxHeight: '65dvh',
+    overflowY: 'auto',
+  },
+  checkboxRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: '13px',
+    color: colors.label,
+    cursor: 'pointer',
+  },
+  tokenBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    fontSize: '11px',
+    color: colors.secondaryLabel,
+  },
+  testBanner: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    fontSize: '12px',
+    lineHeight: 1.35,
+  },
+  testOk: {
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.success} 12%)`,
+    color: colors.label,
+  },
+  testFail: {
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.destructive} 10%)`,
+    color: colors.destructive,
+  },
+  dialogFooterActions: {
+    flexWrap: 'wrap',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
+    gap: space[2],
+  },
+  dialogFooterRight: {
+    marginInlineStart: 'auto',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+  },
+});
+
+type Translate = ReturnType<typeof useTranslation>['t'];
+
+function statusBadgeLabel(status: MachineGitHostSummary['status'], t: Translate): string {
+  switch (status) {
+    case 'connected':
+      return t('settings.gitHosts.statusConnected', 'Connected');
+    case 'unauthenticated':
+      return t('settings.gitHosts.statusUnauthenticated', 'Auth required');
+    case 'unreachable':
+      return t('settings.gitHosts.statusUnreachable', 'Unreachable');
+    default:
+      return t('settings.gitHosts.statusUnconfigured', 'Not checked');
+  }
+}
+
+function sourceBadgeLabel(source: MachineGitHostSummary['source'], t: Translate): string {
+  switch (source) {
+    case 'manual':
+      return t('settings.gitHosts.sourceManual', 'Configured');
+    case 'cli':
+      return t('settings.gitHosts.sourceCli', 'glab CLI');
+    default:
+      return t('settings.gitHosts.sourceBuiltin', 'Built-in');
+  }
+}
+
+type InstanceRow = {
+  id: string;
+  host?: MachineGitHostSummary;
+  candidate?: DiscoveredGitHostCandidate;
+};
+
+function instanceStatus({ host, candidate }: InstanceRow) {
+  if (host && host.status !== 'unconfigured') return host.status;
+  switch (candidate?.probeStatus) {
+    case 'gitlab-ready':
+      return host ? 'connected' : 'ready';
+    case 'gitlab-auth-required':
+      return 'unauthenticated';
+    case 'tls-error':
+      return 'tls-error';
+    case 'unreachable':
+      return 'unreachable';
+    default:
+      return host ? 'unconfigured' : 'detected';
+  }
+}
+
+type TokenAction = { kind: 'keep' } | { kind: 'set'; value: string } | { kind: 'clear' };
+
+type EditorDraft = {
+  mode: { kind: 'create' } | { kind: 'edit'; instanceId: string; hasExistingToken: boolean };
+  baseUrl: string;
+  displayName: string;
+  authMode: GitHostAuthMode;
+  tokenAction: TokenAction;
+  envVar: string;
+  sshHostsRaw: string;
+  caFile: string;
+  insecureSkipVerify: boolean;
+  calloutHint?: string;
+};
+
+function makeEmptyDraft(): EditorDraft {
+  return {
+    mode: { kind: 'create' },
+    baseUrl: '',
+    displayName: '',
+    authMode: 'auto',
+    tokenAction: { kind: 'keep' },
+    envVar: '',
+    sshHostsRaw: '',
+    caFile: '',
+    insecureSkipVerify: false,
+  };
+}
+
+function makeDraftFromHost(host: MachineGitHostSummary): EditorDraft {
+  return {
+    mode: { kind: 'edit', instanceId: host.id, hasExistingToken: host.hasToken },
+    baseUrl: host.baseUrl,
+    displayName: host.displayName ?? '',
+    authMode: host.authMode,
+    tokenAction: { kind: 'keep' },
+    envVar: host.envVar ?? '',
+    sshHostsRaw: (host.sshHosts ?? []).join(', '),
+    caFile: host.tls?.caFile ?? '',
+    insecureSkipVerify: Boolean(host.tls?.insecureSkipVerify),
+  };
+}
+
+function makeDraftFromDiscovered(candidate: DiscoveredGitHostCandidate, t: Translate): EditorDraft {
+  const calloutHint =
+    candidate.probeStatus === 'tls-error'
+      ? t(
+          'settings.gitHosts.discoveredTlsHint',
+          'This server uses an untrusted or internal certificate. Configure your enterprise CA file under Advanced below, then add a Personal Access Token if needed.'
+        )
+      : candidate.probeStatus === 'gitlab-auth-required'
+        ? t(
+            'settings.gitHosts.discoveredAuthHint',
+            'Detected this GitLab host on your machine. Paste a read_api Personal Access Token to enable MR tracking.'
+          )
+        : undefined;
+  return {
+    ...makeEmptyDraft(),
+    baseUrl: candidate.baseUrl,
+    displayName: candidate.displayName ?? '',
+    authMode: candidate.probeStatus === 'gitlab-auth-required' ? 'pat' : 'auto',
+    sshHostsRaw: candidate.sshHosts.join(', '),
+    ...(calloutHint ? { calloutHint } : {}),
+  };
+}
+
+function draftToInput(
+  draft: EditorDraft
+): { ok: true; input: GitHostUpsertInput } | { ok: false; error: string } {
+  const normalizedUrl = normalizeUserGitHostUrl(draft.baseUrl);
+  if (!normalizedUrl) {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// GitLab URL (e.g. https://git.corp.internal).',
+    };
+  }
+  const sshHosts = draft.sshHostsRaw
+    .split(/[,\n]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const caFile = draft.caFile.trim();
+  const tls =
+    caFile || draft.insecureSkipVerify
+      ? {
+          ...(caFile ? { caFile } : {}),
+          ...(draft.insecureSkipVerify ? { insecureSkipVerify: true } : {}),
+        }
+      : null;
+  const token =
+    draft.tokenAction.kind === 'clear'
+      ? null
+      : draft.tokenAction.kind === 'set' && draft.tokenAction.value.trim()
+        ? draft.tokenAction.value.trim()
+        : undefined;
+  return {
+    ok: true,
+    input: {
+      ...(draft.mode.kind === 'edit' ? { id: draft.mode.instanceId } : {}),
+      kind: 'gitlab',
+      baseUrl: normalizedUrl,
+      ...(draft.displayName.trim() ? { displayName: draft.displayName.trim() } : {}),
+      sshHosts,
+      authMode: draft.authMode,
+      ...(draft.envVar.trim() ? { envVar: draft.envVar.trim() } : {}),
+      tls,
+      ...(token !== undefined ? { token } : {}),
+    },
+  };
+}
+
+/**
+ * Generation-fenced state hook for machine-local Git host RPCs.
+ * Keeps load-request spinner fencing separate from hosts-version fencing so a
+ * fast `discover` response never strands `loading === true`.
+ */
+export function useMachineGitHosts(
+  machineId: MachineId,
+  enabled: boolean,
+  t: Translate,
+  onConnected?: (id: string) => void
+) {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const [hosts, setHosts] = useState<MachineGitHostSummary[]>([]);
+  const [discovered, setDiscovered] = useState<DiscoveredGitHostCandidate[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const tRef = useRef(t);
+  tRef.current = t;
+  const activeRef = useRef(true);
+  const loadReqIdRef = useRef(0);
+  const hostsVersionRef = useRef(0);
+  const discoverReqIdRef = useRef(0);
+
+  useEffect(() => {
+    activeRef.current = true;
+    loadReqIdRef.current += 1;
+    hostsVersionRef.current += 1;
+    discoverReqIdRef.current += 1;
+    return () => {
+      activeRef.current = false;
+    };
+  }, [machineId]);
+
+  const applyHosts = useCallback((nextHosts: MachineGitHostSummary[]) => {
+    hostsVersionRef.current += 1;
+    setHosts(nextHosts);
+  }, []);
+
+  const withBusy = useCallback(async <T,>(id: string, work: () => Promise<T>): Promise<T> => {
+    setBusyIds((prev) => new Set(prev).add(id));
+    try {
+      return await work();
+    } finally {
+      if (activeRef.current) {
+        setBusyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  }, []);
+
+  const loadHosts = useCallback(
+    async (options?: { probe?: boolean; forceRefresh?: boolean }) => {
+      if (!runtime || !enabled) return;
+      const reqId = ++loadReqIdRef.current;
+      const versionAtStart = hostsVersionRef.current;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'list',
+          ...(options?.probe ? { probe: true } : {}),
+          ...(options?.forceRefresh ? { forceRefresh: true } : {}),
+        });
+        if (!activeRef.current || reqId !== loadReqIdRef.current) return;
+        if (!result.ok) {
+          setLoadError(
+            result.error || tRef.current('settings.gitHosts.loadError', 'Failed to load Git hosts.')
+          );
+          return;
+        }
+        if (hostsVersionRef.current === versionAtStart) {
+          // Discovery can paint before this probe. Preserve those rows if the
+          // older list was empty, but let checked summaries replace snapshots.
+          if (result.hosts?.length || options?.forceRefresh) applyHosts(result.hosts ?? []);
+        }
+      } finally {
+        if (activeRef.current && reqId === loadReqIdRef.current) setLoading(false);
+      }
+    },
+    [applyHosts, enabled, machineId, runtime]
+  );
+
+  const scanDiscovered = useCallback(
+    async (includeHosts = true) => {
+      if (!runtime || !enabled) return;
+      const discoverReqId = ++discoverReqIdRef.current;
+      const versionAtStart = hostsVersionRef.current;
+      setDiscovering(true);
+      try {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'discover',
+          probe: true,
+        });
+        if (!activeRef.current || discoverReqId !== discoverReqIdRef.current) return;
+        if (!result.ok) return;
+        setDiscovered(result.discovered ?? []);
+        if (includeHosts && result.hosts && hostsVersionRef.current === versionAtStart) {
+          setHosts(result.hosts);
+        }
+      } finally {
+        if (activeRef.current && discoverReqId === discoverReqIdRef.current) setDiscovering(false);
+      }
+    },
+    [enabled, machineId, runtime]
+  );
+
+  useEffect(() => {
+    void loadHosts({ probe: true });
+    void scanDiscovered();
+  }, [loadHosts, scanDiscovered]);
+
+  const upsertHost = useCallback(
+    async (input: GitHostUpsertInput) => {
+      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      const result = await runtime.requestMachineGitHostControl(machineId, {
+        action: 'upsert',
+        input,
+      });
+      if (!activeRef.current) return { ok: false as const, aborted: true as const };
+      if (!result.ok) return { ok: false as const, error: result.error };
+      invalidateGitLabMachineCache(machineId);
+      if (result.hosts) applyHosts(result.hosts);
+      if (result.host?.status === 'connected') onConnected?.(result.host.id);
+      return { ok: true as const };
+    },
+    [applyHosts, machineId, runtime, onConnected]
+  );
+
+  const testDraft = useCallback(
+    async (input: GitHostUpsertInput) => {
+      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      const result = await runtime.requestMachineGitHostControl(machineId, {
+        action: 'test',
+        input,
+      });
+      if (!activeRef.current) return { ok: false as const, aborted: true as const };
+      if (!result.ok || !result.testResult) {
+        return {
+          ok: false as const,
+          error:
+            (!result.ok && result.error) ||
+            tRef.current('settings.gitHosts.testFailed', 'Connection test failed.'),
+        };
+      }
+      return { ok: true as const, testResult: result.testResult };
+    },
+    [machineId, runtime]
+  );
+
+  const quickAddCandidate = useCallback(
+    async (candidate: DiscoveredGitHostCandidate) => {
+      await withBusy(candidate.id, async () => {
+        const res = await upsertHost({
+          kind: 'gitlab',
+          baseUrl: candidate.baseUrl,
+          ...(candidate.displayName ? { displayName: candidate.displayName } : {}),
+          ...(candidate.sshHosts.length > 0 ? { sshHosts: candidate.sshHosts } : {}),
+          authMode: 'auto',
+        });
+        if ('aborted' in res && res.aborted) return;
+        if (!res.ok) {
+          toast.error(
+            res.error || tRef.current('settings.gitHosts.saveFailed', 'Failed to save Git host.')
+          );
+          return;
+        }
+        toast.success(tRef.current('settings.gitHosts.saved', 'Git host saved on this machine.'));
+      });
+    },
+    [upsertHost, withBusy]
+  );
+
+  const testRow = useCallback(
+    async (host: MachineGitHostSummary) => {
+      if (!runtime) return;
+      await withBusy(host.id, async () => {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'test',
+          instanceId: host.id,
+        });
+        if (!activeRef.current) return;
+        if (!result.ok) {
+          toast.error(
+            result.error || tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+          );
+          return;
+        }
+        if (result.hosts) applyHosts(result.hosts);
+        if (result.testResult?.ok) {
+          toast.success(
+            tRef.current('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
+              host: host.displayName ?? host.baseUrl,
+            })
+          );
+        } else {
+          toast.error(
+            result.testResult?.error ??
+              tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+          );
+        }
+      });
+    },
+    [applyHosts, machineId, runtime, withBusy]
+  );
+
+  const { update: updateProjects } = useGitLabProjects();
+  const removeRow = useCallback(
+    async (host: MachineGitHostSummary) => {
+      if (!runtime) return;
+      await withBusy(host.id, async () => {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'remove',
+          instanceId: host.id,
+        });
+        if (!activeRef.current) return;
+        if (!result.ok) {
+          toast.error(
+            result.error ||
+              tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
+          );
+          return;
+        }
+        invalidateGitLabMachineCache(machineId);
+        if (result.hosts) applyHosts(result.hosts);
+        updateProjects(machineId, { removeInstance: host.id });
+        // A probe made with the removed token no longer describes this instance.
+        setDiscovered((previous) => previous.filter((item) => item.id !== host.id));
+        void scanDiscovered(false);
+        toast.success(
+          tRef.current('settings.gitHosts.removed', 'Removed {{host}}', {
+            host: host.displayName ?? host.baseUrl,
+          })
+        );
+      });
+    },
+    [applyHosts, machineId, runtime, scanDiscovered, updateProjects, withBusy]
+  );
+
+  const instances = useMemo(() => {
+    const rows = new Map<string, InstanceRow>();
+    for (const host of hosts) rows.set(host.id, { id: host.id, host });
+    for (const candidate of discovered) {
+      const host = rows.get(candidate.id)?.host;
+      rows.set(candidate.id, { id: candidate.id, host, candidate });
+    }
+    return [...rows.values()].sort(
+      (a, b) =>
+        Number(instanceStatus(b) === 'connected') - Number(instanceStatus(a) === 'connected')
+    );
+  }, [discovered, hosts]);
+
+  return {
+    hosts,
+    instances,
+    loading,
+    discovering,
+    loadError,
+    busyIds,
+    loadHosts,
+    scanDiscovered,
+    upsertHost,
+    testDraft,
+    quickAddCandidate,
+    testRow,
+    removeRow,
+  };
+}
+
+function GitHostEditorDialog({
+  initialDraft,
+  onClose,
+  onTest,
+  onSave,
+}: {
+  initialDraft: EditorDraft;
+  onClose: () => void;
+  onTest: (
+    input: GitHostUpsertInput
+  ) => Promise<
+    | { ok: true; testResult: GitHostConnectionTestResult }
+    | { ok: false; error?: string; aborted?: true }
+  >;
+  onSave: (
+    input: GitHostUpsertInput
+  ) => Promise<{ ok: true } | { ok: false; error?: string; aborted?: true }>;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<EditorDraft>(initialDraft);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<GitHostConnectionTestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const mountedRef = useRef(true);
+  const testReqIdRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      testReqIdRef.current += 1;
+    };
+  }, []);
+
+  const patchDraft = (patch: Partial<EditorDraft>) => {
+    testReqIdRef.current += 1;
+    setFormError(null);
+    setTestResult(null);
+    setDraft((prev) => ({ ...prev, ...patch }));
+  };
+  const busy = testing || saving;
+  const isEdit = draft.mode.kind === 'edit';
+  const hasExistingToken = draft.mode.kind === 'edit' && draft.mode.hasExistingToken;
+  const advancedCount =
+    (draft.displayName.trim() ? 1 : 0) +
+    (draft.authMode === 'auto' && draft.envVar.trim() ? 1 : 0) +
+    (draft.sshHostsRaw.trim() ? 1 : 0) +
+    (draft.caFile.trim() ? 1 : 0) +
+    (draft.insecureSkipVerify ? 1 : 0);
+
+  const envField = (
+    <Field
+      label={t('settings.gitHosts.envVarLabel', 'Custom env var (optional)')}
+      hint={t(
+        'settings.gitHosts.envVarHint',
+        'Defaults to GITLAB_TOKEN / GL_TOKEN when GITLAB_HOST matches.'
+      )}
+    >
+      <Input
+        value={draft.envVar}
+        placeholder="CORP_GITLAB_TOKEN"
+        onChange={(e) => patchDraft({ envVar: e.target.value })}
+      />
+    </Field>
+  );
+
+  const handleTest = async () => {
+    const reqId = ++testReqIdRef.current;
+    setFormError(null);
+    setTestResult(null);
+    const built = draftToInput(draft);
+    if (!built.ok) {
+      setFormError(built.error);
+      return;
+    }
+    setTesting(true);
+    try {
+      const res = await onTest(built.input);
+      if (!mountedRef.current || reqId !== testReqIdRef.current) return;
+      if ('aborted' in res && res.aborted) return;
+      if (!res.ok) {
+        setFormError(res.error || t('settings.gitHosts.testFailed', 'Connection test failed.'));
+        return;
+      }
+      setTestResult(res.testResult);
+    } finally {
+      if (mountedRef.current && reqId === testReqIdRef.current) setTesting(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setFormError(null);
+    const built = draftToInput(draft);
+    if (!built.ok) {
+      setFormError(built.error);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await onSave(built.input);
+      if (!mountedRef.current) return;
+      if ('aborted' in res && res.aborted) return;
+      if (!res.ok) {
+        setFormError(res.error || t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
+        return;
+      }
+      onClose();
+      toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <Dialog.Content style={{ width: 'min(540px, 94dvw)', maxWidth: 'none' }}>
+        <Dialog.Header>
+          <Dialog.Title>
+            {isEdit
+              ? t('settings.gitHosts.editTitle', 'Configure GitLab instance')
+              : t('settings.gitHosts.addTitle', 'Add GitLab instance')}
+          </Dialog.Title>
+          <Dialog.Description>
+            {t(
+              'settings.gitHosts.dialogDescription',
+              'Stored locally on this machine. Credentials never sync to the cloud or leave the machine.'
+            )}
+          </Dialog.Description>
+        </Dialog.Header>
+
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleSave();
+          }}
+        >
+          <div {...stylex.props(styles.dialogBody)}>
+            {draft.calloutHint ? (
+              <FormMessage tone="warning">{draft.calloutHint}</FormMessage>
+            ) : null}
+            {formError ? <FormMessage tone="error">{formError}</FormMessage> : null}
+
+            {testResult ? (
+              <div
+                role="status"
+                {...stylex.props(
+                  styles.testBanner,
+                  testResult.ok ? styles.testOk : styles.testFail
+                )}
+              >
+                {testResult.ok ? (
+                  <CheckCircle2 {...stylex.props(styles.icon14)} />
+                ) : (
+                  <XCircle {...stylex.props(styles.icon14)} />
+                )}
+                <span>
+                  {testResult.ok
+                    ? t(
+                        'settings.gitHosts.testOkDetail',
+                        'Connected{{account}}{{version}} ({{api}}).',
+                        {
+                          account: testResult.account ? ` as @${testResult.account}` : '',
+                          version: testResult.serverVersion
+                            ? ` · GitLab ${testResult.serverVersion}`
+                            : '',
+                          api: testResult.graphqlSupported === false ? 'REST v4' : 'GraphQL',
+                        }
+                      )
+                    : (testResult.error ??
+                      t('settings.gitHosts.testFailed', 'Connection test failed.'))}
+                </span>
+              </div>
+            ) : null}
+
+            <Field
+              label={t('settings.gitHosts.urlLabel', 'GitLab URL')}
+              hint={
+                !isEdit &&
+                t(
+                  'settings.gitHosts.urlHint',
+                  'Supports custom ports and relative subpaths, e.g. https://git.corp.internal or https://corp.com/gitlab.'
+                )
+              }
+            >
+              <Input
+                value={draft.baseUrl}
+                disabled={isEdit}
+                placeholder="https://git.corp.internal"
+                onChange={(e) => patchDraft({ baseUrl: e.target.value })}
+              />
+            </Field>
+
+            <Field
+              label={t('settings.gitHosts.authModeField', 'Authentication mode')}
+              hint={
+                draft.authMode === 'auto' &&
+                t(
+                  'settings.gitHosts.authModeHint',
+                  'Auto checks stored PAT, environment variable, then local glab CLI configuration.'
+                )
+              }
+            >
+              <Select.Root
+                value={draft.authMode}
+                onValueChange={(value) => {
+                  if (value) patchDraft({ authMode: value as GitHostAuthMode });
+                }}
+              >
+                <Select.Trigger>
+                  <Select.Value />
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Item value="auto">
+                    {t('settings.gitHosts.authAuto', 'Auto (PAT → Env → glab CLI)')}
+                  </Select.Item>
+                  <Select.Item value="pat">
+                    {t('settings.gitHosts.authPat', 'Personal Access Token (PAT)')}
+                  </Select.Item>
+                  <Select.Item value="env">
+                    {t('settings.gitHosts.authEnv', 'Environment Variable')}
+                  </Select.Item>
+                  <Select.Item value="cli">
+                    {t('settings.gitHosts.authCli', 'Local glab CLI')}
+                  </Select.Item>
+                </Select.Content>
+              </Select.Root>
+            </Field>
+
+            {draft.authMode === 'auto' || draft.authMode === 'pat' ? (
+              <Field
+                label={t('settings.gitHosts.tokenLabel', 'Personal Access Token (write-only)')}
+                hint={t(
+                  'settings.gitHosts.tokenHint',
+                  'Needs read_api scope to observe Merge Requests and pipeline status. Saved with 0600 permissions on this machine.'
+                )}
+              >
+                <Input
+                  type="password"
+                  autoComplete="off"
+                  value={draft.tokenAction.kind === 'set' ? draft.tokenAction.value : ''}
+                  placeholder={
+                    hasExistingToken && draft.tokenAction.kind !== 'clear'
+                      ? t(
+                          'settings.gitHosts.tokenKeepPlaceholder',
+                          '•••••••• (leave blank to keep stored token)'
+                        )
+                      : 'glpat-...'
+                  }
+                  onChange={(e) =>
+                    patchDraft({
+                      tokenAction: e.target.value
+                        ? { kind: 'set', value: e.target.value }
+                        : { kind: 'keep' },
+                    })
+                  }
+                />
+                {hasExistingToken ? (
+                  <div {...stylex.props(styles.tokenBar)}>
+                    <span>
+                      {draft.tokenAction.kind === 'clear'
+                        ? t(
+                            'settings.gitHosts.tokenWillClear',
+                            'Stored token will be cleared on save.'
+                          )
+                        : t(
+                            'settings.gitHosts.tokenStored',
+                            'A token is currently stored on this machine.'
+                          )}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="mini"
+                      onClick={() =>
+                        patchDraft({
+                          tokenAction:
+                            draft.tokenAction.kind === 'clear'
+                              ? { kind: 'keep' }
+                              : { kind: 'clear' },
+                        })
+                      }
+                    >
+                      {draft.tokenAction.kind === 'clear'
+                        ? t('settings.gitHosts.undoClearToken', 'Keep token')
+                        : t('settings.gitHosts.clearToken', 'Clear stored token')}
+                    </Button>
+                  </div>
+                ) : null}
+              </Field>
+            ) : null}
+
+            {draft.authMode === 'env' ? envField : null}
+
+            <CollapsibleSection
+              title={t('settings.gitHosts.advancedTitle', 'Advanced settings')}
+              count={advancedCount}
+              defaultOpen={Boolean(
+                draft.caFile ||
+                draft.insecureSkipVerify ||
+                (draft.calloutHint && draft.authMode !== 'pat')
+              )}
+            >
+              <Field label={t('settings.gitHosts.nameLabel', 'Display name (optional)')}>
+                <Input
+                  value={draft.displayName}
+                  placeholder={t('settings.gitHosts.namePlaceholder', 'Company GitLab')}
+                  onChange={(e) => patchDraft({ displayName: e.target.value })}
+                />
+              </Field>
+
+              {draft.authMode === 'auto' ? envField : null}
+              <Field
+                label={t('settings.gitHosts.sshHostsLabel', 'SSH host aliases')}
+                hint={t(
+                  'settings.gitHosts.sshHostsHint',
+                  'Comma-separated SSH hostnames or ~/.ssh/config aliases that map to this instance (e.g. git-ssh.corp.internal, corp-gl).'
+                )}
+              >
+                <Input
+                  value={draft.sshHostsRaw}
+                  placeholder="git-ssh.corp.internal, gitlab-corp"
+                  onChange={(e) => patchDraft({ sshHostsRaw: e.target.value })}
+                />
+              </Field>
+
+              <Field
+                label={t('settings.gitHosts.caFileLabel', 'Custom CA certificate file (PEM)')}
+                hint={t(
+                  'settings.gitHosts.caFileHint',
+                  'Path on this machine to an enterprise root or intermediate CA bundle.'
+                )}
+              >
+                <Input
+                  value={draft.caFile}
+                  placeholder="/etc/ssl/certs/corp-root-ca.pem"
+                  onChange={(e) => patchDraft({ caFile: e.target.value })}
+                />
+              </Field>
+
+              <label {...stylex.props(styles.checkboxRow)}>
+                <Checkbox
+                  checked={draft.insecureSkipVerify}
+                  onCheckedChange={(checked) =>
+                    patchDraft({ insecureSkipVerify: Boolean(checked) })
+                  }
+                />
+                <span>
+                  {t(
+                    'settings.gitHosts.insecureSkipVerifyLabel',
+                    'Skip TLS certificate verification for this instance'
+                  )}
+                </span>
+              </label>
+              {draft.insecureSkipVerify ? (
+                <FormMessage tone="warning">
+                  {t(
+                    'settings.gitHosts.insecureSkipVerifyWarning',
+                    'Disables HTTPS certificate verification for this host only. Prefer configuring a custom CA bundle whenever possible.'
+                  )}
+                </FormMessage>
+              ) : null}
+            </CollapsibleSection>
+          </div>
+
+          <Dialog.Footer>
+            <div {...stylex.props(styles.dialogFooterActions)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={busy}
+                onClick={() => void handleTest()}
+              >
+                {testing ? <Spinner size="small" /> : <PlugZap {...stylex.props(styles.icon12)} />}
+                {t('settings.gitHosts.test', 'Test connection')}
+              </Button>
+              <div {...stylex.props(styles.dialogFooterRight)}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  disabled={busy}
+                  onClick={onClose}
+                >
+                  {t('common.cancel', 'Cancel')}
+                </Button>
+                <Button type="submit" variant="primary" size="small" disabled={busy}>
+                  {saving ? <Spinner size="small" /> : null}
+                  {t('common.save', 'Save')}
+                </Button>
+              </div>
+            </div>
+          </Dialog.Footer>
+        </form>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+}
+
+function GitLabProjects({
+  machine,
+  host,
+}: {
+  machine: MachineViewMeta;
+  host: MachineGitHostSummary;
+}) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const { update } = useGitLabProjects();
+  const selected = useSelectedGitLabProjects(machine.id).filter(
+    (repo) => repo.instanceId === host.id
+  );
+  const enabled = new Set(selected.map((repo) => remoteRepoKey(repo.remoteRepo)));
+  const { repos, isLoading, error, refresh, nextPage, supported } = useGitLabMachineRepos({
+    machineId: machine.id,
+    machineMeta: machine,
+    instanceId: host.id,
+    query,
+    page,
+  });
+  const returned = new Set(repos.map((repo) => remoteRepoKey(repo.remoteRepo)));
+  const extra =
+    page === 1
+      ? selected.filter(
+          (repo) =>
+            !returned.has(remoteRepoKey(repo.remoteRepo)) &&
+            repo.remoteRepo.repoPath.toLowerCase().includes(query.trim().toLowerCase())
+        )
+      : [];
+  const visible = [...extra, ...repos];
+  return (
+    <section {...stylex.props(settingsRecordsCard)}>
+      <div {...stylex.props(styles.band)}>
+        <h3 {...stylex.props(styles.bandTitle)}>
+          {t('settings.gitHosts.projects', 'GitLab projects')} ·{' '}
+          {host.baseUrl.replace(/^https?:\/\//, '')}
+        </h3>
+        <div {...stylex.props(styles.bandActions)}>
+          <span {...stylex.props(styles.rowMeta)}>
+            {t('settings.gitHosts.selected', '{{count}} selected', { count: selected.length })}
+          </span>
+          {supported ? (
+            <Button
+              variant="ghost"
+              size="mini"
+              disabled={isLoading}
+              onClick={() => void refresh()}
+              aria-label={t('common.refresh', 'Refresh')}
+            >
+              <RefreshCw {...stylex.props(styles.icon12)} />
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {!supported ? (
+        <p {...stylex.props(styles.bandNote)}>{t('settings.gitHosts.upgradeHint')}</p>
+      ) : (
+        <>
+          <p {...stylex.props(styles.bandNote)}>
+            {t(
+              'settings.gitHosts.projectHint',
+              'Turn on projects to select them in new chats on this device.'
+            )}
+          </p>
+          <div {...stylex.props(styles.bandNote)}>
+            <Input
+              type="search"
+              size="small"
+              maxLength={256}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
+              placeholder={t('repos.search')}
+              aria-label={t('repos.search')}
+            />
+          </div>
+          {error ? (
+            <p role="alert" {...stylex.props(styles.bandNote, styles.rowError)}>
+              {error}
+            </p>
+          ) : null}
+          {isLoading ? (
+            <p {...stylex.props(styles.bandNote)}>
+              <Spinner size="small" /> {t('common.loading', 'Loading...')}
+            </p>
+          ) : null}
+          {!isLoading && !error && !visible.length ? (
+            <p {...stylex.props(styles.bandNote)}>
+              {t('settings.gitHosts.noProjects', 'No projects found.')}
+            </p>
+          ) : null}
+          {visible.map((repo) => {
+            const key = remoteRepoKey(repo.remoteRepo);
+            return (
+              <div key={key} {...stylex.props(styles.row, styles.line)}>
+                <span {...stylex.props(styles.rowMain)}>{repo.remoteRepo.repoPath}</span>
+                <Switch
+                  aria-label={repo.remoteRepo.repoPath}
+                  checked={enabled.has(key)}
+                  onCheckedChange={(checked) =>
+                    update(machine.id, { project: repo, enabled: checked })
+                  }
+                />
+              </div>
+            );
+          })}
+          {page > 1 || nextPage ? (
+            <div {...stylex.props(styles.band)}>
+              <Button
+                variant="ghost"
+                size="mini"
+                disabled={isLoading || page === 1}
+                onClick={() => setPage(page - 1)}
+              >
+                {t('sessions.fileViewer.previousPage', 'Previous page')}
+              </Button>
+              <span>{page}</span>
+              <Button
+                variant="ghost"
+                size="mini"
+                disabled={isLoading || !nextPage || nextPage > 100}
+                onClick={() => nextPage && setPage(nextPage)}
+              >
+                {t('sessions.fileViewer.nextPage', 'Next page')}
+              </Button>
+            </div>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
+
+function GitLabInstancePill({
+  row,
+  state,
+  onConfigure,
+  onProjects,
+  active,
+}: {
+  onProjects: () => void;
+  active: boolean;
+  row: InstanceRow;
+  state: ReturnType<typeof useMachineGitHosts>;
+  onConfigure: (draft: EditorDraft) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const { id, host, candidate } = row;
+  const baseUrl = host?.baseUrl ?? candidate?.baseUrl;
+  if (!baseUrl) return null;
+  const address = baseUrl.replace(/^https:\/\//, '');
+  const name = host?.displayName ?? candidate?.displayName;
+  const status = instanceStatus(row);
+  const connected = status === 'connected';
+  const account =
+    host?.account ?? (connected || status === 'ready' ? candidate?.account : undefined);
+  const version = host?.serverVersion ?? candidate?.serverVersion;
+  const aliases = [...new Set([...(host?.sshHosts ?? []), ...(candidate?.sshHosts ?? [])])];
+  const busy = state.busyIds.has(id);
+
+  const label =
+    status === 'ready'
+      ? t('settings.gitHosts.ready', 'Ready to connect')
+      : status === 'tls-error'
+        ? t('settings.gitHosts.discoveredTlsRequired', 'Custom CA required')
+        : status === 'detected'
+          ? t('settings.gitHosts.discoveredCandidate', 'Detected')
+          : statusBadgeLabel(status, t);
+  const configure = () => {
+    setOpen(false);
+    if (host) {
+      const draft = makeDraftFromHost(host);
+      if (
+        status === 'unauthenticated' &&
+        host.source === 'builtin' &&
+        host.authMode === 'auto' &&
+        !host.hasToken
+      )
+        draft.authMode = 'pat';
+      if (status === 'tls-error') draft.calloutHint = t('settings.gitHosts.discoveredTlsHint');
+      onConfigure(draft);
+    } else if (candidate) {
+      if (status === 'ready' && candidate.hasCredential) void state.quickAddCandidate(candidate);
+      else onConfigure(makeDraftFromDiscovered(candidate, t));
+    }
+  };
+  const action =
+    connected || host?.source === 'manual' || status === 'tls-error' || status === 'unreachable'
+      ? t('settings.gitHosts.configure', 'Configure')
+      : t('settings.gitHosts.connect', 'Connect');
+  const detailsLabel = t('settings.gitHosts.details', 'Details');
+  return (
+    <div
+      role="group"
+      aria-label={address}
+      {...stylex.props(styles.pill, active && styles.activePill)}
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        shape="pill"
+        size="mini"
+        xstyle={styles.pillButton}
+        disabled={busy}
+        aria-pressed={connected ? active : undefined}
+        title={connected ? address : action}
+        aria-label={`${address} · ${label}${account ? ' @' + account : ''} · ${connected ? t('settings.gitHosts.choose', 'Select projects') : action}`}
+        onClick={connected ? onProjects : configure}
+      >
+        <span {...stylex.props(styles.truncate, styles.rowName)}>{address}</span>
+        <span
+          {...stylex.props(
+            styles.pillStatus,
+            connected && styles.connected,
+            (status === 'unreachable' || status === 'tls-error') && styles.rowError
+          )}
+        >
+          {busy ? (
+            <Spinner size="small" />
+          ) : connected ? (
+            <CheckCircle2 aria-hidden {...stylex.props(styles.icon12)} />
+          ) : null}
+          {label}
+        </span>
+        {account ? (
+          <span {...stylex.props(styles.truncate, styles.account)}>@{account}</span>
+        ) : null}
+        {host?.tls?.insecureSkipVerify ? (
+          <ShieldAlert
+            role="img"
+            aria-label={t('settings.gitHosts.insecureTls', 'TLS unverified')}
+            {...stylex.props(styles.icon12, styles.rowError)}
+          />
+        ) : null}
+      </Button>
+      <Popover.Root open={open} onOpenChange={setOpen}>
+        <Popover.Trigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="mini"
+              shape="pill"
+              icon
+              aria-label={detailsLabel}
+              title={detailsLabel}
+            />
+          }
+        >
+          <Ellipsis aria-hidden {...stylex.props(styles.icon14)} />
+        </Popover.Trigger>
+        <Popover.Content side="bottom" align="start" width={320} maxWidth="90dvw">
+          <div {...stylex.props(styles.details)}>
+            <strong {...stylex.props(styles.rowName)}>{baseUrl}</strong>
+            {name && name !== address && name !== baseUrl && name !== 'GitLab' ? (
+              <span>{name}</span>
+            ) : null}
+            {host?.tls?.insecureSkipVerify ? (
+              <span {...stylex.props(styles.rowError)}>
+                {t('settings.gitHosts.insecureTls', 'TLS unverified')}
+              </span>
+            ) : null}
+            <div {...stylex.props(styles.line)}>
+              {version ? <span>GitLab {version}</span> : null}
+              {host ? <span>{sourceBadgeLabel(host.source, t)}</span> : null}
+              {host?.source !== 'cli' && candidate?.sources.includes('glab') ? (
+                <span>glab CLI</span>
+              ) : null}
+              {candidate?.sources.includes('env') ? <span>GITLAB_HOST</span> : null}
+              {host?.hasToken ? <span>{t('settings.gitHosts.patSaved', 'PAT')}</span> : null}
+              {host?.tls?.caFile ? (
+                <span>{t('settings.gitHosts.customCa', 'Custom CA')}</span>
+              ) : null}
+            </div>
+            {host ? (
+              <span>
+                {t('settings.gitHosts.authModeLabel', 'Auth: {{mode}}', {
+                  mode: {
+                    auto: t('settings.gitHosts.authAuto'),
+                    pat: t('settings.gitHosts.authPat'),
+                    env: t('settings.gitHosts.authEnv'),
+                    cli: t('settings.gitHosts.authCli'),
+                  }[host.authMode],
+                })}
+              </span>
+            ) : null}
+            {candidate?.projectNames.length ? (
+              <span>
+                {t('settings.gitHosts.fromProjects', 'From projects: {{projects}}', {
+                  projects: candidate.projectNames.join(', '),
+                })}
+              </span>
+            ) : null}
+            {aliases.length ? <span>SSH: {aliases.join(', ')}</span> : null}
+            {host?.lastError || (!connected && candidate?.error) ? (
+              <p {...stylex.props(styles.rowError)}>{host?.lastError ?? candidate?.error}</p>
+            ) : null}
+            <div {...stylex.props(styles.line)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                disabled={busy}
+                onClick={configure}
+              >
+                {action}
+              </Button>
+              {host ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="mini"
+                  disabled={busy}
+                  onClick={() => {
+                    setOpen(false);
+                    void state.testRow(host);
+                  }}
+                >
+                  <PlugZap {...stylex.props(styles.icon12)} />
+                  {t('settings.gitHosts.test', 'Test connection')}
+                </Button>
+              ) : null}
+              {host?.source === 'manual' ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  tone="destructive"
+                  size="mini"
+                  disabled={busy}
+                  onClick={() => {
+                    setOpen(false);
+                    void state.removeRow(host);
+                  }}
+                >
+                  <Trash2 {...stylex.props(styles.icon12)} />
+                  {t('common.remove', 'Remove')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </Popover.Content>
+      </Popover.Root>
+    </div>
+  );
+}
+
+function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
+  const { t } = useTranslation();
+  const online = useMachineOnlineStatus(machine.id) === 'online';
+  const supported = machineSupportsGitHostControl(machine);
+  const [editorInitial, setEditorInitial] = useState<EditorDraft | null>(null);
+
+  const target = useAtomValue(settingsSelectedProjectKeyAtom);
+  const [projectInstance, setProjectInstance] = useState<string | null>(() =>
+    target?.startsWith('gitlab:') ? target.slice(7) : null
+  );
+  const state = useMachineGitHosts(machine.id, supported && online, t, setProjectInstance);
+  const connected = state.instances.filter((row) => instanceStatus(row) === 'connected');
+  const activeHost = (connected.find((row) => row.id === projectInstance) ?? connected[0])?.host;
+  const refreshing = state.loading || state.discovering;
+
+  return (
+    <div {...stylex.props(styles.stack)}>
+      <section
+        aria-label={t('settings.gitHosts.instances', 'GitLab instances')}
+        {...stylex.props(settingsRecordsCard)}
+      >
+        <div {...stylex.props(styles.band)}>
+          <GitLabIcon aria-hidden {...stylex.props(styles.bandIcon)} />
+          <h3 {...stylex.props(styles.bandTitle)}>
+            {t('settings.gitHosts.instances', 'GitLab instances')}
+          </h3>
+          {supported && online ? (
+            <div {...stylex.props(styles.bandActions)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('common.refresh', 'Refresh')}
+                title={t('common.refresh', 'Refresh')}
+                disabled={refreshing}
+                onClick={() => {
+                  void state.loadHosts({ probe: true, forceRefresh: true });
+                  // Only the probed list should update saved connection states on refresh.
+                  void state.scanDiscovered(false);
+                }}
+              >
+                {refreshing ? (
+                  <Spinner size="small" />
+                ) : (
+                  <RefreshCw {...stylex.props(styles.icon12)} />
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('settings.gitHosts.addInstance', 'Add instance')}
+                title={t('settings.gitHosts.addInstance', 'Add instance')}
+                onClick={() => setEditorInitial(makeEmptyDraft())}
+              >
+                <Plus {...stylex.props(styles.icon12)} />
+              </Button>
+            </div>
+          ) : null}
+        </div>
+        {!supported ? (
+          <p {...stylex.props(styles.bandNote)}>
+            {t(
+              'settings.gitHosts.upgradeHint',
+              'Update Lody on this machine to configure GitLab and self-hosted Git hosts.'
+            )}
+          </p>
+        ) : !online ? (
+          <p {...stylex.props(styles.bandNote)}>
+            {t(
+              'settings.gitHosts.offlineHint',
+              'Bring this machine online to inspect or configure its Git host instances.'
+            )}
+          </p>
+        ) : state.loadError ? (
+          <p {...stylex.props(styles.bandNote, styles.rowError)}>{state.loadError}</p>
+        ) : refreshing && state.instances.length === 0 ? (
+          <p {...stylex.props(styles.bandNote)}>{t('common.loading', 'Loading...')}</p>
+        ) : state.instances.length === 0 ? (
+          <p {...stylex.props(styles.bandNote)}>
+            {t(
+              'settings.gitHosts.empty',
+              'No GitLab instances configured yet. Add a self-hosted GitLab server or authenticate gitlab.com.'
+            )}
+          </p>
+        ) : (
+          <div {...stylex.props(styles.pills)}>
+            {state.instances.map((row) => (
+              <GitLabInstancePill
+                key={row.id}
+                row={row}
+                state={state}
+                active={activeHost?.id === row.id}
+                onProjects={() => setProjectInstance(row.id)}
+                onConfigure={setEditorInitial}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {online && supported && activeHost && !state.loadError ? (
+        <GitLabProjects key={activeHost.id} machine={machine} host={activeHost} />
+      ) : null}
+      {editorInitial ? (
+        <GitHostEditorDialog
+          initialDraft={editorInitial}
+          onClose={() => setEditorInitial(null)}
+          onTest={state.testDraft}
+          onSave={state.upsertHost}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+export function GitLabIntegrationPanel() {
+  const { t } = useTranslation();
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const visibleMachineIndex = useVisibleMachineMetas();
+  const onlineMachineIds = useOnlineMachineIds();
+
+  const ownMachines = useMemo(() => {
+    const visible = withoutEncryptedSharedMachines(
+      visibleMachineIndex.machines,
+      visibleMachineIndex
+    );
+    return Array.from(visible.values()).sort((a, b) => {
+      if (a.id === localMachineId && b.id !== localMachineId) return -1;
+      if (b.id === localMachineId && a.id !== localMachineId) return 1;
+      const aOnline = onlineMachineIds.has(a.id);
+      const bOnline = onlineMachineIds.has(b.id);
+      if (aOnline !== bOnline) return aOnline ? -1 : 1;
+      return (a.name || a.id).localeCompare(b.name || b.id);
+    });
+  }, [localMachineId, onlineMachineIds, visibleMachineIndex]);
+
+  const targetMachine = useAtomValue(settingsSelectedMachineIdAtom);
+  const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(targetMachine);
+  const resolvedMachine = useMemo(() => {
+    if (selectedMachineId) {
+      const match = ownMachines.find((m) => m.id === selectedMachineId);
+      if (match) return match;
+    }
+    return ownMachines[0] ?? null;
+  }, [ownMachines, selectedMachineId]);
+
+  const pills = useMemo<MachinePillItem[]>(
+    () =>
+      ownMachines.map((machine) => ({
+        id: machine.id,
+        label: machine.name || machine.id,
+        online: onlineMachineIds.has(machine.id),
+      })),
+    [onlineMachineIds, ownMachines]
+  );
+
+  if (!resolvedMachine) {
+    return (
+      <section {...stylex.props(settingsRecordsCard)}>
+        <p {...stylex.props(styles.bandNote, styles.bandNotePadded)}>
+          {t(
+            'settings.gitHosts.noMachines',
+            'Connect a machine first to detect and configure GitLab hosts.'
+          )}
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <div {...stylex.props(styles.panel)}>
+      {pills.length > 1 ? (
+        <MachinePills
+          pills={pills}
+          selectedId={resolvedMachine.id}
+          onSelect={(id) => setSelectedMachineId(id as MachineId)}
+        />
+      ) : null}
+      <MachineGitHostsSection key={resolvedMachine.id} machine={resolvedMachine} />
+    </div>
+  );
+}

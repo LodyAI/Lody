@@ -98,17 +98,9 @@ jobs:
       - name: Check suite contract
         run: pnpm --filter @lody/e2e check
 
-      - name: Build and stage bundled CLI
-        env:
-          # Match the CLI's documented 2 GiB build budget instead of Node's host-derived default.
-          NODE_OPTIONS: --max-old-space-size=2048
-        run: |
-          pnpm --dir apps/electron build:cli
-          pnpm --dir apps/electron sync:cli
-
-      - name: Build OSS desktop
-        # Keep build-app.mjs's renderer heap budget independent of the CLI's.
-        run: pnpm --dir apps/electron build:app
+      - name: Build OSS desktop and bundled CLI for E2E
+        # Keep electron-vite's renderer heap budget independent of the CLI's 2 GiB cap.
+        run: pnpm --dir apps/electron build:e2e
 
       - name: Select desktop journeys
         id: journeys
@@ -124,7 +116,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p e2e/artifacts
-          xvfb-run -a pnpm --filter @lody/e2e ${{ steps.journeys.outputs.script }} 2>&1 | tee e2e/artifacts/cucumber-output.log
+          xvfb-run -a -s "-screen 0 1440x900x24" pnpm --filter @lody/e2e ${{ steps.journeys.outputs.script }} 2>&1 | tee e2e/artifacts/playwright-output.log
 
       - name: Render failed journey videos
         if: failure()

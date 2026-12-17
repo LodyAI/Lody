@@ -1,7 +1,27 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Dialog } from '../ui/dialog';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ClientHostBindings } from '@lody/plugin-sdk/client';
+import * as stylex from '@stylexjs/stylex';
+import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
+import { Select } from '@lody/ui/select';
+import { Switch } from '@lody/ui/switch';
+import { space } from '@lody/ui/tokens/scales.stylex';
+import { Dialog } from '../ui/dialog';
+import { CompactLinkRow, CompactRow, CompactSection } from '../components/settings/compact-layout';
+import { Field, FormMessage } from '../components/settings/form-primitives';
+import type {
+  ClientHostBindings,
+  PluginConfigFormProps,
+  PluginSecretFieldProps,
+} from '@lody/plugin-sdk/client';
+import type { PluginConfigField } from '@lody/plugin-sdk/manifest';
 import type { ClientCatalogInstallation } from './client-host-provider';
 
 interface SecretRequest {
@@ -10,6 +30,83 @@ interface SecretRequest {
   save: (value: string) => Promise<void>;
 }
 const SecretEditor = createContext<((r: SecretRequest) => void) | null>(null);
+
+const styles = stylex.create({
+  /** A field's well inside a row: the row's control column hugs its content. */
+  field: { width: '240px', maxWidth: '100%' },
+  dialogForm: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  /** A message is a line of the group, so it keeps the rows' own inset. */
+  messageLine: { paddingInline: space[4], paddingBlock: space[2] },
+});
+
+/**
+ * One declared setting, in the control its type names. A select keeps the
+ * declaration's own options; a boolean is a switch, because a settings row's
+ * answer is one control and not a checkbox and a label.
+ */
+function ConfigControl({
+  field,
+  labelId,
+  value,
+  onChange,
+}: {
+  field: PluginConfigField;
+  /** The row's visible label: the control is named by it, not by a second copy. */
+  labelId: string;
+  value: unknown;
+  onChange: (value: string | boolean) => void;
+}) {
+  if (field.type === 'select') {
+    return (
+      <Select.Root
+        items={field.options.map((option) => ({ value: option.value, label: option.label }))}
+        value={typeof value === 'string' ? value : ''}
+        onValueChange={(next) => onChange(next ?? '')}
+        required={field.required}
+      >
+        <Select.Trigger aria-labelledby={labelId}>
+          <Select.Value />
+        </Select.Trigger>
+        <Select.Content>
+          {field.options.map((option) => (
+            <Select.Item key={option.value} value={option.value}>
+              {option.label}
+            </Select.Item>
+          ))}
+        </Select.Content>
+      </Select.Root>
+    );
+  }
+  if (field.type === 'boolean') {
+    return <Switch checked={value === true} onCheckedChange={onChange} aria-labelledby={labelId} />;
+  }
+  return (
+    <div {...stylex.props(styles.field)}>
+      {field.type === 'number' ? (
+        <Input
+          aria-labelledby={labelId}
+          type="number"
+          value={String(value ?? '')}
+          required={field.required}
+          min={field.min}
+          max={field.max}
+          step={field.step ?? 'any'}
+          onChange={(event) => onChange(event.currentTarget.value)}
+        />
+      ) : (
+        <Input
+          aria-labelledby={labelId}
+          type="text"
+          value={String(value ?? '')}
+          required={field.required}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(event.currentTarget.value)}
+        />
+      )}
+    </div>
+  );
+}
+
 export function PluginSecretEditorProvider({ children }: { children: ReactNode }) {
   const [request, setRequest] = useState<SecretRequest | null>(null);
   return (
@@ -42,6 +139,7 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
       <Dialog.Content>
         <Dialog.Title>{request.label}</Dialog.Title>
         <form
+          {...stylex.props(styles.dialogForm)}
           onSubmit={async (e) => {
             e.preventDefault();
             const form = e.currentTarget;
@@ -59,17 +157,21 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
             }
           }}
         >
-          <label>
-            {request.label}
-            <input name="value" type="password" autoComplete="new-password" required />
-          </label>
-          <button disabled={busy}>{t('common.save')}</button>
-          {error && <p role="alert">{t('settings.plugins.failed')}</p>}
+          <Field label={request.label}>
+            <Input name="value" type="password" autoComplete="new-password" required />
+          </Field>
+          {error ? <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage> : null}
+          <div>
+            <Button type="submit" variant="primary" disabled={busy}>
+              {t('common.save')}
+            </Button>
+          </div>
         </form>
       </Dialog.Content>
     </Dialog.Root>
   );
 }
+
 export function settingsFields(
   entry: ClientCatalogInstallation,
   signal: AbortSignal,
@@ -79,11 +181,13 @@ export function settingsFields(
     signal.throwIfAborted();
     return resolveMachine(id);
   };
-  function PluginSecretField({
-    fieldKey,
-    target,
-    onSaved,
-  }: import('@lody/plugin-sdk/client').PluginSecretFieldProps) {
+
+  /**
+   * One declared secret, as a settings row that opens the host's password
+   * editor. The row is the whole target: a stored value is never rendered back,
+   * only whether one exists.
+   */
+  function SecretRow({ fieldKey, target, onSaved }: PluginSecretFieldProps) {
     const { t } = useTranslation();
     const open = useContext(SecretEditor);
     const [saved, setSaved] = useState(false);
@@ -92,45 +196,53 @@ export function settingsFields(
       throw Error('Invalid secret field');
     const configured = saved || lookup(target.machineId).inspection?.configured.includes(fieldKey);
     return (
-      <>
-        <button
-          type="button"
-          disabled={!open}
-          onClick={() =>
-            open?.({
-              label: field.label,
-              signal,
-              save: async (value) => {
-                const dest = lookup(target.machineId);
-                if (!dest.setSecret || dest.dev.manifest.config?.[fieldKey]?.type !== 'secret')
-                  throw Error('Secret field unavailable');
-                await dest.setSecret(fieldKey, value);
-                signal.throwIfAborted();
-                setSaved(true);
-                onSaved?.({ configured: true });
-              },
-            })
-          }
-        >
-          {field.label}
-        </button>
-        {configured && <span role="status">{t('common.saved', 'Saved')}</span>}
-      </>
+      <CompactLinkRow
+        label={field.label}
+        helper={field.description}
+        to="open"
+        disabled={!open}
+        detail={configured ? t('common.saved', 'Saved') : null}
+        onClick={() =>
+          open?.({
+            label: field.label,
+            signal,
+            save: async (value) => {
+              const dest = lookup(target.machineId);
+              if (!dest.setSecret || dest.dev.manifest.config?.[fieldKey]?.type !== 'secret')
+                throw Error('Secret field unavailable');
+              await dest.setSecret(fieldKey, value);
+              signal.throwIfAborted();
+              setSaved(true);
+              onSaved?.({ configured: true });
+            },
+          })
+        }
+      />
     );
   }
+
+  /** A page that shows one secret on its own still gives it the settings card. */
+  function PluginSecretField(props: PluginSecretFieldProps) {
+    return (
+      <CompactSection boxed>
+        <SecretRow {...props} />
+      </CompactSection>
+    );
+  }
+
   return {
     PluginSecretField,
-    PluginConfigForm({ target, scope, fields }) {
+    PluginConfigForm({ target, scope, fields }: PluginConfigFormProps) {
       const { t } = useTranslation();
       const [busy, setBusy] = useState(false),
-        [error, setError] = useState(false);
+        [error, setError] = useState(false),
+        [draft, setDraft] = useState<Record<string, string | boolean>>({});
       if (
         target.workspaceId !== entry.workspaceId ||
         (scope === 'machine' && !('machineId' in target)) ||
         (scope === 'project' && !('projectId' in target))
       )
         throw Error('Invalid configuration target');
-      const dirty = useRef(new Set<string>());
       const rows = Object.entries(entry.dev.manifest.config ?? {}).filter(
         ([key, f]) =>
           (!fields || fields.includes(key)) &&
@@ -140,6 +252,8 @@ export function settingsFields(
               ? 'project'
               : 'workspace') === scope
       );
+      const secrets = rows.filter(([, f]) => f.type === 'secret');
+      const editable = rows.filter(([, f]) => f.type !== 'secret');
       const destination =
         'machineId' in target && !(scope === 'project' && entry.readProject)
           ? lookup(target.machineId)
@@ -149,104 +263,87 @@ export function settingsFields(
         ? (('machineId' in target ? entry.readProject?.(target.machineId, projectId) : undefined) ??
           destination.projectValues?.[projectId])
         : destination.inspection?.preferences;
-      return (
-        <>
-          {rows
-            .filter(([, f]) => f.type === 'secret')
-            .map(([key]) => (
-              <PluginSecretField
-                key={key}
-                fieldKey={key}
-                target={target as import('@lody/plugin-sdk').MachineRef}
-              />
-            ))}
-          {rows.some(([, f]) => f.type !== 'secret') && (
-            <form
-              onChange={(e) => {
-                const el = e.target;
-                if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement)
-                  dirty.current.add(el.name);
-              }}
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const data = new FormData(e.currentTarget);
-                const changes = Object.fromEntries(
-                  rows.flatMap(([key, f]) => {
-                    if (f.type === 'secret' || !dirty.current.has(key)) return [];
-                    const value = data.get(key);
-                    if (f.type !== 'boolean' && (value === null || value === '')) return [];
-                    return [
-                      [
-                        key,
-                        f.type === 'boolean'
-                          ? value !== null
-                          : f.type === 'number'
-                            ? Number(value)
-                            : String(value),
-                      ],
-                    ];
-                  })
-                );
-                if (!Object.keys(changes).length) return;
-                setBusy(true);
-                setError(false);
-                try {
-                  signal.throwIfAborted();
-                  const dest =
-                    scope !== 'project' && 'machineId' in target ? lookup(target.machineId) : entry;
-                  if (scope === 'project') {
-                    if (!projectId || !('machineId' in target) || !dest.configureProject)
-                      throw Error('Project configuration unavailable');
-                    await dest.configureProject(target.machineId, projectId, changes);
-                  } else if (dest.configureClient && scope === 'workspace')
-                    await dest.configureClient(changes);
-                  else if (dest.control) await dest.control('configure', changes);
-                  else throw Error();
-                  dirty.current.clear();
-                } catch {
-                  setError(true);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              {rows.map(([k, f]) => {
-                if (f.type === 'secret') return null;
-                const v = prefs?.[k] ?? f.default;
-                return (
-                  <label key={k}>
-                    {f.label}
-                    {f.type === 'select' ? (
-                      <select name={k} defaultValue={String(v ?? '')} required={f.required}>
-                        <option value="" />
-                        {f.options.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </select>
-                    ) : f.type === 'boolean' ? (
-                      <input name={k} type="checkbox" defaultChecked={v === true} />
-                    ) : (
-                      <input
-                        name={k}
-                        type={f.type === 'number' ? 'number' : 'text'}
-                        defaultValue={String(v ?? '')}
-                        required={f.required}
-                        {...(f.type === 'number'
-                          ? { min: f.min, max: f.max, step: f.step ?? 'any' }
-                          : {})}
-                      />
-                    )}
-                  </label>
-                );
-              })}
-              <button disabled={busy}>{t('common.save')}</button>
-              {error && <p role="alert">{t('settings.plugins.failed')}</p>}
-            </form>
-          )}
-        </>
+      const changed = Object.keys(draft).length > 0;
+      const edit = (key: string, value: string | boolean) =>
+        setDraft((current) => ({ ...current, [key]: value }));
+
+      /**
+       * Only the values the reader changed are written: a field left alone keeps
+       * whatever the machine already stored, and an emptied one is not a value.
+       */
+      const submit = async (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        const changes: Record<string, string | number | boolean> = {};
+        for (const [key, f] of editable) {
+          const value = draft[key];
+          if (value === undefined) continue;
+          if (f.type === 'boolean') changes[key] = value === true;
+          else if (value !== '') changes[key] = f.type === 'number' ? Number(value) : String(value);
+        }
+        if (Object.keys(changes).length === 0) return;
+        setBusy(true);
+        setError(false);
+        try {
+          signal.throwIfAborted();
+          const dest =
+            scope !== 'project' && 'machineId' in target ? lookup(target.machineId) : entry;
+          if (scope === 'project') {
+            if (!projectId || !('machineId' in target) || !dest.configureProject)
+              throw Error('Project configuration unavailable');
+            await dest.configureProject(target.machineId, projectId, changes);
+          } else if (dest.configureClient && scope === 'workspace')
+            await dest.configureClient(changes);
+          else if (dest.control) await dest.control('configure', changes);
+          else throw Error();
+          setDraft({});
+        } catch {
+          setError(true);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      if (rows.length === 0) return null;
+      const section = (
+        <CompactSection
+          boxed
+          title={t('settings.plugins.configuration')}
+          headerRight={
+            editable.length > 0 ? (
+              <Button type="submit" size="small" variant="secondary" disabled={busy || !changed}>
+                {t('settings.plugins.save')}
+              </Button>
+            ) : null
+          }
+        >
+          {secrets.map(([key]) => (
+            <SecretRow
+              key={key}
+              fieldKey={key}
+              target={target as import('@lody/plugin-sdk').MachineRef}
+            />
+          ))}
+          {editable.map(([key, f]) => {
+            const labelId = `plugin-config-${entry.pluginId}-${key}`;
+            return (
+              <CompactRow key={key} label={f.label} labelId={labelId} helper={f.description}>
+                <ConfigControl
+                  field={f}
+                  labelId={labelId}
+                  value={draft[key] ?? prefs?.[key] ?? ('default' in f ? f.default : undefined)}
+                  onChange={(value) => edit(key, value)}
+                />
+              </CompactRow>
+            );
+          })}
+          {error ? (
+            <div {...stylex.props(styles.messageLine)}>
+              <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage>
+            </div>
+          ) : null}
+        </CompactSection>
       );
+      return editable.length > 0 ? <form onSubmit={submit}>{section}</form> : section;
     },
   };
 }

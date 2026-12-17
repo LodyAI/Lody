@@ -168,6 +168,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             );
             const gateway = yield* makeLabControlGateway({
               quotaPath: join(f.dir, 'ledger-quota.sqlite'),
+              snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
               genesis: f.anchor,
               stream,
               checkpoint: () =>
@@ -321,6 +322,7 @@ describe('public submission consumer behind the Lab control gateway', () => {
           Effect.gen(function* () {
             const gateway = yield* makeLabControlGateway({
               quotaPath: join(f.dir, 'ledger-quota.sqlite'),
+              snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
               genesis: f.anchor,
               stream,
               checkpoint: () =>
@@ -434,6 +436,7 @@ it('persists per-membership byte quotas, exempts management and charges an exact
   };
   const config = {
     quotaPath: join(f.dir, 'quota.sqlite'),
+    snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
     genesis: f.anchor,
     stream,
     checkpoint: () => Effect.sync(checkpoint),
@@ -611,6 +614,7 @@ it('lets R alone append the due checkpoint at 129 and then admit its personal de
         Effect.gen(function* () {
           const gateway = yield* makeLabControlGateway({
             quotaPath: join(f.dir, 'recovery-quota.sqlite'),
+            snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
             genesis: f.anchor,
             stream: {
               read: f.sdk.read.bind(f.sdk),

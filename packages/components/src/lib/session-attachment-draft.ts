@@ -28,13 +28,58 @@ export function snapshotAttachmentDrafts(
   images: readonly PendingImage[],
   files: readonly PendingFile[]
 ): SessionAttachmentDraft[] {
+  const hasUnprepared =
+    images.some((item) => !item.uploaded && !item.localAttachment) ||
+    files.some((item) => !item.uploaded && !item.localAttachment);
+  if (!hasUnprepared) return [];
   return [
-    ...images
-      .filter((item) => !item.uploaded)
-      .map((item) => ({ ...source(item.file, item.localId), kind: 'image' as const })),
-    ...files
-      .filter((item) => !item.uploaded)
-      .map((item) => ({ ...source(item.file, item.localId), kind: 'file' as const })),
+    ...images.map((item) => {
+      const ready: SessionInputBlock | undefined = item.uploaded
+        ? { type: 'image', ...item.uploaded }
+        : item.localAttachment;
+      return ready
+        ? {
+            id: item.localId,
+            kind: 'image' as const,
+            ...(item.file.size > 0 ? { source: item.file.slice() } : {}),
+            name: item.file.name,
+            mimeType: item.file.type,
+            lastModified: item.file.lastModified,
+            ready,
+            progress: 100,
+          }
+        : { ...source(item.file, item.localId), kind: 'image' as const };
+    }),
+    ...files.map((item) => {
+      const ready: SessionInputBlock | undefined = item.uploaded
+        ? {
+            type: 'file',
+            fileId: item.uploaded.fileId,
+            fileName: item.uploaded.fileName,
+            mimeType: item.uploaded.mimeType,
+            sizeBytes: item.uploaded.sizeBytes,
+            sha256: item.uploaded.sha256,
+            textPreview: item.uploaded.textPreview,
+            transport: item.uploaded.transport,
+            ...(item.uploaded.machineId === undefined
+              ? {}
+              : { machineId: item.uploaded.machineId }),
+            uploadedAt: item.uploaded.uploadedAt,
+          }
+        : item.localAttachment;
+      return ready
+        ? {
+            id: item.localId,
+            kind: 'file' as const,
+            ...(item.file.size > 0 ? { source: item.file.slice() } : {}),
+            name: item.file.name,
+            mimeType: item.file.type,
+            lastModified: item.file.lastModified,
+            ready,
+            progress: 100,
+          }
+        : { ...source(item.file, item.localId), kind: 'file' as const };
+    }),
   ];
 }
 function source(file: File, id: string) {
@@ -100,5 +145,7 @@ export function preparedDraftInput(
   const original = normalizeSessionInputBlocks(config.inputBlocks, config.prompt ?? '').filter(
     (block) => !key(block) || !ids.has(key(block))
   );
-  return [...ready, ...original];
+  const originalNonText = original.filter((block) => block.type !== 'text');
+  const originalText = original.filter((block) => block.type === 'text');
+  return [...originalNonText, ...ready, ...originalText];
 }

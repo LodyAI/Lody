@@ -344,8 +344,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const fixtureMachine = testDevice(121);
-    const machine = { ...fixtureMachine, sign: fixtureMachine.signer.sign };
+    const machine = testDevice(121);
     try {
       await Effect.runPromise(
         Effect.scoped(
@@ -458,6 +457,242 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             const denied = yield* Effect.promise(() => auth.fetch(url.replace(/control$/, 'loro')));
             expect(denied.status).toBe(403);
             yield* Effect.promise(() => denied.body?.cancel() ?? Promise.resolve());
+          })
+        )
+      );
+    } finally {
+      release();
+      await f.close();
+    }
+  });
+
+  it('truncates a mid-flight reply with a lying stream-next-offset header and stops reading at the revocation cutoff', async () => {
+    const f = await readFixture();
+    let release: () => void = () => undefined;
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const machine = testDevice(61);
+            const second = testDevice(62);
+            const admitMachine = yield* prepareDeviceAdmission({
+              genesis: f.anchor,
+              membershipId: f.membership,
+              kind: 'machine',
+              machineId: 'machine-cutoff',
+              signer: machine.ledgerSigner,
+            });
+            let current = f.view;
+            const framed: Uint8Array[] = f.records.map((r) => ok(frameLedgerRecord(r)));
+            const push = (record: Uint8Array) =>
+              Effect.gen(function* () {
+                const frame = ok(frameLedgerRecord(record));
+                framed.push(frame);
+                expect(
+                  (yield* Effect.promise(() =>
+                    f.control.append({
+                      part: { contentType: 'application/octet-stream', body: frame },
+                    })
+                  )).ok
+                ).toBe(true);
+                current = ok(
+                  extendLedger(current, [record], {
+                    head: hashRecordBytes(record),
+                    length: current.length + 1,
+                  })
+                );
+              });
+            yield* push(
+              yield* signLedgerRecord(
+                ok(prepareLedgerCommand(current, f.owner.deviceId, admitMachine.command)),
+                f.owner.ledgerSigner
+              )
+            );
+            const revokedRecord = yield* signLedgerRecord(
+              ok(
+                prepareLedgerCommand(current, f.owner.deviceId, {
+                  _tag: 'RevokeDevice',
+                  target: machine.deviceId,
+                })
+              ),
+              f.owner.ledgerSigner
+            );
+            const admitSecond = yield* prepareDeviceAdmission({
+              genesis: f.anchor,
+              membershipId: f.membership,
+              kind: 'personal',
+              signer: second.ledgerSigner,
+            });
+            const preRevokeView = current;
+            yield* push(revokedRecord);
+            const cutoffBytes = framed.reduce((sum, item) => sum + item.length, 0);
+            yield* push(
+              yield* signLedgerRecord(
+                ok(prepareLedgerCommand(current, f.owner.deviceId, admitSecond.command)),
+                f.owner.ledgerSigner
+              )
+            );
+            const fullBytes = framed.reduce((sum, item) => sum + item.length, 0);
+            expect(fullBytes).toBeGreaterThan(cutoffBytes);
+
+            const tightReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: cutoffBytes + 16,
+            });
+            const tightReply = yield* tightReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'GET',
+              stream: 'control',
+              query: 'offset=-1',
+            });
+            expect(tightReply.status).toBe(200);
+            expect(tightReply.body.length).toBe(cutoffBytes);
+
+            const pagedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: framed[0]!.length + 1,
+            });
+            const page1 = yield* pagedReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'GET',
+              stream: 'control',
+              query: 'offset=-1',
+            });
+            expect(page1.status).toBe(200);
+            expect(page1.body.length).toBe(framed[0]!.length);
+            expect(page1.headers.find(([name]) => name === 'stream-up-to-date')?.[1]).toBe('false');
+            const nextTok = page1.headers.find(([name]) => name === 'stream-next-offset')?.[1];
+            expect(nextTok).toBe(String(framed[0]!.length).padStart(20, '0'));
+
+            const headReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1,
+            });
+            const headReply = yield* headReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'HEAD',
+              stream: 'control',
+              query: '',
+            });
+            expect(headReply.status).toBe(200);
+            expect(headReply.body.length).toBe(0);
+            expect(headReply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
+              String(cutoffBytes).padStart(20, '0')
+            );
+
+            const forgedBody = Buffer.concat([framed[0]!, framed[2]!]);
+            const forgedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1024 * 1024,
+              fetch: async () =>
+                new Response(forgedBody, {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'stream-next-offset': String(forgedBody.length).padStart(20, '0'),
+                    'stream-up-to-date': 'true',
+                  },
+                }),
+            });
+            const forgedOutcome = yield* Effect.result(
+              forgedReader.read({
+                credential: {
+                  account: 'synthetic-owner',
+                  device: machine.publicKey,
+                  genesis: f.anchor,
+                  token: 'tok',
+                  issuedAt: 0,
+                  expiresAt: 1000,
+                },
+                method: 'GET',
+                stream: 'control',
+                query: 'offset=-1',
+              })
+            );
+            expect(
+              Result.isFailure(forgedOutcome) &&
+                (forgedOutcome.failure as { status?: number }).status
+            ).toBe(502);
+
+            const entered = yield* Deferred.make<void>();
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            let viewNow = preRevokeView;
+            let fetchCalls = 0;
+            const lyingFetch: typeof fetch = async (input, init) => {
+              fetchCalls++;
+              const real = await fetch(input, init);
+              if (fetchCalls === 1) {
+                await Effect.runPromise(Deferred.succeed(entered, undefined));
+                await gate;
+                const body = new Uint8Array(await real.arrayBuffer());
+                const headers = new Headers(real.headers);
+                headers.set('stream-next-offset', '00000000000000000001');
+                return new Response(body, { status: 200, headers });
+              }
+              return real;
+            };
+            const lyingReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => viewNow),
+              maxBytes: 1024 * 1024,
+              fetch: lyingFetch,
+            });
+            const fiber = yield* Effect.forkChild(
+              lyingReader.read({
+                credential: {
+                  account: 'synthetic-owner',
+                  device: machine.publicKey,
+                  genesis: f.anchor,
+                  token: 'tok',
+                  issuedAt: 0,
+                  expiresAt: 1000,
+                },
+                method: 'GET',
+                stream: 'control',
+                query: 'offset=-1',
+              })
+            );
+            yield* Deferred.await(entered);
+            viewNow = current;
+            release();
+            const reply = yield* Fiber.join(fiber);
+            expect(fetchCalls).toBe(1);
+            expect(reply.body.length).toBe(cutoffBytes);
+            expect(reply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
+              String(cutoffBytes).padStart(20, '0')
+            );
           })
         )
       );

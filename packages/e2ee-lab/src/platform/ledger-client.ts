@@ -1,4 +1,4 @@
-import { Effect, Semaphore } from 'effect';
+import { Context, Effect, Layer, Semaphore } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import type { LedgerTip } from '@lody/e2ee-core';
 import { LedgerFeedError } from '@lody/e2ee-core';
@@ -7,22 +7,37 @@ import {
   type LedgerStreamReader,
 } from '@lody/e2ee-core/adapters/loro-streams';
 import { makeSqliteLedgerFeed } from '@lody/e2ee-core/internal';
-import { type SnapshotFeedOrigin } from '@lody/e2ee-core';
-import { makeSqliteSnapshotLedgerFeed } from '@lody/e2ee-core/internal';
+import { LedgerFeed, type CheckpointFeedOrigin } from '@lody/e2ee-core';
+import { sqliteLedgerFeedStore } from '@lody/e2ee-core/adapters/node-sqlite';
+import { WorkspaceScope } from '@lody/e2ee-core/services';
 
 type FullHistoryInput = Parameters<typeof makeSqliteLedgerFeed>[0];
+type OriginInput = Omit<FullHistoryInput, 'genesisRecord'>;
 type LabLedgerClientInput = { readonly stream: LedgerStreamReader } & (
-  | (FullHistoryInput & { readonly snapshot?: undefined })
-  | (Omit<FullHistoryInput, 'genesisRecord'> & { readonly snapshot: SnapshotFeedOrigin })
+  | FullHistoryInput
+  /** A `joinFromAnchor` checkpoint origin, verified again on every open. */
+  | (OriginInput & { readonly join: CheckpointFeedOrigin })
 );
+const openCheckpointFeed = (input: OriginInput & { readonly join: CheckpointFeedOrigin }) =>
+  Effect.map(
+    Layer.build(
+      LedgerFeed.layer({
+        origin: { kind: 'checkpoint', checkpoint: input.join },
+        expected: input.expected,
+        budget: input.budget,
+      }).pipe(
+        Layer.provide(sqliteLedgerFeedStore({ path: input.path, mode: input.mode })),
+        Layer.provide(Layer.succeed(WorkspaceScope, { genesis: input.genesis }))
+      )
+    ),
+    (context) => Context.get(context, LedgerFeed)
+  );
 
 /** A scoped Lab client of public modules. Transport is borrowed; checkpoint
  * authority is supplied independently for each read. No private core or runtime. */
 export function makeLabLedgerClient(input: LabLedgerClientInput) {
   return Effect.gen(function* () {
-    const feed = yield* input.snapshot
-      ? makeSqliteSnapshotLedgerFeed(input)
-      : makeSqliteLedgerFeed(input);
+    const feed = yield* 'join' in input ? openCheckpointFeed(input) : makeSqliteLedgerFeed(input);
     const sourceRead = input.stream.read.bind(input.stream);
     let pageCalls = 0;
     const reader = yield* makeLedgerStreamReader({

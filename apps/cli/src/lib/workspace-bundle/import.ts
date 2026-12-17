@@ -13,6 +13,7 @@ import {
 import type { BundleKind, BundleSkipReason } from '@lody/shared/workspace-bundle-control';
 import { atomicJson } from '../fs-atomic';
 import type { OpenBundle } from './bundle-file';
+import { repoMeta, type BundleMeta } from './export';
 import { authorizeFlockChanges } from './authorize';
 import {
   classifyRoom,
@@ -71,6 +72,8 @@ export type ImportPlan = {
 export type PlanWorkspaceImportInput = {
   bundle: OpenBundle;
   repo: LoroRepo<JsonObject>;
+  /** Defaults to the repo's own Meta Flock. */
+  meta?: BundleMeta;
   workspaceId: string;
   /** The importer's workspace role, from the authority that applies to this workspace. */
   role: string;
@@ -191,7 +194,7 @@ export async function planWorkspaceImport(input: PlanWorkspaceImportInput): Prom
   const targetIdOf = (id: string) => mapRoomId(id, sourceWorkspaceId, workspaceId);
 
   const metaBytes = await bundle.readRoom(metaEntry);
-  const targetMetaBytes = repo.getMeta().exportFile();
+  const targetMetaBytes = await (input.meta ?? repoMeta(repo)).exportFile();
   const targetMeta = Flock.fromFile(targetMetaBytes);
   // Existence after a full merge decides which bodies may be written at all.
   const provisional = Flock.fromFile(targetMetaBytes);
@@ -418,6 +421,8 @@ export type ApplyWorkspaceImportInput = {
   plan: ImportPlan;
   bundle: OpenBundle;
   repo: LoroRepo<JsonObject>;
+  /** Defaults to the repo's own Meta Flock. */
+  meta?: BundleMeta;
   journalPath: string;
   /** Checked before each room; throwing stops the import at a room boundary. */
   checkContinue?: () => Promise<void>;
@@ -466,8 +471,7 @@ export async function applyWorkspaceImport(
     // They cover what the bundle brings, also when the target already had the room.
     const fence = crossWorkspace && room.state !== 'unchanged';
     if (room.model === 'meta') {
-      await mergeFlockBytes(repo.getMeta(), bytes, policy);
-      await repo.persistMetaNow();
+      await (input.meta ?? repoMeta(repo)).update((meta) => mergeFlockBytes(meta, bytes, policy));
     } else if (room.model === 'loro') {
       try {
         await withDoc(repo, room.targetId, (doc) => doc.import(bytes));

@@ -2,7 +2,6 @@ import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import type { DeviceSigner } from '@lody/e2ee-core';
 import {
   deviceIdOf,
   prepareMemberJoin,
@@ -21,7 +20,10 @@ export class LabJoinSessionError extends Data.TaggedError('LabJoinSessionError')
 export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
   input: Omit<Parameters<typeof prepareMemberJoin>[0], 'signer'> & {
     /** The joining device: its transport key authenticates, its ledger signer consents. */
-    readonly signer: DeviceSigner & { readonly ledgerSigner: DeviceKeySigner };
+    readonly signer: {
+      readonly publicKey: Bytes.SigningPublicKey;
+      readonly ledgerSigner: DeviceKeySigner;
+    };
     readonly path: string;
     readonly mode: 'create' | 'open';
     readonly baseUrl: string;
@@ -32,7 +34,7 @@ export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
     ...input,
     signer: {
       publicKey: Result.getOrThrow(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-      sign: input.signer.sign.bind(input.signer),
+      ledgerSigner: input.signer.ledgerSigner,
     },
     ledgerSigner: input.signer.ledgerSigner,
   };

@@ -61,6 +61,8 @@ export interface CustomProvider {
  * Sorbet on the machine: they arrive over RPC and are written here by
  * `applyRemote`, never persisted — reload re-reads, it does not replay.
  */
+export type HostSettingsStatus = 'idle' | 'loading' | 'ready' | 'error' | 'unsupported';
+
 export interface HarnessState {
   version: 1;
   /**
@@ -103,6 +105,12 @@ export interface HarnessState {
   mirroredAt: number | null;
   /** Whether the machine spoke `sorbet/host-settings-*` on the last probe. */
   hostSettingsSupported: boolean;
+  /** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */
+  hostSettingsStatus: HostSettingsStatus;
+  /** Whether the machine advertises `harnessFeedback` support (Host settings v2+). */
+  harnessFeedbackSupported: boolean;
+  /** Whether the machine's Host-settings updates may null a field to clear it (v3+). */
+  hostSettingsClearSupported: boolean;
   profile: HarnessConfig;
   /**
    * Profile keys someone set through "Profile · all devices". Only these mark
@@ -111,6 +119,7 @@ export interface HarnessState {
    */
   profileKeys?: ConfigKey[];
   overrides: Record<string, Partial<HarnessConfig>>;
+  deviceSetup?: Record<string, { done?: boolean; step?: number }>;
   setupDone: boolean;
   setupStep: number;
 }
@@ -126,7 +135,7 @@ const DEFAULT_PROFILE: HarnessConfig = {
   effort: 'medium',
   autonomy: 'smart',
   fsScope: 'workspace',
-  network: 'allowlist',
+  network: 'on',
   guarded: ['push', 'delete', 'send', 'spend', 'deploy'],
 };
 
@@ -140,6 +149,9 @@ const initial = (): HarnessState => ({
   models: [],
   hostSettings: null,
   hostSettingsSupported: false,
+  hostSettingsStatus: 'unsupported',
+  harnessFeedbackSupported: false,
+  hostSettingsClearSupported: false,
   mirroredAt: null,
   status: 'loading',
   profile: DEFAULT_PROFILE,
@@ -151,6 +163,16 @@ const initial = (): HarnessState => ({
 let state: HarnessState = initial();
 let hydrated = false;
 const listeners = new Set<() => void>();
+const targetClearListeners = new Set<() => void>();
+
+export function onHarnessTargetClear(listener: () => void): () => void {
+  targetClearListeners.add(listener);
+  return () => targetClearListeners.delete(listener);
+}
+
+function notifyTargetClear() {
+  targetClearListeners.forEach((listener) => listener());
+}
 
 function hydrate() {
   if (hydrated || typeof window === 'undefined') return;
@@ -161,10 +183,16 @@ function hydrate() {
     const parsed = JSON.parse(raw) as HarnessState;
     // Credentials and endpoints live on the machine; what was stored is the
     // drawn profile, so remote-owned fields always start empty.
-    if (parsed.version === 1)
+    if (parsed.version === 1) {
+      const migratedDeviceSetup =
+        parsed.deviceSetup ??
+        (parsed.setupDone && parsed.activeDevice
+          ? { [parsed.activeDevice]: { done: true, step: parsed.setupStep ?? 0 } }
+          : undefined);
       state = {
         ...initial(),
         ...parsed,
+        ...(migratedDeviceSetup ? { deviceSetup: migratedDeviceSetup } : {}),
         authenticationMethods: [],
         authenticationStatus: 'loading',
         credentials: {},
@@ -172,9 +200,13 @@ function hydrate() {
         models: [],
         hostSettings: null,
         hostSettingsSupported: false,
+        hostSettingsStatus: 'unsupported',
+        harnessFeedbackSupported: false,
+        hostSettingsClearSupported: false,
         mirroredAt: null,
         status: 'loading',
       };
+    }
   } catch {}
 }
 
@@ -190,6 +222,9 @@ function commit(next: HarnessState) {
       models: _models,
       hostSettings: _hostSettings,
       hostSettingsSupported: _hostSettingsSupported,
+      hostSettingsStatus: _hostSettingsStatus,
+      harnessFeedbackSupported: _harnessFeedbackSupported,
+      hostSettingsClearSupported: _hostSettingsClearSupported,
       mirroredAt: _mirroredAt,
       status: _status,
       ...persisted
@@ -243,12 +278,27 @@ export function overriddenKeys(s: HarnessState, device: string | null): ConfigKe
   return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
 }
 
+export function isDeviceSetupDone(s: HarnessState, device: string | null): boolean {
+  if (!device) return s.setupDone;
+  const entry = s.deviceSetup?.[device];
+  if (entry?.done !== undefined) return entry.done;
+  return s.deviceSetup === undefined ? s.setupDone : false;
+}
+
+export function deviceSetupStep(s: HarnessState, device: string | null): number {
+  if (!device) return s.setupStep;
+  const entry = s.deviceSetup?.[device];
+  if (entry?.step !== undefined) return entry.step;
+  return s.deviceSetup === undefined ? s.setupStep : 0;
+}
+
 /** The selected machine's reported model pool; absent models are never invented. */
 export function availableModels(s: HarnessState) {
   if (s.models.length > 0) {
     return s.models.map((model) => ({
       id: model.selector,
       provider: model.providerId,
+      modelId: model.modelId,
       name: model.displayName,
       context: model.modelId,
       tier: 'balanced' as const,
@@ -258,10 +308,27 @@ export function availableModels(s: HarnessState) {
 }
 
 /**
+ * Whether a stored model selector names this Provider: the bare id, or the
+ * canonical `providerId/modelId` selector. The slash keeps a Provider from
+ * matching a longer id that merely starts with it.
+ */
+export function modelSelectorUsesProvider(
+  selector: unknown,
+  providerId: string
+): selector is string {
+  return (
+    typeof selector === 'string' &&
+    (selector === providerId || selector.startsWith(`${providerId}/`))
+  );
+}
+
+/**
  * A model pick stays valid while its provider is still in the machine's last
  * read — the Models page's real pool comes from the capability probe, which
  * only exists because a provider signed in. Unknown ids clear; the page shows
- * the list with nothing selected rather than a pick it cannot name.
+ * the list with nothing selected rather than a pick it cannot name. Explicit
+ * profile picks survive that read because another device may still serve the
+ * model; deleting the Provider drops them through `forgetProviderModels`.
  */
 function reconcileModels(s: HarnessState): HarnessState {
   if (s.status !== 'ready' && s.status !== 'mirrored') return s;
@@ -306,12 +373,29 @@ export const harness = {
    * The machine's Host settings, applied separately from the credentials
    * read: it depends on the host-settings capability, not the providers one.
    */
-  applyHostSettings(hostSettings: HarnessState['hostSettings'], supported: boolean) {
-    commit({ ...state, hostSettings, hostSettingsSupported: supported });
+  applyHostSettings(
+    hostSettings: HarnessState['hostSettings'],
+    supported: boolean,
+    options?: {
+      status?: HostSettingsStatus;
+      feedbackSupported?: boolean;
+      clearSupported?: boolean;
+    }
+  ) {
+    commit({
+      ...state,
+      hostSettings,
+      hostSettingsSupported: supported,
+      hostSettingsStatus: options?.status ?? (supported ? 'ready' : 'unsupported'),
+      harnessFeedbackSupported:
+        options?.feedbackSupported ?? (supported && hostSettings?.harnessFeedback !== undefined),
+      hostSettingsClearSupported: options?.clearSupported ?? false,
+    });
   },
 
   select(device: string) {
     if (state.activeDevice === device) return;
+    notifyTargetClear();
     commit({
       ...state,
       activeDevice: device,
@@ -324,6 +408,8 @@ export const harness = {
       mirroredAt: null,
       hostSettings: null,
       hostSettingsSupported: false,
+      hostSettingsStatus: 'loading',
+      harnessFeedbackSupported: false,
     });
   },
 
@@ -334,11 +420,35 @@ export const harness = {
    */
   forgetDevice(device: string) {
     const { [device]: _gone, ...overrides } = state.overrides;
+    const nextDeviceSetup = state.deviceSetup ? { ...state.deviceSetup } : undefined;
+    if (nextDeviceSetup) delete nextDeviceSetup[device];
     commit({
       ...state,
       overrides,
+      ...(nextDeviceSetup ? { deviceSetup: nextDeviceSetup } : {}),
       activeDevice: state.activeDevice === device ? null : state.activeDevice,
     });
+  },
+
+  /**
+   * A deleted Provider cannot serve its model selectors again. Unlike a
+   * machine read that may be partial, this is final, so an explicit profile
+   * pick must not survive it and shadow every device's own selection.
+   */
+  forgetProviderModels(providerId: string) {
+    const profile = { ...state.profile };
+    const cleared: ConfigKey[] = [];
+    if (modelSelectorUsesProvider(profile.mainModel, providerId)) {
+      profile.mainModel = '';
+      cleared.push('mainModel');
+    }
+    if (modelSelectorUsesProvider(profile.subModel, providerId)) {
+      profile.subModel = '';
+      cleared.push('subModel');
+    }
+    if (!cleared.length) return;
+    const profileKeys = state.profileKeys?.filter((key) => !cleared.includes(key));
+    commit({ ...state, profile, ...(profileKeys ? { profileKeys } : {}) });
   },
 
   set<K extends ConfigKey>(scope: Scope, key: K, value: HarnessConfig[K]) {
@@ -367,20 +477,52 @@ export const harness = {
     commit({ ...state, overrides: { ...state.overrides, [device]: current } });
   },
 
-  step(index: number) {
-    commit({ ...state, setupStep: index });
+  step(index: number, device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { ...(state.deviceSetup?.[device] ?? {}), step: index },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupStep: index,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
-  finish() {
-    commit({ ...state, setupDone: true });
+  finish(device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { done: true, step: 0 },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupDone: true,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
   /** Replay setup without losing devices. */
-  rerunSetup() {
-    commit({ ...state, setupDone: false, setupStep: 0 });
+  rerunSetup(device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { done: false, step: 0 },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupDone: false,
+      setupStep: 0,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
   reset() {
+    notifyTargetClear();
     commit(initial());
   },
 };

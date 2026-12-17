@@ -1,7 +1,9 @@
 import { toShared } from '@/platform/process-options';
 import {
   getServerNow,
+  isAgentSwitchedEntry,
   resolveForkableAcpOrigin,
+  resolvePendingAgentSwitchHandover,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   getSessionRoomId,
@@ -108,6 +110,20 @@ class SessionForkOperationError extends Error {
 
 function hasCommittedForkOrigin(meta: SessionMeta | undefined): boolean {
   return Boolean(meta?.acpSessionId || meta?.pendingAcpFork);
+}
+
+function isEmptyForkTarget(input: {
+  meta: SessionMeta | undefined;
+  operation: SessionForkOperation | undefined;
+  historyRowCount: number;
+}): boolean {
+  const hasSessionMeta = typeof input.meta?.id === 'string' && input.meta.id.length > 0;
+  return (
+    !input.operation &&
+    input.historyRowCount === 0 &&
+    !hasCommittedForkOrigin(input.meta) &&
+    !hasSessionMeta
+  );
 }
 
 function buildForkTargetMetaBase(input: {
@@ -312,6 +328,42 @@ export class SessionForkService {
     }
   ) {}
 
+  private logForkResponse(spec: SessionForkInput, response: SessionForkResponse): void {
+    const outcome = response.success
+      ? (response.disposition ?? 'completed')
+      : response.disposition === 'confirmation-required'
+        ? 'confirmation-required'
+        : 'failed';
+    const details = [
+      `source=${spec.sourceSessionId}`,
+      `target=${spec.targetSessionId}`,
+      `outcome=${outcome}`,
+      ...(response.operationId ? [`operationId=${response.operationId}`] : []),
+      ...(response.error?.code ? [`code=${response.error.code}`] : []),
+      ...(response.reason ? [`reason=${response.reason}`] : []),
+    ].join(' ');
+    this.deps.logger.debug(`[session-fork] session/fork ${details}`);
+  }
+
+  private async inspectExistingWorktreeTarget(
+    targetSessionId: SessionId,
+    targetMeta: SessionMeta | undefined
+  ): Promise<{ operation: SessionForkOperation | undefined; historyRowCount: number }> {
+    return await this.deps.workspaceDocument.readSessionDocTransiently(
+      targetSessionId,
+      async (targetDoc) => {
+        const operation = targetDoc.getForkOperation();
+        if (operation || hasCommittedForkOrigin(targetMeta)) {
+          return { operation, historyRowCount: 0 };
+        }
+        const backend = await createSessionBackend(targetDoc, targetMeta);
+        const history = await backend.readHistoryQuery();
+        return { operation, historyRowCount: history.length };
+      },
+      { remoteSyncTimeoutMs: 0 }
+    );
+  }
+
   async fork(spec: SessionForkInput): Promise<SessionForkResponse> {
     const key = spec.targetSessionId;
     const existing = this.inFlight.get(key);
@@ -324,19 +376,33 @@ export class SessionForkService {
         existing.spec.targetContext?.kind !== spec.targetContext?.kind ||
         existing.spec.targetPlacement !== spec.targetPlacement
       ) {
-        return sessionForkFailure(
+        const failure = sessionForkFailure(
           spec,
           'TARGET_SESSION_CONFLICT',
           'Target session id is already reserved by another fork.'
         );
+        this.logForkResponse(spec, failure);
+        return failure;
       }
       return await existing.promise;
     }
-    const operation = this.forkInner(spec).finally(() => this.inFlight.delete(key));
+    const operation = this.forkInner(spec)
+      .then(
+        (response) => {
+          this.logForkResponse(spec, response);
+          return response;
+        },
+        (error: unknown) => {
+          this.deps.logger.debug(
+            `[session-fork] session/fork failed source=${spec.sourceSessionId} target=${spec.targetSessionId} error=${formatErrorMessage(error)}`
+          );
+          throw error;
+        }
+      )
+      .finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, { spec, promise: operation });
     return await operation;
   }
-
   /**
    * Recover fork operations interrupted by a process restart.
    *
@@ -561,11 +627,13 @@ export class SessionForkService {
       this.deps.workspaceDocument.getAgentConfigById(source.agentConfigId, source.machineId),
       sourceDoc.getDocState(),
     ]);
-    if (worktreeFork) {
-      const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
-        historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
-      });
-      const existingOperation = targetDoc.getForkOperation();
+    const liveTarget =
+      targetExisting && !('deletedAt' in targetExisting) ? targetExisting : undefined;
+    let adoptEmptyWorktreeTarget = false;
+    if (worktreeFork && liveTarget) {
+      const targetMeta = liveTarget.meta as SessionMeta | undefined;
+      const existingTarget = await this.inspectExistingWorktreeTarget(targetSessionId, targetMeta);
+      const existingOperation = existingTarget.operation;
       if (existingOperation) {
         if (
           existingOperation.sourceSessionId !== sourceSessionId ||
@@ -601,20 +669,27 @@ export class SessionForkService {
           operationId: existingOperation.id,
         };
       }
-      if (targetExisting && !('deletedAt' in targetExisting)) {
-        const targetMeta = targetExisting.meta as SessionMeta | undefined;
-        if (hasCommittedForkOrigin(targetMeta)) {
-          return {
-            type: 'session/fork_response',
-            sourceSessionId,
-            targetSessionId,
-            success: true,
-            partial: false,
-            warnings: [],
-            disposition: 'completed',
-            operationId: `session-fork:${targetSessionId}`,
-          };
-        }
+      if (hasCommittedForkOrigin(targetMeta)) {
+        return {
+          type: 'session/fork_response',
+          sourceSessionId,
+          targetSessionId,
+          success: true,
+          partial: false,
+          warnings: [],
+          disposition: 'completed',
+          operationId: `session-fork:${targetSessionId}`,
+        };
+      }
+      if (
+        isEmptyForkTarget({
+          meta: targetMeta,
+          operation: existingOperation,
+          historyRowCount: existingTarget.historyRowCount,
+        })
+      ) {
+        adoptEmptyWorktreeTarget = true;
+      } else {
         return sessionForkFailure(
           spec,
           'TARGET_SESSION_CONFLICT',
@@ -622,7 +697,7 @@ export class SessionForkService {
         );
       }
     }
-    if (targetExisting && !('deletedAt' in targetExisting)) {
+    if (liveTarget && !adoptEmptyWorktreeTarget) {
       return sessionForkFailure(
         spec,
         'TARGET_SESSION_CONFLICT',
@@ -644,6 +719,28 @@ export class SessionForkService {
         spec,
         'SOURCE_TURN_NOT_FORKABLE',
         'This assistant message has no ACP turn boundary.'
+      );
+    }
+    const sourceTurnIndex = sourceSnapshot.history.findIndex(
+      (entry) => entry.id === spec.sourceTurnId
+    );
+    const pendingHandover = resolvePendingAgentSwitchHandover(source);
+    const pendingSwitchTurnIndex = pendingHandover
+      ? sourceSnapshot.history.findIndex((entry) => entry.id === pendingHandover.triggerUserTurnId)
+      : -1;
+    const hasPendingSwitchAfterTurn =
+      pendingHandover !== undefined &&
+      sourceTurnIndex >= 0 &&
+      (pendingSwitchTurnIndex < 0 || pendingSwitchTurnIndex > sourceTurnIndex);
+    const hasAgentSwitchAfterTurn =
+      (sourceTurnIndex >= 0 &&
+        sourceSnapshot.history.slice(sourceTurnIndex + 1).some(isAgentSwitchedEntry)) ||
+      hasPendingSwitchAfterTurn;
+    if (hasAgentSwitchAfterTurn) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_TURN_NOT_FORKABLE',
+        'Cannot fork from a turn before an agent switch.'
       );
     }
 
@@ -837,7 +934,12 @@ export class SessionForkService {
   }): Promise<SessionForkResponse> {
     const { spec, source, sourceTitle, acpStrategy } = input;
     const { sourceSessionId, targetSessionId } = spec;
-    if (!source.project || (source.project.kind !== 'local' && source.project.kind !== 'github')) {
+    if (
+      !source.project ||
+      (source.project.kind !== 'local' &&
+        source.project.kind !== 'github' &&
+        source.project.kind !== 'gitlab')
+    ) {
       return sessionForkFailure(
         spec,
         'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
@@ -911,7 +1013,9 @@ export class SessionForkService {
       source.repoFullName ??
       (targetProject.kind === 'github'
         ? targetProject.repoFullName
-        : targetProject.githubRepoFullName);
+        : targetProject.kind === 'local'
+          ? targetProject.githubRepoFullName
+          : undefined);
     const targetWorkdir =
       targetProject.kind === 'local'
         ? await this.deps.sessionManager.resolveLocalProjectRootPath(targetProject.localProjectId)

@@ -1,3 +1,4 @@
+import { useOwnerDocument } from '@/lib/popup-window-context';
 import * as stylex from '@stylexjs/stylex';
 import { DocumentCaptureButton, useDocumentSelection } from './document-selection-surface';
 import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -182,6 +183,7 @@ export function SessionFileCsvPreview({
   const [selection, setSelection] = useState<{ anchor: CellAddress; end: CellAddress } | null>(
     null
   );
+  const ownerWindow = useOwnerDocument()?.defaultView ?? undefined;
   const [copyStatus, setCopyStatus] = useState<'copied' | 'copyFailed' | 'copyTooLarge' | null>(
     null
   );
@@ -324,7 +326,7 @@ export function SessionFileCsvPreview({
       const data = clipboardData();
       if (!data) return;
       setCopyStatus(null);
-      void writeSpreadsheetClipboard(data).then(
+      void writeSpreadsheetClipboard(data, ownerWindow).then(
         () => setCopyStatus('copied'),
         () => setCopyStatus('copyFailed')
       );

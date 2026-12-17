@@ -236,6 +236,33 @@ export interface ComposerActionProps {
   readonly appendToDraft: (item: DraftItem) => void;
 }
 
+export type ComposerInlineAttachmentAutoInsertMode =
+  | 'all'
+  | 'paste-and-drop'
+  | 'non-empty-only'
+  | 'manual';
+
+export type ComposerInlineAttachmentChipDetail = 'smart' | 'full' | 'minimal';
+
+export type ComposerInlineAttachmentAtMenuMode = 'top-flat' | 'category-only';
+
+export interface ComposerInlineAttachmentsPolicy {
+  readonly enabled: boolean;
+  readonly autoInsert: ComposerInlineAttachmentAutoInsertMode;
+  readonly chipDetail: ComposerInlineAttachmentChipDetail;
+  readonly atMenuMode: ComposerInlineAttachmentAtMenuMode;
+}
+
+export interface FileEditorProps {
+  readonly session: SessionRef;
+  /** Session file path, or the display name for a read-only attachment. */
+  readonly path: string;
+  readonly text: string;
+  readonly active: boolean;
+  /** Submit the complete text to the host editor. Absent for read-only files. */
+  readonly onChange?: (text: string) => void;
+}
+
 export interface SessionPanelProps {
   readonly session: SessionRef;
   readonly project?: ProjectRef;
@@ -321,6 +348,15 @@ export interface ClientPluginRegistry {
       handler: (event: ClientHostEventMap[K]) => void | Promise<void>
     ): () => void;
   };
+  /**
+   * Calls one of this extension's machine mutations outside React render. Event
+   * handlers and background work are not render contexts, where `useMutation` runs.
+   */
+  mutate<S extends MachinePluginScope, TInput extends z.ZodType, TOutput extends z.ZodType>(
+    target: ScopeTarget<S>,
+    mutation: MutationDescriptor<S, TInput, TOutput>,
+    input: z.input<TInput>
+  ): Promise<z.infer<TOutput>>;
   readonly config: {
     get<
       TConfig extends Readonly<Record<string, ReadonlyJsonPrimitive>> = Readonly<
@@ -415,6 +451,9 @@ export interface ClientPluginRegistry {
         readonly Component: ComponentType<ComposerActionProps>;
       }): void;
     };
+    readonly inlineAttachments: {
+      configure(policy: ComposerInlineAttachmentsPolicy | null): void;
+    };
   };
   readonly session: {
     readonly headerActions: {
@@ -430,6 +469,12 @@ export interface ClientPluginRegistry {
         readonly Component: ComponentType<SessionPanelProps>;
       }): void;
     };
+  };
+  readonly files: {
+    registerEditor(spec: {
+      readonly extensions: readonly `.${string}`[];
+      readonly Component: ComponentType<FileEditorProps>;
+    }): void;
   };
   readonly screens: {
     add(spec: {
@@ -503,7 +548,6 @@ export interface ClientPluginRegistry {
       readonly label: string;
       readonly appearance: 'dark' | 'light';
       readonly seed: PluginThemeSeedColors;
-      readonly styles?: readonly string[];
       readonly tokens?: PluginThemeTokens;
     }): void;
   };

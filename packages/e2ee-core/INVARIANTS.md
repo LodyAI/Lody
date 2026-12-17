@@ -15,15 +15,11 @@
 - Trusted genesis, resource, epoch, purpose and signer come from independently
   verified context; frame metadata is unverified. A valid signature establishes
   neither permission nor AEAD validity.
-- Ed25519 requires canonical nonzero prime-subgroup A and R and S<L
-  (`zip215: false`); fixed backends and private exact caches keep these checks.
-  Without WASM, explicit native Ed25519 non-support uses the same strict JS verifier;
-  other native failures remain unavailable. Browser private handles stay opaque and
-  cannot cross isolates. Their owner stops admission and drains HPKE before wiping
-  private bytes; shape-compatible objects never become valid handles.
-  The WebAssembly verifier (`wasm/ed25519-strict`, rebuilt only by its `build.mjs`)
-  is a fixed backend with the pure-JS fallback, never injectable, and must accept
-  exactly what the pure-JS path accepts (`test/ed25519-wasm.test.ts`).
+- Ed25519 transport public keys require canonical nonzero prime-subgroup A
+  (`zip215: false`); private exact caches keep these shape checks. Browser
+  private handles stay opaque and cannot cross isolates. Their owner stops
+  admission and drains HPKE and transport handoffs before wiping private bytes;
+  shape-compatible objects never become valid handles.
   Epoch HPKE uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) / HKDF-SHA256 /
   ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v2\0`)
   exclusively via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using
@@ -48,7 +44,14 @@
   (cryptography + dilithium-py) written from the byte layouts; never regenerate it
   from this code.
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
-  stay with the platform. Every key copy and plaintext buffer is disposed with
+  stay with the platform. The single exception is `EngineKeyringSync`
+  (`installIntoEngineKeyring` in the native engine Spec): it copies verified epoch
+  keys and admitted public keys only into the local native engine connection of
+  the same installation, through `EngineKeyringSink` and its binary install
+  frames, and wipes every copy on every exit. The platform installs its own
+  writer seed; the library never sees it. The engine exposes content sealing and
+  opening only: it never signs ledger or governance records, never returns key
+  material and never becomes ledger authority. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.
 - Ledger authority starts only at caller-pinned genesis plus expected head/count,
   or a module-created view. `VerifiedLedger` is the only source of ledger state

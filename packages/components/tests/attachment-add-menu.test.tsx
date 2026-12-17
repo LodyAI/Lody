@@ -104,6 +104,7 @@ describe('AttachmentAddMenu', () => {
     expect(document.body.querySelector('[role="menuitem"]')).toBeNull();
     expect(document.activeElement).not.toBe(composer);
   });
+
   it.each([false, true])(
     'permits encrypted attachments and schedule send (mobile %s)',
     async (isMobile) => {

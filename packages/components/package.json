@@ -70,7 +70,7 @@
   },
   "scripts": {
     "dev": "tsr generate && oxfmt src/routeTree.gen.ts",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsgo --noEmit && tsgo --noEmit -p tsconfig.code-collab-tests.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
@@ -111,6 +111,7 @@
     "@lody/platform": "workspace:*",
     "@lody/shared": "workspace:*",
     "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
     "@loro-dev/flock-wasm": "catalog:",
     "@loro-dev/roost": "catalog:",
     "@loro-dev/streams-client": "catalog:",

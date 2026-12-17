@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as codexProfiles from '../src/agent/codex-profile-store';
+import { toProfileExecution, wrapCodexProfile } from '../src/agent/managed-profile';
 import { MessageHandler } from '../src/lib/message-handler';
 import type { Logger } from '../src/utils/logger';
 import type { AgentConfigMeta, SessionId, SessionTitleSource } from '@lody/shared';
@@ -180,7 +181,7 @@ describe('MessageHandler title generation', () => {
       expect(storedTitle).toBe('Generated Title');
       expect(mockedGenerateTitleIsolated).toHaveBeenCalledWith(
         expect.objectContaining({
-          codexProfile: { profile },
+          managedProfile: toProfileExecution(wrapCodexProfile(profile)),
           taskPrompt: 'Synthetic task text',
         })
       );

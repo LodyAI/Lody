@@ -25,7 +25,7 @@ an older ledger.
 | [`LedgerFeedSource`](#ledgerfeedsource)                   | Backend                | your ledger server, or `streamsLedgerFeedSource`                                                 | your sync loop → `LedgerFeed.accept`         |
 | [`KeyMailbox`](#keymailbox)                               | Backend                | your mailbox server client (HTTP, Convex, …); `referenceKeyMailbox` for tests                    | `KeyReceiver`, `KeyRepair`, `KeyDistributor` |
 | [`EpochStagingStore`](#epochstagingstore)                 | Backend                | your staging server client                                                                       | `EpochPublisher`                             |
-| [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody (`nativeDeviceSigner` helps)                                             | all key workflows                            |
+| [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody                                                                          | all key workflows                            |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | Platform               | OS key protection; `KeyProtector.fromPromises` wraps native calls                                | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | Platform               | protection for unpublished rotation keys                                                         | `EpochPublisher`                             |
 | `LocalCryptoWork` (optional)                              | Platform               | a host whose rounds have a remote deadline, to pause it during local crypto                      | `EpochPublisher`                             |
@@ -139,15 +139,15 @@ must be wiped after use.
 
 ### DeviceIdentity
 
-`{ signer, encryptionKeyPair }` for this device. `signer.sign` must return a
-valid Ed25519 signature; the library verifies every signature it receives
-before use, so a wrong signer fails instead of producing bad records. Private
-keys stay in your custody. `nativeDeviceSigner(publicKey, cryptoKey)` builds a
-signer from a WebCrypto Ed25519 key. For platforms without native curves,
+`{ signer, ledgerSigner, encryptionKeyPair }` for this device. `signer` carries
+the 32-byte Ed25519 transport public key (iroh endpoint identity), while
+`ledgerSigner` (`DeviceKeySigner`) signs ledger records, envelopes, reports and
+content using the post-quantum / P-384 key set. Private keys stay in your
+custody. For platforms without native curves,
 `importBrowserDevice` from `@lody/e2ee-core/adapters/browser-crypto` imports
-independent raw 32-byte Ed25519 and X-Wing seeds into a Scope-owned signer,
-`enc` and opaque `encryption` pair. Provide the returned device as `signer` and
-its `encryption` as `encryptionKeyPair`. Compare its derived public identities
+independent raw 32-byte Ed25519 transport and X-Wing seeds into a Scope-owned
+transport identity (`publicKey`), `enc` and opaque `encryption` pair. Provide
+the returned device as `signer` and its `encryption` as `encryptionKeyPair`. Compare its derived public identities
 with the retained, approved binding first. The caller must wipe input buffers.
 The pair works only with core HPKE in the same isolate; it cannot be exported,
 structured-cloned or passed to native WebCrypto. Close rejects new use, drains
@@ -231,6 +231,18 @@ Shared local-wrapping v1 bytes and all CLIENT_KEY_PURPOSES are pinned by
 [test/client-custody-vector.json](../test/client-custody-vector.json), checked with
 independent CBOR generation, the pinned DAG-CBOR codec, WebCrypto and noble.
 These are synthetic compatibility checks, not native custody or IDB acceptance.
+
+### EngineKeyringSink
+
+The local native engine connection that seals and opens this workspace's
+content with an engine-resident keyring. The adapter binds every call to one
+engine namespace and this process's own writer, and sends keys only in the
+engine's binary secret frames; it never keeps, logs or returns them.
+`installEpoch` borrows the key bytes, which the workflow wipes when the call
+settles. `installSigner` copies the platform's own device seed from custody, so
+the library never sees that private key. Every request is idempotent;
+`EngineKeyringSinkError` reports a refused or lost request, and retrying the
+whole sync is safe.
 
 ## Application ports
 

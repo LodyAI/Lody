@@ -3,6 +3,7 @@ import {
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
 } from '@lody/shared';
+import { PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS } from '@lody/shared/acp-startup-budget';
 import {
   CodeCollabOpenDiffManifestResponseSchema,
   CodeCollabReadBlobResponseSchema,
@@ -45,11 +46,7 @@ import {
   ProjectProbeLocalMemberResultSchema,
   type ProjectProbeLocalMemberResult,
 } from '@lody/shared';
-import {
-  BugReportClientLogSchema,
-  rpcSecretKeyVersion,
-  type BugReportClientLog,
-} from '@lody/shared';
+import { BugReportClientLogSchema, type BugReportClientLog } from '@lody/shared';
 import {
   MemoryProviderRequestSchema,
   MemoryProviderResponseSchema,
@@ -60,7 +57,8 @@ import {
   IosSimulatorRequestSchema,
   IosSimulatorResponseSchema,
   IosSimulatorRemoteResponseSchema,
-  AnyRpcSecretPublicKeySchema,
+  RpcSecretPublicKeyV2Schema,
+  MachineGitHostRequestSecretEnvelopeSchema,
   type IosSimulatorRemoteResponse,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
@@ -95,14 +93,20 @@ import {
 } from '@loro-dev/streams-client';
 import type {
   AgentConfigId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2Error,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
   CodeCollabV2OpenAllChangesDiffResponse,
   CodeCollabV2OpenCurrentDiffRequest,
   CodeCollabV2OpenCurrentDiffResponse,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   CodeCollabV2OpenTextOk,
   CodeCollabV2OpenTextRequest,
   CodeCollabV2OpenTurnDiffRequest,
@@ -124,9 +128,8 @@ import type {
   MachineAcpCapabilitiesRefreshResponse,
   MachineProviderRateLimitsRefreshResponse,
   MachinePiExtensionsResponse,
-  AnyRpcSecretEnvelope,
-  AnyRpcSecretPublicKey,
-  RpcSecretVersion,
+  RpcSecretEnvelopeV2,
+  RpcSecretPublicKeyV2,
   PreviewTarget,
   PreviewTargetApproval,
   MachineBugReportResponse,
@@ -166,10 +169,13 @@ import type {
 } from '@lody/shared';
 import {
   AgentConfigIdSchema,
+  CodeCollabV2CheckPathsOkSchema,
   CodeCollabV2ErrorCodeSchema,
   CodeCollabV2ErrorSchema,
+  CodeCollabV2ListDirOkSchema,
   CodeCollabV2RpcContentEnvelopeSchema,
   CodeCollabV2RpcResponseSchema,
+  CodeCollabV2SearchFilesOkSchema,
   FILE_PREVIEW_PROTOCOL_VERSION,
   FilePreviewV3ErrorCodeSchema,
   FilePreviewV3ErrorSchema,
@@ -187,7 +193,7 @@ import {
   MachineAcpCapabilitiesRefreshResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
   MachinePiExtensionsResponseSchema,
-  AnyRpcSecretEnvelopeSchema,
+  RpcSecretEnvelopeV2Schema,
   PreviewTargetSchema,
   MachineBugReportResponseSchema,
   MachinePingResponseSchema,
@@ -223,6 +229,14 @@ import {
   SessionHistoryWriteOperationSchema,
   SorbetRemoteControlResponseSchema,
   type SorbetRemoteControlResponse,
+  MachineGitHostRemoteControlResponseSchema,
+  type MachineGitHostRemoteControlResponse,
+  AgentConfigExchangeParamsSchema,
+  AgentConfigRpcResultSchema,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
+  type AgentConfigExchangeParams,
+  type AgentConfigRpcResult,
 } from '@lody/shared';
 import {
   encryptRpcSecret,
@@ -237,6 +251,7 @@ import type {
   LoroStreamsLiveRequestMode,
   LoroStreamsLiveTransport,
 } from './live-mode-policy';
+import { requestSealedAgentConfig } from './agent-config-exchange';
 import { LoroStreamsLiveModePolicy } from './live-mode-policy';
 import {
   isTransientGatewayStatus,
@@ -254,6 +269,7 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // for this long. Firing here means the connection stalled; we reconnect. See
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
+export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -327,6 +343,8 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-capabilities-refresh-cancel',
   'machine/acp-authenticate',
   'machine/sorbet-control',
+  'machine/git-host-control',
+  'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
@@ -341,6 +359,9 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'code-collab/open-all-changes-diff',
   'code-collab/open-turn-diff',
   'code-collab/init-directory',
+  'code-collab/search-files',
+  'code-collab/list-dir',
+  'code-collab/check-paths',
   'code-collab/lsp-definition',
   'code-collab/lsp-references',
   // File Preview v3. Deliberately outside the `code-collab/` namespace: it is a
@@ -427,7 +448,7 @@ export const LoroSessionAutomationControlPayloadSchema = z
     requesterUserId: z.string().min(1).max(512),
     operation: remoteAutomationOperationSchema,
     proof: remoteAutomationProofSchema,
-    responseKey: AnyRpcSecretPublicKeySchema,
+    responseKey: RpcSecretPublicKeyV2Schema,
   })
   .strict();
 
@@ -499,7 +520,7 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         action: z.literal('start'),
         configId: AgentConfigIdSchema,
         methodId: z.string().trim().min(1).max(1024).optional(),
-        /** Sent only to machines advertising `rpcSecretV2`: issue v2 input keys. */
+        /** Always 2; a request without it is refused with an update message. */
         rpcSecretVersion: z.literal(2).optional(),
       })
       .strict(),
@@ -515,7 +536,7 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         requestId: z.string().trim().min(1).max(1024),
         action: z.literal('submit-code'),
         authenticationRequestId: z.string().trim().min(1).max(1024),
-        authorizationCodeEnvelope: AnyRpcSecretEnvelopeSchema,
+        authorizationCodeEnvelope: RpcSecretEnvelopeV2Schema,
       })
       .strict(),
     z
@@ -524,20 +545,23 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
         action: z.literal('submit-input'),
         authenticationRequestId: z.string().trim().min(1).max(1024),
         interactionId: z.string().trim().min(1).max(1024),
-        authenticationInputEnvelope: AnyRpcSecretEnvelopeSchema,
+        authenticationInputEnvelope: RpcSecretEnvelopeV2Schema,
       })
       .strict(),
   ]),
 }).strict();
 
-export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
-  method: z.literal('machine/sorbet-control'),
-  params: z.discriminatedUnion('action', [
+const createSealedControlRpcParamsSchema = (
+  envelopeSchema:
+    | typeof RpcSecretEnvelopeV2Schema
+    | typeof MachineGitHostRequestSecretEnvelopeSchema
+) =>
+  z.discriminatedUnion('action', [
     z
       .object({
         action: z.literal('prepare'),
         requestId: z.string().uuid(),
-        /** Sent only to machines advertising `rpcSecretV2`: issue a v2 operation key. */
+        /** Always 2; a request without it is refused with an update message. */
         rpcSecretVersion: z.literal(2).optional(),
       })
       .strict(),
@@ -546,11 +570,32 @@ export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.ext
         action: z.literal('execute'),
         requestId: z.string().uuid(),
         runtimeNonce: z.string().uuid(),
-        operationEnvelope: AnyRpcSecretEnvelopeSchema,
-        responseKey: AnyRpcSecretPublicKeySchema,
+        operationEnvelope: envelopeSchema,
+        responseKey: RpcSecretPublicKeyV2Schema,
       })
       .strict(),
-  ]),
+  ]);
+
+const SealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(RpcSecretEnvelopeV2Schema);
+const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
+  MachineGitHostRequestSecretEnvelopeSchema
+);
+type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
+
+export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/sorbet-control'),
+  params: SealedControlRpcParamsSchema,
+}).strict();
+
+export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/git-host-control'),
+  params: GitHostSealedControlRpcParamsSchema,
+}).strict();
+
+/** Ordinary workspaces send only the sealed exchange; a plain operation does not parse here. */
+export const LoroMachineAgentConfigRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/agent-config'),
+  params: AgentConfigExchangeParamsSchema,
 }).strict();
 
 export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -558,6 +603,7 @@ export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.e
   params: z
     .object({
       agentType: z.string().trim().min(1),
+      includeRuntimeUpdate: z.literal(true).optional(),
     })
     .strict(),
 }).strict();
@@ -639,6 +685,21 @@ export const LoroCodeCollabV2OpenTurnDiffRpcRequestSchema = BaseRpcRequestSchema
 
 export const LoroCodeCollabV2InitDirectoryRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('code-collab/init-directory'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2SearchFilesRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/search-files'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2ListDirRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/list-dir'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2CheckPathsRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/check-paths'),
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
@@ -857,7 +918,7 @@ export const LoroSessionPreviewCreateRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       target: PreviewTargetSchema,
       approval: z
         .object({
@@ -877,7 +938,7 @@ export const LoroIosSimulatorRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('ios-simulator/control'),
   params: IosSimulatorRequestSchema.extend({
     proof: PreviewControlProofSchema,
-    responseKey: AnyRpcSecretPublicKeySchema,
+    responseKey: RpcSecretPublicKeyV2Schema,
   }).strict(),
 }).strict();
 
@@ -885,7 +946,7 @@ export const LoroAndroidEmulatorRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('android-emulator/control'),
   params: AndroidEmulatorRequestSchema.extend({
     proof: PreviewControlProofSchema,
-    responseKey: AnyRpcSecretPublicKeySchema,
+    responseKey: RpcSecretPublicKeyV2Schema,
   }).strict(),
 }).strict();
 
@@ -895,7 +956,7 @@ export const LoroSessionPreviewStatusRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       renewEndpointId: z.string().trim().min(1).optional(),
     })
     .strict(),
@@ -907,7 +968,7 @@ export const LoroSessionPreviewRevokeRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       reason: z.string().trim().min(1).optional(),
       stopProcess: z.boolean().optional(),
     })
@@ -969,6 +1030,8 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpCapabilitiesRefreshCancelRpcRequestSchema,
   LoroMachineAcpAuthenticateRpcRequestSchema,
   LoroMachineSorbetControlRpcRequestSchema,
+  LoroMachineGitHostControlRpcRequestSchema,
+  LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
@@ -983,6 +1046,9 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroCodeCollabV2OpenAllChangesDiffRpcRequestSchema,
   LoroCodeCollabV2OpenTurnDiffRpcRequestSchema,
   LoroCodeCollabV2InitDirectoryRpcRequestSchema,
+  LoroCodeCollabV2SearchFilesRpcRequestSchema,
+  LoroCodeCollabV2ListDirRpcRequestSchema,
+  LoroCodeCollabV2CheckPathsRpcRequestSchema,
   LoroCodeCollabV2LspDefinitionRpcRequestSchema,
   LoroCodeCollabV2LspReferencesRpcRequestSchema,
   LoroFilePreviewRpcRequestSchema,
@@ -1287,6 +1353,8 @@ const toLoroGatewayError = (
 const TRANSIENT_APPEND_RETRY_METHODS: ReadonlySet<string> = new Set([
   'machine/status',
   'machine/ping',
+  'machine/preview-control',
+  'session/preview-status',
 ]);
 
 const unwrapStreamResult = <T>(
@@ -1388,6 +1456,23 @@ export function createLoroStreamsJsonStreamClient(options: {
 }): LoroStreamsJsonStreamClient {
   const fetchImpl = options.fetchImpl ?? fetch;
   const wsEnabled = options.webSocket?.enabled === true;
+  const STREAM_CLIENT_CACHE_LIMIT = 128;
+  const ENSURED_STREAM_CACHE_LIMIT = 256;
+  const ENSURED_STREAM_MAX_TTL_MS = 5 * 60_000;
+  const streamClientCache = new Map<string, StreamsClient>();
+  const ensuredStreams = new Map<
+    string,
+    { readonly streamId: string; readonly expiresAt: number }
+  >();
+  const inFlightEnsures = new Map<string, Promise<void>>();
+
+  const evictEnsuredStream = (streamId: string): void => {
+    for (const [key, entry] of ensuredStreams) {
+      if (entry.streamId === streamId) {
+        ensuredStreams.delete(key);
+      }
+    }
+  };
 
   const getStreamUrl = (streamId: string, operation: JsonStreamOperation = 'ensure'): string => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
@@ -1415,8 +1500,19 @@ export function createLoroStreamsJsonStreamClient(options: {
           url: options.webSocket?.url ?? baseUrl,
         } as StreamsClientWebSocketOptions)
       : undefined;
-    return {
-      client: new StreamsClient({
+    const cacheKey = `${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
+    let client = streamClientCache.get(cacheKey);
+    if (client) {
+      streamClientCache.delete(cacheKey);
+      streamClientCache.set(cacheKey, client);
+    } else {
+      const connectTimeoutMs =
+        options.timeout?.connectTimeoutMs ?? DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS;
+      const baseTimeout: Partial<TimeoutConfig> = {
+        ...options.timeout,
+        connectTimeoutMs,
+      };
+      client = new StreamsClient({
         url,
         auth: options.auth
           ? async (context) => {
@@ -1431,12 +1527,19 @@ export function createLoroStreamsJsonStreamClient(options: {
         timeout:
           operation === 'append'
             ? {
-                ...options.timeout,
-                uploadTimeoutMs:
-                  options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
+                ...baseTimeout,
+                uploadTimeoutMs: options.timeout?.uploadTimeoutMs ?? connectTimeoutMs,
               }
-            : options.timeout,
-      }),
+            : baseTimeout,
+      });
+      if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
+        const oldestKey = streamClientCache.keys().next().value;
+        if (oldestKey !== undefined) streamClientCache.delete(oldestKey);
+      }
+      streamClientCache.set(cacheKey, client);
+    }
+    return {
+      client,
       context: {
         operation: `json.${operation}`,
         method: operation === 'ensure' ? 'PUT' : method,
@@ -1451,49 +1554,86 @@ export function createLoroStreamsJsonStreamClient(options: {
     ensureJsonStream: async (streamId: string, retentionSeconds?: number): Promise<void> => {
       const { client: streamClient, context } = getStreamClient(streamId);
       const requestedTtlSeconds = normalizeRetentionSeconds(retentionSeconds);
-      const createResult = await streamClient.create({
-        contentType: JSON_STREAM_CONTENT_TYPE,
-        ttlSeconds: requestedTtlSeconds,
-      });
-
-      if (createResult.ok) {
+      const ensureKey = `${context.url}\0${requestedTtlSeconds ?? 'none'}`;
+      const now = Date.now();
+      const cached = ensuredStreams.get(ensureKey);
+      if (cached && cached.expiresAt > now) {
         return;
       }
-
-      if ('status' in createResult.result && createResult.result.status === 409) {
-        const headResult = await streamClient.head();
-        if (
-          headResult.ok &&
-          isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
-        ) {
-          return;
-        }
-
-        if (!headResult.ok) {
-          throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
-            ...context,
-            operation: 'json.ensure.head',
-            method: 'HEAD',
-          });
-        }
+      const existingInFlight = inFlightEnsures.get(ensureKey);
+      if (existingInFlight) {
+        return await existingInFlight;
       }
 
-      throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+      const promise = (async () => {
+        const createResult = await streamClient.create({
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          ttlSeconds: requestedTtlSeconds,
+        });
+
+        if (!createResult.ok) {
+          let compatibleExisting = false;
+          if ('status' in createResult.result && createResult.result.status === 409) {
+            const headResult = await streamClient.head();
+            if (
+              headResult.ok &&
+              isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
+            ) {
+              compatibleExisting = true;
+            } else if (!headResult.ok) {
+              throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
+                ...context,
+                operation: 'json.ensure.head',
+                method: 'HEAD',
+              });
+            }
+          }
+          if (!compatibleExisting) {
+            throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+          }
+        }
+
+        const cacheTtlMs =
+          requestedTtlSeconds !== undefined
+            ? Math.min(
+                ENSURED_STREAM_MAX_TTL_MS,
+                Math.max(1_000, Math.floor((requestedTtlSeconds * 1000) / 2))
+              )
+            : ENSURED_STREAM_MAX_TTL_MS;
+        if (ensuredStreams.size >= ENSURED_STREAM_CACHE_LIMIT && !ensuredStreams.has(ensureKey)) {
+          const oldestKey = ensuredStreams.keys().next().value;
+          if (oldestKey !== undefined) ensuredStreams.delete(oldestKey);
+        }
+        ensuredStreams.set(ensureKey, {
+          streamId,
+          expiresAt: Date.now() + cacheTtlMs,
+        });
+      })().finally(() => {
+        if (inFlightEnsures.get(ensureKey) === promise) {
+          inFlightEnsures.delete(ensureKey);
+        }
+      });
+
+      inFlightEnsures.set(ensureKey, promise);
+      return await promise;
     },
 
     appendJson: async (streamId: string, value: unknown): Promise<string | undefined> => {
       const { client: streamClient, context } = getStreamClient(streamId, 'append');
-      const result = unwrapStreamResult(
-        'append to stream',
-        streamId,
-        await streamClient.append({
-          part: {
-            contentType: JSON_STREAM_CONTENT_TYPE,
-            body: JSON.stringify(value),
-          },
-        }),
-        context
-      );
+      const appendResult = await streamClient.append({
+        part: {
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          body: JSON.stringify(value),
+        },
+      });
+      if (
+        !appendResult.ok &&
+        'status' in appendResult.result &&
+        (appendResult.result.status === 404 || appendResult.result.status === 410)
+      ) {
+        evictEnsuredStream(streamId);
+      }
+      const result = unwrapStreamResult('append to stream', streamId, appendResult, context);
 
       return result.nextOffset;
     },
@@ -1584,6 +1724,12 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'reconnected':
               break;
             case 'error':
+              if (
+                'status' in event.error &&
+                (event.error.status === 404 || event.error.status === 410)
+              ) {
+                evictEnsuredStream(streamId);
+              }
               throw toLoroGatewayError('read live updates from', streamId, event.error, context);
           }
         }
@@ -1781,7 +1927,7 @@ export const encryptCodeCollabV2RpcPayload = async (
   const keyId = deriveCodeCollabV2ContentKeyId(normalizedOwnerSessionId);
   const iv = new Uint8Array(12);
   getCryptoOrThrow().getRandomValues(iv);
-  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+  const plaintext = sharedRpcTextEncoder.encode(JSON.stringify(payload));
   const ciphertext = new Uint8Array(
     await getSubtleCryptoOrThrow().encrypt(
       {
@@ -1833,7 +1979,7 @@ export const decryptCodeCollabV2RpcPayload = async (
     await importCodeCollabV2ContentKey(normalizedOwnerSessionId),
     copyToArrayBuffer(ciphertext)
   );
-  return JSON.parse(new TextDecoder().decode(plaintext));
+  return JSON.parse(sharedRpcTextDecoder.decode(plaintext));
 };
 
 const copyToArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
@@ -1842,21 +1988,69 @@ const copyToArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
   return buffer;
 };
 
+const sharedRpcTextEncoder = new TextEncoder();
+const sharedRpcTextDecoder = new TextDecoder();
+
+const utf8ByteLength = (text: string): number =>
+  typeof Buffer !== 'undefined'
+    ? Buffer.byteLength(text, 'utf8')
+    : sharedRpcTextEncoder.encode(text).byteLength;
+
+export const createEncryptedCodeCollabV2RpcResponseMeasurer = (args: {
+  readonly id: string;
+  readonly method: LoroStreamsRpcMethod;
+  readonly rpcVersion: string;
+  readonly machineId: string;
+  readonly ownerSessionId: string;
+}): ((value: unknown) => number) => {
+  const normalizedOwnerSessionId = args.ownerSessionId.trim();
+  const keyId = deriveCodeCollabV2ContentKeyId(normalizedOwnerSessionId);
+  const fixedEnvelopeBytes = utf8ByteLength(
+    JSON.stringify({
+      jsonrpc: JSON_RPC_VERSION,
+      id: args.id,
+      method: args.method,
+      rpcVersion: args.rpcVersion,
+      machineId: args.machineId,
+      result: {
+        type: 'code-collab-v2-content-envelope',
+        keyVersion: 1,
+        algorithm: 'AES-256-GCM',
+        ownerSessionId: normalizedOwnerSessionId,
+        keyId,
+        iv: '0'.repeat(16),
+        ciphertext: '',
+      },
+    })
+  );
+  return (value: unknown): number => {
+    const plaintextBytes = utf8ByteLength(JSON.stringify(value));
+    const ciphertextBytes = plaintextBytes + 16; // AES-256-GCM 128-bit auth tag
+    const base64UrlChars = Math.floor((ciphertextBytes * 4 + 2) / 3);
+    return fixedEnvelopeBytes + base64UrlChars;
+  };
+};
+
 const bytesToBase64Url = (bytes: Uint8Array): string => {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url');
+  }
   let binary = '';
   for (let offset = 0; offset < bytes.byteLength; offset += 0x8000) {
     const chunk = bytes.subarray(offset, Math.min(bytes.byteLength, offset + 0x8000));
     binary += String.fromCharCode(...chunk);
   }
-  const base64 = typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
-  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 };
 
 const base64UrlToBytes = (value: string): Uint8Array => {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(value, 'base64url');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-  const binary =
-    typeof atob === 'function' ? atob(padded) : Buffer.from(padded, 'base64').toString('binary');
+  const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
@@ -1891,6 +2085,8 @@ export type LoroMachineRpcResult =
   | MachinePiExtensionsResponse
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
+  | MachineGitHostRemoteControlResponse
+  | AgentConfigRpcResult
   | SessionCancelResponse
   | LoroSessionLiveStatusRpcResponse
   | SessionWithdrawInputResponse
@@ -2370,6 +2566,14 @@ const parseRpcSuccessResult = async (
     const parsed = SorbetRemoteControlResponseSchema.safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
+  if (response.method === 'machine/git-host-control') {
+    const parsed = MachineGitHostRemoteControlResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'machine/agent-config') {
+    const parsed = AgentConfigRpcResultSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
   if (response.method === 'machine/acp-binary-status') {
     const parsed = MachineAcpBinaryStatusResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as MachineAcpBinaryStatusResponse) : null;
@@ -2470,15 +2674,20 @@ const parseRpcSuccessResult = async (
       const listParsed = SessionDirectoryListResponseSchema.safeParse(decrypted);
       return listParsed.success ? listParsed.data : null;
     }
-    if (
-      response.method === 'code-collab/open-diff-manifest' ||
-      response.method === 'code-collab/read-blob'
-    ) {
-      const schema =
-        response.method === 'code-collab/read-blob'
+    const methodSchema =
+      response.method === 'code-collab/open-diff-manifest'
+        ? CodeCollabOpenDiffManifestResponseSchema
+        : response.method === 'code-collab/read-blob'
           ? CodeCollabReadBlobResponseSchema
-          : CodeCollabOpenDiffManifestResponseSchema;
-      const parsed = schema.safeParse(decrypted);
+          : response.method === 'code-collab/search-files'
+            ? CodeCollabV2SearchFilesOkSchema
+            : response.method === 'code-collab/list-dir'
+              ? CodeCollabV2ListDirOkSchema
+              : response.method === 'code-collab/check-paths'
+                ? CodeCollabV2CheckPathsOkSchema
+                : null;
+    if (methodSchema) {
+      const parsed = methodSchema.safeParse(decrypted);
       if (parsed.success) return parsed.data;
       const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
       return error.success ? error.data : null;
@@ -2750,12 +2959,17 @@ export class LoroStreamsRpcResponseDispatcher {
     const pending = this.pending.get(requestId);
     if (pending) {
       pending.appendFinishedAtMs = appendFinishedAtMs;
+      const isFastRecoveryCandidate =
+        (pending.method === 'session/history-write' &&
+          (pending.historyContext?.operation === 'accept_input_and_dispatch' ||
+            pending.historyContext?.operation === 'accept_input')) ||
+        pending.method === 'machine/preview-control' ||
+        pending.method === 'machine/automation-control' ||
+        pending.method === 'session/preview-status';
       if (
         this.liveModePolicy &&
         !this.liveModePolicy.getDiagnostics().pinned &&
-        pending.method === 'session/history-write' &&
-        (pending.historyContext?.operation === 'accept_input_and_dispatch' ||
-          pending.historyContext?.operation === 'accept_input')
+        isFastRecoveryCandidate
       ) {
         pending.responseRecoveryAtMs = appendFinishedAtMs + HISTORY_INPUT_RESPONSE_RECOVERY_MS;
         this.scheduleResponseRecovery();
@@ -2835,6 +3049,18 @@ export class LoroStreamsRpcResponseDispatcher {
       this.pending.delete(requestId);
     }
     this.scheduleResponseRecovery();
+  }
+
+  /**
+   * Renew the active live response read after a wake/online edge so a half-open
+   * SSE/long-poll/WS connection cannot stall subsequent interactive RPCs.
+   * Preserves response offsets, pending calls, and policy failure counters.
+   */
+  wake(): void {
+    if (this.stopped || !this.startedPromise) {
+      return;
+    }
+    this.currentReadController?.abort();
   }
 
   stop(): void {
@@ -2997,7 +3223,6 @@ export class LoroStreamsRpcResponseDispatcher {
     )
       return;
 
-    // The live stream is delivering responses; clear the starvation counter.
     this.liveModePolicy?.noteResponseReceived();
 
     const receivedAtMs = Date.now();
@@ -3187,15 +3412,14 @@ export class LoroStreamsMachineRpcClient {
   private readonly ownsResponseDispatcher: boolean;
   private readonly pendingOwnerId = crypto.randomUUID();
   private stopped = false;
-  private readonly acpAuthorizationCodePublicKeys = new Map<string, AnyRpcSecretPublicKey>();
-  /** The `rpc-secret` version each started authentication asked the machine for. */
-  private readonly acpAuthenticationSecretVersions = new Map<string, RpcSecretVersion>();
-
+  private readonly acpAuthorizationCodePublicKeys = new Map<string, RpcSecretPublicKeyV2>();
   constructor(
     private readonly options: {
       workspaceId: string;
       machineId: string;
       streamClient?: LoroStreamsJsonStreamClient;
+      /** Sign the final ordinary envelope. Proxying would replace the signed request id. */
+      signSessionControl?: (intent: string, requestId: string) => Promise<string>;
       /** Native-authorized encrypted read transport; ordinary Streams are never opened. */
       encryptedQuery?: (
         method: string,
@@ -3504,19 +3728,19 @@ export class LoroStreamsMachineRpcClient {
     return (await this.sendRequest({
       method: 'machine/provider-rate-limits-refresh',
       params: { configId },
-      timeoutMs: 60_000,
+      timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS,
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
   async requestMachineSorbetControl(
     params:
-      | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
+      | { action: 'prepare'; requestId: string; rpcSecretVersion: 2 }
       | {
           action: 'execute';
           requestId: string;
           runtimeNonce: string;
-          operationEnvelope: z.infer<typeof AnyRpcSecretEnvelopeSchema>;
-          responseKey: z.infer<typeof AnyRpcSecretPublicKeySchema>;
+          operationEnvelope: z.infer<typeof RpcSecretEnvelopeV2Schema>;
+          responseKey: z.infer<typeof RpcSecretPublicKeyV2Schema>;
         },
     timeoutMs = 35_000
   ): Promise<SorbetRemoteControlResponse | null> {
@@ -3525,6 +3749,43 @@ export class LoroStreamsMachineRpcClient {
       params,
       timeoutMs,
     })) as SorbetRemoteControlResponse | null;
+  }
+
+  async requestMachineGitHostControl(
+    params: SealedControlRpcParams,
+    timeoutMs = 35_000
+  ): Promise<MachineGitHostRemoteControlResponse | null> {
+    return (await this.sendRequest({
+      method: 'machine/git-host-control',
+      params,
+      timeoutMs,
+    })) as MachineGitHostRemoteControlResponse | null;
+  }
+
+  /** This route names no requesting device, so both sides bind an empty one. */
+  async requestMachineAgentConfig(
+    operation: AgentConfigControlOperation
+  ): Promise<AgentConfigControlResult> {
+    return await requestSealedAgentConfig({
+      workspaceId: this.options.workspaceId,
+      machineId: this.options.machineId,
+      operation,
+      send: async (params) => {
+        const result = await this.sendRequest({
+          method: 'machine/agent-config',
+          params,
+          timeoutMs: 30_000,
+        });
+        if (!result) throw new Error('The machine did not answer.');
+        return {
+          requesterDevice: '',
+          response:
+            'success' in result && !result.success
+              ? { ok: false, error: 'The machine refused this Agent request.' }
+              : { ok: true, result },
+        };
+      },
+    });
   }
 
   async requestMachineAcpCapabilitiesRefresh(options: {
@@ -3559,8 +3820,6 @@ export class LoroStreamsMachineRpcClient {
           action: 'start';
           configId: AgentConfigId;
           methodId?: string;
-          /** From `selectRpcSecretVersion`; 2 only for a machine advertising `rpcSecretV2`. */
-          rpcSecretVersion?: RpcSecretVersion;
         }
       | { action: 'cancel'; authenticationRequestId: string }
       | {
@@ -3578,11 +3837,8 @@ export class LoroStreamsMachineRpcClient {
   ): Promise<MachineAcpAuthenticateResponse | null> {
     const authenticationRequestId =
       options.action === 'start' ? undefined : options.authenticationRequestId;
-    let authorizationCodeEnvelope: AnyRpcSecretEnvelope | undefined;
-    let authenticationInputEnvelope: AnyRpcSecretEnvelope | undefined;
-    if (options.action === 'start') {
-      this.acpAuthenticationSecretVersions.set(options.requestId, options.rpcSecretVersion ?? 1);
-    }
+    let authorizationCodeEnvelope: RpcSecretEnvelopeV2 | undefined;
+    let authenticationInputEnvelope: RpcSecretEnvelopeV2 | undefined;
     if (options.action === 'submit-code') {
       if (
         !authenticationRequestId ||
@@ -3633,11 +3889,7 @@ export class LoroStreamsMachineRpcClient {
     const onProgress = (progress: MachineAcpAuthenticationProgressMessage): void => {
       const inputPublicKey =
         progress.authenticationInputPublicKey ?? progress.authorizationCodePublicKey;
-      if (
-        inputPublicKey &&
-        rpcSecretKeyVersion(inputPublicKey) ===
-          (this.acpAuthenticationSecretVersions.get(progress.requestId) ?? 1)
-      ) {
+      if (inputPublicKey) {
         this.acpAuthorizationCodePublicKeys.set(progress.requestId, inputPublicKey);
       }
       options.onProgress?.(progress);
@@ -3655,7 +3907,7 @@ export class LoroStreamsMachineRpcClient {
               // strict, so an older Machine rejects the whole start when the
               // field is present at all.
               ...(options.methodId ? { methodId: options.methodId } : {}),
-              ...(options.rpcSecretVersion === 2 ? { rpcSecretVersion: 2 as const } : {}),
+              rpcSecretVersion: 2 as const,
             } as const;
           case 'cancel':
             return {
@@ -3705,6 +3957,7 @@ export class LoroStreamsMachineRpcClient {
 
   async requestMachineAcpBinaryStatus(options: {
     agentType: string;
+    includeRuntimeUpdate?: true;
     timeoutMs?: number;
   }): Promise<MachineAcpBinaryStatusResponse | null> {
     return (await this.sendRequest({
@@ -3712,6 +3965,7 @@ export class LoroStreamsMachineRpcClient {
       timeoutMs: options.timeoutMs ?? 30_000,
       params: {
         agentType: options.agentType,
+        ...(options.includeRuntimeUpdate && { includeRuntimeUpdate: true }),
       },
     })) as MachineAcpBinaryStatusResponse | null;
   }
@@ -3832,6 +4086,11 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionWithdrawInputResponse | null;
   }
 
+  get sessionSteerTimeoutMs(): number {
+    // Signed requests include cloud verification and a 15s adapter verdict.
+    return this.options.signSessionControl ? 30_000 : 5_000;
+  }
+
   async requestSessionSteer(options: {
     sessionId: string;
     expectedTurnId: string;
@@ -3843,7 +4102,7 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      timeoutMs: options.timeoutMs ?? 5_000,
+      timeoutMs: options.timeoutMs ?? this.sessionSteerTimeoutMs,
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,
@@ -4218,6 +4477,54 @@ export class LoroStreamsMachineRpcClient {
     })) as CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null;
   }
 
+  async requestCodeCollabSearchFiles(
+    options: CodeCollabV2SearchFilesRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/search-files',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        query: options.query,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2SearchFilesOk | CodeCollabV2Error | null;
+  }
+
+  async requestCodeCollabListDir(
+    options: CodeCollabV2ListDirRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/list-dir',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        path: options.path,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2ListDirOk | CodeCollabV2Error | null;
+  }
+
+  async requestCodeCollabCheckPaths(
+    options: CodeCollabV2CheckPathsRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/check-paths',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        paths: options.paths,
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2CheckPathsOk | CodeCollabV2Error | null;
+  }
+
   async requestCodeCollabLspDefinition(options: {
     sessionId: string;
     path: string;
@@ -4267,7 +4574,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewCreate(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     target: PreviewTarget;
     approval: PreviewTargetApproval;
     restart?: boolean;
@@ -4279,10 +4586,10 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
+        ...(options.proof ? { proof: options.proof } : {}),
         target: options.target,
         approval: options.approval,
-        restart: options.restart,
+        ...(options.restart === undefined ? {} : { restart: options.restart }),
       },
     })) as SessionPreviewCreateResponse | null;
   }
@@ -4346,7 +4653,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewStatus(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     renewEndpointId?: string;
     timeoutMs?: number;
   }): Promise<SessionPreviewStatusResponse | null> {
@@ -4356,8 +4663,10 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
-        renewEndpointId: options.renewEndpointId,
+        ...(options.proof ? { proof: options.proof } : {}),
+        ...(options.renewEndpointId === undefined
+          ? {}
+          : { renewEndpointId: options.renewEndpointId }),
       },
     })) as SessionPreviewStatusResponse | null;
   }
@@ -4365,7 +4674,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewRevoke(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     reason?: string;
     stopProcess?: boolean;
     timeoutMs?: number;
@@ -4376,8 +4685,8 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
-        reason: options.reason,
+        ...(options.proof ? { proof: options.proof } : {}),
+        ...(options.reason === undefined ? {} : { reason: options.reason }),
         ...(options.stopProcess ? { stopProcess: true } : {}),
       },
     })) as SessionPreviewRevokeResponse | null;
@@ -4531,34 +4840,37 @@ export class LoroStreamsMachineRpcClient {
                 requestId: string;
                 action: 'submit-code';
                 authenticationRequestId: string;
-                authorizationCodeEnvelope: AnyRpcSecretEnvelope;
+                authorizationCodeEnvelope: RpcSecretEnvelopeV2;
               }
             | {
                 requestId: string;
                 action: 'submit-input';
                 authenticationRequestId: string;
                 interactionId: string;
-                authenticationInputEnvelope: AnyRpcSecretEnvelope;
+                authenticationInputEnvelope: RpcSecretEnvelopeV2;
               };
         }
       | {
           method: 'machine/sorbet-control';
           timeoutMs: number;
-          params:
-            | { action: 'prepare'; requestId: string }
-            | {
-                action: 'execute';
-                requestId: string;
-                runtimeNonce: string;
-                operationEnvelope: z.infer<typeof AnyRpcSecretEnvelopeSchema>;
-                responseKey: z.infer<typeof AnyRpcSecretPublicKeySchema>;
-              };
+          params: SealedControlRpcParams;
+        }
+      | {
+          method: 'machine/git-host-control';
+          timeoutMs: number;
+          params: SealedControlRpcParams;
+        }
+      | {
+          method: 'machine/agent-config';
+          timeoutMs: number;
+          params: AgentConfigExchangeParams;
         }
       | {
           method: 'machine/acp-binary-status';
           timeoutMs: number;
           params: {
             agentType: string;
+            includeRuntimeUpdate?: true;
           };
         }
       | {
@@ -4753,6 +5065,24 @@ export class LoroStreamsMachineRpcClient {
           params: CodeCollabV2InitDirectoryRequest;
         }
       | {
+          method: 'code-collab/search-files';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2SearchFilesRequest;
+        }
+      | {
+          method: 'code-collab/list-dir';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2ListDirRequest;
+        }
+      | {
+          method: 'code-collab/check-paths';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2CheckPathsRequest;
+        }
+      | {
           method: 'code-collab/lsp-definition' | 'code-collab/lsp-references';
           timeoutMs: number;
           ownerSessionId: string;
@@ -4791,14 +5121,14 @@ export class LoroStreamsMachineRpcClient {
             requesterUserId: string;
             operation: RemoteAutomationOperation;
             proof: RemoteAutomationProof;
-            responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
+            responseKey: import('@lody/shared').RpcSecretPublicKeyV2;
           };
         }
       | {
           method: 'session/preview-create';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             target: PreviewTarget;
@@ -4811,7 +5141,7 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: number;
           params: IosSimulatorRequest & {
             proof: PreviewControlProof;
-            responseKey: AnyRpcSecretPublicKey;
+            responseKey: RpcSecretPublicKeyV2;
           };
         }
       | {
@@ -4819,14 +5149,14 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: number;
           params: AndroidEmulatorRequest & {
             proof: PreviewControlProof;
-            responseKey: AnyRpcSecretPublicKey;
+            responseKey: RpcSecretPublicKeyV2;
           };
         }
       | {
           method: 'session/preview-status';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             renewEndpointId?: string;
@@ -4836,10 +5166,11 @@ export class LoroStreamsMachineRpcClient {
           method: 'session/preview-revoke';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             reason?: string;
+            stopProcess?: boolean;
           };
         }
       | {
@@ -4907,6 +5238,9 @@ export class LoroStreamsMachineRpcClient {
       args.method === 'code-collab/open-all-changes-diff' ||
       args.method === 'code-collab/open-turn-diff' ||
       args.method === 'code-collab/init-directory' ||
+      args.method === 'code-collab/search-files' ||
+      args.method === 'code-collab/list-dir' ||
+      args.method === 'code-collab/check-paths' ||
       args.method === 'code-collab/lsp-definition' ||
       args.method === 'code-collab/lsp-references' ||
       args.method === 'file/preview' ||
@@ -5102,6 +5436,10 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/sorbet-control':
+        case 'machine/git-host-control':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/agent-config':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/acp-binary-status':
@@ -5204,6 +5542,9 @@ export class LoroStreamsMachineRpcClient {
           };
           break;
         case 'code-collab/init-directory':
+        case 'code-collab/search-files':
+        case 'code-collab/list-dir':
+        case 'code-collab/check-paths':
           request = {
             ...envelope,
             method: args.method,
@@ -5294,7 +5635,13 @@ export class LoroStreamsMachineRpcClient {
             });
           return;
         }
-        if (this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
+        const sign = this.options.signSessionControl;
+        const signedControl =
+          sign &&
+          (request.method === 'session/cancel' ||
+            request.method === 'session/steer' ||
+            request.method === 'session/withdraw-input');
+        if (!signedControl && this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
           const outcome = await this.options.proxyCall(request.method, request.params, timeoutMs);
           if (outcome !== 'fallback') {
             if (outcome && !this.stopped) {
@@ -5325,6 +5672,23 @@ export class LoroStreamsMachineRpcClient {
         }
         const streamClient = this.options.streamClient;
         if (!streamClient) throw new Error('RPC transport unavailable');
+        if (signedControl) {
+          const intent = JSON.stringify(request);
+          const requestToken = await sign(intent, requestId);
+          if (
+            this.stopped ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt
+          )
+            return;
+          await streamClient.appendJson(this.requestStreamId, {
+            ...envelope,
+            method: request.method,
+            params: { intent, requestToken },
+          });
+          this.responseDispatcher.markAppendFinished(requestId);
+          return;
+        }
         const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
           ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
           : [];

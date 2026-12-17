@@ -1621,4 +1621,102 @@ describe('host-only E2EE realtime journal', () => {
       ).toBe(false);
     });
   });
+
+  describe('fork-claim conflict persistence (formats-v1 §15.1)', () => {
+    const genesis = '11'.repeat(32);
+    const signerA = '22'.repeat(32);
+    const signerB = '33'.repeat(32);
+    const localHead = '44'.repeat(32);
+    const claimedA = '55'.repeat(32);
+    const claimedB = '66'.repeat(32);
+    const scope = { workspaceId: 'ws-fork', genesis };
+
+    it('halts only on owner-membership conflicts, resolves per-tuple idempotently, and survives journal reset', () => {
+      const nonOwner = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerB,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedB,
+        ownerMembership: false,
+        evidence: Uint8Array.of(1, 2, 3),
+      });
+      expect(nonOwner.status).toBe('pending');
+      expect(nonOwner.ownerMembership).toBe(false);
+      expect(journal.hasPendingOwnerForkConflict(scope)).toBe(false);
+
+      const conflictA = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        ownerMembership: true,
+        evidence: Uint8Array.of(10, 20),
+      });
+      const conflictB = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 4,
+        localHead,
+        claimedHead: claimedB,
+        ownerMembership: true,
+        evidence: Uint8Array.of(30, 40),
+      });
+      expect(conflictA.status).toBe('pending');
+      expect(conflictB.status).toBe('pending');
+      expect(journal.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      journal.reset();
+      const reopened = new RealtimeJournal(filename, () => now);
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+      expect(
+        reopened.listForkConflicts(scope, { status: 'pending', ownerOnly: true })
+      ).toHaveLength(2);
+
+      const resA = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        resolution: Uint8Array.of(99, 1),
+      });
+      expect(resA).toEqual({ outcome: 'resolved', pendingOwnerConflicts: 1 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      const redeliverA = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        resolution: Uint8Array.of(99, 1),
+      });
+      expect(redeliverA).toEqual({ outcome: 'already-resolved', pendingOwnerConflicts: 1 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      const reobservedA = reopened.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        ownerMembership: true,
+        evidence: Uint8Array.of(10, 20),
+      });
+      expect(reobservedA.status).toBe('resolved');
+
+      const resB = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 4,
+        localHead,
+        claimedHead: claimedB,
+        resolution: Uint8Array.of(99, 2),
+      });
+      expect(resB).toEqual({ outcome: 'resolved', pendingOwnerConflicts: 0 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(false);
+    });
+  });
 });

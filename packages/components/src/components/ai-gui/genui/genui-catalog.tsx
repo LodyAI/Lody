@@ -8,7 +8,7 @@ import { Badge, Button, Card, Checkbox, Input, Select, Separator, Switch } from 
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { icons } from 'lucide-react';
-import { createElement, useId, type ReactNode, type SVGProps } from 'react';
+import { createElement, Fragment, useId, type ReactNode, type SVGProps } from 'react';
 
 export type GenuiProps = Record<string, unknown> & { children?: ReactNode };
 export type GenuiRenderer = (props: GenuiProps) => ReactNode;
@@ -92,15 +92,16 @@ const mockTag = (dir: MockDir) => {
   return c;
 };
 
-function GenuiMock({ children, w, h, pad, 'aria-label': ariaLabel }: GenuiProps) {
+function GenuiMock({ children, w, h, pad, gap, 'aria-label': ariaLabel }: GenuiProps) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
-  const W = num(w, 160);
-  const H = num(h, 132);
   const P = num(pad, 4);
+  const autoH = typeof h !== 'number';
   type Node = { dir: MockDir; props: Record<string, unknown>; kids: Node[] };
-  const read = (el: unknown): Node | undefined => {
-    if (!el || typeof el !== 'object' || Array.isArray(el)) return undefined;
-    const e = el as { type?: unknown; props?: Record<string, unknown> };
+  const collect = (input: unknown): Node[] => {
+    if (!input || typeof input !== 'object') return [];
+    if (Array.isArray(input)) return input.flatMap(collect);
+    const e = input as { type?: unknown; props?: Record<string, unknown> };
+    if (e.type === Fragment) return collect(e.props?.children);
     const t = e.type;
     const dir =
       typeof t === 'function'
@@ -116,15 +117,60 @@ function GenuiMock({ children, w, h, pad, 'aria-label': ariaLabel }: GenuiProps)
                 : t === 'm:lines'
                   ? 'lines'
                   : undefined;
-    if (!dir) return undefined;
-    const kids = (Array.isArray(e.props?.children) ? e.props.children : [e.props?.children])
-      .map(read)
-      .filter((n): n is Node => n !== undefined);
-    return { dir, props: e.props ?? {}, kids };
+    if (!dir) return [];
+    return [{ dir, props: e.props ?? {}, kids: collect(e.props?.children) }];
   };
-  const roots = (Array.isArray(children) ? children : [children])
-    .map(read)
-    .filter((n): n is Node => n !== undefined);
+  const rawRoots = collect(children);
+  const roots: Node[] =
+    rawRoots.length > 1
+      ? [{ dir: 'col', props: { pad: 0, gap: num(gap, 2) }, kids: rawRoots }]
+      : rawRoots;
+
+  const measureHeight = (node: Node): number => {
+    const p = node.props;
+    const explicit = num(p.h, 0);
+    if (explicit > 0) return explicit;
+    if (node.dir === 'box') return str(p.hint) ? 62 : str(p.sub) ? 46 : 30;
+    if (node.dir === 'cell') return 28;
+    if (node.dir === 'lines') {
+      const lp = num(p.pad, 6);
+      const bar = num(p.size, 7);
+      const count = Math.max(1, num(p.count, 3));
+      return lp * 2 + count * bar + Math.max(0, count - 1) * 6;
+    }
+    const inset = num(p.pad, 1);
+    if (node.dir === 'row') {
+      return inset * 2 + Math.max(28, ...node.kids.map(measureHeight));
+    }
+    if (node.kids.length === 0) return 28;
+    const cg = num(p.gap, 1);
+    const hasExplicitFlex = node.kids.some(
+      (k) => num(k.props.h, 0) <= 0 && typeof k.props.flex === 'number'
+    );
+    let content = 0;
+    if (hasExplicitFlex) {
+      let fixedSum = 0;
+      let flexTotal = 0;
+      let unit = 0;
+      for (const k of node.kids) {
+        const fh = num(k.props.h, 0);
+        if (fh > 0) {
+          fixedSum += fh;
+        } else {
+          const f = Math.max(0, num(k.props.flex, 1));
+          flexTotal += f;
+          if (f > 0) unit = Math.max(unit, measureHeight(k) / f);
+        }
+      }
+      content = fixedSum + unit * flexTotal;
+    } else {
+      content = node.kids.reduce((s, k) => s + measureHeight(k), 0);
+    }
+    return inset * 2 + content + cg * (node.kids.length - 1);
+  };
+
+  const W = typeof w === 'number' ? w : 480;
+  const H = !autoH ? h : roots.length > 0 ? Math.ceil(P * 2 + measureHeight(roots[0])) : 132;
 
   const q = (n: number) => Math.round(n * 2) / 2;
   const rects: { x: number; y: number; w: number; h: number; tone: string; rx: number }[] = [];
@@ -136,23 +182,38 @@ function GenuiMock({ children, w, h, pad, 'aria-label': ariaLabel }: GenuiProps)
     const inset = num(p.pad, 1);
     const kids = node.kids;
     if (node.dir === 'col' || node.dir === 'row') {
+      if (kids.length === 0) return;
       const main = node.dir === 'col' ? 'h' : 'w';
       const ix = x + inset,
         iy = y + inset,
-        iw = w - inset * 2,
-        ih = h - inset * 2;
+        iw = Math.max(0, w - inset * 2),
+        ih = Math.max(0, h - inset * 2);
       const inner = node.dir === 'col' ? ih : iw;
-      const total = kids.reduce((s, k) => s + num(k.props[main], 0), 0);
-      const flexSum = kids.reduce(
-        (s, k) => s + Math.max(0, num(k.props.flex, num(k.props[main], 0) > 0 ? 0 : 1)),
-        0
-      );
-      const free = Math.max(0, inner - total - gap * Math.max(0, kids.length - 1));
+      const avail = Math.max(0, inner - gap * Math.max(0, kids.length - 1));
+      const total = kids.reduce((s, k) => s + Math.max(0, num(k.props[main], 0)), 0);
+      const useIntrinsicWeights =
+        autoH &&
+        node.dir === 'col' &&
+        !kids.some((k) => num(k.props.h, 0) <= 0 && typeof k.props.flex === 'number');
+      const weightOf = (k: Node) =>
+        num(k.props[main], 0) > 0
+          ? 0
+          : useIntrinsicWeights
+            ? measureHeight(k)
+            : Math.max(0, num(k.props.flex, 1));
+      const flexSum = kids.reduce((s, k) => s + weightOf(k), 0);
+      const normalizeFixed = (kids.length > 1 && flexSum === 0 && total > 0) || total > avail;
+      const free = Math.max(0, avail - total);
       let cur = node.dir === 'col' ? iy : ix;
       for (const k of kids) {
-        const fixed = num(k.props[main], 0);
-        const share =
-          fixed > 0 ? fixed : free * (Math.max(0, num(k.props.flex, 1)) / Math.max(1, flexSum));
+        const fixed = Math.max(0, num(k.props[main], 0));
+        const share = normalizeFixed
+          ? total > 0
+            ? avail * (fixed / total)
+            : 0
+          : fixed > 0
+            ? fixed
+            : free * (weightOf(k) / Math.max(1, flexSum));
         if (node.dir === 'col') {
           layout(k, ix, cur, iw, share);
           cur += share + gap;

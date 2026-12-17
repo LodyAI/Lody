@@ -1,3 +1,7 @@
+import {
+  LegacyConfirmationUnavailableError,
+  legacyConfirmedVersions,
+} from '@lody/shared/native-legacy-backlog';
 import { createHash, randomUUID } from 'node:crypto';
 import { createAliasedIncompleteRecoveryStore } from '@lody/shared/workspace-streams-persistence';
 import fs from 'fs/promises';
@@ -13,12 +17,11 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { getLoroRepoStorageBaseDir } from '@lody/shared/node/installation-profile';
 import type { LoroDoc } from 'loro-crdt';
 import { sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 
-export const getLoroRepoStorageBaseDir = (workspaceId: WorkspaceId): string =>
-  path.join(getLodyDataDir(), 'loro-repo', workspaceId);
+export { getLoroRepoStorageBaseDir };
 
 export const getLoroRepoSqliteDbPath = (workspaceId: WorkspaceId): string =>
   path.join(getLoroRepoStorageBaseDir(workspaceId), 'repo.sqlite3');
@@ -155,6 +158,71 @@ const findDocumentRemoteCursorUrls = (
     .map(({ stream_url }) => stream_url);
 };
 
+/** Every gateway origin this replica recorded a cursor under for `bucketId`. */
+const bucketCursorOrigins = (store: CliSqliteRepoStore, bucketId: string): string[] => {
+  const marker = `/ds/${encodeURIComponent(bucketId)}/`;
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all(`%${marker}%`) as Array<{ stream_url: string }>;
+  const origins = new Set<string>();
+  for (const { stream_url } of rows)
+    try {
+      origins.add(new URL(stream_url).origin);
+    } catch {}
+  return [...origins];
+};
+
+/**
+ * The one content bucket this replica recorded cursors under for its workspace's
+ * streams, other than the plaintext bucket; none when it recorded none or several.
+ */
+const recordedEncryptedBucket = (store: CliSqliteRepoStore): string | undefined => {
+  const streamPrefix = encodeURIComponent(`${store.workspaceId}:`);
+  const rows = getSqliteRepoDatabase(store)
+    .prepare('SELECT stream_url FROM remote_cursors WHERE stream_url LIKE ?')
+    .all(`%/ds/%/${streamPrefix}%`) as Array<{ stream_url: string }>;
+  const buckets = new Set<string>();
+  for (const { stream_url } of rows)
+    try {
+      const parts = new URL(stream_url).pathname.split('/');
+      if (parts.at(-3) === 'ds' && parts.at(-1)?.startsWith(streamPrefix))
+        buckets.add(decodeURIComponent(parts.at(-2)!));
+    } catch {}
+  buckets.delete(LORO_STREAMS_BUCKET_ID);
+  return buckets.size === 1 ? [...buckets][0] : undefined;
+};
+
+/**
+ * What this encrypted replica's remote confirmed, room by room
+ * (`legacyConfirmedVersions`). The bucket is read at each lookup: the live
+ * token's, or before the first token the one this replica's cursors recorded.
+ */
+export const cliLegacyConfirmedVersions = (
+  store: CliSqliteRepoStore,
+  liveBucketId: () => string | undefined
+) => {
+  const bucketId = () => liveBucketId() ?? recordedEncryptedBucket(store);
+  const requireBucket = () => {
+    const id = bucketId();
+    if (!id) throw new LegacyConfirmationUnavailableError();
+    return id;
+  };
+  return legacyConfirmedVersions({
+    workspaceId: store.workspaceId,
+    bucketId,
+    storage: store.storageAdapter,
+    docCursors: store.sharedDocumentRemoteCursorStore,
+    docStreamUrls: async (docId) =>
+      findDocumentRemoteCursorUrls(
+        getSqliteRepoDatabase(store),
+        store.workspaceId,
+        docId,
+        requireBucket()
+      ),
+    gatewayOrigins: () => bucketCursorOrigins(store, requireBucket()),
+  });
+};
+
 const initializeNewSqliteAutoVacuum = async (dbPath: string): Promise<void> => {
   try {
     await fs.access(dbPath);
@@ -207,48 +275,410 @@ export const createCliSqliteRepoStore = async (
   };
 };
 
-/** Shared cursors are daemon-owned; commands may only seed covered document progress. */
+/** Shared cursors are daemon-owned; commands persist covered progress in their own table. */
 export type DocumentCursorScope = 'shared-durable' | 'process';
+
+const PROCESS_DOC_CURSORS_TABLE = 'cli_process_doc_cursors';
+const PROCESS_DOC_CURSORS_INDEX = 'idx_cli_process_doc_cursors_doc_id';
+const PROCESS_CURSOR_BUSY_RETRY_MS = 750;
+const PROCESS_CURSOR_BUSY_BASE_DELAY_MS = 5;
+const PROCESS_CURSOR_BUSY_MAX_DELAY_MS = 100;
+
+type PersistedDocumentRecord = {
+  readonly docId: string;
+  readonly docRef: WeakRef<LoroDoc>;
+  readonly version: ReadonlyMap<string, number>;
+};
+
+type ProcessDocumentCursorPersistence = {
+  loadCapturedProcessCursor(streamUrl: string): RemoteCursor | null;
+  persistProcessCursor(docId: string, cursor: RemoteCursor): Promise<void>;
+  deleteProcessCursor(streamUrl: string): Promise<void>;
+};
+
+const isSqliteBusyError = (error: unknown): boolean => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code.startsWith('SQLITE_BUSY');
+};
+
+const parseValidCursorVersion = (value: unknown): Record<string, number> | null => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return null;
+  const version: Record<string, number> = {};
+  for (const [peer, clock] of entries) {
+    if (typeof clock !== 'number' || !Number.isSafeInteger(clock) || clock < 0) return null;
+    version[peer] = clock;
+  }
+  return version;
+};
+
+const isValidResumableCursor = (
+  cursor: RemoteCursor | null | undefined
+): cursor is RemoteCursor => {
+  if (!cursor) return false;
+  if (typeof cursor.streamUrl !== 'string' || cursor.streamUrl.length === 0) return false;
+  if (
+    typeof cursor.nextOffset !== 'string' ||
+    cursor.nextOffset.length === 0 ||
+    cursor.nextOffset === '-1'
+  ) {
+    return false;
+  }
+  return parseValidCursorVersion(cursor.serverLowerBoundVersion) !== null;
+};
+
+const isVersionCoveredByMap = (
+  appliedVersion: ReadonlyMap<string, number>,
+  lowerBound: Record<string, number>
+): boolean => {
+  const entries = Object.entries(lowerBound);
+  return (
+    entries.length > 0 && entries.every(([peer, clock]) => (appliedVersion.get(peer) ?? 0) >= clock)
+  );
+};
+
+const isCursorCoveredByDoc = (
+  doc: LoroDoc | undefined,
+  cursor: RemoteCursor | null | undefined
+): cursor is RemoteCursor => {
+  if (!doc || !isValidResumableCursor(cursor)) return false;
+  if (doc.isDetached()) return false;
+  if ((doc.exportPendingUpdates()?.byteLength ?? 0) > 0) return false;
+  const lowerBound = parseValidCursorVersion(cursor.serverLowerBoundVersion);
+  if (!lowerBound) return false;
+  return isVersionCoveredByMap(new Map<string, number>(doc.version().toJSON()), lowerBound);
+};
+
+const parseByteOffset = (offset: string): bigint | null =>
+  /^\d+$/.test(offset) ? BigInt(offset) : null;
+
+const strictlyDominatesVersion = (
+  candidate: Record<string, number>,
+  existing: Record<string, number>
+): boolean => {
+  for (const [peer, clock] of Object.entries(existing)) {
+    if ((candidate[peer] ?? 0) < clock) return false;
+  }
+  for (const [peer, clock] of Object.entries(candidate)) {
+    if (clock > (existing[peer] ?? 0)) return true;
+  }
+  return false;
+};
+
+const compareResumableCursors = (left: RemoteCursor, right: RemoteCursor): number => {
+  const leftOffset = parseByteOffset(left.nextOffset);
+  const rightOffset = parseByteOffset(right.nextOffset);
+  if (leftOffset !== null && rightOffset !== null && leftOffset !== rightOffset) {
+    return leftOffset > rightOffset ? 1 : -1;
+  }
+  const leftVersion = parseValidCursorVersion(left.serverLowerBoundVersion);
+  const rightVersion = parseValidCursorVersion(right.serverLowerBoundVersion);
+  if (leftVersion && rightVersion) {
+    if (strictlyDominatesVersion(leftVersion, rightVersion)) return 1;
+    if (strictlyDominatesVersion(rightVersion, leftVersion)) return -1;
+  }
+  return 0;
+};
+
+const selectMoreAdvancedCursor = (
+  left: RemoteCursor | null,
+  right: RemoteCursor | null
+): RemoteCursor | null => {
+  if (!left) return right;
+  if (!right) return left;
+  const comparison = compareResumableCursors(left, right);
+  if (comparison > 0) return left;
+  if (comparison < 0) return right;
+  return left.updatedAtMs >= right.updatedAtMs ? left : right;
+};
+
+const hasProcessCursorTable = (database: Database.Database): boolean =>
+  database
+    .prepare(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${PROCESS_DOC_CURSORS_TABLE}'`
+    )
+    .get() !== undefined;
+
+const ensureProcessCursorTable = (database: Database.Database): void => {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS "${PROCESS_DOC_CURSORS_TABLE}" (
+      stream_url TEXT PRIMARY KEY,
+      doc_id TEXT NOT NULL,
+      next_offset TEXT NOT NULL,
+      server_lower_bound_version TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS "${PROCESS_DOC_CURSORS_INDEX}"
+      ON "${PROCESS_DOC_CURSORS_TABLE}"(doc_id);
+  `);
+};
+
+const parseProcessCursorRow = (row: {
+  stream_url: string;
+  next_offset: string;
+  server_lower_bound_version: string;
+  updated_at_ms: number;
+}): RemoteCursor | null => {
+  let parsedVersion: unknown;
+  try {
+    parsedVersion = JSON.parse(row.server_lower_bound_version);
+  } catch {
+    return null;
+  }
+  const serverLowerBoundVersion = parseValidCursorVersion(parsedVersion);
+  if (!serverLowerBoundVersion) return null;
+  const cursor: RemoteCursor = {
+    streamUrl: row.stream_url,
+    nextOffset: row.next_offset,
+    serverLowerBoundVersion,
+    updatedAtMs: row.updated_at_ms,
+  };
+  return isValidResumableCursor(cursor) ? cursor : null;
+};
+
+const readProcessDocCursorsForDoc = (
+  database: Database.Database,
+  docId: string
+): Map<string, RemoteCursor> => {
+  const captured = new Map<string, RemoteCursor>();
+  try {
+    if (!database.open || !hasProcessCursorTable(database)) return captured;
+    const rows = database
+      .prepare(
+        `SELECT stream_url, next_offset, server_lower_bound_version, updated_at_ms
+         FROM "${PROCESS_DOC_CURSORS_TABLE}"
+         WHERE doc_id = ?`
+      )
+      .all(docId) as Array<{
+      stream_url: string;
+      next_offset: string;
+      server_lower_bound_version: string;
+      updated_at_ms: number;
+    }>;
+    for (const row of rows) {
+      const cursor = parseProcessCursorRow(row);
+      if (cursor) captured.set(cursor.streamUrl, cursor);
+    }
+  } catch {
+    captured.clear();
+  }
+  return captured;
+};
+
+const loadCapturedProcessCursor = (
+  seedsByStreamId: ReadonlyMap<string, ReadonlyMap<string, RemoteCursor>>,
+  streamUrl: string
+): RemoteCursor | null => {
+  let streamId: string;
+  try {
+    streamId = decodeURIComponent(new URL(streamUrl).pathname.split('/').at(-1) ?? '');
+  } catch {
+    return null;
+  }
+  const seeds = seedsByStreamId.get(streamId);
+  if (!seeds || seeds.size === 0) return null;
+  let best: RemoteCursor | null = null;
+  for (const candidateUrl of [streamUrl, ...getLoroStreamsRemoteCursorUrlAliases(streamUrl)]) {
+    const candidate = seeds.get(candidateUrl);
+    if (!candidate) continue;
+    const normalized: RemoteCursor =
+      candidate.streamUrl === streamUrl ? candidate : { ...candidate, streamUrl };
+    best = selectMoreAdvancedCursor(best, normalized);
+  }
+  return best ? structuredClone(best) : null;
+};
+
+const runProcessCursorWrite = async (
+  database: Database.Database | undefined,
+  write: (db: Database.Database) => void
+): Promise<boolean> => {
+  if (!database?.open) return false;
+  const deadline = Date.now() + PROCESS_CURSOR_BUSY_RETRY_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) {
+      const delay = Math.min(
+        PROCESS_CURSOR_BUSY_MAX_DELAY_MS,
+        PROCESS_CURSOR_BUSY_BASE_DELAY_MS * 2 ** (attempt - 1)
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    if (!database.open) return false;
+    try {
+      write(database);
+      return true;
+    } catch (error) {
+      if (!isSqliteBusyError(error) || Date.now() >= deadline) return false;
+    }
+  }
+};
+
+const hasExclusiveWriterLease = (database: Database.Database): boolean => {
+  const hasTable =
+    database
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'writer_owner'`)
+      .get() !== undefined;
+  if (!hasTable) return false;
+  return database.prepare('SELECT 1 FROM writer_owner WHERE id = 1').get() !== undefined;
+};
+
+const persistProcessDocCursor = async (
+  database: Database.Database | undefined,
+  docId: string,
+  cursor: RemoteCursor
+): Promise<void> => {
+  const aliases = getLoroStreamsRemoteCursorUrlAliases(cursor.streamUrl);
+  const allUrls = [cursor.streamUrl, ...aliases];
+  await runProcessCursorWrite(database, (db) => {
+    db.transaction(() => {
+      if (hasExclusiveWriterLease(db)) return;
+      ensureProcessCursorTable(db);
+      const docPresent =
+        db
+          .prepare(
+            `SELECT 1 FROM docs WHERE doc_id = ?
+             UNION ALL
+             SELECT 1 FROM doc_updates WHERE doc_id = ?
+             LIMIT 1`
+          )
+          .get(docId, docId) !== undefined;
+      if (!docPresent) return;
+
+      const selectExisting = db.prepare(
+        `SELECT stream_url, next_offset, server_lower_bound_version, updated_at_ms
+         FROM "${PROCESS_DOC_CURSORS_TABLE}"
+         WHERE stream_url = ?`
+      );
+      let bestExisting: RemoteCursor | null = null;
+      for (const url of allUrls) {
+        const row = selectExisting.get(url) as
+          | {
+              stream_url: string;
+              next_offset: string;
+              server_lower_bound_version: string;
+              updated_at_ms: number;
+            }
+          | undefined;
+        if (!row) continue;
+        const parsed = parseProcessCursorRow(row);
+        if (parsed) bestExisting = selectMoreAdvancedCursor(bestExisting, parsed);
+      }
+      if (bestExisting && compareResumableCursors(cursor, bestExisting) <= 0) {
+        return;
+      }
+
+      db.prepare(
+        `INSERT INTO "${PROCESS_DOC_CURSORS_TABLE}" (
+           stream_url, doc_id, next_offset, server_lower_bound_version, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(stream_url) DO UPDATE SET
+           doc_id = excluded.doc_id,
+           next_offset = excluded.next_offset,
+           server_lower_bound_version = excluded.server_lower_bound_version,
+           updated_at_ms = excluded.updated_at_ms`
+      ).run(
+        cursor.streamUrl,
+        docId,
+        cursor.nextOffset,
+        JSON.stringify(cursor.serverLowerBoundVersion),
+        cursor.updatedAtMs
+      );
+
+      if (aliases.length > 0) {
+        const deleteAlias = db.prepare(
+          `DELETE FROM "${PROCESS_DOC_CURSORS_TABLE}" WHERE stream_url = ?`
+        );
+        for (const alias of aliases) {
+          if (alias !== cursor.streamUrl) deleteAlias.run(alias);
+        }
+      }
+    }).immediate();
+  });
+};
+
+const deleteProcessDocCursorByUrl = async (
+  database: Database.Database | undefined,
+  streamUrl: string
+): Promise<void> => {
+  const urls = [streamUrl, ...getLoroStreamsRemoteCursorUrlAliases(streamUrl)];
+  await runProcessCursorWrite(database, (db) => {
+    db.transaction(() => {
+      if (hasExclusiveWriterLease(db) || !hasProcessCursorTable(db)) return;
+      const stmt = db.prepare(`DELETE FROM "${PROCESS_DOC_CURSORS_TABLE}" WHERE stream_url = ?`);
+      for (const url of urls) stmt.run(url);
+    }).immediate();
+  });
+};
+
+const deleteProcessDocCursorsByDocId = async (
+  database: Database.Database | undefined,
+  docId: string,
+  cursorUrls: Iterable<string>
+): Promise<void> => {
+  const expandedUrls = new Set<string>();
+  for (const url of cursorUrls) {
+    expandedUrls.add(url);
+    for (const alias of getLoroStreamsRemoteCursorUrlAliases(url)) {
+      expandedUrls.add(alias);
+    }
+  }
+  await runProcessCursorWrite(database, (db) => {
+    db.transaction(() => {
+      if (hasExclusiveWriterLease(db) || !hasProcessCursorTable(db)) return;
+      db.prepare(`DELETE FROM "${PROCESS_DOC_CURSORS_TABLE}" WHERE doc_id = ?`).run(docId);
+      if (expandedUrls.size > 0) {
+        const stmt = db.prepare(`DELETE FROM "${PROCESS_DOC_CURSORS_TABLE}" WHERE stream_url = ?`);
+        for (const url of expandedUrls) stmt.run(url);
+      }
+    }).immediate();
+  });
+};
 
 export class ProcessDocumentRemoteCursorStore implements RemoteCursorStore {
   private readonly cursors = new Map<string, RemoteCursor | null>();
   private readonly documents = new Map<string, WeakRef<LoroDoc>>();
+  private readonly persistedDocuments = new Map<string, PersistedDocumentRecord>();
 
-  constructor(private readonly shared: Pick<RemoteCursorStore, 'load'>) {}
+  constructor(
+    private readonly shared: Pick<RemoteCursorStore, 'load'>,
+    private readonly persistence?: ProcessDocumentCursorPersistence
+  ) {}
 
   bindDocument(streamId: string, doc: LoroDoc): void {
     const previous = this.documents.get(streamId);
     if (previous && previous.deref() !== doc) {
-      for (const url of this.cursors.keys()) {
-        if (this.streamId(url) === streamId) this.cursors.set(url, null);
+      for (const url of [...this.cursors.keys()]) {
+        if (this.streamId(url) === streamId) this.cursors.delete(url);
       }
+      this.persistedDocuments.delete(streamId);
     }
     this.documents.set(streamId, new WeakRef(doc));
+  }
+
+  recordPersistedDocument(streamId: string, docId: string, doc: LoroDoc): void {
+    if (doc.isDetached() || (doc.exportPendingUpdates()?.byteLength ?? 0) > 0) {
+      this.persistedDocuments.delete(streamId);
+      return;
+    }
+    this.persistedDocuments.set(streamId, {
+      docId,
+      docRef: new WeakRef(doc),
+      version: new Map<string, number>(doc.version().toJSON()),
+    });
   }
 
   async load(streamUrl: string): Promise<RemoteCursor | null> {
     if (this.cursors.has(streamUrl)) return this.cursors.get(streamUrl) ?? null;
     const streamId = this.streamId(streamUrl);
     const doc = this.documents.get(streamId)?.deref();
-    const cursor = await this.shared.load(streamUrl);
+    const processCursor = this.persistence?.loadCapturedProcessCursor(streamUrl) ?? null;
+    const sharedCursor = await this.shared.load(streamUrl);
     // A concurrent save/delete wins over the asynchronous disk read.
     if (this.cursors.has(streamUrl)) return this.cursors.get(streamUrl) ?? null;
     if (doc !== this.documents.get(streamId)?.deref()) return null;
-    const version = doc ? new Map<string, number>(doc.version().toJSON()) : undefined;
-    const hasPending = (doc?.exportPendingUpdates()?.byteLength ?? 0) > 0;
-    const clocks = cursor ? Object.entries(cursor.serverLowerBoundVersion) : [];
-    const covered =
-      version &&
-      !hasPending &&
-      clocks.length > 0 &&
-      clocks.every(
-        ([peer, clock]) =>
-          typeof clock === 'number' &&
-          Number.isSafeInteger(clock) &&
-          clock >= 0 &&
-          (version.get(peer) ?? 0) >= clock
-      );
-    const seed = covered ? cursor : null;
+    const coveredShared = isCursorCoveredByDoc(doc, sharedCursor) ? sharedCursor : null;
+    const coveredProcess = isCursorCoveredByDoc(doc, processCursor) ? processCursor : null;
+    const seed = selectMoreAdvancedCursor(coveredShared, coveredProcess);
     this.cursors.set(streamUrl, seed);
     return seed;
   }
@@ -259,6 +689,17 @@ export class ProcessDocumentRemoteCursorStore implements RemoteCursorStore {
 
   async save(cursor: RemoteCursor): Promise<void> {
     this.cursors.set(cursor.streamUrl, cursor);
+    if (!this.persistence || !isValidResumableCursor(cursor)) return;
+    const streamId = this.streamId(cursor.streamUrl);
+    const persisted = this.persistedDocuments.get(streamId);
+    this.persistedDocuments.delete(streamId);
+    if (!persisted) return;
+    const boundDoc = this.documents.get(streamId)?.deref();
+    if (!boundDoc || boundDoc !== persisted.docRef.deref()) return;
+    if (boundDoc.isDetached() || (boundDoc.exportPendingUpdates()?.byteLength ?? 0) > 0) return;
+    const lowerBound = parseValidCursorVersion(cursor.serverLowerBoundVersion);
+    if (!lowerBound || !isVersionCoveredByMap(persisted.version, lowerBound)) return;
+    await this.persistence.persistProcessCursor(persisted.docId, cursor);
   }
 
   async delete(streamUrl: string): Promise<void> {
@@ -266,6 +707,8 @@ export class ProcessDocumentRemoteCursorStore implements RemoteCursorStore {
     for (const alias of getLoroStreamsRemoteCursorUrlAliases(streamUrl)) {
       this.cursors.set(alias, null);
     }
+    this.persistedDocuments.delete(this.streamId(streamUrl));
+    await this.persistence?.deleteProcessCursor(streamUrl);
   }
 }
 
@@ -286,7 +729,8 @@ export type SqliteRepoMaintenanceStore = {
     minUpdateCount: number,
     minUpdateBytes: number,
     staleCutoffMs: number,
-    limit: number
+    limit: number,
+    maxStoredBytes?: number
   ): string[];
   purgeStoredDoc(docId: string): Promise<void>;
   compactStoredDoc(docId: string): Promise<void>;
@@ -342,19 +786,43 @@ export const createSqliteRepoMaintenanceStore = (
         .all() as Array<{ flock_doc_id: string }>;
       return rows.map((row) => row.flock_doc_id);
     },
-    listCompactionCandidates: (minUpdateCount, minUpdateBytes, staleCutoffMs, limit) => {
+    listCompactionCandidates: (
+      minUpdateCount,
+      minUpdateBytes,
+      staleCutoffMs,
+      limit,
+      maxStoredBytes
+    ) => {
       const db = openDb();
       if (!db) return [];
+      const maxBytesParam =
+        maxStoredBytes !== undefined && maxStoredBytes > 0 ? maxStoredBytes : null;
       const rows = db
         .prepare(
-          `SELECT doc_id, COUNT(*) AS update_count, COALESCE(SUM(LENGTH(update_data)), 0) AS total_bytes
-           FROM doc_updates
-           GROUP BY doc_id
-           HAVING update_count >= ? OR total_bytes >= ? OR MAX(created_at) <= ?
-           ORDER BY total_bytes DESC
+          `SELECT c.doc_id
+           FROM (
+             SELECT
+               doc_id,
+               COUNT(*) AS update_count,
+               COALESCE(SUM(LENGTH(update_data)), 0) AS update_bytes,
+               MAX(created_at) AS newest_created_at
+             FROM doc_updates
+             GROUP BY doc_id
+             HAVING update_count >= ? OR update_bytes >= ? OR newest_created_at <= ?
+           ) c
+           LEFT JOIN docs d ON d.doc_id = c.doc_id
+           WHERE ? IS NULL OR COALESCE(LENGTH(d.snapshot), 0) + c.update_bytes <= ?
+           ORDER BY c.update_bytes DESC
            LIMIT ?`
         )
-        .all(minUpdateCount, minUpdateBytes, staleCutoffMs, limit) as Array<{ doc_id: string }>;
+        .all(
+          minUpdateCount,
+          minUpdateBytes,
+          staleCutoffMs,
+          maxBytesParam,
+          maxBytesParam,
+          limit
+        ) as Array<{ doc_id: string }>;
       return rows.map((row) => row.doc_id);
     },
     purgeStoredDoc: async (docId) => {
@@ -377,6 +845,7 @@ export const createSqliteRepoMaintenanceStore = (
       for (const url of cursorUrls) {
         await store.sharedDocumentRemoteCursorStore.delete?.(url);
       }
+      await deleteProcessDocCursorsByDocId(db, docId, cursorUrls);
       await store.storageAdapter.docCursorIndex?.delete(docId);
       await store.storageAdapter.deleteDoc?.(docId);
     },
@@ -418,23 +887,42 @@ export const createDocumentRemoteCursorStore = (
   bucketId: string | (() => string | undefined) = LORO_STREAMS_BUCKET_ID
 ): RemoteCursorStore => {
   if (scope === 'shared-durable') return store.sharedDocumentRemoteCursorStore;
+  const database = getSqliteRepoDatabase(store);
+  const processSeedsByStreamId = new Map<string, Map<string, RemoteCursor>>();
   return new ProcessDocumentRemoteCursorStore(
     store.sqliteStore.createProcessDocumentCursorStore({
       // Older Lody writers did not populate docCursorIndex. Resolve only this
       // workspace/document/bucket's existing URLs inside the capture transaction.
       documentStreamUrls: (docId) => {
+        const streamId = getLoroStreamIdForDocId(store.workspaceId, docId);
+        if (database?.open) {
+          processSeedsByStreamId.set(streamId, readProcessDocCursorsForDoc(database, docId));
+        }
         const resolvedBucketId = typeof bucketId === 'function' ? bucketId() : bucketId;
         return resolvedBucketId
-          ? findDocumentRemoteCursorUrls(
-              getSqliteRepoDatabase(store),
-              store.workspaceId,
-              docId,
-              resolvedBucketId
-            )
+          ? findDocumentRemoteCursorUrls(database, store.workspaceId, docId, resolvedBucketId)
           : [];
       },
       resolveStreamUrlAliases: getLoroStreamsRemoteCursorUrlAliases,
-    })
+    }),
+    {
+      loadCapturedProcessCursor: (streamUrl) =>
+        loadCapturedProcessCursor(processSeedsByStreamId, streamUrl),
+      persistProcessCursor: (docId, cursor) => persistProcessDocCursor(database, docId, cursor),
+      deleteProcessCursor: async (streamUrl) => {
+        try {
+          const streamId = decodeURIComponent(new URL(streamUrl).pathname.split('/').at(-1) ?? '');
+          const seeds = processSeedsByStreamId.get(streamId);
+          if (seeds) {
+            seeds.delete(streamUrl);
+            for (const alias of getLoroStreamsRemoteCursorUrlAliases(streamUrl)) {
+              seeds.delete(alias);
+            }
+          }
+        } catch {}
+        await deleteProcessDocCursorByUrl(database, streamUrl);
+      },
+    }
   );
 };
 

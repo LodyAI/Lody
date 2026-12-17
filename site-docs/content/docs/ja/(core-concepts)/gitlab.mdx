@@ -1,0 +1,81 @@
+---
+title: GitLab・セルフホスト Git 連携
+description: マシン単位で gitlab.com とセルフホスト GitLab を接続し、Merge Request 追跡・パイプライン状態同期・ローカル完結の認証管理を利用できます。
+---
+
+# GitLab・セルフホスト Git 連携
+
+Lody は **gitlab.com** および **セルフホスト GitLab** をマシン単位でファーストクラスにサポートします。社内ドメイン、カスタムポート、サブパス（`/gitlab`）、ネストされたサブグループ、SSH ホストエイリアス、社内 CA 証明書に対応しています。
+
+クラウドホスト型の [GitHub App 連携](/ja/docs/github) と異なり、GitLab ホストはマシンごとに設定され、各マシンの Lody CLI デーモンが直接 GitLab サーバーへ通信します。VPN 内や閉域網の GitLab でも外部公開せずに利用でき、ローカル専用のオープンソースビルドでも動作します。
+
+<Callout type="info" title="認証情報はマシン内にのみ保存されます">
+  Personal Access Token は対象マシンの `~/.lody/git-host-credentials.json`（権限 `0600`）にのみ保存されます。Loro ワークスペースドキュメントやクラウドには同期されず、ファイルプレビューからも遮断されます。
+</Callout>
+
+## 設定画面からのセットアップ
+
+<Steps>
+  <Step>
+    ### Git 連携を開く
+
+    **設定 → Git 連携** を開き、**GitLab** タブに切り替えます。複数マシンがある場合は上部のマシン一覧から対象マシンを選択します。
+  </Step>
+  <Step>
+    ### セルフホスト GitLab を自動検出する
+
+    Lody は以下の 4 つのローカル情報源から GitLab 候補を自動検出します。
+
+    - 登録済み[ローカルプロジェクト](/ja/docs/local-project)の Git リモート
+    - `glab` CLI の設定（`glab-cli/config.yml`）
+    - `~/.ssh/config` の `Host` / `HostName` エイリアス
+    - `GITLAB_HOST` 環境変数
+
+    検出されたホストはライブ接続チェック結果とともに **このマシンで検出** に表示され、**追加** ボタンでワンクリック登録できます。
+  </Step>
+  <Step>
+    ### 手動でホストを追加・編集する
+
+    **ホストを追加** からベース URL、SSH ホストエイリアス、認証モード（`auto` / `pat` / `env` / `cli`）、カスタム環境変数、CA 証明書 PEM パス、またはインスタンス単位の TLS 検証スキップを設定できます。**テスト** で接続・アカウント・API モードを検証できます。
+  </Step>
+</Steps>
+
+## CLI からの設定
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+```
+
+詳細は [CLI コマンド](/ja/docs/cli) を参照してください。
+
+## セッションでの Merge Request 追跡
+
+対象ホストに一致する[ローカルプロジェクト](/ja/docs/local-project)では以下が自動的に有効になります。
+
+- **MR ステータスバッジ（`!iid`）**：Open / Draft / Merged / Closed を示す GitLab 専用アイコンを表示
+- **ブランチの MR 自動検出**：プッシュ済みブランチの MR を自動でセッションに紐付け
+- **パイプライン / CI ステータス同期**：GitLab Pipeline の進行中・成功・失敗を同期表示
+- **クイックアクション**：**MR を作成** / **ドラフト MR を作成** および外部ブラウザで開くリンク
+- **GraphQL と REST v4 フォールバック**：旧バージョンのセルフホスト GitLab にも自動対応
+
+## よくある質問
+
+### Lody クラウドから社内 GitLab へアクセスできる必要がありますか？
+
+いいえ。すべての GitLab API 通信はローカルマシンの Lody CLI デーモンから直接行われるため、VPN や社内ネットワーク内の GitLab をそのまま利用できます。
+
+### トークンはどこに保存されますか？
+
+設定したマシンの `~/.lody/git-host-credentials.json`（`0600`）にのみ保存され、Loro ドキュメントやクラウドには一切送信されません。
+
+### 社内プライベート CA 証明書を使う場合はどうしますか？
+
+ホスト設定の CA 証明書ファイル（または `lody git-host add --ca-file`）に PEM バンドルを指定してください。そのインスタンスへの通信のみに適用されます。

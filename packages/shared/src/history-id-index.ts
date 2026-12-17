@@ -16,6 +16,11 @@ import { isContainer, type LoroDoc, type LoroList, type LoroMap } from 'loro-crd
 export type HistoryIdIndex = {
   /** Ascending positions of `id`, `[]` when absent, `undefined` when the caller must scan. */
   positionsOf(id: string): readonly number[] | undefined;
+  /**
+   * Like `positionsOf`, but returns `undefined` if the full index is not already
+   * built and fresh — never triggers a whole-list WASM scan.
+   */
+  peekPositionsOf(id: string): readonly number[] | undefined;
   /** Every id with its positions, or `undefined` when the caller must scan. */
   entries(): ReadonlyMap<string, readonly number[]> | undefined;
   /** Discard the index after a caller found a position that no longer holds its id. */
@@ -144,6 +149,13 @@ function createHistoryIdIndex(docRef: WeakRef<LoroDoc>): {
     positionsOf: (id) => {
       const known = current();
       return known ? (known.positions.get(id) ?? []) : undefined;
+    },
+    peekPositionsOf: (id) => {
+      const doc = docRef.deref();
+      if (!doc || !state || doc.getPendingTxnLength() > 0) return undefined;
+      const list: LoroList = doc.getList(HISTORY);
+      if (state.length !== list.length || synced !== historyStateStamp(doc)) return undefined;
+      return state.positions.get(id) ?? [];
     },
     entries: () => current()?.positions,
     invalidate: () => {

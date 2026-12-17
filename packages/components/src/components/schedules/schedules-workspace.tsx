@@ -57,6 +57,7 @@ import {
   sessionLiveStatusAtomFamily,
 } from '@/atoms/presence';
 import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
+import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
 import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -239,9 +240,10 @@ function SupportedSchedulesWorkspace({
       });
   };
   const mobile = useIsMobile();
+  const { openSettings } = useOpenSettings();
   const store = useStore();
   const detail = useScheduleDocument(scheduleId);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ message: string; machineId?: MachineId }>();
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
@@ -334,11 +336,16 @@ function SupportedSchedulesWorkspace({
       setError(undefined);
       return await action();
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : t('schedules.saveError', 'The schedule could not be saved.')
-      );
+      setError({
+        message:
+          e instanceof Error
+            ? e.message
+            : t('schedules.saveError', 'The schedule could not be saved.'),
+        machineId:
+          e instanceof Error && 'machineId' in e && typeof e.machineId === 'string'
+            ? (e.machineId as MachineId)
+            : undefined,
+      });
       return undefined;
     }
   };
@@ -356,17 +363,21 @@ function SupportedSchedulesWorkspace({
           cloudMachinesById,
         })
       ) {
-        throw new Error(
+        const cloudUpgrade =
           targetMachine &&
-            isHostedCloudMachineTarget({
-              machine: targetMachine,
-              workspaceId: savedWorkspaceId,
-              cloudMachinesById,
-            }) &&
-            machineSupportsSchedulesProtocol(targetMachine)
+          isHostedCloudMachineTarget({
+            machine: targetMachine,
+            workspaceId: savedWorkspaceId,
+            cloudMachinesById,
+          }) &&
+          machineSupportsSchedulesProtocol(targetMachine);
+        const failure = new Error(
+          cloudUpgrade
             ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
             : t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
         );
+        if (!cloudUpgrade) (failure as Error & { machineId?: string }).machineId = row.machineId;
+        throw failure;
       }
       const nextEnabled = !row.enabled;
       const now = getServerNow();
@@ -1122,7 +1133,17 @@ function SupportedSchedulesWorkspace({
       </AlertDialog.Root>
       {error ? (
         <p {...stylex.props(styles.errorNotice)} role="alert">
-          {error}
+          <span>{error.message}</span>
+          {error.machineId ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => openSettings('machines', { machineId: error.machineId })}
+            >
+              {t('schedules.openMachineSettings', 'Open machine settings')}
+            </Button>
+          ) : null}
         </p>
       ) : null}
       <div {...stylex.props(styles.content)}>
@@ -1357,19 +1378,24 @@ function ScheduleEditor({
       ),
     [local.projects, selected?.machineId]
   );
-  const mcpProjectKey =
-    destination.kind === 'new_session' ? getProjectMcpKey(project, machineId) : undefined;
-  const defaultMcpIds = useMemo(
-    () =>
-      getEffectiveDefaultMcpIds(
-        mcpCatalog.servers,
-        mcpProjectKey ? mcpCatalog.projectMcpDefaults[mcpProjectKey] : undefined
-      ),
-    [mcpCatalog.projectMcpDefaults, mcpCatalog.servers, mcpProjectKey]
-  );
   const inheritsChatMcp =
     destination.kind === 'existing_session' ||
     (destination.kind === 'own_session' && Boolean(destinationMeta));
+  const mcpProjectKey = !inheritsChatMcp ? getProjectMcpKey(project, machineId) : undefined;
+  const projectMcpPreference = mcpProjectKey
+    ? mcpCatalog.projectMcpDefaults[mcpProjectKey]
+    : undefined;
+  const machineMcpDefault = useMachineMcpDefault(
+    !inheritsChatMcp && !projectMcpPreference ? machineId : null
+  );
+  const defaultMcpIds = useMemo(
+    () =>
+      getEffectiveDefaultMcpIds(mcpCatalog.servers, {
+        project: projectMcpPreference,
+        machine: machineMcpDefault.status === 'ready' ? machineMcpDefault.preference : undefined,
+      }),
+    [machineMcpDefault, mcpCatalog.servers, projectMcpPreference]
+  );
   const missingMcpIds = useMemo(
     () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
     [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
@@ -1386,7 +1412,7 @@ function ScheduleEditor({
         catalogSynced: mcpCatalog.synced,
         catalogFailed: mcpCatalog.failed,
         disabled: !!disabledReason,
-        onManageMcp: () => openSettings('mcp'),
+        onManageMcp: () => openSettings('mcp', { machineId: machineId ?? undefined }),
         t,
       }),
     [
@@ -1690,6 +1716,16 @@ function ScheduleEditor({
             disabled={!!disabledReason}
           />
           <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
+          {machine && !machineSupportsSchedulesProtocol(machine) ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => openSettings('machines', { machineId: machine.id })}
+            >
+              {t('schedules.openMachineSettings', 'Open machine settings')}
+            </Button>
+          ) : null}
           {destination.kind === 'new_session' ? (
             <>
               <ProjectRefSelector
@@ -1710,7 +1746,9 @@ function ScheduleEditor({
                     ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
                     : []
                 )}
-                onAddLocalProject={() => openSettings('projects')}
+                onAddLocalProject={() =>
+                  openSettings('projects', { machineId: machineId ?? undefined })
+                }
                 onConnectGitRepo={() => openSettings('github')}
               />
             </>

@@ -17,10 +17,10 @@
 | [`LedgerFeedSource`](#ledgerfeedsource)                   | 后端         | 你的账本服务，或 `streamsLedgerFeedSource`                                      | 你的同步循环 → `LedgerFeed.accept`           |
 | [`KeyMailbox`](#keymailbox)                               | 后端         | 你的邮箱客户端（HTTP、Convex 等）；测试用 `referenceKeyMailbox`                 | `KeyReceiver`、`KeyRepair`、`KeyDistributor` |
 | [`EpochStagingStore`](#epochstagingstore)                 | 后端         | 你的暂存服务客户端                                                              | `EpochPublisher`                             |
-| [`DeviceIdentity`](#deviceidentity)                       | 平台         | 你的设备密钥托管（可用 `nativeDeviceSigner`）                                   | 所有密钥流程                                 |
+| [`DeviceIdentity`](#deviceidentity)                       | 平台         | 你的设备密钥托管                                                                | 所有密钥流程                                 |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | 平台         | 系统级密钥保护；`KeyProtector.fromPromises` 封装原生调用                        | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | 平台         | 未发布换代密钥的保护                                                            | `EpochPublisher`                             |
-| `LocalCryptoWork`（可选）                                  | 平台         | 轮次有远程截止时间的宿主：在本地密码运算期间暂停计时                            | `EpochPublisher`                             |
+| `LocalCryptoWork`（可选）                                 | 平台         | 轮次有远程截止时间的宿主：在本地密码运算期间暂停计时                            | `EpochPublisher`                             |
 | [`RecoveryVaultStore`](#recoveryvaultstore)               | 后端         | 你的 vault 存储客户端                                                           | `RecoveryVaults`                             |
 | [`WorkspaceScope`](#workspacescope)                       | 应用         | `Layer.succeed(WorkspaceScope, { genesis })`                                    | 全部                                         |
 | [`LedgerViewSource`](#ledgerviewsource)                   | 应用         | `LedgerFeed.viewSource`，或你自己的已验证视图                                   | `VerifiedLedger`                             |
@@ -97,7 +97,7 @@ CAS 保持不变。返回的包仍由调用方持有，使用后必须清理。
 
 ### DeviceIdentity
 
-本设备的 `{ signer, encryptionKeyPair }`。`signer.sign` 必须返回有效的 Ed25519 签名；库在使用前会验证收到的每个签名，错误的签名器只会导致失败，不会产生坏记录。私钥始终由你托管。`nativeDeviceSigner(publicKey, cryptoKey)` 可由 WebCrypto Ed25519 密钥构造签名器。
+本设备的 `{ signer, ledgerSigner, encryptionKeyPair }`。`signer` 提供 32 字节 Ed25519 传输公钥身份（iroh 端点身份），`ledgerSigner`（`DeviceKeySigner`）使用后量子 / P-384 密钥集签名账本记录、信封、回执与内容；私钥始终由你托管。
 
 ### KeyProtector / CandidateProtector
 
@@ -146,6 +146,10 @@ CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有�
 [test/client-custody-vector.json](../test/client-custody-vector.json)固定，使用独立 CBOR
 生成器、锁定的 DAG-CBOR 库、WebCrypto 与 noble 核对。它们是合成互通检查，不是原生
 保管或 IDB 验收。
+
+### EngineKeyringSink
+
+本机 native 引擎的连接，用引擎内的 keyring 封装和解封本工作区内容。适配器把每次调用绑定到一个引擎命名空间和本进程自己的写入者，密钥只经引擎的二进制秘密帧发送，从不保存、记录或返回。`installEpoch` 借用密钥字节，调用结束后由工作流擦除。`installSigner` 由平台从托管处复制自己的设备种子，库本身从不接触这把私钥。每个请求都是幂等的；`EngineKeyringSinkError` 表示请求被拒或丢失，整次同步可以安全重试。
 
 ## 应用端口
 

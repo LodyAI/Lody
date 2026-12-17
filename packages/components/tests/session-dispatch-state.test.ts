@@ -5,6 +5,7 @@ import {
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '../src/lib/session-dispatch-state';
 import {
+  resolveQueuedItemPrimaryAction,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
 } from '../src/components/sessions/message-queue/queued-message-steer';
@@ -87,6 +88,26 @@ describe('queued-message-steer', () => {
         expect(shouldRequestNativeQueueSteer(authority, capability)).toBe(expected);
       }
     );
+  });
+
+  describe('resolveQueuedItemPrimaryAction', () => {
+    it.each([
+      ['idle with native steer', { sendWhileIdle: true, nativeSteerAvailable: true }, 'send'],
+      ['idle without native steer', { sendWhileIdle: true, nativeSteerAvailable: false }, 'send'],
+      ['active with native steer', { sendWhileIdle: false, nativeSteerAvailable: true }, 'steer'],
+      [
+        'active without native steer',
+        { sendWhileIdle: false, nativeSteerAvailable: false },
+        'interrupt-and-send',
+      ],
+      [
+        'active with !isSessionActive gate',
+        { sendWhileIdle: false, nativeSteerAvailable: false && true },
+        'interrupt-and-send',
+      ],
+    ] as const)('resolves %s: %s', (_label, options, expected) => {
+      expect(resolveQueuedItemPrimaryAction(options)).toBe(expected);
+    });
   });
 
   describe('shouldShowQueuedItemSteer', () => {

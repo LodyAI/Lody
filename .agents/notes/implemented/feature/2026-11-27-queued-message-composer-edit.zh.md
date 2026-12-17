@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [排队编辑操作归属](../../archived/bug-fix/2026-10-13-queued-edit-operation-ownership.zh.md)
 
 [English](2026-11-27-queued-message-composer-edit.md)
 

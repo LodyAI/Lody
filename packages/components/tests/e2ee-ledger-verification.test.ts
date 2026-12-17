@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs';
 import { ledgerVector } from './e2ee-ledger-vector';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { Effect, Result } from 'effect';
+import { Result } from 'effect';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
-  signLedgerSnapshot,
-  verifyLedgerSnapshot,
+  verifyCheckpointJoin,
   exportVerifiedState,
   hasVerifiedTip,
   Bytes,
@@ -201,33 +201,28 @@ describe('e2ee-ledger-verification', () => {
     });
   });
 
-  it('displays genuine snapshot state with sparse absolute records without inventing a prefix or losing its safety code', async () => {
+  it('displays genuine checkpoint-joined state with sparse absolute records without inventing a prefix or losing its safety code', () => {
     const fixture = envelopeFixture();
-    const origin = fixture.view();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: fixture.owner.signer, ledger: () => Effect.succeed(origin) })
-    );
+    while (fixture.records().length < 129) fixture.append([9, [1, 2]]);
+    const beforeCheckpoint = fixture.view();
+    const archive = Result.getOrThrow(buildSnapshotArchive(beforeCheckpoint));
+    fixture.append([5, fixture.phone.deviceId.toBytes()]);
+    const records = fixture.records();
+    const checkpointRecord = records[129]!;
+    const suffix = records[130]!;
     const snapshot = Result.getOrThrow(
-      verifyLedgerSnapshot({
-        snapshot: signed.snapshot,
-        trust: {
-          source: 'external-confirmation',
-          genesis: origin.genesis,
-          head: origin.head,
-          length: origin.length,
-          endorser: fixture.owner.publicKey,
-          membershipId: origin.inspectState().owner,
-          role: 'owner',
-          kind: 'personal',
-          headSignature: signed.headSignature,
-        },
+      verifyCheckpointJoin({
+        genesis: fixture.context.genesis,
+        position: 129,
+        checkpointRecord,
+        checkpointHash: hashRecordBytes(checkpointRecord),
+        snapshot: archive.snapshotBytes,
+        budget: 130 * 4096,
       })
     );
     expect(snapshot.verification).toBe('endorsed-snapshot');
-    fixture.append([5, fixture.phone.deviceId.toBytes()]);
-    const suffix = fixture.records()[3]!;
     const view = Result.getOrThrow(
-      extendLedger(snapshot, [suffix], { head: hashRecordBytes(suffix), length: 4 })
+      extendLedger(snapshot, [suffix], { head: hashRecordBytes(suffix), length: 131 })
     );
     const retained = Result.getOrThrow(exportVerifiedState(view));
     const state = view.inspectState();
@@ -247,27 +242,27 @@ describe('e2ee-ledger-verification', () => {
       },
       stateHex: bytesToHex(retained.bytes),
       recordsHex: [bytesToHex(fixture.genesisRecord), bytesToHex(suffix)],
-      recordPositions: [0, 3],
+      recordPositions: [0, 130],
     };
     const loaded = hostLedgerHistory(received);
-    expect(loaded.records.map((record) => record.index)).toEqual([0, 3]);
+    expect(loaded.records.map((record) => record.index)).toEqual([0, 130]);
     const comparison = ledgerVerificationCode(loaded);
     expect(comparison.headHash).toBe(bytesToHex(view.head.toBytes()));
-    expect(compareVerificationCode(loaded, comparison)).toEqual({ kind: 'match', version: 4 });
+    expect(compareVerificationCode(loaded, comparison)).toEqual({ kind: 'match', version: 131 });
     expect(
       compareVerificationCode(loaded, {
         version: 2,
-        headHash: bytesToHex(hashRecordBytes(fixture.records()[1]!).toBytes()),
+        headHash: bytesToHex(hashRecordBytes(records[1]!).toBytes()),
         stateDigest: '00'.repeat(32),
       })
     ).toEqual({ kind: 'theirs-older', version: 2, prefixConfirmed: false });
     expect(
       compareVerificationCode(loaded, {
-        version: 3,
-        headHash: bytesToHex(origin.head.toBytes()),
+        version: 130,
+        headHash: bytesToHex(snapshot.head.toBytes()),
         stateDigest: '00'.repeat(32),
       })
-    ).toEqual({ kind: 'theirs-older', version: 3, prefixConfirmed: true });
+    ).toEqual({ kind: 'theirs-older', version: 130, prefixConfirmed: true });
     expect(
       compareVerificationCode(loaded, {
         version: 1,
@@ -288,7 +283,7 @@ describe('e2ee-ledger-verification', () => {
     expect(() => hostLedgerHistory({ ...received, recordPositions: undefined })).toThrow(
       'incomplete-local'
     );
-  });
+  }, 30_000);
 });
 
 describe('e2ee-ledger-audit', () => {

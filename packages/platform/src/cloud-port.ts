@@ -36,7 +36,7 @@ export interface CloudSessionSharingPort {
   getResult(
     input: Pick<
       SessionShareRequestInput,
-      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryPublicKey'
+      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryXWingPublicKey'
     > & { shareRequestId: string }
   ): Promise<SessionShareRequestResult>;
 }
@@ -67,6 +67,11 @@ export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
   /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
   readonly irohRelays?: E2eeIrohRelays;
+  readonly snapshotRoutes?: {
+    readonly origin: string;
+    readonly cliToken?: string;
+    readonly fetch?: typeof fetch;
+  };
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(
@@ -118,6 +123,13 @@ export interface CloudE2eePort {
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   /** Absent until the cloud can issue and verify scoped remote Automation proofs. */
   remoteAutomation?: {
     verifyControl(input: {

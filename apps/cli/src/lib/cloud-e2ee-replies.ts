@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import type { E2eeMailboxReplies, E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
+import {
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  type E2eeMailboxReplies,
+  type E2eeWorkspaceHistoryPage,
+} from '@lody/cloud-api';
 
 // Foreign-boundary schemas for the CLI E2EE cloud port. They mirror the Electron
 // cloud client's checks: malformed replies fail here, never inside ledger ingest.
@@ -17,7 +21,7 @@ export const e2eeHistoryPageSchema: z.ZodType<E2eeWorkspaceHistoryPage> = z.obje
   genesisHash: hash,
   checkpoint: z.object({ headHash: hash, length: nonnegative }),
   startIndex: nonnegative,
-  recordsHex: z.array(bytesHex(16_384)).max(64),
+  recordsHex: z.array(bytesHex(16_384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1),
   nextCursor: z.string().min(1).nullable(),
 });

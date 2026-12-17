@@ -20,6 +20,31 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class LodySelectionWebView: WKWebView {
+    var quoteMenuLabel: String?
+    var onQuoteMenuAction: (() -> Void)?
+
+    override func buildMenu(with builder: any UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .context,
+              builder.menu(for: .standardEdit) != nil,
+              let label = quoteMenuLabel, !label.isEmpty else { return }
+        let quoteAction = UIAction(
+            title: label,
+            image: UIImage(systemName: "quote.opening")
+        ) { [weak self] _ in
+            self?.onQuoteMenuAction?()
+        }
+        let quoteMenu = UIMenu(
+            title: "",
+            identifier: UIMenu.Identifier("ai.lody.selection.quote"),
+            options: .displayInline,
+            children: [quoteAction]
+        )
+        builder.insertChild(quoteMenu, atStartOfMenu: .standardEdit)
+    }
+}
+
 private final class LodyViewportContainer: UIView {
     var onRegionsChanged: (() -> Void)?
     var occlusions: [CGRect] = []
@@ -72,7 +97,12 @@ final class LodyBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
             injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
         configuration.userContentController.add(WeakScriptHandler(self), name: "lodySideRail")
-        return super.webView(with: frame, configuration: configuration)
+        configuration.userContentController.add(WeakScriptHandler(self), name: "lodySelectionMenu")
+        let selectionWebView = LodySelectionWebView(frame: frame, configuration: configuration)
+        selectionWebView.onQuoteMenuAction = { [weak self] in
+            self?.bridge?.eval(js: "window.dispatchEvent(new CustomEvent('lody:selection-quote'))")
+        }
+        return selectionWebView
     }
 
     override func capacitorDidLoad() {
@@ -151,7 +181,20 @@ final class LodyBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, message.name == "lodySideRail",
+        guard message.frameInfo.isMainFrame else { return }
+        if message.name == "lodySelectionMenu" {
+            guard let body = message.body as? [String: Any],
+                  let active = body["active"] as? Bool else { return }
+            let trimmed = (body["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let nextLabel = (active && !trimmed.isEmpty && trimmed.count <= 100) ? trimmed : nil
+            if let selectionWebView = webView as? LodySelectionWebView,
+               selectionWebView.quoteMenuLabel != nextLabel {
+                selectionWebView.quoteMenuLabel = nextLabel
+                UIMenuSystem.context.setNeedsRebuild()
+            }
+            return
+        }
+        guard message.name == "lodySideRail",
               let body = message.body as? [String: Any], let owner = body["owner"] as? String,
               owner.count <= 80, let rawItems = body["items"] as? [[String: Any]], rawItems.count <= 6 else { return }
         let allowedSymbols: Set<String> = ["chevron.left", "bubble.left.and.bubble.right", "ellipsis", "bubble.left", "clock", "folder", "bell", "doc", "gearshape", "square.and.pencil"]

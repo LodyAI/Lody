@@ -104,9 +104,31 @@ reproduce Lody's stored turns, but Lody-side attachments, subagent task cards,
 retry and compaction activity, and locally handled commands are not in Pi's file.
 This follows the shared importer design and also applies to other providers.
 
+## Permission modes
+
+Builtin Pi exposes `permission_mode` (`category: "_permission"`) with two modes:
+`ask` (default) and `full-access`. Startup selection arrives through
+`_meta.lody.sessionConfig.configOptionValues.permission_mode`, and live switches
+use `session/set_config_option`. Older published runtimes without `permission_mode`
+remain compatible because builtin Pi keeps no static permission fallback; the
+selector appears automatically once a checksummed runtime containing the updated
+adapter is published.
+
+In `ask`, writing or editing files, running shell commands, calling MCP tools, and
+calling unknown or user-extension tools request approval through ACP
+`requestPermission` before execution. Denial, cancellation, transport disconnect,
+or missing interactive UI fails closed without running the tool. Built-in read-only
+tools (`read`, `grep`, `find`, `ls`), `todo`, and `questionnaire` continue directly
+so interactive questions are preserved. Codemode nested tool calls and native
+subagents inherit the active permission mode and cannot bypass `ask`: subagents
+run in RPC mode and bridge child approvals through the parent to Lody. In
+`full-access`, tools execute directly without approval prompts. Tool approval gates
+tool execution and does not provide an OS sandbox.
+
 ## Evidence
 
 - `packages/shared/src/pi-provider-migration.ts`
+- `packages/shared/src/ai.ts`
 - `packages/components/src/components/chat/pi-provider-migration-card.tsx`
 - `apps/cli/src/agent/setting.ts`
 - `scripts/package-pi-runtime.mjs`

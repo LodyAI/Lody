@@ -24,7 +24,10 @@
   outliving the current turn that resumes the Session on exit. [Ownership](../../../../.agents/notes/implemented/feature/2026-11-16-managed-long-runs.md);
   [guidance](../../../../.agents/notes/implemented/simplification/2026-11-21-automation-guidance-scope.md).
 - External JavaScript checks return false or a resume result. Keep event-to-action
-  mapping internal; registration binds the same Session once.
+  mapping internal; registration binds the same Session once. A terminal check
+  failure is an outcome: one failure continuation carrying the frozen error, same
+  pipeline and causal budget, never silent; its lineage joins the slot.
+  [Decision](../../../../.agents/notes/implemented/architecture/2026-12-11-automation-failure-delivery.md).
 - Automations perceive state, not time. A wake requires a successful `ctx`
   observation in its check; a result from a check that observed nothing fails the
   wait at once, and Schedules own every time trigger.
@@ -32,9 +35,8 @@
 - Registration is slot supersession, not accumulation: the default slot or a
   named key holds one unfinished wait per Session, a new registration atomically
   supersedes the old one and withdraws its not-yet-started continuation through the
-  owning input owner as `guard:slot_superseded` — a continuation already started is
-  never cancelled for supersession — and an exact-match duplicate in the slot
-  deduplicates.
+  owning input owner as `guard:slot_superseded` — a started continuation is never
+  cancelled for supersession — and an exact-match duplicate deduplicates.
 - Commit a matched result and its continuation identity together. Never rerun a matched
   program; recheck admission and captured source evidence. Retry interrupted checks,
   reconcile accepted effects, never using tool side effects as durable steps.
@@ -49,8 +51,8 @@
   costs exactly one hop, except recovery, which preserves the original depth.
   The cap refuses registration and fails continuation admission durably; only
   human-caused work restarts at the root. A receipt settles with its delivered input;
-  other group work never un-settles it. Terminal waits retire after the
-  retention window; inspection defaults to live rows.
+  other group work never un-settles it. Terminal waits retire after the retention
+  window; inspection shows live rows.
 - `_lodyAutomation` identifies only the input an Automation queued. Delegated-result
   continuations of that Turn are ordinary system input: Inbox storage and launch strip
   the origin, refusing every relaunch. A refused Automation input in history stays
@@ -62,10 +64,11 @@
   Stop blocks continuation admission, not authorized condition reads; only explicit
   user restoration clears it. A stopped target is blocked, never a check error.
 - Capacity recovery handles quota and structured Codex overload under one Session
-  setting. Fresh available quota observations wake the same receipt; reset times trigger
-  a recheck, not permission to dispatch. Unknown quota waits for new evidence. Enabling also admits the recorded failure for the current input, once. Overload retries are bounded and retain release and input checks.
-  Coordinate quota Schedule handoff and final acceptance under the Session Inbox gate;
-  leave provider queries outside it. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
+  setting. Fresh available observations wake the same receipt; reset times trigger a
+  recheck, never permission to dispatch. Unknown quota waits for new evidence. Enabling
+  admits the recorded failure for the current input, once. Overload retries are bounded
+  and retain release and input checks. Quota Schedule handoff and final acceptance stay
+  under the Session Inbox gate; provider queries stay outside it. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
 - Native Effect owns the loop and interpreter. `workspace-legacy.ts`,
   `actions/session-actions-legacy.ts`, and `sources/sessions-legacy.ts` are explicit
   bridges to unfinished Fleet/Repo/Session Promise APIs. Join raw adapter work;
@@ -73,19 +76,18 @@
 - Ledger predicates read normalized columns and indexes; the payload is the frozen
   acceptance record, never a query surface, so a new queryable field is a new column.
   Optional predicates compile to parameter-specialized statements — never
-  `(? IS NULL OR col=?)` — driving queries keep positive `state IN` lists so their
-  partial indexes apply, and demand readers take one workspace-scoped session set per
-  pass, never per-session lookups. The engine wakes on an explicit signal or the
-  earliest durable deadline, capped at 15 seconds for staged-outcome reconciliation
-  and auto delivery — no polling probe and no work-remaining rescan. A durable
+  `(? IS NULL OR col=?)` — driving queries keep positive `state IN` lists for their
+  partial indexes, and demand readers take one workspace-scoped session set per pass.
+  The engine wakes on an explicit signal or the earliest durable deadline, capped at
+  15 seconds for reconciliation and auto delivery — no polling probe, no rescan. A durable
   denial — revoked grant or authorization, superseded or deleted work — cancels the
   queued input end to end; only transient denials re-verify. An input already promoted
   to history is cancelled there by the Session execution owner while no runtime has
   started it; a running Turn follows Stop. Guard predicates share
   one `guard:` reason namespace at engine check and resource admission, so the same
   durable classifier converges both; cancellation preserves that reason. Capacity
-  wake scans resolve candidates by the observed binding/model through normalized
-  columns and deduplicate on the snapshot's `observedAt`.
+  wake scans resolve candidates by the observed binding/model and deduplicate on
+  the snapshot's `observedAt`.
   [Decision](../../../../.agents/notes/implemented/architecture/2026-11-21-automation-ledger-query-columns.md).
 - Session policies bind exactly one Session, including a child Tab: rules and
   grants never expand to ancestors or siblings, pull-request facts operate per member
@@ -97,18 +99,17 @@
   The daemon never mutates GitHub. Keep its per-kind repair limit and one merge
   request per head; exhausted limits stop with a reason, never retry. Non-busy
   receipt blocks surface as `stalled` (`request_blocked` + `blockReason`) without
-  ending the enablement (with a 60-second grace window for transient/unconfirmed
-  blocks), while agents without Core `sessionActivity` v1 follow the shared
-  `lateActivity` presence contract rather than stalling as unobserved. Idle wakes
-  target only `state = 'blocked'` session-busy receipts so quota and `not_before`
-  timers are never perturbed. Keep `DeliveryCoordinator.statusLock` separate from
-  the engine `gate`, and release `statusLock` before cancelling receipts to avoid
-  lock-order deadlocks. [Spec](../../../../specs/session-auto-delivery.md);
+  ending the enablement (60-second grace for transient blocks); agents without
+  Core `sessionActivity` v1 follow the shared `lateActivity` contract rather than
+  stalling as unobserved. Idle wakes target only `state = 'blocked'` session-busy
+  receipts. `DeliveryCoordinator.statusLock` stays separate from the engine `gate`
+  and releases before cancelling receipts. [Spec](../../../../specs/session-auto-delivery.md);
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-11-25-automation-native-activity-and-blocked-delivery.md).
 - PR poller: active CI waits and undelivered continuations retain current-PR demand,
   including terminal PRs, under existing quota/fairness gates. Actions denial cools
   only Actions reads. Source data belongs in this ledger, not poller scheduling state.
   Revalidate owner metadata before publishing.
+
 - Encrypted workspaces run Automations locally. Session actions sign their queued input
   as this machine before the write; encrypted admission refuses unsigned automation input.
   Remote control follows the shared `rpc` content verdict: Fleet

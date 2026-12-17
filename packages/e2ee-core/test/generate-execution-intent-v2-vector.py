@@ -8,7 +8,7 @@ Implements the narrowed cryptographic layer of specs/e2ee/formats-v1.md §14:
   - ExecutionIntentV2SigningBytes with 40 B ledger claim (ledgerPosition || ledgerHead)
   - Stored ExecutionIntentRecordV2 (170 B / exact 227 unpadded base64url chars)
   - Positive and negative cases for kind = 1 (memberInput), kind = 2 (machineInput),
-    and kind = 3 (scheduleDeclaration: both "definition" and "manual:<key>")
+    kind = 3 (scheduleDeclaration: "definition" and "manual:<key>"), and kind = 4 (permissionResponse)
 
 No TypeScript or Rust production code from this repository is used here.
 
@@ -434,7 +434,30 @@ def main() -> None:
         ledger_head=head_129,
     )
 
-    # 5. Negative cases covering kind 1, 2, 3, domain, bounds, high-S, base64url
+    permission_vec = build_intent_vector(
+        name="permission-response-kind-4",
+        signer=owner,
+        kind=4,
+        genesis=genesis,
+        workspace_id=workspace_id,
+        target_machine_id=target_machine_id,
+        scope="sess-01",
+        message_id="request-01",
+        normalized_content={
+            "v": 1,
+            "outcome": {"outcome": "selected", "optionId": "allow"},
+            "prompt": {
+                "toolCallId": "tool-01",
+                "title": "Read fixture",
+                "kind": "read",
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+            },
+        },
+        ledger_position=129,
+        ledger_head=head_129,
+    )
+
+    # 5. Negative cases covering domain, bounds, high-S, base64url
     base_rec = bytes.fromhex(member_vec["recordHex"])
     base_sig = bytes.fromhex(member_vec["signature"])
     base_r = int.from_bytes(base_sig[:48], "big")
@@ -494,13 +517,13 @@ def main() -> None:
         },
         {
             "name": "out-of-bounds-kind-0",
-            "reason": "Intent kind must be 1, 2, or 3; kind 0 is invalid (§14.2)",
+            "reason": "Intent kind must be 1, 2, 3, or 4; kind 0 is invalid (§14.2)",
             "recordHex": (bytes([2, 0]) + base_rec[2:]).hex(),
         },
         {
-            "name": "out-of-bounds-kind-4",
-            "reason": "Intent kind must be 1, 2, or 3; kind 4 is invalid (§14.2)",
-            "recordHex": (bytes([2, 4]) + base_rec[2:]).hex(),
+            "name": "out-of-bounds-kind-5",
+            "reason": "Intent kind must be 1, 2, 3, or 4; kind 5 is invalid (§14.2)",
+            "recordHex": (bytes([2, 5]) + base_rec[2:]).hex(),
         },
         {
             "name": "out-of-bounds-ledger-position-2-pow-53",
@@ -537,13 +560,13 @@ def main() -> None:
     output = {
         "source": (
             "Independent Python reference for specs/e2ee/formats-v1.md §14 "
-            "(narrowed cryptographic layer: pre-normalized execution intents v2 & schedule declarations) "
+            "(pre-normalized execution intents v2) "
             "using cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0."
         ),
         "domain": DOMAIN_EXECUTION_INTENT_V2.decode("ascii"),
         "genesis": genesis.hex(),
         "canonicalJsonCases": canonical_json_cases,
-        "validCases": [member_vec, machine_vec, schedule_def_vec, schedule_manual_vec],
+        "validCases": [member_vec, machine_vec, schedule_def_vec, schedule_manual_vec, permission_vec],
         "invalidCases": invalid_cases,
     }
     print(json.dumps(output, indent=2))

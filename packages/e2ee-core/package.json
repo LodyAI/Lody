@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "./src/cloudflare/index.ts"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./services": "./src/services/index.ts",
@@ -31,13 +34,13 @@
     "@ipld/dag-cbor": "10.0.2",
     "@noble/ciphers": "2.1.1",
     "@noble/curves": "2.4.0",
-    "@noble/ed25519": "3.2.0",
     "@noble/hashes": "2.2.0",
     "@noble/post-quantum": "0.7.1",
     "better-sqlite3": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@loro-dev/loro-repo-engine": "catalog:",
     "@loro-dev/streams-client": "catalog:",
     "@loro-dev/streams-crdt": "catalog:",
     "@playwright/test": "1.58.2",

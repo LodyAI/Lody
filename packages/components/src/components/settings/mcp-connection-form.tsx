@@ -77,14 +77,17 @@ const emptyConnectionFields = (transport: McpTransport) => ({
   headers: [] as KeyValueDraft[],
 });
 
-const createMcpConnectionFormDraft = (entry?: WorkspaceMcpServerMeta): McpConnectionFormDraft => {
+const createMcpConnectionFormDraft = (
+  entry?: WorkspaceMcpServerMeta,
+  defaultEnabled?: boolean
+): McpConnectionFormDraft => {
   const transport = entry?.transport ?? 'stdio';
   const connection = entry ? publicMcpServer(entry).connection : undefined;
   return {
     name: entry?.name ?? '',
     description: entry?.description ?? '',
     transport,
-    enabledByDefault: entry?.enabledByDefault ?? false,
+    enabledByDefault: defaultEnabled ?? entry?.enabledByDefault ?? false,
     ...emptyConnectionFields(transport),
     ...(connection?.transport === 'stdio'
       ? {
@@ -196,6 +199,9 @@ export function mcpEditorAccess(
 
 export function McpConnectionForm({
   initialEntry,
+  initialDefaultEnabled,
+  defaultMachineName,
+  defaultDisabled = false,
   submitting = false,
   error,
   onSubmit,
@@ -206,6 +212,12 @@ export function McpConnectionForm({
   official,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
+  /** Overrides `initialEntry.enabledByDefault` when editing defaults for a specific machine. */
+  initialDefaultEnabled?: boolean;
+  /** When set, labels the default switch as applying to this machine. */
+  defaultMachineName?: string;
+  /** Disables changing the default switch (e.g. viewing a shared machine owned by someone else). */
+  defaultDisabled?: boolean;
   submitting?: boolean;
   error?: string;
   onSubmit: (value: McpConnectionFormValue) => void | Promise<void>;
@@ -232,7 +244,9 @@ export function McpConnectionForm({
           interpolation: { escapeValue: false },
         })
       : undefined;
-  const [draft, setDraft] = useState(() => createMcpConnectionFormDraft(initialEntry));
+  const [draft, setDraft] = useState(() =>
+    createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
+  );
   const setTransport = (transport: McpTransport) => {
     setDraft((current) => ({
       name: current.name,
@@ -251,7 +265,10 @@ export function McpConnectionForm({
     !initialEntry ||
     JSON.stringify(buildMcpConnectionFormValue(draft, initialEntry)) !==
       JSON.stringify(
-        buildMcpConnectionFormValue(createMcpConnectionFormDraft(initialEntry), initialEntry)
+        buildMcpConnectionFormValue(
+          createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled),
+          initialEntry
+        )
       );
 
   const tokenFirst = access === 'token' && !isStdio;
@@ -410,13 +427,22 @@ export function McpConnectionForm({
         <div {...stylex.props(surface.formBlock, catalog.blockRow)}>
           <div {...stylex.props(catalog.blockText)}>
             <UiField.Label htmlFor={`${fieldId}-default`}>
-              {t('settings.mcp.form.defaultEnabled')}
+              {defaultMachineName
+                ? t('settings.mcp.form.defaultEnabledForMachine', { machine: defaultMachineName })
+                : t('settings.mcp.form.defaultEnabled')}
             </UiField.Label>
-            <p {...stylex.props(catalog.blockHint)}>{t('settings.mcp.form.defaultEnabledHint')}</p>
+            <p {...stylex.props(catalog.blockHint)}>
+              {defaultMachineName
+                ? t('settings.mcp.form.defaultEnabledForMachineHint', {
+                    machine: defaultMachineName,
+                  })
+                : t('settings.mcp.form.defaultEnabledHint')}
+            </p>
           </div>
           <Switch
             id={`${fieldId}-default`}
             checked={draft.enabledByDefault}
+            disabled={defaultDisabled}
             onCheckedChange={(enabledByDefault) =>
               setDraft((current) => ({ ...current, enabledByDefault }))
             }

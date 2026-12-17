@@ -18,35 +18,48 @@ export {
 } from './records';
 export {
   possessionDigestOf,
-  verifyMemberEvidence,
-  verifyDeviceEvidence,
   evidenceKeyBundle,
-  decodeMemberEvidence,
   checkAdmissionEvidence,
   JOIN_EVIDENCE_DOMAIN,
   DEVICE_EVIDENCE_DOMAIN,
   CLOUD_MACHINE_EVIDENCE_DOMAIN,
-  signCloudMachineEvidence,
-  verifyCloudMachineEvidence,
   type MemberEvidenceFields,
   type DeviceEvidenceFields,
   type CloudMachineEvidenceFields,
-} from './evidence';
+} from './evidence-core';
 export {
-  verifyLedger,
-  verifyLedgerEffect,
-  extendLedgerEffect,
-  extendLedger,
+  verifyMemberEvidence,
+  verifyDeviceEvidence,
+  verifyCloudMachineEvidence,
+  decodeMemberEvidence,
+} from './evidence-verify';
+export { signCloudMachineEvidence } from './evidence-sign';
+export { verifyLedger, extendLedger, verifyDeviceControlSignature } from './replay-sync';
+export { verifyLedgerEffect, extendLedgerEffect } from './replay-effect';
+export {
   contentPermissions,
   epochHistoryPacket,
   epochPublicationRecord,
   exportVerifiedState,
   restoreVerifiedState,
+  requireLedgerContinuation,
+  hasVerifiedRecordHash,
+  hasVerifiedTip,
+  deviceTransportKey,
+  deviceIdOfTransportKey,
+  historicalDeviceIdentity,
+  historicalDeviceSigningKey,
+  deviceContentPermissions,
+  latestVerifiedCheckpoint,
+  verifiedRecordLength,
+  checkpointDigestOfView,
+  classifyLedgerClaim,
   type RetainedLedgerState,
   type ContentPermissions,
   type LedgerView,
   type LedgerTip,
-} from './replay';
+  type LedgerClaimClassification,
+} from './replay-view';
 export type {
   LedgerState,
   Member,
@@ -63,20 +76,6 @@ export {
   MAX_ACTIVE_CLOUD_MACHINES,
   MAX_LIFETIME_CLOUD_MACHINES,
 } from './policy';
-export {
-  requireLedgerContinuation,
-  hasVerifiedRecordHash,
-  hasVerifiedTip,
-  deviceTransportKey,
-  deviceIdOfTransportKey,
-  historicalDeviceIdentity,
-  historicalDeviceSigningKey,
-  deviceContentPermissions,
-  latestVerifiedCheckpoint,
-  verifyDeviceControlSignature,
-  verifiedRecordLength,
-  checkpointDigestOfView,
-} from './replay';
 export {
   EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,
   snapshotDownloadBudget,

@@ -248,6 +248,8 @@ export type StatusPageProps = {
   description?: ReactNode;
   /** `alert` for a failure the person did not ask for; omit for a place that is missing. */
   role?: 'alert' | 'status';
+  'data-testid'?: string;
+  'data-error-summary'?: string;
   children?: ReactNode;
 };
 
@@ -270,12 +272,20 @@ export function StatusPage({
   title,
   description,
   role,
+  'data-testid': testId,
+  'data-error-summary': errorSummary,
   children,
 }: StatusPageProps) {
   const isRegion = layout === 'region';
   const Heading = layout === 'window' ? 'h1' : 'h2';
   return (
-    <div role={role} data-status-page={layout} {...stylex.props(styles[layout])}>
+    <div
+      role={role}
+      data-testid={testId}
+      data-error-summary={errorSummary}
+      data-status-page={layout}
+      {...stylex.props(styles[layout])}
+    >
       {layout === 'window' ? <WindowDragStrip position="fixed" /> : null}
       <div {...stylex.props(styles.column, isRegion && styles.columnRegion)}>
         <div {...stylex.props(styles.header)}>

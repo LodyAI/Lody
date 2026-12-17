@@ -6,6 +6,9 @@ import { usePluginNavigation } from './routed-navigation';
 
 import { shellIdentity } from './shell-generation';
 import { ContextMenu } from '@lody/ui/context-menu';
+import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 
 import {
   useEffect,
@@ -22,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
   type ClientHostBindings,
+  type FileEditorProps,
   type SidebarItemProps,
   type SessionSummary,
   type WorkspaceRef,
@@ -401,11 +405,69 @@ export function ProjectPluginSettings(props: {
     )
     .map((s) => (
       <section key={s.key}>
-        <h3>{s.title}</h3>
-        {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
+        <div {...stylex.props(pluginPageStyles.body)}>
+          {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+        </div>
       </section>
     ));
 }
+
+/**
+ * A plugin-contributed settings page sits inside the settings pane's section
+ * cards, so its own title uses the card's copy geometry rather than a bare
+ * document heading.
+ */
+const pluginPageStyles = stylex.create({
+  title: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  /**
+   * What a page itself renders: its blocks stacked at the dialog's own rhythm.
+   * The spacing between them cannot come from the page's parent — that sees one
+   * section per page — so a page with a machine, its configuration and its
+   * actions owns the gaps between them here. A page that renders nothing while
+   * a read is still loading adds no gap of its own.
+   */
+  body: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    ':empty': { display: 'none' },
+  },
+});
+
+/** Settings slots one installation actually contributes, for layout decisions outside render. */
+export function installationSettingsSlots(
+  entry: import('./client-host-provider').ClientCatalogInstallation,
+  { workspacePages = true, page }: { workspacePages?: boolean; page?: string } = {}
+): Slot[] {
+  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
+  return slots.filter(
+    (s) =>
+      s.workspaceId === entry.workspaceId &&
+      (!page || s.id === page) &&
+      ((s.kind === 'settings' &&
+        entry.sourceKey !== 'workspace' &&
+        s.source === source &&
+        s.machineId === entry.dev.machineId) ||
+        (workspacePages && s.kind === 'workspaceSettings' && s.pluginId === entry.pluginId))
+  );
+}
+
+export function useHasPluginInstallationSettings(
+  entry: import('./client-host-provider').ClientCatalogInstallation,
+  page?: string,
+  workspacePages = true
+): boolean {
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return installationSettingsSlots(entry, { workspacePages, page }).length > 0;
+}
+
 export function PluginInstallationSettings({
   workspacePages = true,
   page,
@@ -415,21 +477,11 @@ export function PluginInstallationSettings({
   workspacePages?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
-  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
-  return useSyncExternalStore(subscribe, snapshot, snapshot)
-    .filter(
-      (s) =>
-        s.workspaceId === entry.workspaceId &&
-        (!page || s.id === page) &&
-        ((s.kind === 'settings' &&
-          entry.sourceKey !== 'workspace' &&
-          s.source === source &&
-          s.machineId === entry.dev.machineId) ||
-          (workspacePages && s.kind === 'workspaceSettings' && s.pluginId === entry.pluginId))
-    )
-    .map((s) => (
-      <section key={s.key}>
-        <h3>{s.title}</h3>
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+    <section key={s.key}>
+      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      <div {...stylex.props(pluginPageStyles.body)}>
         {s.render({
           workspace: { workspaceId: entry.workspaceId },
           ...(s.kind === 'settings'
@@ -438,8 +490,23 @@ export function PluginInstallationSettings({
           pluginId: entry.pluginId,
           version: s.version ?? entry.dev.manifest.version,
         })}
-      </section>
-    ));
+      </div>
+    </section>
+  ));
+}
+
+export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {
+  const name = path.toLowerCase();
+  const slot = useSyncExternalStore(subscribe, snapshot, snapshot).find(
+    (s) =>
+      s.kind === 'fileEditor' &&
+      s.workspaceId === session?.workspaceId &&
+      (!s.machineId || s.machineId === session?.machineId) &&
+      name.endsWith(s.id)
+  );
+  if (!slot || !session) return undefined;
+  return (props: Omit<FileEditorProps, 'session' | 'path'>, onCrash?: () => void) =>
+    slot.render({ session, path, ...props }, onCrash);
 }
 
 export function usePluginSlot(

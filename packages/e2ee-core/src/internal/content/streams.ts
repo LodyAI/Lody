@@ -36,6 +36,7 @@ import {
 } from './index';
 import { bytesEqual } from '../foundation/cbor';
 
+const STREAMS_AAD_DOMAIN = new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0');
 const error = (code: string) => new ContentError({ code });
 // Released catalog SDK permits at most 4KiB total provider overhead. Generic content
 // v0 still supports the full u16 field; this adapter must fit its public contract.
@@ -379,7 +380,7 @@ function captureStreamsUpdateBatch(input: {
     const admissions: { scope: ContentScope; frame: Uint8Array; aad: Uint8Array }[] = [];
     let at = 0,
       count = 0;
-    const aadDomain = new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0');
+    const aadDomain = STREAMS_AAD_DOMAIN;
     while (at < body.length) {
       if (body.length - at < 4 || ++count > 100)
         return yield* Result.fail(error('invalid-streams-batch'));

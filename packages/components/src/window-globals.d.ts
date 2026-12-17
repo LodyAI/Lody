@@ -8,6 +8,7 @@ import type { AppIconBridge } from './components/mobile/mobile-app-icon-settings
 import type { LodyStartupThemeBridge } from './theme-provider';
 import type { LodyNativeResetBridge } from './lib/clear-local-cache';
 import type { LodyClipboardBridge } from './lib/clipboard';
+import type { LodyE2eBridge } from './lib/e2e-bridge';
 
 /**
  * Boot guard installed by the inline script in a shell's index.html (currently
@@ -32,6 +33,7 @@ declare global {
     __LODY_NATIVE__?: boolean;
     __LODY_CORDOVA_READY__?: boolean;
     __LODY_ELECTRON__?: true;
+    __LODY_WEB_UTILS__?: { getPathForFile: (file: File) => string };
     __LODY_PLATFORM__?: {
       os: string;
       osVersion?: string;
@@ -64,9 +66,14 @@ declare global {
       install_id?: string;
     };
     authenticate?: (options: { token: string }) => Promise<unknown>;
+    /** Electron preload sets this only for unpackaged LODY_E2E=1 windows. */
+    __LODY_E2E__?: true;
+    /** Mounted only when __LODY_E2E__ is true for deterministic E2E state seeding. */
+    __LODY_E2E_BRIDGE__?: LodyE2eBridge;
     /** Electron preload sets this only when main registered the E2E client-loss probe. */
     __LODY_E2E_CLIENT_LOSS__?: true;
     ipc?: {
+      nativeWorkspaceMeta?: boolean;
       invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
       on: (channel: string, listener: (payload: unknown) => void) => () => void;
       send: (channel: string, payload?: unknown) => void;

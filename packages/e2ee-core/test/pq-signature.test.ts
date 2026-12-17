@@ -1,6 +1,7 @@
 import { createECDH, createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { getPublicKey, Point as EdPoint } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
+const { getPublicKey, Point: EdPoint } = ed25519;
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { shake256 } from '@noble/hashes/sha3.js';
@@ -426,6 +427,47 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
     expect(
       Result.isSuccess(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, original, signature))
     ).toBe(true);
+  });
+
+  it('reuses cached P-384 CryptoKeys across distinct messages and hits the verifiedComposite cache on repeat async verification', async () => {
+    const k = await keys();
+    const m1 = text('cached-key-msg-1');
+    const m2 = text('cached-key-msg-2');
+    const s1 = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, m1)
+    );
+    const s2 = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, m2)
+    );
+    const subtle = globalThis.crypto.subtle;
+    const importSpy = vi.spyOn(subtle, 'importKey');
+    const verifySpy = vi.spyOn(subtle, 'verify');
+    try {
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m1, s1));
+      const importsAfterFirst = importSpy.mock.calls.length;
+      const verifiesAfterFirst = verifySpy.mock.calls.length;
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2));
+      expect(importSpy.mock.calls.length).toBe(importsAfterFirst);
+      expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2));
+      expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
+      resetPqSignatureWasmForTests();
+      providePqSignatureWasmModule(
+        new WebAssembly.Module(Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))
+      );
+      try {
+        expect(await failureCode(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2))).toBe(
+          'native-unavailable'
+        );
+        const syncRes = verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, m2, s2);
+        expect(Result.isFailure(syncRes) && syncRes.failure.code).toBe('native-unavailable');
+      } finally {
+        resetPqSignatureWasmForTests();
+      }
+    } finally {
+      importSpy.mockRestore();
+      verifySpy.mockRestore();
+    }
   });
 
   it('signs over M′ with the label as ML-DSA context and verifies only intact signatures', async () => {

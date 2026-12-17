@@ -192,14 +192,13 @@ export type AgentSessionDefaults = {
 
 export type AgentConfigMeta = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   id: AgentConfigId;
   /**
    * Parent machine this config belongs to. Configs are scoped per-machine because
    * each machine has its own binaries, auth state, env, and rate-limit context.
-   *
-   * Legacy configs written before this field existed are normalized by the one-time
-   * `useAgentConfigMigration` hook in `@lody/components`. Consumers should filter
-   * out configs without a resolved machineId while the migration is running.
+   * Records written before this field existed are ignored.
    */
   machineId: MachineId;
   name: string;
@@ -234,6 +233,12 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
+  accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Display only. A published row omits executable paths even when one is configured. */
+  usesManagedRuntime?: true;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**
@@ -511,6 +516,8 @@ export type SessionHistoryChange =
  */
 export type SessionLaunchConfig = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
@@ -655,6 +662,17 @@ export type SessionPendingAcpFork = {
   forkSessionTurnId: string;
 };
 
+export type SessionPendingAgentSwitchHandover = {
+  /** User turn id that triggered this in-place agent switch. */
+  readonly triggerUserTurnId: string;
+  /** Native ACP session id created on the target agent for this handover. */
+  readonly acpSessionId: ACPSessionId;
+  /** Whether prior replayable history existed when the handover notice was written. */
+  readonly expectedPriorHistory?: boolean;
+  /** Lifecycle stage differentiating committed metadata from an attempted prompt submission. */
+  readonly stage?: 'committed' | 'prompt_submitted';
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
   annotations?: import('./plugins/annotations').PluginAnnotations;
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
@@ -683,7 +701,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   userId: string;
   status?: SessionStatus;
   isArchived?: boolean;
-  /** User-owned tree execution barrier; inherited through containment and precise opener links. */
+  /** User-owned tree execution barrier; inherited through containment and logical-parent links. */
   collaborationStopped?: boolean;
   /** Turns and queued items from a bundle import that never run in `workspaceId`. */
   importFence?: SessionImportFence;
@@ -723,6 +741,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   acpSessionId?: ACPSessionId;
   /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
   pendingAcpFork?: SessionPendingAcpFork;
+  /** Crash-recovery marker written immediately before submitting the switched turn prompt. */
+  pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**
@@ -733,6 +753,27 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * metadata has not synced yet.
    */
   openedByRootSessionId?: SessionId;
+  /**
+   * Mutable logical parent conversation for sidebar grouping and tree actions
+   * (Archive / Settle / Snooze / Collaboration Stop), distinct from physical
+   * workspace containment (`parentSessionId`) and immutable creation provenance
+   * (`openedBySessionId`).
+   *
+   * - `undefined`: legacy/default fallback to `openedBySessionId`.
+   * - `null`: explicitly standalone top-level conversation.
+   * - `SessionId`: explicitly attached under that logical parent conversation.
+   */
+  parentConversationId?: SessionId | null;
+  /**
+   * Latest message timestamp (epoch ms) that should trigger human unread state.
+   * `lastMessageAt` still advances on every turn completion for ordering, PR
+   * polling, and inactivity settling.
+   *
+   * - `undefined`: legacy fallback to `lastMessageAt`.
+   * - `null`: explicitly quiet (e.g. only Agent-consumed turns have run).
+   * - `number`: latest human-alertable completion or explicit Mark-as-unread anchor.
+   */
+  unreadMessageAt?: number | null;
   /** Project binding for this session (GitHub repo or local project). */
   project?: ProjectRef;
   projectRun?: SessionProjectRun;

@@ -107,7 +107,7 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
     expect(code(download.accept(3, last!))).toBe('canonical');
   });
 
-  it('caps charged bytes at the manifest total even under a larger budget, so a rejected chunk spends them', () => {
+  it('allows bounded chunk retries under a decoupled transfer cap without locking out after one failure', () => {
     const bytes = Uint8Array.from({ length: 5 * 1024 * 1024 + 17 }, (_, i) => (i * 7) & 0xff);
     const digest = new Uint8Array(32).fill(4);
     const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
@@ -119,20 +119,24 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
     Result.getOrThrow(download.charge(tampered.length));
     expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
     expect(download.consumed()).toBe(tampered.length);
-    const results = built.chunks.map((chunk) => code(download.charge(chunk.length)));
-    expect(results).toContain('oversize');
-    expect(download.consumed()).toBe(bytes.length + 1);
+    for (const [index, chunk] of built.chunks.entries()) {
+      Result.getOrThrow(download.charge(chunk.length));
+      Result.getOrThrow(download.accept(index, chunk));
+    }
+    expect(Result.getOrThrow(download.complete())).toEqual(bytes);
   });
 
-  it('refuses further bytes once rejected retries exhaust the budget', () => {
+  it('refuses further bytes once repeated rejected retries exhaust the transfer cap', () => {
     const bytes = new Uint8Array(3 * 1024 * 1024).fill(5);
     const digest = new Uint8Array(32).fill(3);
     const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
     const download = Result.getOrThrow(makeSnapshotDownload(built.manifest, digest, bytes.length));
     const tampered = new Uint8Array(built.chunks[0]!);
     tampered[0]! ^= 1;
-    Result.getOrThrow(download.charge(tampered.length));
-    expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
+    for (let i = 0; i < 4; i++) {
+      Result.getOrThrow(download.charge(tampered.length));
+      expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
+    }
     expect(code(download.charge(built.chunks[0]!.length))).toBe('oversize');
     expect(code(download.charge(0))).toBe('oversize');
   });

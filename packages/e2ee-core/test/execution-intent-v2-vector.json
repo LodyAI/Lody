@@ -1,5 +1,5 @@
 {
-  "source": "Independent Python reference for specs/e2ee/formats-v1.md \u00a714 (narrowed cryptographic layer: pre-normalized execution intents v2 & schedule declarations) using cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0.",
+  "source": "Independent Python reference for specs/e2ee/formats-v1.md \u00a714 (pre-normalized execution intents v2) using cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0.",
   "domain": "lody-e2ee/execution-intent/v2\u0000",
   "genesis": "2121212121212121212121212121212121212121212121212121212121212121",
   "canonicalJsonCases": [
@@ -205,6 +205,43 @@
       "signature": "b6765d5204b0eef745b21257ec3abbd4493d20f34e140d8ff166c68a69d7fc079c8abf29b2c5effa5d4bb1365f762fbe7cb75faa9b24846d82b0e82bc8cbee1ec104c0332e6d3865926f292ea2092c58b2d9099f4bb08a25059f6d92503d2d7b",
       "recordHex": "0203fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929b6765d5204b0eef745b21257ec3abbd4493d20f34e140d8ff166c68a69d7fc079c8abf29b2c5effa5d4bb1365f762fbe7cb75faa9b24846d82b0e82bc8cbee1ec104c0332e6d3865926f292ea2092c58b2d9099f4bb08a25059f6d92503d2d7b",
       "recordBase64url": "AgP9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSm2dl1SBLDu90WyElfsOrvUST0g804UDY_xZsaKadf8B5yKvymyxe_6XUuxNl92L758t1-qmySEbYKw6CvIy-4ewQTAMy5tOGWSbykuogksWLLZCZ9LsIolBZ9tklA9LXs"
+    },
+    {
+      "name": "permission-response-kind-4",
+      "kind": 4,
+      "signerDeviceId": "fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "sess-01",
+      "messageId": "request-01",
+      "normalizedContent": {
+        "v": 1,
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        },
+        "prompt": {
+          "toolCallId": "tool-01",
+          "title": "Read fixture",
+          "kind": "read",
+          "options": [
+            {
+              "optionId": "allow",
+              "name": "Allow once",
+              "kind": "allow_once"
+            }
+          ]
+        }
+      },
+      "canonicalJson": "{\"outcome\":{\"optionId\":\"allow\",\"outcome\":\"selected\"},\"prompt\":{\"kind\":\"read\",\"options\":[{\"kind\":\"allow_once\",\"name\":\"Allow once\",\"optionId\":\"allow\"}],\"title\":\"Read fixture\",\"toolCallId\":\"tool-01\"},\"v\":1}",
+      "contentDigest": "392ad4eff9785257c446447f5b5c0f13634ca104c72d4f4e5debc1d99bccd3b2",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200042121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a90007736573732d3031000a726571756573742d3031392ad4eff9785257c446447f5b5c0f13634ca104c72d4f4e5debc1d99bccd3b200000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "d851f2d9eddb0d00903cc7b57b482ab9955e9c67ddf2d693bddf126dbec8112328a3a80274352b2dd363d6ac0f52788f4567c845f3431d136dfb4353661d5a05091bf4b89795c7cf633535f11948bbb6ffd0545507d27cc1117b6db04d4fb89b",
+      "recordHex": "0204fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929d851f2d9eddb0d00903cc7b57b482ab9955e9c67ddf2d693bddf126dbec8112328a3a80274352b2dd363d6ac0f52788f4567c845f3431d136dfb4353661d5a05091bf4b89795c7cf633535f11948bbb6ffd0545507d27cc1117b6db04d4fb89b",
+      "recordBase64url": "AgT9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSnYUfLZ7dsNAJA8x7V7SCq5lV6cZ93y1pO93xJtvsgRIyijqAJ0NSst02PWrA9SeI9FZ8hF80MdE237Q1NmHVoFCRv0uJeVx89jNTXxGUi7tv_QVFUH0nzBEXttsE1PuJs"
     }
   ],
   "invalidCases": [
@@ -242,13 +279,13 @@
     },
     {
       "name": "out-of-bounds-kind-0",
-      "reason": "Intent kind must be 1, 2, or 3; kind 0 is invalid (\u00a714.2)",
+      "reason": "Intent kind must be 1, 2, 3, or 4; kind 0 is invalid (\u00a714.2)",
       "recordHex": "0200fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
     },
     {
-      "name": "out-of-bounds-kind-4",
-      "reason": "Intent kind must be 1, 2, or 3; kind 4 is invalid (\u00a714.2)",
-      "recordHex": "0204fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+      "name": "out-of-bounds-kind-5",
+      "reason": "Intent kind must be 1, 2, 3, or 4; kind 5 is invalid (\u00a714.2)",
+      "recordHex": "0205fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
     },
     {
       "name": "out-of-bounds-ledger-position-2-pow-53",

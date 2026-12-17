@@ -3,29 +3,35 @@ import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
-import { Data, Effect, Result, Schema } from 'effect';
+import { Effect, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
+import {
+  MAX_VAULT_BYTES,
+  RecoveryVaultError,
+  canonical,
+  ciphertextDigest,
+  digest,
+  fromHex,
+  hex,
+  ownCiphertext,
+  sameCiphertext,
+  vaultError,
+  type VaultCiphertext,
+} from './ciphertext';
 
-/** A recovery vault operation failed; `code` names the reason, never secret material. */
-export class RecoveryVaultError extends Data.TaggedError('RecoveryVaultError')<{
-  readonly code:
-    | 'invalid-input'
-    | 'random-unavailable'
-    | 'authentication'
-    | 'rollback'
-    | 'conflict'
-    | 'storage'
-    | 'missing'
-    | 'closed'
-    | 'unauthorized'
-    | 'pending'
-    | 'prf-unavailable'
-    | 'wasm-unavailable'
-    /** The recovery file names a different service than the signed-in client's locator. */
-    | 'locator-mismatch';
-}> {}
-export const vaultError = (code: RecoveryVaultError['code']) => new RecoveryVaultError({ code });
-export const MAX_VAULT_BYTES = 256 * 1024;
+export {
+  MAX_VAULT_BYTES,
+  RecoveryVaultError,
+  canonical,
+  ciphertextDigest,
+  digest,
+  fromHex,
+  hex,
+  ownCiphertext,
+  sameCiphertext,
+  vaultError,
+  type VaultCiphertext,
+};
 /** Minimum length (in Unicode code points, after NFC normalization) for a recovery password. */
 export const MIN_RECOVERY_PASSWORD_LENGTH = 12;
 /** Maximum UTF-8 byte length accepted for a recovery password. */
@@ -57,19 +63,6 @@ export const MAX_PASSWORD_KDF: PasswordKdfParams = Object.freeze({
   t: 10,
   p: 4,
 });
-export const hex = (bytes: Uint8Array) =>
-  Array.from(bytes, (v) => v.toString(16).padStart(2, '0')).join('');
-export const digest = (bytes: Uint8Array) => hex(sha256(bytes));
-export const fromHex = (value: string, size = 32) => {
-  if (typeof value !== 'string' || value.length !== size * 2 || !/^[0-9a-f]+$/.test(value))
-    throw vaultError('invalid-input');
-  return Uint8Array.from(value.match(/../g)!, (v) => parseInt(v, 16));
-};
-export const canonical = (value: unknown): Uint8Array => {
-  const bytes = encode(value);
-  if (bytes.length > MAX_VAULT_BYTES) throw vaultError('invalid-input');
-  return bytes;
-};
 export const parseCanonical = (input: Uint8Array): unknown => {
   if (!(input instanceof Uint8Array) || input.length === 0 || input.length > MAX_VAULT_BYTES)
     throw vaultError('invalid-input');
@@ -116,37 +109,6 @@ export const attempt = <A>(work: () => A) =>
     catch: (error) => (error instanceof RecoveryVaultError ? error : vaultError('invalid-input')),
   });
 export type VaultPurpose = 'file-wrap' | 'prf-wrap' | 'password-wrap' | 'workspace-entry' | 'index';
-/** The service sees only these opaque fields. Purpose and predecessor stay inside
- * an independently authenticated encrypted header, never SQL/DTO columns. */
-export interface VaultCiphertext {
-  readonly entryId: string;
-  readonly revision: number;
-  readonly body: Uint8Array;
-}
-const CiphertextSchema = Schema.Struct({
-  entryId: Schema.String,
-  revision: Schema.Number,
-  body: Schema.Uint8Array,
-});
-/** Validate and copy a vault ciphertext. */
-export function ownCiphertext(input: VaultCiphertext): VaultCiphertext {
-  const value = Result.getOrThrow(Schema.decodeUnknownResult(CiphertextSchema)(input));
-  fromHex(value.entryId);
-  if (
-    !Number.isSafeInteger(value.revision) ||
-    value.revision < 0 ||
-    value.body.length < 80 ||
-    value.body.length > MAX_VAULT_BYTES
-  )
-    throw vaultError('invalid-input');
-  return Object.freeze({ ...value, body: new Uint8Array(value.body) });
-}
-/** Byte-for-byte equality of two vault ciphertexts. */
-export const sameCiphertext = (a: VaultCiphertext, b: VaultCiphertext) =>
-  a.entryId === b.entryId && a.revision === b.revision && bytesEqual(a.body, b.body);
-/** Digest naming a vault ciphertext. */
-export const ciphertextDigest = (value: VaultCiphertext) =>
-  digest(canonical([value.entryId, value.revision, value.body]));
 const derive = (secret: Uint8Array, vaultId: string, purpose: string) =>
   hkdf(
     sha256,

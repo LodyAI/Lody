@@ -28,6 +28,8 @@ export type McpMachineState = {
   toolCount?: number;
   /** The machine this window's daemon runs on. */
   local?: boolean;
+  /** Whether new sessions on this machine select this server by default. */
+  defaultEnabled?: boolean;
 };
 
 /** A sign-in the user can act on: missing, expired, or waiting for a client id. */

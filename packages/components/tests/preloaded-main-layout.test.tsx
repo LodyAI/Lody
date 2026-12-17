@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { StartupAssets } from '../src/router';
 import type { SessionId } from '@lody/shared';
 import React, { act, useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -34,12 +35,14 @@ vi.mock('../src/components/main-layout', async () => {
   };
 });
 import { PreloadedMainLayout, preloadMainLayout } from '../src/components/preloaded-main-layout';
+import { lazyWorkspaceLayout } from '../src/components/startup-assets';
 import { BootShellProvider } from '../src/components/boot-shell';
 import { BOOT_SHELL_MARKUP } from '../src/lib/boot-shell';
 
 const roots: ReturnType<typeof createRoot>[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await act(async () => root.unmount());
+  host.startup = undefined;
   vi.unstubAllGlobals();
 });
 
@@ -119,8 +122,10 @@ vi.mock('../src/lib/idle-task', () => ({
     return () => warmup.pending.delete(run);
   },
 }));
+const host = vi.hoisted(() => ({ startup: undefined as StartupAssets | undefined }));
 vi.mock('@tanstack/react-router', () => ({
   useRouter: () => ({
+    options: { context: { startupAssets: host.startup } },
     routesById: {
       schedule: {
         lazyFn: async () => {
@@ -175,4 +180,42 @@ it('warms Web route and surface code between idle turns, survives a failed chunk
   expect(warmup.pending.size).toBe(1);
   await act(async () => root.render(null));
   expect(warmup.pending.size).toBe(0);
+});
+
+it('retiring a failed mobile layout cancels its recovery and preserves the replacement screen', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  roots.push(root);
+  const pending = Promise.withResolvers<'failed'>();
+  const owner = Promise.withResolvers<AbortSignal>();
+  host.startup = {
+    signal: new AbortController().signal,
+    ready() {},
+    async refreshAndReload() {},
+    recover(_error, signal) {
+      owner.resolve(signal);
+      return pending.promise;
+    },
+  };
+  const Layout = lazyWorkspaceLayout(async () => {
+    throw new TypeError('Importing a module script failed.');
+  });
+  await act(async () =>
+    root.render(
+      <BootShellProvider path="/acme/chat">
+        <React.Suspense fallback={null}>
+          <Layout />
+        </React.Suspense>
+      </BootShellProvider>
+    )
+  );
+  const signal = await owner.promise;
+  expect(signal.aborted).toBe(false);
+  expect(container.querySelector('[data-lody-boot-shell]')).not.toBeNull();
+  await act(async () => root.render(<input defaultValue="draft" />));
+  expect(signal.aborted).toBe(true);
+  await act(async () => pending.resolve('failed'));
+  expect(container.querySelector('input')?.value).toBe('draft');
+  expect(container.querySelector('[data-lody-boot-shell]')).toBeNull();
 });

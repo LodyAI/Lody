@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [scrolling section labels](../../archived/bug-fix/2026-09-26-sidebar-section-scrolling.md), [sticky header background](../../archived/bug-fix/2026-09-26-sticky-sidebar-group-header-background.md)
 
 [中文](2026-12-02-sticky-sidebar-section-headers.zh.md)
 

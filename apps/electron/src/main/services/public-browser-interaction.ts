@@ -4,7 +4,8 @@ import type { ElectronPublicBrowserInteraction } from '@lody/shared'
 /** Forward ownership signals only, never page contents or typed keys. */
 export function observePublicBrowserInteraction(
   contents: Pick<WebContents, 'on' | 'removeListener'>,
-  publish: (source: ElectronPublicBrowserInteraction['source']) => void
+  publish: (source: ElectronPublicBrowserInteraction['source']) => void,
+  options: { readonly shouldIgnoreKeyDown?: (input: Electron.Input) => boolean } = {}
 ): () => void {
   let lastPoint: { x: number; y: number } | null = null
   const onMouse = (
@@ -36,6 +37,7 @@ export function observePublicBrowserInteraction(
     // Menu accelerators, especially close, must preserve a newer renderer
     // pointer choice instead of reclaiming the native view's old keyboard focus.
     if (input.type !== 'keyDown') return
+    if (options.shouldIgnoreKeyDown?.(input)) return
     if (
       (input.meta || input.control) &&
       input.key.toLowerCase() === 'w' &&

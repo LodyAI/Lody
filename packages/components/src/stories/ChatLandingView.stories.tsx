@@ -7,11 +7,21 @@ import { fn } from 'storybook/test';
 
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 
 import { ChatLandingView } from '@/components/chat/chat-landing-view';
+import { BranchSelector } from '@/components/chat/chat-landing-selectors';
+import { GitHubStarCard } from '@/components/chat/github-star-card';
+import {
+  DesktopMachineMenu,
+  type DesktopMachineMenuOption,
+} from '@/components/sessions/desktop-run-config-menu';
+import { composerSurface } from '@/components/shared/composer-surface';
+import { WorktreeCheckboxPill } from '@/components/shared/workdir-mode-selector';
+import { Button } from '@lody/ui/button';
 import { ConvertDialogPreview } from './fixtures/convert-dialog';
 import { HomeDashboard } from '@/components/chat/home/home-dashboard';
+import type { HomeBoard } from '@/lib/home-board';
 import { useChatLandingKeyboardNav } from '@/hooks/use-chat-landing-keyboard-nav';
 import { ContextSwitch } from '@/components/chat/context-switch';
 import type { SessionContextType } from '@/components/chat/context-switch';
@@ -404,6 +414,9 @@ interface DemoLandingProps {
   /** Mount the desktop keyboard-nav controller (arrows/Esc over the config controls). */
   enableKeyboardNav?: boolean;
   pinSectionName?: string;
+  board?: HomeBoard | null;
+  showStarCard?: boolean;
+  hideContextSwitch?: boolean;
 }
 
 function DemoLandingContent({
@@ -419,6 +432,9 @@ function DemoLandingContent({
   initialPastedTextDrafts = [],
   enableKeyboardNav = false,
   pinSectionName,
+  board,
+  showStarCard = false,
+  hideContextSwitch = false,
 }: DemoLandingProps) {
   const navRef = useRef<HTMLDivElement>(null);
   // Landing mode: scoped to navRef, native Tab so focus can leave.
@@ -428,6 +444,7 @@ function DemoLandingContent({
   const handleReportBug = fn();
   const handleGoToAgentSettings = fn();
   const handleOpenMobileDrawer = fn();
+  const [starDismissed, setStarDismissed] = useState(false);
   const [prompt, setPrompt] = useState(initialPrompt);
   const [pastedTextDrafts, setPastedTextDrafts] =
     useState<PastedTextDraft[]>(initialPastedTextDrafts);
@@ -582,6 +599,7 @@ function DemoLandingContent({
       ambient={
         isMobile ? undefined : (
           <HomeDashboard
+            board={board}
             now={homeNowFixture('busy')}
             week={homeWeekFixture('busy')}
             agentLabel={homeWeekAgentLabel}
@@ -594,6 +612,11 @@ function DemoLandingContent({
           />
         )
       }
+      cornerAccessory={
+        showStarCard && !starDismissed ? (
+          <GitHubStarCard tone={tone} onStarClick={fn()} onDismiss={() => setStarDismissed(true)} />
+        ) : null
+      }
       promptValue={prompt}
       onPromptChange={setPrompt}
       promptPlaceholder={promptPlaceholder}
@@ -601,7 +624,11 @@ function DemoLandingContent({
       onPastedTextDraftsChange={setPastedTextDrafts}
       topSelector={topSelectorNode}
       footerSelector={footerSelectorNode}
-      contextSwitch={<ContextSwitch value={contextType} onChange={setContextType} tone={tone} />}
+      contextSwitch={
+        hideContextSwitch ? undefined : (
+          <ContextSwitch value={contextType} onChange={setContextType} tone={tone} />
+        )
+      }
       bottomBar={bottomBarNode}
       onSubmit={handleSubmit}
       hintType={hintType}
@@ -731,6 +758,153 @@ export const DesktopDarkZhCnWithPastedText: Story = {
       promptPlaceholder={sampleZhCnPromptPlaceholder}
       initialPrompt={zhCnPromptValue}
       initialPastedTextDrafts={[zhCnPastedTextDraft]}
+    />
+  ),
+  globals: {
+    theme: 'dark',
+    locale: 'zh_CN',
+  },
+};
+
+function CloudMachineLandingDemo({ tone }: { tone: 'light' | 'dark' }) {
+  const [machineId, setMachineId] = useState<MachineId>('cloud-b16' as MachineId);
+  const [branch, setBranch] = useState<string>('main');
+  const [prompt, setPrompt] = useState('');
+  const [settingsClicks, setSettingsClicks] = useState(0);
+
+  const cloudOptions: DesktopMachineMenuOption[] = [
+    {
+      value: 'cloud-b16' as MachineId,
+      label: 'Lody Cloud Machine',
+      cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake', provisionStage: null },
+    },
+    {
+      value: 'cloud-m8-asleep' as MachineId,
+      label: 'Lody Cloud (Sleeping)',
+      cloud: { shape: 'm-8', region: 'us-east', displayState: 'asleep', provisionStage: null },
+    },
+    {
+      value: 'cloud-m4-waking' as MachineId,
+      label: 'Lody Cloud (Waking)',
+      cloud: { shape: 'm-4', region: 'us-west', displayState: 'waking', provisionStage: null },
+    },
+    {
+      value: 'cloud-m8-error' as MachineId,
+      label: 'Lody Cloud (Error)',
+      cloud: { shape: 'm-8', region: 'eu-west', displayState: 'error', provisionStage: null },
+    },
+    {
+      value: 'local-mac' as MachineId,
+      label: 'MacBook Pro',
+    },
+  ];
+
+  const selected = cloudOptions.find((m) => m.value === machineId);
+
+  return (
+    <PlatformContext.Provider value={storyPlatform}>
+      <ChatLandingView
+        tone={tone}
+        title="和你的 agent 对话"
+        promptValue={prompt}
+        onPromptChange={setPrompt}
+        promptPlaceholder="按 '/' 使用命令，'@' 添加提及，'$' 使用技能。"
+        composerStatusMessage={
+          selected?.cloud?.displayState === 'asleep'
+            ? 'Cloud machine sleeping · sends will auto-wake it'
+            : selected?.cloud?.displayState === 'waking'
+              ? 'Waking cloud machine…'
+              : settingsClicks > 0
+                ? `Opened Cloud Machine settings (${settingsClicks})`
+                : undefined
+        }
+        composerStatusTone="info"
+        topSelector={
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <DesktopMachineMenu
+              value={machineId}
+              visibleLocalMachineId={'local-mac' as MachineId}
+              options={cloudOptions}
+              onChange={setMachineId}
+              onOpenCloudMachineSettings={() => setSettingsClicks((c) => c + 1)}
+              onAddMachine={fn()}
+            />
+            <Button type="button" variant="secondary" size="mini">
+              <Github {...stylex.props(composerSurface.glyph14)} aria-hidden="true" />
+              <span {...stylex.props(composerSurface.contextLabel)}>LodyAI/Lody</span>
+            </Button>
+            <div {...stylex.props(composerSurface.contextPill)}>
+              <BranchSelector
+                value={branch}
+                onChange={setBranch}
+                options={[
+                  { value: 'main', label: 'main' },
+                  { value: 'feat/cloud-landing', label: 'feat/cloud-landing' },
+                ]}
+              />
+              <span aria-hidden="true" {...stylex.props(composerSurface.contextPillDivider)} />
+              <WorktreeCheckboxPill checked disabled surface="context" />
+            </div>
+          </div>
+        }
+      />
+    </PlatformContext.Provider>
+  );
+}
+
+export const CloudMachineDark: Story = {
+  render: () => <CloudMachineLandingDemo tone="dark" />,
+  globals: {
+    theme: 'dark',
+    locale: 'zh_CN',
+  },
+};
+
+export const CloudMachineLight: Story = {
+  render: () => <CloudMachineLandingDemo tone="light" />,
+  globals: {
+    theme: 'light',
+    locale: 'zh_CN',
+  },
+};
+
+export const DesktopLightStarCardFolded: Story = {
+  render: () => (
+    <DemoLanding tone="light" board={null} initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'light',
+  },
+};
+
+export const DesktopDarkStarCardFolded: Story = {
+  render: () => (
+    <DemoLanding tone="dark" board={null} initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'dark',
+  },
+};
+
+export const DesktopLightStarCardUnfolded: Story = {
+  render: () => (
+    <DemoLanding tone="light" board="now" initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'light',
+  },
+};
+
+export const DesktopDarkStarCardZhCn: Story = {
+  render: () => (
+    <DemoLanding
+      tone="dark"
+      board={null}
+      title="和你的 agent 对话"
+      promptPlaceholder={sampleZhCnPromptPlaceholder}
+      initialPrompt=""
+      showStarCard
+      hideContextSwitch
     />
   ),
   globals: {

@@ -40,12 +40,16 @@ type UseVisibleMachineMetasOptions = {
   enabled?: boolean;
 };
 
-const DEFAULT_MACHINE_FLOCK_FAMILIES = [
-  'localProject',
-  'deleteLocalProjectCommand',
-  ...ACP_CAPABILITY_ROW_FAMILIES,
-  'rateLimit',
-] as const satisfies readonly MachineFlockRowFamily[];
+let defaultMachineFlockFamilies: readonly MachineFlockRowFamily[] | undefined;
+const getDefaultMachineFlockFamilies = (): readonly MachineFlockRowFamily[] => {
+  defaultMachineFlockFamilies ??= [
+    'localProject',
+    'deleteLocalProjectCommand',
+    ...ACP_CAPABILITY_ROW_FAMILIES,
+    'rateLimit',
+  ] as const satisfies readonly MachineFlockRowFamily[];
+  return defaultMachineFlockFamilies;
+};
 
 export type VisibleMachineMetas = VisibleMachineIndex & {
   /** Machine ids backed by real Convex access rows; excludes the local owner fallback. */
@@ -147,7 +151,7 @@ export function useVisibleMachineMetas(
   } = useMachineFlockRowsByMachineIdsState(
     includeMachineFlock && enabled ? visibleMachineIds : [],
     {
-      families: options.machineFlockFamilies ?? DEFAULT_MACHINE_FLOCK_FAMILIES,
+      families: options.machineFlockFamilies ?? getDefaultMachineFlockFamilies(),
       syncRemote: enabled && syncMachineFlock,
       remoteMachineIds: enabled ? onlineVisibleMachineIds : [],
     }
