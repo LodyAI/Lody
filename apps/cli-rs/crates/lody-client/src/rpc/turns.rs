@@ -17,7 +17,9 @@ use lody_mobile_projection::{
     doc_fields_from_meta, mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
     resolve_tab_owner_meta, session_present, validate_config_option_values, validate_uuid_like,
 };
-use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
 use loro_repo_client::RoostWriteBatchOpts;
 use loro_repo_client::loro_repo_types::repo_meta::{set_doc_meta_field, upsert_doc};
 use loro_repo_client::loro_repo_types::{RoomKey, RoostBatchWrite, WritePrecondition};
@@ -32,6 +34,7 @@ use super::{
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
+use crate::e2ee_runtime::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
 use crate::error::map_client_err;
 use crate::rooms::{session_doc, session_doc_id, session_roost_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
@@ -161,6 +164,18 @@ pub(super) async fn handle_send_turn(
 
     let input_config =
         build_turn_input_config(&meta_fields, &parsed, &composed_text, &spans, &attachments);
+    let target_machine_id = trimmed_str(Some(&Value::String(parsed.machine_id.clone())))
+        .or_else(|| trimmed_str(meta_fields.get("machineId")))
+        .unwrap_or_default();
+    let e2ee_intent = sign_member_turn(
+        runtime,
+        &ws,
+        &target_machine_id,
+        &sid,
+        &turn_id,
+        &input_config,
+    )
+    .await?;
 
     let (_synced, tracked_doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
@@ -177,7 +192,7 @@ pub(super) async fn handle_send_turn(
     };
 
     if let Some(target_assistant_id) = active_target {
-        let user_row = json!({
+        let mut user_row = json!({
             "id": turn_id,
             "role": "user",
             "status": "pending_apply",
@@ -185,6 +200,9 @@ pub(super) async fn handle_send_turn(
             "userId": user_id,
             "inputConfig": input_config,
         });
+        if let Some(intent) = &e2ee_intent {
+            user_row["e2eeIntent"] = json!(intent);
+        }
         let updated_doc = append_steer_turn_doc_cas(
             &doc,
             mode,
@@ -266,6 +284,9 @@ pub(super) async fn handle_send_turn(
     {
         mq_item["backgroundTaskId"] = json!(cid);
     }
+    if let Some(intent) = &e2ee_intent {
+        mq_item["e2eeIntent"] = json!(intent);
+    }
 
     let (updated_doc, queue_had_items_ahead, doc_had_pending) =
         append_mq_turn_doc_cas(&doc, mode, &turn_id, &mq_item).await?;
@@ -275,17 +296,23 @@ pub(super) async fn handle_send_turn(
         .and_then(|m| m.get("queuePaused"))
         .and_then(Value::as_bool)
         == Some(true);
-    let is_queued =
-        parsed.queue == Some(true) || queue_had_items_ahead || doc_had_pending || paused_queue;
+    // Roost sessions keep their turns outside the Loro document, so its history alone
+    // cannot tell that the agent is still working.
+    let roost_busy = reconstruct_roost_entries(&tracked_roost)
+        .iter()
+        .any(history_entry_in_flight);
+    let is_queued = parsed.queue == Some(true)
+        || queue_had_items_ahead
+        || doc_had_pending
+        || paused_queue
+        || roost_busy;
 
     publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, !is_queued).await?;
 
     session_coord.set_doc_value_and_flush(&sid, updated_doc);
 
     let mut rpc_accepted = None;
-    let machine_id = trimmed_str(Some(&Value::String(parsed.machine_id.clone())))
-        .or_else(|| trimmed_str(meta_fields.get("machineId")))
-        .unwrap_or_default();
+    let machine_id = target_machine_id;
     if !is_queued
         && !machine_id.is_empty()
         && let Ok(reply) = best_effort_feature_rpc(
@@ -329,6 +356,12 @@ pub(super) async fn handle_manage_message_queue(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
+    let save_extras = if params.get("action").and_then(Value::as_str) == Some("save") {
+        serde_json::from_value::<SaveExtras>(params.clone())
+            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?
+    } else {
+        SaveExtras::default()
+    };
     let parsed: ManageMessageQueueParams = decode_params("manageMessageQueue", params)?;
     require_writable(runtime)?;
 
@@ -354,8 +387,9 @@ pub(super) async fn handle_manage_message_queue(
             .cloned()
             .unwrap_or_default();
 
-        let (ops, result_state, reason, next_promote) =
-            plan_mq_mutation(&parsed, &mq, now_ms, &root_val)?;
+        let (mut ops, result_state, reason, next_promote) =
+            plan_mq_mutation(&parsed, &save_extras, &mq, now_ms, &root_val)?;
+        sign_saved_queue_input(runtime, &ws, &sid, &mq, &mut ops).await?;
 
         if ops.is_empty() {
             applied_state = result_state;
@@ -631,12 +665,14 @@ pub(super) fn build_turn_input_config(
     {
         cfg.insert("resume".to_string(), Value::String(v.to_string()));
     }
-    if let Some(ref role) = parsed.agent_role_id
-        && let Some(role_id) = role.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
+    // `{ value: null }` clears the session Role for this turn; an absent field inherits it.
+    if let Some(ref role) = parsed.agent_role_id {
         cfg.insert(
             "agentRoleId".to_string(),
-            Value::String(role_id.to_string()),
+            role.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or(Value::Null, |id| Value::String(id.to_string())),
         );
     }
     if let Some(ref mcp_ids) = parsed.mcp_server_ids {
@@ -874,6 +910,97 @@ async fn upsert_steer_turn_status_meta_cas(
     ))
 }
 
+/// A user turn the agent has not finished with, or an assistant turn still running.
+fn history_entry_in_flight(entry: &Value) -> bool {
+    let role = entry.get("role").and_then(Value::as_str);
+    let st = entry.get("status").and_then(Value::as_str);
+    (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
+        || (role == Some("assistant")
+            && entry.get("finished").and_then(Value::as_bool) != Some(true)
+            && entry.get("endedAt").is_none_or(Value::is_null))
+}
+
+fn is_encrypted_workspace(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> bool {
+    matches!(
+        runtime.e2ee_engine().workspace_security_mode(ws),
+        WorkspaceSecurityMode::Encrypted { .. }
+    )
+}
+
+/// Signs a member turn's input in an encrypted workspace; `None` in plaintext ones.
+/// The receiving machine refuses an unsigned encrypted turn, so failures surface.
+pub(super) async fn sign_member_turn(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    target_machine_id: &str,
+    sid: &SessionId,
+    turn_id: &str,
+    input_config: &Value,
+) -> PortResult<Option<String>> {
+    if !is_encrypted_workspace(runtime, ws) {
+        return Ok(None);
+    }
+    let reply = runtime
+        .e2ee_engine()
+        .execute_s5_rpc(
+            SIGN_MEMBER_TURN,
+            json!({
+                "workspaceId": ws.0,
+                "targetMachineId": target_machine_id,
+                "sessionId": sid.0,
+                "messageId": turn_id,
+                "inputConfig": input_config,
+            }),
+        )
+        .await?;
+    Ok(trimmed_str(reply.get("e2eeIntent")))
+}
+
+/// Re-signs queued inputs whose configuration a `save` rewrites.
+async fn sign_saved_queue_input(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    mq: &[Value],
+    ops: &mut Vec<Value>,
+) -> PortResult<()> {
+    if !is_encrypted_workspace(runtime, ws) {
+        return Ok(());
+    }
+    let rewritten: Vec<(usize, Value)> = ops
+        .iter()
+        .filter_map(|op| {
+            let path = op.get("path")?.as_array()?;
+            (op.get("op")?.as_str()? == "set"
+                && path.len() == 3
+                && path[0] == "mq"
+                && path[2] == "acpSessionConfig")
+                .then(|| {
+                    Some((
+                        usize::try_from(path[1].as_u64()?).ok()?,
+                        op["value"].clone(),
+                    ))
+                })
+                .flatten()
+        })
+        .collect();
+    if rewritten.is_empty() {
+        return Ok(());
+    }
+    let (_tx, meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+    let machine_id = trimmed_str(meta.get("machineId")).unwrap_or_default();
+    for (idx, cfg) in rewritten {
+        let Some(turn_id) = mq.get(idx).and_then(mq_item_turn_id) else {
+            continue;
+        };
+        if let Some(intent) = sign_member_turn(runtime, ws, &machine_id, sid, turn_id, &cfg).await?
+        {
+            ops.push(json!({ "op": "set", "path": ["mq", idx, "e2eeIntent"], "value": intent }));
+        }
+    }
+    Ok(())
+}
+
 async fn append_mq_turn_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,
@@ -892,14 +1019,7 @@ async fn append_mq_turn_doc_cas(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let had_pending = history.iter().any(|entry| {
-            let role = entry.get("role").and_then(Value::as_str);
-            let st = entry.get("status").and_then(Value::as_str);
-            (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
-                || (role == Some("assistant")
-                    && entry.get("finished").and_then(Value::as_bool) != Some(true)
-                    && entry.get("endedAt").is_none_or(Value::is_null))
-        });
+        let had_pending = history.iter().any(history_entry_in_flight);
 
         if mq
             .iter()
@@ -998,8 +1118,45 @@ type MqMutationPlan = (
     Option<String>,
 );
 
+/// `manageMessageQueue.save` fields the shared params type does not model yet.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveExtras {
+    /// `original:{n}` ids of the queued item's existing attachments to keep.
+    #[serde(default)]
+    retained_ids: Option<Vec<String>>,
+    #[serde(default)]
+    fast_mode: Option<bool>,
+    #[serde(default)]
+    speed_tier: Option<String>,
+    #[serde(default)]
+    plan_mode: Option<bool>,
+}
+
+/// Keeps the retained subset of a queued item's attachments, rejecting unknown ids.
+fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortResult<Vec<Value>> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "invalid_attachment");
+    let mut keep = vec![false; original.len()];
+    for rid in retained {
+        let idx = rid
+            .strip_prefix("original:")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n < original.len())
+            .ok_or_else(invalid)?;
+        if std::mem::replace(&mut keep[idx], true) {
+            return Err(invalid());
+        }
+    }
+    Ok(original
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(block, k)| k.then_some(block))
+        .collect())
+}
+
 fn plan_mq_mutation(
     parsed: &ManageMessageQueueParams,
+    save_extras: &SaveExtras,
     mq: &[Value],
     now_ms: u64,
     root_val: &Value,
@@ -1132,19 +1289,26 @@ fn plan_mq_mutation(
 
             let quotes_slice = quotes.as_deref().unwrap_or(&[]);
             let (composed, spans) = append_message_quotes(text.trim(), Vec::new(), quotes_slice);
-            let effective_attachments = if validated_att.is_empty() && attachment_blocks.is_none() {
-                existing
-                    .pointer("/acpSessionConfig/inputBlocks")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            } else {
-                validated_att
+            let original_attachments = existing
+                .pointer("/acpSessionConfig/inputBlocks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let effective_attachments = match &save_extras.retained_ids {
+                Some(retained) => {
+                    let mut kept = retain_queued_attachments(original_attachments, retained)?;
+                    kept.extend(validated_att);
+                    kept
+                }
+                None if validated_att.is_empty() && attachment_blocks.is_none() => {
+                    original_attachments
+                }
+                None => validated_att,
             };
             if composed.is_empty() && effective_attachments.is_empty() {
                 return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
@@ -1166,12 +1330,13 @@ fn plan_mq_mutation(
             cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
             let current_task = build_queue_task_preview(&composed, &effective_attachments);
 
-            if let Some(role) = agent_role_id
-                && let Some(role_id) = role.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
+            if let Some(role) = agent_role_id {
                 cfg.insert(
                     "agentRoleId".to_string(),
-                    Value::String(role_id.to_string()),
+                    role.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or(Value::Null, |id| Value::String(id.to_string())),
                 );
             }
             apply_full_run_config(
@@ -1180,9 +1345,9 @@ fn plan_mq_mutation(
                 mode_id.as_deref(),
                 reasoning_effort.as_ref(),
                 reasoning_effort_config_id.as_deref(),
-                None,
-                None,
-                None,
+                save_extras.fast_mode,
+                save_extras.speed_tier.as_deref(),
+                save_extras.plan_mode,
                 config_option_values.as_ref(),
             );
 
@@ -1354,9 +1519,37 @@ pub(super) async fn handle_create_session(
         .filter(|s| !s.is_empty())
         .and_then(|parent_id| resolve_tab_owner_meta(&meta_rows, parent_id));
 
+    // A project group (`group:{projectRun.id}`) has no single checkout; a new
+    // conversation reuses the group's frozen run, which its machine already resolved.
+    let group_launch = match parsed
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .and_then(|id| id.strip_prefix("group:"))
+    {
+        Some(group_id) => {
+            let launch = lody_mobile_projection::s1::project_group_launch_meta(
+                &meta_rows, group_id,
+            )
+            .filter(|m| m.get("machineId").and_then(Value::as_str) == Some(machine_id.as_str()));
+            let Some(launch) = launch else {
+                return encode_result(
+                    "createSession",
+                    CreateSessionResult::Rejected {
+                        reason: Some(CreateSessionRejectReason::ProjectUnavailable),
+                    },
+                );
+            };
+            Some(launch)
+        }
+        None => None,
+    };
+
     // A catalog selection names a machine and its local project. Build a fresh
     // reference instead of copying another session's checkout options or stale id-only metadata.
-    let project_obj = if tab_owner.is_none()
+    let project_obj = if let Some(launch) = &group_launch {
+        launch.get("project").filter(|p| p.is_object()).cloned()
+    } else if tab_owner.is_none()
         && let Some((owner, local_id)) = parsed
             .project_id
             .as_deref()
@@ -1485,6 +1678,13 @@ pub(super) async fn handle_create_session(
     if let Some(ref proj) = project_obj {
         meta_map.push(("project", proj.clone()));
     }
+    if let Some(launch) = &group_launch {
+        for key in ["projectRun", "repoFullName"] {
+            if let Some(value) = launch.get(key).filter(|v| !v.is_null()) {
+                meta_map.push((key, value.clone()));
+            }
+        }
+    }
     if let Some((ref owner_sid, _)) = tab_owner {
         meta_map.push(("parentSessionId", json!(owner_sid)));
     } else if let Some(ref p_sid) = parsed
@@ -1570,11 +1770,14 @@ pub(super) async fn handle_create_session(
             speed_tier: parsed.speed_tier.clone(),
             plan_mode: parsed.plan_mode,
             config_option_values: parsed.config_option_values.clone(),
-            agent_role_id: parsed.agent_role_id.as_ref().map(|r| {
-                lody_mobile_projection::ClearableString {
-                    value: Some(r.clone()),
-                }
-            }),
+            agent_role_id: parsed
+                .agent_role_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| lody_mobile_projection::ClearableString {
+                    value: Some(r.to_string()),
+                }),
             mcp_server_ids: parsed.mcp_server_ids.clone(),
             billing_entitlement: None,
         };
@@ -1589,6 +1792,20 @@ pub(super) async fn handle_create_session(
             "acpSessionConfig": input_cfg,
         })
     });
+    let mut initial_mq_item = initial_mq_item;
+    if let (Some(item), Some(tid)) = (initial_mq_item.as_mut(), initial_turn_id.as_deref())
+        && let Some(intent) = sign_member_turn(
+            runtime,
+            &ws,
+            &machine_id,
+            &sid,
+            tid,
+            &item["acpSessionConfig"],
+        )
+        .await?
+    {
+        item["e2eeIntent"] = json!(intent);
+    }
     init_new_session_doc_cas(
         &doc,
         read_mode(runtime),
@@ -1788,6 +2005,23 @@ pub(super) async fn handle_control_turn(
         .map(ToOwned::to_owned)
         .or_else(|| resolve_active_turn_id_for_cancel(&root_val, &tracked_roost, &meta_fields));
 
+    if parsed.action == ControlTurnAction::Steer {
+        let out = steer_queued_input(
+            runtime,
+            &ws,
+            &sid,
+            &doc,
+            mode,
+            &root_val,
+            &meta_fields,
+            &parsed,
+            active_turn_id.as_deref(),
+        )
+        .await?;
+        drop(session_coord.refresh_session(&sid, false, true).await);
+        return encode_result("controlTurn", out);
+    }
+
     let request_id = parsed
         .request_id
         .as_deref()
@@ -1844,16 +2078,13 @@ pub(super) async fn handle_control_turn(
     }
 
     if let Some(machine_id) = trimmed_str(meta_fields.get("machineId")) {
-        let rpc_method = match parsed.action {
-            ControlTurnAction::Stop | ControlTurnAction::Cancel => "session/cancel",
-            ControlTurnAction::Steer => "session/steer",
-        };
+        // The durable `cancelRequest` above is authoritative; the RPC only wakes the daemon.
         drop(
             best_effort_feature_rpc(
                 runtime,
                 &ws,
                 &machine_id,
-                rpc_method,
+                "session/cancel",
                 json!({
                     "sessionId": sid.0,
                     "requestId": request_id,
@@ -1868,11 +2099,102 @@ pub(super) async fn handle_control_turn(
     catalog_coord.flush_after_mutation().await?;
     drop(session_coord.refresh_session(&sid, false, true).await);
 
-    let out = match parsed.action {
-        ControlTurnAction::Stop | ControlTurnAction::Cancel => ControlTurnResult::Stopped,
-        ControlTurnAction::Steer => ControlTurnResult::Applied,
+    encode_result("controlTurn", ControlTurnResult::Stopped)
+}
+
+/// Steers the queued input `messageId` into the running turn. Steering never cancels:
+/// only the daemon's `applied` answer removes the queued input, and every refusal or
+/// transport failure is reported instead of being claimed as applied.
+#[allow(clippy::too_many_arguments)]
+async fn steer_queued_input(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    doc: &loro_repo_client::DocHandle,
+    mode: loro_repo_client::ReadMode,
+    root_val: &Value,
+    meta_fields: &BTreeMap<String, Value>,
+    parsed: &ControlTurnParams,
+    active_turn_id: Option<&str>,
+) -> PortResult<ControlTurnResult> {
+    let not_applied = |reason: &str| ControlTurnResult::NotApplied {
+        reason: Some(reason.to_string()),
     };
-    encode_result("controlTurn", out)
+    let Some(message_id) = parsed
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: messageId is required to steer",
+        ));
+    };
+    let mq = root_val
+        .get("mq")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let Some(item) = mq
+        .iter()
+        .enumerate()
+        .find_map(|(i, item)| mq_item_matches_id(item, i, message_id).then_some(item))
+    else {
+        return Ok(not_applied("message_not_queued"));
+    };
+    let Some(expected_turn_id) = active_turn_id else {
+        return Ok(not_applied("no-active-turn"));
+    };
+    let machine_id = Some(parsed.machine_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| trimmed_str(meta_fields.get("machineId")))
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "machine_unavailable"))?;
+    let user_id = match trimmed_str(item.get("userId")) {
+        Some(id) => id,
+        None => require_user_id(runtime, None).await?,
+    };
+    let timestamp =
+        trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_epoch_ms(runtime)));
+    let reply = best_effort_feature_rpc(
+        runtime,
+        ws,
+        &machine_id,
+        "session/steer",
+        json!({
+            "sessionId": sid.0,
+            "expectedTurnId": expected_turn_id,
+            "userTurnId": message_id,
+            "userId": user_id,
+            "timestamp": timestamp,
+            "inputConfig": item.get("acpSessionConfig").cloned().unwrap_or_else(|| json!({})),
+        }),
+    )
+    .await?;
+    if reply.get("applied").and_then(Value::as_bool) != Some(true) {
+        let reason = trimmed_str(reply.get("disposition"))
+            .or_else(|| trimmed_str(reply.get("error")))
+            .unwrap_or_else(|| "not_applied".to_string());
+        return Ok(not_applied(&reason));
+    }
+    // The running turn now owns this input; it must not run again as a follow-up.
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, fresh) = read_session_doc_root(doc, mode).await?;
+        let Some(idx) = fresh.get("mq").and_then(Value::as_array).and_then(|mq| {
+            mq.iter()
+                .enumerate()
+                .find_map(|(i, item)| mq_item_matches_id(item, i, message_id).then_some(i))
+        }) else {
+            break;
+        };
+        let ops =
+            vec![json!({ "op": "arr_splice", "path": ["mq"], "at": idx, "del": 1, "items": [] })];
+        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
+            break;
+        }
+    }
+    Ok(ControlTurnResult::Applied)
 }
 
 pub(super) async fn handle_respond_permission(
@@ -1904,12 +2226,46 @@ pub(super) async fn handle_respond_permission(
 
     let answers_val = parsed.answers.map(Value::Object);
     let has_explicit_outcome = parsed.outcome.as_ref().is_some_and(Value::is_object);
-    let outcome_val = if let Some(explicit) = parsed.outcome.filter(|v| v.is_object()) {
-        explicit
-    } else if cancelled {
-        json!({ "outcome": "cancelled" })
+    let explicit_outcome = parsed.outcome.filter(|v| v.is_object());
+    // The answer shape follows the request it answers, so it is built once found.
+    let outcome_for = |request: &Value| -> Value {
+        if let Some(explicit) = &explicit_outcome {
+            explicit.clone()
+        } else if cancelled {
+            json!({ "outcome": "cancelled" })
+        } else {
+            build_permission_outcome(&option_id, answers_val.as_ref(), request.get("_meta"))
+        }
+    };
+    let encrypted = is_encrypted_workspace(runtime, &ws);
+    let target_machine_id = if encrypted {
+        let (_tx, meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        trimmed_str(meta.get("machineId")).unwrap_or_default()
     } else {
-        build_permission_outcome(&option_id, answers_val.as_ref())
+        String::new()
+    };
+    let sign_outcome = async |item: &Value, mut outcome: Value| -> PortResult<Value> {
+        if !encrypted {
+            return Ok(outcome);
+        }
+        let reply = runtime
+            .e2ee_engine()
+            .execute_s5_rpc(
+                SIGN_PERMISSION_RESPONSE,
+                json!({
+                    "workspaceId": ws.0,
+                    "targetMachineId": target_machine_id,
+                    "sessionId": sid.0,
+                    "requestId": request_id,
+                    "item": item,
+                    "outcome": outcome,
+                }),
+            )
+            .await?;
+        if let Some(intent) = trimmed_str(reply.get("e2eeIntent")) {
+            outcome["e2eeIntent"] = json!(intent);
+        }
+        Ok(outcome)
     };
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
@@ -1929,6 +2285,7 @@ pub(super) async fn handle_respond_permission(
         if let Some((h_idx, i_idx, existing_perm)) =
             find_loro_permission_item(history, target_entry_id, target_item_id, &request_id)
         {
+            let outcome_val = outcome_for(existing_perm);
             if let Some(existing_outcome) = existing_perm.get("outcome").filter(|v| !v.is_null()) {
                 let state = if same_permission_outcome(existing_outcome, &outcome_val) {
                     RespondPermissionResultState::Accepted
@@ -1954,7 +2311,8 @@ pub(super) async fn handle_respond_permission(
             // The daemon stores permissionRequest as a single LoroValue. Replace
             // it under the read transaction's CAS, preserving the request fields.
             let mut answered = existing_perm.clone();
-            answered["outcome"] = outcome_val.clone();
+            answered["outcome"] =
+                sign_outcome(&history[h_idx]["items"][i_idx], outcome_val).await?;
             let ops = vec![json!({
                 "op": "set",
                 "path": ["history", h_idx, "items", i_idx, "permissionRequest"],
@@ -1984,10 +2342,12 @@ pub(super) async fn handle_respond_permission(
     let (_synced, _doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
-    if let Some((assistant_id, existing_outcome)) =
+    if let Some((assistant_id, item)) =
         find_roost_permission_turn(&tracked_roost, target_entry_id, target_item_id, &request_id)
     {
-        if let Some(ref existing) = existing_outcome {
+        let request = &item["permissionRequest"];
+        let outcome_val = outcome_for(request);
+        if let Some(existing) = request.get("outcome").filter(|v| !v.is_null()) {
             let state = if same_permission_outcome(existing, &outcome_val) {
                 RespondPermissionResultState::Accepted
             } else {
@@ -1996,17 +2356,25 @@ pub(super) async fn handle_respond_permission(
             return encode_result("respondPermission", RespondPermissionResult { state });
         }
 
-        let seed_b64 = parsed
+        // Native hosts never hold a Roost writer key; the client keeps one per installation.
+        let seed_b64 = match parsed
             .writer_seed_b64
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::CapabilityUnavailable,
-                    "roost_writer_seed_required",
-                )
-            })?;
+        {
+            Some(seed) => seed.to_string(),
+            None => {
+                let reply = runtime
+                    .e2ee_engine()
+                    .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                    .await?;
+                trimmed_str(reply.get("seedB64")).ok_or_else(|| {
+                    PortError::new(PortErrorKind::Internal, "roost_writer_seed_unavailable")
+                })?
+            }
+        };
+        let seed_b64 = seed_b64.as_str();
         let owner_hex = match parsed
             .owner_hex
             .as_deref()
@@ -2016,6 +2384,7 @@ pub(super) async fn handle_respond_permission(
             Some(hex_str) => hex_str.to_string(),
             None => derive_owner_hex_from_seed(seed_b64)?,
         };
+        let outcome_val = sign_outcome(&item, outcome_val).await?;
 
         let envelope = json!({
             "lodyHistory": {
@@ -2049,22 +2418,27 @@ pub(super) async fn handle_respond_permission(
             )
             .await
             .map_err(map_client_err)?;
-        if let Some(created) = create_res.updates.first() {
-            drop(
-                roost
-                    .write_batch(
-                        vec![RoostBatchWrite::Seal {
-                            turn_id_hex: created.turn_id_hex.clone(),
-                            expected_next_seq: created.seq,
-                        }],
-                        RoostWriteBatchOpts {
-                            writer_seed_b64: seed_b64.to_string(),
-                            ..RoostWriteBatchOpts::default()
-                        },
-                    )
-                    .await,
-            );
-        }
+        // The machine reads only sealed responses, so an unsealed answer is no answer.
+        // `seq` names the create's own update; the seal is the next one.
+        let created = create_res.updates.first().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "roost permission write returned no turn",
+            )
+        })?;
+        roost
+            .write_batch(
+                vec![RoostBatchWrite::Seal {
+                    turn_id_hex: created.turn_id_hex.clone(),
+                    expected_next_seq: created.seq.saturating_add(1),
+                }],
+                RoostWriteBatchOpts {
+                    writer_seed_b64: seed_b64.to_string(),
+                    ..RoostWriteBatchOpts::default()
+                },
+            )
+            .await
+            .map_err(map_client_err)?;
         drop(catalog_coord.flush_after_mutation().await);
         drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result(
@@ -2290,22 +2664,49 @@ fn resolve_active_turn_id_for_cancel(
     trimmed_str(meta_fields.get("latestUserMsgId"))
 }
 
-fn build_permission_outcome(option_id: &str, answers: Option<&Value>) -> Value {
-    let mut map = Map::new();
-    map.insert("outcome".to_string(), json!("selected"));
-    map.insert("optionId".to_string(), json!(option_id));
-    if let Some(ans) = answers
-        && !ans.is_null()
-    {
-        map.insert("answers".to_string(), ans.clone());
-    }
-    Value::Object(map)
+/// Builds a selected outcome; question answers go where the request's provider reads
+/// them (`createAskUserQuestionPermissionOutcome`): Core `_meta.lody.elicitation`,
+/// Codex `_meta.codex.requestUserInput` (each answer a list), else Claude
+/// `_meta.claudeCode.askUserQuestion`.
+fn build_permission_outcome(
+    option_id: &str,
+    answers: Option<&Value>,
+    request_meta: Option<&Value>,
+) -> Value {
+    let mut outcome = json!({ "outcome": "selected", "optionId": option_id });
+    let Some(answers) = answers.filter(|a| a.as_object().is_some_and(|m| !m.is_empty())) else {
+        return outcome;
+    };
+    let meta = request_meta.unwrap_or(&Value::Null);
+    let lody_elicitation = meta.pointer("/lody/elicitation");
+    let is_lody = lody_elicitation.is_some_and(|e| e.get("version") == Some(&json!(1)));
+    let is_codex = !is_lody
+        && meta.get("claudeCode").is_none()
+        && meta.pointer("/codex/requestUserInput").is_some();
+    outcome["_meta"] = if is_lody {
+        json!({ "lody": { "elicitation": { "version": 1, "answers": answers } } })
+    } else if is_codex {
+        let wrapped: Map<String, Value> = answers
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let list = if v.is_array() { v.clone() } else { json!([v]) };
+                (k.clone(), json!({ "answers": list }))
+            })
+            .collect();
+        json!({ "codex": { "requestUserInput": { "answers": wrapped } } })
+    } else {
+        json!({ "claudeCode": { "askUserQuestion": { "answers": answers } } })
+    };
+    outcome
 }
 
 fn same_permission_outcome(a: &Value, b: &Value) -> bool {
     a.get("outcome") == b.get("outcome")
         && a.get("optionId") == b.get("optionId")
         && a.get("answers") == b.get("answers")
+        && a.get("_meta") == b.get("_meta")
 }
 
 // The mobile projection uses toolCallId for daemon tool calls. Older items may
@@ -2352,7 +2753,7 @@ fn find_roost_permission_turn(
     target_entry_id: Option<&str>,
     target_item_id: Option<&str>,
     request_id: &str,
-) -> Option<(String, Option<Value>)> {
+) -> Option<(String, Value)> {
     let entries = reconstruct_roost_entries(roost_turns);
     for entry in &entries {
         let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
@@ -2375,10 +2776,45 @@ fn find_roost_permission_turn(
             if let Some(perm) = item.get("permissionRequest")
                 && perm.get("requestId").and_then(Value::as_str) == Some(request_id)
             {
-                let outcome = perm.get("outcome").filter(|v| !v.is_null()).cloned();
-                return Some((entry_id.to_string(), outcome));
+                return Some((entry_id.to_string(), item.clone()));
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each agent reads question answers only from its own namespace; answers anywhere
+    // else are silently ignored and the agent sees an unanswered question.
+    #[test]
+    fn question_answers_land_where_the_requesting_agent_reads_them() {
+        let answers = json!({ "Which?": "A" });
+        let lody = json!({ "lody": { "elicitation": { "version": 1, "questions": [] } } });
+        let codex = json!({ "codex": { "requestUserInput": { "questions": [] } } });
+        let claude = json!({ "claudeCode": { "askUserQuestion": { "questions": [] } } });
+
+        let out = build_permission_outcome("allow", Some(&answers), Some(&lody));
+        assert_eq!(out["_meta"]["lody"]["elicitation"]["answers"], answers);
+        assert_eq!(out["_meta"]["lody"]["elicitation"]["version"], 1);
+        let out = build_permission_outcome("allow", Some(&answers), Some(&codex));
+        assert_eq!(
+            out["_meta"]["codex"]["requestUserInput"]["answers"]["Which?"]["answers"],
+            json!(["A"])
+        );
+        let out = build_permission_outcome("allow", Some(&answers), Some(&claude));
+        assert_eq!(
+            out["_meta"]["claudeCode"]["askUserQuestion"]["answers"],
+            answers
+        );
+        assert!(
+            out.get("answers").is_none(),
+            "answers never sit at the top level"
+        );
+
+        let plain = build_permission_outcome("allow", None, Some(&claude));
+        assert_eq!(plain, json!({ "outcome": "selected", "optionId": "allow" }));
+    }
 }

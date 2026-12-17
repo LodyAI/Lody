@@ -126,14 +126,16 @@ impl StreamsRemoteMachineRpc {
         self
     }
 
+    /// Whole-call budget, including grant acquisition, append and the machine's work.
+    /// Long machine operations get the budgets their senders use; everything else
+    /// keeps the configured default.
     fn deadline(&self, method: &str) -> Duration {
-        if matches!(
-            method,
-            "session/dispatch-turn" | "session/cancel" | "session/steer"
-        ) {
-            self.timeout.min(Duration::from_secs(3))
-        } else {
-            self.timeout
+        match method {
+            "session/fork" | "session/edit-and-resend" | "local-project/control" => {
+                Duration::from_secs(120)
+            }
+            "session/generate-title" => Duration::from_secs(70),
+            _ => self.timeout,
         }
     }
 
@@ -552,7 +554,15 @@ impl EncryptedCall {
         let response_key = derive(ContentPurpose::RpcResponse)?;
         let id_bytes = crate::util::random_bytes::<16>()?;
         let id = hex::encode(id_bytes);
-        let mut request = json!({"workspaceId":call.ws.0,"machineId":call.mid.0,"method":call.method,"params":call.params});
+        // The machine re-derives this claim from the request it decrypts.
+        let mut params = call.params.clone();
+        if let Some(intent) = engine
+            .sign_rpc_intent(call.ws, &call.mid.0, &id, call.method, &params)
+            .await?
+        {
+            params["e2eeIntent"] = json!(intent);
+        }
+        let mut request = json!({"workspaceId":call.ws.0,"machineId":call.mid.0,"method":call.method,"params":params});
         if let Some(owner) = &call.owner {
             request["ownerSessionId"] = json!(owner);
         }

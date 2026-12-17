@@ -515,13 +515,29 @@ pub fn build_creation_options(
     let labels = CatalogLabels::default();
     let chat = project_id.is_none_or(str::is_empty);
     let github = project_id.is_some_and(|p| p.starts_with("github:"));
+    // A multi-repository project group has no single root path: it launches on the
+    // machine whose copies its latest conversation resolved.
+    let group_machine_id = match project_id.and_then(|p| p.strip_prefix("group:")) {
+        Some(group_id) => Some(
+            project_group_launch_meta(meta_rows, group_id)
+                .and_then(|meta| {
+                    meta.get("machineId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|m| !m.is_empty())
+                .ok_or(CreationOptionsBuildError::ProjectUnavailable)?,
+        ),
+        None => None,
+    };
+    let group = group_machine_id.is_some();
     let target_machine_id = project_id
-        .filter(|_p| !chat && !github)
+        .filter(|_p| !chat && !github && !group)
         .and_then(|p| p.split_once(":local:").map(|(m, _)| m));
 
     let project: Option<Project> = if github {
         project_id.and_then(|p| github_project(&p[7..]))
-    } else if !chat {
+    } else if !chat && !group {
         let mut projects = project_rows(meta_rows, "meta", &labels).projects;
         if let Some(mid) = target_machine_id {
             if let Some(rows) = machine_rows.get(mid) {
@@ -538,6 +554,7 @@ pub fn build_creation_options(
     };
 
     if !chat
+        && !group
         && (project.is_none()
             || (!github && project.as_ref().is_some_and(|p| p.root_path.is_empty())))
     {
@@ -576,6 +593,9 @@ pub fn build_creation_options(
                 .as_ref()
                 .is_some_and(|p| p.machine_id != *machine_id)
         {
+            continue;
+        }
+        if group_machine_id.as_ref().is_some_and(|m| m != machine_id) {
             continue;
         }
         let recorded_by_config = index_recorded_model_options(rows, is_sensitive);
@@ -992,6 +1012,46 @@ fn find_machine_row<'a>(rows: &'a [FlockRow], keys: &[&str]) -> Option<&'a Value
             None
         }
     })
+}
+
+/// Meta fields of the most recently active conversation in project group `group_id`
+/// (`projectRun.id`), whose frozen `projectRun` a new conversation in the group reuses.
+pub fn project_group_launch_meta(
+    meta_rows: &[FlockRow],
+    group_id: &str,
+) -> Option<Map<String, Value>> {
+    let mut records: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
+    for row in meta_rows {
+        if row.key.len() != 3 || row.key[0].as_str() != Some("m") {
+            continue;
+        }
+        let (Some(room), Some(field), Some(value)) =
+            (row.key[1].as_str(), row.key[2].as_str(), row.value.as_ref())
+        else {
+            continue;
+        };
+        if room.starts_with("session-") {
+            records
+                .entry(room)
+                .or_default()
+                .insert(field.to_string(), value.clone());
+        }
+    }
+    let activity = |m: &Map<String, Value>| {
+        m.get("lastUserActivityAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    records
+        .into_values()
+        .filter(|m| {
+            m.get("isArchived") != Some(&Value::Bool(true))
+                && m.get("projectRun")
+                    .and_then(|run| run.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(group_id)
+        })
+        .max_by(|a, b| activity(a).total_cmp(&activity(b)))
 }
 
 fn metadata_agent_rows(meta_rows: &[FlockRow]) -> Vec<FlockRow> {

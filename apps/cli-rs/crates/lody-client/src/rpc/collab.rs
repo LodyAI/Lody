@@ -747,6 +747,28 @@ pub(super) async fn handle_conversation_markdown(
     )
 }
 
+/// Shareable prose of a history entry: its `text` items (a user turn falls back to its
+/// prompt). Thoughts, tool calls and attachments are not shared.
+fn share_entry_text(entry: &Value) -> String {
+    let parts: Vec<&str> = entry
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    if !parts.is_empty() {
+        return parts.join("\n\n");
+    }
+    ["/inputConfig/prompt", "/text"]
+        .iter()
+        .find_map(|ptr| entry.pointer(ptr).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string()
+}
+
 pub(super) async fn handle_conversation_share_messages(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
@@ -764,6 +786,14 @@ pub(super) async fn handle_conversation_share_messages(
     let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
     let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
 
+    // Inputs still waiting in the queue have not happened in the conversation yet.
+    let queued: std::collections::HashSet<&str> = root_val
+        .get("mq")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("userTurnId").and_then(Value::as_str))
+        .collect();
     let mut messages = Vec::new();
     for (idx, entry) in history.iter().enumerate() {
         let role = match entry.get("role").and_then(Value::as_str) {
@@ -771,11 +801,17 @@ pub(super) async fn handle_conversation_share_messages(
             Some("user") => ConversationShareMessageRole::User,
             _ => continue,
         };
-        let text = entry
-            .get("text")
+        let turn_key = match role {
+            ConversationShareMessageRole::User => entry.get("id"),
+            ConversationShareMessageRole::Assistant => entry.get("userTurnId"),
+        };
+        if turn_key
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_default();
+            .is_some_and(|id| queued.contains(id))
+        {
+            continue;
+        }
+        let text = share_entry_text(entry);
         let estimated_tokens = ((text.len() as f64) / 4.0).ceil();
         messages.push(ConversationShareMessage {
             id: entry["id"]
@@ -786,7 +822,12 @@ pub(super) async fn handle_conversation_share_messages(
             text,
             references: None,
             estimated_tokens,
-            model_name: entry["modelName"].as_str().map(ToOwned::to_owned),
+            model_name: ["/modelInfo/name", "/modelInfo/modelId", "/modelName"]
+                .iter()
+                .find_map(|ptr| entry.pointer(ptr).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             user_turn_id: entry["userTurnId"].as_str().map(ToOwned::to_owned),
         });
     }
@@ -1126,10 +1167,31 @@ pub(super) async fn handle_unlink_pull_request(
         ));
     }
     let doc_id = session_doc_id(&sid);
+    let link_field = github_pull_request_key(target_url).map(|key| format!("prLink:{key}"));
 
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
         let mut ops = Vec::new();
+        // The `prLink:` record is what the catalog and discovery honour; a newer
+        // timestamp than the previous record keeps a skewed clock from losing.
+        if let Some(field) = &link_field {
+            let previous = fields
+                .get(field)
+                .and_then(|r| r.get("t"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            #[allow(clippy::cast_precision_loss)]
+            let now = runtime.clock().now_epoch_ms().as_u64() as f64;
+            ops.push(
+                loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field(
+                    &doc_id,
+                    field,
+                    wire_value_from_json(
+                        &json!({ "k": "u", "o": "u", "t": now.max(previous + 1.0) }),
+                    )?,
+                ),
+            );
+        }
         if let Some(links) = fields.get("prLinks").and_then(Value::as_array) {
             let filtered: Vec<Value> = links
                 .iter()
@@ -1180,6 +1242,32 @@ pub(super) async fn handle_unlink_pull_request(
     ))
 }
 
+/// Case-folded canonical `https://github.com/{owner}/{repo}/pull/{n}`, the `prLink:` key.
+fn github_pull_request_key(raw: &str) -> Option<String> {
+    let rest = raw.trim();
+    let rest = rest
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &rest[8..])?;
+    let (host, path) = rest.split_once('/')?;
+    if !host.split(':').next()?.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let segs: Vec<&str> = path.split('/').collect();
+    let [owner, repo, "pull", number] = segs.as_slice() else {
+        return None;
+    };
+    let number: u64 = number
+        .chars()
+        .all(|c| c.is_ascii_digit())
+        .then(|| number.parse().ok())
+        .flatten()
+        .filter(|n| *n > 0)?;
+    (!owner.is_empty() && !repo.is_empty() && *repo != "." && *repo != "..")
+        .then(|| format!("https://github.com/{owner}/{repo}/pull/{number}").to_ascii_lowercase())
+}
+
 const READ_FILE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const LIST_DIR_LIMIT: usize = 2000;
 
@@ -1188,7 +1276,6 @@ struct ResolvedFileTarget {
     machine_id: String,
     owner_session_id: String,
     local_project_id: Option<String>,
-    e2ee_intent: Option<String>,
 }
 
 async fn resolve_file_target(
@@ -1250,18 +1337,11 @@ async fn resolve_file_target(
         ));
     }
 
-    let e2ee_intent = if runtime.is_workspace_e2ee(&ws) {
-        Some("e2ee".to_string())
-    } else {
-        None
-    };
-
     Ok(ResolvedFileTarget {
         workspace_id: ws,
         machine_id,
         owner_session_id,
         local_project_id,
-        e2ee_intent,
     })
 }
 
@@ -1285,7 +1365,8 @@ async fn forward_file_rpc(
             &req_id,
             rpc_method,
             payload,
-            target.e2ee_intent.clone(),
+            // The encrypted transport signs write-lane methods itself.
+            None,
         )
         .await?;
     Ok(reply.result)
