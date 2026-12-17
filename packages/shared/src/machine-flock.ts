@@ -2,6 +2,7 @@ import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { readPluginAnnotations } from './plugins/annotations';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
+import { normalizeRemoteRepoRef } from './git-host';
 import type { RateLimit } from 'acp-extension-core';
 import { CodexAuthProfileSchema } from './codex-auth-profile';
 import {
@@ -10,6 +11,7 @@ import {
   encodeAgentAccountProfileConfig,
   hasManagedAccountProfile,
   stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
 } from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
@@ -138,12 +140,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -946,11 +950,6 @@ const isMachineFlockBuiltinAgentOptOutRow = (
 ): row is Extract<MachineFlockRow, { key: MachineFlockBuiltinAgentOptOutKey }> =>
   row.key[0] === 'builtinAgentOptOut';
 
-const isMachineFlockSessionLaunchConfigRow = (
-  row: MachineFlockRow
-): row is Extract<MachineFlockRow, { key: MachineFlockSessionLaunchConfigKey }> =>
-  row.key[0] === 'sessionLaunchConfig';
-
 export function getMachineFlockLocalProjects(
   rows: MachineFlockRowMap
 ): Record<LocalProjectId, LocalProjectMeta> {
@@ -1032,16 +1031,21 @@ const observedAcpCapabilityEntries = new WeakMap<
 
 const withObservedModelConfigOptions = (
   entry: AcpCapabilityCacheEntry,
-  observed: Record<string, AcpConfigOptionSummary[]>
+  observed: Record<string, AcpConfigOptionSummary[]>,
+  sourceVersions: Record<string, string>
 ): AcpCapabilityCacheEntry => {
   const signature = JSON.stringify(
     Object.keys(observed)
       .sort()
-      .map((modelId) => [modelId, observed[modelId]])
+      .map((modelId) => [modelId, sourceVersions[modelId], observed[modelId]])
   );
   const cached = observedAcpCapabilityEntries.get(entry);
   if (cached?.signature === signature) return cached.merged;
-  const merged = { ...entry, observedModelConfigOptions: observed };
+  const merged = {
+    ...entry,
+    observedModelConfigOptions: observed,
+    observedModelConfigOptionSourceVersions: sourceVersions,
+  };
   observedAcpCapabilityEntries.set(entry, { signature, merged });
   return merged;
 };
@@ -1078,20 +1082,30 @@ export function getMachineFlockAcpCapabilities(
       shapes.set(JSON.stringify([row.key[1], row.key[2]]), row.value.configOptions);
     }
   }
-  const observedByKey = new Map<string, Record<string, AcpConfigOptionSummary[]>>();
+  const observedByKey = new Map<
+    string,
+    { lists: Record<string, AcpConfigOptionSummary[]>; sourceVersions: Record<string, string> }
+  >();
   for (const row of Object.values(rows)) {
     if (!isMachineFlockAcpModelConfigOptionsRow(row)) continue;
     const key = getAcpCapabilityCacheKey(row.key[1]);
     // A pointer whose shape has not synced yet is unknown, not an empty list.
     const configOptions = shapes.get(JSON.stringify([row.key[1], row.value.shape]));
     if (!capabilities[key] || !configOptions) continue;
-    const observed = observedByKey.get(key) ?? {};
-    observed[row.key[2]] = configOptions;
+    const observed = observedByKey.get(key) ?? { lists: {}, sourceVersions: {} };
+    observed.lists[row.key[2]] = configOptions;
+    observed.sourceVersions[row.key[2]] = row.value.sourceVersion;
     observedByKey.set(key, observed);
   }
   for (const [key, observed] of observedByKey) {
     const entry = capabilities[key];
-    if (entry) capabilities[key] = withObservedModelConfigOptions(entry, observed);
+    if (entry) {
+      capabilities[key] = withObservedModelConfigOptions(
+        entry,
+        observed.lists,
+        observed.sourceVersions
+      );
+    }
   }
   return capabilities;
 }
@@ -1354,17 +1368,6 @@ export function clearProviderRateLimitsFromFlock(
   return true;
 }
 
-export function getMachineFlockSessionLaunchConfig(
-  rows: MachineFlockRowMap,
-  sessionId: SessionId
-): SessionLaunchConfig | undefined {
-  const row = rows[serializeMachineFlockKey(machineFlockKeys.sessionLaunchConfig(sessionId))];
-  if (!row || !isMachineFlockSessionLaunchConfigRow(row)) {
-    return undefined;
-  }
-  return row.value;
-}
-
 export function buildSessionLaunchConfig(
   input: Partial<SessionLaunchConfig> | null | undefined
 ): SessionLaunchConfig | undefined {
@@ -1397,23 +1400,6 @@ export function buildSessionLaunchConfig(
     config.worktreeCleanup = input.worktreeCleanup;
   }
   return Object.keys(config).length > 0 ? config : undefined;
-}
-
-export function mergeSessionLaunchConfig(
-  primary: SessionLaunchConfig | undefined,
-  fallback: SessionLaunchConfig | undefined
-): SessionLaunchConfig | undefined {
-  return buildSessionLaunchConfig({
-    codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
-    accountProfile: primary?.accountProfile ?? fallback?.accountProfile,
-    profileSharedAssets: primary?.profileSharedAssets ?? fallback?.profileSharedAssets,
-    magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
-    customAcp: primary?.customAcp ?? fallback?.customAcp,
-    runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
-    env: primary?.env ?? fallback?.env,
-    worktreeSetup: primary?.worktreeSetup ?? fallback?.worktreeSetup,
-    worktreeCleanup: primary?.worktreeCleanup ?? fallback?.worktreeCleanup,
-  });
 }
 
 export function getSessionLaunchConfigLegacyFields(
@@ -1542,8 +1528,6 @@ export function writeAcpModelConfigOptionsToFlock(
     ) {
       continue;
     }
-    // Current selections are session state, not a distinct static shape.
-    // Reuse an already observed same-runtime shape even on a model's first answer.
     const content = JSON.stringify(stored);
     const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
     let shapeId = baseId;
@@ -2044,12 +2028,15 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (typeof value.standaloneVisible === 'boolean') {
     project.standaloneVisible = value.standaloneVisible;
   }
-  // A malformed remote is dropped rather than rejecting the project.
   if (
     typeof value.githubRepoFullName === 'string' &&
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
   ) {
     project.githubRepoFullName = value.githubRepoFullName;
+  }
+  const normalizedRemoteRepo = normalizeRemoteRepoRef(value.remoteRepo);
+  if (normalizedRemoteRepo) {
+    project.remoteRepo = normalizedRemoteRepo;
   }
   if (typeof value.git === 'boolean') {
     project.git = value.git;
@@ -2177,6 +2164,9 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
+  if (value.usesManagedRuntime === true) config.usesManagedRuntime = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;
@@ -2215,11 +2205,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||

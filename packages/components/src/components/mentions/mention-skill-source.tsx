@@ -139,14 +139,17 @@ export function selectSkillMentionCandidates(
     .map((item) => {
       const token = item.token.toLowerCase();
       const name = item.skill.name.toLowerCase();
+      const displayName = item.skill.displayName?.toLowerCase();
       const path = getSkillFolderPath(item).toLowerCase();
       let score = -1;
-      if (token.startsWith(query) || name.startsWith(query)) {
+      if (token.startsWith(query) || name.startsWith(query) || displayName?.startsWith(query)) {
         score = 0;
-      } else if (token.includes(query) || name.includes(query)) {
+      } else if (token.includes(query) || name.includes(query) || displayName?.includes(query)) {
         score = 1;
       } else if (path.includes(query)) {
         score = 2;
+      } else if (item.skill.description?.toLowerCase().includes(query)) {
+        score = 3;
       }
       return { item, score };
     })

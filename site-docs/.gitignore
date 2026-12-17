@@ -11,6 +11,7 @@ public/rss.xml
 public/rss-*.xml
 lib/blog-reading-time.generated.ts
 lib/docs-faq.generated.ts
+lib/views-i18n.generated.ts
 
 # Local review recordings / stills — never commit
 review-assets/

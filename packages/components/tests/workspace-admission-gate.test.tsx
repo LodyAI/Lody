@@ -184,8 +184,25 @@ describe('WorkspaceAdmissionGate', () => {
     expect(button?.textContent).toBe('Pair this device again');
     await act(async () => button!.click());
     expect(navigation.calls).toEqual([
-      { to: '/workspace/e2ee/$workspaceId', params: { workspaceId: 'workspace-1' } },
+      {
+        to: '/workspace/e2ee/$workspaceId',
+        params: { workspaceId: 'workspace-1' },
+        search: { blocked: true },
+      },
     ]);
+  });
+
+  it('explains an encrypted workspace this device cannot open offline instead of routing to control', async () => {
+    navigation.calls.length = 0;
+    fail({ errorType: 'PersonalHostError', awaitingLogin: true });
+    await render();
+    expect(text()).toContain("can't open offline on this device");
+    expect(text()).toContain('Connect to the internet');
+    expect(text()).not.toContain('workspace content');
+    expect(navigation.calls).toEqual([]);
+    const before = store.get(workspaceModeAdmissionRetryAtom);
+    await act(async () => container.querySelector('button')!.click());
+    expect(store.get(workspaceModeAdmissionRetryAtom)).toBe(before + 1);
   });
 
   it('renders an ordinary workspace under a provisional verdict without mentioning encryption', async () => {

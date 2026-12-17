@@ -1,0 +1,2 @@
+[crates.lody_mobile_uniffi.bindings.kotlin]
+rename = { "MobileClientError.Failed.message" = "detail" }

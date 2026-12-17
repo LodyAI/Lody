@@ -195,6 +195,7 @@ const HOME_SENSITIVE_SUBPATHS: readonly PathSegments[] = [
   ['.grok', 'config.toml'],
   ['.pi', 'agent', 'auth.json'],
   ['.pi', 'agent', 'models.json'],
+  ['.sorbet'],
   ['.minimax', 'auth'],
   ['.minimax', 'config.yaml'],
   ['Library', 'Application Support', 'Lody'],
@@ -331,6 +332,7 @@ const LODY_ALLOWED_DATA_SUBDIRS = new Set(['chats', 'repos', 'session-files']);
 
 const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'credentials.json',
+  'git-host-credentials.json',
   'local-identity.json',
   'desktop-local-reset.json',
   'broker.json',

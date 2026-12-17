@@ -34,30 +34,29 @@ background agents keep running
 
 ## Public browser
 
-- The public browser (`services/public-browser-service.ts`) has NO network guard:
-  no resolver check, no per-request hostname policy — only engine routing, so a
-  loopback address is refused here and sent to Managed Preview. The view is a
-  sandboxed `WebContentsView` with no preload, script injection, page capture,
-  or agent-facing tool; the only reader of what it renders is the person looking
-  at it, so it is strictly less capable than the user's own Chrome and a guard
-  protects nothing. The one it used to have blocked every fake-IP proxy user.
-  Engine routing is a check on the hostname TEXT: a public name that RESOLVES to
-  loopback (`localtest.me`) still renders here, showing this machine's loopback
-  rather than the agent's. Do not describe the split as resolution-accurate — it
-  is a routing miss, not an exposure, and closing it means resolving every
-  hostname again.
-  Two triggers require bringing a guard back, and both are about who is on the
-  other end, not about the address. A non-human READER — agent DOM access,
-  screenshots, a preload bridge — makes rendered content exfiltratable. A
-  non-human NAVIGATOR already exists: a Managed Preview page is agent-authored
-  and can post navigation requests to the panel, so `session-browser-panel.tsx`
-  refuses private-LAN destinations from page content. Keep that refusal on the
-  panel side; this process cannot tell the two sources apart.
-  The engine-routing check runs on `will-navigate` AND `will-redirect`, like
-  `installNavigationGuard` in `window.ts`: `will-navigate` does not fire for a
-  server-side 3xx, so a public page redirecting to loopback would otherwise
-  commit here and never reach Managed Preview.
-  Docked `WebContentsView` focus acquires a revocable lease from
+- `PublicBrowserService` (`services/public-browser-service.ts`) uses hostname-text
+  engine routing only (no DNS/network guard; see
+  [sessions-browser.md](../../../../../.agents/docs/sessions-browser.md)). Enforce
+  `parsePublicWebUrl` on `will-navigate` AND `will-redirect` (covering 3xx hops),
+  and keep agent-authored private-LAN refusal in `session-browser-panel.tsx`. Bring a
+  network guard back if a non-human reader (agent DOM/screenshots/preload) is ever added.
+- All public-browser views and OAuth popups share `PUBLIC_BROWSER_PARTITION`
+  (`persist:lody-public-browser`), strictly isolated from `session.defaultSession` and
+  cleared on `hard` local reset (`local-reset-service.ts`). Strip `Electron/` and `Lody*/`
+  UA tokens on that session, share `PUBLIC_BROWSER_WEB_PREFERENCES` with popups, apply
+  `will-navigate`/`will-redirect` routing to popups (`about:blank` or `public-web` only),
+  and route context-menu navigation through `goBack`/`goForward`/`reload` so
+  `navigationSequence` stays accurate.
+- `BrowserCookieImportService` (`browser-cookie-import-service.ts`) MUST NEVER access
+  macOS Keychain during `listProfiles()` and MUST NEVER return cookie plaintext over IPC.
+  Scope imports/clears via the full Public Suffix List (`tldts` with ICANN + private
+  suffixes; unregistrable/IP/bare-suffix hosts stay exact-host-only). Skip partitioned/
+  container cookies (`top_frame_site_key` / `originAttributes` non-empty), convert Firefox
+  schema >= 16 millisecond expiries to seconds, read temp WAL SQLite snapshots, verify/strip
+  Chrome v24 32B `SHA-256(host_key)` prefixes, omit `domain` on host-only cookies, and fence
+  post-import/clear reloads on view identity + `navigationSequence` + `committedUrl`. Never
+  probe Safari TCC storage or Windows Chromium `v20` App-Bound decryption.
+- Docked `WebContentsView` focus acquires a revocable lease from
   `window-shortcuts.ts` (never on detached passthrough windows), releases it on
   blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`
   before forwarding keyboard interaction signals.
@@ -130,6 +129,7 @@ Workspace custody; reset binds account/generation; recheck after lock/drain befo
 No network or proxy lookup under locks; drain before release. Bad keys allow ledger open; core repairs.
 Account turns share the barrier and lock only their directory; switch, close, cleanup, and reset hold it exclusively, draining and fencing turns without re-entry.
 Recovery keeps completed anchors; unfinished rebinding needs verified same-device admission and archived originals.
+`desktopE2eeHasWorkspaceIdentity` answers false only for `missing-binding`; an unreadable identity fails, so a vault replacement stops before reserving instead of leaving it out.
 Isolate verification/storage errors; bad input keeps readers.
 Originals precede feed/pin; compare overlaps, retain checkpoints, await history.
 Compaction failures warn only; retry after 64 records, keeping originals/pins.

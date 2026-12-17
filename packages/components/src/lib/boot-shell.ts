@@ -9,14 +9,12 @@ export const BOOT_SHELL_COLORS = {
     canvas: '0 0% 97.6%',
     sidebar: '0 0% 94.1%',
     sidebarBorder: '0 0% 81.6%',
-    frameBorder: '0 0% 85.5%',
     status: '0 0% 46.3%',
   },
   dark: {
     canvas: '220 7.3% 8%',
     sidebar: '225 7.4% 10.6%',
     sidebarBorder: '220 6.5% 18%',
-    frameBorder: '220 6.5% 18%',
     status: '214.3 3.7% 62.5%',
   },
 } as const;
@@ -34,7 +32,6 @@ ${WORKSPACE_FRAME_CSS}
 .lody-boot-shell {
   --lody-frame-left: var(--lody-frame-gutter, 4px);
   --lody-frame-canvas: hsl(${light.canvas});
-  --lody-frame-border: hsl(${light.frameBorder} / .6);
   position: fixed; inset: 0; z-index: 30; box-sizing: border-box;
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
   display: flex; overflow: hidden; background: hsl(${light.sidebar}); color: hsl(${light.status});
@@ -42,7 +39,7 @@ ${WORKSPACE_FRAME_CSS}
   opacity: 1; visibility: visible; transition: opacity 160ms ease-out, visibility 0s;
 }
 .dark .lody-boot-shell {
-  --lody-frame-canvas: hsl(${dark.canvas}); --lody-frame-border: hsl(${dark.frameBorder} / .6);
+  --lody-frame-canvas: hsl(${dark.canvas});
   background: hsl(${dark.sidebar}); color: hsl(${dark.status});
 }
 .lody-boot-shell[data-active=false] {
@@ -64,13 +61,16 @@ ${WORKSPACE_FRAME_CSS}
   position: relative; display: flex; flex: 1; min-width: 0; align-items: center; justify-content: center;
   transition: margin ${BOOT_SHELL_MOTION.durationMs}ms ${BOOT_SHELL_MOTION.easing},
     border-radius ${BOOT_SHELL_MOTION.durationMs}ms ${BOOT_SHELL_MOTION.easing},
-    border-color ${BOOT_SHELL_MOTION.durationMs}ms ease-out, box-shadow ${BOOT_SHELL_MOTION.durationMs}ms ease-out;
+    box-shadow ${BOOT_SHELL_MOTION.durationMs}ms ease-out;
+}
+.lody-boot-shell__main::after {
+  transition: opacity ${BOOT_SHELL_MOTION.durationMs}ms ease-out;
 }
 html:not([data-lody-boot-layout=workspace]) .lody-boot-shell:not([data-layout=workspace]),
 .lody-boot-shell.lody-boot-shell[data-layout=plain] { background: var(--lody-frame-canvas); }
 html:not([data-lody-boot-layout=workspace]) .lody-boot-shell:not([data-layout=workspace]) .lody-boot-shell__main,
 .lody-boot-shell.lody-boot-shell[data-layout=plain] .lody-boot-shell__main {
-  margin: 0; border-color: transparent; border-radius: 0; box-shadow: none;
+  margin: 0; border-radius: 0; box-shadow: none; --lody-frame-rim: 0;
 }
 .lody-boot-shell[data-mobile=true],
 [data-lody-boot-mobile=true] .lody-boot-shell:not([data-mobile=false]) {
@@ -80,7 +80,7 @@ html:not([data-lody-boot-layout=workspace]) .lody-boot-shell:not([data-layout=wo
 [data-lody-boot-mobile=true] .lody-boot-shell:not([data-mobile=false]) .lody-boot-shell__sidebar { width: 0; }
 .lody-boot-shell.lody-boot-shell[data-mobile=true] .lody-boot-shell__main,
 [data-lody-boot-mobile=true] .lody-boot-shell:not([data-mobile=false]) .lody-boot-shell__main {
-  margin: 0; border-color: transparent; border-radius: 0; box-shadow: none;
+  margin: 0; border-radius: 0; box-shadow: none; --lody-frame-rim: 0;
 }
 .lody-boot-shell__mark {
   display: block; width: ${BOOT_SHELL_MARK_SIZE}px; height: ${BOOT_SHELL_MARK_SIZE}px;
@@ -96,7 +96,7 @@ html:not([data-lody-boot-layout=workspace]) .lody-boot-shell:not([data-layout=wo
 @keyframes lody-boot-shell-in { from { opacity: 0; } }
 @keyframes lody-boot-shell-breathe { 50% { opacity: .5; } }
 @media (prefers-reduced-motion: reduce) {
-  .lody-boot-shell, .lody-boot-shell__sidebar, .lody-boot-shell__main { transition: none !important; }
+  .lody-boot-shell, .lody-boot-shell__sidebar, .lody-boot-shell__main, .lody-boot-shell__main::after { transition: none !important; }
   .lody-boot-shell__mark, .lody-boot-shell__status { animation: none; }
 }
 `.trim();

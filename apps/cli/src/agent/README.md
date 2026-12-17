@@ -40,7 +40,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
 - `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
-  `@sorbetai/acp@0.1.0-alpha.34` Node stdio entry with Lody's packaged Node runtime.
+  `@sorbetai/acp@0.1.0-alpha.44` Node stdio entry with Lody's packaged Node runtime.
   Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
   Desktop and SEA staging include its isolated production and peer dependency closure.
   Desktop packaging stages the target esbuild executable at its declared exact version;
@@ -57,7 +57,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
-  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
+  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.44` against the same
   `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use
@@ -366,6 +366,13 @@ telemetry cannot fail the prompt. The existing delivery contract remains in
 [usage snapshots](../../../../specs/usage-delivery.md).
 
 ### Managed runtimes
+
+For callers that opt in with `includeRuntimeUpdate`, `machine/acp-binary-status`
+returns `runtimeUpdate` only for a host-installable missing or replacement target.
+The installed `version` still identifies what a launch can use. Download progress
+comes from the shared installer, including background updates, and observing it
+does not start a download. Explicit updates reuse `machine/acp-binary-install`,
+so only the daemon's verified pin can be installed. [Download ownership](../../../../.agents/notes/implemented/bug-fix/2026-09-21-acp-auth-runtime-download.md).
 
 Codex version/archive pins come from `codex-runtime-manifest.json`, which the outer
 `mirror:agent-runtimes` operator command atomically refreshes from the exact official GitHub

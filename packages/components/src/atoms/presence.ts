@@ -1,5 +1,5 @@
 import { atom } from 'jotai';
-import { atomFamily } from 'jotai/utils';
+import { atomFamily, selectAtom } from 'jotai/utils';
 import {
   collectMachinePresenceResourcesFromPresence,
   collectOnlineMachineIdsFromPresence,
@@ -175,22 +175,29 @@ export const wakingCloudMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
   return next;
 });
 
+const resourcesEqual = (
+  a: LodyMachinePresenceResources | undefined,
+  b: LodyMachinePresenceResources | undefined
+): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.cp === b.cp &&
+    a.cc === b.cc &&
+    a.mu === b.mu &&
+    a.mt === b.mt &&
+    a.df === b.df &&
+    a.dt === b.dt
+  );
+};
+
 const resourceMapsEqual = (
   a: ReadonlyMap<MachineId, LodyMachinePresenceResources>,
   b: ReadonlyMap<MachineId, LodyMachinePresenceResources>
 ): boolean => {
   if (a.size !== b.size) return false;
   for (const [id, left] of a) {
-    const right = b.get(id);
-    if (
-      !right ||
-      left.cp !== right.cp ||
-      left.cc !== right.cc ||
-      left.mu !== right.mu ||
-      left.mt !== right.mt ||
-      left.df !== right.df ||
-      left.dt !== right.dt
-    ) {
+    if (!resourcesEqual(left, b.get(id))) {
       return false;
     }
   }
@@ -211,6 +218,14 @@ export const onlineMachineResourcesAtom = atom<
   _prevOnlineMachineResources = next;
   return next;
 });
+
+export const machinePresenceResourcesAtomFamily = atomFamily((machineId?: MachineId) =>
+  selectAtom(
+    onlineMachineResourcesAtom,
+    (resources) => (machineId ? resources.get(machineId) : undefined),
+    resourcesEqual
+  )
+);
 
 /**
  * Machines to treat as online when a surface must give a yes/no answer, currently

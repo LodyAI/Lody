@@ -1001,6 +1001,106 @@ describe('locally accepted Roost input', () => {
     expect((await h.storage.list()).map((row) => row.id)).toEqual(['first', 'second']);
   });
 
+  it('reopens input storage after an unexpected IDBDatabase close so session cancellation and writes keep working', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openedDbs: IDBDatabase[] = [];
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        openedDbs.push(req.result);
+      });
+      return req;
+    });
+
+    const h = harness({ factory, paused: true });
+    await h.storage.save(send('before-close'));
+    expect(openedDbs).toHaveLength(1);
+
+    // Case 1: browser closes the connection before `onclose` fires (sync InvalidStateError on transaction()).
+    const firstDb = openedDbs[0]!;
+    firstDb.close();
+    await h.owner.cancelSessions(['input-session' as SessionId]);
+    expect(await h.storage.list()).toEqual([]);
+    expect(openedDbs).toHaveLength(2);
+
+    // Late `onclose` from the superseded connection must not evict the healthy reopened handle.
+    firstDb.onclose?.(new Event('close'));
+    await h.storage.save(send('after-reopen'));
+    expect(openedDbs).toHaveLength(2);
+
+    // Case 2: browser delivers `onclose` proactively before the next operation.
+    const secondDb = openedDbs[1]!;
+    secondDb.close();
+    secondDb.onclose?.(new Event('close'));
+    expect((await h.storage.list()).map((row) => row.id)).toEqual(['after-reopen']);
+    expect(openedDbs).toHaveLength(3);
+  });
+
+  it('bounds closing-connection retries under persistent InvalidStateError and recovers once storage stabilizes', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    let closeOnOpenRemaining = 2;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        if (closeOnOpenRemaining > 0) {
+          closeOnOpenRemaining -= 1;
+          req.result.close();
+        }
+      });
+      return req;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    cleanup.push(() => storage.close());
+
+    await expect(storage.list()).rejects.toMatchObject({ name: 'InvalidStateError' });
+    // Failure must not stay cached: the next call opens a fresh healthy connection.
+    await storage.save(send('after-transient-storm'));
+    expect((await storage.list()).map((row) => row.id)).toEqual(['after-transient-storm']);
+  });
+
+  it('reports explicit close instead of a closing-connection error when close() races an in-flight open', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openReady = gate();
+    let releaseOpen!: () => void;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      const fakeReq = {
+        result: undefined as unknown as IDBDatabase,
+        error: null as DOMException | null,
+        onupgradeneeded: null as ((event: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((event: Event) => void) | null,
+        onerror: null as ((event: Event) => void) | null,
+        onblocked: null as ((event: Event) => void) | null,
+      };
+      req.onupgradeneeded = (event) => {
+        fakeReq.result = req.result;
+        fakeReq.onupgradeneeded?.(event);
+      };
+      req.onsuccess = (event) => {
+        fakeReq.result = req.result;
+        openReady.resolve();
+        releaseOpen = () => fakeReq.onsuccess?.(event);
+      };
+      req.onerror = (event) => {
+        fakeReq.error = req.error;
+        fakeReq.onerror?.(event);
+      };
+      return fakeReq as unknown as IDBOpenDBRequest;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    const pendingList = storage.list();
+    await openReady.promise;
+    const closing = storage.close();
+    releaseOpen();
+    await closing;
+    await expect(pendingList).rejects.toThrow('Input storage is closed');
+  });
+
   it('admits a new conversation before store acquisition and records its human receipt before owner history', async () => {
     const entered = gate(),
       release = gate(),

@@ -18,6 +18,57 @@ import {
   shouldInjectSparklePublicKey,
   sparkleInfoPlistPath
 } from './sparkle-packaging.mjs'
+import {
+  assertPackagedRustCliBinary,
+  defaultInheritEntitlementsPath,
+  isRustCliPackagingRequired,
+  signMacPackagedRustCliBinary
+} from './rust-cli-packaging.mjs'
+
+export function prepareAndVerifyPackagedRustCli({
+  packedCliDir,
+  resourcesDir,
+  platform,
+  archName,
+  entitlementsPath = defaultInheritEntitlementsPath,
+  hasSigningCredentials = hasCodeSigningCredentials(process.env),
+  hostPlatform = process.platform,
+  env = process.env,
+  fsImpl = fs,
+  spawn = spawnSync
+}) {
+  const rustCheck = assertPackagedRustCliBinary({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    arch: archName,
+    required: isRustCliPackagingRequired(env),
+    hostPlatform,
+    fsImpl,
+    spawn
+  })
+  if (rustCheck.present) {
+    console.log(`[rust-cli] verified packaged binary at ${rustCheck.binaryPath}`)
+    if ((platform === 'darwin' || platform === 'mas') && hostPlatform === 'darwin') {
+      const signInfo = signMacPackagedRustCliBinary({
+        binaryPath: rustCheck.binaryPath,
+        entitlementsPath,
+        hasSigningCredentials,
+        env,
+        fsImpl,
+        spawn
+      })
+      console.log(
+        `[rust-cli] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
+      )
+    }
+  } else {
+    console.log(
+      `[rust-cli] skipped Rust CLI binary verification for ${platform}-${archName} (not staged and LODY_REQUIRE_RUST_CLI is not set)`
+    )
+  }
+  return rustCheck
+}
 
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
 const SMOKE_TIMEOUT_MS = 120_000
@@ -180,6 +231,13 @@ export default async function afterPack(context) {
   }
   console.log(`[embedded-cli] copied runtime node_modules into ${packedCliDir}`)
 
+  const rustCheck = prepareAndVerifyPackagedRustCli({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    archName
+  })
+
   if (
     shouldAdHocSignSparkleApp({
       platform,
@@ -188,6 +246,20 @@ export default async function afterPack(context) {
   ) {
     const { adHocSignAfterPack } = await import('electron-sparkle-updater/builder')
     await adHocSignAfterPack(context)
+    if (rustCheck.present && process.platform === 'darwin') {
+      const postAdHocVerify = spawnSync(
+        'codesign',
+        ['--verify', '--strict', rustCheck.binaryPath],
+        {
+          encoding: 'utf8'
+        }
+      )
+      if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
+        throw new Error(
+          `[rust-cli] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
+        )
+      }
+    }
   }
 
   // Locale gate (Windows): Chromium loads every UI string from
@@ -243,6 +315,25 @@ export default async function afterPack(context) {
       `[embedded-cli-smoke] embedded CLI failed to start (exit ${String(result.status)}) — ` +
         `the packaged app would crash-loop on CLI autostart.\n${detail}`
     )
+  }
+
+  if (rustCheck.present) {
+    const rustSmoke = spawnSync(rustCheck.binaryPath, ['--version'], {
+      env: { ...process.env, LODY_DISABLE_SHELL_ENV: '1' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (rustSmoke.error || rustSmoke.status !== 0) {
+      const detail = [rustSmoke.error?.message, rustSmoke.stderr, rustSmoke.stdout]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[rust-cli-smoke] packaged Rust CLI failed --version (exit ${String(rustSmoke.status)}).\n${detail}`
+      )
+    }
+    console.log(`[rust-cli-smoke] packaged Rust CLI --version OK (${rustSmoke.stdout.trim()})`)
   }
 
   const roostProbe = spawnSync(
@@ -539,16 +630,15 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     'package.json',
     path.join('dist', 'stdio-cli.js'),
     path.join('dist', 'acp-service.js'),
-    path.join('dist', 'managed-worker.js'),
+    path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
-    path.join('dist', 'codemode-worker.js'),
     path.join('dist', 'plugin', 'codemode.js'),
+    path.join('dist', 'plugin', 'runtime.js'),
     path.join('node_modules', 'effect', 'package.json'),
     path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'index.js'),
     path.join('node_modules', '@anthropic-ai', 'sandbox-runtime', 'dist', 'sandbox', 'index.js'),
-    path.join('node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm'),
-    path.join('node_modules', 'quickjs-wasi', 'quickjs.wasm')
+    path.join('node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm')
   ]
   for (const relativePath of requiredPaths) {
     if (!fs.existsSync(path.join(packedSorbetDir, relativePath))) {

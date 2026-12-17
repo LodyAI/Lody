@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { createStore } from 'jotai';
+import { createStore, Provider } from 'jotai';
+import {
+  useSessionForkController,
+  type UseSessionForkControllerOptions,
+} from '../src/hooks/use-optimistic-session-fork';
+import {
+  sessionTextDraftsCache,
+  setSessionChatInputTextDraft,
+} from '../src/lib/session-text-draft-cache';
 import {
   createConversationViewFromHistory,
   createForkPreviewConversationView,
@@ -19,8 +27,15 @@ import {
 
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { MachineId, SessionHistory, SessionId, SessionMeta } from '@lody/shared';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import {
+  formatAgentSwitchedTurnId,
+  formatMessageQuote,
+  type MachineId,
+  type SessionHistory,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import { MessageRowView, SessionChatStreamView } from '../src/components/ai-gui/view';
 import { buildChatStreamItems as buildFromView } from '../src/components/ai-gui/build-chat-stream-items';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -105,6 +120,113 @@ describe('SessionForkDestinationMenu', () => {
     await act(async () => items[0]?.click());
     expect(copied).toBe(true);
   });
+  it.each([
+    ['plain text', true],
+    ['no provider boundary', false],
+    ['not finished', false],
+    ['different sender', false],
+    ['attachment', false],
+    ['quote', false],
+    ['agent switch', false],
+    ['steered', false],
+    ['busy fork', false],
+    ['queued', false],
+  ] as const)(
+    'offers a new draft at the reply before a past user message only for safe history (%s)',
+    async (example, eligible) => {
+      const sessionId = 'fork-older' as SessionId;
+      const reply = {
+        id: 'before',
+        role: 'assistant' as const,
+        finished: example !== 'not finished',
+        acpTurnId: example === 'no provider boundary' ? undefined : 'native-before',
+        items: [{ type: 'text' as const, text: 'First answer' }],
+      };
+      const quote = formatMessageQuote('Original source');
+      const question = {
+        id: 'question',
+        role: 'user' as const,
+        status: example === 'queued' ? ('pending' as const) : ('handled' as const),
+        userId: example === 'different sender' ? 'collaborator' : 'me',
+        inputConfig: example === 'steered' ? { _lodyDeliveryKind: 'steer' } : undefined,
+        items: [
+          example === 'quote'
+            ? {
+                type: 'text',
+                text: quote + '\n\nChange the example',
+                spans: [
+                  {
+                    start: 0,
+                    end: quote.length,
+                    kind: 'message_quote',
+                    quoteVersion: 1,
+                    label: '[Quote]',
+                    target: 'source-quote',
+                  },
+                ],
+              }
+            : { type: 'text', text: 'Change the example' },
+          ...(example === 'attachment'
+            ? [{ type: 'image', imageId: 'diagram', sizeBytes: 1, mimeType: 'image/png' }]
+            : []),
+        ],
+      };
+      const history = [
+        reply,
+        question,
+        ...(example === 'agent switch'
+          ? [{ id: formatAgentSwitchedTurnId('next'), role: 'system', items: [] }]
+          : []),
+        { ...reply, id: 'after', finished: true, acpTurnId: 'native-after' },
+      ].map((turn) => ({
+        ...turn,
+        timestamp: '2026-09-10T00:00:00Z',
+        fileDiff: [],
+      })) as SessionHistory[];
+      const view = createConversationViewFromHistory({
+        sessionId,
+        getHistory: () => history,
+        subscribe: () => () => {},
+      });
+      const { items } = buildFromView(view, sessionId);
+      view.dispose();
+      const drafts: unknown[][] = [];
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(SessionChatStreamView, {
+              items,
+              sessionId,
+              forkDraftUserId: 'me',
+              renderMessageRow: (props) => createElement(MessageRowView, props),
+              onCopyContext: () => {},
+              onForkLastAssistant: (...args) => {
+                drafts.push(args);
+              },
+              lastAssistantMessageId: 'after',
+              lastCompletedAssistantMessageId: 'after',
+              forkingAssistantMessageId: example === 'busy fork' ? 'after' : null,
+            }),
+            testI18n
+          )
+        )
+      );
+      const fork = container.querySelector<HTMLElement>(
+        '[data-user-message-actions] [aria-label="Fork session"]'
+      );
+      expect(fork).toBeTruthy();
+      await act(async () => fork!.click());
+      const edit = document.querySelector<HTMLElement>('[data-testid="fork-edit-draft"]');
+      expect(document.querySelector('[data-testid="fork-copy-context"]')).toBeTruthy();
+      expect(edit !== null).toBe(eligible);
+      if (edit) {
+        await act(async () => edit.click());
+        expect(drafts).toEqual([['before', 'shared', 'Change the example']]);
+      }
+      expect(history[1]?.items).toEqual(question.items);
+    }
+  );
+
   it.each([false, true])('exposes context copying for a turn (finished=%s)', async (finished) => {
     const sessionId = 'copy-stream' as SessionId;
     const history = [
@@ -165,6 +287,82 @@ describe('SessionForkDestinationMenu', () => {
 });
 
 describe('Optimistic fork preview & Send Gate helpers', () => {
+  it('seeds only the fresh tab and keeps the draft out of the fork request and original chat', async () => {
+    const source: SessionMeta = {
+      id: 'draft-source' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      userId: 'me',
+      cliType: 'builtin',
+      agentType: 'codex',
+    };
+    const opened: Array<{ id: SessionId; text: string | undefined }> = [];
+    const requests: unknown[] = [];
+    const store = createStore();
+    const runtime = {
+      requestSessionFork: async (_machineId: MachineId, request: unknown) => {
+        requests.push(request);
+        return { success: true, partial: false, warnings: [] };
+      },
+    } as unknown as UseSessionForkControllerOptions['runtime'];
+    let controller!: ReturnType<typeof useSessionForkController>;
+    function Fixture() {
+      controller = useSessionForkController({
+        rootSessionId: source.id,
+        hasRealRootMeta: true,
+        realChildAndSideSessionIds: new Set<SessionId>(),
+        runtime,
+        userId: 'me',
+        workspaceSlug: 'demo',
+        canForkSession: () => true,
+        onActivateTab: (id) => opened.push({ id, text: sessionTextDraftsCache.get(id) }),
+        onActivateSidePanel: () => {},
+        onDismissTab: () => {},
+        onDismissSidePanel: () => {},
+        onNavigateToSession: () => {},
+        t: testI18n.t,
+      });
+      return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    setSessionChatInputTextDraft(source.id, 'Unsent work');
+    try {
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <Fixture />
+          </Provider>
+        )
+      );
+      await act(async () =>
+        controller.startFork(source, 'previous', 'tab', { draft: 'Revise this question' })
+      );
+      expect(opened).toHaveLength(1);
+      const target = opened[0]!.id;
+      expect(target).not.toBe(source.id);
+      expect(opened[0]?.text).toBe('Revise this question');
+      expect(requests).toEqual([
+        {
+          sourceSessionId: source.id,
+          sourceTurnId: 'previous',
+          targetSessionId: target,
+          requestedByUserId: 'me',
+        },
+      ]);
+      setSessionChatInputTextDraft(target, 'My edits in progress');
+      await act(async () =>
+        controller.startFork(source, 'previous', 'tab', { draft: 'Old question' })
+      );
+      expect(opened).toHaveLength(1);
+      expect(sessionTextDraftsCache.get(target)).toBe('My edits in progress');
+      expect(sessionTextDraftsCache.get(source.id)).toBe('Unsent work');
+    } finally {
+      await act(async () => root.unmount());
+      setSessionChatInputTextDraft(source.id, '');
+      for (const { id } of opened) setSessionChatInputTextDraft(id, '');
+    }
+  });
+
   it('slices source history through sourceTurnId, appends origin notice, and ignores later source turns', async () => {
     const sourceSessionId = 'source-session' as SessionId;
     const targetSessionId = 'target-session' as SessionId;

@@ -346,7 +346,13 @@ export function makePersonalCloudNetwork(
     return /Could not find public function|ArgumentValidationError/.test(message);
   };
   const guard = Effect.fnUntraced(function* () {
-    if ((yield* currentAccount()) !== scope.accountId) return yield* failure('unauthorized');
+    const account = yield* currentAccount().pipe(
+      Effect.timeoutOrElse({
+        duration: requestTimeout,
+        orElse: () => Effect.fail(failure('unavailable')),
+      })
+    );
+    if (account !== scope.accountId) return yield* failure('unauthorized');
     return undefined;
   });
   const guarded = <A>(effect: Effect.Effect<A, BackendError>): Effect.Effect<A, BackendError> =>

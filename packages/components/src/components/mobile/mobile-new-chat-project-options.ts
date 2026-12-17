@@ -1,6 +1,10 @@
+import type { GitHostRepositorySummary, MachineId } from '@lody/shared';
 import { compareUnifiedProjectOptions } from '../chat/chat-landing-derived';
-import type { UnifiedProjectSelection } from '../chat/unified-project-selector';
-import type { MachineId } from '@lody/shared';
+import {
+  buildUnifiedGitLabProjectOptions,
+  getUnifiedProjectSelectionValue,
+  type UnifiedProjectSelection,
+} from '../chat/unified-project-selector';
 import type { ChatLandingDefaults } from '@/lib/chat-landing-defaults';
 import type {
   MobileProjectFolder,
@@ -54,6 +58,7 @@ export type MobileProjectOption = {
   value: string;
   label: string;
   description?: string;
+  searchText?: string;
   disabledReason?: string;
   lastUsedAt?: number;
   selection: Exclude<UnifiedProjectSelection, { kind: 'none' }>;
@@ -66,58 +71,69 @@ export function resolveMobileNewChatDefaultProject(
 ): UnifiedProjectSelection {
   if (remembered?.kind === 'none') return remembered;
   const available = options.filter((option) => !option.disabledReason);
-  const match = remembered
-    ? available.find((option) => {
-        const selection = option.selection;
-        return (
-          selection.kind === remembered.kind &&
-          (selection.kind === 'github' && remembered.kind === 'github'
-            ? selection.repoFullName === remembered.repoFullName
-            : selection.kind === 'local' && remembered.kind === 'local'
-              ? selection.machineId === remembered.machineId &&
-                selection.localProjectId === remembered.localProjectId
-              : selection.kind === 'group' && remembered.kind === 'group'
-                ? selection.projectId === remembered.projectId
-                : false)
-        );
-      })
+  const rememberedSelection = remembered as UnifiedProjectSelection | undefined;
+  const rememberedValue = rememberedSelection
+    ? getUnifiedProjectSelectionValue(rememberedSelection)
+    : null;
+  const match = rememberedValue
+    ? available.find((option) => option.value === rememberedValue)
     : [...available]
         .sort(compareUnifiedProjectOptions)
         .find((option) => option.lastUsedAt !== undefined);
-  return match?.selection ?? { kind: 'none' };
+  if (match) return match.selection;
+  return { kind: 'none' };
 }
 
 /** One recent-first list across all sources, using the desktop tie breakers. */
 export function getMobileProjectOptions(
-  input: Parameters<typeof filterMobileProjectOptions>[0]
+  input: Parameters<typeof filterMobileProjectOptions>[0] & {
+    gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
+    gitlabMachineId?: MachineId | null;
+    latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  }
 ): MobileProjectOption[] {
   const { folders, repositories, groups } = filterMobileProjectOptions(input);
   const options: MobileProjectOption[] = [
-    ...groups.map((group) => ({
-      value: `group:${group.projectId}`,
-      label: group.name,
-      description: group.availability,
-      disabledReason: group.disabledReason,
-      lastUsedAt: group.lastUsedAt,
-      selection: { kind: 'group' as const, projectId: group.projectId },
-    })),
-    ...folders.map((folder) => ({
-      value: `local:${folder.machineId}:${folder.localProjectId}`,
-      label: folder.name,
-      description: folder.rootPath,
-      lastUsedAt: folder.lastUsedAt,
-      selection: {
+    ...groups.map((group) => {
+      const selection = { kind: 'group' as const, projectId: group.projectId };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: group.name,
+        description: group.availability,
+        disabledReason: group.disabledReason,
+        lastUsedAt: group.lastUsedAt,
+        selection,
+      };
+    }),
+    ...folders.map((folder) => {
+      const selection = {
         kind: 'local' as const,
         machineId: folder.machineId,
         localProjectId: folder.localProjectId,
-      },
-    })),
-    ...repositories.map((repo) => ({
-      value: `github:${repo.fullName}`,
-      label: repo.fullName,
-      lastUsedAt: repo.lastUsedAt,
-      selection: { kind: 'github' as const, repoFullName: repo.fullName },
-    })),
+      };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: folder.name,
+        description: folder.rootPath,
+        lastUsedAt: folder.lastUsedAt,
+        selection,
+      };
+    }),
+    ...repositories.map((repo) => {
+      const selection = { kind: 'github' as const, repoFullName: repo.fullName };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: repo.fullName,
+        lastUsedAt: repo.lastUsedAt,
+        selection,
+      };
+    }),
+    ...buildUnifiedGitLabProjectOptions({
+      machineId: input.gitlabMachineId,
+      repositories: input.gitlabRepositories,
+      latestMessageAtByGitLabRepo: input.latestMessageAtByGitLabRepo,
+      query: input.query,
+    }),
   ];
   return options.sort(compareUnifiedProjectOptions);
 }

@@ -1,4 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { Provider, createStore, useStore } from 'jotai';
 import { LoroDoc } from 'loro-crdt';
 import { useEffect, useMemo, useState } from 'react';
@@ -228,12 +230,26 @@ const DemoConvertDialog: TodayConvertDialogComponent = ({
   );
 };
 
+const storyPlatform = createLocalPlatformProvider({
+  session: createStaticStore({
+    status: 'authenticated',
+    user: { id: USER, name: 'Lin Chen', email: 'lin@lody.local' },
+  }),
+  workspaces: createStaticStore({
+    status: 'ready',
+    workspaces: [{ id: 'demo-workspace', slug: 'local', name: 'Local', role: 'owner' }],
+    activeWorkspaceId: 'demo-workspace',
+  }),
+});
+
 function TodayWithConversations() {
   const store = useMemo(seedStore, []);
   return (
-    <Provider store={store}>
-      <Surface />
-    </Provider>
+    <PlatformContext.Provider value={storyPlatform}>
+      <Provider store={store}>
+        <Surface />
+      </Provider>
+    </PlatformContext.Provider>
   );
 }
 

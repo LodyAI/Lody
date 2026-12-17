@@ -538,7 +538,6 @@ export class GitCredentialBroker {
         (res) => {
           clearTimeout(timeoutId);
           resolve(res.statusCode === 200);
-          // Drain response body
           res.resume();
         }
       );

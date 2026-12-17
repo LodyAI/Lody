@@ -13,7 +13,16 @@ import {
   type AgentRole,
   type AgentRoleId,
   type MachineId,
+  getLodyMachinePresenceKey,
+  type ClientToServer,
+  type LodyPresenceInstanceId,
+  type MachineAcpBinaryProgressMessage,
+  type WorkspaceId,
 } from '@lody/shared';
+
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 
 import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
 import { MobileFastModeToggle } from '../src/components/mobile/mobile-fast-plan-toggles';
@@ -157,6 +166,125 @@ describe('MobileRunConfigSheet', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  describe('refreshing the selected Provider', () => {
+    type RefreshMessage = Extract<ClientToServer, { type: 'machine/acp-capabilities-refresh' }>;
+
+    const renderWithMachine = async (online: boolean) => {
+      const sent: RefreshMessage[] = [];
+      let reportProgress!: (index: number) => void;
+      let finish!: () => void;
+      const requestMachineAcpCapabilitiesRefresh = vi.fn(
+        (
+          message: RefreshMessage,
+          options?: { onProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+        ) =>
+          new Promise((resolve) => {
+            sent.push(message);
+            reportProgress = (index) =>
+              options?.onProgress?.({
+                type: 'machine/acp-binary-progress',
+                machineId,
+                agentType: 'codex',
+                status: 'reading-model-options',
+                configId: message.configId,
+                modelId: `model-${index}`,
+                modelName: `Model ${index}`,
+                modelIndex: index,
+                modelCount: 3,
+              });
+            // Sign-in required is returned, not thrown, and skips the Flock resync.
+            finish = () =>
+              resolve({
+                type: 'machine/acp-capabilities-refresh_response',
+                machineId,
+                configId: message.configId,
+                cliType: 'builtin',
+                agentType: 'codex',
+                success: false,
+                authRequired: true,
+              });
+          })
+      );
+      const store = createStore();
+      store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(agentConfig.id)]: agentConfig });
+      store.set(currentWorkspaceIdAtom, 'ws-test' as WorkspaceId);
+      store.set(runtimeAtom, {
+        workspaceId: 'ws-test' as WorkspaceId,
+        requestMachineAcpCapabilitiesRefresh,
+      } as unknown as WorkspaceRuntime);
+      if (online) {
+        const instanceId = 'daemon' as LodyPresenceInstanceId;
+        store.set(setLodyPresenceStatesAtom, {
+          [getLodyMachinePresenceKey(machineId, instanceId)]: {
+            kind: 'machine',
+            machineId,
+            instanceId,
+            updatedAt: Date.now(),
+          },
+        });
+      }
+      await act(async () => {
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(MobileRunConfigSheet, { ...baseProps, offerAgentRefresh: true })
+          )
+        );
+      });
+      const view = document.body;
+      const agentTrigger = () =>
+        [...view.querySelectorAll('button')].find(
+          (node) => node.getAttribute('aria-label') === 'Agent'
+        ) as HTMLElement;
+      await act(async () => agentTrigger().click());
+      const refreshOption = () =>
+        [...view.querySelectorAll('[role="dialog"] button')].find((node) =>
+          node.textContent?.includes('Refresh Codex')
+        ) as HTMLButtonElement | undefined;
+      return {
+        view,
+        sent,
+        agentTrigger,
+        refreshOption,
+        report: (i: number) => reportProgress(i),
+        finish: () => finish(),
+      };
+    };
+
+    it('reads every model of the selected Provider and shows the read on the Agent value', async () => {
+      const { sent, agentTrigger, refreshOption, report, finish } = await renderWithMachine(true);
+      const option = refreshOption();
+      expect(option).toBeDefined();
+      await act(async () => option?.click());
+
+      expect(sent).toEqual([
+        expect.objectContaining({
+          type: 'machine/acp-capabilities-refresh',
+          machineId,
+          configId: agentConfig.id,
+          force: true,
+          readModelOptions: true,
+        }),
+      ]);
+      await act(async () => report(2));
+      const status = agentTrigger().querySelector('[role="status"]');
+      expect(status?.getAttribute('aria-label')).toBe('Reading options for Model 2 (2/3)');
+      expect(status?.textContent).toContain('2/3');
+      // The Provider stays changeable during a long read.
+      expect(agentTrigger().hasAttribute('disabled')).toBe(false);
+
+      await act(async () => finish());
+      expect(agentTrigger().querySelector('[role="status"]')).toBeNull();
+    });
+
+    it('offers no refresh while the Provider machine is offline', async () => {
+      const { refreshOption, view } = await renderWithMachine(false);
+      expect(view.querySelector('[role="dialog"]')?.textContent).toContain('Codex');
+      expect(refreshOption()).toBeUndefined();
+    });
+  });
+
   const selectOption = (
     id: string,
     category: string,
@@ -184,6 +312,11 @@ describe('MobileRunConfigSheet', () => {
       selectOption('model', 'model', ['model-a', 'model-b']),
     ],
     pi: [
+      selectOption('model', 'model', ['model-a', 'model-b']),
+      selectOption('thinking', 'thought_level', ['off', 'high']),
+      selectOption('permission_mode', '_permission', ['ask', 'full-access']),
+    ],
+    'pi-legacy': [
       selectOption('model', 'model', ['model-a', 'model-b']),
       selectOption('thinking', 'thought_level', ['off', 'high']),
     ],
@@ -261,7 +394,7 @@ describe('MobileRunConfigSheet', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
   };
 
-  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin'])(
+  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin', 'pi'])(
     'retains %s permission choices across pointer-down and reopening the new-chat picker',
     async (agentType) => {
       await act(async () =>
@@ -275,10 +408,13 @@ describe('MobileRunConfigSheet', () => {
         document.querySelector<HTMLButtonElement>('button[aria-label="Run configuration"]')!.click()
       );
       // The row is named after what it resolves to: a real _permission
-      // selector keeps "Permission" (kimi/grok), builtin modes land on "Mode",
+      // selector keeps "Permission" (kimi/grok/pi), builtin modes land on "Mode",
       // and dimcode's own provider option carries the "Permission" label.
       const rowLabel =
-        agentType === 'kimi' || agentType === 'grok' || agentType === 'dimcode'
+        agentType === 'kimi' ||
+        agentType === 'grok' ||
+        agentType === 'dimcode' ||
+        agentType === 'pi'
           ? 'Permission'
           : 'Mode';
       const trigger = document.querySelector<HTMLButtonElement>(
@@ -308,11 +444,11 @@ describe('MobileRunConfigSheet', () => {
     }
   );
 
-  it('does not invent a permission picker for Pi', async () => {
+  it('does not invent a permission picker for older Pi runtimes without permission_mode', async () => {
     await act(async () =>
       root?.render(
         <Provider>
-          <NewChatHarness agentType="pi" />
+          <NewChatHarness agentType="pi-legacy" />
         </Provider>
       )
     );

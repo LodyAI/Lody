@@ -19,8 +19,8 @@ export function e2eeRpcResource(machineId: string): string {
 export const e2eeRpcRequestStream = (workspaceId: string, machineId: string) =>
   `${workspaceId}:e2ee-rpc:req:${e2eeRpcResource(machineId).slice(4)}`;
 
-/** One shared response stream per workspace signing device, never a subscription per call. */
-export function e2eeRpcResponseStream(workspaceId: string, requesterDevice: string): string {
-  if (!/^[0-9a-f]{64}$/.test(requesterDevice)) throw new Error('e2ee_rpc_signer');
-  return `${workspaceId}:e2ee-rpc:res:${requesterDevice}`;
+/** One shared response stream per ledger device ID, never a subscription per call. */
+export function e2eeRpcResponseStream(workspaceId: string, requesterDeviceId: string): string {
+  if (!/^[0-9a-f]{64}$/.test(requesterDeviceId)) throw new Error('e2ee_rpc_signer');
+  return `${workspaceId}:e2ee-rpc:res:${requesterDeviceId}`;
 }

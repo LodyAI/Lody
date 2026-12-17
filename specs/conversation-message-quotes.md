@@ -26,8 +26,13 @@ the [existing scroll contract](conversation-scroll.md).
 
 The quote is a read-only snapshot of the selected text at capture time. Preview
 shows that snapshot; later source changes do not alter it. Removal and editor
-undo/redo treat it as a unit. Source-message navigation is outside this initial
-guarantee. Switching Agent preserves the draft and interaction.
+undo/redo treat it as a unit. Activating a sent quote in a conversation scrolls
+to the matching earlier passage (reverse-matched without extra wire metadata) and
+highlights it transiently, expanding folded work when needed; when the origin is
+unavailable, a read-only snapshot dialog/sheet opens instead of expanding inline
+inside the bubble. Exported share images render valid quote spans as expanded
+leading-bar Markdown blocks and non-quote mentions as static labels. Switching
+Agent preserves the draft and interaction.
 
 Accepted authored history retains full text and validated quote display metadata.
 Lody draft restoration and supported edit/resend restore quote units. This does
@@ -60,7 +65,8 @@ Sending places the composer text first, then each card's quote block followed by
 its comment, in the same versioned text and quote spans Web sends, so either client
 renders and restores the other's messages. Native restoration reads text before the
 first quote as composer text and the text after each quote as that card's comment.
-Native history renders authored quotes as blocks that open the full snapshot.
+Native history renders authored quotes as blocks that jump to and highlight the
+matching earlier passage, opening the full snapshot sheet when unavailable.
 
 ## Evidence and acceptance
 

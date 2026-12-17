@@ -8,6 +8,7 @@ import {
   toggleTaskOwnerSelection,
   isSessionVisibleToUser,
   isSessionEditableToUser,
+  isSessionMachineAvailable,
   getSessionOwnerAccessReason,
   isSessionReadShared,
   resolveSessionVisibilityState,
@@ -430,5 +431,85 @@ describe('task owner filter', () => {
     expect(
       toggleTaskOwnerSelection({ scope: 'team', memberIds: ['me', 'alice'] }, 'alice', 'me')
     ).toEqual({ scope: 'my', memberIds: [] });
+  });
+});
+
+describe('shared workspace Cloud Machine local-project policy', () => {
+  it('allows local-project sessions on open-local-project machines without per-project visibility rows', () => {
+    const cloudMachine = 'cloud-machine-1' as MachineId;
+    const session = {
+      id: 'cloud-local-session',
+      machineId: cloudMachine,
+      userId: 'teammate',
+      project: { kind: 'local' as const, localProjectId: p1 },
+    };
+    const visibleMachines = new Set<MachineId>([cloudMachine]);
+    const emptyProjects = new Set<string>();
+    const openMachines = new Set<MachineId>([cloudMachine]);
+
+    // Without openLocalProjectMachineIds, non-owned machines stay default-deny per project.
+    expect(isSessionEditableToUser(session, visibleMachines, emptyProjects, 'me')).toBe(false);
+    expect(isSessionMachineAvailable(session, visibleMachines, emptyProjects)).toBe(false);
+
+    // With verified openLocalProjectMachineIds, local-project sessions are editable and visible.
+    expect(
+      isSessionEditableToUser(
+        session,
+        visibleMachines,
+        emptyProjects,
+        'me',
+        new Set(),
+        openMachines
+      )
+    ).toBe(true);
+    expect(isSessionMachineAvailable(session, visibleMachines, emptyProjects, openMachines)).toBe(
+      true
+    );
+    expect(
+      resolveSessionVisibilityState(session, visibleMachines, emptyProjects, {
+        currentUserId: 'me',
+        openLocalProjectMachineIds: openMachines,
+      })
+    ).toBe('visible');
+    expect(
+      filterSessionsByVisibility(
+        [session],
+        visibleMachines,
+        emptyProjects,
+        false,
+        'me',
+        false,
+        new Set(),
+        undefined,
+        undefined,
+        'ws_1',
+        openMachines
+      ).map((row) => row.id)
+    ).toEqual(['cloud-local-session']);
+
+    // Defense-in-depth: machine must still be present in visibleMachineIds.
+    expect(
+      isSessionEditableToUser(session, new Set(), emptyProjects, 'me', new Set(), openMachines)
+    ).toBe(false);
+    expect(isSessionMachineAvailable(session, new Set(), emptyProjects, openMachines)).toBe(false);
+
+    // Owner assignment accepts teammates on a shared Cloud Machine without per-project rows.
+    const machineMap = new Map([
+      [
+        cloudMachine,
+        {
+          machineId: cloudMachine,
+          ownerUserId: 'svc_ws_ws_1',
+          sharedWithTeam: true,
+          updatedAt: 100,
+        },
+      ],
+    ]);
+    expect(getSessionOwnerAccessReason(session, 'me', machineMap, new Map())).toBe(
+      'projectNotShared'
+    );
+    expect(getSessionOwnerAccessReason(session, 'me', machineMap, new Map(), openMachines)).toBe(
+      null
+    );
   });
 });

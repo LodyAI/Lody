@@ -1,4 +1,5 @@
-import { lazy, Suspense, useRef, type ComponentProps } from 'react';
+import { lazyWorkspaceLayout } from './startup-assets';
+import { Suspense, useRef, type ComponentProps } from 'react';
 import { BootShell } from './boot-shell';
 import type { MainLayout } from './main-layout';
 
@@ -25,7 +26,7 @@ export function preloadMainLayout() {
   ));
 }
 
-const LazyMainLayout = lazy(preloadMainLayout);
+const LazyMainLayout = lazyWorkspaceLayout(preloadMainLayout);
 
 export function PreloadedMainLayout(props: ComponentProps<typeof MainLayout>) {
   // React.lazy first encounters even a previously fulfilled native Promise as

@@ -1,7 +1,7 @@
 import { control, radius as sharedRadius, text as type } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useCallback, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -29,7 +29,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import { shouldShowQueuedItemSteer } from './queued-message-steer';
+import { resolveQueuedItemPrimaryAction, shouldShowQueuedItemSteer } from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -310,6 +310,7 @@ export type QueuedRowPendingEdit = {
   error?: string;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 };
 
@@ -612,6 +613,11 @@ function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
           <Menu.Item icon={Send} onClick={pendingEdit.onRetry}>
             {t('sessions.retryPendingSend')}
           </Menu.Item>
+          {pendingEdit.onEdit ? (
+            <Menu.Item icon={Pencil} onClick={pendingEdit.onEdit}>
+              {t('sessions.editPendingSend')}
+            </Menu.Item>
+          ) : null}
           <Menu.Item icon={Trash2} tone="destructive" onClick={pendingEdit.onCancel}>
             {t('sessions.messageQueue.discardEdit', 'Discard this edit')}
           </Menu.Item>
@@ -676,6 +682,13 @@ function HeldStatus({ props }: { props: MessageQueueRowProps }) {
             ariaLabel={t('sessions.retryPendingSend')}
             onClick={pendingEdit.onRetry}
           />
+          {pendingEdit.onEdit ? (
+            <IconAction
+              icon={Pencil}
+              label={t('sessions.editPendingSend')}
+              onClick={pendingEdit.onEdit}
+            />
+          ) : null}
           <IconAction
             icon={X}
             label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}
@@ -772,6 +785,26 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
   });
 
+  const primaryAction = resolveQueuedItemPrimaryAction({
+    sendWhileIdle: props.sendWhileIdle === true,
+    nativeSteerAvailable,
+  });
+  const primaryActionText =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guideAction', 'Steer')
+        : t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+  const primaryActionAriaLabel =
+    primaryAction === 'send'
+      ? primaryActionText
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
+        : t(
+            'sessions.messageQueue.interruptAndSend',
+            'Interrupt the active response and send this message'
+          );
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -788,9 +821,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           <Menu.Content align="end" width="compact">
             {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {props.sendWhileIdle
-                  ? t('sessions.messageQueue.sendAction', 'Send')
-                  : t('sessions.messageQueue.guideAction', 'Steer')}
+                {primaryActionText}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -836,19 +867,13 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       {steer ? (
         <button
           type="button"
-          aria-label={
-            props.sendWhileIdle
-              ? t('sessions.messageQueue.sendAction', 'Send')
-              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
-          }
+          aria-label={primaryActionAriaLabel}
           {...stylex.props(queueSurface.steer)}
           onClick={() => {
             void onSteer(item);
           }}
         >
-          {props.sendWhileIdle
-            ? t('sessions.messageQueue.sendAction', 'Send')
-            : t('sessions.messageQueue.guideAction', 'Steer')}
+          {primaryActionText}
         </button>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />

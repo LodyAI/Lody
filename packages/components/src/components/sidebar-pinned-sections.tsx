@@ -258,6 +258,36 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     return handlers;
   }, [listProps.isMobile, onDropItem, sectionHeads]);
 
+  const labelsBySection = useMemo(() => {
+    const map = new Map<
+      string | null,
+      { heading: string; emptyTitle: string; emptyDescription: string }
+    >();
+    for (const section of sectionHeads) {
+      map.set(section.id, {
+        heading: section.id === null ? defaultLabel : section.name,
+        emptyTitle,
+        emptyDescription,
+      });
+    }
+    return map;
+  }, [defaultLabel, emptyDescription, emptyTitle, sectionHeads]);
+
+  const toggleBySection = useMemo(() => {
+    const handlers = new Map<string | null, (() => void) | undefined>();
+    for (const section of sectionHeads) {
+      handlers.set(
+        section.id,
+        section.id === null
+          ? onToggleDefault
+          : onToggleSection
+            ? () => onToggleSection(section.id!)
+            : undefined
+      );
+    }
+    return handlers;
+  }, [onToggleDefault, onToggleSection, sectionHeads]);
+
   // ---- Drag and drop (dnd-kit): rows within and across sections, and sections.
   const canDragRows = Boolean(onDropItem) && !listProps.isMobile;
   const onMoveSection = actions?.onMoveSection;
@@ -572,9 +602,15 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
             const action = index === 0 ? headerAction : undefined;
             const hiddenCount = collapsed ? 0 : (hiddenCounts?.[sectionKey] ?? 0);
             const settleSectionItem = !isDefault ? onSettleSectionItem : undefined;
+            const sectionSelectedItemId =
+              listProps.selectedItemId &&
+              items.some((item) => item.id === listProps.selectedItemId)
+                ? listProps.selectedItemId
+                : null;
             const list = (renderHeader?: (header: ReactElement) => ReactNode) => (
               <SidebarUpdatedSessionList
                 {...listProps}
+                selectedItemId={sectionSelectedItemId}
                 renderHeader={renderHeader}
                 onDropPinnedSession={headerOnly ? undefined : dropBySection.get(sectionId)}
                 // Same gap between sections as between the sidebar's other groups.
@@ -593,17 +629,9 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
                 onSettleItem={settleSectionItem}
                 showStatusActions={Boolean(settleSectionItem)}
                 showPinnedIcon={false}
-                labels={{ heading: label, emptyTitle, emptyDescription }}
+                labels={labelsBySection.get(sectionId)}
                 collapsedBuckets={collapsed ? COLLAPSED : undefined}
-                onToggleBucket={
-                  headerOnly
-                    ? undefined
-                    : isDefault
-                      ? onToggleDefault
-                      : sectionId && onToggleSection
-                        ? () => onToggleSection(sectionId)
-                        : undefined
-                }
+                onToggleBucket={headerOnly ? undefined : toggleBySection.get(sectionId)}
                 toggleBucketLabel={label}
                 headerMenu={menu}
                 headerAction={action}

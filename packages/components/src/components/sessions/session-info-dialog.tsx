@@ -10,7 +10,7 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { toast } from '@/lib/toast';
 import { Menu } from '@/ui/menu';
@@ -20,7 +20,7 @@ import {
   getSessionSharingLabel,
   type SessionSharingTranslator,
 } from '@/components/session-sharing';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 
 /**
  * Owner-transfer state for the session info dialog. Only resolved on
@@ -38,6 +38,7 @@ export type SessionOwnerMenuState = {
 };
 
 export type SessionInfoPullRequest = {
+  url: string;
   number: number | null;
   status: PrStatus;
   onOpen: () => void;
@@ -133,6 +134,7 @@ export function SessionInfoDialog({
   owner,
   t,
 }: SessionInfoDialogProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const copyLabel = t('sessions.infoCard.copy', 'Copy');
   const copyButton = (value: string, label: string, copiedMessage: string) => (
     <Button
@@ -154,7 +156,15 @@ export function SessionInfoDialog({
 
   const showBaseBranch = Boolean(baseBranch && baseBranch !== currentBranch);
   const branch = currentBranch || baseBranch || '';
-  const prMeta = pullRequest ? (PR_STATUS_META[pullRequest.status] ?? PR_STATUS_META.open) : null;
+  const prPresentation = pullRequest ? resolveGitHostPresentationFromUrl(pullRequest.url) : null;
+  const prMeta =
+    pullRequest && prPresentation ? prPresentation.getStatusVisual(pullRequest.status) : null;
+  const prRefLabel =
+    pullRequest && prPresentation
+      ? pullRequest.number != null
+        ? prPresentation.formatNumber(pullRequest.number)
+        : prPresentation.shortLabel
+      : null;
   const ownerMember = owner?.members.find((member) => member.userId === owner.ownerUserId);
 
   return (
@@ -208,19 +218,27 @@ export function SessionInfoDialog({
               </span>
             </InfoRow>
           ) : null}
-          {pullRequest && prMeta ? (
-            <InfoRow label={t('sessions.infoCard.pullRequest', 'Pull request')}>
+          {pullRequest && prMeta && prPresentation && prRefLabel ? (
+            <InfoRow
+              label={
+                prPresentation.kind === 'gitlab'
+                  ? t('sessions.infoCard.mergeRequest', 'Merge request')
+                  : t('sessions.infoCard.pullRequest', 'Pull request')
+              }
+            >
               <Button
                 variant="link"
                 onClick={() => {
                   onOpenChange(false);
                   pullRequest.onOpen();
                 }}
-                aria-label={`${t('sessions.pr.openTab', 'Open pull request')}${
-                  pullRequest.number != null ? ` #${pullRequest.number}` : ''
-                }`}
+                aria-label={`${
+                  prPresentation.kind === 'gitlab'
+                    ? t('sessions.pr.openMr', 'Open merge request')
+                    : t('sessions.pr.openTab', 'Open pull request')
+                }${pullRequest.number != null ? ` ${prRefLabel}` : ''}`}
               >
-                {pullRequest.number != null ? `#${pullRequest.number}` : 'PR'}
+                {prRefLabel}
               </Button>
               <span {...stylex.props(styles.secondary)}>
                 {t(prMeta.labelKey, prMeta.labelFallback)}

@@ -53,8 +53,8 @@ function value(r: ReturnType<typeof random>, depth: number): unknown {
     return new Uint8Array(length).map(() => r.int(256));
   }
   if (pick === 3) return [null, true, false][r.int(3)];
-  if (pick === 4) return r.next() < 0.5 ? -1 - r.int(5) : 1.5; // never valid
-  if (pick === 5) return r.next() < 0.5 ? 'text' : undefined; // never valid
+  if (pick === 4) return r.next() < 0.5 ? -1 - r.int(5) : 1.5;
+  if (pick === 5) return r.next() < 0.5 ? 'text' : undefined;
   const length = r.next() < 0.1 ? 30 + r.int(8) : r.int(5);
   return Array.from({ length }, () => value(r, depth + 1));
 }

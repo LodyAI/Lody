@@ -1,14 +1,9 @@
 import { atom } from 'jotai';
 import {
+  importMagpieToMachine,
   isMagpieImportLink,
   parseMagpieImportLink,
-  magpieProviderSettings,
   machineSupportsProtocolCapability,
-  supportsBuiltinProviderSetup,
-  getMachineFlockDocId,
-  readMachineFlockRowsFromFlock,
-  getMachineFlockAgentConfigs,
-  getMachineFlockProviderSetups,
   type MagpieImport,
   type MagpieTarget,
   type AgentConfigId,
@@ -16,12 +11,6 @@ import {
 import { localMachineIdAtom, localCliStartingAtom } from './local-probe';
 import { activeWorkspaceRuntimeAtom } from './runtime';
 import { getMachineMetaMapAtom } from './machines';
-import {
-  cmdCreateAgentConfigAtom,
-  cmdCreateProviderSetupAtom,
-  getAllAgentConfigAtom,
-  getAllProviderSetupsAtom,
-} from './agents';
 
 export type PendingMagpieImport = MagpieImport & {
   id: string;
@@ -80,45 +69,20 @@ export const importMagpieProvidersAtom = atom(
       throw new Error('This machine does not support Pi');
     set(magpieImportRunningAtom, true);
     try {
-      const handle = await runtime.repo.openFlockDoc(
-        getMachineFlockDocId(runtime.workspaceId, machineId)
-      );
-      for (const target of targets) {
-        if (
-          get(localMachineIdAtom) !== machineId ||
-          get(activeWorkspaceRuntimeAtom) !== runtime ||
-          get(pendingMagpieImportAtom)?.id !== request.id
-        )
-          throw new Error('Import context changed');
-        const settings = magpieProviderSettings(target, request.gatewayUrl);
-        const rows = readMachineFlockRowsFromFlock(handle.flock);
-        const known = [
-          ...get(getAllAgentConfigAtom),
-          ...get(getAllProviderSetupsAtom).map((task) => task.config),
-          ...Object.values(getMachineFlockAgentConfigs(rows)),
-          ...Object.values(getMachineFlockProviderSetups(rows)).map((task) => task.config),
-        ];
-        // Reopening a link and retrying a partial write must never duplicate or edit existing providers.
-        if (
-          known.some(
-            (c) =>
-              c.machineId === machineId &&
-              c.cliType === 'builtin' &&
-              c.agentType === settings.agentType &&
-              c.magpieGatewayUrl === request.gatewayUrl
+      await importMagpieToMachine({
+        machineId,
+        request: { ...request, targets },
+        control: async (operation) => {
+          if (
+            get(localMachineIdAtom) !== machineId ||
+            get(activeWorkspaceRuntimeAtom) !== runtime ||
+            get(pendingMagpieImportAtom)?.id !== request.id
           )
-        )
-          continue;
-        const config = {
-          ...settings,
-          description: undefined,
-          id: request.configIds[target],
-          machineId,
-        };
-        if (supportsBuiltinProviderSetup(config.agentType))
-          await set(cmdCreateProviderSetupAtom, config);
-        else await set(cmdCreateAgentConfigAtom, config);
-      }
+            throw new Error('Import context changed');
+          return await runtime.requestMachineAgentConfig(machineId, operation);
+        },
+        newId: (target) => request.configIds[target],
+      });
       if (get(pendingMagpieImportAtom)?.id === request.id) set(pendingMagpieImportAtom, null);
     } finally {
       set(magpieImportRunningAtom, false);

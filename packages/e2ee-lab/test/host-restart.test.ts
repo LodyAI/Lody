@@ -139,7 +139,7 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
                 path: join(directory, 'owner-keys.sqlite'),
                 mode: 'create',
                 genesis: genesis.genesis,
-                recipient: owner.publicKey,
+                recipient: owner.deviceId,
                 ledger,
                 protector: labSyntheticProtector,
               });
@@ -909,7 +909,7 @@ it('admits, rekeys and revokes cloud machines through the real host, then commit
                 path: files.keysPath,
                 mode: 'create',
                 genesis: anchor,
-                recipient: owner.publicKey,
+                recipient: owner.deviceId,
                 ledger,
                 protector: labSyntheticProtector,
               });

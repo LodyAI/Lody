@@ -2372,7 +2372,6 @@ export class SessionDispatchWatcher {
     return (
       await resolveSessionLaunchConfig({
         workspaceDocument: this.deps.workspaceDocument,
-        workspaceId: this.deps.workspaceId,
         machineId: this.deps.machineId,
         sessionId: meta.id,
         sessionMeta: meta,

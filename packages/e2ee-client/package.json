@@ -16,6 +16,7 @@
     "./member": "./src/member.ts",
     "./errors": "./src/errors.ts",
     "./maintenance": "./src/maintenance.ts",
+    "./open-key-round": "./src/open-key-round.ts",
     "./recovery-restore": "./src/recovery-restore.ts",
     "./recovery-password": "./src/recovery-password.ts",
     "./recovery-locator": "./src/recovery-locator.ts",

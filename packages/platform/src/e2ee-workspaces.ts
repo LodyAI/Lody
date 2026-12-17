@@ -154,7 +154,10 @@ export interface E2eeManagementState {
   readonly updateInProgress?: boolean;
   readonly recoveryIssue?: 'candidate-unavailable';
   readonly devices: readonly {
+    /** Transport public key: the handle revoke commands take. Never shown as the device ID. */
     key: string;
+    /** Ledger deviceId, lowercase hex: what people see and what device notes are keyed by. */
+    deviceId?: string;
     kind: 'personal' | 'machine' | 'recovery';
     /** Account display lookup key derived from this device's verified ledger member. */
     cryptoUserId?: string;
@@ -341,10 +344,13 @@ export interface E2eeWorkspaceRuntime
   account(options?: {
     token?: string;
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
-  beginRemoteMachinePairing?(
-    workspaceId: string
-  ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }
+  /** `payload` is the encoded command for `lody machine pair --offer` or the installer's
+   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored. */
+  beginRemoteMachinePairing?(workspaceId: string): Promise<
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      command: string;
+      payload: string;
+    }
   >;
   inspectRemoteMachinePairing?(
     workspaceId: string,
@@ -365,9 +371,13 @@ export interface E2eeWorkspaceRuntime
     pairingSessionId: string
   ): Promise<import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2>;
   /** Prepare public same-user machine evidence; this never admits the device. */
-  prepareLocalAgent?(
-    workspaceId: string
-  ): Promise<{ pairingSessionId: string; protection: 'os-keystore' | 'file'; admitted: boolean }>;
+  prepareLocalAgent?(workspaceId: string): Promise<{
+    pairingSessionId: string;
+    protection: 'os-keystore' | 'file';
+    admitted: boolean;
+    /** The machine's ledger deviceId, lowercase hex. */
+    deviceId?: string;
+  }>;
   /** Explicit approval only; retries reconcile the persisted original ledger record. */
   admitLocalAgent?(
     workspaceId: string,

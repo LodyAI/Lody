@@ -238,6 +238,8 @@ const resolveRuntimeEagerSyncSurface = (): EagerSyncSurface => {
 const deferredDocMetaSubscriptionAtom = atom(undefined);
 
 export function RuntimeProvider({ children }: { children: ReactNode }) {
+  const router = useRouter({ warn: false });
+  const startup = router?.options?.context?.startupAssets;
   const platform = usePlatform();
   const [keyUpdateWorkspace, setKeyUpdateWorkspace] = useState<string | null>(null);
   const [keyReceptionWait, setKeyReceptionWait] = useState<RuntimeKeyReceptionWait | null>(null);
@@ -542,11 +544,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       !accountId ||
       !workspaceSlug ||
       runtimeInitFailure?.workspaceSlug !== workspaceSlug ||
-      runtimeInitFailure.errorType !== WorkspaceModeAdmissionTimeoutError.name
+      (runtimeInitFailure.errorType !== WorkspaceModeAdmissionTimeoutError.name &&
+        !runtimeInitFailure.awaitingLogin)
     )
       return undefined;
-    let previousStatus = platform.identity.session.get().status;
-    const unsubscribe = platform.identity.session.subscribe(() => {
+    let previousStatus = runtimeInitFailure.awaitingLogin
+      ? 'loading'
+      : platform.identity.session.get().status;
+    const onSession = () => {
       const current = platform.identity.session.get();
       if (
         previousStatus !== 'authenticated' &&
@@ -555,7 +560,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       )
         retryAdmission((value) => value + 1);
       previousStatus = current.status;
-    });
+    };
+    const unsubscribe = platform.identity.session.subscribe(onSession);
+    if (runtimeInitFailure.awaitingLogin) onSession();
     const onOnline = () => retryAdmission((value) => value + 1);
     window.addEventListener('online', onOnline);
     return () => {
@@ -902,6 +909,50 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
     let nativeLedgerStatus: import('@lody/platform').E2eeRuntimeStatus | undefined;
     let unsubscribeNativeLedger: (() => void) | undefined;
+    let unsubscribeNativeSession: (() => void) | undefined;
+    let nativeRefreshOwed = false;
+    const subscribeNativeLedger = () => {
+      if (unsubscribeNativeLedger || !platform.e2eeWorkspaces?.subscribeLedgerHead) return;
+      try {
+        unsubscribeNativeLedger = platform.e2eeWorkspaces.subscribeLedgerHead(
+          { workspaceId: effectiveWorkspaceId },
+          (head) => {
+            const local = nativeLedgerStatus;
+            if (
+              disposed ||
+              retired ||
+              !nativeLease ||
+              !local ||
+              head.workspaceId !== effectiveWorkspaceId ||
+              head.genesisHash !== local.genesisHash
+            )
+              return;
+            if (
+              head.checkpoint.length > local.length ||
+              (head.checkpoint.length === local.length &&
+                head.checkpoint.headHash !== local.headHash)
+            )
+              refreshNative();
+          },
+          () => {}
+        );
+      } catch {
+        // Hints are optional; ordinary refresh remains available.
+      }
+    };
+    const resumeNativeNetwork = () => {
+      const session = platform.identity.session.get();
+      if (
+        disposed ||
+        retired ||
+        !nativeLease ||
+        session.status !== 'authenticated' ||
+        session.user.id !== accountId
+      )
+        return;
+      subscribeNativeLedger();
+      if (nativeRefreshOwed) refreshNative();
+    };
     const matchesNativeIdentity = (status: import('@lody/platform').E2eeRuntimeStatus) => {
       if (
         localIdentity &&
@@ -955,6 +1006,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (!native) return Promise.resolve();
       const leased = nativeLease;
       let refreshError: unknown = null;
+      nativeRefreshOwed = false;
       const pending = native
         .refresh(leased, {
           keyMode: !nativeHasUsableKey && workspaceRuntime === null ? 'full' : 'none',
@@ -968,6 +1020,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             return;
           }
           refreshError = error;
+          nativeRefreshOwed = true;
           // Reception failure stays retryable. Local edits remain intact; new
           // seals still require the verified current epoch key.
           try {
@@ -1066,6 +1119,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // Optional hint cleanup cannot prevent the reader and runtime from closing.
       }
       unsubscribeNativeLedger = undefined;
+      unsubscribeNativeSession?.();
+      unsubscribeNativeSession = undefined;
       const pending = (async () => {
         // Fence the native reader while independent renderer cleanup starts.
         // A stuck native call must reach its bounded close; awaiting the content
@@ -1256,6 +1311,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
 
     const retryContentAdmission = () => {
+      if (requiresAdmission) return;
       if (!modeCloud || !accountId || disposed || retired || verifiedOrdinary) return;
       void waitForContentAdmission(initializationAbort.signal).catch(() => {});
     };
@@ -1348,6 +1404,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               nativeLeasePreallocated = true;
             }
             runtimeModulePromise = import('./create-workspace-runtime');
+            // Observe an early rejection while opening the workspace. Only
+            // consuming the module below makes it a required import.
+            void runtimeModulePromise.catch(() => {});
             const status = await native.open(
               effectiveWorkspaceId,
               undefined,
@@ -1361,34 +1420,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeResource = { ...targetNative, signingPublicKey: status.signingPublicKey };
             if (disposed || retired) return;
             nativeLedgerStatus = status;
-            if (platform.e2eeWorkspaces?.subscribeLedgerHead) {
-              try {
-                unsubscribeNativeLedger = platform.e2eeWorkspaces.subscribeLedgerHead(
-                  { workspaceId: effectiveWorkspaceId },
-                  (head) => {
-                    const local = nativeLedgerStatus;
-                    if (
-                      disposed ||
-                      retired ||
-                      !nativeLease ||
-                      !local ||
-                      head.workspaceId !== effectiveWorkspaceId ||
-                      head.genesisHash !== local.genesisHash
-                    )
-                      return;
-                    if (
-                      head.checkpoint.length > local.length ||
-                      (head.checkpoint.length === local.length &&
-                        head.checkpoint.headHash !== local.headHash)
-                    )
-                      refreshNative();
-                  },
-                  () => {}
-                );
-              } catch {
-                // Hints are optional; ordinary refresh remains available.
-              }
-            }
+            subscribeNativeLedger();
+            unsubscribeNativeSession = platform.identity.session.subscribe(resumeNativeNetwork);
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
@@ -1509,8 +1542,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // module is statically reachable from the root route, so the workspace
         // runtime stack loads only once a workspace runtime is actually needed.
         markTodayWindowBoot('runtime-start');
-        const { createWorkspaceRuntime } = await (runtimeModulePromise ??
-          import('./create-workspace-runtime'));
+        let runtimeModule: typeof import('./create-workspace-runtime');
+        try {
+          runtimeModule = await (runtimeModulePromise ?? import('./create-workspace-runtime'));
+        } catch (error) {
+          if (!disposed && !retired && startup)
+            await startup.recover(error, initializationAbort.signal);
+          throw error;
+        }
+        const { createWorkspaceRuntime } = runtimeModule;
         markTodayWindowBoot('runtime-module');
         workspaceRuntime = await createWorkspaceRuntime({
           content: encryptedAccess?.content ?? { mode: 'plaintext' },
@@ -1518,7 +1558,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             ? { waitForContentAdmission }
             : {}),
           ...(encryptedAccess
-            ? { e2ee: encryptedAccess.e2ee, e2eeLocalIdentity: localIdentity }
+            ? {
+                e2ee: encryptedAccess.e2ee,
+                e2eeLocalIdentity: localIdentity,
+                ...(nativeLedgerStatus?.deviceId
+                  ? { e2eeDeviceId: nativeLedgerStatus.deviceId }
+                  : {}),
+              }
             : {}),
           signal: initializationAbort.signal,
           accountId,
@@ -1623,7 +1669,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           setContentMode(null);
           setRuntimeInitFailure(modeAdmissionFailure(error));
         } else {
-          setRuntimeInitFailure({ workspaceSlug, errorType: describeErrorType(error) });
+          setRuntimeInitFailure({
+            workspaceSlug,
+            errorType: describeErrorType(error),
+            ...(personalHostFailureCode(error) === 'network' &&
+            platform.identity.session.get().status !== 'authenticated'
+              ? { awaitingLogin: true as const }
+              : {}),
+          });
         }
         setControlConnectionState('error');
         setRuntimeInitializing(false);
@@ -1669,6 +1722,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setRuntimeInitializing,
     setRuntime,
     setRuntimeInitFailure,
+    startup,
     setPresenceStates,
     setPresenceSyncState,
     store,
@@ -1720,7 +1774,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [setBrowserOnline]);
 
   const { t } = useTranslation();
-  const router = useRouter({ warn: false });
   const [checkingKey, setCheckingKey] = useState(false);
   const [keyCheckError, setKeyCheckError] = useState(false);
   const keyCheckGenerationRef = useRef(0);
@@ -1850,10 +1903,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                     void router.navigate({
                       to: '/workspace/e2ee/$workspaceId',
                       params: { workspaceId: effectiveWorkspaceId },
+                      search: { blocked: true },
                     })
                   }
                 >
-                  {t('e2ee.security.openConsole')}
+                  {t('e2ee.content.otherWays')}
                 </Button>
               )}
               {router && (

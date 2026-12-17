@@ -420,6 +420,7 @@ export function useSessionForkController({
       placement: OptimisticForkPlacement = 'tab',
       options: {
         targetSessionId?: SessionId;
+        draft?: string;
         sourceRootSessionId?: SessionId;
         acknowledgeDirtySource?: true;
         retry?: boolean;
@@ -443,6 +444,9 @@ export function useSessionForkController({
         requestedByUserId: userId,
       });
 
+      if (placement === 'tab' && options.draft && !options.targetSessionId && !options.retry) {
+        setSessionChatInputTextDraft(targetSessionId, options.draft);
+      }
       setRegistry((prev) =>
         startOptimisticFork(prev, {
           targetSessionId,

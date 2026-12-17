@@ -199,12 +199,15 @@ export function selectHistoryActionRows(
     row.items?.some(predicate) === true;
   switch (action.kind) {
     case 'permission-request': {
-      addWhere((row) =>
-        has(
-          row,
-          (item) =>
-            item.type === 'tool_call' && item.toolCallId === action.request.toolCall.toolCallId
-        )
+      addWhere(
+        (row) =>
+          row.finished !== true &&
+          typeof row.endedAt !== 'number' &&
+          has(
+            row,
+            (item) =>
+              item.type === 'tool_call' && item.toolCallId === action.request.toolCall.toolCallId
+          )
       );
       if (!result.size && rows.length) result.add(rows.length - 1);
       break;

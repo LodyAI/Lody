@@ -644,11 +644,13 @@ export function ScheduleProposalNotice({
             t('schedules.project', 'Project'),
             target.project.kind === 'github'
               ? target.project.repoFullName
-              : ([...local.projects.values()].find(
-                  (entry) =>
-                    entry.project.id ===
-                    (target.project as { localProjectId: string }).localProjectId
-                )?.project.name ?? target.project.localProjectId),
+              : target.project.kind === 'gitlab'
+                ? target.project.remoteRepo.repoPath
+                : ([...local.projects.values()].find(
+                    (entry) =>
+                      entry.project.id ===
+                      (target.project as { localProjectId: string }).localProjectId
+                  )?.project.name ?? target.project.localProjectId),
           ] as [string, string],
         ]
       : []),

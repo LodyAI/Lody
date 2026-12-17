@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, PanelRight, Pin, PinOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { isMacOSElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { PopupWindowShell, type PopupWindowTarget } from '@/lib/popup-window-portal';
@@ -177,13 +177,13 @@ export const DetachedPanelWindowPortal = memo(function DetachedPanelWindowPortal
 }: DetachedPanelWindowPortalProps) {
   const { t } = useTranslation();
   const [pinned, setPinned] = useState(false);
-  const shownRef = useRef(false);
+  const shownPopupRef = useRef<Window | null>(null);
   const { popup } = target;
   const electronWindowName = target.host === 'electron' ? target.windowName : null;
 
   const handleStylesReady = useCallback(() => {
-    if (shownRef.current || popup.closed) return;
-    shownRef.current = true;
+    if (shownPopupRef.current === popup || popup.closed) return;
+    shownPopupRef.current = popup;
     if (electronWindowName) {
       void getIpcServices()
         ?.app.updateDetachedPanelWindow(electronWindowName, { type: 'show' })
@@ -311,11 +311,7 @@ function DetachedPanelFrame({
             <span
               {...stylex.props(
                 styles.dirtyMark,
-                conflict
-                  ? styles.dirtyConflict
-                  : saving
-                    ? styles.dirtySaving
-                    : styles.dirtyWarning
+                conflict ? styles.dirtyConflict : saving ? styles.dirtySaving : styles.dirtyWarning
               )}
               aria-hidden="true"
             />

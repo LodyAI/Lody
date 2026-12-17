@@ -106,6 +106,16 @@ Session status, history and Operation help document observation quality, partial
 failures, truncation and pagination so agents can retrieve evidence without
 restarting work. These details stay in help rather than the discovery summaries.
 
+For a busy target, `lody_session_chat` queues by default. An explicit
+`deliveryMode: "steer"` asks the running Agent to redirect its work and can fall
+back to the queue. In a single chat or a batch item, `deliveryMode: "interrupt"`
+requests a stop only for the turn observed in another Session owned by the same
+user. Use it only with permission to stop that work. The follow-up must be durable
+and accepted by the machine first. Earlier inputs keep their position.
+`interrupt_requested` confirms a stop request. The original turn may still be
+finishing or may have ended before the request arrived. `queued` carries no stop confirmation, including on older machines
+that cannot keep the inbox running. Retrying the Operation never repeats a stop.
+
 ## Catalog size
 
 Every Lody-started Agent loads the whole `tools/list`; clients that do not defer MCP
@@ -614,7 +624,12 @@ completion while leaving `getActiveInvocationContext().sender` author-derived.
 `validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
 selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
 `snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
-running turn). Product-owner-approved one-sentence standing guidance in
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
 `lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
 `SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
 research and settling finished sub-conversations

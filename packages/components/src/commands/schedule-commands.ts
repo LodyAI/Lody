@@ -60,7 +60,13 @@ export async function executeScheduleCommand(
       def.machineId !== machineId ||
       (projectId !== undefined &&
         projectId !==
-          (def.project?.kind === 'local' ? def.project.localProjectId : def.project?.repoFullName))
+          (def.project?.kind === 'local'
+            ? def.project.localProjectId
+            : def.project?.kind === 'github'
+              ? def.project.repoFullName
+              : def.project?.kind === 'gitlab'
+                ? def.project.remoteRepo.repoPath
+                : undefined))
     )
       throw Object.assign(Error('Schedule outside member installation'), { code: 'forbidden' });
     if (doc?.message || (id === 'scheduleRunNow' && def.trigger.kind === 'manual'))

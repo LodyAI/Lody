@@ -302,6 +302,7 @@ export function PluginCatalogSubscriber() {
         const path = resolveSessionWorkspacePath({
           sessionId: s.id,
           isWorktree: true,
+          project: s.project,
           localProjectRootPath: root,
           repoFullName: s.repoFullName,
           dotlodyPath: resolveMachineDotlodyPath(flock[owner.workspaceId]?.[s.machineId] ?? {}),

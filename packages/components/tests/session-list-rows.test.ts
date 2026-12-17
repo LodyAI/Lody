@@ -10,6 +10,7 @@ import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/sha
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
+  planSidebarMarkAllRead,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
@@ -452,4 +453,102 @@ test('My rows exclude other members even on my machines', () => {
     }
   );
   expect(rows.map((row) => row.sessionId)).toEqual(['assigned']);
+});
+
+describe('planSidebarMarkAllRead', () => {
+  test('sweeps unread local-project, woken-snooze, manual-unread, and open child-tab rows without touching closed tabs or future snoozes', () => {
+    const nowMs = 10_000;
+    const localUnread = makeSession({
+      id: 'local-unread',
+      project: { kind: 'local', localProjectId: 'proj-1' as never },
+      lastMessageAt: 5_000,
+      lastReadAt: 1_000,
+    });
+    const parentReadWithUnreadChild = makeSession({
+      id: 'parent-read',
+      project: { kind: 'local', localProjectId: 'proj-1' as never },
+      lastMessageAt: 4_000,
+      lastReadAt: 4_000,
+    });
+    const openUnreadChild = makeSession({
+      id: 'open-child',
+      parentSessionId: parentReadWithUnreadChild.id,
+      lastMessageAt: 4_000,
+      lastReadAt: 2_000,
+    });
+    const closedUnreadChild = makeSession({
+      id: 'closed-child',
+      parentSessionId: parentReadWithUnreadChild.id,
+      isTabClosed: true,
+      lastMessageAt: 4_500,
+    });
+    const bothUnreadParent = makeSession({
+      id: 'both-unread',
+      lastMessageAt: 7_000,
+      unreadMessageAt: 7_500,
+      lastReadAt: 1_000,
+    });
+    const bothUnreadChild = makeSession({
+      id: 'both-unread-child',
+      parentSessionId: bothUnreadParent.id,
+      lastMessageAt: 6_000,
+      lastReadAt: 1_000,
+    });
+    const wokenSnooze = makeSession({
+      id: 'woken-snooze',
+      lastMessageAt: 2_000,
+      lastReadAt: 2_000,
+      snoozedUntil: 8_000,
+    });
+    const futureSnoozeWithNewReply = makeSession({
+      id: 'future-snooze',
+      lastMessageAt: 3_500,
+      lastReadAt: 1_000,
+      snoozedUntil: 50_000,
+    });
+
+    const allSessions = [
+      localUnread,
+      parentReadWithUnreadChild,
+      openUnreadChild,
+      closedUnreadChild,
+      bothUnreadParent,
+      bothUnreadChild,
+      wokenSnooze,
+      futureSnoozeWithNewReply,
+    ];
+    const sessionById = new Map(allSessions.map((session) => [session.id, session]));
+    const childSessionsByParent = buildChildSessionsByParent(allSessions);
+
+    const chains = planSidebarMarkAllRead(
+      [
+        { id: localUnread.id, latestMessageAt: localUnread.lastMessageAt },
+        { id: localUnread.id, latestMessageAt: localUnread.lastMessageAt },
+        {
+          id: parentReadWithUnreadChild.id,
+          latestMessageAt: parentReadWithUnreadChild.lastMessageAt,
+        },
+        { id: bothUnreadParent.id, latestMessageAt: bothUnreadParent.lastMessageAt },
+        { id: wokenSnooze.id, latestMessageAt: wokenSnooze.snoozedUntil },
+        {
+          id: futureSnoozeWithNewReply.id,
+          latestMessageAt: futureSnoozeWithNewReply.lastMessageAt,
+        },
+      ],
+      sessionById,
+      childSessionsByParent,
+      nowMs
+    );
+
+    expect(chains).toEqual([
+      [{ sessionId: localUnread.id, lastMessageAt: 5_000 }],
+      [{ sessionId: openUnreadChild.id, lastMessageAt: 4_000 }],
+      [
+        { sessionId: bothUnreadChild.id, lastMessageAt: 6_000 },
+        { sessionId: bothUnreadParent.id, lastMessageAt: 7_500 },
+      ],
+      [{ sessionId: wokenSnooze.id, lastMessageAt: 8_000 }],
+      [{ sessionId: futureSnoozeWithNewReply.id, lastMessageAt: 3_500 }],
+    ]);
+  });
 });

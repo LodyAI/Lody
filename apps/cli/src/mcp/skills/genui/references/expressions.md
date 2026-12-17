@@ -54,7 +54,7 @@ GenUI follows standard React/Babel JSX whitespace and composition rules:
 
 ## 3. Confined JavaScript Subset
 
-Evaluation runs synchronously in a zero-ambient sandbox under a per-render step budget (`20,000` steps) and call-depth cap (`64` frames):
+Evaluation runs synchronously in a zero-ambient sandbox under a per-expression step budget (`20,000` steps, shared with the callbacks that expression returns) and call-depth cap (`64` frames):
 
 - **Supported expressions**: primitives, arrays, object literals (with computed keys and `{...spread}`), template literals, arithmetic/comparison/logical/bitwise operators, optional chaining (`?.`), nullish coalescing (`??`), ternaries, arrow/function expressions, destructuring parameters, and array callback methods (`map`, `filter`, `forEach`, `find`, `findIndex`, `findLast`, `findLastIndex`, `every`, `some`, `flatMap`, `sort`, `reduce`, `reduceRight`).
 - **Statements in blocks**: `const`/`let`, local assignments (`=`, `+=`, `??=`, `++`), `if`/`else`, `for`, `for..of`, `while`, `break`, `continue`, and `return` are valid inside arrow block bodies `{ ... }` (never directly inside `{expr}` JSX holes).

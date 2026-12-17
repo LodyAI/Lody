@@ -303,7 +303,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
 
   autoGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
     gap: '8px',
   },
 
@@ -379,7 +379,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
 
   twoColGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
     gap: '8px',
   },
 

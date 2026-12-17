@@ -73,23 +73,35 @@
 
 ## 连接一台机器
 
-在工作站、服务器或云主机上运行：
+用官方安装脚本在工作站、服务器或云主机上安装 Lody。
+
+macOS / Linux：
 
 ```bash
-npx lody daemon start
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
 
-这条命令会打开登录链接，将当前机器连接到你的工作空间，并让桌面端、移动端、网页端或 CLI 可以向它调度工作。
+Windows（PowerShell）：
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+安装脚本不需要系统里预装 Node.js：它会下载经过 SHA-256 校验、自带 Node.js 的 Lody 运行时，安装 `lody` 命令（默认在 `~/.local/bin`），登录这台机器、启动 daemon，并在系统支持时注册为登录或开机自启。之后在 macOS 和 Linux 上，Lody 可以远程更新这台机器上的 daemon；Windows 上重新运行安装脚本即可更新。没有浏览器的机器会打印一个登录链接，可以在任意设备上打开。如果想跳过登录，在 App 的机器菜单里选 **添加机器**，其中的 **命令行** 选项会给出带一次性配对令牌的同一条命令。
+
+常用选项：`--channel stable|next|nightly`、`--no-start`（只安装）、`--no-modify-path`（不修改 PATH 和 shell 配置文件）、`--replace`（不询问直接停止已在运行的 Lody）。PowerShell 中对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`。
+
+CLI 也发布在 npm 上（`npm install -g lody`，或用 `npx lody` 临时运行一次）。npm 安装只能手动更新，npx 运行则完全无法由 Lody 更新，所以需要长期在线的机器请使用安装脚本。
 
 ## 通过 CLI 使用 Lody
 
 CLI 不只是用来连接机器的后台进程。你可以从终端或脚本注册本地项目；查看工作空间、机器、已关联的仓库和 Agent 配置；创建 Session、发送消息、读取历史和状态；以及归档或恢复 Session。支持 `--json` 的命令还可以把 Lody 工作空间中的数据接入你自己的工具。
 
 ```bash
-npx lody session create --workspace my-team --agent-config codex \
+lody session create --workspace my-team --agent-config codex \
   --repo owner/repo "修复失败的测试"
 
-npx lody session list --workspace my-team
+lody session list --workspace my-team
 ```
 
 完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli/)。

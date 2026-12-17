@@ -128,6 +128,30 @@ describe('getAllowedSkillMentionDirs', () => {
 });
 
 describe('selectSkillMentionCandidates', () => {
+  it('finds a translated skill by title, description or slug and still invokes its original name', () => {
+    const catalog = buildSkillMentionItems([
+      {
+        dir: '.agents/skills',
+        scope: 'project',
+        skills: [
+          skill({
+            name: 'code-review',
+            displayName: '代码审查',
+            description: '发现逻辑错误',
+            relativePath: '.agents/skills/review/SKILL.md',
+          }),
+        ],
+      },
+    ]);
+    for (const term of ['审查', '逻辑', 'REVIEW']) {
+      const match = selectSkillMentionCandidates(catalog, term, null);
+      expect(match.map((row) => row.token)).toEqual(['code-review']);
+      expect(expandInText('$code-review', match, null)).toBe(
+        'use /code-review [Skill Path](.agents/skills/review/SKILL.md)'
+      );
+    }
+  });
+
   const items = buildSkillMentionItems(GROUPS);
 
   it('filters to the selected provider directories', () => {

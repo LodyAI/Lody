@@ -405,6 +405,13 @@ describe('recovery vault password & passkey-first workflows', () => {
           });
           expect(newOpened.vaultId).toBe(vault.vaultId);
 
+          const onlyWay = yield* Effect.result(vault.removePassword());
+          expect(Result.isFailure(onlyWay) ? onlyWay.failure : null).toMatchObject({
+            code: 'last-method',
+          });
+          expect(yield* vault.hasPassword()).toBe(true);
+          yield* vault.createRecoveryFile();
+
           // Remove password when delete fails once, then retry removePassword to finish cleanup
           harness.failDeleteOnce();
           const failedRemove = yield* Effect.result(vault.removePassword());

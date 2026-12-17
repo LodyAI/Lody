@@ -98,7 +98,12 @@ export interface SessionChatStreamProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
-  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  forkDraftUserId?: string;
+  onForkLastAssistant?: (
+    turnId: string,
+    destination?: SessionForkDestination,
+    draft?: string
+  ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkWorktreeMenuOpen?: () => void;
   onEditLastUser?: (
@@ -204,6 +209,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       assistantActions,
       assistantActionsMessageId,
       onForkLastAssistant,
+      forkDraftUserId,
       onCopyContext,
       forkWorktreeAvailability,
       onForkWorktreeMenuOpen,
@@ -279,8 +285,8 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       onCopyContext?.(messageId)
     );
     const stableOnForkLastAssistant = useStableCallback(
-      (turnId: string, destination?: SessionForkDestination) => {
-        onForkLastAssistant?.(turnId, destination);
+      (turnId: string, destination?: SessionForkDestination, draft?: string) => {
+        onForkLastAssistant?.(turnId, destination, draft);
       }
     );
     const hasFileDiffClick = onFileDiffClick !== undefined;
@@ -361,6 +367,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         assistantActionsMessageId={assistantActionsMessageId}
         onCopyContext={onCopyContext ? stableOnCopyContext : undefined}
         onForkLastAssistant={hasForkLastAssistant ? stableOnForkLastAssistant : undefined}
+        forkDraftUserId={forkDraftUserId}
         forkWorktreeAvailability={forkWorktreeAvailability}
         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
         forkingAssistantMessageId={forkingAssistantMessageId}

@@ -2,6 +2,7 @@ import { atom } from 'jotai';
 import type { createStore } from 'jotai';
 import {
   LEGACY_SESSION_HISTORY_BACKEND,
+  resolveProjectGitHubRepo,
   SessionStatusFactory,
   type ProjectRef,
   type SessionId,
@@ -271,11 +272,7 @@ export function buildOptimisticForkMeta(
   if (options.placement === 'worktree') {
     const targetProject: ProjectRef | undefined =
       source.project?.kind === 'local' ? { ...source.project, useWorktree: true } : source.project;
-    const targetRepoFullName =
-      source.repoFullName ??
-      (targetProject?.kind === 'github'
-        ? targetProject.repoFullName
-        : targetProject?.githubRepoFullName);
+    const targetRepoFullName = source.repoFullName ?? resolveProjectGitHubRepo(targetProject);
     return {
       id: options.targetSessionId,
       machineId: source.machineId,

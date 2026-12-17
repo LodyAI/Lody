@@ -36,7 +36,7 @@ export interface CloudSessionSharingPort {
   getResult(
     input: Pick<
       SessionShareRequestInput,
-      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryPublicKey'
+      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryXWingPublicKey'
     > & { shareRequestId: string }
   ): Promise<SessionShareRequestResult>;
 }
@@ -123,6 +123,13 @@ export interface CloudE2eePort {
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   /** Absent until the cloud can issue and verify scoped remote Automation proofs. */
   remoteAutomation?: {
     verifyControl(input: {

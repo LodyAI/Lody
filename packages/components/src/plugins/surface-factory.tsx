@@ -249,6 +249,11 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
         },
       },
     },
+    files: {
+      registerEditor({ extensions, Component }) {
+        for (const extension of extensions) add('fileEditor', extension.toLowerCase(), Component);
+      },
+    },
     screens: {
       add: (s) =>
         add('screen', s.id, s.Component, s.title, s.nav === 'sidebar' ? (s.order ?? 0) : undefined),

@@ -1,10 +1,11 @@
+import { useState } from 'react';
+import { SessionInfoCard, type SessionInfoCardData } from '@lody/views/session-info-card';
+import { SessionListRow, type SessionListRowData } from '@lody/views/session-row';
 import type { SiteLocale } from '@site/src/site-pages/shared';
-import { Check, Folder, Monitor } from 'lucide-react';
+import { Folder } from 'lucide-react';
 import { GithubMark } from '../github-mark';
-import { WorktreeIcon } from '../landing-replica/icons';
-import { ReplicaPrIcon, ReplicaSpinner } from '../landing-replica/sidebar';
-import type { ReplicaPrStatus } from '../landing-replica/types';
-import { cn } from '../landing-replica/utils';
+import { cn } from '@lody/views/lib/cn';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 
 /* Display-only docs preview of the sidebar session list. It copies the current
    app's `session-list.tsx` row/group markup with synthetic data and never imports
@@ -18,7 +19,7 @@ type DocsSessionRow = {
   kind: 'local' | 'chat' | 'github';
   branch?: string;
   prNumber?: number;
-  prStatus?: ReplicaPrStatus;
+  prStatus?: 'open' | 'merged' | 'closed' | 'draft';
   ciState?: 'success' | 'failure' | 'pending';
   addedLines?: number;
   deletedLines?: number;
@@ -309,162 +310,109 @@ function GroupHeader({
   );
 }
 
-function RowEnd({ row }: { row: DocsSessionRow }) {
-  if (row.working) {
-    return <ReplicaSpinner className="h-3 w-3 text-primary" />;
-  }
-  if (row.unread) {
-    return <span className="h-2 w-2 rounded-full bg-primary" />;
-  }
-  if (row.prNumber && row.prStatus) {
-    return <ReplicaPrIcon status={row.prStatus} ciState={row.ciState} />;
-  }
-  return <span className="text-[11px] tabular-nums text-muted-foreground">{row.ageLabel}</span>;
+function toRowData(row: DocsSessionRow, copy: DocsPreviewCopy): SessionListRowData {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.working ? 'working' : 'idle',
+    unread: row.unread,
+    projectLabel:
+      row.kind === 'github' ? copy.repo : row.kind === 'local' ? copy.folder : undefined,
+    branch: row.branch,
+    updatedLabel: row.ageLabel,
+    pr: row.prNumber
+      ? {
+          url: `https://github.com/${copy.repo}/pull/${row.prNumber}`,
+          number: row.prNumber,
+          status: row.prStatus ?? 'open',
+        }
+      : undefined,
+  };
 }
 
-function SessionRow({ row }: { row: DocsSessionRow }) {
-  return (
-    <div
-      aria-current={row.selected ? 'true' : undefined}
-      className={cn(
-        'flex w-full items-center gap-1.5 rounded-md border border-transparent px-2 py-1 text-left',
-        row.selected
-          ? 'bg-sidebar-selection text-sidebar-selection-foreground'
-          : 'text-sidebar-foreground'
-      )}
-    >
-      <span className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span className="min-w-0 flex-1 truncate text-sm font-normal">{row.title}</span>
-      <span className="flex h-5 min-w-5 shrink-0 items-center justify-center">
-        <RowEnd row={row} />
-      </span>
-    </div>
-  );
+function toInfoCardData(row: DocsSessionRow, copy: DocsPreviewCopy): SessionInfoCardData {
+  return {
+    title: row.title,
+    repository: row.kind === 'github' ? copy.repo : row.kind === 'local' ? copy.folder : undefined,
+    branch: row.branch,
+    isWorktree: row.kind === 'github',
+    machineName: copy.machine,
+    machineOnline: true,
+    pr: row.prNumber
+      ? {
+          url: `https://github.com/${copy.repo}/pull/${row.prNumber}`,
+          number: row.prNumber,
+          status: row.prStatus ?? 'open',
+        }
+      : undefined,
+    ciLabel: row.ciState === 'success' ? copy.checksPassed : undefined,
+    additions: row.addedLines,
+    deletions: row.deletedLines,
+    updatedLabel: row.ageLabel,
+  };
 }
 
-function Fact({
-  icon,
-  label,
-  value,
-}: {
-  icon: 'repository' | 'worktree' | 'machine';
-  label: string;
-  value: string;
-}) {
-  const Icon = icon === 'repository' ? GithubMark : icon === 'worktree' ? WorktreeIcon : Monitor;
-  return (
-    <div className="flex min-w-0 items-center gap-2 text-xs">
-      <span
-        role="img"
-        aria-label={label}
-        title={label}
-        className="flex h-4 w-4 shrink-0 items-center justify-center text-sidebar-foreground-muted"
-      >
-        <Icon className="h-3.5 w-3.5" />
-      </span>
-      <span className="min-w-0 truncate text-sidebar-foreground">{value}</span>
-    </div>
-  );
-}
-
-function SessionInfoCard({ row, copy }: { row: DocsSessionRow; copy: DocsPreviewCopy }) {
-  const hasChanges = Boolean(row.addedLines || row.deletedLines);
-  return (
-    <div className="rounded-lg border border-border bg-card p-3 shadow-sm">
-      <div className="flex items-baseline gap-3">
-        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-card-foreground">
-          {row.title}
-        </span>
-        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-          {row.ageLabel}
-        </span>
-      </div>
-      <div className="mt-3 space-y-2">
-        <Fact icon="repository" label={copy.repositoryFact} value={copy.repo} />
-        {row.branch ? <Fact icon="worktree" label={copy.worktreeFact} value={row.branch} /> : null}
-        <Fact icon="machine" label={copy.machineFact} value={copy.machine} />
-      </div>
-      <div className="my-3 h-px bg-border" />
-      <div className="flex min-w-0 items-center gap-2 text-xs">
-        {row.prNumber && row.prStatus ? (
-          <>
-            <ReplicaPrIcon status={row.prStatus} ciState={row.ciState} />
-            <span className="shrink-0 font-medium text-sidebar-foreground">#{row.prNumber}</span>
-            <span className="shrink-0 text-muted-foreground">{copy.prOpen}</span>
-          </>
-        ) : null}
-        {row.ciState === 'success' ? (
-          <>
-            <span className="text-muted-foreground/60" aria-hidden="true">
-              ·
-            </span>
-            <span className="flex min-w-0 items-center gap-1 text-status-success">
-              <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span className="truncate">{copy.checksPassed}</span>
-            </span>
-          </>
-        ) : null}
-        {hasChanges ? (
-          <span
-            className="ml-auto flex shrink-0 items-center gap-1.5 font-medium tabular-nums"
-            title={copy.changes}
-          >
-            <span className="text-github-addition">+{row.addedLines}</span>
-            <span className="text-github-deletion">−{row.deletedLines}</span>
-          </span>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function SessionGroup({ rows, selectedId }: { rows: DocsSessionRow[]; selectedId?: string }) {
-  return (
-    <div className="flex flex-col gap-px">
-      {rows.map((row) => (
-        <SessionRow key={row.id} row={{ ...row, selected: row.id === selectedId }} />
-      ))}
-    </div>
-  );
-}
-
-/**
- * A docs-owned, display-only replica of the current sidebar session list. It
- * takes only a locale and renders synthetic data, so the page never ships a
- * stale screenshot or real user content.
- */
 export function SessionListPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const copy = COPY[locale];
   const rows = buildRows(locale);
   const local = rows.filter((row) => row.kind === 'local');
   const chats = rows.filter((row) => row.kind === 'chat');
   const github = rows.filter((row) => row.kind === 'github');
-  const selected = github.find((row) => row.selected) ?? github[0];
+  const defaultSelected = github.find((row) => row.selected) ?? github[0] ?? rows[0]!;
+  const [selectedId, setSelectedId] = useState(defaultSelected.id);
+  const selected = rows.find((row) => row.id === selectedId) ?? defaultSelected;
 
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
       >
         <div className="flex flex-col lg:flex-row">
           <div className="w-full shrink-0 border-b border-border bg-sidebar-background p-2 lg:w-[272px] lg:border-b-0 lg:border-r">
             <SectionLabel>{copy.localProjects}</SectionLabel>
             <GroupHeader icon="folder" label={copy.folder} />
-            <SessionGroup rows={local} />
+            <div className="flex flex-col gap-px">
+              {local.map((row) => (
+                <SessionListRow
+                  key={row.id}
+                  session={toRowData(row, copy)}
+                  selected={row.id === selected.id}
+                  onSelect={setSelectedId}
+                />
+              ))}
+            </div>
             <SectionLabel>{copy.chats}</SectionLabel>
-            <SessionGroup rows={chats} />
+            <div className="flex flex-col gap-px">
+              {chats.map((row) => (
+                <SessionListRow
+                  key={row.id}
+                  session={toRowData(row, copy)}
+                  selected={row.id === selected.id}
+                  onSelect={setSelectedId}
+                />
+              ))}
+            </div>
             <SectionLabel>{copy.githubWorktrees}</SectionLabel>
             <GroupHeader icon="github" label={copy.repo} repo />
-            <SessionGroup rows={github} selectedId={selected?.id} />
+            <div className="flex flex-col gap-px">
+              {github.map((row) => (
+                <SessionListRow
+                  key={row.id}
+                  session={toRowData(row, copy)}
+                  selected={row.id === selected.id}
+                  onSelect={setSelectedId}
+                />
+              ))}
+            </div>
           </div>
           <div className="min-w-0 flex-1 bg-background p-3 sm:p-4">
             <div className="mx-auto w-full max-w-sm">
-              <SessionInfoCard row={selected} copy={copy} />
+              <SessionInfoCard info={toInfoCardData(selected, copy)} />
             </div>
           </div>
         </div>
-      </div>
+      </SiteViewsPreviewScope>
       <div className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</div>
     </div>
   );

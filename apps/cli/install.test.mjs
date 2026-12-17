@@ -71,6 +71,7 @@ if [ "$1" = __sea-install-node ]; then test -f "$2" || exit 1; else printf '%s\\
     spawnSync('/bin/sh', [source, ...args], {
       env: {
         PATH: bin,
+        HOME: path.join(root, 'home'),
         LODY_INSTALL_BASE_URL: 'http://127.0.0.1:12345',
         LODY_INSTALL_FIXTURE: root,
       },
@@ -121,6 +122,40 @@ test(
   }
 );
 test(
+  'an encrypted pairing command installs without sign-in and reaches only the installed pairing step',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = fixture();
+    const invocation = () =>
+      fs.readFileSync(path.join(f.root, 'invocation')).toString().split('\0').slice(0, -1);
+    try {
+      const offer = 'eyJ2ZXJzaW9uIjoyfQ_synthetic-offer';
+      const paired = f.run(['--e2ee-offer', offer, '--replace']);
+      assert.equal(paired.status, 0, paired.stderr);
+      assert.deepEqual(invocation(), ['daemon', 'install', '--e2ee-offer', offer, '--replace']);
+      assert.equal(fs.readFileSync(path.join(f.root, 'requests'), 'utf8').includes(offer), false);
+      fs.rmSync(path.join(f.root, 'requests'));
+      fs.rmSync(path.join(f.root, 'invocation'));
+      for (const [args, message] of [
+        [['--e2ee-offer', offer, '--auth', 'synthetic'], /--auth/],
+        [['--e2ee-offer', offer, '--no-start'], /--no-start/],
+        [['--e2ee-offer', offer, '--uninstall'], /--uninstall/],
+        [['--e2ee-offer', "offer'$(touch never-evaluate)"], /Invalid encrypted pairing command/],
+        [['--e2ee-offer', 'a'.repeat(32769)], /Invalid encrypted pairing command/],
+        [['--e2ee-offer', ''], /Missing encrypted pairing command/],
+      ]) {
+        const refused = f.run(args);
+        assert.notEqual(refused.status, 0);
+        assert.match(refused.stderr, message);
+      }
+      assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+      assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
   'archive/raw checksum failures and foreign metadata never execute an installer or replace existing installation',
   { skip: process.platform === 'win32' },
   () => {
@@ -154,6 +189,43 @@ test(
       fs.writeFileSync(partial, source.slice(0, source.lastIndexOf('main "$@"')));
       assert.equal(f.run([], partial).status, 0);
       assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
+  '--uninstall runs the installed program offline, or the verified current release when it is missing',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = fixture();
+    try {
+      const invocation = () =>
+        fs.readFileSync(path.join(f.root, 'invocation')).toString().split('\0').slice(0, -1);
+      const service = path.join(f.root, 'home', '.lody', 'daemon-managed', 'service');
+      fs.mkdirSync(path.dirname(service), { recursive: true });
+      fs.writeFileSync(
+        service,
+        `#!/bin/sh\nprintf '%s\\0' installed "$@" > "$LODY_INSTALL_FIXTURE/invocation"\n`,
+        { mode: 0o700 }
+      );
+      const local = f.run(['--uninstall', '--purge', '--keep-account']);
+      assert.equal(local.status, 0, local.stderr);
+      assert.deepEqual(invocation(), ['installed', 'uninstall', '--purge', '--keep-account']);
+      assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+
+      fs.rmSync(service);
+      const fallback = f.run(['--uninstall', '--yes']);
+      assert.equal(fallback.status, 0, fallback.stderr);
+      assert.deepEqual(invocation(), ['uninstall', '--yes']);
+      assert.match(fallback.stdout, /installed Lody program was not found/);
+
+      for (const args of [['--purge'], ['--uninstall', '--auth', 'synthetic']]) {
+        fs.rmSync(path.join(f.root, 'invocation'), { force: true });
+        const refused = f.run(args);
+        assert.notEqual(refused.status, 0, args.join(' '));
+        assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+      }
     } finally {
       fs.rmSync(f.root, { recursive: true, force: true });
     }

@@ -1,0 +1,247 @@
+use lody_engine::LoroEngineHub;
+use lody_ports::{DataPlaneSyncPort, MachineId, WorkspaceId};
+use loro_repo_engine::RoomKey;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const MACHINE: &str = "tonbo";
+const CONFIG: &str = "test-provider";
+
+fn machine_flock() -> (WorkspaceId, RoomKey) {
+    let workspace = WorkspaceId("cloud-workspace".into());
+    let room = RoomKey::flock(format!("{}:mf:{MACHINE}", workspace.0));
+    (workspace, room)
+}
+
+fn write_options(hub: &LoroEngineHub, source: &str, observations: &[(&str, &Value)]) {
+    let (workspace, _) = machine_flock();
+    let models = observations
+        .iter()
+        .map(|(model, options)| (model.to_string(), (*options).clone()))
+        .collect::<BTreeMap<_, _>>();
+    hub.write_acp_model_config_options(&workspace, MACHINE, CONFIG, source, &models)
+        .unwrap();
+}
+
+fn read_options(hub: &LoroEngineHub, model: &str) -> (Value, Value) {
+    let (workspace, room) = machine_flock();
+    let pointer = hub
+        .flock_get_optional(&workspace, &room, &["acpModelConfigOptions", CONFIG, model])
+        .unwrap()
+        .unwrap();
+    let shape = pointer["shape"].as_str().unwrap();
+    let row = hub
+        .flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptionsShape", CONFIG, shape],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["version"], 1);
+    (pointer, row["configOptions"].clone())
+}
+
+#[test]
+fn model_options_keep_independent_content_addressed_shapes_across_probes() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let alpha = json!([{
+        "id": "effort",
+        "name": "推理 🦀",
+        "description": "Reasoning level",
+        "category": "thought",
+        "type": "select",
+        "currentValue": "low",
+        "options": [
+            {"value": "low", "name": "Low", "description": "Quick", "group": "Levels"},
+            {"value": "high", "name": "High"}
+        ]
+    }]);
+    let beta = json!([{
+        "id": "search", "name": "Search", "type": "boolean", "currentValue": false, "options": []
+    }]);
+    let mut alpha_with_selector = alpha.clone();
+    alpha_with_selector.as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": "alpha", "options": []
+        }),
+    );
+
+    write_options(&hub, "runtime-1", &[("alpha", &alpha_with_selector)]);
+    write_options(&hub, "runtime-1", &[("beta", &beta)]);
+    let (alpha_pointer, actual) = read_options(&hub, "alpha");
+    assert_eq!(actual, alpha);
+    // Computed by the TS getAcpConfigOptionsShapeId on the normalized list.
+    assert_eq!(
+        alpha_pointer,
+        json!({
+            "version": 1, "sourceVersion": "runtime-1", "shape": "919556cd705a4016"
+        })
+    );
+    let (beta_pointer, actual) = read_options(&hub, "beta");
+    assert_eq!(actual, beta);
+
+    let mut alpha_new_selection = alpha.clone();
+    alpha_new_selection[0]["currentValue"] = json!("high");
+    write_options(
+        &hub,
+        "runtime-1",
+        &[
+            ("beta", &beta),
+            ("alpha", &alpha_new_selection),
+            ("alpha-twin", &alpha_new_selection),
+        ],
+    );
+    assert_eq!(
+        read_options(&hub, "alpha"),
+        (alpha_pointer.clone(), alpha.clone())
+    );
+    assert_eq!(
+        read_options(&hub, "alpha-twin"),
+        (alpha_pointer.clone(), alpha.clone())
+    );
+    assert_eq!(
+        read_options(&hub, "beta"),
+        (beta_pointer.clone(), beta.clone())
+    );
+
+    let mut reordered = alpha_new_selection.clone();
+    reordered[0]["options"].as_array_mut().unwrap().reverse();
+    write_options(&hub, "runtime-1", &[("alpha", &reordered)]);
+    let (reordered_pointer, actual) = read_options(&hub, "alpha");
+    assert_ne!(reordered_pointer["shape"], alpha_pointer["shape"]);
+    assert_eq!(actual, reordered);
+    assert_eq!(
+        read_options(&hub, "alpha-twin"),
+        (alpha_pointer.clone(), alpha)
+    );
+    assert_eq!(read_options(&hub, "beta"), (beta_pointer, beta));
+
+    write_options(&hub, "runtime-2", &[("alpha", &alpha_new_selection)]);
+    let (next_pointer, actual) = read_options(&hub, "alpha");
+    assert_eq!(next_pointer["sourceVersion"], "runtime-2");
+    assert_ne!(next_pointer["shape"], alpha_pointer["shape"]);
+    assert_eq!(actual, alpha_new_selection);
+    let (workspace, room) = machine_flock();
+    assert!(
+        hub.flock_get_optional(
+            &workspace,
+            &room,
+            &[
+                "acpModelConfigOptionsShape",
+                CONFIG,
+                reordered_pointer["shape"].as_str().unwrap()
+            ],
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn auth_only_first_probe_creates_a_readable_row_and_preserves_probe_states() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    hub.flock_put(
+        &workspace,
+        &room,
+        &["agentConfig", CONFIG],
+        &json!({
+            "id": CONFIG, "machineId": MACHINE, "name": "Test provider",
+            "cliType": "registry", "agentType": "test-agent"
+        }),
+    )
+    .unwrap();
+    let read = || {
+        hub.flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+    };
+    let write_methods = |methods: &Value| {
+        hub.write_acp_auth_methods(&workspace, MACHINE, CONFIG, methods)
+            .unwrap()
+    };
+
+    write_methods(&Value::Null);
+    assert!(read().is_none());
+
+    write_methods(&json!([]));
+    assert_eq!(
+        read().unwrap(),
+        json!({
+            "cliType": "registry", "agentType": "test-agent", "models": [], "modes": [],
+            "fetchedAt": 0, "authMethods": []
+        })
+    );
+
+    let mut capabilities = json!({
+        "cliType": "registry", "agentType": "test-agent",
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [],
+        "fetchedAt": 42, "sourceVersion": "runtime-1"
+    });
+    let write_capabilities = |entry: &Value| {
+        hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, entry)
+            .unwrap();
+    };
+    write_capabilities(&capabilities);
+    assert_eq!(read().unwrap(), capabilities);
+
+    let browser = json!([{"type": "agent", "id": "browser", "name": "Browser sign-in"}]);
+    write_methods(&browser);
+    let device = json!([{"type": "agent", "id": "device", "name": "Device sign-in"}]);
+    write_methods(&device);
+    write_methods(&Value::Null);
+    write_capabilities(&capabilities);
+    capabilities["authMethods"] = device;
+    assert_eq!(read().unwrap(), capabilities);
+
+    capabilities["authMethods"] = json!([]);
+    write_capabilities(&capabilities);
+    assert_eq!(read().unwrap(), capabilities);
+}
+
+#[test]
+fn an_occupied_hash_and_a_legacy_reference_survive_until_their_models_are_reprobed() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    let old = json!([{
+        "id": "search", "name": "Search", "type": "boolean", "currentValue": false, "options": []
+    }]);
+    let forced_collision = "741638a5e8ab937b"; // The TS hash of [].
+    for (model, shape) in [("legacy", "s0"), ("other", forced_collision)] {
+        hub.flock_put(
+            &workspace,
+            &room,
+            &["acpModelConfigOptionsShape", CONFIG, shape],
+            &json!({"version": 1, "configOptions": old}),
+        )
+        .unwrap();
+        hub.flock_put(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, model],
+            &json!({"version": 1, "sourceVersion": "runtime-1", "shape": shape}),
+        )
+        .unwrap();
+    }
+    let empty = json!([]);
+    write_options(&hub, "runtime-1", &[("new", &empty)]);
+    let (pointer, actual) = read_options(&hub, "new");
+    assert_eq!(pointer["shape"], format!("{forced_collision}-1"));
+    assert_eq!(actual, empty);
+    assert_eq!(read_options(&hub, "other").1, old);
+    assert_eq!(read_options(&hub, "legacy").1, old);
+
+    write_options(&hub, "runtime-1", &[("legacy", &empty)]);
+    assert_eq!(read_options(&hub, "legacy"), (pointer, empty));
+    assert!(
+        hub.flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptionsShape", CONFIG, "s0"]
+        )
+        .unwrap()
+        .is_none()
+    );
+}

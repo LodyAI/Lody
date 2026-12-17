@@ -553,9 +553,9 @@ export function toSkillCandidate(
     insertText: `${SKILL_MENTION_TRIGGER}${item.token}`,
     kind: 'skill',
     icon: 'skill',
-    title: item.token,
+    title: skill.displayName ?? item.token,
     detail: {
-      title: skill.name,
+      title: skill.displayName ?? skill.name,
       meta: [
         labels.scope[item.scope],
         ...(skill.version ? [`v${skill.version}`] : []),

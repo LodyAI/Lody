@@ -112,6 +112,7 @@ import {
   getMachineFlockProviderSetupCancellations,
   getMachineFlockProviderSetups,
   getMachineFlockDocId,
+  parseMachineFlockDocId,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   getMachineFlockAgentConfigs,
@@ -211,11 +212,20 @@ import { streamsRoomBinding, type StreamsRoomBinding } from './streams-room-bind
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   findSoleMachineAgentConfig,
+  deleteLoroRepoMetaAgentConfigIfPresent,
+  listLoroRepoMetaAgentConfigs,
   listMergedAgentConfigs,
+  readMachineAgentConfigs,
   readMachineBuiltinAgentOptOuts,
   readMergedAgentConfigById,
   upsertMachineAgentConfig,
 } from '@/lib/agent-config-machine-flock';
+import {
+  bindMachineAgentStore,
+  getBoundMachineAgentStore,
+  openMachineAgentRows,
+} from '@/lib/machine-agent-rows';
+import type { MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { createCliStreamsTransport } from './streams-transport';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
@@ -441,7 +451,7 @@ import {
 import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
-  usesNativeWorkspaceMetaFor,
+  usesNativeWorkspaceMeta,
   writeBackNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
@@ -724,6 +734,9 @@ export class LoroDocumentManager {
     { generation: number; promise: Promise<RepoSyncReport> }
   >();
   private detachMachineFlockMetaRoomSyncedListener: (() => void) | null = null;
+  private readonly externalMetadata: boolean;
+  private localDataPlaneMetaCloudDirty = false;
+  private localDataPlaneMetaCloudSyncInFlight: Promise<void> | null = null;
   private initialMetaSyncCompleted = false;
   private readonly initialMetaSyncPromise: Promise<boolean>;
   private presenceRuntime: CliPresenceRuntimeLegacy | null;
@@ -2180,10 +2193,10 @@ export class LoroDocumentManager {
 
   /** Encrypted workspaces: one feature request signed as this machine; `null` is no reply. */
   requestEncryptedFeature(
-    request: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>[0]
+    ...args: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>
   ): ReturnType<CliE2eeWorkspaceLegacy['requestFeature']> {
     if (!this.encryptedWorkspace) return Promise.reject(new Error('e2ee_rpc_unavailable'));
-    return this.encryptedWorkspace.requestFeature(request);
+    return this.encryptedWorkspace.requestFeature(...args);
   }
 
   /** Encrypted workspaces: verify a signed `permissionResponse` (`kind = 4`) and authorize its signer. */
@@ -2376,11 +2389,7 @@ export class LoroDocumentManager {
           }
         : undefined;
       let nativeDeferred = false;
-      const native = (await usesNativeWorkspaceMetaFor(
-        workspaceId,
-        !!options.encryptedWorkspace,
-        logger
-      ))
+      const native = usesNativeWorkspaceMeta(!!encryptedWorkspace)
         ? await openNativeWorkspaceMeta(
             workspaceId,
             cliSqliteRepoStore.storageAdapter,
@@ -2441,7 +2450,10 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
-      if (!externalMeta && !nativeDeferred)
+      // Cloud replicas catch up through their own Streams cursors. During the
+      // rollout pause leave the native outbox and markers intact for recovery.
+      // Only local-only workspaces depend on write-back for their latest data.
+      if (!externalMeta && !nativeDeferred && getCliPlatformKind() === 'local')
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,
@@ -2622,6 +2634,7 @@ export class LoroDocumentManager {
     this.userId = options.userId;
     this.localMachineId = options.localMachineId;
     this.offline = options.offline === true;
+    this.externalMetadata = options.externalMetadata === true;
     this.logger = options.logger;
     this.localLoroDataPlaneServer = options.localLoroDataPlaneServer ?? null;
     this.sqliteRepoStore = options.sqliteRepoStore ?? null;
@@ -2652,6 +2665,12 @@ export class LoroDocumentManager {
     );
     this.localLoroDataPlaneServer?.setFlockRoomLeaveHandler((flockDocId) =>
       this.handleLocalFlockRoomLeave(flockDocId)
+    );
+    this.localLoroDataPlaneServer?.setMetaFlockUpdateHandler(() =>
+      this.handleLocalMetaFlockUpdate()
+    );
+    this.localLoroDataPlaneServer?.setFlockRoomUpdateHandler((flockDocId) =>
+      this.handleLocalFlockRoomUpdate(flockDocId)
     );
     this.initialMetaSyncPromise = initialMetaSyncPromise.then((completed) => {
       if (completed) {
@@ -2684,6 +2703,9 @@ export class LoroDocumentManager {
     this.detachMachineFlockMetaRoomSyncedListener = this.connectionRecovery.onStreamsOnline(
       (reason) => {
         this.machineFlockSync.retryDirtyNow(`streams-online:${reason}`);
+        if (this.localDataPlaneMetaCloudDirty) {
+          this.scheduleLocalDataPlaneMetaCloudSync(`streams-online:${reason}`);
+        }
         void this.encryptedWorkspace?.refresh();
       }
     );
@@ -3107,6 +3129,12 @@ export class LoroDocumentManager {
       }
       throw error;
     }
+  }
+
+  resumeTonboStreams(): void {
+    if (this.cleaningUp || !this.remoteStreamsAttached) return;
+    if (!this.connectionRecovery.resumeMetaStream()) return;
+    void this.remoteStreamsTokens?.legacy.getToken().catch(() => {});
   }
 
   /**
@@ -3611,6 +3639,95 @@ export class LoroDocumentManager {
     }
     bridge.sub?.unsubscribe();
     this.localFlockRoomBridges.delete(flockDocId);
+  }
+
+  private handleLocalMetaFlockUpdate(): void {
+    this.localDataPlaneMetaCloudDirty = true;
+    this.scheduleLocalDataPlaneMetaCloudSync('local-data-plane-update');
+  }
+
+  private scheduleLocalDataPlaneMetaCloudSync(reason: string): void {
+    if (
+      this.cleaningUp ||
+      this.repo.destroyed ||
+      this.externalMetadata ||
+      !this.remoteStreamsAttached
+    ) {
+      return;
+    }
+    if (this.localDataPlaneMetaCloudSyncInFlight) {
+      return;
+    }
+    let hadFailure = false;
+    const syncPromise = (async () => {
+      while (
+        this.localDataPlaneMetaCloudDirty &&
+        !this.cleaningUp &&
+        !this.repo.destroyed &&
+        !this.externalMetadata &&
+        this.remoteStreamsAttached
+      ) {
+        this.localDataPlaneMetaCloudDirty = false;
+        const generation = this.remoteStreamsGeneration;
+        try {
+          const timeoutMs = readTimeoutEnv(
+            'LODY_LORO_SYNC_META_TIMEOUT_MS',
+            SYNC_CONFIRMATION_TIMEOUT_MS
+          );
+          const report = await withTimeout(
+            this.repo.sync({ scope: 'meta' }),
+            timeoutMs,
+            `Timeout waiting for local data-plane metadata cloud sync (workspace=${this.workspaceId})`
+          );
+          const streamsOk =
+            report.ok &&
+            this.remoteStreamsAttached &&
+            generation === this.remoteStreamsGeneration &&
+            report.transports.some(
+              (transport) => transport.transportId === 'streams' && transport.ok
+            );
+          if (!streamsOk) {
+            hadFailure = true;
+            this.localDataPlaneMetaCloudDirty = true;
+            break;
+          }
+        } catch (error) {
+          hadFailure = true;
+          this.localDataPlaneMetaCloudDirty = true;
+          this.logger.debug(
+            `[${this.workspaceId}] Local data-plane metadata cloud sync failed (${reason}): ${formatErrorMessage(
+              error
+            )}`
+          );
+          break;
+        }
+      }
+    })().finally(() => {
+      if (this.localDataPlaneMetaCloudSyncInFlight === syncPromise) {
+        this.localDataPlaneMetaCloudSyncInFlight = null;
+      }
+      if (
+        !hadFailure &&
+        this.localDataPlaneMetaCloudDirty &&
+        !this.cleaningUp &&
+        !this.repo.destroyed &&
+        !this.externalMetadata &&
+        this.remoteStreamsAttached
+      ) {
+        this.scheduleLocalDataPlaneMetaCloudSync('pending-dirty');
+      }
+    });
+    this.localDataPlaneMetaCloudSyncInFlight = syncPromise;
+  }
+
+  private handleLocalFlockRoomUpdate(flockDocId: string): void {
+    if (this.cleaningUp || this.repo.destroyed) {
+      return;
+    }
+    const parsed = parseMachineFlockDocId(flockDocId);
+    if (parsed && parsed.workspaceId === this.workspaceId) {
+      this.markMachineFlockDocDirty(parsed.machineId, { reason: 'local-data-plane-update' });
+    }
   }
 
   // Cloud hydrate for a renderer-joined flock room. Background data relay only:
@@ -4487,7 +4604,7 @@ export class LoroDocumentManager {
       return isValidDaemonLaunchConfig(config, agentConfigId, machineId) ? config : null;
     }
 
-    const handle = await this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, machineId));
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(agentConfigId),
@@ -4526,6 +4643,83 @@ export class LoroDocumentManager {
       { sync: this, reason: 'agent-config-upsert' }
     );
     return agentConfigId;
+  }
+
+  /** Daemon only: this process alone owns the machine's Agents and publishes them. */
+  attachMachineAgentStore(store: MachineAgentStore): void {
+    bindMachineAgentStore(this.repo, store);
+    store.onChange(() => {
+      void this.publishMachineAgents();
+    });
+  }
+
+  getMachineAgentStore(): MachineAgentStore | undefined {
+    return getBoundMachineAgentStore(this.repo);
+  }
+
+  /** Runs after every store change and whenever someone else changed the published rows. */
+  async publishMachineAgents(): Promise<void> {
+    const store = this.getMachineAgentStore();
+    if (!store || this.cleaningUp) return;
+    try {
+      const handle = await this.repo.openFlockDoc(
+        getMachineFlockDocId(this.workspaceId, store.machineId)
+      );
+      if (this.cleaningUp || !store.publish(handle.flock)) return;
+      await this.repo.flush();
+      this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
+    } catch (error) {
+      this.logger.warn(
+        `[${this.workspaceId}] Could not publish this machine's Agents: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  /**
+   * One import of Agents saved before this machine owned them; needs a synchronized document.
+   * Returns those whose model list did not come along and has to be read again.
+   */
+  async migrateMachineAgents(localAgentTypes: readonly string[]): Promise<AgentConfigId[]> {
+    const store = this.getMachineAgentStore();
+    if (!store) return [];
+    if (store.migrated) {
+      await this.removeImportedAgentRecords();
+      return [];
+    }
+    const handle = await this.repo.openFlockDoc(
+      getMachineFlockDocId(this.workspaceId, store.machineId)
+    );
+    const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
+    store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
+    await this.publishMachineAgents();
+    await this.removeImportedAgentRecords();
+    if (store.importsSharedAgents) return [];
+    return Object.values(
+      await readMachineAgentConfigs(this.repo, this.workspaceId, store.machineId)
+    ).map((config) => config.id);
+  }
+
+  private async listImportedAgentRecords(machineId: MachineId): Promise<AgentConfigMeta[]> {
+    return (await listLoroRepoMetaAgentConfigs(this.repo)).filter(
+      (config) => config.machineId === machineId
+    );
+  }
+
+  /**
+   * Removes old workspace metadata that held the same keys, once the store has them. Every
+   * start repeats it, because an earlier one can stop between the import and the removal.
+   */
+  async removeImportedAgentRecords(): Promise<void> {
+    const store = this.getMachineAgentStore();
+    if (!store?.migrated) return;
+    try {
+      for (const config of await this.listImportedAgentRecords(store.machineId))
+        await deleteLoroRepoMetaAgentConfigIfPresent(this.repo, config.id);
+    } catch (error) {
+      this.logger.warn(
+        `[${this.workspaceId}] Could not remove imported Agent records: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   async registerMachine(machineId: MachineId, machine: MachineMetaPatch): Promise<void> {
@@ -4869,6 +5063,13 @@ export class LoroDocumentManager {
       );
     }
     const closeDrain = await stopRoostHistory;
+    if (this.localDataPlaneMetaCloudSyncInFlight) {
+      await withTimeout(
+        this.localDataPlaneMetaCloudSyncInFlight.catch(() => undefined),
+        options.fast ? 1_000 : SYNC_CONFIRMATION_TIMEOUT_MS,
+        `Timeout waiting for local data-plane metadata sync cleanup (workspace=${this.workspaceId})`
+      ).catch(() => undefined);
+    }
     const encryptedRoostDrain = this.encryptedWorkspace
       ? (closeDrain ?? this.roostCloudHistoryDraining)
       : undefined;
@@ -7120,6 +7321,10 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     return this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, this.machineId));
   }
 
+  private openAgentRows() {
+    return openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
+  }
+
   private enqueueRateLimitsUpdate<T>(operation: () => Promise<T>): Promise<T> {
     const current = this.rateLimitsUpdateQueue.then(() => operation());
     this.rateLimitsUpdateQueue = current.then(
@@ -7145,7 +7350,9 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       if (!shouldWrite()) return false;
       if (expectedConfig) {
         const current = getMachineFlockAgentConfigs(
-          readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+          readMachineFlockRowsFromFlock((await this.openAgentRows()).flock, {
+            families: ['agentConfig'],
+          })
         )[expectedConfig.id];
         if (!current || JSON.stringify(current) !== JSON.stringify(expectedConfig)) return false;
       }
@@ -7247,7 +7454,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
           : undefined,
       fetchedAt: getServerNow(),
     };
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     options.signal?.throwIfAborted();
     const capabilityKey = getAcpCapabilityCacheKey(configId);
     // Reads the stored row alone, without per-model controls, so the
@@ -7337,7 +7544,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configId: AgentConfigId,
     authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>
   ): Promise<void> {
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const key = getAcpCapabilityCacheKey(configId);
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
@@ -7371,7 +7578,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
     if (!modelId || !sourceVersion || configOptions.length === 0) return false;
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[getAcpCapabilityCacheKey(configId)];
@@ -7391,7 +7598,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
 
   async getAcpCapabilities(configId: AgentConfigId): Promise<AcpCapabilityCacheEntry | undefined> {
     const key = getAcpCapabilityCacheKey(configId);
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const flockCapabilities = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     );

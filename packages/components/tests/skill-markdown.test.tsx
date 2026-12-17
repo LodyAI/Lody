@@ -165,7 +165,12 @@ describe('skill detail fragment navigation', () => {
               registration: 'registered',
               truncated: false,
               skills: [
-                SKILL,
+                {
+                  ...SKILL,
+                  displayName: '锚点演示',
+                  description: '阅读章节',
+                  relativePath: '.agents/skills/demo',
+                },
                 { ...SKILL, id: 'other', name: 'other', relativePath: '.agents/skills/other' },
               ],
             },
@@ -174,13 +179,18 @@ describe('skill detail fragment navigation', () => {
       )
     );
     const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        search,
-        'anchor-demo'
-      );
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    expect(host.textContent).toContain('other');
+    for (const query of ['anchor-demo', '章节', '锚点']) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          search,
+          query
+        );
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(host.textContent).toContain('锚点演示');
+      expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
+    }
     const open = host.querySelector<HTMLButtonElement>('button[aria-label="View details"]')!;
     open.focus();
     await click(open);
@@ -189,6 +199,8 @@ describe('skill detail fragment navigation', () => {
     });
     const panel = document.querySelector('[role="dialog"]')!;
     expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('锚点演示');
+    expect(panel.textContent).toContain('anchor-demo');
     await click(panel.querySelector<HTMLAnchorElement>('a[href^="#"]')!);
     expect(panel.contains(document.activeElement)).toBe(true);
     await act(async () => {
@@ -198,7 +210,7 @@ describe('skill detail fragment navigation', () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(search.value).toBe('anchor-demo');
+    expect(search.value).toBe('锚点');
     expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
     expect(document.activeElement).toBe(open);
   });

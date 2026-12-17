@@ -26,15 +26,11 @@ export const setVaultPasswordVerified = (
   });
 
 /**
- * Remove the vault's password wrap once a recovery file or passkey still unlocks it
- * (otherwise `conflict`). A removal that failed after its intent was journaled is
+ * Remove the vault's password wrap; core refuses the last way in as `last-method`. A removal that failed after its intent was journaled is
  * reported as `removed: false` with `pending: true`, never as a plain failure.
  */
 export const removeVaultPasswordGuarded = (vault: RecoveryVault) =>
   Effect.gen(function* () {
-    const hasFile = yield* vault.hasRecoveryFile();
-    const passkeys = yield* vault.listPasskeys();
-    if (!hasFile && passkeys.length === 0) return yield* Effect.fail({ code: 'conflict' });
     const removed = yield* Effect.exit(vault.removePassword());
     const pending = yield* vault.pendingPasswordRemovals();
     if (Exit.isFailure(removed) && pending.length === 0)

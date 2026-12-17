@@ -17,6 +17,7 @@ import { radius, space, text } from '../tokens/scales.stylex';
  */
 export const dialog = stylex.defineVars({
   background: colors.elevatedBackground,
+  backgroundImage: 'var(--lody-paint-dialog-fill-image, none)',
   shadow: shadow.large,
   overlay: colors.overlay,
   // The veil a dialog inside another dialog draws over the panel beneath it.

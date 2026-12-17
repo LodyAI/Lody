@@ -16,8 +16,12 @@ import {
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { MachineExecutionApprovals } from './machine-execution-approvals';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import {
+  WorkspaceFeatureNotice,
+  WorkspaceFeatureReasonNotice,
+} from '@/components/workspace-feature-notice';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue } from 'jotai';
@@ -35,6 +39,10 @@ import {
 } from '@lody/shared';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
+import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { listAddableProviders, type AgentConfigFormData } from './agent-config-dialog';
 import {
   Activity,
@@ -63,7 +71,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
 import { MobileSettingsDetailHeader } from '@/components/mobile/mobile-settings-layout';
@@ -130,6 +138,15 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   wallGlyph: { width: '14px', height: '14px' },
+  readOnlyAgents: { margin: 0, padding: 0, paddingInline: space[3], listStyle: 'none' },
+  readOnlyAgent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    paddingBlock: space[2],
+    overflowWrap: 'anywhere',
+  },
   icon12: { width: '12px', height: '12px', flexShrink: 0 },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
   /** A glyph in a box that sizes it — a menu row's leading box, a badge's. */
@@ -329,10 +346,12 @@ const styles = stylex.create({
 
 export type MachineProvidersSectionProps = {
   machine: MachineViewMeta;
+  /** Names who can manage the machine's Agents when this account cannot. */
+  ownerName?: string | null;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -368,6 +387,13 @@ function SupportedMachineProvidersSection({
 }: MachineProvidersSectionProps) {
   const { t } = useTranslation();
   const usageByConfig = useProviderUsage(machine.id, bare);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const localId = useAtomValue(localMachineIdAtom);
+  const starting = useAtomValue(localCliStartingAtom);
+  const online = useRealOnlineMachineIds();
+  const reachable = machine.id === localId ? !starting : online.has(machine.id);
+  const { checkBinaryStatus, installBinary } = useMachineAcpBinaryActions(runtime, workspaceId);
   const addButton = (
     <Tooltip.Root>
       <Tooltip.Trigger
@@ -409,6 +435,8 @@ function SupportedMachineProvidersSection({
         onEdit={onEditConfig}
         onDelete={onDeleteConfig}
         onRefresh={onRefreshConfig}
+        onCheckBinaryStatus={reachable && runtime && workspaceId ? checkBinaryStatus : undefined}
+        onInstallBinary={reachable && runtime && workspaceId ? installBinary : undefined}
         variant={bare ? 'card' : 'list'}
         usage={bare ? (usageByConfig.get(config.id) ?? EMPTY_USAGE) : undefined}
       />
@@ -496,7 +524,7 @@ export type MachineDetailPaneProps = {
   onDelete: (machine: MachineViewMeta) => Promise<void>;
   onSharedWithTeamChange?: (machineId: MachineId, sharedWithTeam: boolean) => Promise<void>;
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -1952,12 +1980,35 @@ function AvailableProviders({
 }
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
-  const allowed = useWorkspaceFeature('rpc');
-  const localMachineId = useAtomValue(localMachineIdAtom);
-  return allowed || props.machine.id === localMachineId ? (
-    <SupportedMachineProvidersSection {...props} />
-  ) : (
-    <WorkspaceFeatureNotice feature="rpc" />
+  const reason = useAgentManagementReason(props.machine, props.ownerName);
+  if (!reason)
+    return (
+      <>
+        <SupportedMachineProvidersSection {...props} />
+        <MachineExecutionApprovals machineId={props.machine.id} />
+      </>
+    );
+  return (
+    <>
+      <WorkspaceFeatureReasonNotice reason={reason} />
+      {props.configs.length > 0 ? (
+        <ul {...stylex.props(styles.readOnlyAgents)}>
+          {props.configs.map((config) => (
+            <li key={config.id} {...stylex.props(styles.readOnlyAgent)}>
+              <span {...stylex.props(styles.wallMark)}>
+                <AgentIcon
+                  cliType={config.cliType}
+                  agentType={config.agentType}
+                  brandId={config.brandId}
+                  className={stylex.props(styles.wallGlyph).className}
+                />
+              </span>
+              {config.name}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
   );
 }
 

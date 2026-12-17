@@ -10,7 +10,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 import { parseDiffFromFile } from '@pierre/diffs';
 import { DiffViewer } from '@/ui/diff-viewer/diff-viewer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 const storyLayoutStyles = stylex.create({
   row: {
     display: 'flex',

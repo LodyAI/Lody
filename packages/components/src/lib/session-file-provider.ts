@@ -26,7 +26,8 @@ export type SessionFileDiffContentsLoader = (
   signal?: AbortSignal
 ) => ReturnType<FileDiffContentsLoader>;
 
-export type SessionFileProviderMode = 'live' | 'historical-turn';
+/** Only an active viewer opts into large reads. Inline resources use openFile(path). */
+export type SessionFilePreviewOptions = { readonly previewSignal: AbortSignal };
 
 export type {
   FileWorkspaceBinarySnapshot as SessionFileBinarySnapshot,
@@ -146,8 +147,10 @@ export interface SessionFileHistoryProvider {
 
 export interface SessionFileProvider
   extends Omit<FileWorkspaceProvider, 'openFile'>, SessionFileHistoryProvider {
-  downloadFile?(path: string, signal?: AbortSignal): Promise<Uint8Array | null>;
-  openFile(pathOrFileId: string, mode?: SessionFileProviderMode): Promise<FileWorkspaceOpenResult>;
+  openFile(
+    pathOrFileId: string,
+    options?: SessionFilePreviewOptions
+  ): Promise<FileWorkspaceOpenResult>;
 }
 
 export interface SessionFileLspProvider extends FileWorkspaceLspProvider {}

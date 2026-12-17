@@ -20,8 +20,13 @@ The encrypted workspace channel implements `session/dispatch-turn` using the
 approved [E2EE foundations](../../specs/e2ee-foundations.md). Native hosts retain
 signed purpose-8 requests and purpose-9 receipt ACKs before sending. Bodies and
 ACKs are encrypted; only random correlation IDs and ciphertext enter Streams.
-Complete sealed frames are limited to 1 MiB, including 143 bytes of overhead.
+Complete sealed frames are limited to 1 MiB, including 175 bytes of overhead.
 The resource is `rpc:<base64url(machineId)>`, with strict UTF-8 machine IDs.
+Dispatch ACKs and feature replies share `<workspaceId>:e2ee-rpc:res:<requesterDeviceId>`.
+The suffix is the 64 lowercase hex digits of the verified request frame's ledger
+signer ID ([formats v1 §§11–12](../../specs/e2ee/formats-v1.md#12-realtime-rpc-frames)).
+TypeScript also retains the Ed25519 transport key as `requesterDevice` for
+authorization, original lookup and interaction binding.
 
 `./e2ee-client` owns portable crypto and the complete-response assembler over an
 effectful immutable `E2eeRpcStore`; `./e2ee-native` supplies the existing SQLite
@@ -36,8 +41,13 @@ Both paths use the same user turn and original frame; the CLI's existing
 whether execution can start. A progress ACK confirms receipt, not execution.
 
 Request appends and CLI response delivery (`makeEncryptedStreamsEnvelopeDelivery`,
-which covers response-stream setup too) go through `retryTransientGateway`. It
-retries an explicit gateway status from `@lody/shared/transient-gateway` (502/503/504,
+which covers response-stream setup too) go through `retryTransientGateway`. When
+`webSocketEnabled` is true on `LoroStreamsJsonStreamClient`, `makeEncryptedStreamsChannel`
+and `makeEncryptedRpcListener` pass WS `autoCreate` (`application/json`, 86400s TTL) and
+skip the upfront HTTP `PUT ensureJsonStream` (falling back to `ensureJsonStream` on 404),
+and `makeEncryptedStreamsEnvelopeDelivery` likewise skips upfront `ensureJsonStream` and
+recovers on `not_found`/404. It retries an explicit gateway status from
+`@lody/shared/transient-gateway` (502/503/504,
 60 ms then 150 ms) on Effect's clock, inside the caller's receipt deadline; the
 Electron and client-e2ee cloud clients use the same statuses and delays. Other statuses,
 refusals and raw network errors are not retried. A duplicate append is harmless
@@ -61,7 +71,8 @@ only bound the sender's issued-to-expiry interval; they do not compare device cl
 
 ## Request deadlines
 
-JSON appends keep a 10-second upload deadline by default. A configured
+Machine RPC streams default to a 30-second connect and JSON append upload
+deadline (`DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS`). A configured
 `timeout.connectTimeoutMs` also applies to appends unless
 `timeout.uploadTimeoutMs` overrides it. The SDK's longer bulk-document upload
 default does not change Machine RPC request deadlines.

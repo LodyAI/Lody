@@ -44,7 +44,6 @@ export const logoutCommand = new Command('logout')
       return;
     }
     captureAuthEvent('logout_succeeded', { was_logged_in: true });
-    // 显示当前登录的用户信息
     logger.info(`Logging out user: ${chalk.cyan(logoutResult.user.email)}`);
     logger.success('\n' + chalk.green('✓') + ' Successfully logged out!');
     await flushTelemetry();

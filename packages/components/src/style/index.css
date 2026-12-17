@@ -96,6 +96,40 @@ pre {
     color: HighlightText;
   }
 
+  ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.34);
+  }
+  ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.08);
+  }
+  .dark ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.28);
+  }
+  .dark ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.06);
+  }
+  [data-quote-source-highlight='block'] {
+    border-radius: 6px;
+    background-color: rgba(251, 191, 36, 0.22);
+    transition: background-color 600ms ease-out;
+  }
+  [data-quote-source-highlight='block-fade'] {
+    border-radius: 6px;
+    background-color: transparent;
+    transition: background-color 600ms ease-out;
+  }
+  .dark [data-quote-source-highlight='block'] {
+    background-color: rgba(251, 191, 36, 0.18);
+  }
+  [data-share-quote-block] .markdown-renderer > :first-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :first-child {
+    margin-block-start: 0;
+  }
+  [data-share-quote-block] .markdown-renderer > :last-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :last-child {
+    margin-block-end: 0;
+  }
+
   /* A link rendered as a reference label (GitHub PR / issue): a link-blue
      tinted chip (no border) instead of the prose underline, so it reads as
      clickable at a glance. The hue is the prose link's (`.text-markdown-link`). Outranks the
@@ -704,13 +738,26 @@ pre {
       'SF Pro Display', 'Inter Variable', 'PingFang SC', -apple-system, BlinkMacSystemFont,
       'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
-    --font-sans: var(--lody-interface-font-family, var(--font-sans-default));
+    --font-sans: var(
+      --lody-interface-font-family,
+      var(--lody-theme-font-sans, var(--font-sans-default))
+    );
     --font-serif: serif;
     --font-wordmark:
       'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
-    --font-mono:
-      'JetBrains Mono', ui-monospace, 'SF Mono', 'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas',
-      'Liberation Mono', 'Courier New', monospace;
+    --font-mono: var(
+      --lody-theme-font-mono,
+      'JetBrains Mono',
+      ui-monospace,
+      'SF Mono',
+      'SFMono-Regular',
+      'Monaco',
+      'Menlo',
+      'Consolas',
+      'Liberation Mono',
+      'Courier New',
+      monospace
+    );
     --font-terminal:
       'SF Mono', 'JetBrains Mono', 'Fira Code', 'Inconsolata', 'Source Code Pro', ui-monospace,
       'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas', 'Liberation Mono', 'Courier New', monospace;

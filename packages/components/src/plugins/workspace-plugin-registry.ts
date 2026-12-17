@@ -174,6 +174,7 @@ export function createWorkspacePluginRegistry(
               sessionRow: { decorate: ignore },
             },
             screens: { add: ignore },
+            files: { registerEditor: ignore },
             themes: { add: ignore },
             styles: { add: ignore },
           }),

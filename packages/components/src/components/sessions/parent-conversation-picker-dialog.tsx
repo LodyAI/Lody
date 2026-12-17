@@ -3,7 +3,11 @@ import * as stylex from '@stylexjs/stylex';
 import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
-import { useModalContainer, type PopupContainer } from '@lody/ui/popup-container';
+import {
+  resolvePopupContainerElement,
+  useModalContainer,
+  type PopupContainer,
+} from '@lody/ui/popup-container';
 import { Check, Search, Unlink } from 'lucide-react';
 import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -372,14 +376,8 @@ export function ParentConversationPickerDialogView({
     ? t('sessions.parentPicker.changeTitle', 'Change parent conversation')
     : t('sessions.parentPicker.setTitle', 'Set parent conversation');
 
-  const resolvedElement =
-    portalContainer instanceof HTMLElement
-      ? portalContainer
-      : portalContainer && 'current' in portalContainer
-        ? portalContainer.current
-        : null;
   const resolvedPortalContainer: PopupContainer =
-    resolvedElement && resolvedElement.isConnected ? resolvedElement : undefined;
+    resolvePopupContainerElement(portalContainer) ?? undefined;
 
   return (
     <Dialog.Root

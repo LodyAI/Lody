@@ -4,6 +4,7 @@ import {
   findAgentRoleRunConfigIssue,
   getAgentRoleTargets,
   getAcpCapabilityCacheKey,
+  getMachineHostType,
   summarizeAgentRunConfigCapabilities,
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
@@ -253,15 +254,21 @@ export class ResourceDiscovery {
         continue;
       if (await source.canAccess(machine.id)) authorized.push(machine);
     }
+    const machinesById = new Map(machines.map((machine) => [machine.id, machine]));
     // A fresh heartbeat is online even off a joined room; only a joined room proves absence.
     const status = (machineId: MachineId) =>
       presence.online.has(machineId) ? 'online' : presence.synced ? 'offline' : 'unknown';
-    const availability = (machineId: MachineId): DiscoveryAvailability =>
-      status(machineId) === 'online'
-        ? { state: 'available' }
-        : status(machineId) === 'offline'
-          ? { state: 'unavailable', reason: 'machine_offline' }
-          : { state: 'unknown', reason: 'presence_unavailable' };
+    const availability = (machineId: MachineId): DiscoveryAvailability => {
+      const currentStatus = status(machineId);
+      if (currentStatus === 'online') return { state: 'available' };
+      if (currentStatus === 'offline') {
+        const machine = machinesById.get(machineId);
+        return machine && getMachineHostType(machine) === 'cloud'
+          ? { state: 'available', reason: 'cloud_machine_auto_wake' }
+          : { state: 'unavailable', reason: 'machine_offline' };
+      }
+      return { state: 'unknown', reason: 'presence_unavailable' };
+    };
     if (resource === 'machine')
       return authorized.map((machine) => ({
         id: machine.id,

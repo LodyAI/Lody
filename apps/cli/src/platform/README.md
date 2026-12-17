@@ -35,7 +35,8 @@ reads and appends of meta, Session, Flock, ephemeral, and ordinary RPC streams
 share one gateway WebSocket per workspace (`workspaceId`), while E2EE `rpcOnly`
 streams use a separate `${workspaceId}:e2ee-rpc:${devicePublicKey}` pool key so
 their narrowed `e2ee-rpc:` token never collides with workspace content, presence
-rooms, or an older device identity.
+rooms, or an older device identity (and use WS `autoCreate` instead of upfront
+HTTP `PUT` stream creation when WS is enabled).
 Bootstrap, catch-up and snapshots stay on HTTP and each room falls back to HTTP
 on any WS failure. The native engine's encrypted rooms keep the engine's
 WebSocket default unless the runtime variable is set off, which selects SSE

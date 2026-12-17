@@ -74,6 +74,44 @@ export const English: Story = {
   render,
 };
 
+const longModelTurn: SessionHistoryParsed = {
+  ...finishedTurn,
+  id: 'long-model-assistant',
+  modelInfo: {
+    modelId: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+    name: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+  },
+  inputConfig: {
+    modeId: 'agent-full-access',
+    configOptionValues: {
+      thought_level: 'off',
+      'behavior:prompt_suggestion': true,
+      permission_mode: 'agent-full-access',
+    },
+  },
+  tokenUsage: undefined,
+};
+
+const longModelItems: ChatStreamItem[] = [
+  { type: 'message', sessionId, message: longModelTurn, turnIndex: 0 } as const,
+];
+
+export const LongModelName: Story = {
+  args: { sessionId, items: longModelItems, renderMessageRow },
+  globals: { theme: 'light', locale: 'zh_CN' },
+  render: () => (
+    <div {...stylex.props(storyLayout.frame)}>
+      <SessionChatStreamView
+        items={longModelItems}
+        sessionId={sessionId}
+        renderMessageRow={renderMessageRow}
+        lastAssistantMessageId={longModelTurn.id}
+        lastCompletedAssistantMessageId={longModelTurn.id}
+      />
+    </div>
+  ),
+};
+
 export const Chinese: Story = {
   args: { sessionId, items, renderMessageRow },
   globals: { theme: 'dark', locale: 'zh_CN' },

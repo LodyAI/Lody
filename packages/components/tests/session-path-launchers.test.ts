@@ -148,6 +148,36 @@ describe('built-in path launchers', () => {
     });
   });
 
+  it('opens See through its shell command so an open folder comes forward', () => {
+    const see = getEditor('see', 'darwin');
+    expect(see).toBeDefined();
+    expect(buildPathLauncherLaunchInput(see!, '/Users/me/My Project', 'darwin', 'file')).toEqual({
+      kind: 'command',
+      command: { command: 'see', args: ['/Users/me/My Project'] },
+      fallbackCommands: [{ command: '/usr/bin/open', args: ['-a', 'See', '/Users/me/My Project'] }],
+      targetPath: '/Users/me/My Project',
+      label: 'See',
+    });
+  });
+
+  it.each(['linux', 'win32'])('keeps the See path in one argument on %s', (platform) => {
+    const see = getEditor('see', platform);
+    expect(see).toBeDefined();
+    const targetPath =
+      platform === 'win32' ? 'C:\\code\\My Project' : '/tmp/My Project; $(echo example)';
+    const input = buildPathLauncherLaunchInput(see!, targetPath, platform, 'file');
+    expect(input).toEqual({
+      kind: 'command',
+      command: { command: 'see', args: [targetPath] },
+      targetPath,
+      label: 'See',
+    });
+    // A stored selection survives the reload that first reads the launcher list.
+    expect(
+      pathLauncherPreferenceSchema.parse({ selectedLauncherId: 'see' }).selectedLauncherId
+    ).toBe('see');
+  });
+
   it('opens Zed without a new-window flag so it focuses an already-open worktree', () => {
     const zed = getEditor('zed', 'linux');
     expect(zed).toBeDefined();
@@ -186,7 +216,11 @@ describe('built-in path launchers', () => {
     };
 
     const windowsProbe = [
-      { launcherId: 'vscode', targetPath: 'C:\\Users\\alice\\repo', targetKind: 'directory' as const },
+      {
+        launcherId: 'vscode',
+        targetPath: 'C:\\Users\\alice\\repo',
+        targetKind: 'directory' as const,
+      },
     ];
     const posixProbeA = [
       { launcherId: 'vscode', targetPath: '/Users/alice/repo-a', targetKind: 'directory' as const },

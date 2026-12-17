@@ -4,6 +4,14 @@ Binding rules for this directory live in [AGENTS.md](AGENTS.md); this file keeps
 the reasoning behind them so the rules can stay short. It explains only the hooks
 that carry an invariant — the directory itself is the list of hooks.
 
+## Cloud Machine wake observations
+
+- The authenticated workspace host owns the reporter and all observations. Dispose both together;
+  a late reply or queued report cannot cross a host replacement, even for the same account.
+- A wake receipt does not prove the daemon is online. Count only a new, fresh machine heartbeat.
+  Turn timings belong to the exact session/user-turn pair assigned before dispatch; never guess
+  from the latest assistant response. Reporting must not delay wake or send.
+
 ## Workspace sync diagnostics
 
 `useWorkspaceSyncStuckReport` observes readiness without changing sync or retry

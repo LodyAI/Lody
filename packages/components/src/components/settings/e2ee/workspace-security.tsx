@@ -1,218 +1,287 @@
 import { notifyE2eeLedgerChanged } from '../../../providers/e2ee-runtime-notifications';
-import { useState, type ReactNode } from 'react';
-import { useAtomValue } from 'jotai';
+import { useState } from 'react';
+import { useAtomValue, useSetAtom } from 'jotai';
+import { useNavigate } from '@tanstack/react-router';
+import { usePlatformWorkspaces } from '@lody/platform/react';
+import { settingsDialogOpenAtom, type EncryptionSettingsSection } from '@/atoms';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
-import { Dialog } from '@lody/ui/dialog';
-import { useWorkspaceRecoveryReady } from './recovery-vault-section';
-import { useE2eeRecoverySection } from './recovery-host';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { E2eeAttentionRows, E2eeDevicesPanel, E2eeSecurityPanel } from './security-panel';
-import { useMemberJoinAttention, useSecurityState } from './security-state';
-import { AccountSettingsComponent } from '../account-setting';
-import { CompactSection } from '../compact-layout';
+import { E2eeDevicesPanel, E2eeEncryptionStatus, E2eeSecurityPanel } from './security-panel';
+import { useKeyReplacement } from './key-replacement';
+import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
+import { useLocalDeviceLabel, useMemberJoinAttention, useSecurityState } from './security-state';
+import { AccountSettingsComponent, type EncryptedMembersContext } from '../account-setting';
 import { E2eeWorkspaceConsole } from '@/components/pages/e2ee-workspace-console';
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
 
-function SecuritySettings({
-  scope,
-  consoleTab,
-  setConsoleTab,
-  addDevice,
-  children,
-}: {
-  scope: ReturnType<typeof useSecurityState>;
-  /** Places the entry panel inside the page; the console dialog stays mounted here. */
-  children: (panel: ReactNode) => ReactNode;
-  /** The console owns its own control reader; it exists only while open. */
-  consoleTab: E2eeConsoleTab | null;
-  setConsoleTab: (tab: E2eeConsoleTab | null, addDevice?: boolean) => void;
-  /** Opened through "Add device": the pairing code is shown at once. */
-  addDevice: boolean;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>();
-  const recoveryReady = useWorkspaceRecoveryReady(
-    consoleTab === null ? undefined : scope.workspaceId,
-    scope.accountId
-  );
-  // The proxy is new on every call; keep one.
-  const [updater] = useState(() => getIpcServices()?.updater);
-  const RecoverySection = useE2eeRecoverySection();
-  // Display names only; the verified ledger still decides which machine rows exist.
-  const machines = useAtomValue(getMachineMetaMapAtom);
+type SecurityScope = ReturnType<typeof useSecurityState>;
+
+/** Key and device actions over native state. A failure stays with the part of the page
+ * whose action failed. */
+function useSecurityActions(scope: SecurityScope) {
+  const [acting, setActing] = useState(false);
+  const [failure, setFailure] = useState<{ at: 'key' | 'devices'; error: unknown }>();
   const joinRequests = useMemberJoinAttention(
     scope.native,
     scope.workspaceId,
     scope.accountId,
     !!scope.state.data?.mayRotate
   );
-  const perform = async (work: () => Promise<unknown>) => {
-    if (busy) return;
-    setBusy(true);
-    setError(undefined);
+  const replacement = useKeyReplacement(
+    scope.accountId,
+    scope.workspaceId,
+    !!(scope.state.data?.rotationRequired || scope.state.data?.updatePending)
+  );
+  const busy = acting || replacement.running;
+  const thenRefetch = async (work: () => Promise<unknown>) => {
     let succeeded = false;
     try {
       await work();
       succeeded = true;
-    } catch (cause) {
-      setError(cause ?? 'e2ee_management_retry');
     } finally {
-      try {
-        await scope.state.refetch();
-        if (succeeded && scope.accountId && scope.workspaceId)
-          notifyE2eeLedgerChanged(scope.accountId, scope.workspaceId);
-      } finally {
-        setBusy(false);
-      }
+      await scope.state.refetch();
+      if (succeeded && scope.accountId && scope.workspaceId)
+        notifyE2eeLedgerChanged(scope.accountId, scope.workspaceId);
     }
   };
-  const panelState = {
-    state: scope.state.data,
-    busy,
-    error: error ?? scope.state.error,
+  const perform = async (at: 'key' | 'devices', work: () => Promise<unknown>) => {
+    if (busy) return;
+    setActing(true);
+    setFailure(undefined);
+    replacement.dismissFailure();
+    try {
+      await thenRefetch(work);
+    } catch (cause) {
+      setFailure({ at, error: cause ?? 'e2ee_management_retry' });
+    } finally {
+      setActing(false);
+    }
   };
-  const retry = () => {
-    void perform(async () => {
+  const retry = (at: 'key' | 'devices') => () => {
+    void perform(at, async () => {
       if (scope.workspaceId) await scope.native?.refresh(scope.workspaceId);
     });
   };
-  const update = () => {
-    void perform(async () => {
-      if (!scope.native?.updateKeys) throw new Error('e2ee_management_unauthorized');
-      await scope.native.updateKeys(scope.workspaceId!);
-    });
+  return {
+    joinRequests,
+    perform,
+    trackReplacement: replacement.track,
+    keyPanel: {
+      state: scope.state.data,
+      busy,
+      error:
+        failure?.at === 'key' ? failure.error : (replacement.failure?.error ?? scope.state.error),
+      joinRequests,
+      onRetry: retry('key'),
+      onUpdate: () => {
+        if (busy) return;
+        setFailure(undefined);
+        void replacement.run(() =>
+          thenRefetch(async () => {
+            if (!scope.native?.updateKeys) throw new Error('e2ee_management_unauthorized');
+            await scope.native.updateKeys(scope.workspaceId!);
+          })
+        );
+      },
+    },
+    devicesPanel: {
+      state: scope.state.data,
+      busy,
+      error: failure?.at === 'devices' ? failure.error : undefined,
+      onRetry: retry('devices'),
+    },
   };
+}
+
+function GeneralSettings({ scope }: { scope: SecurityScope }) {
+  const { openSettings } = useOpenSettings();
+  const { keyPanel } = useSecurityActions(scope);
   return (
-    <>
-      {children(
+    <AccountSettingsComponent
+      surface="workspace"
+      onOpenMembers={() => openSettings('people')}
+      workspaceSecuritySlot={
         <E2eeSecurityPanel
-          {...panelState}
-          joinRequests={joinRequests}
-          onOpenConsole={
-            scope.workspaceId
-              ? (tab) => setConsoleTab(tab ?? 'overview', tab === 'devices')
-              : undefined
-          }
-          onRetry={retry}
-          onUpdate={update}
+          {...keyPanel}
+          {...(scope.workspaceId
+            ? {
+                onOpen: (target) =>
+                  target === 'members'
+                    ? openSettings('people')
+                    : openSettings(
+                        'encryption',
+                        target === 'devices' ? { encryptionSection: 'devices' } : undefined
+                      ),
+              }
+            : {})}
         />
-      )}
-      {scope.workspaceId && (
-        <Dialog.Root
-          open={consoleTab !== null}
-          onOpenChange={(open) => {
-            if (!open) setConsoleTab(null);
-          }}
-        >
-          <Dialog.Content
-            data-testid="e2ee-console-dialog"
-            width={1000}
-            closeButton={false}
-            style={{ height: 'min(760px, calc(100dvh - 64px))', padding: 0 }}
-          >
-            {consoleTab !== null && (
-              <E2eeWorkspaceConsole
-                workspaceId={scope.workspaceId}
-                presentation="modal"
-                initialTab={consoleTab}
-                showPairingCode={addDevice}
-                onClose={() => setConsoleTab(null)}
-                {...(recoveryReady === undefined ? {} : { recoveryReady })}
-                {...(updater ? { onCheckForUpdates: () => void updater.checkForUpdates() } : {})}
-                sections={
-                  <>
-                    {(panelState.state?.rotationRequired ||
-                      panelState.state?.updatePending ||
-                      joinRequests) && (
-                      <E2eeConsoleSection tab="overview">
-                        <CompactSection>
-                          <E2eeAttentionRows
-                            {...panelState}
-                            joinRequests={joinRequests}
-                            onUpdate={update}
-                          />
-                        </CompactSection>
-                      </E2eeConsoleSection>
-                    )}
-                    <E2eeConsoleSection tab="devices">
-                      <E2eeDevicesPanel
-                        {...panelState}
-                        directory={scope.directory}
-                        localProfile={scope.localProfile}
-                        machines={machines}
-                        onRetry={retry}
-                        onUpdate={update}
-                        onRevoke={(key, confirmation) =>
-                          perform(async () => {
-                            if (!scope.native?.revokeDevice)
-                              throw new Error('e2ee_management_unauthorized');
-                            await scope.native.revokeDevice(scope.workspaceId!, key, confirmation);
-                          })
-                        }
-                        {...(scope.native?.revokeDeviceAndRotate
-                          ? {
-                              onRevokeAndRotate: (key: string) =>
-                                perform(() =>
-                                  scope.native!.revokeDeviceAndRotate!(scope.workspaceId!, key)
-                                ),
-                            }
-                          : {})}
-                      />
-                    </E2eeConsoleSection>
-                    {RecoverySection && (
-                      <E2eeConsoleSection tab="recovery">
-                        {/* Remount per account: no plan, failure, retry or dialog state crosses accounts. */}
-                        <RecoverySection key={scope.accountId ?? ''} accountId={scope.accountId} />
-                      </E2eeConsoleSection>
-                    )}
-                  </>
-                }
-              />
-            )}
-          </Dialog.Content>
-        </Dialog.Root>
-      )}
-    </>
+      }
+    />
   );
 }
 
-/** Workspace General (`workspace`) or Members (`members`); both keep the encryption console. */
+/** What both ledger pages of Settings hand to their console. */
+function useConsoleHost(workspaceId: string) {
+  const navigate = useNavigate();
+  const { openSettings } = useOpenSettings();
+  const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
+  // The proxy is new on every call; keep one.
+  const [updater] = useState(() => getIpcServices()?.updater);
+  const authorizeDevice = () => {
+    setSettingsOpen(false);
+    void navigate({
+      to: '/workspace/e2ee/$workspaceId',
+      params: { workspaceId },
+      search: { blocked: true },
+    });
+  };
+  const openSection = (tab: E2eeConsoleTab) =>
+    tab === 'devices'
+      ? authorizeDevice
+      : tab === 'members'
+        ? () => openSettings('people')
+        : () =>
+            openSettings('encryption', tab === 'overview' ? undefined : { encryptionSection: tab });
+  return {
+    authorizeDevice,
+    console: {
+      workspaceId,
+      openSection,
+      ...(updater ? { onCheckForUpdates: () => void updater.checkForUpdates() } : {}),
+    },
+  };
+}
+
+function MembersConsole({
+  workspaceId,
+  accountList,
+  ...teamBilling
+}: EncryptedMembersContext & { workspaceId: string }) {
+  const host = useConsoleHost(workspaceId);
+  return (
+    <E2eeWorkspaceConsole
+      {...host.console}
+      presentation="members"
+      membersFallback={accountList}
+      teamBilling={teamBilling}
+    />
+  );
+}
+
+function EncryptionSettings({
+  scope,
+  workspaceId,
+  section,
+}: {
+  scope: SecurityScope;
+  workspaceId: string;
+  section?: EncryptionSettingsSection | null;
+}) {
+  const navigate = useNavigate();
+  const { openSettings } = useOpenSettings();
+  const workspaces = usePlatformWorkspaces();
+  const { keyPanel, devicesPanel, perform, trackReplacement } = useSecurityActions(scope);
+  const host = useConsoleHost(workspaceId);
+  // Display names only; the verified ledger still decides which machine rows exist.
+  const machines = useAtomValue(getMachineMetaMapAtom);
+  const notes = useE2eeDeviceNotes(workspaceId);
+  const localLabel = useLocalDeviceLabel();
+  const { native } = scope;
+  return (
+    <E2eeWorkspaceConsole
+      {...host.console}
+      presentation="encryption"
+      {...(section ? { initialTab: section } : {})}
+      onOpenOtherWorkspace={(otherId) => {
+        const slug =
+          workspaces.status === 'ready'
+            ? workspaces.workspaces.find((workspace) => workspace.id === otherId)?.slug
+            : undefined;
+        void navigate(
+          slug
+            ? {
+                to: '/$workspaceName/settings/encryption',
+                params: { workspaceName: slug },
+                search: { section: 'recovery' },
+              }
+            : {
+                to: '/workspace/e2ee/$workspaceId',
+                params: { workspaceId: otherId },
+                search: { tab: 'recovery' },
+              }
+        );
+      }}
+      sections={
+        <>
+          <E2eeConsoleSection tab="overview">
+            <E2eeEncryptionStatus
+              {...keyPanel}
+              onReview={() => openSettings('people')}
+              onAuthorize={host.authorizeDevice}
+            />
+          </E2eeConsoleSection>
+          <E2eeConsoleSection tab="devices">
+            <E2eeDevicesPanel
+              {...devicesPanel}
+              directory={scope.directory}
+              notes={notes}
+              localLabel={localLabel}
+              machines={machines}
+              onAuthorize={host.authorizeDevice}
+              onRevoke={(key, confirmation) =>
+                perform('devices', async () => {
+                  if (!native?.revokeDevice) throw new Error('e2ee_management_unauthorized');
+                  await native.revokeDevice(workspaceId, key, confirmation);
+                })
+              }
+              {...(native?.revokeDeviceAndRotate
+                ? {
+                    onRevokeAndRotate: (key: string) =>
+                      perform('devices', () =>
+                        trackReplacement(() => native.revokeDeviceAndRotate!(workspaceId, key))
+                      ),
+                  }
+                : {})}
+            />
+          </E2eeConsoleSection>
+        </>
+      }
+    />
+  );
+}
+
+/** Workspace General (`workspace`), Members (`members`) and Encryption (`encryption`). An
+ * encrypted workspace keeps the ordinary General page (name, icon, danger zone); its
+ * members and keys are read from the verified ledger. */
 export function WorkspaceSettings({
   surface = 'workspace',
+  section,
 }: {
-  surface?: 'workspace' | 'members';
+  surface?: 'workspace' | 'members' | 'encryption';
+  section?: EncryptionSettingsSection | null;
 }) {
   const scope = useSecurityState();
-  const key = `${scope.accountId}:${scope.workspaceId}`;
-  // Keyed by account and workspace: an open console never carries over to another one.
-  const [open, setOpen] = useState<{
-    key: string;
-    tab: E2eeConsoleTab;
-    addDevice: boolean;
-  } | null>(null);
-  const consoleTab = open?.key === key ? open.tab : null;
-  const setConsoleTab = (tab: E2eeConsoleTab | null, addDevice = false) =>
-    setOpen(tab ? { key, tab, addDevice } : null);
-  // An encrypted workspace keeps the ordinary General page (name, icon, members,
-  // danger zone). Encryption management lives in the console the entry card opens.
-  return scope.encrypted ? (
-    <SecuritySettings
+  const { workspaceId } = scope;
+  // Keyed by account and workspace: a reader or failure never carries over to another one.
+  const key = `${scope.accountId}:${workspaceId}`;
+  if (surface === 'encryption')
+    return scope.encrypted && workspaceId ? (
+      <EncryptionSettings key={key} scope={scope} workspaceId={workspaceId} section={section} />
+    ) : null;
+  if (!scope.encrypted) return <AccountSettingsComponent surface={surface} />;
+  if (surface === 'workspace') return <GeneralSettings key={key} scope={scope} />;
+  return (
+    <AccountSettingsComponent
       key={key}
-      scope={scope}
-      consoleTab={consoleTab}
-      setConsoleTab={setConsoleTab}
-      addDevice={open?.key === key && open.addDevice}
-    >
-      {(panel) => (
-        <AccountSettingsComponent
-          surface={surface}
-          encryptedTeamManagement={false}
-          onOpenEncryptionConsole={scope.workspaceId ? () => setConsoleTab('members') : undefined}
-          workspaceSecuritySlot={panel}
-        />
-      )}
-    </SecuritySettings>
-  ) : (
-    <AccountSettingsComponent surface={surface} />
+      surface="members"
+      {...(workspaceId
+        ? {
+            encryptedMembers: (context) => (
+              <MembersConsole {...context} workspaceId={workspaceId} />
+            ),
+          }
+        : {})}
+    />
   );
 }
