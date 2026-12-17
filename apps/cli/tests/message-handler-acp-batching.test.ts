@@ -2736,20 +2736,6 @@ describe('MessageHandler ACP batching', () => {
   it('flushes staged workspace usage when Streams comes online without touching other workspaces or running after cleanup', async () => {
     vi.useRealTimers();
     const persisted: Array<{ workspaceId: string; sessionId: string; inputTokens: number }> = [];
-    vi.spyOn(ConvexHttpClient.prototype, 'mutation').mockImplementation(async (_method, args) => {
-      const payload = args as {
-        workspaceId: string;
-        sessionId: string;
-        usage: { inputTokens: number };
-      };
-      persisted.push({
-        workspaceId: payload.workspaceId,
-        sessionId: payload.sessionId,
-        inputTokens: payload.usage.inputTokens,
-      });
-      return { success: true };
-    });
-
     const usageService = new UsageTrackingService({
       convexUrl: 'https://synthetic.convex.cloud',
       cliToken: 'synthetic',
@@ -2782,6 +2768,22 @@ describe('MessageHandler ACP batching', () => {
       const counters = { inputTokens: tokens, outputTokens: 5, cacheReadInputTokens: 0 };
       return { sessionId: 'acp-1', usage: counters, modelUsage: { synthetic: { ...counters } } };
     };
+
+    const mutationSpy = vi
+      .spyOn(ConvexHttpClient.prototype, 'mutation')
+      .mockImplementation(async (_method, args) => {
+        const payload = args as {
+          workspaceId: string;
+          sessionId: string;
+          usage: { inputTokens: number };
+        };
+        persisted.push({
+          workspaceId: payload.workspaceId,
+          sessionId: payload.sessionId,
+          inputTokens: payload.usage.inputTokens,
+        });
+        return { success: true };
+      });
 
     try {
       usagePort.recordSessionUsageUpdate({
@@ -2835,6 +2837,7 @@ describe('MessageHandler ACP batching', () => {
       await Promise.resolve();
       expect(persisted).toHaveLength(1);
     } finally {
+      mutationSpy.mockRestore();
       await destroyRepoOnRealTimers(repo);
     }
   });
