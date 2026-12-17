@@ -599,7 +599,6 @@ for (const x of ['X1', 'X2'] as const) {
         recordAcp()
         const other = h.createIsolatedE2eeSandbox()
         box.own(other.close)
-        // Seed only the CLI login. This desktop still needs device admission.
         h.seedCliAccount(other.dataDir, { userId, email, cliToken, machineId: randomUUID() })
         const ipc = await launch(
           h,

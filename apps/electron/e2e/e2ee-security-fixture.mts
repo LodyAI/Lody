@@ -72,8 +72,7 @@ const ops: Record<string, (p: any) => Promise<unknown>> = {
     bins = p
     server = await startMobileSelfhostServer({
       port: 0,
-      // Long-lived streams must not exhaust Chromium's per-origin connection
-      // pool for admission and pairing requests.
+      // Keep long-lived streams from exhausting Chromium's pairing connections.
       publicUrl: '',
       splitOrigins: true,
       certDir: join(sandbox.root, 'certs'),

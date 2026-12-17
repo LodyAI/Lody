@@ -22,8 +22,7 @@ export function buildDesktop() {
   })
 }
 
-// macOS can spend over a minute reaping Chromium after quit(0). Exclude only
-// that measured interval from Playwright's deadline, including on a cold restart.
+// macOS can take over a minute to reap Chromium after quit(0).
 export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000) {
   const child = app.process()
   const info = test.info()
@@ -437,8 +436,6 @@ export async function createDesktop(appServer?: {
         })
       )
     })
-    // The local machine/agent-config RPC only accepts plaintext workspaces.
-    // Seed the test agent through the paired daemon, as in the interop fixture.
     const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
     const { getMachineFlockDocId } = await import('../../../packages/shared/src/machine-flock.ts')
     if (!('dataPlaneSocketPath' in run) || typeof run.dataPlaneSocketPath !== 'string')
