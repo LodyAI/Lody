@@ -101,7 +101,7 @@ switch is logged at `info`.
 
 ## Verification
 
-`tests/use-session-actions.test.ts` covers the real held-send queue:
+`tests/use-session-actions-management.test.ts` covers the real held-send queue:
 
 - archive resolves while an upload that ignores abort is still being joined;
 - a Tab whose creation commits after the scan is archived by the tail;
@@ -120,7 +120,10 @@ through `fake-indexeddb`: a failed cancellation mark keeps the input fenced,
 the drain releases an exclusive session lease, and the next cancellation removes
 the retained row after recovery. A second runtime resuming a stored input for an
 archived conversation persists a refusal without appending history or delivering it.
-The two focused suites pass together (118 tests).
+After merging main (2026-12), archive and late-Tab writes go through
+`updateSessionMetadata`, so the session-management guard still applies; the three
+focused suites pass together (181 tests), and the new archive and drain tests fail
+against main's implementation.
 
 The held-queue assertions were checked against the previous implementation or
 with their specific guard removed. The disposable Electron probe only completed

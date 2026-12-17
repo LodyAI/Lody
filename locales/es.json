@@ -1007,6 +1007,7 @@
   "archive.multiSelect.selected": "{{count}} seleccionadas",
   "archive.restore": "Restaurar sesión",
   "archive.restoreFailed": "No se pudo restaurar la conversación.",
+  "archive.restoreInputCleanupPending": "Aún no se pudieron cancelar los mensajes en cola antes de archivar. Intenta restaurar de nuevo en un momento.",
   "archive.route.loadingDescription": "Preparando sesiones archivadas.",
   "archive.search": "Buscar en el archivo",
   "archive.searchPlaceholder": "Buscar sesiones archivadas…",

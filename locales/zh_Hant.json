@@ -1239,6 +1239,7 @@
   "archive.multiSelect.selected": "已選取 {{count}} 項",
   "archive.restore": "還原工作階段",
   "archive.restoreFailed": "還原對話失敗。",
+  "archive.restoreInputCleanupPending": "封存前排入佇列的訊息尚未取消，請稍後再試還原。",
   "archive.route.loadingDescription": "正在準備已封存的工作階段。",
   "archive.search": "搜尋封存",
   "archive.searchPlaceholder": "搜尋已封存的工作階段…",

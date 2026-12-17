@@ -1007,6 +1007,7 @@
   "archive.multiSelect.selected": "{{count}}개 선택됨",
   "archive.restore": "세션 복원",
   "archive.restoreFailed": "대화를 복원하지 못했습니다.",
+  "archive.restoreInputCleanupPending": "보관 전에 대기 중이던 메시지를 아직 취소하지 못했습니다. 잠시 후 다시 복원해 보세요.",
   "archive.route.loadingDescription": "보관된 세션을 준비하고 있습니다.",
   "archive.search": "보관함 검색",
   "archive.searchPlaceholder": "보관된 세션 검색…",

@@ -1007,6 +1007,7 @@
   "archive.multiSelect.selected": "{{count}} 件選択中",
   "archive.restore": "セッションを復元",
   "archive.restoreFailed": "会話の復元に失敗しました。",
+  "archive.restoreInputCleanupPending": "アーカイブ前にキューに入ったメッセージをまだキャンセルできていません。しばらくしてからもう一度復元してください。",
   "archive.route.loadingDescription": "アーカイブ済みセッションを準備しています。",
   "archive.search": "アーカイブを検索",
   "archive.searchPlaceholder": "アーカイブ済みセッションを検索…",

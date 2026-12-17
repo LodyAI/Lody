@@ -50,7 +50,7 @@ PR: [#1819](https://github.com/LodyAI/Lody/pull/1819)
 
 ## 验证
 
-`tests/use-session-actions.test.ts` 用真实的 held 发送队列覆盖了：
+`tests/use-session-actions-management.test.ts` 用真实的 held 发送队列覆盖了：
 
 - 某个上传忽略 abort、仍在被等待时，归档已经返回；
 - 扫描之后才提交创建的 Tab 会被后台步骤归档；
@@ -58,6 +58,6 @@ PR: [#1819](https://github.com/LodyAI/Lody/pull/1819)
 - 在晚到的 Tab 提交之前就开始的恢复，会让这个 Tab 在恢复后的根会话下保持未归档；
 - `flush` 卡住、取消也失败时，归档仍然生效；取消持续失败期间恢复会被拒绝，会话保持归档状态；故障解除后，恢复会先丢弃遗留的输入，再解除归档；之后清理已确认的恢复不会被存储故障阻断。
 
-`tests/session-accepted-inputs.test.ts` 还通过 `fake-indexeddb` 运行真实的 IndexedDB 存储：取消标记写入失败后，输入仍被禁止投递，drain 会释放独占会话锁，存储恢复后的下一次取消会删除保留的行。另一个运行时恢复已归档会话的持久化输入时，会记录拒发状态，不追加历史也不投递。这两个重点套件一起运行，共 118 个测试通过。
+`tests/session-accepted-inputs.test.ts` 还通过 `fake-indexeddb` 运行真实的 IndexedDB 存储：取消标记写入失败后，输入仍被禁止投递，drain 会释放独占会话锁，存储恢复后的下一次取消会删除保留的行。另一个运行时恢复已归档会话的持久化输入时，会记录拒发状态，不追加历史也不投递。2026-12 合入 main 后，归档和晚到 Tab 的写入改走 `updateSessionMetadata`，会话管理权限检查仍然生效；三个重点套件一起运行共 181 个测试通过，新增的归档和 drain 测试在 main 的实现上会失败。
 
 held 队列的断言已用旧实现或移除对应保护的方式核验。临时 Electron 探针只完成了部分空闲场景：四个未打开会话的行在 27–44 ms 内消失；三个打开会话的行在 51–68 ms 内消失，跳转为 77–115 ms。流式场景完成前浏览器已经关闭。没有基线对比，不能据此得出流式场景延迟结论；探针脚本不进入 PR。

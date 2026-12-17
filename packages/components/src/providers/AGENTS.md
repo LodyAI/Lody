@@ -131,10 +131,10 @@ Validate protected attachment manifests before history writes. Queue records bin
 close. Only caches dispose stores. Loro commits locally, then dispatches best-effort.
 Roost freezes input/target and shares ordered leases with queues. Ordinary input
 negotiates `sessionInputDispatch` v1: one owner request commits history and activation;
-the sender uses its receipt without history readback or a second dispatch RPC.
+the sender uses its receipt, without history readback or second dispatch RPC.
 Guide handoff needs an owner receipt. Archive/delete cancel durable work beyond local
-snapshots and join leases; archive joins after its commit, and restore first finishes
-an unconfirmed one. Keep unready Blobs in memory. Never replay uncertain steers.
+snapshots and join leases (archive after committing; restore retries unconfirmed cleanup).
+Unready Blobs stay in memory; uncertain steers never replay.
 [Decision](../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 - Protected leases retain the captured account/reader through confirmed close. Preallocate leases

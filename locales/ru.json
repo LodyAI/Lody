@@ -1007,6 +1007,7 @@
   "archive.multiSelect.selected": "Выбрано: {{count}}",
   "archive.restore": "Восстановить сессию",
   "archive.restoreFailed": "Не удалось восстановить диалог.",
+  "archive.restoreInputCleanupPending": "Сообщения, поставленные в очередь до архивации, пока не удалось отменить. Повторите восстановление чуть позже.",
   "archive.route.loadingDescription": "Подготовка архивированных сессий.",
   "archive.search": "Поиск в архиве",
   "archive.searchPlaceholder": "Поиск по архивированным сессиям…",
